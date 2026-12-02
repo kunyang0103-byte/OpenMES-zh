@@ -273,6 +273,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'claim', $psn);
         $bound = SerialUnit::findByIdentifier('E-PSN-1')->components()->installed()->sole();
         $this->act('operator', 'remove', [...$psn, 'component_id' => $bound->id, 'station_id' => $this->stations[0], 'reason' => '气密不合格']);
+        $this->act('operator', 'repair', [...$psn, 'reason' => '换件没有装齐'], false);
+        $this->assertSame('claimed', DB::table('execution_reworks')->value('status'));
         $m = ['order_id' => $this->order->id, 'lot' => $this->lot, 'quantity' => 1, 'reference' => 'EX-1'];
         $this->act('receiving', 'dispatch-material', $m, false);
         $this->act('operator', 'extra', ['order_id' => $this->order->id, 'material_id' => $this->fixture['material']->id, 'quantity' => 1, 'reason' => '返工换件']);
@@ -296,6 +298,15 @@ class SerialExecutionWorkflowTest extends TestCase
         }
         $this->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertOk();
         $parts = array_map(fn ($i) => ['line' => '10', 'serial' => 'E-SN-'.$i], range(1, 4));
+        $packRead = '/operator/execution/dispatch-scan?barcode='.$pallet->pallet_no;
+        $shipper = $this->fixture['users']['shipping'];
+        $shipper->lines()->detach();
+        $this->asRole('shipping')->getJson($packRead)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $shipper->lines()->attach($this->fixture['line']->id);
+        $this->asRole('shipping')->getJson($packRead)->assertOk()->assertJsonCount(4, 'rows')
+            ->assertJsonPath('rows.0.choices.0.order_no', 'CDU-SO');
+        $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'INCOMPLETE', 'rows' => [$parts[0]]], false);
+        $this->assertDatabaseMissing('shipments', ['shipment_no' => 'INCOMPLETE']);
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-OTHER', 'shipment_no' => 'WRONG', 'rows' => $parts], false);
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'LOAD', 'rows' => $parts]);
         $ship = Shipment::where('shipment_no', 'LOAD')->sole();
@@ -481,12 +492,21 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'label', [...$u, 'station_id' => $this->stations[1], 'sn' => 'E-SN-1']);
         $this->act('operator', 'finish', [...$u, 'number' => 3, 'station_id' => $this->stations[1], 'checks' => []], false);
         $pallet = Pallet::create(['work_order_id' => $this->order->id, 'batch_id' => $this->order->batches()->sole()->id, 'status' => 'open', 'qty' => 0]);
-        $pack = ['psn' => 'E-SN-1', 'pallet_id' => $pallet->id];
+        $this->asRole('operator')->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertUnprocessable();
+        $pack = ['psn' => 'E-SN-1'];
         $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertUnprocessable();
         $this->act('fqc', 'fqc', [...$u, 'checks' => ['外观', '铭牌']]);
         $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01'], false);
-        $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertOk();
+        $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertOk()
+            ->assertJsonPath('package.pallet_id', $pallet->id)->assertJsonPath('package.state', 'open');
+        $this->postJson('/packaging/scan-unit', $pack)->assertOk()->assertJsonPath('already_packed', true);
+        $this->assertEquals(1, $pallet->fresh()->qty);
         $this->assertEquals(0, $this->order->fresh()->produced_qty);
+        $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01'], false);
+        $this->assertDatabaseCount('execution_stock_units', 0);
+        $this->asRole('operator')->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertOk();
+        $this->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertOk();
+        $this->assertSame('closed', $pallet->fresh()->status->value);
         $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01']);
         $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01']);
         $this->assertSame('DONE', $this->order->fresh()->status);
@@ -527,6 +547,10 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('simulation', $run->source);
         $this->assertSame('pass', $run->verdict);
         $this->finishStore(1);
+        $this->asRole('receiving')->get('/operator/execution?area=inventory')->assertOk()
+            ->assertInertia(fn ($page) => $page->has('stockedUnits.data', 1)->where('stockedUnits.data.0.serial_no', 'E-SN-1'));
+        $this->act('receiving', 'reverse-product', ['serial' => 'E-PSN-1', 'reason' => '库位与实物复核后撤销']);
+        $this->assertDatabaseCount('execution_stock_units', 0);
     }
 
     private function finishStore(int $i): void
@@ -538,6 +562,30 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('fqc', 'fqc', [...$psn, 'checks' => ['外观', '铭牌']]);
         $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01']);
         $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01']);
+    }
+
+    public function test_repeated_rule_approval_keeps_the_original_approver_and_future_ipqc_is_rejected(): void
+    {
+        $this->setupOrder(1);
+        $revision = $this->fixture['revisions']['A'];
+        $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->firstOrFail();
+        $fingerprint = \App\Services\Execution\ReleaseService::approvalFingerprint($rule);
+        $other = \App\Models\User::factory()->create();
+        $other->assignRole('Operator');
+        $other->givePermissionTo(\App\Services\Execution\Execution::QUALITY);
+        $this->actingAs($other)->post('/operator/execution/approve-recipe', ['revision_id' => $revision->id, 'recipe' => $fingerprint])
+            ->assertSessionHasNoErrors();
+        $this->assertEquals($rule, DB::table('execution_recipes')->where('id', $rule->id)->first());
+        $this->act('engineer', 'configure', ['revision_id' => $revision->id, 'rules' => SerialExecutionFixture::rules(), 'fqc' => ['外观', '铭牌']]);
+        $this->assertEquals($rule, DB::table('execution_recipes')->where('id', $rule->id)->first());
+
+        $receipt = $this->receive(1, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(1, 'IPQC-ISSUE');
+        $this->launch(1);
+        $this->act('quality', 'ipqc', ['serial' => 'E-PSN-1', 'number' => 2, 'passed' => 1, 'scope' => 'unit', 'reason' => '预先巡检'], false);
+        $this->assertDatabaseCount('execution_ipqc', 0);
     }
 
     public function test_deviation_needs_three_distinct_people_and_posts_only_accepted_quantity(): void

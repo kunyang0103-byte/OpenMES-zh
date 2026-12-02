@@ -15,6 +15,8 @@ export default function UnitQualityActions() {
         canQuality,
         canOperate,
         auth,
+        progress,
+        orderBlocker,
     } = usePage().props;
     if (!unit) return null;
     const permits = (step, critical) =>
@@ -25,7 +27,7 @@ export default function UnitQualityActions() {
     const open = reworks.find((r) => !r.closed_at);
     const held = holds.filter((h) => !h.cleared_at && h.kind === 'ipqc');
     const target = steps.find((s) => s.number === open?.target_step);
-    const canRepair = canOperate && permits(target, target?.critical);
+    const canRepair = canOperate && !orderBlocker && permits(target, target?.critical);
     const isOwner = open?.status === 'claimed' && Number(open.claimed_by) === Number(auth.user.id);
     const eligible = !['shipped', 'scrapped'].includes(unit.serial_status);
     const tests = steps.filter((s) => s.test);
@@ -37,19 +39,22 @@ export default function UnitQualityActions() {
                     (p) => p.step_no === s.number && p.cycle === unit.cycle && p.started_at && !p.invalidated_at,
                 )),
     );
-    const inspected = steps.filter((s) => permits(s, true));
+    const inspected = steps.filter((s) => permits(s, true) && (!current || s.number <= current.number));
+    const missing = progress.materials.filter((part) => part.required !== part.installed);
+    const singlePiece = missing.length > 0 && missing.every((part) => part.required - part.installed === 1);
     const fitted = components.filter(
         (c) =>
             !c.unbound_at &&
             (c.bound_step === target?.number ||
                 (c.bound_step == null && plan.bom.some((m) => m.id === c.material_id && m.step === target?.number))),
     );
-    const form = (title, action, fields, fixed = {}) => (
+    const form = (title, action, fields, fixed = {}, collapsible = false) => (
         <Action
             key={action}
             title={title}
             action={action}
             fields={fields}
+            collapsible={collapsible}
             fixed={{
                 serial: unit.serial_no || unit.psn,
                 return_traveler: 1,
@@ -117,7 +122,37 @@ export default function UnitQualityActions() {
                     reason,
                 ])}
             {open?.status === 'open' && canRepair && form('扫码签收返工单', 'claim', [])}
-            {canRepair && isOwner && form('登记返工完成', 'repair', [reason])}
+            {canRepair && isOwner && missing.length === 0 && form('登记返工完成', 'repair', [reason])}
+            {canRepair && isOwner && missing.length > 0 && (
+                <div className="tr-panel space-y-2">
+                    <p className="font-semibold">先补齐换件</p>
+                    <ul>
+                        {missing.map((part) => (
+                            <li key={part.code}>
+                                {part.code} · 应装 {part.required} · 已装 {part.installed}
+                            </li>
+                        ))}
+                    </ul>
+                    {form(
+                        '扫描并绑定部件',
+                        'bind',
+                        [
+                            field('lot', '物料批次或部件 SN'),
+                            ...(singlePiece
+                                ? []
+                                : [
+                                      field('quantity', '实装数量', {
+                                          type: 'number',
+                                          initial: 1,
+                                          min: 0.001,
+                                          step: 0.001,
+                                      }),
+                                  ]),
+                        ],
+                        { station_id: target.station, ...(singlePiece ? { quantity: 1 } : {}) },
+                    )}
+                </div>
+            )}
             {canRepair &&
                 isOwner &&
                 fitted.length > 0 &&
@@ -133,6 +168,7 @@ export default function UnitQualityActions() {
                         reason,
                     ],
                     { station_id: target.station },
+                    true,
                 )}
             {eligible &&
                 canQuality &&

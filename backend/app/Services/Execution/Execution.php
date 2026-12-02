@@ -114,8 +114,15 @@ class Execution
     {
         self::require(! in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
             && ! self::holds($card)->exists() && ! self::openRework($card), '该台存在冻结、未结束返工或终态记录。');
-        self::require(! $unit->workOrder->isOnChangeHold() && ! $unit->workOrder->isBlocked()
-            && ! in_array($unit->workOrder->status, ['CANCELLED', 'PAUSED', 'REJECTED'], true), '工单当前不允许继续执行。');
+        $blocker = self::orderBlocker($unit->workOrder);
+        self::require($blocker === null, $blocker ?? '');
+    }
+
+    public static function orderBlocker(WorkOrder $order): ?string
+    {
+        return $order->isOnChangeHold() || $order->isBlocked() || in_array($order->status, [
+            WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_PAUSED, WorkOrder::STATUS_REJECTED,
+        ], true) ? '工单当前暂停作业，请由生产管理恢复。' : $order->plannedStartBlocker();
     }
 
     public static function qualify(User $user, int $station, bool $critical): void

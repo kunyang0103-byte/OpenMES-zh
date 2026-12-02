@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Head, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { Badge, Button, Dropdown, Icon, Modal, ProgressBar, StatusPill, Tabs, TextField, useToast } from '@openmes/ui';
 import AppDataTable from '../../components/AppDataTable';
 import AppLayout from '../../layouts/AppLayout';
@@ -48,11 +48,14 @@ const SLOT_MAX = 40;
  * still packs by EAN, the EAN orders and scans.
  */
 export default function Station() {
-    const { auth, labelTemplates = [], currentShift = null, packingSteps: initialPackingSteps = [], scannerMode = 'hid' } = usePage().props;
+    const { auth, labelTemplates = [], currentShift = null, packingSteps: initialPackingSteps = [], scannerMode = 'hid', packingUnit = null } = usePage().props;
     // Staff get the shift and login line under the title; the operator shell
     // already names the line and the user in its header.
     const staff = (auth?.user?.roles ?? []).some((r) => r === 'Admin' || r === 'Supervisor');
     const toast = useToast();
+    const packingContext = packingUnit?.package;
+    const [packingLabel, setPackingLabel] = useState(null);
+    const refreshPackingUnit = useCallback(() => router.reload({ only: ['packingUnit'] }), []);
 
     const [items, setItems] = useState([]);
     const [palletOrders, setPalletOrders] = useState([]); // every packable order, for the pallet picker
@@ -247,12 +250,13 @@ export default function Station() {
         const data = await cartonCall(`/packaging/cartons/${box.id}/close`);
         if (data?.carton) {
             toast({ severity: 'success', title: data.message });
-            showLabel({ pdf: data.label_pdf, zpl: null, title: __('Carton label'), subtitle: data.carton.carton_no });
+            if (packingUnit) refreshPackingUnit();
+            else showLabel({ pdf: data.label_pdf, zpl: null, title: __('Carton label'), subtitle: data.carton.carton_no });
             setActiveCarton((current) => (current?.id === box.id ? null : current));
             loadCartons();
             onPalletClosedRef.current?.(data.pallet_closed);
         }
-    }, [activeCarton, cartonCall, loadCartons, showLabel, toast]);
+    }, [activeCarton, cartonCall, loadCartons, showLabel, toast, packingUnit, refreshPackingUnit]);
     const putCartonOnPallet = useCallback(async () => {
         const active = activePalletRef.current;
         if (!activeCarton || !active) return;
@@ -460,7 +464,7 @@ export default function Station() {
     const submitPsnLabel = useCallback(async (e) => {
         e?.preventDefault();
         const term = (weighing?.psn ?? psn).trim();
-        if (psnBusy) return;
+        if (psnBusy || packingContext?.state === 'sealed' || packingContext?.state === 'shipped') return;
         if (!term) { report('error', __('Scan the PSN or the serial number first.')); focusScan(); return; }
         if (weighing && weight.trim() === '') { weightRef.current?.focus(); return; }
         setPsnBusy(true);
@@ -471,13 +475,18 @@ export default function Station() {
                 // With the bench on "auto" and no box open, the server opens a carton
                 // for an order that packs into cartons; it may also swap the bench's
                 // box for one of the unit's own order instead of refusing the unit.
-                body: JSON.stringify({ psn: term, ...scanDestination(), auto_carton: scanTarget === 'auto', weight_g: weighing ? Number(weight.replace(',', '.')) : undefined }),
+                body: JSON.stringify({
+                    psn: term,
+                    ...(packingUnit ? { expected_unit: packingUnit.id } : scanDestination()),
+                    auto_carton: !!packingUnit || scanTarget === 'auto',
+                    weight_g: weighing ? Number(weight.replace(',', '.')) : undefined,
+                }),
             });
             const data = await res.json();
             // The unit field holds focus, so a wedge reader's EAN lands here instead
             // of in the page-level scan buffer (which ignores inputs). Neither a PSN
             // nor an SN: pack it as goods, as a field-less wedge scan would.
-            if (res.status === 404 && !weighing && scannerMode !== 'manual' && /^(\d{8}|\d{12,14})$/.test(term)) {
+            if (res.status === 404 && !packingUnit && !weighing && scannerMode !== 'manual' && /^(\d{8}|\d{12,14})$/.test(term)) {
                 setPsn('');
                 await handleScan(term);
                 focusScan();
@@ -504,8 +513,13 @@ export default function Station() {
                 }
                 // A unit labelled upstream only needs the confirmation; the print
                 // dialog shows when the label is still missing or the step prints one.
-                if (data.label_needed !== false) showLabel({ pdf: data.label_pdf, zpl: data.label_zpl, title: __('Unit label'), subtitle: unit.serial_no });
-                onPalletClosed(data.pallet_closed);
+                if (packingUnit) {
+                    setPackingLabel(data.label_pdf);
+                    refreshPackingUnit();
+                } else {
+                    if (data.label_needed !== false) showLabel({ pdf: data.label_pdf, zpl: data.label_zpl, title: __('Unit label'), subtitle: unit.serial_no });
+                    onPalletClosed(data.pallet_closed);
+                }
                 setPsn('');
                 if (activeCarton) loadCartonUnits(activeCarton);
                 loadCartons(); // picks up a carton the scan just opened for this bench
@@ -537,7 +551,7 @@ export default function Station() {
         } finally {
             setPsnBusy(false);
         }
-    }, [psn, psnBusy, weighing, weight, activeCarton, activePallet, scanTarget, cartons, openPallets, packingSteps, loadCartonUnits, loadCartons, fetchOpenPallets, loadPackingSteps, closeCarton, onPalletClosed, showLabel, openPicks, report, handleScan, scannerMode]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [psn, psnBusy, weighing, weight, activeCarton, activePallet, scanTarget, cartons, openPallets, packingSteps, loadCartonUnits, loadCartons, fetchOpenPallets, loadPackingSteps, closeCarton, onPalletClosed, showLabel, openPicks, report, handleScan, scannerMode, packingUnit, packingContext?.state, refreshPackingUnit]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const createPallet = useCallback(async () => {
         if (!palletWoId || palletBusy) return;
@@ -599,7 +613,8 @@ export default function Station() {
     }, [fetchOpenPallets, toast]);
 
     const closePallet = useCallback(async () => {
-        const pallet = activePalletRef.current;
+        const pallet = packingContext?.pallet_id
+            ? { id: packingContext.pallet_id, pallet_no: packingContext.pallet } : activePalletRef.current;
         if (!pallet || palletBusy) return;
         setPalletBusy(true);
         try {
@@ -609,7 +624,13 @@ export default function Station() {
                 setActivePallet(null);
                 setPalletWoId('');
                 fetchOpenPallets();
-                toast({ severity: 'success', title: data.message || __('Pallet :no closed', { no: pallet.pallet_no }) });
+                const message = data.message || __('Pallet :no closed', { no: pallet.pallet_no });
+                if (packingUnit) {
+                    report('success', message);
+                    refreshPackingUnit();
+                } else {
+                    toast({ severity: 'success', title: message });
+                }
             } else {
                 // Closed meanwhile at another station, or refused: say so and refresh the list.
                 toast({ severity: 'error', title: data.message || __('Could not close the pallet') });
@@ -620,7 +641,7 @@ export default function Station() {
         } finally {
             setPalletBusy(false);
         }
-    }, [palletBusy, fetchOpenPallets, setPalletWoId, toast]);
+    }, [palletBusy, fetchOpenPallets, setPalletWoId, toast, packingContext, packingUnit, report, refreshPackingUnit]);
 
     useEffect(() => {
         Promise.all([fetchItems(), fetchHistory(), fetchStats(), fetchOpenPallets()]);
@@ -637,7 +658,7 @@ export default function Station() {
     // A reader in `hid` mode types into the page; in `manual` mode the operator
     // types into the field on the EAN tab, so the global listener would only get
     // in the way. Settings → System decides which.
-    useScanBuffer(handleScan, { enabled: scannerMode !== 'manual' });
+    useScanBuffer(handleScan, { enabled: !packingUnit && scannerMode !== 'manual' });
 
     const submitManualCode = useCallback((e) => {
         e.preventDefault();
@@ -691,6 +712,9 @@ export default function Station() {
                         )}
                     </div>
                     <div className="flex-1" />
+                    {packingUnit ? <Link href={packingUnit.return_url} className="text-sm font-semibold text-om-accent">
+                        {packingContext.state === 'sealed' && !packingUnit.stocked ? '返回本台确认入库' : '返回本台流转卡'}
+                    </Link> :
                     <div className="flex flex-wrap items-center gap-x-[26px] gap-y-2">
                         <Kpi label={__('Packed (shift)')} value={stats.today_packed ?? '—'} />
                         <Kpi label={__('Total plan')} value={stats.plan ?? '—'} tone="text-om-muted" />
@@ -702,17 +726,42 @@ export default function Station() {
                             </div>
                             <ProgressBar value={realizacja} className="mt-[7px] h-[5px]" color={completionColor} />
                         </div>
-                    </div>
+                    </div>}
                 </div>
 
                 <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
                     {/* LEFT: the bench */}
                     <div className="flex shrink-0 flex-col gap-[18px] overflow-y-auto border-b border-om-line bg-om-card px-5 pt-4 pb-6 lg:w-[400px] lg:border-b-0 lg:border-r xl:w-[460px]">
-                        {/* The scan */}
+                        {packingUnit && (
+                            <section className="space-y-3" aria-label="本台包装">
+                                <div>
+                                    <p className="font-semibold font-mono">{packingUnit.serial}</p>
+                                    <p className="text-sm text-om-muted">{packingUnit.order_no}</p>
+                                </div>
+                                {packingContext.state === 'open' && (
+                                    <div className="space-y-2">
+                                        <p>{[packingContext.carton, packingContext.pallet].filter(Boolean).join(' · ')} 已装入整机。</p>
+                                        {packingContext.carton_open ? (
+                                            <Button type="button" loading={cartonBusy} onClick={() => closeCarton({id:packingContext.carton_id,carton_no:packingContext.carton})}>
+                                                封箱
+                                            </Button>
+                                        ) : (
+                                            <Button type="button" loading={palletBusy} onClick={closePallet}>封托</Button>
+                                        )}
+                                    </div>
+                                )}
+                                {packingContext.state === 'sealed' && (
+                                    <p role="status">{packingUnit.stocked
+                                        ? '包装记录已补齐，可发运。' : '已封好，请返回本台过账入库。'}</p>
+                                )}
+                                {packingLabel && <a href={packingLabel} target="_blank" rel="noreferrer" className="text-om-accent">打印整机标签</a>}
+                            </section>
+                        )}
+                        {(!packingUnit || packingContext.state === 'unassigned' || weighing) &&
                         <form className="flex flex-col gap-2.5" onSubmit={submitPsnLabel}>
                             <div className="flex items-baseline justify-between gap-3">
                                 <h2 className="m-0 text-[15px] font-semibold text-om-ink">{__('Pack a unit')}</h2>
-                                <span className="font-mono text-[11px] text-om-faint">{__(':ok packed · :err errors', { ok: tally.ok, err: tally.err })}</span>
+                                {!packingUnit && <span className="font-mono text-[11px] text-om-faint">{__(':ok packed · :err errors', { ok: tally.ok, err: tally.err })}</span>}
                             </div>
                             {weighing ? (
                                 <div className="flex flex-col gap-2 rounded-xl border-[1.5px] border-om-downtime bg-om-downtime-bg px-3.5 py-3">
@@ -755,7 +804,7 @@ export default function Station() {
                                     />
                                 </div>
                             )}
-                            <div className="flex flex-col gap-1.5">
+                            {!packingUnit && <div className="flex flex-col gap-1.5">
                                 <span id="om-pack-into" className={FIELD_LABEL}>{__('Pack into')}</span>
                                 <Dropdown
                                     aria-label={__('Pack into')}
@@ -765,13 +814,15 @@ export default function Station() {
                                     leftIcon={<TargetIcon kind={target.kind} />}
                                     className="w-full"
                                 />
-                            </div>
+                            </div>}
                             <BigButton type="submit" ready={weighing ? !!weight.trim() : !!psn.trim()} disabled={psnBusy}>
                                 {weighing ? __('Pack with this weight') : __('Pack unit')}
                             </BigButton>
                             <ResultSlot result={result} />
-                        </form>
+                        </form>}
+                        {packingUnit && packingContext.state !== 'unassigned' && <ResultSlot result={result} />}
 
+                        {!packingUnit && <>
                         {/* My carton */}
                         <section aria-labelledby="my-carton" className="flex flex-col gap-2.5 border-t border-om-line2 pt-4">
                             <div className="flex items-center gap-2.5">
@@ -948,9 +999,11 @@ export default function Station() {
                                 </BenchCard>
                             )}
                         </section>
+                        </>}
                     </div>
 
-                    {/* RIGHT: what the station works on */}
+                    {!packingUnit &&
+                    /* Other work stays on the general packing station. */
                     <section aria-label={__('Station work')} className="flex min-h-[420px] min-w-0 flex-1 flex-col overflow-hidden bg-om-card lg:min-h-0">
                         <Tabs tabs={tabs} value={tab} onChange={setTab} label={__('Station work')} panels className="shrink-0 px-4 pt-1.5" />
                         <div id={`${tab}-panel`} role="tabpanel" aria-labelledby={`${tab}-tab`} className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
@@ -1001,7 +1054,7 @@ export default function Station() {
                                 </div>
                             )}
                         </div>
-                    </section>
+                    </section>}
                 </div>
             </div>
 

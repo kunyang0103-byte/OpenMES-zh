@@ -14,6 +14,7 @@ use App\Models\TemplateStep;
 use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
 use App\Services\Material\LotPickingService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Traceability\BindingException;
@@ -325,6 +326,9 @@ class UnitPackingService
         [$unit] = DB::transaction(function () use ($unit, $operator, $carton, $pallet, $workstationId, $measured) {
             // Read again under lock: two benches, or a scan racing the box's close,
             // must not both see room in the same carton or an open pallet.
+            if ($unit->workOrder?->execution_release_id) {
+                Execution::order($unit->work_order_id, $operator);
+            }
             $unit = SerialUnit::whereKey($unit->id)->lockForUpdate()->firstOrFail();
             $carton = $carton ? UnitCarton::whereKey($carton->id)->lockForUpdate()->firstOrFail() : null;
             $pallet = $pallet ? Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail() : null;
@@ -339,6 +343,9 @@ class UnitPackingService
                     \App\Services\Execution\Execution::qualify($operator,$packStep['station'],$packStep['critical']);
                     \App\Services\Execution\Execution::require(! $workstationId || $workstationId === $packStep['station'], '请在该产品的包装工位操作。');
                     $workstationId = $packStep['station'];
+                    if (! $carton && ! $pallet && ! $unit->carton_id && ! $unit->pallet_id) {
+                        $pallet = $this->palletForScan($unit, $operator, $workstationId);
+                    }
                 }
             }
             if ($carton && ! $carton->isOpen()) {
@@ -366,6 +373,9 @@ class UnitPackingService
 
             $pallet ??= $carton?->pallet;
             // A closed or shipped pallet takes nothing more, not even through a box still on it.
+            if ($pallet && $packStep && $pallet->batch_id && $unit->batch_id && $pallet->batch_id !== $unit->batch_id) {
+                throw new BindingException('该托盘已关联其他生产批次，请使用本批次托盘。');
+            }
             if ($pallet && ! $pallet->isOpen()) {
                 throw new BindingException(__('Pallet :no is not open.', ['no' => $pallet->pallet_no]));
             }
@@ -426,6 +436,19 @@ class UnitPackingService
         });
 
         return $unit;
+    }
+
+    private function palletForScan(SerialUnit $unit, User $operator, int $station): Pallet
+    {
+        $candidate = Pallet::where('work_order_id', $unit->work_order_id)->where('status', PalletStatus::Open)
+            ->where(fn ($q) => $q->where('batch_id', $unit->batch_id)->orWhere(fn ($x) => $x->whereNull('batch_id')->where('qty', 0)))
+            ->where(fn ($q) => $q->where('active_by_id', $operator->id)->orWhere(fn ($x) => $x->whereNull('active_by_id')->where('qty', 0)));
+        $pallet = (clone $candidate)->where('active_by_id', $operator->id)->latest('id')->lockForUpdate()->first()
+            ?? $candidate->oldest('id')->lockForUpdate()->first()
+            ?? new Pallet(['tenant_id' => $unit->tenant_id, 'work_order_id' => $unit->work_order_id, 'status' => PalletStatus::Open, 'qty' => 0]);
+        $pallet->fill(['batch_id' => $unit->batch_id, 'active_by_id' => $operator->id, 'active_workstation_id' => $station, 'activated_at' => now()])->save();
+
+        return $pallet;
     }
 
     /**

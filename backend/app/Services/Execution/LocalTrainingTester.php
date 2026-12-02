@@ -13,12 +13,18 @@ class LocalTrainingTester
 {
     public static function enabledFor(SerialUnit $unit): bool
     {
+        $previewProduct = config('execution.preview_training_product');
+        $code = $unit->workOrder?->productType?->code;
+        if (filled($previewProduct) && $code === $previewProduct) {
+            return true;
+        }
+
         $product = config('execution.local_training_product');
         $host = parse_url((string) config('app.url'), PHP_URL_HOST);
 
         return filled($product) && in_array($host, ['localhost', '127.0.0.1', '[::1]'], true)
             && in_array(request()->ip(), ['127.0.0.1', '::1'], true)
-            && $unit->workOrder?->productType?->code === $product;
+            && $code === $product;
     }
 
     public function record(SerialUnit $unit, int $number, string $verdict, User $actor): void

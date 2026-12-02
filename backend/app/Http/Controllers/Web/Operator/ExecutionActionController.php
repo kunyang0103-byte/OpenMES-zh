@@ -20,6 +20,7 @@ use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
 use App\Services\WorkOrder\WorkOrderService;
+use App\Support\InspectionPermissions;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -44,7 +45,7 @@ class ExecutionActionController extends Controller
             'configure' => ['revision_id' => $id, 'rules' => 'required|array|min:1', 'rules.*.number' => $id, 'rules.*.timed' => 'required|boolean',
                 'rules.*.critical' => 'required|boolean', 'rules.*.test' => 'required|boolean', 'rules.*.ipqc_every' => 'required|integer|min:0|max:999999',
                 'rules.*.checks' => 'present|array', 'rules.*.checks.*' => 'string|max:200', 'fqc' => 'required|array|min:1', 'fqc.*' => 'string|max:200|distinct:strict'],
-            'approve-recipe' => ['revision_id' => $id],
+            'approve-recipe' => ['revision_id' => $id, 'recipe' => 'nullable|string|size:64'],
             'create-order' => ['order_no' => $text, 'sales_order' => 'nullable|string|max:80', 'revision_id' => $id, 'line_id' => $id, 'quantity' => 'required|integer|min:1|max:999999'],
             'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],
             'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
@@ -98,7 +99,7 @@ class ExecutionActionController extends Controller
                 switch ($action) {
                     case 'configure': $release->configure($revision, $d['rules'], $d['fqc'], $actor);
                         break;
-                    case 'approve-recipe': $release->approve($revision, $actor);
+                    case 'approve-recipe': $release->approve($revision, $actor, $d['recipe'] ?? null);
                         break;
                     case 'create-order':
                         Execution::authorize($actor, 'create work orders');
@@ -208,7 +209,7 @@ class ExecutionActionController extends Controller
             $name = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR
                 ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
             return redirect()->route($name,['workOrder'=>$performed->work_order_id,'unit'=>$performed->id,
-                'node'=>$request->string('traveler_node')->limit(70)->toString(),
+                'node'=>$action === 'finish' ? null : $request->string('traveler_node')->limit(70)->toString(),
                 'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
                 ->with('success','作业记录已保存。');
         }

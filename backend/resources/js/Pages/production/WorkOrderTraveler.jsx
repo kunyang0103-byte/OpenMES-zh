@@ -51,8 +51,10 @@ function Submit({
     node,
     tab = '工艺流程',
     children,
+    cautious = false,
 }) {
     const { unit } = usePage().props;
+    const [expanded, setExpanded] = useState(false);
     const form = useForm({
         ...Object.fromEntries(inputs.map((f) => [f.key, f.initial ?? ''])),
         checks: [],
@@ -71,11 +73,22 @@ function Submit({
         }));
         form.post('/operator/execution/' + action, {
             preserveScroll: true,
-            preserveState: 'errors',
+            preserveState: true,
+            onSuccess: () => {
+                form.reset();
+                setExpanded(false);
+            },
         });
     }
+    if (cautious && !expanded) {
+        return (
+            <button type="button" className="tr-button tr-secondary" onClick={() => setExpanded(true)}>
+                {title}
+            </button>
+        );
+    }
     return (
-        <form className="tr-action" onSubmit={send}>
+        <form className="tr-action" onSubmit={send} aria-busy={form.processing}>
             {children}
             {inputs.map((f) => (
                 <Input
@@ -134,9 +147,28 @@ function Submit({
                     {c}
                 </label>
             ))}
-            <button className="tr-button" type="submit" disabled={form.processing}>
-                {title}
-            </button>
+            <div className="flex flex-wrap gap-2">
+                <button
+                    className="tr-button"
+                    type="submit"
+                    disabled={form.processing || (checks.length > 0 && form.data.checks.length !== checks.length)}
+                >
+                    {form.processing ? '正在保存…' : cautious ? '确认' + title : title}
+                </button>
+                {cautious && (
+                    <button
+                        type="button"
+                        className="tr-button tr-secondary"
+                        disabled={form.processing}
+                        onClick={() => {
+                            setExpanded(false);
+                            form.reset();
+                        }}
+                    >
+                        取消
+                    </button>
+                )}
+            </div>
         </form>
     );
 }
@@ -267,6 +299,7 @@ function Detail({ step, feeder, node }) {
     const retesting = rework?.status === 'awaiting_retest' && openHolds.every((h) => h.kind === 'test');
     const active =
         unit &&
+        !p.orderBlocker &&
         !['shipped', 'scrapped'].includes(unit.serial_status) &&
         ((!openHolds.length && !rework && unit.serial_status !== 'blocked') || retesting);
     const acting = active && current?.number === step.number;
@@ -340,9 +373,26 @@ function Detail({ step, feeder, node }) {
     const signersReady = (meta.signers || []).every((s) =>
         relevant.some((t) => t.kind === 'signer' && t.task_key === s.key),
     );
-    const recentTest = tests.filter((t) => t.step_no === step.number && t.cycle === cycle).at(-1);
-    const timedReady = !step.timed || !!pass?.started_at;
-    const testReady = !step.test || recentTest?.verdict === 'pass';
+    const pendingFinish = acting ? p.progress.blockers : [];
+    const parts = acting ? p.progress.materials : [];
+    const missingParts = parts.filter((part) => part.installed < part.required);
+    const packAddress =
+        p.line &&
+        unit &&
+        '/operator/packaging?' +
+            new URLSearchParams({
+                line: p.line.id,
+                workstation: step.station,
+                work_order: order.id,
+                unit: unit.serial_unit_id,
+            });
+    const canPack =
+        fqcLast &&
+        active &&
+        unit.fqc_at &&
+        canOperate &&
+        permit(step.station, step.critical) &&
+        p.package?.state !== 'sealed';
     const checkList = [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
     return (
         <aside className="tr-panel tr-detail">
@@ -442,22 +492,31 @@ function Detail({ step, feeder, node }) {
             {acting && feedersReady && canOperate && permit(step.station, step.critical) && !fqcLast && (
                 <>
                     {step.timed && !pass?.started_at && <Submit {...common} action="start" title="登记工位开工" />}
-                    {plan.bom.some((m) => m.step === step.number) && (
+                    {missingParts.length > 0 && (
                         <Submit
                             node={node}
                             action="bind"
                             title="扫描并绑定部件"
-                            fixed={{ station_id: step.station }}
+                            fixed={{
+                                station_id: step.station,
+                                ...(missingParts.every((part) => part.required - part.installed === 1)
+                                    ? { quantity: 1 }
+                                    : {}),
+                            }}
                             inputs={[
                                 { key: 'lot', label: '物料批次或部件 SN' },
-                                {
-                                    key: 'quantity',
-                                    label: '数量',
-                                    type: 'number',
-                                    min: '0.001',
-                                    step: '0.001',
-                                    initial: '1',
-                                },
+                                ...(missingParts.every((part) => part.required - part.installed === 1)
+                                    ? []
+                                    : [
+                                          {
+                                              key: 'quantity',
+                                              label: '实装数量',
+                                              type: 'number',
+                                              min: '0.001',
+                                              step: '0.001',
+                                              initial: '1',
+                                          },
+                                      ]),
                             ]}
                         />
                     )}
@@ -465,6 +524,7 @@ function Detail({ step, feeder, node }) {
                         <Action
                             action="remove"
                             title="拆下部件"
+                            collapsible
                             fixed={{
                                 serial: unit.serial_no || unit.psn,
                                 station_id: step.station,
@@ -481,7 +541,7 @@ function Detail({ step, feeder, node }) {
                             ]}
                         />
                     )}
-                    {signersReady && timedReady && testReady && (
+                    {signersReady && pendingFinish.length === 0 && (
                         <Submit
                             {...common}
                             action="finish"
@@ -491,7 +551,13 @@ function Detail({ step, feeder, node }) {
                             feeders={meta.feeders || []}
                         />
                     )}
-                    {step.test && timedReady && !testReady && <p className="tr-note">等待该工位的合格测试记录。</p>}
+                    {pendingFinish.length > 0 && (
+                        <ul className="tr-note" aria-label="完工前还需处理">
+                            {pendingFinish.map((item) => (
+                                <li key={item}>{item}</li>
+                            ))}
+                        </ul>
+                    )}
                 </>
             )}
             {acting && fqcLast && (
@@ -508,37 +574,43 @@ function Detail({ step, feeder, node }) {
                     {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspection.station, true) && (
                         <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
                     )}
-                    {unit.fqc_at && canOperate && permit(step.station, step.critical) && (
-                        <>
-                            {!unit.packed_at && (
-                                <Link
-                                    className="tr-button tr-secondary"
-                                    href={
-                                        '/operator/packaging?line=' +
-                                        p.line.id +
-                                        '&workstation=' +
-                                        step.station +
-                                        '&work_order=' +
-                                        order.id
-                                    }
-                                >
-                                    打开包装工位
-                                </Link>
-                            )}
-                            {unit.packed_at && (
-                                <Submit
-                                    node={node}
-                                    action="store-product"
-                                    title="确认包装入库"
-                                    checks={checkList}
-                                    records={meta.fields || []}
-                                    feeders={meta.feeders || []}
-                                    inputs={[{ key: 'bin', label: '成品库位码' }]}
-                                />
-                            )}
-                        </>
-                    )}
+                    {unit.fqc_at &&
+                        !stock &&
+                        p.package?.state === 'sealed' &&
+                        canOperate &&
+                        permit(step.station, step.critical) && (
+                            <Submit
+                                node={node}
+                                action="store-product"
+                                title="确认包装入库"
+                                checks={checkList}
+                                records={meta.fields || []}
+                                feeders={meta.feeders || []}
+                                fixed={p.destination ? { bin: p.destination } : undefined}
+                                inputs={p.destination ? [] : [{ key: 'bin', label: '成品库位码' }]}
+                            >
+                                {p.destination && (
+                                    <p className="tr-note">
+                                        请把整机放到成品库位 <strong>{p.destination}</strong> 后确认。
+                                    </p>
+                                )}
+                            </Submit>
+                        )}
                 </>
+            )}
+            {canPack && (
+                <div className="tr-item">
+                    <p>
+                        {p.package?.state === 'open'
+                            ? '整机已装入容器，封箱或封托后可入库。'
+                            : stock
+                              ? '这台已有入库凭据，补装箱或托盘后即可发运。'
+                              : '请扫描整机 SN，系统会关联本工单的箱或托盘。'}
+                    </p>
+                    <Link className="tr-button tr-secondary" href={packAddress}>
+                        {stock ? '补登记箱或托盘' : p.package?.state === 'open' ? '继续封箱或封托' : '打开包装工位'}
+                    </Link>
+                </div>
             )}
             {active &&
                 !last.traveler?.pack_to_stock &&
@@ -573,7 +645,8 @@ function Detail({ step, feeder, node }) {
 }
 
 export default function WorkOrderTraveler() {
-    const p = usePage().props;
+    const page = usePage();
+    const p = page.props;
     const {
         order,
         plan,
@@ -590,22 +663,56 @@ export default function WorkOrderTraveler() {
         base,
         errors,
     } = p;
-    const search = new URLSearchParams(window.location.search);
+    const search = new URL(page.url, window.location.origin).searchParams;
     const tabs =
         unit && (p.canQuality || p.holds.length || p.reworks.length) ? [...recordTabs, '质量与返工'] : recordTabs;
     const defaultTab = search.get('tab') || p.firstTask?.tab;
-    const [tab, setTab] = useState(tabs.includes(defaultTab) ? defaultTab : tabs[0]);
-    const [showLaunch, setShowLaunch] = useState(!unit || search.has('launch'));
+    const tab = tabs.includes(defaultTab) ? defaultTab : tabs[0];
+    const showLaunch = search.has('launch') || (!unit && !search.has('hideLaunch'));
+    function updateView(changes) {
+        const params = new URL(page.url, window.location.origin).searchParams;
+        for (const [key, value] of Object.entries(changes)) {
+            if (value) params.set(key, value);
+            else params.delete(key);
+        }
+        const query = params.toString();
+        router.replace({ url: base + (query ? '?' + query : ''), preserveScroll: true, preserveState: true });
+    }
     const initial = plan.steps.find((s) => s.number === p.current?.number) || plan.steps[0];
     const nodes = plan.steps.flatMap((s) => [
         { step: s, feeder: null },
         ...(s.traveler?.feeders || []).map((f) => ({ step: s, feeder: f })),
     ]);
-    const [selected, setSelected] = useState(search.get('node') || p.firstTask?.node || recordKey(initial));
-    const active = nodes.find((n) => recordKey(n.step, n.feeder) === selected) || nodes[0];
+    const selected = search.get('node') || p.firstTask?.node || recordKey(initial);
+    const active = nodes.find((n) => recordKey(n.step, n.feeder) === selected);
+    const state =
+        unit?.serial_status === 'shipped'
+            ? '已发运'
+            : unit?.serial_status === 'scrapped'
+              ? '已报废'
+              : unit?.serial_status === 'blocked'
+                ? '已冻结 · 等待质量处理'
+                : stock && plan.steps.at(-1)?.traveler?.pack_to_stock && p.package?.state !== 'sealed'
+                  ? '已入库 · 待补封装'
+                  : stock
+                    ? '成品在库'
+                    : unit?.fqc_at && p.current?.traveler?.pack_to_stock
+                      ? p.package?.state === 'sealed'
+                          ? '待成品入库'
+                          : p.package?.state === 'open'
+                            ? '待封装'
+                            : '待包装'
+                      : unit
+                        ? p.current
+                            ? '生产中'
+                            : '待成品入库'
+                        : '待上线';
+    const stateTone =
+        unit?.serial_status === 'shipped' || (stock && p.package?.state === 'sealed') ? 'done' : 'current';
     const done = passes.filter((s) => s.finished_at && !s.invalidated_at).length;
     function selectNode(s, f) {
-        setSelected(recordKey(s, f));
+        const key = recordKey(s, f);
+        updateView({ node: selected === key ? 'closed' : key });
     }
     const completedFeeders = nodes.filter((n) => n.feeder && nodeStatus(n.step, n.feeder, p)[1] === 'done').length;
     const productionRows = [
@@ -704,7 +811,7 @@ export default function WorkOrderTraveler() {
             <div className="tr-bar">
                 <label>
                     整机
-                    {units.length > 0 ? (
+                    {units.length > 1 ? (
                         <select
                             aria-label="选择整机"
                             value={unit?.serial_unit_id ?? ''}
@@ -712,12 +819,12 @@ export default function WorkOrderTraveler() {
                         >
                             {units.map((u) => (
                                 <option value={u.id} key={u.id}>
-                                    {u.label} · {u.psn}
+                                    {u.label} {u.label !== u.psn && ' · ' + u.psn}
                                 </option>
                             ))}
                         </select>
                     ) : (
-                        <span> 尚未上线</span>
+                        <span> {unit?.serial_no || unit?.psn || '尚未上线'}</span>
                     )}
                 </label>
                 <span>
@@ -732,17 +839,20 @@ export default function WorkOrderTraveler() {
                         {completedFeeders} / {nodes.length - plan.steps.length}
                     </strong>
                 </span>
-                <span className={'tr-state ' + (stock ? 'done' : 'current')}>
-                    {stock ? '成品已入库' : p.current ? '生产中' : '待生产'}
-                </span>
+                <span className={'tr-state ' + stateTone}>{state}</span>
             </div>
             {p.desk.can_launch && (
                 <section className="tr-panel" aria-label="首站上线">
-                    {!showLaunch && (
-                        <button type="button" className="tr-button tr-secondary" onClick={() => setShowLaunch(true)}>
-                            再上线一台
-                        </button>
-                    )}
+                    <button
+                        type="button"
+                        className="tr-button tr-secondary"
+                        aria-expanded={showLaunch}
+                        onClick={() =>
+                            updateView({ launch: showLaunch ? null : '1', hideLaunch: showLaunch ? '1' : null })
+                        }
+                    >
+                        {showLaunch ? '收起上线信息' : unit ? '再上线一台' : '首站上线'}
+                    </button>
                     {showLaunch && (
                         <>
                             <h2>首站上线 · {p.desk.first.name}</h2>
@@ -793,11 +903,16 @@ export default function WorkOrderTraveler() {
             )}
             <nav aria-label="工单记录" className="tr-tabs">
                 {tabs.map((t) => (
-                    <button key={t} type="button" aria-pressed={tab === t} onClick={() => setTab(t)}>
+                    <button key={t} type="button" aria-pressed={tab === t} onClick={() => updateView({ tab: t })}>
                         {t}
                     </button>
                 ))}
             </nav>
+            {p.orderBlocker && (
+                <p className="tr-note" role="status">
+                    {p.orderBlocker}
+                </p>
+            )}
             {Object.values(errors || {}).length > 0 && (
                 <p role="alert" className="tr-error">
                     {Object.values(errors).join(' ')}
@@ -845,9 +960,8 @@ export default function WorkOrderTraveler() {
                         </section>
                         <section>
                             <h2>输出</h2>
-                            <span>合格成品 · {stock ? '本台已入库' : '本台待入库'}</span>
-                            <button onClick={() => setTab('生产记录')}>生产记录</button>
-                            <button onClick={() => setTab('检测记录')}>检测记录</button>
+                            <span>{state}</span>
+                            {unit && tests.length > 0 && <span>本台检测 {tests.length} 项</span>}
                         </section>
                     </div>
                     <div className="tr-columns">
@@ -914,17 +1028,19 @@ export default function WorkOrderTraveler() {
                                 );
                             })}
                         </section>
-                        <Detail
-                            key={
-                                recordKey(active.step, active.feeder) +
-                                '/' +
-                                (unit?.id || '') +
-                                '/' +
-                                (unit?.cycle || 0)
-                            }
-                            {...active}
-                            node={recordKey(active.step, active.feeder)}
-                        />
+                        {active && (
+                            <Detail
+                                key={
+                                    recordKey(active.step, active.feeder) +
+                                    '/' +
+                                    (unit?.id || '') +
+                                    '/' +
+                                    (unit?.cycle || 0)
+                                }
+                                {...active}
+                                node={recordKey(active.step, active.feeder)}
+                            />
+                        )}
                     </div>
                 </>
             )}
@@ -1057,6 +1173,7 @@ export default function WorkOrderTraveler() {
                         <Submit
                             action="reverse-product"
                             title="撤销未包装成品入库"
+                            cautious
                             tab="物料与入库"
                             inputs={[{ key: 'reason', label: '撤销原因' }]}
                         />

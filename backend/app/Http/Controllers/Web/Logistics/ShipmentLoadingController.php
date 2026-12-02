@@ -17,6 +17,7 @@ use App\Support\Integration\ShipmentPresenter;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 /**
@@ -48,10 +49,12 @@ class ShipmentLoadingController extends Controller
     {
         $this->authorize('view', $shipment);
 
+        $controlledShipment = DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists();
         return Inertia::render('logistics/Loading', [
+            'controlledShipment' => $controlledShipment,
             'shipment' => ShipmentPresenter::terminal($shipment->load(ShipmentPresenter::RELATIONS)),
             'statusLabels' => ShipmentStatus::labels(),
-            'canConfirmShort' => $request->user()->can('confirmShort', $shipment),
+            'canConfirmShort' => ! $controlledShipment && $request->user()->can('confirmShort', $shipment),
             'userNames' => User::query()->orderBy('id')->limit(2000)->pluck('name', 'id'),
         ]);
     }

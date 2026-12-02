@@ -1,4 +1,5 @@
 import { useForm } from '@inertiajs/react';
+import { useState } from 'react';
 import { Button } from '@openmes/ui';
 
 export const url = '/operator/execution';
@@ -17,19 +18,51 @@ export const reason = field('reason', '原因或处理记录', { type: 'textarea
 export const lot = field('lot', '物料批次码');
 export const reference = field('reference', '本次业务凭据号');
 
-export default function Action({ title, action, fixed = {}, fields = [], area, children, submit = title }) {
-    const form = useForm(Object.fromEntries(fields.map((f) => [f.key, f.initial ?? (f.type === 'checks' ? [] : '')])));
+export default function Action({
+    title,
+    action,
+    fixed = {},
+    fields = [],
+    area,
+    children,
+    submit = title,
+    collapsible = false,
+}) {
+    const [open, setOpen] = useState(false);
+    const implied = Object.fromEntries(
+        fields
+            .filter((f) => !f.optional && f.options?.length === 1 && f.type !== 'checks')
+            .map((f) => [f.key, f.options[0].value]),
+    );
+    const form = useForm(
+        Object.fromEntries(fields.map((f) => [f.key, implied[f.key] ?? f.initial ?? (f.type === 'checks' ? [] : '')])),
+    );
     function send(e) {
         e.preventDefault();
-        form.transform((values) => ({ ...values, ...fixed, area }));
+        form.transform((values) => ({ ...values, ...implied, ...fixed, area }));
         form.post(url + '/' + action, {
             preserveScroll: true,
-            preserveState: 'errors',
+            preserveState: true,
+            onSuccess: () => {
+                form.reset();
+                setOpen(false);
+            },
         });
     }
+    if (collapsible && !open) {
+        return (
+            <button
+                type="button"
+                className="text-sm font-semibold text-om-accent py-2 justify-self-start"
+                onClick={() => setOpen(true)}
+            >
+                {title}
+            </button>
+        );
+    }
     return (
-        <form onSubmit={send} className={panel}>
-            <h3 className="font-semibold">{title}</h3>
+        <form onSubmit={send} className={panel} aria-busy={form.processing}>
+            {title !== submit && <h3 className="font-semibold">{title}</h3>}
             {children}
             <div className="grid gap-3 sm:grid-cols-2">
                 {fields.map((f) =>
@@ -58,7 +91,9 @@ export default function Action({ title, action, fixed = {}, fields = [], area, c
                     ) : (
                         <label key={f.key} className="block">
                             <span className="mb-1 block text-sm font-medium">{f.label}</span>
-                            {f.options ? (
+                            {implied[f.key] ? (
+                                <span className="block py-2">{f.options[0].label}</span>
+                            ) : f.options ? (
                                 <select
                                     aria-label={f.label}
                                     className={input}
@@ -104,9 +139,30 @@ export default function Action({ title, action, fixed = {}, fields = [], area, c
                     ),
                 )}
             </div>
-            <Button type="submit" loading={form.processing}>
-                {submit}
-            </Button>
+            {form.errors.execution && (
+                <p role="alert" className="text-sm text-om-blocked">
+                    {form.errors.execution}
+                </p>
+            )}
+            <div className="flex gap-2">
+                <Button type="submit" loading={form.processing}>
+                    {collapsible && submit === title ? '确认' + submit : submit}
+                </Button>
+                {collapsible && (
+                    <Button
+                        type="button"
+                        variant="secondary"
+                        disabled={form.processing}
+                        onClick={() => {
+                            form.reset();
+                            form.clearErrors();
+                            setOpen(false);
+                        }}
+                    >
+                        取消
+                    </Button>
+                )}
+            </div>
         </form>
     );
 }

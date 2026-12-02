@@ -91,10 +91,13 @@ class OperatorWorkspace
             $area('materials', $receive ? '工单发料' : ($canSignMaterial ? '领料签收' : '超领审批'));
         }
         if ($quality || $disposition || $buyer || $receive || $engineering) {
-            $area('quality', $quality ? '过程质量' : ($disposition ? '异常处置' : '来料异常'));
+            $area('quality', $quality ? '质量处置' : ($disposition ? '异常处置' : '来料异常'));
         }
-        if ($ship || $receive) {
-            $area('shipping', $ship ? '销售发运' : '成品库存');
+        if ($ship) {
+            $area('shipping', '销售发运');
+        }
+        if ($receive) {
+            $area('inventory', '成品库存');
         }
         if ($plan || $engineering || $supervise || $quality) {
             $area('setup', $plan ? '生产计划' : ($engineering ? '工艺设置' : ($supervise ? '岗位授权' : '质量标准')));

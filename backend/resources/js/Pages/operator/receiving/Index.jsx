@@ -28,11 +28,13 @@ export default function Receiving() {
     const [chosen, setChosen] = useState('');
     const [lot, setLot] = useState(filter.lot_code ?? '');
     const materialInput = useRef(null);
+    const [looking, setLooking] = useState(false);
+    const available = purchaseLines.filter((row) => row.receivable && Number(row.remaining_qty) > 0);
+    const visibleLines = available.length ? available : purchaseLines;
 
     const matchKey = [filter.order_no, filter.material_code].join('|');
     const matched =
-        purchaseLines.find((row) => String(row.id) === chosen) ??
-        (purchaseLines.length === 1 ? purchaseLines[0] : null);
+        visibleLines.find((row) => String(row.id) === chosen) ?? (visibleLines.length === 1 ? visibleLines[0] : null);
 
     useEffect(() => {
         setChosen('');
@@ -46,6 +48,8 @@ export default function Receiving() {
             {
                 preserveState: true,
                 preserveScroll: true,
+                onStart: () => setLooking(true),
+                onFinish: () => setLooking(false),
             },
         );
     }
@@ -87,7 +91,9 @@ export default function Receiving() {
                         error={errors.material_code}
                         maxLength={100}
                     />
-                    <Button type="submit">{__('Find purchase lines')}</Button>
+                    <Button type="submit" loading={looking}>
+                        {__('Find purchase lines')}
+                    </Button>
                 </div>
             </form>
 
@@ -97,21 +103,25 @@ export default function Receiving() {
 
             {purchaseLines.length > 0 && (
                 <section className={panel}>
-                    <h2 className="text-lg font-semibold">{__('Select the matching purchase line')}</h2>
+                    <h2 className="text-lg font-semibold">
+                        {visibleLines.length > 1 ? __('Select the matching purchase line') : '已匹配采购行'}
+                    </h2>
                     <fieldset className="grid gap-2 sm:grid-cols-2">
                         <legend className="sr-only">{__('Purchase line')}</legend>
-                        {purchaseLines.map((row) => (
+                        {visibleLines.map((row) => (
                             <label
                                 key={row.id}
                                 className="cursor-pointer rounded-om-sm border border-om-line p-3 has-[:checked]:border-om-accent"
                             >
                                 <div className="flex items-center gap-2 font-semibold">
-                                    <input
-                                        type="radio"
-                                        name="purchase-line"
-                                        checked={matched?.id === row.id}
-                                        onChange={() => setChosen(String(row.id))}
-                                    />
+                                    {visibleLines.length > 1 && (
+                                        <input
+                                            type="radio"
+                                            name="purchase-line"
+                                            checked={matched?.id === row.id}
+                                            onChange={() => setChosen(String(row.id))}
+                                        />
+                                    )}
                                     {row.order_no} / {row.line_no}
                                 </div>
                                 <p className="mt-1 text-sm">
@@ -132,6 +142,19 @@ export default function Receiving() {
                             </label>
                         ))}
                     </fieldset>
+                    {available.length > 0 && available.length < purchaseLines.length && (
+                        <details>
+                            <summary className="text-sm text-om-muted cursor-pointer">查看已收齐或关闭的采购行</summary>
+                            {purchaseLines
+                                .filter((row) => !available.includes(row))
+                                .map((row) => (
+                                    <p key={row.id} className="ml-4 text-sm">
+                                        {row.order_no} / {row.line_no} · {row.project_no || row.material.name} ·{' '}
+                                        {row.close_reason || '无可执行收货量'}
+                                    </p>
+                                ))}
+                        </details>
+                    )}
 
                     {matched?.receivable && matched.remaining_qty > 0 && can.receive && (
                         <ReceiptForm key={matched.id} row={matched} />
@@ -160,7 +183,7 @@ export default function Receiving() {
                 {receipts.length === 0 && <p className="text-sm text-om-muted">{__('No receiving records found.')}</p>}
                 <ul className="divide-y divide-om-line">
                     {receipts.map((receipt) => (
-                        <ReceiptRow key={receipt.id} receipt={receipt} can={can} />
+                        <ReceiptRow key={receipt.id} receipt={receipt} can={can} scannedLot={filter.lot_code} />
                     ))}
                 </ul>
             </section>
@@ -175,7 +198,7 @@ function ReceiptForm({ row }) {
         material_code: row.material.code,
         delivery_no: '',
         delivery_line_no: '',
-        supplier_code: '',
+        supplier_code: row.supplier_code,
         delivery_date: '',
         material_revision: '',
         supplier_lot_ref: '',
@@ -200,11 +223,13 @@ function ReceiptForm({ row }) {
             <div className="grid gap-3 sm:grid-cols-4">
                 {field('delivery_no', 'Delivery note number', { required: true, maxLength: 80 })}
                 {field('delivery_line_no', 'Delivery row number', { required: true, maxLength: 40 })}
-                {field('supplier_code', 'Supplier code', { required: true, maxLength: 80 })}
-                {field('delivery_date', 'Delivery date', { type: 'date' })}
+                {form.errors.supplier_code && (
+                    <p role="alert" className="text-om-blocked">
+                        {form.errors.supplier_code}
+                    </p>
+                )}
                 {row.revision &&
                     field('material_revision', 'Scanned material revision', { required: true, maxLength: 80 })}
-                {field('supplier_lot_ref', 'Supplier lot ref', { maxLength: 100 })}
                 {field('received_qty', 'Quantity received', {
                     required: true,
                     type: 'number',
@@ -212,6 +237,13 @@ function ReceiptForm({ row }) {
                     step: '0.001',
                 })}
             </div>
+            <details open={form.errors.delivery_date || form.errors.supplier_lot_ref ? true : undefined}>
+                <summary className="cursor-pointer text-sm text-om-muted">补充送货日期或供应商批号</summary>
+                <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                    {field('delivery_date', 'Delivery date', { type: 'date' })}
+                    {field('supplier_lot_ref', 'Supplier lot ref', { maxLength: 100 })}
+                </div>
+            </details>
             {form.errors.purchase_line_id && (
                 <p role="alert" className="text-sm text-om-blocked">
                     {form.errors.purchase_line_id}
@@ -226,12 +258,22 @@ function ReceiptForm({ row }) {
 
 function CloseForm({ row }) {
     const form = useForm({ close_reason: '' });
+    const [open, setOpen] = useState(false);
+    if (!open)
+        return (
+            <Button type="button" variant="secondary" onClick={() => setOpen(true)}>
+                办理短收结单
+            </Button>
+        );
     return (
         <form
             className="border-t border-om-line pt-4 flex flex-wrap gap-3 items-end"
             onSubmit={(event) => {
                 event.preventDefault();
-                form.post(route + '/purchase-lines/' + row.id + '/close');
+                form.post(route + '/purchase-lines/' + row.id + '/close', {
+                    preserveScroll: true,
+                    onSuccess: () => setOpen(false),
+                });
             }}
         >
             <Field
@@ -245,11 +287,23 @@ function CloseForm({ row }) {
             <Button type="submit" variant="secondary" loading={form.processing}>
                 {__('Confirm short receipt closure')}
             </Button>
+            <Button
+                type="button"
+                variant="secondary"
+                disabled={form.processing}
+                onClick={() => {
+                    form.clearErrors();
+                    setOpen(false);
+                }}
+            >
+                取消
+            </Button>
         </form>
     );
 }
 
-function ReceiptRow({ receipt, can }) {
+function ReceiptRow({ receipt, can, scannedLot }) {
+    const verifiedLot = scannedLot && scannedLot === receipt.putaway_lot;
     const form = useForm({ lot_code: '', location_code: '' });
     const locationInput = useRef(null);
     const [serials, setSerials] = useState('');
@@ -306,24 +360,30 @@ function ReceiptRow({ receipt, can }) {
                     className="flex flex-wrap gap-3 items-end"
                     onSubmit={(event) => {
                         event.preventDefault();
-                        form.transform((v) => ({ ...v, serials: serials.split(/\s+/).filter(Boolean) }));
+                        form.transform((v) => ({
+                            ...v,
+                            lot_code: verifiedLot ? scannedLot : v.lot_code,
+                            serials: serials.split(/\s+/).filter(Boolean),
+                        }));
                         form.post(route + '/' + receipt.id + '/put-away', { preserveScroll: true });
                     }}
                 >
-                    <Field
-                        label="Receiving batch barcode"
-                        value={form.data.lot_code}
-                        required
-                        maxLength={100}
-                        error={form.errors.lot_code}
-                        onChange={(event) => form.setData('lot_code', event.target.value)}
-                        onKeyDown={(event) => {
-                            if (event.key === 'Enter') {
-                                event.preventDefault();
-                                locationInput.current?.focus();
-                            }
-                        }}
-                    />
+                    {!verifiedLot && (
+                        <Field
+                            label="Receiving batch barcode"
+                            value={form.data.lot_code}
+                            required
+                            maxLength={100}
+                            error={form.errors.lot_code}
+                            onChange={(event) => form.setData('lot_code', event.target.value)}
+                            onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    locationInput.current?.focus();
+                                }
+                            }}
+                        />
+                    )}
                     <Field
                         label="Storage location barcode"
                         inputRef={locationInput}

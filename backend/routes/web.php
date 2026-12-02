@@ -288,6 +288,7 @@ Route::middleware('auth')->group(function () {
         Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'record'])->whereNumber('inspection');
         Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'photo'])->whereNumber('inspection');
         Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
+        Route::get('/execution/dispatch-scan', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'dispatchScan'])->name('execution.dispatch-scan');
         Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {

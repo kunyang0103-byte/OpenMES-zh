@@ -38,7 +38,7 @@ export function FilteredEmpty({ onClear }) {
  * write that redirects back — and remounts the page — lands on the same order,
  * as does a reload or a shared link. `mobileOpen` is the drawer below xl.
  */
-export function useOrderSelection(orders) {
+export function useOrderSelection(orders, { autoSelect = true } = {}) {
     const [selectedId, setSelectedId] = useState(() => {
         const fromUrl = Number(readParam('wo'));
         return fromUrl || null;
@@ -48,10 +48,10 @@ export function useOrderSelection(orders) {
     // Nothing chosen yet: the first running order, else the first in the list.
     // A chosen order stays even when it leaves the list (finished, filtered out).
     useEffect(() => {
-        if (selectedId) return;
+        if (selectedId || !autoSelect) return;
         const first = orders.find((o) => o.status === 'IN_PROGRESS') ?? orders[0] ?? null;
         if (first) setSelectedId(first.id);
-    }, [orders, selectedId]);
+    }, [orders, selectedId, autoSelect]);
 
     const select = (id) => {
         setSelectedId(id);
@@ -59,7 +59,17 @@ export function useOrderSelection(orders) {
         setMobileOpen(true);
     };
 
-    return { selectedId, select, mobileOpen, closeMobile: () => setMobileOpen(false) };
+    function toggle(id) {
+        if (id !== selectedId) {
+            select(id);
+            return;
+        }
+        setSelectedId(null);
+        writeParams({ wo: null });
+        setMobileOpen(false);
+    }
+
+    return { selectedId, select, toggle, mobileOpen, closeMobile: () => setMobileOpen(false) };
 }
 
 /**

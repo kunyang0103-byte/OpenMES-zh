@@ -120,7 +120,8 @@ class UnitProductionService
         } else {
             Execution::eligible($unit, $card);
         }
-        $unit->workOrder->assertProductionAvailable();
+        $blocker = Execution::orderBlocker($unit->workOrder);
+        Execution::require($blocker === null, $blocker ?? '');
 
         return [$card, $plan, $step];
     }
@@ -159,27 +160,13 @@ class UnitProductionService
         $record = app(RouteRequirements::class)->validateCompletion($card,$step,$scanned,$values);
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
-        if ($step['timed']) {
-            Execution::require(DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])->whereNotNull('started_at')->exists(), '关键工位请先登记开工。');
-        }
         $required = $step['checks'];
         if ($step['sop']) {
             $required[] = '已阅读作业指导';
         }
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
-        foreach (collect($plan['bom'])->where('step', $number) as $m) {
-            $bound = $this->installedQuantity($unit, $plan, $m);
-            Execution::require(round((float) $bound, 3) === round($m['qty'], 3), '关键物料未按 BOM 数量绑定：'.$m['code']);
-        }
-        if ($step['test']) {
-            $test = DB::table('execution_tests')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])
-                ->orderByDesc('tested_at')->orderByDesc('id')->first();
-            Execution::require($test && $test->verdict === 'pass' && ! Execution::holds($card)->exists(), '缺少本台本工序的合格测试结果，或仍有冻结。');
-        }
-        if ($step['ipqc_every'] > 0 && (($card->ordinal - 1) % $step['ipqc_every']) === 0) {
-            $qc = DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])->latest('id')->first();
-            Execution::require($qc && $qc->passed, '该台必做巡检尚未合格。');
-        }
+        $blockers = $this->completionBlockers($unit, $card, $plan, $step);
+        Execution::require($blockers === [], $blockers[0] ?? '');
         $pass = $this->passRecord($card, $number, $actor);
         DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => now(), 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record'=>Execution::json($record)]);
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
@@ -189,6 +176,47 @@ class UnitProductionService
             $unit->update(['produced_at' => now()]);
         }
         $this->refreshProgress($unit->workOrder, $unit->batch);
+    }
+
+    public function materialProgress(SerialUnit $unit, array $plan, int $number): array
+    {
+        $components = $unit->components()->installed()->get(['material_id', 'batch_step_id', 'quantity']);
+        $stepId = $unit->batch->steps()->where('step_number', $number)->value('id');
+        $occurrences = array_count_values(array_column($plan['bom'], 'id'));
+        return collect($plan['bom'])->where('step', $number)->map(function ($item) use ($components, $stepId, $occurrences) {
+            $matches = $components->where('material_id', $item['id']);
+            if ($occurrences[$item['id']] > 1) {
+                $matches = $matches->where('batch_step_id', $stepId);
+            }
+            return ['code' => $item['code'], 'required' => round((float) $item['qty'], 3),
+                'installed' => round((float) $matches->sum('quantity'), 3)];
+        })->values()->all();
+    }
+
+    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step): array
+    {
+        $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
+        $blockers = [];
+        if ($step['timed'] && ! DB::table('execution_passes')->where($key)->whereNull('invalidated_at')->whereNotNull('started_at')->exists()) {
+            $blockers[] = '等待登记本工位开工。';
+        }
+        foreach ($this->materialProgress($unit, $plan, $step['number']) as $material) {
+            if ($material['required'] !== $material['installed']) {
+                $blockers[] = $material['code'].' 应装 '.$material['required'].'，已装 '.$material['installed'].'。';
+            }
+        }
+        if ($step['test']) {
+            $verdict = DB::table('execution_tests')->where($key)->orderByDesc('tested_at')->orderByDesc('id')->value('verdict');
+            $hold = Execution::holds($card)->where(fn ($q) => $q->where('kind', '!=', 'test')->orWhere('step_no', '<=', $step['number']))->exists();
+            if ($verdict !== 'pass' || $hold) {
+                $blockers[] = '等待本工位的合格测试结果。';
+            }
+        }
+        if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0 &&
+            ! DB::table('execution_ipqc')->where($key)->latest('id')->value('passed')) {
+            $blockers[] = '等待质量员完成本台必检巡检。';
+        }
+        return $blockers;
     }
 
     public function refreshProgress(WorkOrder $order, Batch $batch): void

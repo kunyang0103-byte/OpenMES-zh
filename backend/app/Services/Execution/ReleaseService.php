@@ -29,18 +29,35 @@ class ReleaseService
             if ($meta) { $rules[$index]['traveler'] = $meta; }
         }
         Execution::require($checks !== [] && count($checks) === count(array_unique($checks)), '请填写不重复的 FQC 必检项。');
-        DB::table('execution_recipes')->updateOrInsert(['product_revision_id' => $revision->id], [
-            'rules' => Execution::json($rules), 'fqc_checks' => Execution::json(array_values($checks)),
-            'configured_by' => $actor->id, 'quality_by' => null, 'updated_at' => now(),
-        ]);
+        DB::transaction(function () use ($revision, $rules, $checks, $actor) {
+            ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+            $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->lockForUpdate()->first();
+            if ($recipe && json_decode($recipe->rules, true) == $rules && json_decode($recipe->fqc_checks, true) === array_values($checks)) {
+                return;
+            }
+            DB::table('execution_recipes')->updateOrInsert(['product_revision_id' => $revision->id], [
+                'rules' => Execution::json($rules), 'fqc_checks' => Execution::json(array_values($checks)),
+                'configured_by' => $actor->id, 'quality_by' => null, 'updated_at' => now(),
+            ]);
+        });
     }
 
-    public function approve(ProductRevision $revision, User $actor): void
+    public static function approvalFingerprint(object $recipe): string
+    {
+        return hash('sha256', Execution::json([$recipe->rules, $recipe->fqc_checks, $recipe->configured_by]));
+    }
+
+    public function approve(ProductRevision $revision, User $actor, ?string $reviewedRecipe = null): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         Execution::require($revision->productType?->tenant_id === $actor->tenant_id, '产品不属于当前组织。');
-        DB::transaction(function () use ($revision, $actor) {
+        DB::transaction(function () use ($revision, $actor, $reviewedRecipe) {
             $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->lockForUpdate()->firstOrFail();
+            Execution::require(! $reviewedRecipe || hash_equals(self::approvalFingerprint($rule), $reviewedRecipe),
+                '工艺规则已更新，请重新打开审核。');
+            if ($rule->quality_by) {
+                return;
+            }
             Execution::require($rule->configured_by !== $actor->id, '工艺编制和质量确认须由不同人员操作。');
             DB::table('execution_recipes')->where('id', $rule->id)->update(['quality_by' => $actor->id, 'updated_at' => now()]);
         });

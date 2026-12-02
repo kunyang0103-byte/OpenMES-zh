@@ -77,7 +77,8 @@ class RouteRequirements
             Execution::require(in_array($repair->status, ['claimed', 'awaiting_retest'], true) && $number >= $repair->target_step
                 && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && empty($unit->extra_data['hold'])
                 && ! Execution::holds($card)->where('kind', '!=', 'test')->exists(), '返工尚未签收或仍有其他冻结。');
-            $unit->workOrder->assertProductionAvailable();
+            $blocker = Execution::orderBlocker($unit->workOrder);
+            Execution::require($blocker === null, $blocker ?? '');
         } else {
             Execution::eligible($unit, $card);
         }

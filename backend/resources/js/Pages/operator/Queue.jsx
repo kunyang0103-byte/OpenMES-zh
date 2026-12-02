@@ -548,7 +548,7 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
             tabIndex={0}
             aria-pressed={selected}
             onClick={() => onSelect(wo.id)}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(wo.id); } }}
+            onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelect(wo.id); } }}
             onDoubleClick={() => router.visit(`/operator/work-order/${wo.id}`)}
             data-testid={`queue-row-${wo.id}`}
             className={`grid grid-cols-[minmax(0,1fr)_minmax(0,0.9fr)_96px] md:grid-cols-[32px_minmax(0,1.5fr)_minmax(140px,1.2fr)_64px_96px] lg:grid-cols-[32px_minmax(180px,1.5fr)_minmax(120px,1fr)_minmax(160px,1.2fr)_72px_100px] gap-3 lg:gap-4 items-center px-[18px] py-3.5 border-t border-om-line2 first:border-t-0 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-om-accent/40 ${
@@ -598,7 +598,11 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
                 <ProgressBar value={pct} />
             </div>
             <span className={`hidden md:block font-mono text-[12.5px] text-right ${due.hot ? 'text-om-blocked font-semibold' : 'text-om-muted'}`}>{due.label}</span>
-            <button type="button" onClick={(e) => { e.stopPropagation(); onSelect(wo.id); }}
+            <button type="button" onClick={(e) => {
+                        e.stopPropagation();
+                        if (wo.execution_release_id) router.visit('/operator/work-order/' + wo.id + '/traveler');
+                        else onSelect(wo.id);
+                    }}
                     className={`text-center text-[13px] font-semibold rounded-[9px] py-2.5 cursor-pointer ${primary.cls}`}>
                 {primary.label}
             </button>
@@ -691,7 +695,7 @@ export default function Queue() {
     const visibleActive = activeWorkOrders.filter((wo) => visibleIds.has(wo.id));
     const visibleCompleted = completedWorkOrders.filter((wo) => visibleIds.has(wo.id));
 
-    const { selectedId, select, mobileOpen, closeMobile } = useOrderSelection(listSource);
+    const { selectedId, select, toggle, mobileOpen, closeMobile } = useOrderSelection(listSource, { autoSelect: !focused });
     const selected = listSource.find((wo) => wo.id === selectedId) ?? allOrders.find((wo) => wo.id === selectedId) ?? null;
 
     // Callers pass { woId, woNo } (cards, table) — the dialog wants the order.
@@ -911,7 +915,7 @@ export default function Queue() {
 
                 {/* ── List view (grouped by status) ── */}
                 {view === 'list' && (
-                    <QueueList orders={visible} selectedId={selectedId} onSelect={select}
+                    <QueueList orders={visible} selectedId={selectedId} onSelect={focused ? toggle : select}
                                lineStatuses={lineStatuses} cycleStatus={cycleStatus} onClearFilters={clearFilters} />
                 )}
 

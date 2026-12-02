@@ -12,9 +12,14 @@ class UnitWorklist
     public function forOrder(WorkOrder $order, User $actor): array
     {
         $plan = Execution::plan($order->execution_release_id);
+        $orderBlocker = Execution::orderBlocker($order);
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->leftJoin('unit_cartons as box', 'box.id', '=', 'u.carton_id')
+            ->leftJoin('pallets as direct', 'direct.id', '=', 'u.pallet_id')
+            ->leftJoin('pallets as stacked', 'stacked.id', '=', 'box.pallet_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
-            ->get(['c.id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.fqc_at', 'c.completed_at', 'u.serial_no', 'u.psn', 'u.packed_at', 'u.status']);
+            ->get(['c.id', 'c.ordinal', 'c.serial_unit_id', 'c.release_id', 'c.batch_id', 'c.cycle', 'c.fqc_at', 'c.completed_at',
+                'u.serial_no', 'u.psn', 'u.packed_at', 'u.status', 'box.status as box_state', 'direct.status as direct_state', 'stacked.status as stacked_state']);
         $ids = $cards->pluck('id');
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
@@ -47,7 +52,7 @@ class UnitWorklist
                 $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => $action, 'place' => $place, 'node' => $node, 'tab' => $tab,
                     'href' => $href.'&'.http_build_query(['node' => $node, 'tab' => $tab])];
             };
-            if (in_array($card->status, ['shipped', 'scrapped'], true)) {
+            if ($orderBlocker || in_array($card->status, ['shipped', 'scrapped'], true)) {
                 continue;
             }
             $rw = $repairs->get($card->id);
@@ -76,9 +81,15 @@ class UnitWorklist
                     $add('绑定成品 SN', $last['name'], 'm-'.$last['number']);
                 } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualified($inspection['station'], true)) {
                     $add('签署 FQC 放行', $inspection['name'], 'm-'.$last['number']);
-                } elseif ($card->fqc_at && ! $stored->has($card->id)
-                    && ($packing ? ($operator && $qualified($last['station'], $last['critical'])) : $warehouse)) {
-                    $add($packing && ! $card->packed_at ? '包装整机' : '确认入库', $last['name'], 'm-'.$last['number']);
+                } elseif ($card->fqc_at && $packing && $operator && $qualified($last['station'], $last['critical'])) {
+                    $palletState = $card->direct_state ?? $card->stacked_state;
+                    $sealed = $card->packed_at && ($card->box_state || $palletState)
+                        && $card->box_state !== 'open' && $palletState !== 'open';
+                    if (! $sealed || ! $stored->has($card->id)) {
+                        $add($sealed ? '确认包装入库' : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number']);
+                    }
+                } elseif ($card->fqc_at && ! $packing && ! $stored->has($card->id) && $warehouse) {
+                    $add('确认入库', $last['name'], 'm-'.$last['number']);
                 }
 
                 continue;
@@ -127,11 +138,11 @@ class UnitWorklist
             }
         }
         $first = $plan['steps'][0];
-        $open = in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true) && ! $order->plannedStartBlocker();
+        $open = in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true) && ! $orderBlocker;
         $remaining = max(0, (int) $order->planned_qty - $cards->count());
 
         return ['url' => $url, 'tasks' => $tasks, 'units' => $units, 'remaining' => $remaining, 'launched' => $cards->count(),
-            'can_launch' => $open && $remaining > 0 && $operator && $qualified($first['station'], $first['critical']),
+            'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $qualified($first['station'], $first['critical']),
             'materials_link' => $warehouse || $operator && $qualified($first['station'], false) || $quality || Execution::can($actor, Execution::ENGINEER),
             'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order,$plan) : [],
             'first' => $first, 'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,

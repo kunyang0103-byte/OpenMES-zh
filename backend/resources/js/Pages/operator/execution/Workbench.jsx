@@ -8,11 +8,14 @@ import MaterialReadyList from '../../../components/MaterialReadyList';
 import Action, { url, panel, input, field, choice, option, amount, reason, lot, reference } from './ActionForm';
 import RecipeEditor from './RecipeEditor';
 import Manifest from './Manifest';
+import FinishedStock from './FinishedStock';
+import MaterialSign from './MaterialSign';
 const sectionNames = {
     production: '逐台作业',
     materials: '领退料',
     quality: '质量与返工',
-    shipping: '上架与发运',
+    shipping: '销售发运',
+    inventory: '成品库存',
     trace: '产品追溯',
     setup: '计划与授权',
 };
@@ -28,7 +31,6 @@ export default function Workbench() {
         lines,
         qualifications,
         exceptions,
-        sales,
         shipments,
         errors,
     } = page;
@@ -46,24 +48,43 @@ export default function Workbench() {
     const sections = Object.entries(page.availableAreas);
     const listedOrders = orders.filter((o) => area !== 'materials' || !['DONE', 'CANCELLED'].includes(o.status));
     const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && engineer);
-    const showSerial = ['production', 'quality', 'shipping', 'trace'].includes(area);
+    const showSerial = ['production', 'quality', 'trace'].includes(area);
     const [scan, setScan] = useState(page.searched || '');
     const [traceTerm, setTraceTerm] = useState(page.traceTerm || '');
-    const [salesFilter, setSalesFilter] = useState(page.salesFilter || '');
     const [deliveryFilter, setDeliveryFilter] = useState(page.exceptionFilter || '');
     const [orderText, setOrderText] = useState(order?.order_no || '');
     const lookup = (params) => router.get(url, { area, ...params }, { preserveState: false });
-    const revs = revisions.map((r) => option(r.id, r.label + (r.approved ? ' · 已确认' : ' · 待质量确认')));
+    const revs = revisions.filter((r) => r.released && r.approved).map((r) => option(r.id, r.label));
+    const approvals = revisions.filter((r) => r.approval);
+    const pendingQualifications = qualifications.filter(
+        (q) =>
+            !q.approved_by &&
+            q.assigned_by !== page.auth.user.id &&
+            q.user_id !== page.auth.user.id &&
+            q.valid_until >= page.today,
+    );
+    const alternatives = revisions
+        .filter(
+            (r) => r.id !== order?.revision_id && r.product_id === order?.product_type_id && r.approved && r.released,
+        )
+        .map((r) => option(r.id, r.label));
     const lineOpts = lines.map((l) => option(l.id, l.name));
     const st = stations.map((s) => option(s.id, s.code + ' · ' + s.name));
     const selectedOrder = { order_id: order?.id };
     const station = choice('station_id', '当前工位', st);
-    const extraChoices = (order?.extra ?? []).map((r) =>
-        option(r.id, '#' + r.id + ' · ' + r.quantity + ' · ' + r.reason),
+    const roleId = page.auth.user.id;
+    const extraChoices = (side, other) =>
+        (order?.extra ?? [])
+            .filter((row) => !row[side] && row[other] !== roleId && row.requested_by !== roleId)
+            .map((row) => option(row.id, row.quantity + ' · ' + row.reason));
+    const engineeringExtra = extraChoices('engineering_by', 'quality_by');
+    const qualityExtra = extraChoices('quality_by', 'engineering_by');
+    const pendingTransfers = (order?.transfers ?? []).filter(
+        (row) => !row.signed_at && row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state),
     );
-    const transferChoices = (order?.transfers ?? []).map((t) =>
-        option(t.id, t.reference + ' · ' + t.lot_number + ' · ' + Number(t.quantity)),
-    );
+    const returns = (order?.transfers ?? [])
+        .filter((row) => row.returnable > 0)
+        .map((row) => option(row.id, row.lot_number + ' · 最多可退 ' + Number(row.returnable) + ' · ' + row.reference));
     const actions = (title, action, fixed, fields, other = {}) => (
         <Action
             key={action + '-' + (other.keySuffix || '')}
@@ -221,65 +242,86 @@ export default function Workbench() {
                         )}
                         {order &&
                             warehouse &&
-                            actions('仓库扫码发料', 'dispatch-material', selectedOrder, [lot, amount, reference])}
-                        {order &&
-                            operator &&
-                            actions('产线扫码签收', 'sign-material', selectedOrder, [
-                                choice('transfer_id', '发料记录', transferChoices),
-                                lot,
-                                amount,
-                            ])}
+                            !['DONE', 'CANCELLED'].includes(order.status) &&
+                            order.available_materials?.items.some((item) => item.available > 0) &&
+                            actions(
+                                '仓库扫码发料',
+                                'dispatch-material',
+                                { ...selectedOrder, reference: page.operations.issue },
+                                [lot, amount],
+                            )}
+                        {order && operator && pendingTransfers.length > 0 && (
+                            <MaterialSign pending={pendingTransfers} orderId={order.id} />
+                        )}
+                        {order && operator && !pendingTransfers.length && (
+                            <p className="text-sm text-om-muted">
+                                当前没有待签收的发料。仓库发料后，在这里扫描实收批次。
+                            </p>
+                        )}
                         {order &&
                             warehouse &&
-                            actions('登记退料', 'return-material', selectedOrder, [
-                                choice('transfer_id', '原发料记录', transferChoices),
-                                lot,
-                                amount,
-                                reference,
-                                reason,
-                            ])}
+                            returns.length > 0 &&
+                            actions(
+                                '登记退料',
+                                'return-material',
+                                { ...selectedOrder, reference: page.operations.return },
+                                [choice('transfer_id', '原发料记录', returns), lot, amount, reason],
+                                { collapsible: true },
+                            )}
                         {order &&
                             operator &&
-                            actions('申请超领', 'extra', selectedOrder, [
-                                choice(
-                                    'material_id',
-                                    'BOM 物料',
-                                    order.plan.bom.map((m) => option(m.id, m.code + ' · ' + (m.revision || ''))),
-                                ),
-                                field('material_revision', '超领物料版本', {
-                                    optional: true,
-                                }),
-                                amount,
-                                reason,
-                            ])}
+                            !['DONE', 'CANCELLED'].includes(order.status) &&
+                            actions(
+                                '申请超领',
+                                'extra',
+                                selectedOrder,
+                                [
+                                    choice('material_id', 'BOM 物料', [
+                                        ...new Map(
+                                            order.plan.bom.map((m) => [
+                                                m.id,
+                                                option(m.id, m.code + ' · ' + (m.revision || '')),
+                                            ]),
+                                        ).values(),
+                                    ]),
+                                    field('material_revision', '超领物料版本', { optional: true }),
+                                    amount,
+                                    reason,
+                                ],
+                                { collapsible: true },
+                            )}
                         {order &&
                             engineer &&
+                            engineeringExtra.length > 0 &&
                             actions(
                                 '工艺批准超领',
                                 'approve-extra',
                                 { ...selectedOrder, side: 'engineering' },
-                                [choice('request_id', '超领申请', extraChoices)],
-                                { keySuffix: 'eng' },
+                                [choice('request_id', '超领申请', engineeringExtra)],
+                                { keySuffix: 'engineer' },
                             )}
                         {order &&
                             quality &&
+                            qualityExtra.length > 0 &&
                             actions(
                                 '质量批准超领',
                                 'approve-extra',
                                 { ...selectedOrder, side: 'quality' },
-                                [choice('request_id', '超领申请', extraChoices)],
-                                { keySuffix: 'qc' },
+                                [choice('request_id', '超领申请', qualityExtra)],
+                                { keySuffix: 'quality' },
                             )}
                         {order?.transfers.length > 0 && (
-                            <div className={panel}>
-                                <h3 className="font-semibold">领退料记录</h3>
+                            <details className={panel}>
+                                <summary className="cursor-pointer font-semibold">
+                                    领退料记录 · {order.transfers.length} 笔
+                                </summary>
                                 {order.transfers.map((t) => (
                                     <p key={t.id}>
                                         {t.reference} · {t.lot_number} · 发 {Number(t.quantity)} / 退{' '}
                                         {Number(t.returned_qty)} · {t.signed_at ? '已签收' : '待签收'}
                                     </p>
                                 ))}
-                            </div>
+                            </details>
                         )}
                     </>
                 )}
@@ -392,47 +434,42 @@ export default function Workbench() {
                 )}
                 {area === 'shipping' && (
                     <>
-                        <div className={panel}>
-                            <h3 className="font-semibold">装托与装车</h3>
-                            <Link className="text-om-accent" href="/operator/packaging">
-                                打开包装工位
-                            </Link>
-                            {shipments.map((s) => (
-                                <p key={s.id}>
-                                    <Link className="text-om-accent" href={'/logistics/loading/' + s.id}>
-                                        {s.shipment_no} · {s.erp_reference}
-                                    </Link>
-                                </p>
-                            ))}
-                        </div>
-                        {allowed('execution.ship') && (
-                            <>
-                                <form
-                                    className={panel}
-                                    onSubmit={(e) => {
-                                        e.preventDefault();
-                                        lookup({
-                                            sales_order: salesFilter.trim(),
-                                        });
-                                    }}
-                                >
-                                    <label>
-                                        查找销售订单号
-                                        <input
-                                            className={input}
-                                            value={salesFilter}
-                                            onChange={(e) => setSalesFilter(e.target.value)}
-                                        />
-                                    </label>
-                                    <Button type="submit" variant="secondary">
-                                        查询销售行
-                                    </Button>
-                                </form>
-                                <Manifest key={page.salesFilter} selected={page.salesFilter} sales={sales} />
-                            </>
+                        {page.canDispatch ? (
+                            <Manifest shipmentNumber={page.shipmentNumber} />
+                        ) : (
+                            <p className={panel}>请联系主管为此账号分配发运产线，分配后即可扫码建单。</p>
+                        )}
+                        {shipments.some((s) => ['planned', 'loading'].includes(s.status)) && (
+                            <section className={panel + ' md:col-span-2'}>
+                                <h2 className="font-semibold">待装车</h2>
+                                {shipments
+                                    .filter((s) => ['planned', 'loading'].includes(s.status))
+                                    .map((s) => (
+                                        <p key={s.id}>
+                                            <Link className="text-om-accent" href={'/logistics/loading/' + s.id}>
+                                                {s.shipment_no} · {s.erp_reference}
+                                            </Link>
+                                        </p>
+                                    ))}
+                            </section>
+                        )}
+                        {shipments.some((s) => !['planned', 'loading'].includes(s.status)) && (
+                            <details className={panel + ' md:col-span-2'}>
+                                <summary className="cursor-pointer font-semibold">历史发运清单</summary>
+                                {shipments
+                                    .filter((s) => !['planned', 'loading'].includes(s.status))
+                                    .map((s) => (
+                                        <p key={s.id}>
+                                            <Link className="text-om-accent" href={'/logistics/loading/' + s.id}>
+                                                {s.shipment_no} · {s.erp_reference}
+                                            </Link>
+                                        </p>
+                                    ))}
+                            </details>
                         )}
                     </>
                 )}
+                {area === 'inventory' && <FinishedStock units={page.stockedUnits} traveler={traveler} />}
                 {area === 'trace' && (
                     <>
                         <form
@@ -485,6 +522,8 @@ export default function Workbench() {
                 {area === 'setup' && (
                     <>
                         {allowed('create work orders') &&
+                            revs.length > 0 &&
+                            lineOpts.length > 0 &&
                             actions('下达并接收工单', 'create-order', {}, [
                                 field('order_no', '新工单号'),
                                 field('sales_order', '关联销售单号', {
@@ -498,16 +537,50 @@ export default function Workbench() {
                                     step: 1,
                                 }),
                             ])}
-                        {quality && <SamplingRules options={page.samplingPlans} />}
+                        {allowed('create work orders') && (!revs.length || !lineOpts.length) && (
+                            <p className={panel}>下达前需要已确认的产品版本和启用的生产线。</p>
+                        )}
+                        {quality && page.samplingPlans.length > 0 && <SamplingRules options={page.samplingPlans} />}
                         {engineer && <RecipeEditor revisions={revisions} area={area} />}
                         {quality &&
-                            actions('质量确认工艺规则', 'approve-recipe', {}, [
-                                choice('revision_id', '产品版本', revs),
-                            ])}
+                            approvals.map((r) =>
+                                actions(
+                                    '质量确认工艺规则',
+                                    'approve-recipe',
+                                    { revision_id: r.id, recipe: r.approval },
+                                    [],
+                                    {
+                                        keySuffix: r.id,
+                                        children: (
+                                            <div>
+                                                <p className="font-medium">{r.label}</p>
+                                                <p>成品检验 {r.fqc.join('、')}</p>
+                                                <details>
+                                                    <summary className="cursor-pointer text-om-accent">
+                                                        核对工序规则
+                                                    </summary>
+                                                    {r.rules.map((rule) => (
+                                                        <p key={rule.number}>
+                                                            {r.steps.find((step) => step.number === rule.number)?.name}
+                                                            {rule.critical && ' · 关键工序'}
+                                                            {rule.test && ' · 设备测试'}
+                                                            {rule.timed && ' · 计时'}
+                                                            {rule.ipqc_every > 0 &&
+                                                                ' · 巡检间隔 ' + rule.ipqc_every + ' 台'}
+                                                            {!!rule.checks.length && ' · ' + rule.checks.join('、')}
+                                                        </p>
+                                                    ))}
+                                                </details>
+                                            </div>
+                                        ),
+                                    },
+                                ),
+                            )}
                         {engineer &&
-                            order &&
+                            order?.has_unlaunched &&
+                            alternatives.length > 0 &&
                             actions('变更尚未上线范围', 'change-revision', selectedOrder, [
-                                choice('revision_id', '新版本', revs),
+                                choice('revision_id', '新版本', alternatives),
                                 reason,
                             ])}
                         {allowed('execution.supervise') &&
@@ -521,25 +594,26 @@ export default function Workbench() {
                                 field('expiry', '有效期至', { type: 'date' }),
                             ])}
                         {(engineer || quality) &&
+                            pendingQualifications.length > 0 &&
                             actions('确认关键工位资质', 'certify', {}, [
                                 choice(
                                     'qualification_id',
                                     '待确认授权',
-                                    qualifications
-                                        .filter((q) => !q.approved_by)
-                                        .map((q) => option(q.id, q.username + ' · ' + q.name + ' · ' + q.valid_until)),
+                                    pendingQualifications.map((q) =>
+                                        option(q.id, q.username + ' · ' + q.name + ' · ' + q.valid_until),
+                                    ),
                                 ),
                             ])}
                         {qualifications.length > 0 && (
-                            <div className={panel}>
-                                <h3 className="font-semibold">岗位授权</h3>
+                            <details className={panel}>
+                                <summary className="cursor-pointer font-semibold">查看已有岗位授权</summary>
                                 {qualifications.map((q) => (
                                     <p key={q.id}>
                                         {q.username} · {q.name} · {q.valid_until} ·{' '}
                                         {q.approved_by ? '已核准' : '待核准'}
                                     </p>
                                 ))}
-                            </div>
+                            </details>
                         )}
                     </>
                 )}

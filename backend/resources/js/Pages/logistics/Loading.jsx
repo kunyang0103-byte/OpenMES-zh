@@ -33,7 +33,7 @@ async function errorMessage(res) {
  * sees every scan as it happens.
  */
 export default function Loading() {
-    const { shipment: initial, statusLabels = {}, canConfirmShort, userNames = {} } = usePage().props;
+    const { shipment: initial, statusLabels = {}, canConfirmShort, controlledShipment, userNames = {} } = usePage().props;
     const { shipment: live, items, scans, totals, applyScan, applyConfirmation } = useShipmentLive(initial.id, initial);
     const shipment = { ...initial, ...live };
     const active = shipment.status === 'planned' || shipment.status === 'loading';
@@ -149,7 +149,10 @@ export default function Loading() {
 
             <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
-                    <Link href="/logistics/loading" className="text-[13px] text-om-muted hover:text-om-ink">‹ {__('All open shipments')}</Link>
+                    <Link href={controlledShipment ? '/operator/execution?area=shipping' : '/logistics/loading'}
+                        className="text-[13px] text-om-muted hover:text-om-ink">
+                        ‹ {controlledShipment ? '销售发运' : __('All open shipments')}
+                    </Link>
                     <div className="flex items-center gap-3 mt-1">
                         <h1 className="text-[28px] font-semibold tracking-[-0.02em] text-om-ink font-mono" data-testid="shipment-no">{shipment.shipment_no}</h1>
                         <span data-testid="shipment-status"><ShipmentStatusPill status={shipment.status} labels={statusLabels} /></span>
@@ -158,7 +161,9 @@ export default function Loading() {
                         {[shipment.carrier, shipment.vehicle_no, shipment.destination].filter(Boolean).join(' · ') || '—'}
                     </p>
                 </div>
-                {active && (
+                {active && controlledShipment && totals.missing > 0 &&
+                    <p className="text-sm text-om-muted" aria-live="polite">还需扫描 {totals.missing} 个箱或托盘。</p>}
+                {active && (!controlledShipment || totals.missing === 0) && (
                     <Button size="lg" variant={totals.missing === 0 ? 'success' : 'primary'} onClick={onConfirmClick} loading={confirming} data-testid="confirm-loading">
                         {__('Confirm loading')}
                     </Button>

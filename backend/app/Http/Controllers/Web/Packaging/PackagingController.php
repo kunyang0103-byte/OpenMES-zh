@@ -17,6 +17,9 @@ use App\Models\TemplateStep;
 use App\Models\UnitCarton;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderEan;
+use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\RouteRequirements;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Packaging\UnitPackingService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -78,7 +81,21 @@ class PackagingController extends Controller
 
         $packingSteps = $this->packing()->openPackingSteps($selectedWorkstation['id'] ?? null);
 
-        return Inertia::render('packaging/Station', compact('scannerMode', 'labelTemplates', 'currentShift', 'line', 'selectedWorkstation', 'packingSteps'));
+        $packingUnit = null;
+        if ($request->integer('unit')) {
+            $unit = SerialUnit::findOrFail($request->integer('unit'));
+            $order = Execution::order((int) $unit->work_order_id, $request->user(), false);
+            $card = Execution::card($unit);
+            $step = RouteRequirements::packStep(Execution::plan($card->release_id));
+            abort_unless($step && Execution::can($request->user(), Execution::OPERATE), 403);
+            Execution::qualify($request->user(), $step['station'], $step['critical']);
+            $base = $request->user()->hasRole('Admin') ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
+            $packingUnit = ['id' => $unit->id, 'serial' => $unit->serial_no, 'order_no' => $order->order_no,
+                'package' => app(FinishedGoodsService::class)->packageStatus($unit),
+                'return_url' => route($base, ['workOrder' => $order, 'unit' => $unit->id, 'node' => 'm-'.$step['number']]),
+                'stocked' => DB::table('execution_stock_units')->where('card_id', $card->id)->exists()];
+        }
+        return Inertia::render('packaging/Station', compact('scannerMode', 'labelTemplates', 'currentShift', 'line', 'selectedWorkstation', 'packingSteps', 'packingUnit'));
     }
 
     public function adminOverview()
@@ -138,6 +155,10 @@ class PackagingController extends Controller
             return response()->json([
                 'message' => __('Work order not in a packable state (current: :status)', ['status' => $workOrder->status]),
             ], 422);
+        }
+
+        if ($workOrder->execution_release_id) {
+            return response()->json(['message' => '该工单按整机序列号包装，请扫描成品 SN。'], 422);
         }
 
         $planned = (int) $workOrder->planned_qty;
@@ -210,6 +231,10 @@ class PackagingController extends Controller
 
         if (! $unit) {
             return response()->json(['message' => __('Unknown process serial or serial number')], 404);
+        }
+
+        if ($request->integer('expected_unit') && $unit->id !== $request->integer('expected_unit')) {
+            return response()->json(['message' => '这张标签与正在办理的整机不符，请扫描本台成品 SN。'], 422);
         }
 
         // Packaging comes from the BOM: with lot tracking on, the carton's lot is
@@ -295,6 +320,13 @@ class PackagingController extends Controller
         // refused unit leaves no empty carton behind on the bench.
         try {
             [$unit, $carton] = DB::transaction(function () use ($request, $packing, $unit, $carton, $pallet, $auto, $alreadyPlaced, $config, $capacity, $measured) {
+                if ($unit->workOrder?->execution_release_id) {
+                    Execution::order($unit->work_order_id, $request->user());
+                    $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+                    if (! $carton && ! $pallet && ($unit->carton_id || $unit->pallet_id)) {
+                        return [$packing->packUnit($unit, $request->user(), workstationId: self::benchId($request)), null];
+                    }
+                }
                 // The bench had no box open (or only one for another order): when the
                 // order packs into cartons, the scan takes the operator's open carton of
                 // this order again, else opens one, so nobody has to remember "New
@@ -343,6 +375,9 @@ class PackagingController extends Controller
                 'packed_at' => $unit->packed_at?->format('H:i'),
             ],
             'already_packed' => $alreadyPacked,
+            'package' => $wo?->execution_release_id ? app(FinishedGoodsService::class)->packageStatus($unit) : null,
+            'packing_pallet' => $wo?->execution_release_id && $unit->pallet?->isOpen()
+                ? $this->palletPayload($unit->pallet->loadMissing('workOrder.line','batch','activeBy','activeWorkstation')) : null,
             // The box reached the packing step's size: the station closes it and prints its list.
             'carton_full' => (bool) ($capacity && $unit->carton?->isOpen() && $unit->carton->qty >= $capacity),
             'label_pdf' => route('packaging.labels.serial-unit.pdf', array_filter(['serialUnit' => $unit, 'template' => $template])),
@@ -426,22 +461,34 @@ class PackagingController extends Controller
         ], 201);
     }
 
-    public function closePallet(Pallet $pallet)
+    public function closePallet(Request $request, Pallet $pallet)
     {
-        // Only the request that actually closes it books the pallet's packaging:
-        // a double click or a second station must not close it twice.
-        $closed = Pallet::whereKey($pallet->id)->where('status', PalletStatus::Open->value)
-            ->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
-        if ($closed === 0) {
-            return response()->json(['message' => __('Pallet is not open')], 422);
-        }
-        $pallet->refresh();
-        $this->packing()->palletClosed($pallet);
+        return DB::transaction(function () use ($request, $pallet) {
+            $controlled = (bool) $pallet->workOrder?->execution_release_id;
+            if ($controlled) {
+                Execution::order($pallet->work_order_id, $request->user());
+                Execution::authorize($request->user(), Execution::OPERATE);
+            }
+            $pallet = Pallet::lockForUpdate()->findOrFail($pallet->id);
+            if ($pallet->status === PalletStatus::Closed && $controlled) {
+                return response()->json(['pallet' => $this->palletPayload($pallet), 'message' => __('Pallet :no closed', ['no' => $pallet->pallet_no])]);
+            }
+            if (! $pallet->isOpen()) {
+                return response()->json(['message' => __('Pallet is not open')], 422);
+            }
+            if ($controlled) {
+                Execution::require($pallet->units()->exists() || $pallet->cartons()->where('qty', '>', 0)->exists(), '托盘没有装入整机，无法封托。');
+                Execution::require(! $pallet->cartons()->where('status', UnitCarton::STATUS_OPEN)->exists(), '请先封好托盘上的箱。');
+            }
+            Pallet::whereKey($pallet->id)->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+            $pallet->refresh();
+            $this->packing()->palletClosed($pallet);
 
-        return response()->json([
-            'pallet' => $this->palletPayload($pallet->fresh(['workOrder.line', 'batch'])),
-            'message' => __('Pallet :no closed', ['no' => $pallet->pallet_no]),
-        ]);
+            return response()->json([
+                'pallet' => $this->palletPayload($pallet->loadMissing('workOrder.line', 'batch')),
+                'message' => __('Pallet :no closed', ['no' => $pallet->pallet_no]),
+            ]);
+        });
     }
 
     /**
@@ -632,8 +679,9 @@ class PackagingController extends Controller
             + SerialUnit::where('packed_at', '>=', $shiftStart)->count();
 
         // Orders on this station: the EAN-scanned ones and the serialised ones.
-        $eanOrders = WorkOrder::packable()->whereHas('eans');
-        $serialOrders = WorkOrder::packable()->whereDoesntHave('eans')->whereHas('serialUnits');
+        $eanOrders = WorkOrder::packable()->whereNull('execution_release_id')->whereHas('eans');
+        $serialOrders = WorkOrder::packable()->whereHas('serialUnits')
+            ->where(fn ($q) => $q->whereNotNull('execution_release_id')->orWhereDoesntHave('eans'));
 
         $plan = (clone $eanOrders)->sum('planned_qty') + (clone $serialOrders)->sum('planned_qty');
         $totalPacked = (clone $eanOrders)->sum('packed_qty')

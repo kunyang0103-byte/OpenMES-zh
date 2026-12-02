@@ -32,7 +32,7 @@ class FinishedGoodsService
             return StockDocument::findOrFail($exists->stock_document_id);
         }
         if ($packing) {
-            Execution::require((bool)$unit->packed_at, '请先在包装工位扫描整机并完成包装。');
+            $this->requireSealedPackage($unit);
             app(UnitProductionService::class)->finish($unit,$packing['number'],$packing['station'],$checks,$actor,$feeders,$records,true);
         }
         $stock = app(StockDocumentService::class);
@@ -78,7 +78,11 @@ class FinishedGoodsService
         foreach ($units as $card) {
             $unit = SerialUnit::lockForUpdate()->findOrFail($card->serial_unit_id);
             Execution::eligible($unit, $card);
-            app(UnitProductionService::class)->verifyFinalAssembly($unit, Execution::plan($card->release_id));
+            $plan = Execution::plan($card->release_id);
+            app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
+            if (RouteRequirements::packStep($plan)) {
+                $this->requireSealedPackage($unit);
+            }
             Execution::require($card->work_order_id === $order->id && $card->fqc_at && $card->completed_at && $unit->serial_no
                 && ReceivingLocation::whereKey($card->location_id)->where('warehouse_id', $document->warehouse_id)->exists(), 'FQC 放行或收货库位不符。');
         }
@@ -98,6 +102,31 @@ class FinishedGoodsService
         Execution::require($card->fqc_at && $unit->serial_no && ((! $next && $card->completed_at) || ($next['number'] ?? null) === $packing['number']), '包装前须完成外观检验、成品编号绑定和质量签放行。');
         app(UnitProductionService::class)->verifyFinalAssembly($unit,$plan);
         return $packing;
+    }
+
+    /** Keep legacy loose receipts visible and recoverable without creating new loose receipts. */
+    public function packageStatus(SerialUnit $unit): array
+    {
+        $unit->loadMissing('pallet', 'carton.pallet');
+        $carton = $unit->carton;
+        $pallet = $unit->pallet ?? $carton?->pallet;
+        $state = match (true) {
+            $unit->status === SerialUnit::STATUS_SHIPPED => 'shipped',
+            ! $unit->packed_at || (! $pallet && ! $carton) => 'unassigned',
+            $carton?->isOpen() || $pallet?->isOpen() => 'open',
+            default => 'sealed',
+        };
+        return ['state' => $state, 'pallet' => $pallet?->pallet_no, 'carton' => $carton?->carton_no,
+            'pallet_id' => $pallet?->id, 'carton_id' => $carton?->id, 'carton_open' => $carton?->isOpen() ?? false];
+    }
+
+    public function requireSealedPackage(SerialUnit $unit): array
+    {
+        $package = $this->packageStatus($unit);
+        Execution::require($package['state'] !== 'unassigned', '请先扫描整机装箱或装托。');
+        Execution::require($package['state'] === 'sealed', '请先封箱或封托，再确认成品入库或发运。');
+
+        return $package;
     }
 
     public function assertStored(SerialUnit $unit): void

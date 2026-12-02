@@ -52,7 +52,8 @@ export default function SerialQueuePanel({ desk, loading }) {
                     查看本工单领退料 ›
                 </Link>
             )}
-            {!desk.launched && !desk.can_launch && desk.remaining > 0 && (
+            {desk.blocker && <p className="text-sm text-om-muted">{desk.blocker}</p>}
+            {!desk.blocker && !desk.launched && !desk.can_launch && desk.remaining > 0 && (
                 <p className="text-sm text-om-muted">等待首站操作员上线。</p>
             )}
             {desk.units.length > 0 && !desk.tasks.length && (

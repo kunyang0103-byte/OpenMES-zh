@@ -342,7 +342,7 @@ function Header({
                         </Button>
                         {/* `Complete`, not `Done`: the verb, not the state the
                             status badge already shows. */}
-                        <Button variant="primary" onClick={promptComplete}>{__('Complete')}</Button>
+                        {!workOrder.execution_release_id && <Button variant="primary" onClick={promptComplete}>{__('Complete')}</Button>}
                     </>
                 )}
                 {!isTerminal && changeControl.can_raise_change && (
@@ -362,7 +362,7 @@ function Header({
                         {__('Resume')}
                     </Button>
                 )}
-                {isTerminal && (
+                {isTerminal && !(workOrder.execution_release_id && status === 'DONE') && (
                     <Button variant="primary" leftIcon={<Icon name="rotate-ccw" size={14} />} onClick={() => confirm({ title: __('Reopen this work order?') }, () => post('reopen'))}>
                         {__('Reopen')}
                     </Button>

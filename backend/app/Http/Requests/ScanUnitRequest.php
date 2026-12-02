@@ -22,6 +22,7 @@ class ScanUnitRequest extends FormRequest
     {
         return [
             'psn' => ['required', 'string', 'max:100'],
+            'expected_unit' => ['nullable', 'integer', 'min:1'],
             // Where the unit goes: the carton being filled and/or the pallet it lands on.
             'carton_id' => ['nullable', 'integer', 'exists:unit_cartons,id'],
             'pallet_id' => ['nullable', 'integer', 'exists:pallets,id'],

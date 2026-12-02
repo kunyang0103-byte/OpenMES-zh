@@ -3,10 +3,13 @@
 namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\UnitProductionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -32,6 +35,9 @@ class WorkOrderTravelerController extends Controller
         $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
         $stock = null;
+        $current = $card ? Execution::nextStep($card, $plan) : null;
+        $progress = ['materials' => [], 'blockers' => []];
+        $package = null;
         if ($card) {
             $passes = DB::table('execution_passes as p')->leftJoin('users as a', 'a.id', '=', 'p.started_by')
                 ->leftJoin('users as f', 'f.id', '=', 'p.finished_by')->where('p.card_id', $card->id)->orderBy('p.id')
@@ -63,6 +69,12 @@ class WorkOrderTravelerController extends Controller
             $holds = DB::table('execution_holds')->where('batch_id', $card->batch_id)->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))
                 ->orderBy('id')->get()->map(fn ($row) => $this->dates($row, ['created_at', 'cleared_at']));
             $unit = SerialUnit::findOrFail($card->serial_unit_id);
+            $package = app(FinishedGoodsService::class)->packageStatus($unit);
+            if ($current) {
+                $production = app(UnitProductionService::class);
+                $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number']),
+                    'blockers' => $production->completionBlockers($unit, $card, $plan, $current)];
+            }
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
             $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
                 ->leftJoin('batch_steps as bs', 'bs.id', '=', 'serial_unit_components.batch_step_id')
@@ -73,7 +85,7 @@ class WorkOrderTravelerController extends Controller
             $stock = $stored ? $this->dates($stored, ['posted_at']) : null;
             $card->fqc_person = $card->fqc_by ? User::whereKey($card->fqc_by)->value('name') : null;
             $card->fqc_checks = json_decode($card->fqc_results ?? '[]', true);
-            $card->pallet = $unit->pallet?->pallet_no;
+            $card->pallet = $package['pallet'];
             $this->dates($card, ['completed_at', 'fqc_at', 'packed_at']);
         }
         $materials = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
@@ -88,7 +100,12 @@ class WorkOrderTravelerController extends Controller
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';
 
         $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
+        $destinations = $card && $package['state'] === 'sealed' && ! $stock
+            ? ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->with('warehouse')->get()
+                ->filter(fn ($location) => $location->warehouse?->is_active && $location->warehouse->acceptsProducts()) : collect();
+
         return Inertia::render('production/WorkOrderTraveler', [
+            'destination' => $destinations->count() === 1 ? $destinations->first()->code : null,
             'desk' => $desk, 'firstTask' => $firstTask,
             'canQuality' => Execution::can($actor, Execution::QUALITY),
             'canReceive' => Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
@@ -102,7 +119,8 @@ class WorkOrderTravelerController extends Controller
                 'released_at' => Carbon::parse($release->created_at)->toIso8601String(),
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
-            'unit' => $card, 'current' => $card ? Execution::nextStep($card, $plan) : null, 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
+            'unit' => $card, 'current' => $current, 'progress' => $progress, 'package' => $package,
+            'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
             'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
             'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
             'canInspect' => $actor->can('viewAny', \App\Models\Inspection::class),

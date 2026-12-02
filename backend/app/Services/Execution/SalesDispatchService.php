@@ -8,9 +8,11 @@ use App\Models\Shipment;
 use App\Models\StockDocument;
 use App\Models\UnitCarton;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Services\Warehouse\StockDocumentService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class SalesDispatchService
 {
@@ -19,6 +21,7 @@ class SalesDispatchService
         Execution::authorize($actor, Execution::SHIP);
         $entries = [];
         $containers = [];
+        $containerUnits = [];
         $counts = [];
         $customer = null;
         $lines = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $salesOrder)
@@ -37,7 +40,10 @@ class SalesDispatchService
         foreach ($rows as $row) {
             $line = $lines->get($row['line']);
             Execution::require((bool) $line, 'ERP 快照中没有该销售单的有效行。');
-            $unit = Execution::unit($row['serial'], $actor);
+            $unit = Execution::lookup($row['serial'], $actor);
+            Execution::require($unit && $unit->serial_no === $row['serial'], '请扫描有效的成品 SN。');
+            $this->shippingOrder((int) $unit->work_order_id, $actor, true);
+            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
             app(FinishedGoodsService::class)->assertStored($unit);
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
@@ -49,22 +55,92 @@ class SalesDispatchService
             Execution::require(! isset($entries[$card->id]) && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '同一 SN 已列入发运计划。');
             $pallet = $unit->pallet ?? $unit->carton?->pallet;
             $carton = $unit->carton;
-            Execution::require((bool) ($pallet || $carton), '请先装托或装箱。');
-            $container = $pallet ? ['unit_type' => 'pallet', 'identifier' => $pallet->pallet_no] : ['unit_type' => 'carton', 'identifier' => $carton->carton_no];
-            $containers[$container['unit_type'].'/'.$container['identifier']] = $container;
-            $entries[$card->id] = ['sales_line_id' => $line->id, 'card_id' => $card->id];
+            $package = app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            $container = $this->container($package);
+            $key = $container['unit_type'].'/'.$container['identifier'];
+            if (! isset($containers[$key])) {
+                $containers[$key] = $container;
+                $containerUnits[$key] = $this->units($pallet, $carton)->pluck('id')->all();
+            }
+            $entries[$card->id] = ['sales_line_id' => $line->id, 'card_id' => $card->id, 'serial_unit_id' => $unit->id];
             $counts[$line->id] = ($counts[$line->id] ?? 0) + 1;
         }
-        foreach ($lines as $line) {
+        $expected = collect($containerUnits)->flatten()->unique()->sort()->values()->all();
+        $selected = collect(array_column($entries, 'serial_unit_id'))->sort()->values()->all();
+        Execution::require($expected === $selected, '请扫描实际发运的整箱或整托，清单须包含容器内的全部整机。');
+        foreach ($lines->whereIn('line_no', array_keys($counts)) as $line) {
             $reserved = DB::table('execution_dispatch_units')->where('sales_line_id', $line->id)->count();
             Execution::require($reserved + ($counts[$line->id] ?? 0) <= $line->quantity, '发运数量超过销售行可发数量。');
         }
         $shipment = app(ShipmentLoadingService::class)->create(['shipment_no' => $number, 'erp_reference' => $salesOrder, 'destination' => $customer], array_values($containers), $actor);
         foreach ($entries as $entry) {
-            DB::table('execution_dispatch_units')->insert([...$entry, 'shipment_id' => $shipment->id]);
+            DB::table('execution_dispatch_units')->insert(['sales_line_id' => $entry['sales_line_id'], 'card_id' => $entry['card_id'], 'shipment_id' => $shipment->id]);
         }
 
         return $shipment;
+    }
+
+    public function scanPackage(string $barcode, User $actor, ?string $salesOrder = null): array
+    {
+        Execution::authorize($actor, Execution::SHIP);
+        $barcode = trim($barcode);
+        $pallet = Pallet::where('tenant_id', $actor->tenant_id)->where('pallet_no', $barcode)->first();
+        $carton = $pallet ? null : UnitCarton::where('tenant_id', $actor->tenant_id)->where('carton_no', $barcode)->first();
+        if ($carton?->pallet) {
+            $pallet = $carton->pallet;
+        }
+        if (! $pallet && ! $carton) {
+            $unit = Execution::lookup($barcode, $actor);
+            Execution::require((bool) $unit, '未找到该条码。请扫描已封箱或封托的标签，也可扫描整机 SN。');
+            $this->shippingOrder((int) $unit->work_order_id, $actor);
+            app(FinishedGoodsService::class)->requireSealedPackage($unit);
+            $carton = $unit->carton;
+            $pallet = $unit->pallet ?? $carton?->pallet;
+        }
+        $units = $this->units($pallet, $carton)->where('tenant_id', $actor->tenant_id);
+        Execution::require($units->isNotEmpty() && $units->count() <= Shipment::MAX_ITEMS, '容器没有整机或超过单张发运清单的台数。');
+        $rows = [];
+        foreach ($units as $unit) {
+            $order = $this->shippingOrder((int) $unit->work_order_id, $actor);
+            Execution::require($order->execution_release_id && $unit->serial_no, '容器内存在没有成品 SN 的逐台整机或普通物料。');
+            $finished = app(FinishedGoodsService::class);
+            $package = $finished->requireSealedPackage($unit);
+            $finished->assertStored($unit);
+            $card = Execution::card($unit);
+            $plan = Execution::plan($card->release_id);
+            Execution::require(! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '该容器已列入发运清单，请从待装车清单继续。');
+            $matches = DB::table('execution_sales_lines as s')->where('s.tenant_key', $actor->tenant_id ?? 0)
+                ->where('s.active', true)->where('s.product_type_id', $order->product_type_id)->where('s.revision', $plan['revision'])
+                ->when($order->customer_order_no, fn ($q) => $q->where('s.order_no', $order->customer_order_no))
+                ->when($salesOrder, fn ($q) => $q->where('s.order_no', $salesOrder))
+                ->whereRaw('s.quantity > (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)')
+                ->orderBy('s.order_no')->orderBy('s.line_no')->get(['s.order_no', 's.line_no', 's.customer_code']);
+            Execution::require($matches->isNotEmpty(), '该整机没有产品、版本及余量均匹配的有效销售单行。');
+            $rows[] = ['serial' => $unit->serial_no, 'choices' => $matches];
+        }
+
+        $container = $this->container($package);
+        return [...$container, 'rows' => $rows];
+    }
+
+    public static function newShipmentNumber(): string
+    {
+        return 'MES-'.Str::ulid();
+    }
+
+    private function shippingOrder(int $id, User $actor, bool $lock = false): WorkOrder
+    {
+        $order = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->whereKey($id)
+            ->when($lock, fn ($q) => $q->lockForUpdate())->first();
+        Execution::require((bool) $order, '当前账号未分配该工单的产线，请联系主管开通发运范围。');
+
+        return $order;
+    }
+
+    private function container(array $package): array
+    {
+        return $package['pallet'] ? ['unit_type' => 'pallet', 'identifier' => $package['pallet']]
+            : ['unit_type' => 'carton', 'identifier' => $package['carton']];
     }
 
     private function units(?Pallet $pallet, ?UnitCarton $carton)
@@ -144,7 +220,7 @@ class SalesDispatchService
             && $rows->every(fn ($r) => (bool) $r->active), '实际装车 SN 必须与有效销售发运清单完全一致。');
         foreach ($rows->groupBy(fn ($r) => $r->work_order_id.':'.$r->warehouse_id) as $group) {
             $first = $group->first();
-            $order = Execution::order($first->work_order_id, $actor);
+            $order = $this->shippingOrder($first->work_order_id, $actor, true);
             $stock = app(StockDocumentService::class);
             $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_ISSUE, 'warehouse_id' => $first->warehouse_id, 'work_order_id' => $order->id,
                 'notes' => $shipment->shipment_no, 'lines' => [['product_type_id' => $order->product_type_id, 'quantity' => $group->count(), 'unit_of_measure' => 'pcs']]], $actor);
