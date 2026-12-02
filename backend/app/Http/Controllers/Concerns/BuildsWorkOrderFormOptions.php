@@ -23,9 +23,13 @@ trait BuildsWorkOrderFormOptions
      */
     protected function createFormOptions(CustomFieldService $customFields): array
     {
+        $products=ProductType::where('is_active',true)->orderBy('name')->get(['id','name']);
+        $managed=\Illuminate\Support\Facades\DB::table('execution_boms as b')->join('product_revisions as r','r.id','=','b.product_revision_id')
+            ->whereIn('r.product_type_id',$products->pluck('id'))->distinct()->pluck('r.product_type_id');
+        $products->each(fn($p)=>$p->setAttribute('unit_controlled',$managed->contains($p->id)));
         return [
             'lines' => Line::where('is_active', true)->orderBy('name')->get(['id', 'name']),
-            'productTypes' => ProductType::where('is_active', true)->orderBy('name')->get(['id', 'name']),
+            'productTypes' => $products,
             'bomTemplates' => $this->bomTemplateOptions(),
             'productRevisions' => $this->productRevisionOptions(),
             'customers' => Customer::active()->orderBy('name')->get(['id', 'name', 'tier']),

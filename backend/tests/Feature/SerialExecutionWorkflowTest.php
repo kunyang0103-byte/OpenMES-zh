@@ -145,6 +145,50 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'start', [...$p, 'number' => 2, 'station_id' => $this->stations[1]]);
     }
 
+    public function test_controlled_order_cannot_be_accepted_without_product_in_managed_only_site(): void
+    {
+        $order = WorkOrder::create(['order_no' => 'UNCONFIGURED', 'planned_qty' => 2, 'tenant_id' => $this->fixture['product']->tenant_id,
+            'status' => WorkOrder::STATUS_PENDING, 'product_type_id' => null, 'product_revision_id' => null]);
+        try {
+            $order->update(['status' => WorkOrder::STATUS_ACCEPTED]);
+            $this->fail('Missing configuration must block acceptance.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('product_type_id', $e->errors());
+        }
+        $this->assertSame(WorkOrder::STATUS_PENDING, $order->fresh()->status);
+    }
+
+    public function test_late_configuration_of_an_accepted_order_keeps_untouched_steps_and_locks_once(): void
+    {
+        $this->setupOrder();
+        $revision = $this->fixture['revisions']['A'];
+        $service = app(\App\Services\Execution\ReleaseService::class);
+        $order = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_PENDING,
+            'product_type_id' => $revision->product_type_id, 'product_revision_id' => $revision->id,
+            'line_id' => $this->fixture['line']->id, 'planned_qty' => 2, 'produced_qty' => 0,
+            'process_snapshot' => $revision->processTemplate->toSnapshot()]);
+        DB::table('work_orders')->where('id', $order->id)->update(['status' => WorkOrder::STATUS_ACCEPTED]);
+        $batch = app(\App\Services\WorkOrder\WorkOrderService::class)->createBatch($order->refresh(), 2);
+        $stepIds = $batch->steps()->orderBy('id')->pluck('id')->all();
+        $actor = $this->fixture['users']['pmc'];
+        $step = $batch->steps()->orderBy('id')->firstOrFail();
+        DB::table('batch_steps')->where('id', $step->id)->update(['started_at' => now()]);
+        try {
+            $service->reconcileAccepted($order, $actor, '补全历史草稿');
+            $this->fail('A previously started route must not be relocked.');
+        } catch (ValidationException $e) {
+            $this->assertNull($order->fresh()->execution_release_id);
+        }
+        DB::table('batch_steps')->where('id', $step->id)->update(['started_at' => null]);
+        $locked = $service->reconcileAccepted($order, $actor, '补全历史草稿');
+        $this->assertNotNull($locked->execution_release_id);
+        $again = $service->reconcileAccepted($order, $actor, '再次保存');
+        $this->assertSame($locked->execution_release_id, $again->execution_release_id);
+        $this->assertSame(1, DB::table('execution_releases')->where('work_order_id', $order->id)->count());
+        $this->assertSame($stepIds, $batch->steps()->orderBy('id')->pluck('id')->all());
+        $this->assertSame(0, $order->serialUnits()->count());
+    }
+
     public function test_four_units_through_receiving_rework_individual_release_and_sales_shipment(): void
     {
         $this->setupOrder();

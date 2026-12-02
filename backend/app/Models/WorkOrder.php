@@ -27,12 +27,16 @@ class WorkOrder extends Model
     protected static function booted(): void
     {
         static::saving(function (self $workOrder): void {
+            if ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_ACCEPTED && ! $workOrder->product_type_id
+                && \App\Services\Execution\ReleaseService::onlyManagedProducts($workOrder->tenant_id)) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['product_type_id' => '接单前请先选好产品型号、已发布版本和产线。']);
+            }
             if ($workOrder->isDirty('status') && in_array($workOrder->status,[self::STATUS_ACCEPTED,self::STATUS_IN_PROGRESS,self::STATUS_DONE],true)
                 && ! $workOrder->execution_release_id && (! $workOrder->exists || $workOrder->status !== self::STATUS_ACCEPTED)
                 && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
                 \App\Services\Execution\Execution::require(false,'受控工单需从待接单状态完成锁版，才能投入生产。');
             }
-            if ($workOrder->exists && $workOrder->execution_release_id && $workOrder->isDirty(['product_type_id','product_revision_id','line_id','process_snapshot','planned_qty'])) {
+            if ($workOrder->exists && $workOrder->getOriginal('execution_release_id') && $workOrder->isDirty(['product_type_id','product_revision_id','line_id','process_snapshot','planned_qty'])) {
                 \App\Services\Execution\Execution::require(false, '工单已锁版，请从逐台生产的工程变更入口修改未上线范围。');
             }
             if ($workOrder->exists && $workOrder->isDirty('status') && $workOrder->status === self::STATUS_ACCEPTED

@@ -52,6 +52,53 @@ class ReleaseService
             ->where('product_revisions.product_type_id', $productId)->exists();
     }
 
+    /** A legacy pending batch is reusable only while its route is still unexecuted and matches the approved template. */
+    public function reconcileAccepted(WorkOrder $order, ?User $actor, string $reason): WorkOrder
+    {
+        return DB::transaction(function () use ($order, $actor, $reason) {
+            $locked = WorkOrder::lockForUpdate()->findOrFail($order->id);
+            if ($locked->status !== WorkOrder::STATUS_ACCEPTED || $locked->execution_release_id || ! self::managedProduct($locked->product_type_id)) {
+                return $locked;
+            }
+            $revision = $locked->productRevision()->first();
+            Execution::require($locked->line_id && $revision?->product_type_id === $locked->product_type_id && $revision?->isReleased(),
+                '请补齐受控工单的生产线及已发布产品版本后保存。');
+            $workflow = app(WorkOrderService::class);
+            $snapshot = $workflow->rebuildProcessSnapshot($locked->product_type_id, [$revision->process_template_id], $revision->id);
+            Execution::require(! empty($snapshot['steps']), '所选版本没有可用的工艺路线。');
+            Execution::require((float) $locked->produced_qty === 0.0 && ! $locked->serialUnits()->exists()
+                && ! $locked->materialAllocations()->exists() && ! DB::table('stock_documents')->where('work_order_id', $locked->id)->where('status', 'posted')->exists(),
+                '该工单已有实际生产或库存记录，请由工艺核对已执行范围后办理变更。');
+            $expected = collect($snapshot['steps'])->keyBy('step_number');
+            foreach ($locked->batches()->lockForUpdate()->get() as $batch) {
+                $steps = $batch->steps()->lockForUpdate()->get();
+                Execution::require($batch->status === 'PENDING' && (float) $batch->produced_qty === 0.0 && $steps->count() === $expected->count(),
+                    '已有生产批次与所选版本或未开工状态不符，请由工艺核对。');
+                foreach ($steps as $step) {
+                    $row = $expected->get($step->step_number);
+                    $untouched = in_array($step->status, ['PENDING','READY'], true) || ($step->status === 'SKIPPED' && $step->variant_group && ! $step->skip_reason);
+                    Execution::require($row && $untouched && ! $step->started_at && ! $step->completed_at && ! $step->confirmed_at
+                        && (float) $step->passed_qty === 0.0 && (float) $step->scrap_qty === 0.0 && (float) $step->rework_held_qty === 0.0
+                        && $step->name === $row['name'] && (int)$step->workstation_id === (int)($row['workstation_id'] ?? 0)
+                        && $step->instruction === ($row['instruction'] ?? null) && (bool)$step->requires_confirmation === (bool)($row['requires_confirmation'] ?? false)
+                        && ($step->config ?? []) == ($row['config'] ?? []), '已有工序与发布版本不符或已经执行，请由工艺核对。');
+                }
+            }
+            $locked->process_snapshot = $snapshot;
+            $locked->execution_release_id = $this->release($locked, $revision, $actor, $reason);
+            $locked->save();
+            $workflow->syncBomSelection($locked, [$revision->process_template_id]);
+            return $locked;
+        });
+    }
+
+    public static function onlyManagedProducts(?int $tenant): bool
+    {
+        $active = \App\Models\ProductType::where('tenant_id',$tenant)->where('is_active',true);
+        $managed = DB::table('execution_boms as b')->join('product_revisions as r','r.id','=','b.product_revision_id')->select('r.product_type_id');
+        return (clone $active)->exists() && ! $active->whereNotIn('id',$managed)->exists();
+    }
+
     public function selectedTemplate(array $data): array
     {
         if (! self::managedProduct($data['product_type_id'] ?? null)) {

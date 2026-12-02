@@ -535,9 +535,20 @@ class WorkOrderManagementController extends Controller
         try {
             DB::transaction(function () use ($workOrder, $validated, $requested) {
                 $workOrder->setRawAttributes(WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
-                $workOrder->update($validated);
+                $deferAccept = ($validated['status'] ?? null) === WorkOrder::STATUS_ACCEPTED
+                    && ! $workOrder->execution_release_id && $workOrder->status !== WorkOrder::STATUS_ACCEPTED;
+                if ($deferAccept) {
+                    unset($validated['status']);
+                }
+                $workOrder->unsetRelation('productRevision')->update($validated);
                 if ($requested !== null) {
                     $this->workOrderService->updateBomSelection($workOrder, $requested);
+                }
+                if ($deferAccept) {
+                    $workOrder->refresh()->update(['status' => WorkOrder::STATUS_ACCEPTED]);
+                }
+                if ($workOrder->status === WorkOrder::STATUS_ACCEPTED && ! $workOrder->execution_release_id) {
+                    app(\App\Services\Execution\ReleaseService::class)->reconcileAccepted($workOrder, auth()->user(), '接单后补全工单配置');
                 }
             });
         } catch (\Illuminate\Validation\ValidationException $e) {

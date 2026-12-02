@@ -18,13 +18,20 @@ export const WO_FORM_INITIAL = {
 // `action` is what lets the supervisor tree render the same form: same fields,
 // posted to /supervisor/work-orders so the request stays in its own section.
 export default function WorkOrderForm({ action = '/admin/work-orders', lines = [], productTypes = [], customers = [], bomTemplates = [], productRevisions = [], customFields = [], cancelHref, onCancel, onSuccess, stay = false, initial = {} }) {
+    const onlyProduct = productTypes.length === 1 && productTypes[0].unit_controlled ? productTypes[0] : null;
+    const revisions = onlyProduct ? productRevisions.filter((r) => String(r.product_type_id) === String(onlyProduct.id)) : [];
+    const defaults = onlyProduct ? {
+        product_type_id: String(onlyProduct.id),
+        line_id: lines.length === 1 ? String(lines[0].id) : '',
+        product_revision_id: revisions.length === 1 ? String(revisions[0].id) : '',
+    } : {};
     return (
         <ResourceForm
             action={action}
             method="post"
             fields={woFields(lines, productTypes, { customers, bomTemplates, productRevisions })}
             customFields={customFields}
-            initial={{ ...WO_FORM_INITIAL, ...(stay ? { stay: 1 } : {}), ...initial }}
+            initial={{ ...WO_FORM_INITIAL, ...defaults, ...(stay ? { stay: 1 } : {}), ...initial }}
             submitLabel="Create"
             cancelHref={cancelHref}
             onCancel={onCancel}

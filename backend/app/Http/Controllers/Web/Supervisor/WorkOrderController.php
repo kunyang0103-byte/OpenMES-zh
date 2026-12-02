@@ -307,7 +307,11 @@ class WorkOrderController extends Controller
         $validated = $request->validated();
 
         \Illuminate\Support\Facades\DB::transaction(function () use ($workOrder, $validated) {
-            WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail()->update($validated);
+            $locked=WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
+            $locked->update($validated);
+            if ($locked->status===WorkOrder::STATUS_ACCEPTED && ! $locked->execution_release_id) {
+                app(\App\Services\Execution\ReleaseService::class)->reconcileAccepted($locked,auth()->user(),'接单后补全工单配置');
+            }
         });
 
         return redirect()->route('supervisor.work-orders.show', $workOrder)
