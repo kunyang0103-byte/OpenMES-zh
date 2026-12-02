@@ -76,7 +76,7 @@ export default function ScheduleIndex() {
 
     return (
         <>
-            <Head title="Production Schedule" />
+            <Head title={__("Production Schedule")} />
             <div>
                 {/* Header */}
                 <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
@@ -178,7 +178,7 @@ export default function ScheduleIndex() {
                                     <div>
                                         <h2 className="flex items-center gap-2 text-base font-bold text-om-muted mb-2">
                                             <span className="w-2 h-2 rounded-full bg-om-faintest"></span>
-                                            No Line Assigned
+                                            {__("No Line Assigned")}
                                         </h2>
                                         <OrderTable orders={ordersByLine['__none__']} />
                                     </div>

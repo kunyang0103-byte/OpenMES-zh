@@ -1,18 +1,18 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ str_replace('_', '-', app()->getLocale()) }}">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">
-    <title>Admin Account - Install OpenMES</title>
+    <title>{{ __('Admin Account - Install OpenMES') }}</title>
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
 <body class="bg-gradient-to-br from-blue-50 to-indigo-100 min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-2xl">
         <div class="text-center mb-8">
             <img src="/logo_open_mes.png" alt="OpenMES" class="h-16 md:h-20 mx-auto mb-2">
-            <h1 class="text-2xl font-bold text-gray-800">Installation Wizard</h1>
-            <p class="text-gray-600 mt-2">Step 3 of 3: Create Admin Account</p>
+            <h1 class="text-2xl font-bold text-gray-800">{{ __('Installation Wizard') }}</h1>
+            <p class="text-gray-600 mt-2">{{ __('Step 3 of 3: Create Admin Account') }}</p>
         </div>
 
         <!-- Progress Indicator -->
@@ -20,17 +20,17 @@
             <div class="flex items-center justify-center space-x-2">
                 <div class="flex items-center">
                     <a href="{{ route('install.environment') }}" class="w-8 h-8 bg-green-600 text-white rounded-full flex items-center justify-center font-bold hover:bg-green-700 transition" title="Edit basic configuration">✓</a>
-                    <a href="{{ route('install.environment') }}" class="ml-2 text-sm font-medium text-green-700 hover:text-green-800">Basic</a>
+                    <a href="{{ route('install.environment') }}" class="ml-2 text-sm font-medium text-green-700 hover:text-green-800">{{ __('Basic') }}</a>
                 </div>
                 <div class="w-8 h-1 bg-green-600"></div>
                 <div class="flex items-center">
                     <a href="{{ route('install.database') }}" class="w-8 h-8 bg-green-600 text-white rounded-full flex items-center justify-center font-bold hover:bg-green-700 transition" title="Edit database configuration">✓</a>
-                    <a href="{{ route('install.database') }}" class="ml-2 text-sm font-medium text-green-700 hover:text-green-800">Database</a>
+                    <a href="{{ route('install.database') }}" class="ml-2 text-sm font-medium text-green-700 hover:text-green-800">{{ __('Database') }}</a>
                 </div>
                 <div class="w-8 h-1 bg-green-600"></div>
                 <div class="flex items-center">
                     <div class="w-8 h-8 bg-blue-600 text-white rounded-full flex items-center justify-center font-bold">3</div>
-                    <span class="ml-2 text-sm font-medium text-gray-800">Admin</span>
+                    <span class="ml-2 text-sm font-medium text-gray-800">{{ __('Admin') }}</span>
                 </div>
             </div>
         </div>
@@ -40,7 +40,7 @@
                 ✓ Database configured successfully!
             </div>
 
-            <h2 class="text-2xl font-bold text-gray-800 mb-6">Create Administrator Account</h2>
+            <h2 class="text-2xl font-bold text-gray-800 mb-6">{{ __('Create Administrator Account') }}</h2>
 
             @if($errors->any())
                 <div class="mb-6 p-4 bg-red-100 border border-red-400 text-red-700 rounded-lg">
@@ -61,10 +61,10 @@
                 @csrf
 
                 @unless($preset ?? false)
-                <h3 class="text-lg font-semibold text-gray-800 mb-4">Site Information</h3>
+                <h3 class="text-lg font-semibold text-gray-800 mb-4">{{ __('Site Information') }}</h3>
 
                 <div class="mb-4">
-                    <label for="site_name" class="form-label">Site Name</label>
+                    <label for="site_name" class="form-label">{{ __('Site Name') }}</label>
                     <input
                         type="text"
                         id="site_name"
@@ -73,11 +73,11 @@
                         class="form-input w-full"
                         required
                     >
-                    <p class="text-sm text-gray-500 mt-1">The name of your manufacturing site</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('The name of your manufacturing site') }}</p>
                 </div>
 
                 <div class="mb-6">
-                    <label for="site_url" class="form-label">Site URL</label>
+                    <label for="site_url" class="form-label">{{ __('Site URL') }}</label>
                     <input
                         type="url"
                         id="site_url"
@@ -86,14 +86,14 @@
                         class="form-input w-full"
                         required
                     >
-                    <p class="text-sm text-gray-500 mt-1">The URL where the application will be accessed</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('The URL where the application will be accessed') }}</p>
                 </div>
                 @endunless
 
-                <h3 class="text-lg font-semibold text-gray-800 mb-4 mt-8">Administrator Account</h3>
+                <h3 class="text-lg font-semibold text-gray-800 mb-4 mt-8">{{ __('Administrator Account') }}</h3>
 
                 <div class="mb-4">
-                    <label for="admin_username" class="form-label">Username</label>
+                    <label for="admin_username" class="form-label">{{ __('Username') }}</label>
                     <input
                         type="text"
                         id="admin_username"
@@ -102,11 +102,11 @@
                         class="form-input w-full"
                         required
                     >
-                    <p class="text-sm text-gray-500 mt-1">Your admin login username</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('Your admin login username') }}</p>
                 </div>
 
                 <div class="mb-4">
-                    <label for="admin_email" class="form-label">Email Address</label>
+                    <label for="admin_email" class="form-label">{{ __('Email Address') }}</label>
                     <input
                         type="email"
                         id="admin_email"
@@ -118,7 +118,7 @@
                 </div>
 
                 <div class="mb-4">
-                    <label for="admin_password" class="form-label">Password</label>
+                    <label for="admin_password" class="form-label">{{ __('Password') }}</label>
                     <div class="relative">
                         <input
                             :type="showPassword ? 'text' : 'password'"
@@ -143,11 +143,11 @@
                             </svg>
                         </button>
                     </div>
-                    <p class="text-sm text-gray-500 mt-1">Minimum 8 characters</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('Minimum 8 characters') }}</p>
                 </div>
 
                 <div class="mb-6">
-                    <label for="admin_password_confirmation" class="form-label">Confirm Password</label>
+                    <label for="admin_password_confirmation" class="form-label">{{ __('Confirm Password') }}</label>
                     <div class="relative">
                         <input
                             :type="showPasswordConfirmation ? 'text' : 'password'"
@@ -173,15 +173,15 @@
                         </button>
                     </div>
                     <p class="text-sm mt-1" :class="password && passwordConfirmation && password === passwordConfirmation ? 'text-green-600' : 'text-gray-500'">
-                        <span x-show="!passwordConfirmation">Re-enter your password</span>
-                        <span x-show="passwordConfirmation && password !== passwordConfirmation" class="text-red-600">Passwords do not match</span>
-                        <span x-show="password && passwordConfirmation && password === passwordConfirmation">✓ Passwords match</span>
+                        <span x-show="!passwordConfirmation">{{ __('Re-enter your password') }}</span>
+                        <span x-show="passwordConfirmation && password !== passwordConfirmation" class="text-red-600">{{ __('Passwords do not match') }}</span>
+                        <span x-show="password && passwordConfirmation && password === passwordConfirmation">{{ __('✓ Passwords match') }}</span>
                     </p>
                 </div>
 
                 <div class="bg-blue-50 border border-blue-200 rounded-lg p-4 mb-6">
                     <p class="text-blue-800 text-sm">
-                        <strong>Important:</strong> Save these credentials securely! You will need them to access the system.
+                        <strong>{{ __('Important:') }}</strong> Save these credentials securely! You will need them to access the system.
                     </p>
                 </div>
 
@@ -210,8 +210,8 @@
                             class="mt-1"
                         >
                         <span class="text-sm text-gray-700">
-                            <strong class="text-gray-900">Send anonymous usage reports</strong><br>
-                            OpenMES sends information <strong>about the software</strong> — versions, which
+                            <strong class="text-gray-900">{{ __('Send anonymous usage reports') }}</strong><br>
+                            OpenMES sends information <strong>{{ __('about the software') }}</strong> — versions, which
                             features are switched on, rough size bands, and where errors occur (class, file
                             and line). It never sends anything you entered into OpenMES: no material or
                             product codes, no lot numbers, no order data, no recipes, no personal data, and

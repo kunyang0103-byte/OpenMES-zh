@@ -7,7 +7,7 @@
     html, body {
         margin: 0;
         padding: 0;
-        font-family: DejaVu Sans, sans-serif;
+        font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif;
         font-size: 9pt;
         color: #000;
     }

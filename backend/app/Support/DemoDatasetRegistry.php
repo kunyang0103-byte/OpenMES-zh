@@ -7,6 +7,7 @@ use Database\Seeders\MachineShopDemoSeeder;
 use Database\Seeders\PanelFurnitureDemoSeeder;
 use Database\Seeders\PrintShopDemoSeeder;
 use Database\Seeders\ShiftMonitorDemoSeeder;
+use Illuminate\Support\Facades\Artisan;
 
 /**
  * The example companies an admin can load from Settings → Data.
@@ -101,6 +102,23 @@ class DemoDatasetRegistry
     public static function seedersFor(string $key): array
     {
         return self::all()[$key]['seeders'] ?? [];
+    }
+
+    public static function seed(string $key): void
+    {
+        $load = static function () use ($key): void {
+            foreach (self::seedersFor($key) as $seeder) {
+                if (Artisan::call('db:seed', ['--class' => $seeder, '--force' => true]) !== 0) {
+                    throw new \RuntimeException("Demo seeder did not complete: {$seeder}");
+                }
+            }
+        };
+
+        if (isset(self::DATASETS[$key])) {
+            DemoChineseText::duringSeeding($load);
+        } else {
+            $load();
+        }
     }
 
     public static function labelFor(string $key): ?string

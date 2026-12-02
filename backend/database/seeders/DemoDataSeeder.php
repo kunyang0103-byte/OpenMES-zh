@@ -2,6 +2,7 @@
 
 namespace Database\Seeders;
 
+use App\Support\DemoChineseText;
 use Illuminate\Database\Seeder;
 
 /**
@@ -23,10 +24,10 @@ class DemoDataSeeder extends Seeder
 {
     public function run(): void
     {
-        $this->call([
+        DemoChineseText::duringSeeding(fn () => $this->call([
             AirFilterDemoSeeder::class,
             OeeAndDowntimeDemoSeeder::class,
             ShiftMonitorDemoSeeder::class,
-        ]);
+        ]));
     }
 }

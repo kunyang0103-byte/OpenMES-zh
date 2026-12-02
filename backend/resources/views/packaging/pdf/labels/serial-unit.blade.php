@@ -2,7 +2,7 @@
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Serial Unit Labels</title>
+    <title>{{ __('Serial Unit Labels') }}</title>
     {{--
         A unit label has one job: the serial number, readable by eye and by
         scanner, on a small sticker. Every block sits at a fixed position, sized
@@ -33,7 +33,7 @@
     <style>
         @page { size: {{ $widthMm }}mm {{ $heightMm }}mm; margin: 0; }
         * { box-sizing: border-box; }
-        html, body { margin: 0; padding: 0; font-family: DejaVu Sans, sans-serif; color: #000; }
+        html, body { margin: 0; padding: 0; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; color: #000; }
         .label { position: relative; width: {{ $widthMm }}mm; height: {{ $heightMm - 0.5 }}mm; overflow: hidden; }
         .page-break { page-break-before: always; }
         .abs { position: absolute; white-space: nowrap; overflow: hidden; }

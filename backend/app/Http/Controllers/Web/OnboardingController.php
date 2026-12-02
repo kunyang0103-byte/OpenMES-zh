@@ -7,7 +7,6 @@ use App\Http\Requests\LoadSampleDataRequest;
 use App\Models\Line;
 use App\Support\DemoDatasetRegistry;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
@@ -62,9 +61,7 @@ class OnboardingController extends Controller
         $dataset = $request->validated()['dataset'];
 
         try {
-            foreach (DemoDatasetRegistry::seedersFor($dataset) as $seeder) {
-                Artisan::call('db:seed', ['--class' => $seeder, '--force' => true]);
-            }
+            DemoDatasetRegistry::seed($dataset);
         } catch (\Throwable $e) {
             report($e);
 

@@ -94,7 +94,7 @@ export default function BatchReport() {
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                         </svg>
-                        Back
+                        {__("Back")}
                     </button>
                     <div className="flex gap-3">
                         <button
@@ -102,16 +102,16 @@ export default function BatchReport() {
                             onClick={() => window.print()}
                             className="btn-touch btn-secondary text-sm"
                         >
-                            Print
+                            {__("Print")}
                         </button>
                         <a href={`/admin/batches/${batch.id}/report/pdf`} className="btn-touch btn-primary text-sm">
-                            Download PDF
+                            {__("Download PDF")}
                         </a>
                     </div>
                 </div>
 
                 {/* General Information */}
-                <Section title="General Information">
+                <Section title={__("General Information")}>
                     <InfoTable rows={[
                         ['Work Order', workOrder?.order_no],
                         ['Product', workOrder?.product_type?.name ?? '—'],
@@ -133,7 +133,7 @@ export default function BatchReport() {
 
                 {/* BOM */}
                 {bom.length > 0 && (
-                    <Section title="Materials (BOM)">
+                    <Section title={__("Materials (BOM)")}>
                         <AppDataTable
                             data={bom}
                             columns={bomColumns}
@@ -145,7 +145,7 @@ export default function BatchReport() {
                 )}
 
                 {/* Production Steps */}
-                <Section title="Production Steps">
+                <Section title={__("Production Steps")}>
                     <AppDataTable
                         data={steps}
                         columns={stepColumns}
@@ -158,7 +158,7 @@ export default function BatchReport() {
 
                 {/* Process Confirmations */}
                 {confirmations.length > 0 && (
-                    <Section title="Process Confirmations">
+                    <Section title={__("Process Confirmations")}>
                         <AppDataTable
                             data={confirmations}
                             columns={confirmationColumns}
@@ -199,19 +199,19 @@ export default function BatchReport() {
 
                 {/* Packaging Checklist */}
                 {checklist && (
-                    <Section title="Packaging Checklist">
+                    <Section title={__("Packaging Checklist")}>
                         <InfoTable rows={[
                             ['UDI code readable', <PassBadge key="udi" pass={checklist.udi_readable} />],
                             ['Packaging in good condition', <PassBadge key="pkg" pass={checklist.packaging_condition} />],
                             ['Labels readable', <PassBadge key="lbl" pass={checklist.labels_readable} />],
                             ['Label matches product', <PassBadge key="match" pass={checklist.label_matches_product} />],
                             ['Overall', checklist.all_passed
-                                ? <span key="overall" className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-om-running-bg text-om-running">ALL PASS</span>
+                                ? <span key="overall" className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-om-running-bg text-om-running">{__("ALL PASS")}</span>
                                 : <span key="overall" className="inline-block px-2 py-0.5 rounded text-xs font-bold bg-om-blocked-bg text-om-blocked">FAILED</span>
                             ],
                         ]} />
                         <p className="text-xs text-om-faint mt-2">
-                            Checked by: {checklist.checked_by?.name ?? '—'} | {checklist.checked_at ?? '—'}
+                            {__("Checked by:")} {checklist.checked_by?.name ?? '—'} | {checklist.checked_at ?? '—'}
                         </p>
                     </Section>
                 )}

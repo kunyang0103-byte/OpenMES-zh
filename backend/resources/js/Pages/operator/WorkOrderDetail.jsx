@@ -311,12 +311,12 @@ function ProcessPhotosSection({ photos = [] }) {
                             <figcaption className="text-white/90 text-sm mt-3 text-center">{lightbox.caption}</figcaption>
                         )}
                     </figure>
-                    <Tooltip label="Close">
+                    <Tooltip label={__("Close")}>
                         <button
                             type="button"
                             onClick={() => setLightbox(null)}
                             className="absolute top-5 right-5 text-white/80 hover:text-white cursor-pointer"
-                            aria-label="Close"
+                            aria-label={__("Close")}
                         >
                             <Icon name="x" size={28} />
                         </button>
@@ -526,7 +526,7 @@ function ReleaseForm({ batch, onClose }) {
                     {__('For Sale')}
                 </Button>
                 <Button variant="secondary" onClick={onClose} className="px-5 py-3 text-[14px]">
-                    Cancel
+                    {__("Cancel")}
                 </Button>
             </div>
         </div>
@@ -657,7 +657,7 @@ function ProductionControls({ batch }) {
                     rel="noreferrer"
                     className="inline-flex items-center justify-center rounded-om-sm border border-om-line bg-transparent px-5 py-3 text-[14px] font-semibold text-om-ink hover:bg-om-chip transition-colors"
                 >
-                    Series Report
+                    {__("Series Report")}
                 </a>
             )}
         </div>
@@ -715,7 +715,7 @@ function BatchCard({ batch, defaultOpen, labelTemplates = [], stepPhotos = {}, s
                             kind="finished-goods"
                             id={batch.id}
                             templates={labelTemplates}
-                            label="FG Label"
+                            label={__("FG Label")}
                         />
                     </div>
                 )}
@@ -1938,7 +1938,7 @@ function ReportIssueModal({ workOrder, issueTypes, customFields = [], onClose })
 
                 <div className={modalFooterCls}>
                     <Button variant="secondary" onClick={onClose} className="px-6 py-4 text-[15px] font-semibold">
-                        Cancel
+                        {__("Cancel")}
                     </Button>
                     <Button
                         type="submit"
@@ -2035,7 +2035,7 @@ function ReportScrapModal({ workOrder, scrapReasons, onClose }) {
 
                 <div className={modalFooterCls}>
                     <Button variant="secondary" onClick={onClose} className="px-6 py-4 text-[15px] font-semibold">
-                        Cancel
+                        {__("Cancel")}
                     </Button>
                     <Button
                         type="submit"

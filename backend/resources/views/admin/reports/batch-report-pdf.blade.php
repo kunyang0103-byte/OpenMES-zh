@@ -2,9 +2,9 @@
 <html>
 <head>
     <meta charset="utf-8">
-    <title>Series Report — {{ $batch->lot_number ?? 'Batch #' . $batch->batch_number }}</title>
+    <title>{{ __('Series Report') }} — {{ $batch->lot_number ?? 'Batch #' . $batch->batch_number }}</title>
     <style>
-        body { font-family: DejaVu Sans, sans-serif; font-size: 11px; color: #1a1a1a; margin: 20px; }
+        body { font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; font-size: 11px; color: #1a1a1a; margin: 20px; }
         h1 { font-size: 18px; margin-bottom: 5px; }
         h2 { font-size: 14px; margin: 15px 0 8px; padding-bottom: 4px; border-bottom: 2px solid #2563eb; color: #2563eb; }
         table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }

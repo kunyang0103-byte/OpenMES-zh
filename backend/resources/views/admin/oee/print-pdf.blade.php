@@ -2,10 +2,10 @@
 <html>
 <head>
     <meta charset="utf-8">
-    <title>OEE Report — {{ $dateFrom }} to {{ $dateTo }}</title>
+    <title>{{ __('OEE Report') }} — {{ $dateFrom }} {{ __('to') }} {{ $dateTo }}</title>
     <style>
         @page { margin: 14mm 12mm; }
-        body { font-family: DejaVu Sans, sans-serif; font-size: 10px; color: #1f2937; margin: 0; }
+        body { font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; font-size: 10px; color: #1f2937; margin: 0; }
         h1 { font-size: 20px; margin: 0 0 4px; }
         h2 { font-size: 14px; margin: 16px 0 6px; padding-bottom: 3px; border-bottom: 2px solid #2563eb; color: #1f2937; }
         h3 { font-size: 11px; margin: 10px 0 4px; color: #4b5563; }
@@ -41,15 +41,15 @@
         <table style="border: 0;">
             <tr>
                 <td style="border: 0; padding: 0; text-align: left; vertical-align: top;">
-                    <h1>OEE Report</h1>
+                    <h1>{{ __('OEE Report') }}</h1>
                     <p class="meta">
-                        {{ $singleLine && $perLine->count() === 1 ? $perLine->first()['line']->name : 'All active lines' }}
-                        — {{ $dateFrom }} to {{ $dateTo }}
+                        {{ $singleLine && $perLine->count() === 1 ? $perLine->first()['line']->name : __('All active lines') }}
+                        — {{ $dateFrom }} {{ __('to') }} {{ $dateTo }}
                     </p>
-                    <p class="meta">Overall Equipment Effectiveness = Availability × Performance × Quality</p>
+                    <p class="meta">{{ __('Overall Equipment Effectiveness = Availability × Performance × Quality') }}</p>
                 </td>
                 <td style="border: 0; padding: 0; text-align: right; vertical-align: top;" class="meta">
-                    <strong>Generated:</strong> {{ $generatedAt->format('Y-m-d H:i') }}<br>
+                    <strong>{{ __('Generated:') }}</strong> {{ $generatedAt->format('Y-m-d H:i') }}<br>
                     {{ config('app.name') }}
                 </td>
             </tr>
@@ -96,29 +96,29 @@
                                       fill="{{ $oeeColor === 'green' ? '#16a34a' : ($oeeColor === 'yellow' ? '#ca8a04' : ($oeeColor === 'red' ? '#dc2626' : '#6b7280')) }}">
                                     {{ $hasValue ? number_format($needleVal, 1) . '%' : 'N/A' }}
                                 </text>
-                                <text x="50" y="64" text-anchor="middle" font-size="3" fill="#6b7280">AVG OEE</text>
+                                <text x="50" y="64" text-anchor="middle" font-size="3" fill="#6b7280">{{ __('AVG OEE') }}</text>
                             </svg>
                         </td>
                         <td style="border: 0; padding: 0 0 0 10px; vertical-align: top;">
                             <table class="stat-table">
                                 <tr>
-                                    <td><div class="stat-label">Availability</div><div class="stat-value">{{ $s['avg_availability'] !== null ? number_format($s['avg_availability'], 1) . '%' : '—' }}</div></td>
-                                    <td><div class="stat-label">Performance</div><div class="stat-value">{{ $s['avg_performance'] !== null ? number_format($s['avg_performance'], 1) . '%' : '—' }}</div></td>
-                                    <td><div class="stat-label">Quality</div><div class="stat-value">{{ $s['avg_quality'] !== null ? number_format($s['avg_quality'], 1) . '%' : '—' }}</div></td>
-                                    <td><div class="stat-label">Days</div><div class="stat-value">{{ $s['days'] }}</div></td>
+                                    <td><div class="stat-label">{{ __('Availability') }}</div><div class="stat-value">{{ $s['avg_availability'] !== null ? number_format($s['avg_availability'], 1) . '%' : '—' }}</div></td>
+                                    <td><div class="stat-label">{{ __('Performance') }}</div><div class="stat-value">{{ $s['avg_performance'] !== null ? number_format($s['avg_performance'], 1) . '%' : '—' }}</div></td>
+                                    <td><div class="stat-label">{{ __('Quality') }}</div><div class="stat-value">{{ $s['avg_quality'] !== null ? number_format($s['avg_quality'], 1) . '%' : '—' }}</div></td>
+                                    <td><div class="stat-label">{{ __('Days') }}</div><div class="stat-value">{{ $s['days'] }}</div></td>
                                 </tr>
                                 <tr>
-                                    <td><div class="stat-label">Produced</div><div class="stat-value">{{ number_format($s['total_produced']) }}</div></td>
-                                    <td><div class="stat-label">Scrap</div><div class="stat-value">{{ number_format($s['total_scrap']) }}</div></td>
-                                    <td><div class="stat-label">Downtime</div><div class="stat-value">{{ $s['total_downtime'] }} min</div></td>
+                                    <td><div class="stat-label">{{ __('Produced') }}</div><div class="stat-value">{{ number_format($s['total_produced']) }}</div></td>
+                                    <td><div class="stat-label">{{ __('Scrap') }}</div><div class="stat-value">{{ number_format($s['total_scrap']) }}</div></td>
+                                    <td><div class="stat-label">{{ __('Downtime') }}</div><div class="stat-value">{{ $s['total_downtime'] }} {{ __('min') }}</div></td>
                                     <td>
-                                        <div class="stat-label">Rating</div>
+                                        <div class="stat-label">{{ __('Rating') }}</div>
                                         <div style="margin-top: 3px;">
                                             <span class="badge badge-{{ $oeeColor }}">
                                                 @switch($oeeColor)
-                                                    @case('green') World-class @break
-                                                    @case('yellow') Typical @break
-                                                    @case('red') Needs improvement @break
+                                                    @case('green') {{ __('World-class') }} @break
+                                                    @case('yellow') {{ __('Typical') }} @break
+                                                    @case('red') {{ __('Needs improvement') }} @break
                                                     @default No data
                                                 @endswitch
                                             </span>
@@ -133,7 +133,7 @@
 
             @if(!empty($downtimeByReason))
                 @php $maxMinutes = collect($downtimeByReason)->max('total_minutes') ?: 1; @endphp
-                <h3>Downtime by Reason (Pareto)</h3>
+                <h3>{{ __('Downtime by Reason (Pareto)') }}</h3>
                 <table class="avoid-break" style="border: 0;">
                     @foreach($downtimeByReason as $item)
                         @php
@@ -155,7 +155,7 @@
                                 </div>
                             </td>
                             <td style="width: 90px; text-align: right; font-family: monospace; font-size: 9px;">
-                                {{ $item['total_minutes'] }} min ({{ $item['count'] }}×)
+                                {{ $item['total_minutes'] }} {{ __('min') }} ({{ $item['count'] }}×)
                             </td>
                         </tr>
                     @endforeach
@@ -163,21 +163,21 @@
             @endif
 
             @if($records->isNotEmpty())
-                <h3>Daily Records</h3>
+                <h3>{{ __('Daily Records') }}</h3>
                 <table>
                     <thead>
                         <tr>
-                            <th>Date</th>
-                            <th>Shift</th>
-                            <th>Planned</th>
-                            <th>Operating</th>
-                            <th>Downtime</th>
-                            <th>A%</th>
-                            <th>P%</th>
-                            <th>Q%</th>
-                            <th>OEE%</th>
-                            <th>Produced</th>
-                            <th>Scrap</th>
+                            <th>{{ __('Date') }}</th>
+                            <th>{{ __('Shift') }}</th>
+                            <th>{{ __('Planned') }}</th>
+                            <th>{{ __('Operating') }}</th>
+                            <th>{{ __('Downtime') }}</th>
+                            <th>{{ __('A%') }}</th>
+                            <th>{{ __('P%') }}</th>
+                            <th>{{ __('Q%') }}</th>
+                            <th>{{ __('OEE%') }}</th>
+                            <th>{{ __('Produced') }}</th>
+                            <th>{{ __('Scrap') }}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -185,7 +185,7 @@
                             @php $rowColor = \App\Support\OeeBand::colorFor($r->oee_pct !== null ? (float) $r->oee_pct : null); @endphp
                             <tr>
                                 <td>{{ $r->record_date->format('Y-m-d') }}</td>
-                                <td>{{ $r->shift?->name ?? 'All' }}</td>
+                                <td>{{ $r->shift?->name ?? __('All') }}</td>
                                 <td>{{ $r->planned_minutes }}</td>
                                 <td>{{ $r->operating_minutes }}</td>
                                 <td>{{ $r->downtime_minutes }}</td>
@@ -200,23 +200,23 @@
                     </tbody>
                 </table>
             @else
-                <p class="meta">No records for this period.</p>
+                <p class="meta">{{ __('No records for this period.') }}</p>
             @endif
         </div>
     @empty
-        <p>No active lines.</p>
+        <p>{{ __('No active lines.') }}</p>
     @endforelse
 
     <div class="footer-note">
-        <strong>OEE thresholds:</strong>
-        <span class="badge badge-green">≥ 85% World-class</span>
-        <span class="badge badge-yellow">65–84% Typical</span>
-        <span class="badge badge-red">&lt; 65% Needs improvement</span>
+        <strong>{{ __('OEE thresholds:') }}</strong>
+        <span class="badge badge-green">≥ 85% {{ __('World-class') }}</span>
+        <span class="badge badge-yellow">65–84% {{ __('Typical') }}</span>
+        <span class="badge badge-red">&lt; 65% {{ __('Needs improvement') }}</span>
         &nbsp;·&nbsp;
-        <strong>Downtime kinds:</strong>
-        <span class="badge badge-blue">Planned</span> (subtracted from planned time) ·
-        <span class="badge badge-red">Unplanned</span> &
-        <span class="badge badge-amber">Changeover</span> (counted as availability loss)
+        <strong>{{ __('Downtime kinds:') }}</strong>
+        <span class="badge badge-blue">{{ __('Planned') }}</span> (subtracted from planned time) ·
+        <span class="badge badge-red">{{ __('Unplanned') }}</span> &
+        <span class="badge badge-amber">{{ __('Changeover') }}</span> (counted as availability loss)
     </div>
 
 </body>

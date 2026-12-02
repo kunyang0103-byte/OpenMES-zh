@@ -65,21 +65,21 @@ export default function OeeShow() {
             accessorKey: 'planned_minutes',
             header: 'Planned',
             meta: { align: 'right' },
-            cell: ({ row }) => <span className="font-mono">{row.original.planned_minutes}min</span>,
+            cell: ({ row }) => <span className="font-mono">{row.original.planned_minutes}{__("min")}</span>,
         },
         {
             id: 'operating_minutes',
             accessorKey: 'operating_minutes',
             header: 'Operating',
             meta: { align: 'right' },
-            cell: ({ row }) => <span className="font-mono">{row.original.operating_minutes}min</span>,
+            cell: ({ row }) => <span className="font-mono">{row.original.operating_minutes}{__("min")}</span>,
         },
         {
             id: 'downtime_minutes',
             accessorKey: 'downtime_minutes',
             header: 'Downtime',
             meta: { align: 'right' },
-            cell: ({ row }) => <span className="font-mono text-om-blocked">{row.original.downtime_minutes}min</span>,
+            cell: ({ row }) => <span className="font-mono text-om-blocked">{row.original.downtime_minutes}{__("min")}</span>,
         },
         {
             id: 'availability_pct',
@@ -208,7 +208,7 @@ export default function OeeShow() {
                                             <div className={`h-full rounded-full ${bg}`} style={{ width: `${pct}%` }} />
                                         </div>
                                         <div className="w-28 text-right shrink-0">
-                                            <span className="text-sm font-mono font-bold text-om-muted">{item.total_minutes}min</span>
+                                            <span className="text-sm font-mono font-bold text-om-muted">{item.total_minutes}{__("min")}</span>
                                             <span className="text-xs text-om-faint ml-1">({item.count}×)</span>
                                         </div>
                                         <div className="w-16 text-right shrink-0" title={__('Cumulative share of downtime')}>

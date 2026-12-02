@@ -1,22 +1,22 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ str_replace('_', '-', app()->getLocale()) }}">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">
-    <title>Setup - Install OpenMES</title>
+    <title>{{ __('Setup - Install OpenMES') }}</title>
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
 <body class="bg-gradient-to-br from-blue-50 to-indigo-100 min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-2xl">
         <div class="text-center mb-8">
             <img src="/logo_open_mes.png" alt="OpenMES" class="h-16 md:h-20 mx-auto mb-2">
-            <h1 class="text-2xl font-bold text-gray-800">Welcome to OpenMES!</h1>
-            <p class="text-gray-600 mt-2">Step 1 of 3: Basic Configuration</p>
+            <h1 class="text-2xl font-bold text-gray-800">{{ __('Welcome to OpenMES!') }}</h1>
+            <p class="text-gray-600 mt-2">{{ __('Step 1 of 3: Basic Configuration') }}</p>
         </div>
 
         <div class="bg-white rounded-lg shadow-xl p-8">
-            <h2 class="text-2xl font-bold text-gray-800 mb-6">Basic Configuration</h2>
+            <h2 class="text-2xl font-bold text-gray-800 mb-6">{{ __('Basic Configuration') }}</h2>
 
             @if($errors->any())
                 <div class="mb-6 p-4 bg-red-100 border border-red-400 text-red-700 rounded-lg">
@@ -32,7 +32,7 @@
                 @csrf
 
                 <div class="mb-4">
-                    <label for="app_name" class="form-label">Site Name</label>
+                    <label for="app_name" class="form-label">{{ __('Site Name') }}</label>
                     <input
                         type="text"
                         id="app_name"
@@ -41,11 +41,11 @@
                         class="form-input w-full"
                         required
                     >
-                    <p class="text-sm text-gray-500 mt-1">The name of your manufacturing site</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('The name of your manufacturing site') }}</p>
                 </div>
 
                 <div class="mb-6">
-                    <label for="app_url" class="form-label">Site URL</label>
+                    <label for="app_url" class="form-label">{{ __('Site URL') }}</label>
                     <input
                         type="url"
                         id="app_url"
@@ -54,11 +54,11 @@
                         class="form-input w-full"
                         required
                     >
-                    <p class="text-sm text-gray-500 mt-1">The URL where OpenMES will be accessed</p>
+                    <p class="text-sm text-gray-500 mt-1">{{ __('The URL where OpenMES will be accessed') }}</p>
                 </div>
 
                 <div class="mb-6">
-                    <label for="app_timezone" class="form-label">Plant Timezone</label>
+                    <label for="app_timezone" class="form-label">{{ __('Plant Timezone') }}</label>
                     <select id="app_timezone" name="app_timezone" class="form-input w-full" required>
                         @foreach($timezones as $region => $identifiers)
                             <optgroup label="{{ $region }}">
@@ -80,7 +80,7 @@
 
                 <div class="bg-blue-50 border border-blue-200 rounded-lg p-4 mb-6">
                     <p class="text-blue-800 text-sm">
-                        <strong>Note:</strong> This will create the configuration file and prepare the system for database setup.
+                        <strong>{{ __('Note:') }}</strong> This will create the configuration file and prepare the system for database setup.
                     </p>
                 </div>
 
@@ -91,8 +91,8 @@
                         :disabled="loading"
                         :class="{ 'opacity-50 cursor-not-allowed': loading }"
                     >
-                        <span x-show="!loading">Continue</span>
-                        <span x-show="loading">Setting up...</span>
+                        <span x-show="!loading">{{ __('Continue') }}</span>
+                        <span x-show="loading">{{ __('Setting up...') }}</span>
                     </button>
                 </div>
             </form>

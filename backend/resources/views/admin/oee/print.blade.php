@@ -110,7 +110,7 @@
                     </div>
                     <div class="stat">
                         <div class="stat-label">{{ __('Downtime') }}</div>
-                        <div class="stat-value">{{ $s['total_downtime'] }} min</div>
+                        <div class="stat-value">{{ $s['total_downtime'] }} {{ __('min') }}</div>
                     </div>
                     <div class="stat">
                         <div class="stat-label">{{ __('Rating') }}</div>
@@ -145,7 +145,7 @@
                             <div class="pareto-bar" style="flex: 1;">
                                 <div class="pareto-fill" style="width: {{ ($item['total_minutes'] / $maxMinutes) * 100 }}%; background: {{ $fillColor }};"></div>
                             </div>
-                            <span style="width: 80px; text-align: right; font-family: monospace;">{{ $item['total_minutes'] }} min ({{ $item['count'] }}×)</span>
+                            <span style="width: 80px; text-align: right; font-family: monospace;">{{ $item['total_minutes'] }} {{ __('min') }} ({{ $item['count'] }}×)</span>
                         </div>
                     @endforeach
                 </div>
@@ -162,10 +162,10 @@
                             <th>{{ __('Planned') }}</th>
                             <th>{{ __('Operating') }}</th>
                             <th>{{ __('Downtime') }}</th>
-                            <th>A%</th>
-                            <th>P%</th>
-                            <th>Q%</th>
-                            <th>OEE%</th>
+                            <th>{{ __('A%') }}</th>
+                            <th>{{ __('P%') }}</th>
+                            <th>{{ __('Q%') }}</th>
+                            <th>{{ __('OEE%') }}</th>
                             <th>{{ __('Produced') }}</th>
                             <th>{{ __('Scrap') }}</th>
                         </tr>

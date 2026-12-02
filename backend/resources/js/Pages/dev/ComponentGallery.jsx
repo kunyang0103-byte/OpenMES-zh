@@ -102,68 +102,68 @@ function GalleryBody() {
                     <div>
                         <div className="mb-4 flex items-center gap-2.5">
                             <img src="/logo_open_mes.png" alt="OpenMES" className="h-6 w-auto" />
-                            <span className="rounded-[5px] border border-om-line px-[7px] py-0.5 font-mono text-[9.5px] text-om-faint">design system</span>
+                            <span className="rounded-[5px] border border-om-line px-[7px] py-0.5 font-mono text-[9.5px] text-om-faint">{__("design system")}</span>
                         </div>
-                        <h1 className="text-[32px] font-semibold tracking-[-0.025em] text-om-ink">Component gallery</h1>
+                        <h1 className="text-[32px] font-semibold tracking-[-0.025em] text-om-ink">{__("Component gallery")}</h1>
                         <p className="mt-2 max-w-[560px] text-sm leading-normal text-om-muted">
-                            Live @openmes/ui components — dev reference, mirrors the design handoff sheet.
+                            {__("Live @openmes/ui components — dev reference, mirrors the design handoff sheet.")}
                         </p>
                     </div>
                     <div className="text-right font-mono text-[10px] leading-[1.8] text-om-faint">
-                        <div>GEIST · GEIST MONO</div>
-                        <div>ACCENT #EA5A2B</div>
-                        <div>RADIUS 12 / 8</div>
+                        <div>{__("GEIST · GEIST MONO")}</div>
+                        <div>{__("ACCENT #EA5A2B")}</div>
+                        <div>{__("RADIUS 12 / 8")}</div>
                     </div>
                 </div>
 
-                <Section label="02 — Buttons">
+                <Section label={__("02 — Buttons")}>
                     <div className="flex flex-wrap items-center gap-2">
-                        <Button variant="primary">Primary</Button>
-                        <Button variant="accent">Accent</Button>
-                        <Button variant="secondary">Secondary</Button>
-                        <Button variant="ghost">Ghost</Button>
-                        <Button variant="danger">Danger</Button>
-                        <Button variant="secondary" disabled>Disabled</Button>
-                        <Button variant="secondary" loading>Saving…</Button>
+                        <Button variant="primary">{__("Primary")}</Button>
+                        <Button variant="accent">{__("Accent")}</Button>
+                        <Button variant="secondary">{__("Secondary")}</Button>
+                        <Button variant="ghost">{__("Ghost")}</Button>
+                        <Button variant="danger">{__("Danger")}</Button>
+                        <Button variant="secondary" disabled>{__("Disabled")}</Button>
+                        <Button variant="secondary" loading>{__("Saving…")}</Button>
                         <IconButton variant="primary">+</IconButton>
                         <IconButton variant="danger">!</IconButton>
                         <IconButton>⋯</IconButton>
                     </div>
                 </Section>
 
-                <Section label="03 — Switches & checkbox" cols>
+                <Section label={__("03 — Switches & checkbox")} cols>
                     <Switch checked={switches.a} onChange={(v) => setSwitches((s) => ({ ...s, a: v }))} />
                     <Switch checked={switches.b} onChange={(v) => setSwitches((s) => ({ ...s, b: v }))} />
                     <Switch checked disabled />
-                    <Checkbox checked={checked} onChange={setChecked} label="Checked" />
-                    <Checkbox checked={false} onChange={() => {}} label="Unchecked" />
+                    <Checkbox checked={checked} onChange={setChecked} label={__("Checked")} />
+                    <Checkbox checked={false} onChange={() => {}} label={__("Unchecked")} />
                 </Section>
 
-                <Section label="04 — Inputs" cols>
-                    <div className="w-60"><TextField label="Lot number" mono value={lot} onChange={setLot} /></div>
+                <Section label={__("04 — Inputs")} cols>
+                    <div className="w-60"><TextField label={__("Lot number")} mono value={lot} onChange={setLot} /></div>
                     <div className="w-32"><QuantityStepper value={qty} onChange={setQty} min={0} /></div>
-                    <div className="w-60"><TextField label="Notes" multiline value={notes} onChange={setNotes} placeholder="Typing…" /></div>
-                    <div className="w-60"><TextField label="With error" value="" onChange={() => {}} error="Required field" /></div>
+                    <div className="w-60"><TextField label={__("Notes")} multiline value={notes} onChange={setNotes} placeholder={__("Typing…")} /></div>
+                    <div className="w-60"><TextField label={__("With error")} value="" onChange={() => {}} error="Required field" /></div>
                 </Section>
 
-                <Section label="05 — Selection & tabs" cols>
+                <Section label={__("05 — Selection & tabs")} cols>
                     <div className="w-72">
                         <SegmentedControl
-                            label="Size"
+                            label={__("Size")}
                             options={[{ value: 'small', label: 'Small' }, { value: 'medium', label: 'Medium' }, { value: 'large', label: 'Large' }]}
                             value={size}
                             onChange={setSize}
                         />
                     </div>
                     <RadioGroup
-                        label="Counting mode"
+                        label={__("Counting mode")}
                         options={[{ value: 'batch', label: 'Per batch' }, { value: 'shift', label: 'Per shift' }]}
                         value={mode}
                         onChange={setMode}
                     />
                     <div className="w-72">
                         <Tabs
-                            label="Work order sections"
+                            label={__("Work order sections")}
                             tabs={[{ value: 'details', label: 'Details' }, { value: 'routing', label: 'Routing' }, { value: 'history', label: 'History' }]}
                             value={tab}
                             onChange={setTab}
@@ -171,7 +171,7 @@ function GalleryBody() {
                     </div>
                 </Section>
 
-                <Section label="06 — Status & badges" cols>
+                <Section label={__("06 — Status & badges")} cols>
                     <StatusPill status="running" label="RUNNING" />
                     <StatusPill status="pending" label="PENDING" />
                     <StatusPill status="blocked" label="BLOCKED" />
@@ -184,9 +184,9 @@ function GalleryBody() {
                     <div className="w-64"><ProgressBar value={43} /></div>
                 </Section>
 
-                <Section label="07 — Action menu / 13 — Dropdowns" cols>
+                <Section label={__("07 — Action menu / 13 — Dropdowns")} cols>
                     <ActionMenu
-                        trigger={<Button variant="ghost">Actions ⋯</Button>}
+                        trigger={<Button variant="ghost">{__("Actions ⋯")}</Button>}
                         items={[
                             { key: 'edit', label: 'Edit order', onSelect: () => {} },
                             { key: 'dup', label: 'Duplicate', onSelect: () => {} },
@@ -213,12 +213,12 @@ function GalleryBody() {
                     </div>
                 </Section>
 
-                <Section label="14 — Date picker" cols>
-                    <div className="w-60"><AppDatePicker label="Due date" value={due} onChange={setDue} /></div>
+                <Section label={__("14 — Date picker")} cols>
+                    <div className="w-60"><AppDatePicker label={__("Due date")} value={due} onChange={setDue} /></div>
                     <Calendar value={day} onChange={setDay} />
                 </Section>
 
-                <Section label="15 — Skeleton" cols>
+                <Section label={__("15 — Skeleton")} cols>
                     <div className="flex w-64 items-center gap-3">
                         <Skeleton circle height={40} />
                         <div className="flex-1 space-y-2">
@@ -228,31 +228,31 @@ function GalleryBody() {
                     </div>
                 </Section>
 
-                <Section label="08 — Inline alerts">
+                <Section label={__("08 — Inline alerts")}>
                     <div className="grid grid-cols-4 gap-3">
-                        <InlineAlert severity="success" title="Batch #3 closed">108 pcs accepted · LOT printed.</InlineAlert>
-                        <InlineAlert severity="info" title="New work order">WO-2026-008 added to queue.</InlineAlert>
-                        <InlineAlert severity="warning" title="Material low">Filter media at 12% — reorder.</InlineAlert>
-                        <InlineAlert severity="error" title="Production blocked">Media tear — WO-2026-006 halted.</InlineAlert>
+                        <InlineAlert severity="success" title={__("Batch #3 closed")}>{__("108 pcs accepted · LOT printed.")}</InlineAlert>
+                        <InlineAlert severity="info" title={__("New work order")}>{__("WO-2026-008 added to queue.")}</InlineAlert>
+                        <InlineAlert severity="warning" title={__("Material low")}>{__("Filter media at 12% — reorder.")}</InlineAlert>
+                        <InlineAlert severity="error" title={__("Production blocked")}>{__("Media tear — WO-2026-006 halted.")}</InlineAlert>
                     </div>
                 </Section>
 
-                <Section label="09 — Overlays" cols>
+                <Section label={__("09 — Overlays")} cols>
                     <Button variant="secondary" onClick={() => toast({ severity: 'success', title: 'Output saved', body: '+12 pcs logged to WO-2026-001' })}>
-                        Success toast
+                        {__("Success toast")}
                     </Button>
                     <Button variant="secondary" onClick={() => toast({ severity: 'warning', title: 'Downtime started', body: 'Reason — glue station warm-up' })}>
-                        Warning toast
+                        {__("Warning toast")}
                     </Button>
                     <Button variant="secondary" onClick={() => toast({ severity: 'error', title: 'Sync failed', body: 'Offline — retrying in 5s…' })}>
-                        Error toast
+                        {__("Error toast")}
                     </Button>
-                    <Button variant="danger" onClick={() => setConfirmOpen(true)}>Confirm dialog</Button>
-                    <Button variant="primary" onClick={() => setModalOpen(true)}>Form modal</Button>
-                    <Button variant="primary" onClick={() => setDrawerOpen(true)}>Right drawer</Button>
+                    <Button variant="danger" onClick={() => setConfirmOpen(true)}>{__("Confirm dialog")}</Button>
+                    <Button variant="primary" onClick={() => setModalOpen(true)}>{__("Form modal")}</Button>
+                    <Button variant="primary" onClick={() => setDrawerOpen(true)}>{__("Right drawer")}</Button>
                 </Section>
 
-                <Section label="12 — Data table">
+                <Section label={__("12 — Data table")}>
                     <AppDataTable
                         filterable={false}
                         data={SAMPLE_ROWS}
@@ -261,9 +261,9 @@ function GalleryBody() {
                         enableSelection
                         bulkActions={(rows, clear) => (
                             <>
-                                <Button variant="secondary" onClick={() => {}}>Print labels</Button>
-                                <Button variant="danger" onClick={() => {}}>Mark blocked</Button>
-                                <button type="button" className="cursor-pointer text-[12.5px] text-om-muted" onClick={clear}>Clear</button>
+                                <Button variant="secondary" onClick={() => {}}>{__("Print labels")}</Button>
+                                <Button variant="danger" onClick={() => {}}>{__("Mark blocked")}</Button>
+                                <button type="button" className="cursor-pointer text-[12.5px] text-om-muted" onClick={clear}>{__("Clear")}</button>
                             </>
                         )}
                         emptyLabel={__('No rows match the filters.')}
@@ -280,22 +280,22 @@ function GalleryBody() {
                 open={confirmOpen}
                 onClose={() => setConfirmOpen(false)}
                 onConfirm={() => setConfirmOpen(false)}
-                title="Delete WO-2026-007?"
+                title={__("Delete WO-2026-007?")}
                 confirmLabel="Delete order"
                 cancelLabel="Cancel"
             >
-                This permanently removes the work order and its routing. Logged output stays in reports. Cannot be undone.
+                {__("This permanently removes the work order and its routing. Logged output stays in reports. Cannot be undone.")}
             </ConfirmDialog>
 
             <Modal
                 open={modalOpen}
                 onClose={() => setModalOpen(false)}
-                title="New work order"
+                title={__("New work order")}
                 subtitle="LINE WSZ-01"
                 footer={
                     <>
-                        <Button variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
-                        <Button variant="primary" onClick={() => setModalOpen(false)}>Create</Button>
+                        <Button variant="secondary" onClick={() => setModalOpen(false)}>{__("Cancel")}</Button>
+                        <Button variant="primary" onClick={() => setModalOpen(false)}>{__("Create")}</Button>
                     </>
                 }
             >
@@ -306,8 +306,8 @@ function GalleryBody() {
                         onChange={() => {}}
                     />
                     <div className="flex gap-2.5">
-                        <div className="flex-1"><TextField label="Qty" mono value="250" onChange={() => {}} /></div>
-                        <div className="flex-1"><TextField label="Due" mono value="26 May" onChange={() => {}} /></div>
+                        <div className="flex-1"><TextField label={__("Qty")} mono value="250" onChange={() => {}} /></div>
+                        <div className="flex-1"><TextField label={__("Due")} mono value="26 May" onChange={() => {}} /></div>
                     </div>
                 </div>
             </Modal>
@@ -317,13 +317,13 @@ function GalleryBody() {
                 open={drawerOpen}
                 onClose={() => setDrawerOpen(false)}
                 side="right"
-                title="New work order"
+                title={__("New work order")}
                 subtitle="LINE WSZ-01"
                 width={520}
                 footer={
                     <>
-                        <Button variant="secondary" onClick={() => setDrawerOpen(false)}>Cancel</Button>
-                        <Button variant="primary" onClick={() => setDrawerOpen(false)}>Create</Button>
+                        <Button variant="secondary" onClick={() => setDrawerOpen(false)}>{__("Cancel")}</Button>
+                        <Button variant="primary" onClick={() => setDrawerOpen(false)}>{__("Create")}</Button>
                     </>
                 }
             >
@@ -334,8 +334,8 @@ function GalleryBody() {
                         onChange={() => {}}
                     />
                     <div className="flex gap-2.5">
-                        <div className="flex-1"><TextField label="Qty" mono value="250" onChange={() => {}} /></div>
-                        <div className="flex-1"><TextField label="Due" mono value="26 May" onChange={() => {}} /></div>
+                        <div className="flex-1"><TextField label={__("Qty")} mono value="250" onChange={() => {}} /></div>
+                        <div className="flex-1"><TextField label={__("Due")} mono value="26 May" onChange={() => {}} /></div>
                     </div>
                 </div>
             </Modal>

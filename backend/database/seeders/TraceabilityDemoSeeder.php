@@ -19,6 +19,7 @@ use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Support\DemoChineseText;
 use Carbon\Carbon;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
@@ -62,7 +63,7 @@ class TraceabilityDemoSeeder extends Seeder
         }
         $this->operator = $operator;
 
-        DB::transaction(function () {
+        DemoChineseText::duringSeeding(fn () => DB::transaction(function () {
             [$line, $stations] = $this->seedLine();
             $materials = $this->seedMaterials();
             $lots = $this->seedRawLots($materials);
@@ -72,7 +73,7 @@ class TraceabilityDemoSeeder extends Seeder
             $this->seedFinishedBikeOrder($line, $stations, $materials, $lots, $frameLot);
             $this->seedRunningBikeOrder($line, $stations, $lots, $frameLot);
             $this->seedPendingBikeOrder($line);
-        });
+        }));
 
         $this->command?->info('Traceability demo seeded - open /admin/traceability and look for TR-.');
     }

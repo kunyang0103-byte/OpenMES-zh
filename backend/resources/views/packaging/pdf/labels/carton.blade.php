@@ -2,7 +2,7 @@
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Carton Labels</title>
+    <title>{{ __('Carton Labels') }}</title>
     {{--
         The outer-box label: carton number big and as a barcode, what and how
         many, then every unit serial inside in a dense grid.
@@ -39,7 +39,7 @@
     <style>
         @page { size: {{ $widthMm }}mm {{ $heightMm }}mm; margin: 0; }
         * { box-sizing: border-box; }
-        html, body { margin: 0; padding: 0; font-family: DejaVu Sans, sans-serif; color: #000; }
+        html, body { margin: 0; padding: 0; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; color: #000; }
         .label { position: relative; width: {{ $widthMm }}mm; height: {{ $heightMm - 0.5 }}mm; overflow: hidden; }
         .page-break { page-break-before: always; }
         .abs { position: absolute; white-space: nowrap; overflow: hidden; }
@@ -51,7 +51,7 @@
         .bar img { max-width: 100%; height: {{ $barH }}mm; }
         .units { position: absolute; left: {{ $m }}mm; top: {{ $unitsTop }}mm; width: {{ $widthMm - 2 * $m }}mm; border-collapse: collapse; border-top: 0.3mm solid #000; }
         .units td { font-family: DejaVu Sans Mono, monospace; font-size: 7pt; line-height: 1.35; padding: 0 1mm 0 0; white-space: nowrap; }
-        .units td.more { color: #555; font-family: DejaVu Sans, sans-serif; }
+        .units td.more { color: #555; font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; }
     </style>
 </head>
 <body>

@@ -463,9 +463,7 @@ class SettingsController extends Controller
 
             // Each dataset names its own seeders; the registry is the only
             // place a class name comes from, so the request cannot pick one.
-            foreach (\App\Support\DemoDatasetRegistry::seedersFor($dataset) as $seeder) {
-                Artisan::call('db:seed', ['--class' => $seeder, '--force' => true]);
-            }
+            \App\Support\DemoDatasetRegistry::seed($dataset);
         } catch (\Throwable $e) {
             report($e);
 

@@ -5,7 +5,7 @@
     <title>{{ __('Packing list') }} {{ $list['pallet']['pallet_no'] }}</title>
     <style>
         @page { margin: 14mm 14mm 16mm; }
-        body { font-family: DejaVu Sans, sans-serif; font-size: 9.5pt; color: #111; margin: 0; }
+        body { font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans, sans-serif; font-size: 9.5pt; color: #111; margin: 0; }
         h1 { font-size: 18pt; margin: 0 0 2mm; letter-spacing: -0.3pt; }
         .muted { color: #666; }
         .mono { font-family: DejaVu Sans Mono, monospace; }
@@ -65,7 +65,7 @@
 
 @foreach($list['cartons'] as $carton)
     <div class="carton">
-        <div class="title mono">{{ $carton['carton_no'] }} <span class="muted" style="font-weight:normal;font-family:DejaVu Sans">· {{ count($carton['units']) }} {{ __('pcs') }} · {{ __(ucfirst($carton['status'])) }}@if($carton['closed_at']) · {{ $carton['closed_at'] }}@endif</span></div>
+        <div class="title mono">{{ $carton['carton_no'] }} <span class="muted" style="font-weight:normal;font-family: @if (app()->getLocale() === 'zh-CN') OpenMESChinese, @endif DejaVu Sans">· {{ count($carton['units']) }} {{ __('pcs') }} · {{ __(ucfirst($carton['status'])) }}@if($carton['closed_at']) · {{ $carton['closed_at'] }}@endif</span></div>
         <table class="units">
             <thead><tr><th style="width:8mm">#</th><th>{{ __('Serial number') }}</th><th>{{ __('Process serial (PSN)') }}</th><th>{{ __('Packed') }}</th><th>{{ __('Status') }}</th></tr></thead>
             <tbody>
