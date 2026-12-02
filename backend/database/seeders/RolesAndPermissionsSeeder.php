@@ -79,7 +79,7 @@ class RolesAndPermissionsSeeder extends Seeder
 
             // Inbound inspections: the quality inspector right and the higher
             // disposition right (releasing a lot) — see InspectionPolicy.
-            ...InspectionPermissions::ALL,
+            ...InspectionPermissions::STAFF_GRANTS,
         ];
 
         // Per-tab access permissions (tab:<key>) backing the Settings → Access
@@ -110,7 +110,7 @@ class RolesAndPermissionsSeeder extends Seeder
         // nothing leaks.
         $keepGranted = fn (Role $role) => $role->permissions
             ->pluck('name')
-            ->filter(fn ($name) => str_starts_with($name, 'tab:') || in_array($name, InspectionPermissions::ALL, true))
+            ->filter(fn ($name) => str_starts_with($name, 'tab:') || in_array($name, InspectionPermissions::STAFF_GRANTS, true))
             ->all();
 
         // Supervisor — operational read + production management

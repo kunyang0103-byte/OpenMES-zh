@@ -749,7 +749,8 @@ class BatchService
     private function lockProductionStep(BatchStep $step, bool $withVariants = false): BatchStep
     {
         $orderId = Batch::whereKey($step->batch_id)->value('work_order_id');
-        \App\Models\WorkOrder::whereKey($orderId)->lockForUpdate()->firstOrFail();
+        $order = \App\Models\WorkOrder::whereKey($orderId)->lockForUpdate()->firstOrFail();
+        \App\Services\Execution\Execution::require(! $order->execution_release_id, '该工单按单台管理，请从「逐台生产」扫码报工。');
 
         if ($withVariants && $step->variant_group !== null) {
             // By id, like StepTimeService: it can lock two variants at once

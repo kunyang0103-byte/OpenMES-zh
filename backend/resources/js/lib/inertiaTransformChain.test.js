@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 // Inertia's useForm().transform() stores the callback and returns nothing, so
@@ -8,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 // challenge stopped submitting: every account with 2FA on was locked out of
 // the web UI. Call transform() and then submit as a separate statement.
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function sourceFiles(dir) {
     return readdirSync(dir).flatMap((name) => {

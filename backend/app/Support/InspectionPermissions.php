@@ -22,7 +22,13 @@ class InspectionPermissions
 
     public const DISPOSITION = 'inspections.disposition';
 
+    public const RECEIVE = 'receiving.receive';
+
+    public const CLOSE_RECEIVING = 'receiving.close';
+
     public const ALL = [self::PERFORM, self::DISPOSITION];
+
+    public const STAFF_GRANTS = [...self::ALL, self::RECEIVE, self::CLOSE_RECEIVING, ...\App\Services\Execution\Execution::GRANTS];
 
     /**
      * Permission name => English label (the frontend translates it).
@@ -34,6 +40,9 @@ class InspectionPermissions
         return [
             self::PERFORM => 'Quality inspector',
             self::DISPOSITION => 'Quality disposition',
+            ...\App\Services\Execution\Execution::LABELS,
+            self::RECEIVE => 'Purchase receiving and put-away',
+            self::CLOSE_RECEIVING => 'Close remaining purchase quantity',
         ];
     }
 
@@ -47,6 +56,9 @@ class InspectionPermissions
         return [
             self::PERFORM => 'Can start inspections, record results and complete them.',
             self::DISPOSITION => 'Can release, quarantine or reject an inspected lot. Includes the inspector right.',
+            ...\App\Services\Execution\Execution::LABELS,
+            self::RECEIVE => 'Can register deliveries and put away released batches.',
+            self::CLOSE_RECEIVING => 'Can close an undelivered balance in MES after confirming with the supplier.',
         ];
     }
 

@@ -115,7 +115,7 @@ class UserManagementController extends Controller
             'grantablePermissions' => collect(InspectionPermissions::options())
                 ->filter(fn (array $option) => AccountRights::mayGrant(auth()->user(), $option['key'], $user))->values()->all(),
             'rolePermissions' => Role::with('permissions')->get()->mapWithKeys(fn (Role $role) => [
-                $role->name => $role->permissions->pluck('name')->intersect(InspectionPermissions::ALL)->values()->all(),
+                $role->name => $role->permissions->pluck('name')->intersect(InspectionPermissions::STAFF_GRANTS)->values()->all(),
             ]),
         ];
     }
@@ -141,7 +141,7 @@ class UserManagementController extends Controller
     private function syncGrantedPermissions(User $user, array $permissions): void
     {
         $user->revokePermissionTo(
-            $user->getDirectPermissions()->pluck('name')->intersect(InspectionPermissions::ALL)->all()
+            $user->getDirectPermissions()->pluck('name')->intersect(InspectionPermissions::STAFF_GRANTS)->all()
         );
         if ($permissions !== []) {
             // findOrCreate: the seeder creates them on boot, but a grant must
@@ -246,7 +246,7 @@ class UserManagementController extends Controller
                 'workstation_id' => $user->workstation_id,
                 'force_password_change' => (bool) $user->force_password_change,
                 'role' => $user->roles->pluck('name')->first(),
-                'permissions' => $user->getDirectPermissions()->pluck('name')->intersect(InspectionPermissions::ALL)->values()->all(),
+                'permissions' => $user->getDirectPermissions()->pluck('name')->intersect(InspectionPermissions::STAFF_GRANTS)->values()->all(),
                 'worker' => $user->worker ? [
                     'id' => $user->worker->id,
                     'code' => $user->worker->code,

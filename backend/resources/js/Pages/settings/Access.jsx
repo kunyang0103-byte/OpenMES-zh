@@ -98,9 +98,9 @@ export default function Access() {
 
                 {grants.length > 0 && (
                     <>
-                        <h2 className="mt-6 text-sm font-semibold text-om-ink">{__('Quality')}</h2>
+                        <h2 className="mt-6 text-sm font-semibold text-om-ink">{__('Shop-floor and quality permissions')}</h2>
                         <p className="mb-2 text-xs text-om-muted">
-                            {__('Who may carry out inbound inspections, and who may decide on the inspected lot. Individual people can also be granted these on their account.')}
+                            {__('Assign warehouse, inspection and production rights to roles here, or to a person on their account.')}
                         </p>
                         <table className="w-full text-sm">
                             <tbody>

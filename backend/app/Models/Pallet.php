@@ -77,6 +77,9 @@ class Pallet extends Model
                 ));
             }
 
+            if ($pallet->exists && $pallet->isDirty('status') && $pallet->status === PalletStatus::Shipped) {
+                app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument($pallet,null);
+            }
             if ($pallet->status === PalletStatus::Shipped && $pallet->shipped_at === null) {
                 $pallet->shipped_at = now();
             }

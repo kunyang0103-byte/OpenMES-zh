@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formatDate, setTimezone } from './i18n';
 
@@ -8,7 +9,7 @@ import { formatDate, setTimezone } from './i18n';
 // west of Greenwich that is the previous evening — the planner's range read
 // "15/11 – 21/11" over columns Mon 16 … Sun 22. Pass the string itself.
 
-const ROOT = new URL('..', import.meta.url).pathname;
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function sourceFiles(dir) {
     return readdirSync(dir).flatMap((name) => {

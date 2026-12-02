@@ -35,6 +35,7 @@ final class TestRun
         public readonly array $steps = [],
         public readonly array $failedSteps = [],
         public readonly array $extra = [],
+        public readonly bool $verdictDeclared = true,
     ) {}
 
     /** The moment the history row is stamped with: when the verdict fell, else when the run began. */

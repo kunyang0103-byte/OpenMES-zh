@@ -48,7 +48,23 @@ class TestLogImporter
         }
 
         return DB::transaction(function () use ($run, $serialNo, $psn, $options) {
-            $unit = SerialUnit::where('serial_no', $serialNo)->lockForUpdate()->first();
+            $known = SerialUnit::findByIdentifier($serialNo) ?? ($psn ? SerialUnit::findByIdentifier($psn) : null);
+            if ($known?->workOrder?->execution_release_id) {
+                $actor = $options['operator'] ?? $options['actor'] ?? null;
+                abort_unless($actor,403);
+                \App\Services\Execution\Execution::authorize($actor,empty($options['manual_evidence'])
+                    ? \App\Services\Execution\Execution::DEVICE : \App\Services\Execution\Execution::QUALITY);
+                \App\Services\Execution\Execution::require($run->verdictDeclared && ! ($run->verdict === 'pass' && $run->failedSteps)
+                    && (! isset($options['workstation']) || ! $run->station || $options['workstation']->code === $run->station), '设备结果缺少明确判定，或工位和子测试判定冲突。');
+                \App\Models\WorkOrder::whereKey($known->work_order_id)->lockForUpdate()->firstOrFail();
+                \App\Services\Execution\Execution::require(! isset($options['work_order']) || $options['work_order']->id === $known->work_order_id, '测试结果关联的工单不符。');
+                \App\Services\Execution\Execution::require(! $psn || $psn === $known->psn, '测试过程码与整机不符。');
+            } elseif (($options['work_order'] ?? null)?->execution_release_id) {
+                \App\Services\Execution\Execution::require(false,'受控工单需要先登记整机过程码。');
+            }
+            $unit = $known?->workOrder?->execution_release_id
+                ? SerialUnit::lockForUpdate()->findOrFail($known->id)
+                : SerialUnit::where('serial_no', $serialNo)->lockForUpdate()->first();
             // A unit started on its PSN and not labelled yet: the tester knows
             // both numbers, so the SN goes onto that unit instead of a new one.
             if (! $unit && $psn !== null) {
@@ -72,7 +88,11 @@ class TestLogImporter
                 $unit->update($fill);
             }
 
-            if ($run->runId !== null && $unit->history()->where('parameters->run_id', $run->runId)->exists()) {
+            if ($run->runId !== null && ($prior = $unit->history()->where('parameters->run_id', $run->runId)->first())) {
+                if ($unit->workOrder?->execution_release_id) {
+                    \App\Services\Execution\Execution::require($prior->result === $run->verdict && ($prior->parameters['station'] ?? null) === $run->station
+                        && ($prior->parameters['steps'] ?? []) == $run->steps, '同一设备运行号已收到不同的判定或测量结果。');
+                }
                 return ['status' => self::DUPLICATE, 'unit' => $unit, 'entry' => null];
             }
 
@@ -96,13 +116,13 @@ class TestLogImporter
                     'ended_at' => $run->endedAt?->toIso8601String(),
                     'steps' => $run->steps,
                     'failed_steps' => $run->failedSteps,
-                    ...$run->extra,
+                    ...array_diff_key($run->extra, array_flip(['event','run_id','source','station','line','operator','started_at','ended_at','steps','failed_steps'])),
                 ], fn ($v) => $v !== null && $v !== []),
                 'result' => $run->verdict,
                 'skip_fail_policy' => ! empty($options['record_only']),
                 'notes' => $this->notes($run),
                 'processed_at' => $run->processedAt(),
-            ]);
+            ], true, $options['manual_evidence'] ?? []);
 
             return ['status' => self::IMPORTED, 'unit' => $unit->fresh(), 'entry' => $entry];
         });

@@ -2318,6 +2318,7 @@ export default function WorkOrderDetail() {
                     <div className="min-w-0">
                         <div className="flex items-center gap-2.5 flex-wrap">
                             <h1 className="m-0 font-mono text-[22px] font-semibold tracking-[-0.02em] text-om-ink whitespace-nowrap">{workOrder.order_no}</h1>
+                            {workOrder.execution_release_id && <Link className="text-om-accent font-semibold" href={'/operator/execution?order='+encodeURIComponent(workOrder.order_no)}>逐台生产</Link>}
                             <span className={`inline-flex items-center gap-1.5 font-mono text-[9.5px] uppercase tracking-[0.06em] rounded-full px-[9px] py-[3px] whitespace-nowrap ${status.pill}`}>
                                 <span className={`w-1.5 h-1.5 rounded-full ${status.dot}`} />{status.label}
                             </span>

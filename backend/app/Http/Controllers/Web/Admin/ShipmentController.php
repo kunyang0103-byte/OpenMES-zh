@@ -62,7 +62,7 @@ class ShipmentController extends Controller
 
         return Inertia::render('admin/shipments/Show', [
             'basePath' => $this->basePath('/shipments'),
-            'shipment' => ShipmentPresenter::header($shipment->load(ShipmentPresenter::RELATIONS)),
+            'shipment' => ShipmentPresenter::terminal($shipment->load(ShipmentPresenter::RELATIONS)),
             'statusLabels' => ShipmentStatus::labels(),
             'userNames' => $this->userNames(),
             'terminalHref' => route('logistics.loading.show', $shipment),

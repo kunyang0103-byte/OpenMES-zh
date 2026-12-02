@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { __ } from '../../../lib/i18n';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import { InspectionStatus } from './Index';
+import ReceivingSample from './ReceivingSample';
 
 const DISPOSITION_LABEL = {
     accept: 'Accept',
@@ -59,6 +60,14 @@ export default function InspectionShow() {
                 <InspectionStatus status={inspection.status} />
             </div>
 
+            <ReceivingSample inspection={inspection} editable={pending && can.perform} />
+            {inspection.purchase_receipt && (
+                <InlineAlert severity="info" title={__('Purchase delivery inspection')}>
+                    {__('Delivery :delivery, row :row.', { delivery: inspection.purchase_receipt.delivery_no, row: inspection.purchase_receipt.delivery_line_no })}
+                    {' '}{__('A passing result unlocks the separate put-away scan.')}
+                </InlineAlert>
+            )}
+
             <section className="bg-om-card rounded-om-sm shadow-sm">
                 <h2 className="px-5 pt-4 pb-2 text-lg font-semibold text-om-ink">{__('Criteria')}</h2>
                 {inspection.results.length === 0 ? (
@@ -83,7 +92,7 @@ export default function InspectionShow() {
                         className="form-input w-full"
                         rows={2}
                     />
-                    {completeForm.errors.notes && <p className="text-xs text-om-blocked">{completeForm.errors.notes}</p>}
+                    {completeForm.errors.notes && <p role="alert" className="text-xs text-om-blocked">{completeForm.errors.notes}</p>}
                     <Button variant="primary" size="lg" onClick={() => setConfirming(true)} loading={completeForm.processing} disabled={completeForm.processing}>
                         {__('Complete inspection')}
                     </Button>
@@ -101,7 +110,7 @@ export default function InspectionShow() {
                 </section>
             )}
 
-            {!pending && !decided && !can.disposition && (
+            {!pending && !decided && !can.disposition && !(inspection.purchase_receipt && inspection.status === 'pass') && (
                 <InlineAlert severity="info" title={__('Awaiting disposition.')}>
                     {__('A person with the quality disposition permission decides whether this lot is released.')}
                 </InlineAlert>
@@ -113,7 +122,7 @@ export default function InspectionShow() {
                 </InlineAlert>
             )}
 
-            {!pending && can.disposition && (
+            {!pending && can.disposition && !inspection.purchase_receipt?.put_away_at && (
                 <section className="bg-om-card rounded-om-sm shadow-sm p-5 space-y-3">
                     <h2 className="text-lg font-semibold text-om-ink">{decided ? __('Change disposition') : __('Disposition')}</h2>
                     <textarea

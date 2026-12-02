@@ -59,6 +59,7 @@ class NativeTestRunFormat implements TestLogFormat
             steps: $steps,
             failedSteps: $failed,
             extra: array_filter((array) ($row['extra'] ?? []), fn ($v) => $v !== null && $v !== ''),
+            verdictDeclared: self::verdict($row['verdict'] ?? null) !== null || $failed !== [],
         );
     }
 

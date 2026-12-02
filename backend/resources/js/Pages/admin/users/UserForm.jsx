@@ -271,7 +271,7 @@ export default function UserForm({ form, roles = [], workstations = [], crews = 
             {isUser && grantablePermissions.length > 0 && (
                 <section className="border border-om-line2 rounded-om-sm p-4 space-y-3">
                     <div>
-                        <h2 className="text-sm font-semibold text-om-ink">{__('Quality permissions')}</h2>
+                        <h2 className="text-sm font-semibold text-om-ink">{__('Shop-floor and quality permissions')}</h2>
                         <p className="text-xs text-om-faint">{__('Granted to this person in addition to their role.')}</p>
                     </div>
                     {grantablePermissions.map((perm) => {

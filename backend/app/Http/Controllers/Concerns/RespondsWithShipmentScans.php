@@ -23,6 +23,8 @@ trait RespondsWithShipmentScans
         return response()->json(['data' => [
             'scan' => [
                 'id' => $scan->id,
+                'shipment_id' => $shipment->id,
+                'user_id' => $scan->user_id,
                 'scanned_code' => $scan->scanned_code,
                 'unit_type' => $scan->unit_type,
                 'result' => $scan->result,
@@ -30,6 +32,8 @@ trait RespondsWithShipmentScans
                 'shipment_item_id' => $scan->shipment_item_id,
                 'scanned_at' => $scan->scanned_at?->toIso8601String(),
             ],
+            'item' => $scan->item?->only('id','shipment_id','unit_type','identifier','loaded_at','loaded_by_id'),
+            'status' => $shipment->fresh()->status->value,
             'totals' => $totals,
         ]]);
     }

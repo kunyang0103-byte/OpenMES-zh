@@ -49,7 +49,7 @@ class ShipmentLoadingController extends Controller
         $this->authorize('view', $shipment);
 
         return Inertia::render('logistics/Loading', [
-            'shipment' => ShipmentPresenter::header($shipment->load(ShipmentPresenter::RELATIONS)),
+            'shipment' => ShipmentPresenter::terminal($shipment->load(ShipmentPresenter::RELATIONS)),
             'statusLabels' => ShipmentStatus::labels(),
             'canConfirmShort' => $request->user()->can('confirmShort', $shipment),
             'userNames' => User::query()->orderBy('id')->limit(2000)->pluck('name', 'id'),

@@ -33,6 +33,7 @@ export default function OperatorLayout({ children, flush = false }) {
     } = props;
     // Tabs an enabled module registered via MenuRegistry::addOperatorItem().
     const moduleTabs = moduleNav?.operator ?? [];
+    const visibleTabs = line ? operatorTabs : operatorTabs.filter((tab) => ['receiving', 'inspections', 'execution'].includes(tab.key));
     const path = typeof window !== 'undefined' ? window.location.pathname : '';
     // Matched at a path boundary, so a tab for /operator/team is not also
     // active on /operator/teams.
@@ -101,16 +102,16 @@ export default function OperatorLayout({ children, flush = false }) {
                         </>
                     )}
 
-                    {line && (operatorTabs.length > 0 || moduleTabs.length > 0) && (
+                    {(visibleTabs.length > 0 || (line && moduleTabs.length > 0)) && (
                         <nav className="order-last w-full xl:order-none xl:w-auto xl:ml-[18px] flex">
                             <div className="flex flex-wrap gap-[3px] bg-om-bg border border-om-line rounded-[10px] p-[3px]">
                                 {/* Core tabs arrive as data (filter `operator.tabs`), so a module can drop or reorder them. */}
-                                {operatorTabs.map((tab) => (
+                                {visibleTabs.map((tab) => (
                                     <Link key={tab.key} href={withCtx(tab.url)} className={pillCls((tab.prefixes ?? [tab.url]).some(isActive))}>
                                         {__(tab.label)}
                                     </Link>
                                 ))}
-                                {moduleTabs.map((tab) => (
+                                {line && moduleTabs.map((tab) => (
                                     <ModuleTab key={tab.url} href={tab.url} active={isActive(tab.prefix)}>
                                         {__(tab.label)}
                                     </ModuleTab>

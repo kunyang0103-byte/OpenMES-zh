@@ -91,6 +91,7 @@ class ShipmentLoadingService
                 ]));
             }
 
+            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id',$existing->id)->exists(),'逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $existing->update($attributes);
             $this->syncItems($existing, $items);
 
@@ -113,6 +114,7 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
 
+            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->exists(),'逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $shipment->update($attributes);
             if ($items !== null) {
                 $this->syncItems($shipment, $items);
@@ -196,6 +198,9 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
 
+            if (DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->exists()) {
+                \App\Services\Execution\Execution::authorize($user,\App\Services\Execution\Execution::SHIP);
+            }
             $code = $this->normalise($code);
             [$pallet, $carton] = $this->lockUnitsFor($code);
             $verdict = $this->evaluate($shipment, $code, $pallet, $carton);
@@ -390,6 +395,7 @@ class ShipmentLoadingService
                 ])]);
             }
 
+            app(\App\Services\Execution\SalesDispatchService::class)->issue($shipment,$loaded,$user);
             $now = now();
             foreach ($loaded as $item) {
                 if ($item->unit_type === ShipmentItem::TYPE_PALLET && $item->pallet) {
@@ -420,6 +426,7 @@ class ShipmentLoadingService
         return DB::transaction(function () use ($shipment) {
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
+            DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->whereNull('issue_document_id')->delete();
             $shipment->update(['status' => ShipmentStatus::Cancelled->value]);
 
             return $shipment;
@@ -591,6 +598,9 @@ class ShipmentLoadingService
      */
     private function blocker(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton): ?string
     {
+        if ($reason = app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment,$pallet,$carton)) {
+            return $reason;
+        }
         if ($pallet) {
             if ($pallet->status === PalletStatus::Open) {
                 return __('Pallet :code is still open. Close it before loading.', ['code' => $pallet->pallet_no]);

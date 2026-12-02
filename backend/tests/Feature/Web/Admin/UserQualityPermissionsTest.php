@@ -60,7 +60,8 @@ class UserQualityPermissionsTest extends TestCase
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->where('user.permissions', [InspectionPermissions::PERFORM])
-                ->has('grantablePermissions', 2)
+                ->has('grantablePermissions', count(InspectionPermissions::STAFF_GRANTS))
+                ->where('grantablePermissions', fn ($items) => $items->pluck('key')->contains(\App\Services\Execution\Execution::FINAL))
                 ->where('rolePermissions.Supervisor', InspectionPermissions::ALL));
 
         $this->put(route('admin.users.update', $this->operator), $this->payload(['permissions' => []]))

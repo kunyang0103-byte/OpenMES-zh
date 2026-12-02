@@ -60,7 +60,7 @@ class StoreUserRequest extends FormRequest
             // Never to a shared workstation login: these rights are for a named
             // person who answers for the decision.
             'permissions' => ['nullable', 'array', 'prohibited_if:account_type,workstation'],
-            'permissions.*' => ['bail', 'string', 'distinct', Rule::in(InspectionPermissions::ALL), $this->grantablePermission()],
+            'permissions.*' => ['bail', 'string', 'distinct', Rule::in(InspectionPermissions::STAFF_GRANTS), $this->grantablePermission()],
         ]);
     }
 

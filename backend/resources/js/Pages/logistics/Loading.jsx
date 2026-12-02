@@ -34,7 +34,7 @@ async function errorMessage(res) {
  */
 export default function Loading() {
     const { shipment: initial, statusLabels = {}, canConfirmShort, userNames = {} } = usePage().props;
-    const { shipment: live, items, scans, totals } = useShipmentLive(initial.id, initial);
+    const { shipment: live, items, scans, totals, applyScan, applyConfirmation } = useShipmentLive(initial.id, initial);
     const shipment = { ...initial, ...live };
     const active = shipment.status === 'planned' || shipment.status === 'loading';
 
@@ -65,6 +65,7 @@ export default function Loading() {
             const res = await apiCall(`/logistics/loading/${shipment.id}/scan`, 'POST', { code: value });
             if (res.ok) {
                 const { data } = await res.json();
+                applyScan(data);
                 show(data.scan.result, `${resultLabel(data.scan.result)} · ${data.scan.scanned_code}`, data.scan.message);
             } else {
                 show('blocked', `${__('Scan refused')} · ${value}`, await errorMessage(res));
@@ -93,6 +94,7 @@ export default function Loading() {
         try {
             const res = await apiCall(`/logistics/loading/${shipment.id}/items/${item.id}/unload`, 'POST', {});
             if (res.ok) {
+                applyScan((await res.json()).data);
                 show('removed', `${__('Removed')} · ${item.identifier}`, __(':identifier taken off the load.', { identifier: item.identifier }));
             } else {
                 show('blocked', __('Undo refused'), await errorMessage(res));
@@ -109,6 +111,7 @@ export default function Loading() {
         try {
             const res = await apiCall(`/logistics/loading/${shipment.id}/confirm`, 'POST', withReason ? { short_reason: reason } : {});
             if (res.ok) {
+                applyConfirmation((await res.json()).data);
                 setConfirmOpen(false);
                 setLast({ result: 'loaded', title: __('Loading confirmed'), message: __('Shipment :no has left. Pallets are marked as shipped.', { no: shipment.shipment_no }) });
                 toast({ severity: 'success', title: __('Loading confirmed'), body: shipment.shipment_no });

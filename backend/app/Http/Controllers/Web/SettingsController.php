@@ -896,7 +896,7 @@ class SettingsController extends Controller
 
         // The same matrix for the quality permissions (inspector / disposition).
         $grantMatrix = $roles->mapWithKeys(fn ($role) => [
-            $role->name => $role->permissions->pluck('name')->intersect(InspectionPermissions::ALL)->values()->all(),
+            $role->name => $role->permissions->pluck('name')->intersect(InspectionPermissions::STAFF_GRANTS)->values()->all(),
         ]);
 
         return Inertia::render('settings/Access', [
@@ -955,7 +955,7 @@ class SettingsController extends Controller
                 foreach ($grants[$roleName] as $name) {
                     \Spatie\Permission\Models\Permission::findOrCreate($name, 'web');
                 }
-                $names = $names->reject(fn ($p) => in_array($p, InspectionPermissions::ALL, true))
+                $names = $names->reject(fn ($p) => in_array($p, InspectionPermissions::STAFF_GRANTS, true))
                     ->merge($grants[$roleName]);
             }
 

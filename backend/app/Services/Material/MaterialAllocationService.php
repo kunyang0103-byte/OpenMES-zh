@@ -656,6 +656,7 @@ class MaterialAllocationService
         array $picksByMaterial = [],
         ?int $attributeStepId = null,
     ): Collection {
+        \App\Services\Execution\Execution::require(! $batch->workOrder->execution_release_id,'受控工单须扫码发料和签收。');
         $bom = $batch->workOrder->process_snapshot['bom'] ?? [];
 
         if (empty($bom)) {

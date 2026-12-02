@@ -93,6 +93,7 @@ class SerialUnitController extends Controller
     public function recordStep(RecordSerialUnitStepRequest $request, SerialUnit $serialUnit): JsonResponse
     {
         $data = $request->validated();
+        \App\Services\Execution\Execution::require(! $serialUnit->workOrder?->execution_release_id, '受控工单请从逐台过站或设备结果入口登记。');
 
         $step = isset($data['batch_step_id']) ? BatchStep::find($data['batch_step_id']) : null;
 

@@ -29,7 +29,7 @@ class UpdateRoleTabAccessRequest extends FormRequest
             // No `distinct`: on a nested wildcard it compares across roles, and
             // two roles holding the same grant is the normal case. A repeat
             // within one role is harmless — the controller de-duplicates.
-            'grants.*.*' => ['string', Rule::in(InspectionPermissions::ALL)],
+            'grants.*.*' => ['string', Rule::in(InspectionPermissions::STAFF_GRANTS)],
         ];
     }
 }

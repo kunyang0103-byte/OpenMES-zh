@@ -230,6 +230,7 @@ class WorkOrderManagementController extends Controller
             'workOrder' => [
                 'id' => $workOrder->id,
                 'order_no' => $workOrder->order_no,
+                'execution_release_id' => $workOrder->execution_release_id,
                 'snapshot_version' => $workOrder->snapshot_version,
                 'customer_order_no' => $workOrder->customer_order_no,
                 'customer_name' => $workOrder->customer?->name,

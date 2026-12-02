@@ -63,6 +63,23 @@ class DispositionService
                 throw new \DomainException(__('Complete the inspection before applying a disposition.'));
             }
 
+            $receipt = $locked->purchaseReceipt()->first();
+            if ($receipt) {
+                if (DB::table('receiving_supplier_returns')->where('purchase_receipt_id',$receipt->id)->exists()) {
+                    throw new \DomainException('该收货批次已办理实物退货，请按原记录追溯。');
+                }
+                if ($receipt->resolution()) {
+                    throw new \DomainException('已建立分拣或让步记录，请按该记录完成处置。');
+                }
+                if ($receipt->put_away_at) {
+                    throw new \DomainException(__('This receipt has already been put away. Its inspection disposition is locked.'));
+                }
+                if ($disposition === Inspection::DISPOSITION_ACCEPT_WITH_DEVIATION
+                    || ($disposition === Inspection::DISPOSITION_ACCEPT && $locked->status !== Inspection::STATUS_PASS)) {
+                    throw new \DomainException(__('This receiving exception requires a separate approved resolution before put-away.'));
+                }
+            }
+
             $locked->update([
                 'disposition' => $disposition,
                 'disposition_notes' => $notes,
@@ -71,7 +88,7 @@ class DispositionService
             ]);
 
             $lotStatus = $this->mapDispositionToLotStatus($disposition);
-            if ($lotStatus === null) {
+            if ($lotStatus === null || $receipt) {
                 return;
             }
 

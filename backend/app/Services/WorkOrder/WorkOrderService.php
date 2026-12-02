@@ -177,6 +177,7 @@ class WorkOrderService
     public function createWorkOrder(array $data): WorkOrder
     {
         return DB::transaction(function () use ($data) {
+            $data = app(\App\Services\Execution\ReleaseService::class)->selectedTemplate($data);
             // Build the immutable process snapshot from the selected BOM(s).
             // With no explicit selection this resolves the single active template
             // for the product type - the legacy single-BOM behaviour.

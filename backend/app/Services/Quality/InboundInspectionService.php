@@ -12,6 +12,7 @@ use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
 class InboundInspectionService
@@ -144,7 +145,15 @@ class InboundInspectionService
                 throw InspectionNotCompletableException::withoutCriteria();
             }
 
+            $purchaseReceipt = $inspection->purchaseReceipt()->exists();
+            if ($purchaseReceipt && $inspection->results->contains(fn ($result) => $result->required && $result->is_passed === null)) {
+                throw ValidationException::withMessages(['notes' => __('Record every required result before completing this receiving inspection.')]);
+            }
+
             $overall = $this->evaluateOverall($inspection);
+            if ($purchaseReceipt) {
+                $overall = app(ReceivingSamplingService::class)->apply($inspection->id,$overall);
+            }
 
             $inspection->update([
                 'status' => $overall,
@@ -157,7 +166,7 @@ class InboundInspectionService
                 $inspection->update(['issue_id' => $issue->id]);
             }
 
-            if ($completedBy?->can('disposition', $inspection)) {
+            if (! $purchaseReceipt && $completedBy?->can('disposition', $inspection)) {
                 $this->lots->ensureFromInspection(
                     $inspection,
                     $overall === Inspection::STATUS_FAIL ? MaterialLot::STATUS_QUARANTINE : MaterialLot::STATUS_RELEASED,

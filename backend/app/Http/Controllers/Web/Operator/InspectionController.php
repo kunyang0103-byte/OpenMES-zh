@@ -86,15 +86,20 @@ class InspectionController extends Controller
 
         return Inertia::render('operator/inspections/Show', [
             'line' => $this->line($request),
+            'sampling' => collect((array) app(\App\Services\Quality\ReceivingSamplingService::class)->sample($inspection->id))->except('evidence_path')->all(),
             'inspection' => $inspection->load([
                 'results' => fn ($q) => $q->orderBy('id'),
                 'material:id,code,name,unit_of_measure',
                 'plan:id,name,version',
-                'inspector:id,name',
+                'inspector:id,name', 'purchaseReceipt:id,inspection_id,delivery_no,delivery_line_no,put_away_at',
             ]),
             'dispositions' => array_values(array_filter(
                 Inspection::DISPOSITIONS,
-                fn ($d) => $d !== Inspection::DISPOSITION_PENDING,
+                fn ($d) => $d !== Inspection::DISPOSITION_PENDING
+                    && (! $inspection->purchaseReceipt || (
+                        $d !== Inspection::DISPOSITION_ACCEPT_WITH_DEVIATION
+                        && ($d !== Inspection::DISPOSITION_ACCEPT || $inspection->status === Inspection::STATUS_PASS)
+                    )),
             )),
             'can' => $this->abilities($request->user(), $inspection),
         ]);

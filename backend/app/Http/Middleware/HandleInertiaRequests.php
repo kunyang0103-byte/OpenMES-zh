@@ -205,6 +205,17 @@ class HandleInertiaRequests extends Middleware
             $tabs[] = ['key' => 'inspections', 'label' => 'Inspections', 'url' => '/operator/inspections', 'prefixes' => ['/operator/inspections']];
         }
 
+        if ($user && ! $user->isWorkstationAccount()
+            && ($user->checkPermissionTo(\App\Support\InspectionPermissions::RECEIVE)
+                || $user->checkPermissionTo(\App\Support\InspectionPermissions::CLOSE_RECEIVING))) {
+            $tabs[] = ['key' => 'receiving', 'label' => 'Scan receiving', 'url' => '/operator/receiving', 'prefixes' => ['/operator/receiving']];
+        }
+
+        if ($user && ! $user->isWorkstationAccount() && collect([...\App\Services\Execution\Execution::GRANTS,
+            \App\Support\InspectionPermissions::RECEIVE,\App\Support\InspectionPermissions::CLOSE_RECEIVING,\App\Support\InspectionPermissions::DISPOSITION,'create work orders'])
+            ->contains(fn($right) => $user->checkPermissionTo($right))) {
+            $tabs[] = ['key'=>'execution','label'=>'逐台生产','url'=>'/operator/execution','prefixes'=>['/operator/execution']];
+        }
         return array_values(app(\App\Extension\FilterRegistry::class)->filter('operator.tabs', $tabs, ['user' => $user]));
     }
 

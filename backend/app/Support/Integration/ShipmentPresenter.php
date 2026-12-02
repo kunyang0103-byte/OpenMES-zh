@@ -41,6 +41,15 @@ class ShipmentPresenter
         ];
     }
 
+    /** Initial dock state, also available when the realtime subscription is starting. */
+    public static function terminal(Shipment $shipment): array
+    {
+        return self::header($shipment) + [
+            'items' => $shipment->items()->orderBy('id')->get(['id','shipment_id','unit_type','identifier','loaded_at','loaded_by_id']),
+            'scans' => $shipment->scans()->reorder()->latest('id')->limit(200)->get(['id','shipment_id','scanned_code','unit_type','shipment_item_id','result','message','user_id','scanned_at']),
+        ];
+    }
+
     /** Header plus the load result. @return array<string, mixed> */
     public static function present(Shipment $shipment): array
     {

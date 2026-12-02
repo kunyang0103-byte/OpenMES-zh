@@ -40,7 +40,7 @@ class AccessQualityGrantsTest extends TestCase
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->component('settings/Access')
-                ->has('grants', 2)
+                ->has('grants', count(InspectionPermissions::STAFF_GRANTS))
                 ->where('grants.0.key', InspectionPermissions::PERFORM)
                 ->where('grantMatrix.Supervisor', InspectionPermissions::ALL)
                 ->where('grantMatrix.Operator', []));

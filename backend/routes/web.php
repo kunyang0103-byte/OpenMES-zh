@@ -284,6 +284,19 @@ Route::middleware('auth')->group(function () {
 
     // Operator routes (Operator, Supervisor, Admin)
     Route::prefix('operator')->name('operator.')->middleware('role:Operator|Supervisor|Admin')->group(function () {
+        Route::post('/execution/sampling-rule', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'publish']);
+        Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'record'])->whereNumber('inspection');
+        Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'photo'])->whereNumber('inspection');
+        Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
+        Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
+        Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
+        Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
+            Route::get('/', 'index')->name('index');
+            Route::post('/', 'store')->name('store');
+            Route::get('/{receipt}/label', 'label')->name('label')->whereNumber('receipt');
+            Route::post('/{receipt}/put-away', 'putAway')->name('put-away')->whereNumber('receipt');
+            Route::post('/purchase-lines/{purchaseLine}/close', 'close')->name('close')->whereNumber('purchaseLine');
+        });
         Route::get('/select-line', [OperatorLineController::class, 'index'])->name('select-line');
         Route::post('/select-line', [OperatorLineController::class, 'select'])->name('select-line.post');
         Route::get('/queue', [OperatorWorkOrderController::class, 'queue'])->name('queue');

@@ -1,0 +1,380 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\MaterialLot;
+use App\Models\Pallet;
+use App\Models\PurchaseOrderLine;
+use App\Models\PurchaseReceipt;
+use App\Models\SerialUnit;
+use App\Models\Shipment;
+use App\Models\StockDocument;
+use App\Models\WorkOrder;
+use App\Services\Warehouse\StockDocumentService;
+use Database\Seeders\IssueTypesSeeder;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as ClientRequest;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
+use Tests\Support\SerialExecutionFixture;
+use Tests\TestCase;
+
+class SerialExecutionWorkflowTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $fixture;
+
+    private WorkOrder $order;
+
+    private string $lot;
+
+    private array $stations;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->seed(IssueTypesSeeder::class);
+        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->stations = array_map(fn ($s) => $s->id, $this->fixture['stations']);
+        $this->sync(SerialExecutionFixture::snapshot());
+    }
+
+    private function sync(array $payload, bool $successful = true): void
+    {
+        config(['execution.erp_snapshot_url' => 'https://erp.example.test/snapshot']);
+        Http::preventStrayRequests();
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::fake(['erp.example.test/*' => Http::response($payload)]);
+        $status = Artisan::call('execution:sync-erp');
+        $this->assertSame($successful ? 0 : 1, $status, Artisan::output());
+        Http::assertSent(fn (ClientRequest $r) => $r->method() === 'GET');
+    }
+
+    private function asRole(string $key): self
+    {
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($this->fixture['users'][$key], 'web');
+
+        return $this;
+    }
+
+    private function act(string $role, string $action, array $data, bool $ok = true)
+    {
+        $response = $this->asRole($role)->post('/operator/execution/'.$action, $data);
+        if ($ok) {
+            $response->assertRedirect()->assertSessionHasNoErrors();
+            $this->assertStringContainsString($action === 'shipment' ? '/logistics/loading/' : '/operator/execution', (string) $response->headers->get('Location'), $role.' '.$action);
+        } else {
+            $response->assertSessionHasErrors();
+        }
+
+        return $response;
+    }
+
+    private function setupOrder(int $qty = 4): void
+    {
+        foreach ($this->fixture['revisions'] as $rev) {
+            $this->act('engineer', 'configure', ['revision_id' => $rev->id, 'rules' => SerialExecutionFixture::rules(), 'fqc' => ['外观', '铭牌']]);
+            $this->act('quality', 'approve-recipe', ['revision_id' => $rev->id]);
+        }
+        foreach (['operator', 'tester', 'quality', 'fqc'] as $role) {
+            foreach ($this->stations as $station) {
+                $this->act('supervisor', 'qualify', ['person_id' => $this->fixture['users'][$role]->id, 'station_id' => $station, 'expiry' => today()->addYear()->toDateString()]);
+                $this->act('engineer', 'certify', ['qualification_id' => DB::table('execution_qualifications')->latest('id')->value('id')]);
+            }
+        }
+        $this->act('pmc', 'create-order', ['order_no' => 'E2E', 'sales_order' => 'CDU-SO', 'revision_id' => $this->fixture['revisions']['A']->id,
+            'line_id' => $this->fixture['line']->id, 'quantity' => $qty]);
+        $this->order = WorkOrder::where('order_no', 'E2E')->sole();
+        $this->assertNotNull($this->order->execution_release_id);
+    }
+
+    private function receive(int $qty, float $measurement, string $row): PurchaseReceipt
+    {
+        $line = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        $this->asRole('receiving')->post('/operator/receiving', ['purchase_line_id' => $line->id, 'order_no' => 'CDU-PO', 'material_code' => 'CDU-PUMP',
+            'supplier_code' => 'CDU-SUP', 'delivery_no' => 'D-E2E', 'delivery_line_no' => $row, 'received_qty' => $qty, 'material_revision' => 'A'])->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::where('delivery_line_no', $row)->sole();
+        $inspection = $receipt->inspection;
+        $base = '/operator/inspections/'.$inspection->id;
+        $this->patch($base.'/results/'.$inspection->results->sole()->id, ['value_numeric' => $measurement])->assertSessionHasNoErrors();
+        $this->post($base.'/complete')->assertSessionHasNoErrors();
+
+        return $receipt->fresh();
+    }
+
+    private function launch(int $n, bool $ok = true): void
+    {
+        $this->act('operator', 'launch', ['order_id' => $this->order->id, 'psn' => 'E-PSN-'.$n, 'station_id' => $this->stations[0]], $ok);
+    }
+
+    private function transfer(int $qty, string $ref): int
+    {
+        $this->act('receiving', 'dispatch-material', ['order_id' => $this->order->id, 'lot' => $this->lot, 'quantity' => $qty, 'reference' => $ref]);
+        $id = DB::table('execution_transfers')->where('reference', $ref)->value('id');
+        $this->act('operator', 'sign-material', ['order_id' => $this->order->id, 'transfer_id' => $id, 'lot' => $this->lot, 'quantity' => $qty]);
+
+        return $id;
+    }
+
+    private function runTest(int $n, string $key, string $verdict)
+    {
+        $payload = ['serial_no' => 'E-PSN-'.$n, 'station' => 'CDU-S2', 'run_id' => $key, 'verdict' => $verdict, 'ended_at' => now()->utc()->toIso8601String(),
+            'steps' => [['id' => 'P', 'verdict' => $verdict, 'measurements' => [['name' => '压力', 'value' => $verdict === 'pass' ? 1.1 : 0.8, 'unit' => 'MPa', 'low' => 1.0]]]]];
+
+        return $this->asRole('tester')->postJson('/api/v1/test-runs', $payload);
+    }
+
+    private function assemble(int $i, bool $bind = true): void
+    {
+        $p = ['serial' => 'E-PSN-'.$i, 'number' => 1, 'station_id' => $this->stations[0]];
+        if ($bind) {
+            $this->act('operator', 'bind', [...$p, 'lot' => $this->lot, 'quantity' => 1]);
+        }
+        $this->act('quality', 'ipqc', [...$p, 'scope' => 'unit', 'passed' => true, 'reason' => '逐件核对']);
+        $this->act('operator', 'finish', [...$p, 'checks' => ['装配方向正确', '已阅读作业指导']]);
+        $this->act('operator', 'start', [...$p, 'number' => 2, 'station_id' => $this->stations[1]]);
+    }
+
+    public function test_four_units_through_receiving_rework_individual_release_and_sales_shipment(): void
+    {
+        $this->setupOrder();
+        $this->launch(1, false);
+        $receipt = $this->receive(6, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(4, 'ISSUE-1');
+        for ($i = 1; $i <= 4; $i++) {
+            $this->launch($i);
+        }
+        $this->launch(1);
+        $this->launch(5, false);
+        $this->assertDatabaseCount('execution_cards', 4);
+        $psn = ['serial' => 'E-PSN-1'];
+        $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []], false);
+        $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => 'UNREGISTERED', 'quantity' => 1], false);
+        $wrong = MaterialLot::factory()->create(['lot_number' => 'WRONG-PART', 'material_id' => \App\Models\Material::where('code', 'CDU-WRONG')->value('id')]);
+        $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => $wrong->lot_number, 'quantity' => 1], false);
+        for ($i = 1; $i <= 4; $i++) {
+            $this->assemble($i);
+        }
+        $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []], false);
+        $this->runTest(1, 'R1', 'fail')->assertCreated();
+        $this->runTest(1, 'R1', 'fail')->assertOk()->assertJsonPath('status', 'duplicate');
+        $this->assertSame('blocked', SerialUnit::findByIdentifier('E-PSN-1')->status);
+        $this->assertSame('in_production', SerialUnit::findByIdentifier('E-PSN-2')->status);
+        $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01'], false);
+        $stock = app(StockDocumentService::class);
+        $draft = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => \App\Models\Warehouse::where('code', 'CDU-FG')->value('id'),
+            'work_order_id' => $this->order->id, 'lines' => [['product_type_id' => $this->order->product_type_id, 'quantity' => 4]]], $this->fixture['users']['receiving']);
+        try {
+            $stock->post($draft, $this->fixture['users']['receiving']);
+            $this->fail('Unlinked aggregate finished-goods receipt passed');
+        } catch (ValidationException) {
+            $this->assertTrue($draft->fresh()->isDraft());
+        }
+        for ($i = 2; $i <= 4; $i++) {
+            $this->runTest($i, 'FIRST-'.$i, 'pass')->assertCreated();
+            $this->finishStore($i);
+        }
+        $this->assertDatabaseCount('execution_stock_units', 3);
+        $this->act('quality', 'rework', [...$psn, 'number' => 1, 'test_step' => 2, 'reason' => '检查并更换水泵']);
+        $this->act('operator', 'claim', $psn);
+        $bound = SerialUnit::findByIdentifier('E-PSN-1')->components()->installed()->sole();
+        $this->act('operator', 'remove', [...$psn, 'component_id' => $bound->id, 'station_id' => $this->stations[0], 'reason' => '气密不合格']);
+        $m = ['order_id' => $this->order->id, 'lot' => $this->lot, 'quantity' => 1, 'reference' => 'EX-1'];
+        $this->act('receiving', 'dispatch-material', $m, false);
+        $this->act('operator', 'extra', ['order_id' => $this->order->id, 'material_id' => $this->fixture['material']->id, 'quantity' => 1, 'reason' => '返工换件']);
+        $approval = ['order_id' => $this->order->id, 'request_id' => DB::table('execution_extra_requests')->value('id')];
+        $this->act('engineer', 'approve-extra', [...$approval, 'side' => 'engineering']);
+        $this->act('receiving', 'dispatch-material', $m, false);
+        $this->act('quality', 'approve-extra', [...$approval, 'side' => 'quality']);
+        $this->transfer(1, 'EX-1');
+        $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1]);
+        $this->act('operator', 'repair', [...$psn, 'reason' => '已记录拆装与换件']);
+        $this->assemble(1, false);
+        $this->runTest(1, 'R2', 'pass')->assertCreated();
+        $this->assertSame('closed', DB::table('execution_reworks')->value('status'));
+        $this->finishStore(1);
+        $this->assertSame('DONE', $this->order->fresh()->status);
+        $this->assertDatabaseCount('execution_stock_units', 4);
+        $this->asRole('operator');
+        $pallet = Pallet::create(['work_order_id' => $this->order->id, 'batch_id' => $this->order->batches()->firstOrFail()->id, 'status' => 'open', 'qty' => 0]);
+        for ($i = 1; $i <= 4; $i++) {
+            $this->postJson('/packaging/scan-unit', ['psn' => 'E-SN-'.$i, 'pallet_id' => $pallet->id])->assertOk();
+        }
+        $this->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertOk();
+        $parts = array_map(fn ($i) => ['line' => '10', 'serial' => 'E-SN-'.$i], range(1, 4));
+        $this->act('shipping', 'shipment', ['sales_order' => 'CDU-OTHER', 'shipment_no' => 'WRONG', 'rows' => $parts], false);
+        $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'LOAD', 'rows' => $parts]);
+        $ship = Shipment::where('shipment_no', 'LOAD')->sole();
+        $dock = '/logistics/loading/'.$ship->id;
+        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk();
+        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk();
+        $this->postJson($dock.'/confirm')->assertOk();
+        $this->assertSame('confirmed', $ship->fresh()->getRawOriginal('status'));
+        $this->assertSame(4, SerialUnit::where('work_order_id', $this->order->id)->where('status', 'shipped')->count());
+        $this->assertSame(4, DB::table('execution_dispatch_units')->whereNotNull('issue_document_id')->count());
+    }
+
+    public function test_qualified_workers_bom_revision_native_entrypoints_and_unstarted_change_boundary(): void
+    {
+        $this->setupOrder(4);
+        $r = $this->receive(4, 10, '1');
+        $this->lot = $r->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(2, 'A-ISSUE');
+        DB::table('execution_qualifications')->where('workstation_id', $this->stations[0])->where('user_id', $this->fixture['users']['operator']->id)
+            ->update(['valid_until' => today()->subDay()]);
+        $this->launch(1, false);
+        $this->act('supervisor', 'qualify', ['person_id' => $this->fixture['users']['operator']->id, 'station_id' => $this->stations[0], 'expiry' => today()->addYear()->toDateString()]);
+        $this->launch(1, false);
+        $this->act('quality', 'certify', ['qualification_id' => DB::table('execution_qualifications')->where('user_id', $this->fixture['users']['operator']->id)->where('workstation_id', $this->stations[0])->value('id')]);
+        $this->launch(1);
+        $unit = SerialUnit::findByIdentifier('E-PSN-1');
+        $last = $unit->batch->steps()->where('step_number', 2)->sole();
+        $this->asRole('operator')->postJson("/api/v1/serial-units/{$unit->id}/steps", ['batch_step_id' => $last->id, 'workstation_id' => $this->stations[1]])->assertUnprocessable();
+        $this->asRole('operator')->postJson("/api/v1/batch-steps/{$last->id}/start")->assertUnprocessable();
+        $wrong = MaterialLot::factory()->create(['material_id' => $this->fixture['material']->id, 'lot_number' => 'WRONG-REV', 'status' => 'released', 'extra_data' => ['revision' => 'B']]);
+        $this->act('operator', 'bind', ['serial' => 'E-PSN-1', 'station_id' => $this->stations[0], 'lot' => $wrong->lot_number, 'quantity' => 1], false);
+        $this->act('engineer', 'change-revision', ['order_id' => $this->order->id, 'revision_id' => $this->fixture['revisions']['B']->id, 'reason' => '未上线范围换用 B 版']);
+        $this->assertSame('B', $this->order->fresh()->productRevision->revision_code);
+        $this->assertSame('B', $this->order->fresh()->process_snapshot['bom'][0]['material_revision']);
+        $old = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->sole()->release_id;
+        $this->assertSame('A', \App\Services\Execution\Execution::plan($old)['revision']);
+        $this->assertEquals(1, $unit->batch->fresh()->target_qty);
+        $this->launch(2, false);
+        $this->act('receiving', 'return-material', ['order_id' => $this->order->id, 'transfer_id' => DB::table('execution_transfers')->value('id'),
+            'lot' => $this->lot, 'quantity' => 1, 'reference' => 'RETURN-1', 'reason' => '退未使用余料']);
+        $this->act('receiving', 'return-material', ['order_id' => $this->order->id, 'transfer_id' => DB::table('execution_transfers')->value('id'),
+            'lot' => $this->lot, 'quantity' => 5, 'reference' => 'RETURN-EXCESS', 'reason' => '测试'], false);
+    }
+
+    public function test_sampling_photo_is_pinned_and_only_sorted_good_pieces_enter_stock(): void
+    {
+        Storage::fake('local');
+        $plan = \App\Models\InspectionPlan::where('material_id', $this->fixture['material']->id)->sole();
+        $rule = ['plan_id' => $plan->id, 'revision' => 'A', 'sip_ref' => 'SIP-TEST-1', 'aql' => '企业样例', 'photo' => true, 'bands' => [
+            ['min' => 1, 'max' => 4, 'size' => 1, 'accept' => 0, 'reject' => 1], ['min' => 5, 'max' => 100, 'size' => 3, 'accept' => 0, 'reject' => 1]]];
+        $this->asRole('quality')->post('/operator/execution/sampling-rule', $rule)->assertSessionHasNoErrors();
+        $line = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        $this->asRole('receiving')->post('/operator/receiving', ['purchase_line_id' => $line->id, 'order_no' => 'CDU-PO', 'material_code' => 'CDU-PUMP',
+            'supplier_code' => 'CDU-SUP', 'delivery_no' => 'SIP-D', 'delivery_line_no' => '1', 'received_qty' => 8, 'material_revision' => 'A'])->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::sole();
+        $inspection = $receipt->inspection;
+        $base = '/operator/inspections/'.$inspection->id;
+        $this->patch($base.'/results/'.$inspection->results->sole()->id, ['value_numeric' => 10])->assertSessionHasNoErrors();
+        $this->post($base.'/complete')->assertSessionHasErrors();
+        $this->post($base.'/sampling', ['sampled_qty' => 3, 'defective_qty' => 1, 'defect_category' => '外观'])->assertSessionHasErrors();
+        $photo = UploadedFile::fake()->image('sample.jpg');
+        $this->post($base.'/sampling', ['sampled_qty' => 3, 'defective_qty' => 1, 'defect_category' => '外观', 'photo' => $photo])->assertSessionHasNoErrors();
+        $this->post($base.'/complete')->assertSessionHasNoErrors();
+        $this->assertSame('fail', $inspection->fresh()->status);
+        $this->get($base.'/sampling/photo')->assertOk();
+        $this->act('quality', 'resolution', ['receipt_id' => $receipt->id, 'quantity' => 7, 'deviation' => false, 'reason' => '逐件分拣后 7 件合格']);
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $receipt->fresh()->putAwayLotNumber(), 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->assertEquals(7, $this->fixture['material']->fresh()->stock_quantity);
+        $this->assertEquals(1, MaterialLot::where('status', 'quarantine')->sole()->quantity_received);
+    }
+
+    public function test_component_serials_are_linked_to_inbound_lot_and_cannot_be_used_twice(): void
+    {
+        $this->setupOrder(2);
+        $this->fixture['material']->update(['tracking_type' => 'serial']);
+        $r = $this->receive(2, 10, '1');
+        $this->lot = $r->inspection->lot_number;
+        $put = ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'];
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", $put)->assertSessionHasErrors();
+        $this->post("/operator/receiving/{$r->id}/put-away", [...$put, 'serials' => ['PART-A', 'PART-B']])->assertSessionHasNoErrors();
+        $this->transfer(2, 'SERIAL-ISSUE');
+        $this->launch(1);
+        $this->launch(2);
+        $bind = ['serial' => 'E-PSN-1', 'station_id' => $this->stations[0], 'quantity' => 1];
+        $this->act('operator', 'bind', [...$bind, 'lot' => $this->lot], false);
+        $this->act('operator', 'bind', [...$bind, 'lot' => 'PART-A']);
+        $this->act('operator', 'bind', [...$bind, 'serial' => 'E-PSN-2', 'lot' => 'PART-A'], false);
+        $link = SerialUnit::findByIdentifier('E-PSN-1')->components()->sole();
+        $this->assertSame($r->inspection->id, $link->materialLot->inspection_id);
+        $this->assertSame('PART-A', $link->identifier);
+    }
+
+    public function test_batch_hold_and_quality_supplement_need_independent_clearance_and_evidence(): void
+    {
+        Storage::fake('local');
+        $this->setupOrder(2);
+        $r = $this->receive(2, 10, '1');
+        $this->lot = $r->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(2, 'ISSUE');
+        $this->launch(1);
+        $this->launch(2);
+        $this->act('quality', 'ipqc', ['serial' => 'E-PSN-1', 'number' => 1, 'passed' => false, 'scope' => 'batch', 'reason' => '影响范围待核对']);
+        $this->act('operator', 'bind', ['serial' => 'E-PSN-2', 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1], false);
+        $this->act('quality', 'clear-hold', ['serial' => 'E-PSN-1', 'hold_id' => DB::table('execution_holds')->value('id'), 'reason' => '已全批复核']);
+        $this->assemble(1);
+        $data = ['serial' => 'E-PSN-1', 'station_id' => $this->stations[1], 'run_id' => 'SUP-1', 'verdict' => 'pass', 'ended_at' => now()->toIso8601String(), 'reason' => '设备离线，核对原记录'];
+        $this->act('quality', 'supplement', $data, false);
+        $this->act('quality', 'supplement', [...$data, 'original' => UploadedFile::fake()->createWithContent('raw.txt', 'SYNTHETIC PRESSURE PASS')]);
+        $stored = DB::table('execution_tests')->sole();
+        $this->assertSame('manual', $stored->source);
+        $this->assertSame(hash('sha256', 'SYNTHETIC PRESSURE PASS'), $stored->evidence_sha256);
+        $this->asRole('quality')->get('/operator/execution/evidence/'.$stored->id)->assertOk();
+        $this->asRole('operator')->get('/operator/execution/evidence/'.$stored->id)->assertForbidden();
+        $this->finishStore(1);
+    }
+
+    public function test_return_to_supplier_restores_only_the_physically_returned_balance_once(): void
+    {
+        $receipt = $this->receive(5, 11, '1');
+        $this->act('quality', 'resolution', ['receipt_id' => $receipt->id, 'quantity' => 3, 'deviation' => false, 'reason' => '分拣出两件不合格']);
+        $handoff = ['receipt_id' => $receipt->id, 'reference' => 'RTN-SUP-1', 'quantity' => 2, 'reason' => '退货交接'];
+        $this->act('receiving', 'supplier-return', $handoff, false);
+        $this->act('quality', 'allow-return', ['receipt_id' => $receipt->id]);
+        $this->act('receiving', 'supplier-return', $handoff);
+        $this->act('receiving', 'supplier-return', $handoff);
+        $this->act('receiving', 'supplier-return', [...$handoff, 'reference' => 'RTN-SUP-2', 'quantity' => 1], false);
+        $this->assertDatabaseCount('receiving_supplier_returns', 1);
+        $this->assertSame(97.0, $receipt->purchaseOrderLine->remainingQuantity());
+        $this->assertSame('rejected', MaterialLot::where('id', $receipt->resolution()->held_lot_id)->value('status'));
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $receipt->putAwayLotNumber(), 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->assertEquals(3, $this->fixture['material']->fresh()->stock_quantity);
+    }
+
+    private function finishStore(int $i): void
+    {
+        $psn = ['serial' => 'E-PSN-'.$i];
+        $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []]);
+        $this->act('operator', 'label', [...$psn, 'sn' => 'E-SN-'.$i, 'station_id' => $this->stations[1]]);
+        $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01'], false);
+        $this->act('fqc', 'fqc', [...$psn, 'checks' => ['外观', '铭牌']]);
+        $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01']);
+        $this->act('receiving', 'store-product', [...$psn, 'bin' => 'CDU-F01']);
+    }
+
+    public function test_deviation_needs_three_distinct_people_and_posts_only_accepted_quantity(): void
+    {
+        $r = $this->receive(5, 10.6, '1');
+        $this->act('quality', 'resolution', ['receipt_id' => $r->id, 'quantity' => 3, 'deviation' => true, 'reason' => '分拣复核确认三件可让步']);
+        $data = ['lot_code' => $r->fresh()->putAwayLotNumber(), 'location_code' => 'CDU-R01'];
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", $data)->assertSessionHasErrors('lot_code');
+        $this->act('engineer','approve-resolution',['receipt_id' => $r->id, 'side' => 'engineering']);
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away",$data)->assertSessionHasErrors('lot_code');
+        $this->act('buyer','approve-resolution',['receipt_id' => $r->id, 'side' => 'purchasing']);
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away",$data)->assertSessionHasNoErrors();
+        $this->assertEquals(3,$this->fixture['material']->fresh()->stock_quantity);
+        $this->assertEquals(2,MaterialLot::where('status','quarantine')->sole()->quantity_received);
+        $this->assertEquals(3,MaterialLot::where('status','released')->sole()->quantity_available);
+        $this->sync(['snapshot_at' => now()->toIso8601String(), 'posted_receipts' => [['supplier_code' => 'CDU-SUP', 'delivery_no' => 'D-E2E', 'delivery_line_no' => '1', 'quantity' => 3, 'erp_reference' => 'ERP-REC-1/1']]]);
+        $this->assertSame('ERP-REC-1/1',$r->fresh()->stockDocument->erp_reference);
+        $this->assertSame(95.0,$r->purchaseOrderLine->remainingQuantity());
+    }
+}

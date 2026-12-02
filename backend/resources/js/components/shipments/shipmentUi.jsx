@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { StatusPill } from '@openmes/ui';
 import { useSyncedShape } from '../../lib/useSyncedShape';
 import { __, formatDateTime } from '../../lib/i18n';
@@ -50,25 +50,42 @@ export function unitTypeLabel(type) {
  * (newest first), each straight from the synced collections.
  */
 export function useShipmentLive(shipmentId, initial = null) {
+    const [writeResult, setWriteResult] = useState(null);
+    const base = writeResult?.id === Number(shipmentId) ? writeResult : initial;
     const { data: shipments } = useSyncedShape('shipments');
     const { data: items, isLoading } = useSyncedShape('shipment_items');
     const { data: scans } = useSyncedShape('shipment_scans');
 
     return useMemo(() => {
         const id = Number(shipmentId);
-        const shipment = shipments.find((s) => Number(s.id) === id) ?? initial;
-        const mine = items.filter((i) => Number(i.shipment_id) === id).sort((a, b) => Number(a.id) - Number(b.id));
-        const log = scans.filter((s) => Number(s.shipment_id) === id).sort((a, b) => Number(b.id) - Number(a.id));
+        const live = shipments.find((s) => Number(s.id) === id);
+        const liveItems = items.filter((i) => Number(i.shipment_id) === id).sort((a,b)=>Number(a.id)-Number(b.id));
+        const liveLog = scans.filter((s) => Number(s.shipment_id) === id).sort((a,b)=>Number(b.id)-Number(a.id));
+        const sourceLog = base?.scans ?? [];
+        const current = live && !isLoading && (liveItems.length || !base?.items?.length)
+            && Number(liveLog[0]?.id ?? 0) >= Number(sourceLog[0]?.id ?? 0)
+            && (!['confirmed','cancelled'].includes(base?.status) || live.status === base.status);
+        const shipment = current ? live : base;
+        const mine = current ? liveItems : (base?.items ?? []);
+        const log = current ? liveLog : sourceLog;
         const loaded = mine.filter((i) => i.loaded_at);
 
         return {
             shipment,
+            applyScan(data) {
+                const nextItems = data.item ? mine.map((item)=>Number(item.id)===Number(data.item.id)?data.item:item) : mine;
+                const nextLog = [data.scan,...log.filter((entry)=>Number(entry.id)!==Number(data.scan.id))].sort((a,b)=>b.id-a.id).slice(0,200);
+                setWriteResult({...shipment,id,status:data.status,items:nextItems,scans:nextLog});
+            },
+            applyConfirmation(header) {
+                setWriteResult({...shipment,...header,id,items:mine,scans:log});
+            },
             items: mine,
             scans: log,
             isLoading,
             totals: { expected: mine.length, loaded: loaded.length, missing: mine.length - loaded.length },
         };
-    }, [shipments, items, scans, shipmentId, initial, isLoading]);
+    }, [shipments, items, scans, shipmentId, base, isLoading]);
 }
 
 /** Expected / loaded / missing as three big numbers and a bar. */

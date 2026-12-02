@@ -303,6 +303,9 @@ class UnitPackingService
      */
     public function assertPackable(SerialUnit $unit): void
     {
+        if ($unit->workOrder?->execution_release_id) {
+            app(\App\Services\Execution\FinishedGoodsService::class)->assertStored($unit);
+        }
         if (in_array($unit->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)) {
             throw new BindingException(__('Unit :sn is :status and cannot be packed.', ['sn' => $unit->display_id, 'status' => $unit->status_label]));
         }
@@ -628,6 +631,7 @@ class UnitPackingService
      */
     public function markCartonShipped(UnitCarton $carton, ?User $actor = null, ?\DateTimeInterface $at = null): int
     {
+        app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument(null,$carton);
         if ($carton->shipped_at === null) {
             $carton->update(['shipped_at' => $at ?? now()]);
         }

@@ -27,6 +27,24 @@ class WorkOrder extends Model
     protected static function booted(): void
     {
         static::saving(function (self $workOrder): void {
+            if ($workOrder->isDirty('status') && in_array($workOrder->status,[self::STATUS_ACCEPTED,self::STATUS_IN_PROGRESS,self::STATUS_DONE],true)
+                && ! $workOrder->execution_release_id && (! $workOrder->exists || $workOrder->status !== self::STATUS_ACCEPTED)
+                && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
+                \App\Services\Execution\Execution::require(false,'受控工单需从待接单状态完成锁版，才能投入生产。');
+            }
+            if ($workOrder->exists && $workOrder->execution_release_id && $workOrder->isDirty(['product_type_id','product_revision_id','line_id','process_snapshot','planned_qty'])) {
+                \App\Services\Execution\Execution::require(false, '工单已锁版，请从逐台生产的工程变更入口修改未上线范围。');
+            }
+            if ($workOrder->exists && $workOrder->isDirty('status') && $workOrder->status === self::STATUS_ACCEPTED
+                && ! $workOrder->execution_release_id && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
+                \App\Services\Execution\Execution::require((bool) $workOrder->productRevision, '接单前必须选择已发布版本。');
+                $workOrder->execution_release_id = app(\App\Services\Execution\ReleaseService::class)->release($workOrder, $workOrder->productRevision, auth()->user());
+            }
+            if ($workOrder->exists && $workOrder->execution_release_id && ($workOrder->isDirty('produced_qty') || ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_DONE))) {
+                $done = \Illuminate\Support\Facades\DB::table('execution_cards')->where('work_order_id', $workOrder->id)->whereNotNull('completed_at')->count();
+                \App\Services\Execution\Execution::require((float) $workOrder->produced_qty <= $done
+                    && ($workOrder->status !== self::STATUS_DONE || $done >= $workOrder->planned_qty), '逐台工序尚未完成，不能按批次直接报完工。');
+            }
             if ($workOrder->exists && $workOrder->isDirty(['planned_start_at', 'planned_end_at'])
                 && $workOrder->planned_start_at && $workOrder->planned_end_at
                 && $workOrder->planned_end_at->lte($workOrder->planned_start_at)) {

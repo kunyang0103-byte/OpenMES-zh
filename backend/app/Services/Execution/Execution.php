@@ -1,0 +1,157 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\BatchStep;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class Execution
+{
+    public const OPERATE = 'execution.operate';
+
+    public const ENGINEER = 'execution.engineer';
+
+    public const QUALITY = 'execution.quality';
+
+    public const FINAL = 'execution.fqc';
+
+    public const SUPERVISE = 'execution.supervise';
+
+    public const SHIP = 'execution.ship';
+
+    public const DEVICE = 'execution.device';
+
+    public const GRANTS = [self::OPERATE, self::ENGINEER, self::QUALITY, self::FINAL, self::SUPERVISE, self::SHIP, self::DEVICE];
+
+    public const LABELS = [
+        self::OPERATE => '逐台生产与签收', self::ENGINEER => '工艺路线与工程审批',
+        self::QUALITY => '巡检、返工与质量审批', self::FINAL => '成品逐台签放行',
+        self::SUPERVISE => '工位人员授权', self::SHIP => '按销售单发运', self::DEVICE => '测试设备上报',
+    ];
+
+    public static function require(bool $condition, string $message): void
+    {
+        if (! $condition) {
+            throw ValidationException::withMessages(['execution' => $message]);
+        }
+    }
+
+    public static function can(User $user, string $permission): bool
+    {
+        return ! $user->isWorkstationAccount() && $user->checkPermissionTo($permission);
+    }
+
+    public static function authorize(User $user, string $permission): void
+    {
+        abort_unless(self::can($user, $permission), 403);
+    }
+
+    public static function order(int $id, User $actor, bool $lock = true): WorkOrder
+    {
+        return WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)
+            ->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
+    }
+
+    public static function plan(int $releaseId): array
+    {
+        $release = DB::table('execution_releases')->where('id', $releaseId)->firstOrFail();
+
+        return json_decode($release->plan, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    public static function step(array $plan, int $number): array
+    {
+        $step = collect($plan['steps'])->firstWhere('number', $number);
+        self::require((bool) $step, '该工序不在本台设备锁定的工艺路线中。');
+
+        return $step;
+    }
+
+    public static function lookup(string $code, User $actor): ?SerialUnit
+    {
+        $code = app(\App\Support\UnitSerialisation::class)->normalize($code);
+        if ($code === null || $code === '') {
+            return null;
+        }
+        $units = SerialUnit::where('tenant_id', $actor->tenant_id);
+
+        return (clone $units)->where('serial_no', $code)->first() ?? $units->where('psn', $code)->latest('id')->first();
+    }
+
+    public static function unit(string $code, User $actor): SerialUnit
+    {
+        $unit = self::lookup($code, $actor);
+        abort_unless($unit && $unit->tenant_id === $actor->tenant_id, 404);
+        self::order((int) $unit->work_order_id, $actor);
+
+        return SerialUnit::lockForUpdate()->findOrFail($unit->id);
+    }
+
+    public static function card(SerialUnit $unit): object
+    {
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        self::require((bool) $card, '请先在逐台生产页面给这台设备登记上线。');
+
+        return $card;
+    }
+
+    public static function openRework(object $card): ?object
+    {
+        return DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')->first();
+    }
+
+    public static function holds(object $card)
+    {
+        return DB::table('execution_holds')->where('batch_id', $card->batch_id)->whereNull('cleared_at')
+            ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id));
+    }
+
+    public static function eligible(SerialUnit $unit, object $card): void
+    {
+        self::require(! in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
+            && ! self::holds($card)->exists() && ! self::openRework($card), '该台存在冻结、未结束返工或终态记录。');
+        self::require(! $unit->workOrder->isOnChangeHold() && ! $unit->workOrder->isBlocked()
+            && ! in_array($unit->workOrder->status, ['CANCELLED', 'PAUSED', 'REJECTED'], true), '工单当前不允许继续执行。');
+    }
+
+    public static function qualify(User $user, int $station, bool $critical): void
+    {
+        $permit = DB::table('execution_qualifications')->where('user_id', $user->id)->where('workstation_id', $station)
+            ->whereDate('valid_until', '>=', today()->toDateString())->first();
+        self::require($permit && (! $critical || $permit->approved_by), '操作人缺少该工位有效授权或关键岗位资质确认。');
+    }
+
+    public static function nextStep(object $card, array $plan): ?array
+    {
+        $done = DB::table('execution_passes')->where('card_id', $card->id)
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->pluck('step_no')->all();
+
+        return collect($plan['steps'])->first(fn ($step) => ! in_array($step['number'], $done));
+    }
+
+    /** One serial namespace per tenant, including standalone installations with no tenant row. */
+    public static function claim(SerialUnit $unit, string $code): void
+    {
+        $key = ['tenant_key' => $unit->tenant_id ?? 0, 'identifier' => $code];
+        DB::table('execution_identifiers')->insertOrIgnore([...$key, 'serial_unit_id' => $unit->id]);
+        self::require((int) DB::table('execution_identifiers')->where($key)->value('serial_unit_id') === $unit->id, '该号码已用于另一台设备或另一件零件。');
+    }
+
+    public static function event(SerialUnit $unit, User $actor, string $event, array $details, ?int $station = null, ?BatchStep $step = null): void
+    {
+        $unit->history()->create([
+            'operator_id' => $actor->id, 'batch_step_id' => $step?->id,
+            'workstation_id' => $station, 'processed_at' => now(),
+            'parameters' => ['event' => $event, ...$details],
+        ]);
+    }
+
+    public static function json(array $data): string
+    {
+        return json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    }
+}

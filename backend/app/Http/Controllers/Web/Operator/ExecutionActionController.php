@@ -1,0 +1,208 @@
+<?php
+
+namespace App\Http\Controllers\Web\Operator;
+
+use App\Http\Controllers\Controller;
+use App\Models\ProductRevision;
+use App\Models\PurchaseReceipt;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\ReceivingResolutionService;
+use App\Services\Execution\ReleaseService;
+use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualityService;
+use App\Services\Traceability\SerialTraceService;
+use App\Services\Traceability\TestLog\TestLogImporter;
+use App\Services\Traceability\TestLog\TestRun;
+use App\Services\WorkOrder\WorkOrderService;
+use Carbon\CarbonImmutable;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+
+class ExecutionActionController extends Controller
+{
+    public function __invoke(Request $request, string $action): RedirectResponse
+    {
+        $actor = $request->user();
+        $id = 'required|integer|min:1';
+        $text = 'required|string|max:100';
+        $qty = 'required|numeric|decimal:0,3|gt:0|max:999999999';
+        $reason = 'required|string|max:1500';
+        $checks = ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict'];
+        $order = ['order_id' => $id];
+        $unit = ['serial' => $text];
+        $station = ['number' => $id, 'station_id' => $id];
+        $rules = match ($action) {
+            'configure' => ['revision_id' => $id, 'rules' => 'required|array|min:1', 'rules.*.number' => $id, 'rules.*.timed' => 'required|boolean',
+                'rules.*.critical' => 'required|boolean', 'rules.*.test' => 'required|boolean', 'rules.*.ipqc_every' => 'required|integer|min:0|max:999999',
+                'rules.*.checks' => 'present|array', 'rules.*.checks.*' => 'string|max:200', 'fqc' => 'required|array|min:1', 'fqc.*' => 'string|max:200|distinct:strict'],
+            'approve-recipe' => ['revision_id' => $id],
+            'create-order' => ['order_no' => $text, 'sales_order' => 'nullable|string|max:80', 'revision_id' => $id, 'line_id' => $id, 'quantity' => 'required|integer|min:1|max:999999'],
+            'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],
+            'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
+            'certify' => ['qualification_id' => $id],
+            'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text],
+            'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty],
+            'return-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
+            'extra' => [...$order, 'material_id' => $id, 'material_revision' => 'nullable|string|max:80', 'quantity' => $qty, 'reason' => $reason],
+            'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
+            'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id],
+            'label' => [...$unit, 'sn' => $text, 'station_id' => $id],
+            'start' => [...$unit, ...$station],
+            'finish' => [...$unit, ...$station, ...$checks],
+            'bind' => [...$unit, 'station_id' => $id, 'lot' => $text, 'quantity' => $qty],
+            'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
+            'ipqc' => [...$unit, 'number' => $id, 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
+            'clear-hold' => [...$unit, 'hold_id' => $id, 'reason' => $reason],
+            'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
+            'claim' => [...$unit], 'repair' => [...$unit, 'reason' => $reason],
+            'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
+            'fqc' => [...$unit, ...$checks], 'store-product' => [...$unit, 'bin' => $text],
+            'reverse-product' => [...$unit, 'reason' => $reason],
+            'resolution' => ['receipt_id' => $id, 'quantity' => $qty, 'deviation' => 'required|boolean', 'reason' => $reason],
+            'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason],
+            'approve-resolution' => ['receipt_id' => $id, 'side' => 'required|in:engineering,purchasing'],
+            'shipment' => ['shipment_no' => $text, 'sales_order' => $text, 'rows' => 'required|array|min:1|max:500', 'rows.*.line' => $text, 'rows.*.serial' => $text],
+            default => abort(404),
+        };
+        $d = $request->validate($rules);
+        $unitCode = $d['serial'] ?? null;
+        $resultOrder = null;
+        $createdShipment = null;
+        $filePath = null;
+        try {
+            DB::transaction(function () use ($action, $d, $actor, $request, &$unitCode, &$resultOrder, &$createdShipment, &$filePath) {
+                $release = app(ReleaseService::class);
+                $material = app(MaterialHandoffService::class);
+                $production = app(UnitProductionService::class);
+                $quality = app(UnitQualityService::class);
+                $lotQuality = app(ReceivingResolutionService::class);
+                $trace = app(SerialTraceService::class);
+                $order = isset($d['order_id']) ? Execution::order($d['order_id'], $actor) : null;
+                $unit = isset($d['serial']) ? Execution::unit($d['serial'], $actor) : null;
+                if ($order) {
+                    Execution::require((bool) $order->execution_release_id, '请选择已锁版的逐台工单。');
+                    $resultOrder = $order->order_no;
+                }
+                $revision = isset($d['revision_id']) ? ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->findOrFail($d['revision_id']) : null;
+                switch ($action) {
+                    case 'configure': $release->configure($revision, $d['rules'], $d['fqc'], $actor);
+                        break;
+                    case 'approve-recipe': $release->approve($revision, $actor);
+                        break;
+                    case 'create-order':
+                        Execution::authorize($actor, 'create work orders');
+                        abort_unless($actor->can('create', WorkOrder::class), 403);
+                        $line = \App\Models\Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->findOrFail($d['line_id']);
+                        Execution::require($actor->hasAnyRole(['Admin', 'Supervisor']) || $actor->lines()->where('lines.id', $line->id)->exists(), '未获此产线授权。');
+                        Execution::require(! WorkOrder::where('order_no', $d['order_no'])->exists(), '工单号已存在。');
+                        $o = app(WorkOrderService::class)->createWorkOrder(['order_no' => $d['order_no'], 'customer_order_no' => $d['sales_order'] ?? null,
+                            'product_type_id' => $revision->product_type_id, 'product_revision_id' => $revision->id, 'line_id' => $line->id, 'planned_qty' => $d['quantity']]);
+                        $result = WorkOrderService::applyTransition($o, 'accept');
+                        Execution::require($result['ok'] && $o->fresh()->execution_release_id, '接单失败，请检查版本及权限。');
+                        $resultOrder = $o->order_no;
+                        break;
+                    case 'change-revision': $release->changeRemaining($order->id, $revision, $d['reason'], $actor);
+                        break;
+                    case 'qualify': $quality->assign(User::findOrFail($d['person_id']), Workstation::findOrFail($d['station_id']), $d['expiry'], $actor);
+                        break;
+                    case 'certify': $quality->certify($d['qualification_id'], $actor);
+                        break;
+                    case 'dispatch-material': $material->dispatch($order, $d['lot'], (float) $d['quantity'], $d['reference'], $actor);
+                        break;
+                    case 'sign-material': $material->sign($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $actor);
+                        break;
+                    case 'return-material': $material->returnMaterial($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $d['reference'], $d['reason'], $actor);
+                        break;
+                    case 'extra': $material->extra($order, $d['material_id'], (float) $d['quantity'], $d['reason'], $actor, $d['material_revision'] ?? null);
+                        break;
+                    case 'approve-extra': $material->approve($order, $d['request_id'], $d['side'], $actor);
+                        break;
+                    case 'launch': $unitCode = $production->launch($order, $d['psn'] ?? '', $actor, (int) $d['station_id'])->psn;
+                        break;
+                    case 'label':
+                        Execution::authorize($actor, Execution::OPERATE);
+                        $card = Execution::card($unit);
+                        $last = collect(Execution::plan($card->release_id)['steps'])->last();
+                        Execution::qualify($actor, $last['station'], $last['critical']);
+                        Execution::require($d['station_id'] == $last['station'] && $unit->psn && (! $unit->serial_no || $unit->serial_no === $d['sn']), '请在正确工位绑定本台未占用的成品编号。');
+                        $trace->bindProcessSerial($d['sn'], $unit->psn, $actor, ['work_order_id' => $unit->work_order_id, 'workstation_id' => $last['station']]);
+                        $unitCode = $d['sn'];
+                        break;
+                    case 'start': $production->start($unit, (int) $d['number'], (int) $d['station_id'], $actor);
+                        break;
+                    case 'finish': $production->finish($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $actor);
+                        break;
+                    case 'bind': Execution::card($unit);
+                        $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'], 'quantity' => (float) $d['quantity']]);
+                        break;
+                    case 'remove': Execution::card($unit);
+                        $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id']);
+                        break;
+                    case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor);
+                        break;
+                    case 'clear-hold': $quality->clearInspectionHold($unit, (int) $d['hold_id'], $d['reason'], $actor);
+                        break;
+                    case 'rework': $quality->openRework($unit, (int) $d['number'], (int) $d['test_step'], $d['reason'], $actor);
+                        break;
+                    case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor);
+                        break;
+                    case 'supplement':
+                        Execution::authorize($actor, Execution::QUALITY);
+                        $station = Workstation::findOrFail($d['station_id']);
+                        $file = $request->file('original');
+                        $filePath = $file->store('execution-evidence/'.($actor->tenant_id ?? 0), 'local');
+                        Execution::require((bool) $filePath, '原始测试记录保存失败。');
+                        $proof = ['path' => $filePath, 'sha256' => hash_file('sha256', $file->getRealPath()), 'reason' => $d['reason']];
+                        $run = new TestRun($unit->display_id, $unit->psn, $d['run_id'], $d['verdict'], null, CarbonImmutable::parse($d['ended_at']), $station->code, null, $actor->username);
+                        $result = app(TestLogImporter::class)->import($run, ['operator' => $actor, 'workstation' => $station, 'source' => 'quality_supplement', 'manual_evidence' => $proof]);
+                        if ($result['status'] === TestLogImporter::DUPLICATE) {
+                            Storage::disk('local')->delete($filePath);
+                        }
+                        break;
+                    case 'fqc': $quality->signFinal($unit, $d['checks'], $actor);
+                        break;
+                    case 'store-product': app(FinishedGoodsService::class)->store($unit, $d['bin'], $actor);
+                        break;
+                    case 'reverse-product':
+                        Execution::authorize($actor, InspectionPermissions::RECEIVE);
+                        $link = DB::table('execution_stock_units')->where('card_id', Execution::card($unit)->id)->firstOrFail();
+                        app(\App\Services\Warehouse\StockDocumentService::class)->cancel(\App\Models\StockDocument::findOrFail($link->stock_document_id), $actor, $d['reason']);
+                        Execution::event($unit, $actor, 'finished_receipt_reversed', ['reason' => $d['reason']]);
+                        break;
+                    case 'resolution': $lotQuality->propose(PurchaseReceipt::findOrFail($d['receipt_id']), (float) $d['quantity'], (bool) $d['deviation'], $d['reason'], $actor);
+                        break;
+                    case 'allow-return': $lotQuality->allowReturn(PurchaseReceipt::findOrFail($d['receipt_id']), $actor);
+                        break;
+                    case 'supplier-return': $lotQuality->returnToSupplier(PurchaseReceipt::findOrFail($d['receipt_id']), $d['reference'], (float) $d['quantity'], $d['reason'], $actor);
+                        break;
+                    case 'approve-resolution': $lotQuality->approve(PurchaseReceipt::findOrFail($d['receipt_id']), $d['side'], $actor);
+                        break;
+                    case 'shipment': $createdShipment = app(SalesDispatchService::class)->create($d['shipment_no'], $d['sales_order'], $d['rows'], $actor);
+                        break;
+                }
+            });
+        } catch (\Throwable $error) {
+            if ($filePath && Storage::disk('local')->exists($filePath)) {
+                Storage::disk('local')->delete($filePath);
+            }
+            if ($error instanceof \App\Services\Traceability\BindingException || $error instanceof \DomainException) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['execution' => $error->getMessage()]);
+            }
+            throw $error;
+        }
+        if ($createdShipment) {
+            return redirect('/logistics/loading/'.$createdShipment->id);
+        }
+
+        return redirect()->route('operator.execution.index',array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $request->input('area','production')]))
+            ->with('success','操作已登记。');
+    }
+}

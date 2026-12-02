@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Inspection extends Model
 {
@@ -110,6 +111,11 @@ class Inspection extends Model
     public function lotsTested(): HasMany
     {
         return $this->hasMany(MaterialLot::class, 'inspection_id');
+    }
+
+    public function purchaseReceipt(): HasOne
+    {
+        return $this->hasOne(PurchaseReceipt::class);
     }
 
     public function dispositionBy(): BelongsTo

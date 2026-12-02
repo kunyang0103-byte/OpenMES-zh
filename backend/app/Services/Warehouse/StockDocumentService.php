@@ -129,6 +129,7 @@ class StockDocumentService
                 ]);
             }
 
+            app(\App\Services\Execution\FinishedGoodsService::class)->validateDocument($document);
             foreach ($document->lines as $line) {
                 $this->applyLine($document, $line, reverse: false, user: $user);
             }
@@ -167,6 +168,7 @@ class StockDocumentService
             $document = $locked;
 
             if ($document->isPosted()) {
+                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document);
                 $document->load('lines');
 
                 foreach ($document->lines as $line) {

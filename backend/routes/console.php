@@ -4,6 +4,12 @@ use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
+if (config('execution.erp_snapshot_url')) {
+    $tenant = config('execution.erp_read_tenant');
+    Schedule::command('execution:sync-erp', $tenant === null ? [] : ['--tenant' => $tenant])
+        ->everyFiveMinutes()->withoutOverlapping(10);
+}
+
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
