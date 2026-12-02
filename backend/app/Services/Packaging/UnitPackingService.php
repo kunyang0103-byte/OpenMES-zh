@@ -304,7 +304,7 @@ class UnitPackingService
     public function assertPackable(SerialUnit $unit): void
     {
         if ($unit->workOrder?->execution_release_id) {
-            app(\App\Services\Execution\FinishedGoodsService::class)->assertStored($unit);
+            app(\App\Services\Execution\FinishedGoodsService::class)->assertPackable($unit);
         }
         if (in_array($unit->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)) {
             throw new BindingException(__('Unit :sn is :status and cannot be packed.', ['sn' => $unit->display_id, 'status' => $unit->status_label]));
@@ -330,6 +330,17 @@ class UnitPackingService
             $pallet = $pallet ? Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail() : null;
 
             $this->assertPackable($unit);
+            $packStep = null;
+            if ($unit->workOrder?->execution_release_id) {
+                $card = \App\Services\Execution\Execution::card($unit);
+                $packStep = \App\Services\Execution\RouteRequirements::packStep(\App\Services\Execution\Execution::plan($card->release_id));
+                if ($packStep) {
+                    \App\Services\Execution\Execution::authorize($operator,\App\Services\Execution\Execution::OPERATE);
+                    \App\Services\Execution\Execution::qualify($operator,$packStep['station'],$packStep['critical']);
+                    \App\Services\Execution\Execution::require(! $workstationId || $workstationId === $packStep['station'], '请在该产品的包装工位操作。');
+                    $workstationId = $packStep['station'];
+                }
+            }
             if ($carton && ! $carton->isOpen()) {
                 throw new BindingException(__('Carton :no is closed.', ['no' => $carton->carton_no]));
             }
@@ -379,7 +390,7 @@ class UnitPackingService
             // One unit counts once on the packing step, however often its label
             // is rescanned. Counted inside this transaction: a step that cannot
             // take the piece refuses the packing too.
-            if ($firstPacking) {
+            if ($firstPacking && ! $packStep) {
                 $this->countOnPackingStep($unit, $operator);
             }
 

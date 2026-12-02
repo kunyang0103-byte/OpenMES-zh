@@ -20,10 +20,13 @@ class ReleaseService
         $steps = $template->steps->keyBy('step_number');
         Execution::require(count($rules) === $steps->count() && $steps->isNotEmpty(), '每道工序都需要一条工艺规则。');
         $seen = [];
-        foreach ($rules as $rule) {
+        foreach ($rules as $index => $rule) {
             $n = (int) $rule['number'];
             Execution::require(isset($steps[$n]) && $steps[$n]->workstation_id && ! isset($seen[$n]), '工序编号重复、没有工位或不在模板内。');
             $seen[$n] = true;
+            unset($rules[$index]['traveler']);
+            $meta = app(RouteRequirements::class)->freeze($steps[$n]->config['traveler'] ?? [], (int)$steps[$n]->workstation->line_id);
+            if ($meta) { $rules[$index]['traveler'] = $meta; }
         }
         Execution::require($checks !== [] && count($checks) === count(array_unique($checks)), '请填写不重复的 FQC 必检项。');
         DB::table('execution_recipes')->updateOrInsert(['product_revision_id' => $revision->id], [
@@ -83,10 +86,16 @@ class ReleaseService
             Execution::require($r && Workstation::whereKey($s['workstation_id'])->where('line_id', $order->line_id)->where('is_active', true)->exists(), '工艺有未配置或不属于本产线的工位。');
             $steps[] = ['number' => $n, 'name' => $s['name'], 'station' => (int) $s['workstation_id'],
                 'instruction' => $s['instruction'], 'sop' => (bool) $s['requires_confirmation'], 'timed' => (bool) ($r['timed'] ?? false),
+                'traveler' => $r['traveler'] ?? [],
                 'test' => (bool) ($r['test'] ?? false), 'critical' => (bool) ($r['critical'] ?? false),
                 'ipqc_every' => (int) ($r['ipqc_every'] ?? 0), 'checks' => array_values($r['checks'] ?? [])];
         }
         usort($steps, fn ($a, $b) => $a['number'] <=> $b['number']);
+        foreach ($steps as $i => $step) {
+            if ($step['traveler']['pack_to_stock'] ?? false) {
+                Execution::require($i > 0 && $i===count($steps)-1 && ! $step['timed'] && ! $step['test'], '包装入库必须是质检之后的最后一道非计时工序。');
+            }
+        }
         $materials = json_decode($erp->materials, true, 512, JSON_THROW_ON_ERROR);
         Execution::require($steps !== [] && $materials !== [], 'ERP BOM 或工艺路线为空。');
         foreach ($materials as $m) {
@@ -98,7 +107,7 @@ class ReleaseService
         $process['bom'] = $this->nativeBom($materials);
         $order->process_snapshot = $process;
         $version = (int) DB::table('execution_releases')->where('work_order_id', $order->id)->max('version') + 1;
-        $plan = ['version' => $version, 'revision' => $revision->revision_code, 'erp_ref' => $erp->source_ref,
+        $plan = ['route_title'=>$snapshot['template_name'], 'version' => $version, 'revision' => $revision->revision_code, 'erp_ref' => $erp->source_ref,
             'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR)];
 
         return DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,

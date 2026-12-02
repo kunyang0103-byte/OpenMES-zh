@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { Button } from '@openmes/ui';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import SamplingRules from './SamplingRules';
+import MaterialReadyList from '../../../components/MaterialReadyList';
 import { formatDateTime } from '../../../lib/i18n';
 
 const url = '/operator/execution';
@@ -462,6 +463,7 @@ export default function Workbench() {
                             版本 {order.plan.revision} · {Number(order.produced_qty)} / {Number(order.planned_qty)} 台
                         </span>
                         <span>{order.plan.erp_ref}</span>
+                        <Link className="font-semibold text-om-accent" href={'/operator/work-order/'+order.id+'/traveler'}>工艺流程与记录</Link>
                     </div>
                     <div className="flex flex-wrap gap-3">
                         {order.units.map((u) => (
@@ -524,7 +526,8 @@ export default function Workbench() {
                                 {actions('绑定成品 SN', 'label', selectedUnit, [field('sn', '成品 SN'), station])}
                                 {step?.timed && actions('工位开工', 'start', selectedUnit, unitStation)}
                                 {step && actions('绑定部件', 'bind', selectedUnit, [station, lot, amount])}
-                                {step &&
+                                {step?.traveler?.class && <Link className="text-om-accent font-semibold" href={'/operator/work-order/'+order.id+'/traveler?unit='+unit.serial_id}>打开本台工艺流转卡办理当前工序</Link>}
+                                {step && !step.traveler?.class &&
                                     actions(
                                         '确认工序完工',
                                         'finish',
@@ -559,6 +562,7 @@ export default function Workbench() {
                 )}
                 {area === 'materials' && (
                     <>
+                        {order && <div className="md:col-span-2"><MaterialReadyList availability={order.available_materials}/></div>}
                         {order &&
                             warehouse &&
                             actions('仓库扫码发料', 'dispatch-material', selectedOrder, [lot, amount, reference])}
@@ -679,7 +683,7 @@ export default function Workbench() {
                                 <h3 className="font-semibold">检验与返工履历</h3>
                                 {unit.tests.map((t) => (
                                     <p key={'t' + t.id}>
-                                        {t.run_key} · {t.verdict} · {t.source === 'manual' ? '质量补录' : '设备'}{' '}
+                                        {t.run_key} · {t.verdict} · {t.source === 'manual' ? '质量补录' : t.source === 'simulation' ? '本机模拟测试台' : '设备'}{' '}
                                         {t.evidence_sha256 && <a href={url + '/evidence/' + t.id}>原始记录</a>}
                                     </p>
                                 ))}
@@ -957,8 +961,8 @@ export default function Workbench() {
                             actions('下达并接收工单', 'create-order', {}, [
                                 field('order_no', '新工单号'),
                                 field('sales_order', '关联销售单号', { optional: true }),
-                                choice('revision_id', '已发布产品版本', revs),
-                                choice('line_id', '生产线', lineOpts),
+                                choice('revision_id', '已发布产品版本', revs, revs.length===1?revs[0].value:''),
+                                choice('line_id', '生产线', lineOpts, lineOpts.length===1?lineOpts[0].value:''),
                                 field('quantity', '计划台数', { type: 'number', min: 1, step: 1 }),
                             ])}
                         {quality && <SamplingRules options={page.samplingPlans} />}

@@ -171,7 +171,10 @@ export default function AdminWorkOrderShow() {
             </PageTitle>
 
             <div className="w-full min-w-0 px-4 py-5 sm:px-6 sm:py-6">
-                {workOrder.execution_release_id && <Link className="mb-3 inline-block font-semibold text-om-accent" href={'/operator/execution?order='+encodeURIComponent(workOrder.order_no)}>打开逐台工单</Link>}
+                {workOrder.execution_release_id && <div className="mb-3 flex flex-wrap gap-5 font-semibold text-om-accent">
+                    <Link href={'/admin/work-orders/'+workOrder.id+'/traveler'}>工艺流程与记录</Link>
+                    <Link href={'/operator/execution?order='+encodeURIComponent(workOrder.order_no)}>逐台作业</Link>
+                </div>}
                 <Header
                     workOrder={workOrder}
                     onEdit={canEdit ? () => drawer.edit(workOrder) : null}

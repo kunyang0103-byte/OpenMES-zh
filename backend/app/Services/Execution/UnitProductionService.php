@@ -101,6 +101,7 @@ class UnitProductionService
     public function start(SerialUnit $unit, int $number, int $station, User $actor): void
     {
         [$card,, $step] = $this->station($unit, $number, $station, $actor, true);
+        app(RouteRequirements::class)->assertFeedersReady($card,$step);
         Execution::require($step['timed'], '该工序只需扫码完工。');
         $this->passRecord($card, $number, $actor);
     }
@@ -116,7 +117,7 @@ class UnitProductionService
         return $q->firstOrFail();
     }
 
-    public function finish(SerialUnit $unit, int $number, int $station, array $checks, User $actor): void
+    public function finish(SerialUnit $unit, int $number, int $station, array $checks, User $actor, array $scanned = [], array $values = [], bool $puttingAway = false): void
     {
         $card = Execution::card($unit);
         $done = DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $number)->whereNull('invalidated_at')->whereNotNull('finished_at')->first();
@@ -127,6 +128,8 @@ class UnitProductionService
             return;
         }
         [$card,$plan,$step] = $this->station($unit, $number, $station, $actor, true);
+        Execution::require(! ($step['traveler']['pack_to_stock'] ?? false) || ($puttingAway && $unit->packed_at && $card->fqc_at), '请先完成成品质检和包装，再扫描库位完成包装入库。');
+        $record = app(RouteRequirements::class)->validateCompletion($card,$step,$scanned,$values);
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
         if ($step['timed']) {
@@ -151,7 +154,7 @@ class UnitProductionService
             Execution::require($qc && $qc->passed, '该台必做巡检尚未合格。');
         }
         $pass = $this->passRecord($card, $number, $actor);
-        DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => now(), 'finished_by' => $actor->id, 'checks' => Execution::json($checks)]);
+        DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => now(), 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record'=>Execution::json($record)]);
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
         Execution::event($unit, $actor, 'unit_step_completed', ['step' => $number, 'cycle' => $card->cycle, 'checks' => $checks], $station, $batchStep);
         if (! Execution::nextStep($card, $plan)) {
@@ -187,6 +190,7 @@ class UnitProductionService
         $next = Execution::nextStep($card, $plan);
         Execution::require((bool) $next, '整机已经完工，不能再绑定零部件。');
         $item = $this->materials->item($plan, (int) $actual, $next['number']);
+        app(RouteRequirements::class)->assertFeedersReady($card,$next);
         $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true);
         if (! empty($context['batch_step_id'])) {
             Execution::require($unit->batch->steps()->whereKey($context['batch_step_id'])->where('step_number', $item['step'])->exists(), '部件工序与本台生产批次或工位不符。');

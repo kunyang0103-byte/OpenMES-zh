@@ -12,12 +12,17 @@ use Illuminate\Support\Facades\DB;
 
 class FinishedGoodsService
 {
-    public function store(SerialUnit $unit, string $binCode, User $actor): StockDocument
+    public function store(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = []): StockDocument
     {
-        Execution::authorize($actor, InspectionPermissions::RECEIVE);
         $card = Execution::card($unit);
+        $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
+        if ($packing && Execution::can($actor,Execution::OPERATE)) {
+            Execution::qualify($actor,$packing['station'],$packing['critical']);
+        } else {
+            Execution::authorize($actor, InspectionPermissions::RECEIVE);
+        }
         Execution::eligible($unit, $card);
-        Execution::require($unit->serial_no && $card->fqc_at && $card->completed_at, '请先完成逐台 FQC 签放行。');
+        Execution::require($unit->serial_no && $card->fqc_at && ($packing || $card->completed_at), '请先完成逐台 FQC 签放行。');
         $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $binCode)->where('is_active', true)->first();
         Execution::require($location?->warehouse?->is_active && $location->warehouse->acceptsProducts(), '请扫描已启用的成品库位。');
         $exists = DB::table('execution_stock_units')->where('card_id', $card->id)->first();
@@ -25,6 +30,10 @@ class FinishedGoodsService
             Execution::require($exists->location_id === $location->id, '该台已在其他库位上架。');
 
             return StockDocument::findOrFail($exists->stock_document_id);
+        }
+        if ($packing) {
+            Execution::require((bool)$unit->packed_at, '请先在包装工位扫描整机并完成包装。');
+            app(UnitProductionService::class)->finish($unit,$packing['number'],$packing['station'],$checks,$actor,$feeders,$records,true);
         }
         $stock = app(StockDocumentService::class);
         $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => $location->warehouse_id,
@@ -73,6 +82,22 @@ class FinishedGoodsService
             Execution::require($card->work_order_id === $order->id && $card->fqc_at && $card->completed_at && $unit->serial_no
                 && ReceivingLocation::whereKey($card->location_id)->where('warehouse_id', $document->warehouse_id)->exists(), 'FQC 放行或收货库位不符。');
         }
+    }
+
+    public function assertPackable(SerialUnit $unit): ?array
+    {
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $packing = RouteRequirements::packStep($plan);
+        if (! $packing) {
+            $this->assertStored($unit);
+            return null;
+        }
+        Execution::eligible($unit,$card);
+        $next = Execution::nextStep($card,$plan);
+        Execution::require($card->fqc_at && $unit->serial_no && ((! $next && $card->completed_at) || ($next['number'] ?? null) === $packing['number']), '包装前须完成外观检验、成品编号绑定和质量签放行。');
+        app(UnitProductionService::class)->verifyFinalAssembly($unit,$plan);
+        return $packing;
     }
 
     public function assertStored(SerialUnit $unit): void

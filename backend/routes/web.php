@@ -302,6 +302,8 @@ Route::middleware('auth')->group(function () {
         Route::get('/queue', [OperatorWorkOrderController::class, 'queue'])->name('queue');
         Route::get('/queue/check', [OperatorWorkOrderController::class, 'check'])->name('queue.check');
         Route::post('/work-order/{workOrder}/line-status', [OperatorWorkOrderController::class, 'updateLineStatus'])->name('work-order.line-status');
+        Route::get('/work-order/{workOrder}/traveler', [\App\Http\Controllers\Web\Operator\WorkOrderTravelerController::class, 'show'])->name('work-order.traveler');
+        Route::get('/work-order/{workOrder}/traveler/reference', [\App\Http\Controllers\Web\Operator\WorkOrderTravelerController::class, 'reference'])->name('work-order.traveler-reference');
         Route::get('/work-order/{workOrder}', [OperatorWorkOrderController::class, 'show'])->name('work-order.detail');
         // The execution panel beside the queue / workstation lists (JSON).
         Route::get('/work-order/{workOrder}/panel', [OperatorWorkOrderController::class, 'panel'])->name('work-order.panel');
@@ -618,6 +620,8 @@ Route::middleware('auth')->group(function () {
         // Declared before the resource so /work-orders/bulk isn't swallowed by
         // the {work_order} wildcard.
         Route::post('/work-orders/bulk', [AdminWorkOrderController::class, 'bulk'])->name('work-orders.bulk');
+        Route::get('/work-orders/{workOrder}/traveler', [\App\Http\Controllers\Web\Operator\WorkOrderTravelerController::class, 'show'])->name('work-orders.traveler');
+        Route::get('/work-orders/{workOrder}/traveler/reference', [\App\Http\Controllers\Web\Operator\WorkOrderTravelerController::class, 'reference'])->name('work-orders.traveler-reference');
         Route::resource('work-orders', AdminWorkOrderController::class);
         Route::post('/work-orders/{workOrder}/cancel', [AdminWorkOrderController::class, 'cancel'])->name('work-orders.cancel');
         Route::post('/work-orders/{workOrder}/accept', [AdminWorkOrderController::class, 'accept'])->name('work-orders.accept');

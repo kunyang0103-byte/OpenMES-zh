@@ -1,0 +1,131 @@
+<?php
+
+namespace App\Http\Controllers\Web\Operator;
+
+use App\Http\Controllers\Controller;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Inertia\Inertia;
+use Inertia\Response;
+
+class WorkOrderTravelerController extends Controller
+{
+    public function show(Request $request, WorkOrder $workOrder): Response
+    {
+        $actor = $request->user();
+        $order = Execution::order($workOrder->id, $actor, false);
+        $this->authorize('view', $order);
+        abort_unless($order->execution_release_id, 404);
+        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
+            ->get(['c.*', 'u.psn', 'u.serial_no', 'u.packed_at', 'u.pallet_id', 'u.status as serial_status']);
+        $card = $request->filled('unit') ? $cards->firstWhere('serial_unit_id', (int) $request->input('unit')) : $cards->first();
+        abort_if($request->filled('unit') && ! $card, 404);
+        $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
+        $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
+        $stock = null;
+        if ($card) {
+            $passes = DB::table('execution_passes as p')->leftJoin('users as a', 'a.id', '=', 'p.started_by')
+                ->leftJoin('users as f', 'f.id', '=', 'p.finished_by')->where('p.card_id', $card->id)->orderBy('p.id')
+                ->get(['p.*', 'a.name as starter', 'f.name as finisher'])->map(function ($p) {
+                    $p->checks = json_decode($p->checks ?? '[]', true);
+                    $p->production_record = json_decode($p->production_record ?? '{}', true);
+
+                    return $this->dates($p, ['started_at', 'finished_at', 'invalidated_at']);
+                });
+            $tasks = DB::table('execution_route_tasks as t')->join('users as u', 'u.id', '=', 't.performed_by')
+                ->join('workstations as w', 'w.id', '=', 't.workstation_id')->where('t.card_id', $card->id)->orderBy('t.id')
+                ->get(['t.*', 'u.name as person', 'w.name as station_name'])->map(fn ($t) => $this->dates($t, ['performed_at']));
+            $tests = DB::table('execution_tests as t')->join('unit_step_history as h', 'h.id', '=', 't.history_id')
+                ->join('users as u', 'u.id', '=', 'h.operator_id')->leftJoin('workstations as w', 'w.id', '=', 'h.workstation_id')
+                ->where('t.card_id', $card->id)->orderBy('t.id')->get(['t.id', 't.step_no', 't.cycle', 't.run_key', 't.source', 't.verdict',
+                    't.evidence_sha256', 't.reason', 'h.parameters', 'h.processed_at', 'u.name as person', 'w.name as station_name'])
+                ->map(function ($t) {
+                    $p = json_decode($t->parameters ?? '{}', true);
+                    $t->measurements = $p['steps'] ?? [];
+                    $t->ended_at = $p['ended_at'] ?? null;
+                    unset($t->parameters);
+
+                    return $this->dates($t, ['processed_at']);
+                });
+            $quality = DB::table('execution_ipqc as q')->join('users as u', 'u.id', '=', 'q.inspector_id')->where('q.card_id', $card->id)->orderBy('q.id')
+                ->get(['q.*', 'u.name as person'])->map(fn ($row) => $this->dates($row, ['created_at']));
+            $reworks = DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get()
+                ->map(fn ($row) => $this->dates($row, ['created_at', 'claimed_at', 'repaired_at', 'closed_at']));
+            $holds = DB::table('execution_holds')->where('batch_id', $card->batch_id)->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))
+                ->orderBy('id')->get()->map(fn ($row) => $this->dates($row, ['created_at', 'cleared_at']));
+            $unit = SerialUnit::findOrFail($card->serial_unit_id);
+            $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
+            $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')->get();
+            $stored = DB::table('execution_stock_units as s')->join('receiving_locations as l', 'l.id', '=', 's.location_id')
+                ->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')->leftJoin('users as u', 'u.id', '=', 'd.posted_by_id')
+                ->where('s.card_id', $card->id)->first(['l.code as location', 'd.document_no', 'd.status', 'd.posted_at', 'u.name as person']);
+            $stock = $stored ? $this->dates($stored, ['posted_at']) : null;
+            $card->fqc_person = $card->fqc_by ? User::whereKey($card->fqc_by)->value('name') : null;
+            $card->fqc_checks = json_decode($card->fqc_results ?? '[]', true);
+            $card->pallet = $unit->pallet?->pallet_no;
+            $this->dates($card, ['completed_at', 'fqc_at', 'packed_at']);
+        }
+        $materials = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
+            ->join('materials as m', 'm.id', '=', 'l.material_id')->join('users as w', 'w.id', '=', 't.issued_by')->leftJoin('users as p', 'p.id', '=', 't.signed_by')
+            ->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')->leftJoin('purchase_order_lines as po', 'po.id', '=', 'r.purchase_order_line_id')
+            ->leftJoin('inspections as i', 'i.id', '=', 'r.inspection_id')->where('t.work_order_id', $order->id)->orderBy('t.id')
+            ->get(['t.reference', 't.quantity', 't.returned_qty', 't.created_at', 't.signed_at', 'l.lot_number', 'm.code', 'm.name', 'w.name as warehouse',
+                'p.name as receiver', 'po.order_no', 'r.delivery_no', 'i.id as inspection_id', 'i.status as inspection_status'])
+            ->map(fn ($row) => $this->dates($row, ['created_at', 'signed_at']));
+        $release = DB::table('execution_releases')->where('id', $card?->release_id ?? $order->execution_release_id)->first();
+        $shell = $request->routeIs('admin.*') ? 'admin' : 'operator';
+        $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';
+
+        return Inertia::render('production/WorkOrderTraveler', [
+            'availableMaterials' => app(\App\Services\Execution\MaterialReadiness::class)->forPlan($plan, $actor),
+            'shell' => $shell, 'base' => $base, 'line' => $order->line?->only('id', 'name', 'code'),
+            'order' => [...$order->only('id', 'order_no', 'planned_qty', 'produced_qty', 'status', 'customer_order_no'), 'product' => $order->productType?->name,
+                'rehearsal' => (bool) ($order->extra_data['rehearsal'] ?? false), 'title' => $plan['route_title'] ?? ($order->process_snapshot['template_name'] ?? '工艺流转卡'),
+                'released_by' => $release->released_by ? User::whereKey($release->released_by)->value('name') : null,
+                'released_at' => Carbon::parse($release->created_at)->toIso8601String(),
+                'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
+            'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
+            'unit' => $card, 'current' => $card ? Execution::nextStep($card, $plan) : null, 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
+            'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
+            'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
+            'canInspect' => $actor->can('viewAny', \App\Models\Inspection::class),
+            'canOperate' => Execution::can($actor, Execution::OPERATE), 'canSignFinal' => Execution::can($actor, Execution::FINAL),
+            'canTestEvidence' => Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL),
+            'stationPermits' => DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())
+                ->get(['workstation_id', 'approved_by']),
+        ]);
+    }
+
+    public function reference(Request $request, WorkOrder $workOrder)
+    {
+        $order = Execution::order($workOrder->id, $request->user(), false);
+        $this->authorize('view', $order);
+        $disk = Storage::disk('local');
+        abort_unless($disk->exists($this->referencePath($order)), 404);
+
+        return $disk->response($this->referencePath($order), 'process-chart.png', ['Content-Type' => 'image/png', 'Cache-Control' => 'private, no-store'], 'inline');
+    }
+
+    private function referencePath(WorkOrder $order): string
+    {
+        return 'work-order-travelers/'.$order->id.'/reference.png';
+    }
+
+    private function dates(object $row, array $keys): object
+    {
+        foreach ($keys as $key) {
+            if ($row->$key !== null) {
+                $row->$key = Carbon::parse($row->$key)->toIso8601String();
+            }
+        }
+
+        return $row;
+    }
+}

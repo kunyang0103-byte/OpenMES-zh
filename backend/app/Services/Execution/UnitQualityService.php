@@ -145,9 +145,11 @@ class UnitQualityService
         if ($rw) {
             Execution::require($rw->status === 'awaiting_retest' && $rw->test_step === $step['number'] && $tested->gte(Carbon::parse($rw->repaired_at)->startOfSecond()), '复测必须在本次返工完成后、指定测试工位进行。');
         }
+        $simulated=($entry->parameters['source'] ?? '') === 'local_training_simulator';
+        Execution::require(! $simulated || LocalTrainingTester::enabledFor($unit),'该现场接口未启用本机演练测试。');
         $last = DB::table('execution_tests')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])->orderByDesc('tested_at')->orderByDesc('id')->first();
         DB::table('execution_tests')->insert(['card_id' => $card->id, 'history_id' => $entry->id, 'step_no' => $step['number'], 'cycle' => $card->cycle,
-            'run_key' => $entry->parameters['run_id'], 'verdict' => $entry->result, 'tested_at' => $tested->format('Y-m-d H:i:s.u'), 'source' => $proof ? 'manual' : 'device',
+            'run_key' => $entry->parameters['run_id'], 'verdict' => $entry->result, 'tested_at' => $tested->format('Y-m-d H:i:s.u'), 'source' => $proof ? 'manual' : ($simulated ? 'simulation' : 'device'),
             'evidence_path' => $proof['path'] ?? null, 'evidence_sha256' => $proof['sha256'] ?? null, 'reason' => $proof['reason'] ?? null]);
         if ($last && $tested->lt(Carbon::parse($last->tested_at, 'UTC'))) {
             return;
@@ -174,11 +176,21 @@ class UnitQualityService
         Execution::authorize($actor, Execution::FINAL);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
-        Execution::qualify($actor, collect($plan['steps'])->last()['station'], true);
+        $inspectionSteps = $plan['steps'];
+        $packing = RouteRequirements::packStep($plan);
+        if ($packing) {
+            array_pop($inspectionSteps);
+        }
+        Execution::qualify($actor, collect($inspectionSteps)->last()['station'], true);
         Execution::eligible($unit, $card);
-        Execution::require($unit->serial_no && $card->completed_at && ! Execution::nextStep($card, $plan), '整机须有成品 SN 且全部工序已完成。');
+        $next = Execution::nextStep($card, $plan);
+        $ready = $card->completed_at && ! $next;
+        if ($packing && $next && $next['number'] === $packing['number']) {
+            $ready = true;
+        }
+        Execution::require($unit->serial_no && $ready, '请先绑定成品 SN 并完成放行前的全部工序。');
         app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
-        foreach ($plan['steps'] as $step) {
+        foreach ($inspectionSteps as $step) {
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number']])->whereNull('invalidated_at')->whereNotNull('finished_at')->first();
             Execution::require((bool) $pass, '缺少有效的逐台完工记录。');
             if ($step['ipqc_every'] > 0 && (($card->ordinal - 1) % $step['ipqc_every']) === 0) {

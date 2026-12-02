@@ -1,0 +1,50 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\Material;
+use App\Models\MaterialLot;
+use App\Models\User;
+use App\Support\InspectionPermissions;
+use Illuminate\Support\Facades\DB;
+
+class MaterialReadiness
+{
+    /** Unissued warehouse stock, in the exact material revision frozen on the order. */
+    public function forPlan(array $plan, User $actor): array
+    {
+        $bom = collect($plan['bom']);
+        $master = Material::where('tenant_id', $actor->tenant_id)->whereIn('id', $bom->pluck('id'))->get()->keyBy('id');
+        $stock = DB::table('warehouse_stocks as s')->join('material_lots as l', 's.material_lot_id', '=', 'l.id')
+            ->join('warehouses as w', 'w.id', '=', 's.warehouse_id')->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')
+            ->leftJoin('receiving_locations as loc', 'loc.id', '=', 'r.receiving_location_id')
+            ->where('l.tenant_id', $actor->tenant_id)->where('w.tenant_id', $actor->tenant_id)
+            ->where('w.is_active', true)->whereNull('w.deleted_at')->whereNull('l.deleted_at')
+            ->whereIn('s.material_id', $bom->pluck('id'))->whereColumn('s.material_id', 'l.material_id')->whereColumn('s.warehouse_id', 'l.warehouse_id')
+            ->where('l.status', MaterialLot::STATUS_RELEASED)->where('l.quantity_available', '>', 0)->where('s.quantity', '>', 0)
+            ->orderBy('l.received_at')->orderBy('l.id')->get(['l.material_id', 'l.lot_number', 'l.extra_data', 's.quantity as balance', 'l.quantity_available',
+                'w.code as warehouse', 'loc.code as bin', 'r.id as receipt_id', 'r.material_revision']);
+        $items = [];
+        $capacity = null;
+        foreach ($bom->groupBy(fn ($m) => json_encode([$m['id'], $m['revision']])) as $entries) {
+            $m = $entries->first();
+            $lots = [];
+            foreach ($stock->where('material_id', $m['id']) as $s) {
+                $revision = $s->material_revision ?? (json_decode($s->extra_data ?? '{}', true)['revision'] ?? null);
+                if ($revision !== $m['revision']) {
+                    continue;
+                }
+                $lots[] = ['code' => $s->lot_number, 'warehouse' => $s->warehouse, 'bin' => $s->bin, 'qty' => min((float) $s->balance, (float) $s->quantity_available),
+                    'label_url' => $s->receipt_id && $actor->checkPermissionTo(InspectionPermissions::RECEIVE) ? '/operator/receiving/'.$s->receipt_id.'/label' : null];
+            }
+            $need = (float) $entries->sum('qty');
+            $available = round(array_sum(array_column($lots, 'qty')), 3);
+            $canMake = $need > 0 ? (int) floor(round($available / $need, 8)) : 0;
+            $capacity = $capacity === null ? $canMake : min($capacity, $canMake);
+            $items[] = ['code' => $m['code'], 'name' => $master->get($m['id'])?->name, 'revision' => $m['revision'], 'per_unit' => $need,
+                'unit' => $master->get($m['id'])?->unit_of_measure, 'available' => $available, 'lots' => $lots];
+        }
+
+        return ['capacity' => $capacity ?? 0, 'items' => $items];
+    }
+}

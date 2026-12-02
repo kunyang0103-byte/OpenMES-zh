@@ -1,0 +1,818 @@
+import { useState } from 'react';
+import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
+import AppLayout from '../../layouts/AppLayout';
+import OperatorLayout from '../../layouts/OperatorLayout';
+import { formatDateTime } from '../../lib/i18n';
+import './traveler.css';
+import MaterialReadyList from '../../components/MaterialReadyList';
+
+const classes = { key: '关键工序', important: '重要工序', general: '一般工序', special: '特殊工序' };
+const tabs = ['工艺流程', '生产记录', '检测记录', '物料与入库'];
+const time = (v) =>
+    v
+        ? formatDateTime(v, {
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+          })
+        : '—';
+const stepName = (plan, n) => plan.steps.find((s) => s.number === Number(n))?.name || '—';
+const resultName = (r) => ({ pass: '合格', fail: '不合格', rework: '返工' })[r] || r || '—';
+const recordKey = (s, f = null) => (f ? 'f-' + s.number + '-' + f.key : 'm-' + s.number);
+const values = (reference) => reference && Object.entries(reference).length > 0;
+
+function Input({ label, ...props }) {
+    return (
+        <label className="tr-input">
+            <span>{label}</span>
+            <input aria-label={label} autoComplete="off" {...props} />
+        </label>
+    );
+}
+
+function Submit({ action, title, fixed, inputs = [], checks = [], records = [], feeders = [], node, children }) {
+    const { unit } = usePage().props;
+    const form = useForm({
+        ...Object.fromEntries(inputs.map((f) => [f.key, f.initial ?? ''])),
+        checks: [],
+        records: {},
+        feeders: {},
+    });
+    function send(e) {
+        e.preventDefault();
+        form.transform((d) => ({
+            ...d,
+            ...fixed,
+            serial: unit.serial_no || unit.psn,
+            return_traveler: 1,
+            traveler_node: node,
+        }));
+        form.post('/operator/execution/' + action, { preserveScroll: true, preserveState: 'errors' });
+    }
+    return (
+        <form className="tr-action" onSubmit={send}>
+            {children}
+            {inputs.map((f) => (
+                <Input
+                    key={f.key}
+                    label={f.label}
+                    value={form.data[f.key]}
+                    required={!f.optional}
+                    maxLength={f.max || 100}
+                    onChange={(e) => form.setData(f.key, e.target.value)}
+                />
+            ))}
+            {feeders.map((f) => (
+                <Input
+                    key={f.key}
+                    required
+                    label={'复扫 · ' + f.label + '标识'}
+                    value={form.data.feeders[f.key] || ''}
+                    onChange={(e) => form.setData('feeders', { ...form.data.feeders, [f.key]: e.target.value })}
+                />
+            ))}
+            {records.map((f) => (
+                <Input
+                    key={f.key}
+                    required
+                    label={f.label}
+                    maxLength={250}
+                    value={form.data.records[f.key] || ''}
+                    onChange={(e) => form.setData('records', { ...form.data.records, [f.key]: e.target.value })}
+                />
+            ))}
+            {checks.map((c) => (
+                <label className="tr-check" key={c}>
+                    <input
+                        type="checkbox"
+                        checked={form.data.checks.includes(c)}
+                        onChange={(e) =>
+                            form.setData(
+                                'checks',
+                                e.target.checked ? [...form.data.checks, c] : form.data.checks.filter((x) => x !== c),
+                            )
+                        }
+                    />
+                    {c}
+                </label>
+            ))}
+            <button className="tr-button" type="submit" disabled={form.processing}>
+                {title}
+            </button>
+        </form>
+    );
+}
+
+function Definition({ items }) {
+    return (
+        <dl className="tr-def">
+            {items.map(([name, value]) => (
+                <div key={name}>
+                    <dt>{name}</dt>
+                    <dd>{value || '—'}</dd>
+                </div>
+            ))}
+        </dl>
+    );
+}
+
+function Table({ headers, rows, empty = '暂无记录。' }) {
+    if (!rows.length) return <p className="tr-empty">{empty}</p>;
+    return (
+        <div className="tr-scroll">
+            <table className="tr-table">
+                <thead>
+                    <tr>
+                        {headers.map((h) => (
+                            <th key={h} scope="col">
+                                {h}
+                            </th>
+                        ))}
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows.map((r, i) => (
+                        <tr key={i}>
+                            {r.map((v, j) => (
+                                <td key={j}>{v ?? '—'}</td>
+                            ))}
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
+    );
+}
+
+function TestList({ rows }) {
+    const { plan, canTestEvidence } = usePage().props;
+    return rows.length ? (
+        <div>
+            {rows.map((r) => (
+                <article className="tr-test" key={r.id}>
+                    <header>
+                        <strong>{stepName(plan, r.step_no)}</strong>
+                        <span className={'tr-state ' + (r.verdict === 'pass' ? 'done' : 'hold')}>
+                            {resultName(r.verdict)}
+                        </span>
+                    </header>
+                    <Definition
+                        items={[
+                            ['运行号', r.run_key],
+                            [
+                                '来源',
+                                r.source === 'manual'
+                                    ? '质量补录'
+                                    : r.source === 'simulation'
+                                      ? '本机模拟测试台'
+                                      : '设备接口',
+                            ],
+                            ['上报账号', r.person],
+                            ['工位', r.station_name],
+                            ['测试结束', time(r.ended_at)],
+                            ['轮次', r.cycle],
+                        ]}
+                    />
+                    {r.measurements?.map((s, i) => (
+                        <div key={i} className="tr-measure">
+                            <b>{s.name || s.id}</b> {resultName(s.verdict)}
+                            {s.duration_ms != null && ' · ' + s.duration_ms + ' ms'}
+                            {(s.measurements || []).map((m, j) => (
+                                <div key={j}>
+                                    {m.name || m.id}　{String(m.value ?? '—')} {m.unit ?? ''}
+                                </div>
+                            ))}
+                        </div>
+                    ))}
+                    {r.reason && <p>{r.reason}</p>}
+                    {canTestEvidence && r.evidence_sha256 && (
+                        <a href={'/operator/execution/evidence/' + r.id}>获取原始记录</a>
+                    )}
+                </article>
+            ))}
+        </div>
+    ) : (
+        <p className="tr-empty">暂无测试结果。</p>
+    );
+}
+
+function nodeStatus(step, feeder, context) {
+    const { unit, passes, tasks, current } = context;
+    if (!unit) return ['未开工', 'pending'];
+    if (feeder) {
+        const valid = passes.find((p) => p.step_no === step.number && !p.invalidated_at && p.finished_at);
+        const run = tasks.find(
+            (t) =>
+                t.step_no === step.number &&
+                t.kind === 'feeder' &&
+                t.task_key === feeder.key &&
+                t.cycle === (valid?.cycle ?? unit.cycle),
+        );
+        return run ? ['已预装', 'done'] : ['待预装', 'pending'];
+    }
+    if (passes.some((p) => p.step_no === step.number && !p.invalidated_at && p.finished_at)) return ['已完成', 'done'];
+    return current?.number === step.number ? ['当前工序', 'current'] : ['待加工', 'pending'];
+}
+
+function Detail({ step, feeder, node }) {
+    const p = usePage().props;
+    const { unit, order, plan, current, tasks, tests, passes, stock, canOperate, canSignFinal, stationPermits } = p;
+    const meta = step.traveler ?? {};
+    const [status, tone] = nodeStatus(step, feeder, p);
+    const permit = (id, critical) =>
+        stationPermits.some((q) => Number(q.workstation_id) === Number(id) && (!critical || q.approved_by));
+    const cycle = unit?.cycle;
+    const pass = passes.find((v) => v.step_no === step.number && !v.invalidated_at);
+    const relevant = tasks.filter((t) => t.step_no === step.number && t.cycle === (pass?.cycle ?? cycle));
+    const acting = unit && current?.number === step.number;
+    const common = { node, fixed: { number: step.number, station_id: step.station } };
+    if (feeder) {
+        const row = relevant.find((t) => t.kind === 'feeder' && t.task_key === feeder.key);
+        return (
+            <aside className="tr-panel tr-detail">
+                <div className="tr-legend-item">
+                    <i className={'tr-dot ' + (feeder.class || 'general')} />
+                    {classes[feeder.class || 'general']} · 预装支线
+                </div>
+                <h2>{feeder.label}</h2>
+                <span className={'tr-state ' + tone}>{status}</span>
+                <Definition
+                    items={[
+                        ['并入工序', step.name],
+                        ['责任岗位', feeder.responsible],
+                        ['预装件标识', row?.reference],
+                        ['实际操作人', row?.person],
+                        ['完成时间', time(row?.performed_at)],
+                        ['作业记录', row?.notes],
+                    ]}
+                />
+                {unit &&
+                    !row &&
+                    current?.number <= step.number &&
+                    canOperate &&
+                    permit(feeder.station, step.critical || ['key', 'special'].includes(feeder.class)) && (
+                        <Submit
+                            node={node}
+                            action="route-task"
+                            title="完成预装登记"
+                            fixed={{ number: step.number, station_id: feeder.station, kind: 'feeder', key: feeder.key }}
+                            inputs={[
+                                { key: 'reference', label: '预装件标识' },
+                                { key: 'notes', label: '预装记录', max: 500, optional: true },
+                            ]}
+                        />
+                    )}
+            </aside>
+        );
+    }
+    const production = pass?.production_record?.fields ?? {};
+    const fqcLast = meta.pack_to_stock;
+    const checkList = [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
+    return (
+        <aside className="tr-panel tr-detail">
+            <div className="tr-legend-item">
+                <i className={'tr-dot ' + (meta.class || 'general')} />
+                {classes[meta.class || 'general']} · 工序 {step.number}
+            </div>
+            <h2>{step.name}</h2>
+            <span className={'tr-state ' + tone}>{status}</span>
+            <Definition
+                items={[
+                    ['责任岗位', meta.responsible],
+                    [meta.signers?.length ? '完工确认人' : '实际操作人', pass?.finisher || pass?.starter],
+                    ...(step.timed ? [['工位开工', time(pass?.started_at)]] : []),
+                    ['完成时间', time(pass?.finished_at)],
+                ]}
+            />
+            {step.instruction && <p className="tr-note">{step.instruction}</p>}
+            {(pass?.checks ?? []).map((c) => (
+                <p className="tr-item" key={c}>
+                    ✓ {c}
+                </p>
+            ))}
+            {values(production) && <Definition items={(meta.fields || []).map((f) => [f.label, production[f.key]])} />}
+            {(meta.feeders || []).map((f) => {
+                const t = relevant.find((r) => r.kind === 'feeder' && r.task_key === f.key);
+                return (
+                    <p className="tr-item" key={f.key}>
+                        {f.label} · {t?.reference || '待预装'}
+                        {t?.person && ' · ' + t.person}
+                        {pass?.production_record?.feeders?.[f.key] && ' · 安装时已复扫'}
+                    </p>
+                );
+            })}
+            {(meta.signers || []).map((s) => {
+                const x = relevant.find((t) => t.kind === 'signer' && t.task_key === s.key);
+                return (
+                    <div className="tr-item" key={s.key}>
+                        {s.label} · {x ? x.person + ' · ' + time(x.performed_at) : '待签认'}
+                        {!x && acting && canOperate && permit(s.station, step.critical) && (
+                            <Submit
+                                action="route-task"
+                                node={node}
+                                title={s.label}
+                                fixed={{ number: step.number, station_id: s.station, kind: 'signer', key: s.key }}
+                            />
+                        )}
+                    </div>
+                );
+            })}
+            {step.test && <TestList rows={tests.filter((t) => t.step_no === step.number)} />}
+            {acting &&
+                step.test &&
+                p.canSimulateTest &&
+                permit(step.station, true) &&
+                (!step.timed || pass?.started_at) &&
+                !tests.some((t) => t.step_no === step.number && t.cycle === unit.cycle) && (
+                    <div className="tr-item">
+                        <h3>本机演练测试台</h3>
+                        <p>此处生成的结果会标记为模拟数据。</p>
+                        <Submit
+                            node={node}
+                            action="training-test"
+                            fixed={{ number: step.number, verdict: 'pass' }}
+                            title="上报模拟合格结果"
+                        />
+                        <Submit
+                            node={node}
+                            action="training-test"
+                            fixed={{ number: step.number, verdict: 'fail' }}
+                            title="上报模拟不合格结果"
+                        />
+                    </div>
+                )}
+            {fqcLast && (
+                <Definition
+                    items={[
+                        ['FQC 签放行', unit?.fqc_person],
+                        ['包装时间', time(unit?.packed_at)],
+                        ['托盘号', unit?.pallet],
+                        ['成品库位', stock?.location],
+                        ['入库单号', stock?.document_no],
+                    ]}
+                />
+            )}
+            {acting && canOperate && permit(step.station, step.critical) && !fqcLast && (
+                <>
+                    {step.timed && !pass?.started_at && <Submit {...common} action="start" title="登记工位开工" />}
+                    {plan.bom.some((m) => m.step === step.number) && (
+                        <Submit
+                            node={node}
+                            action="bind"
+                            title="扫描并绑定部件"
+                            fixed={{ station_id: step.station, quantity: 1 }}
+                            inputs={[{ key: 'lot', label: '物料批次或部件 SN' }]}
+                        />
+                    )}
+                    <Submit
+                        {...common}
+                        action="finish"
+                        title="确认本工序完工"
+                        checks={checkList}
+                        records={meta.fields || []}
+                        feeders={meta.feeders || []}
+                    />
+                </>
+            )}
+            {acting && fqcLast && (
+                <>
+                    {!unit.serial_no && canOperate && permit(step.station, step.critical) && (
+                        <Submit
+                            node={node}
+                            action="label"
+                            title="绑定成品 SN"
+                            fixed={{ station_id: step.station }}
+                            inputs={[{ key: 'sn', label: '成品 SN' }]}
+                        />
+                    )}
+                    {unit.serial_no && !unit.fqc_at && canSignFinal && (
+                        <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
+                    )}
+                    {unit.fqc_at && canOperate && permit(step.station, step.critical) && (
+                        <>
+                            <Link
+                                className="tr-button tr-secondary"
+                                href={
+                                    '/operator/packaging?line=' +
+                                    p.line.id +
+                                    '&workstation=' +
+                                    step.station +
+                                    '&work_order=' +
+                                    order.id
+                                }
+                            >
+                                打开包装工位
+                            </Link>
+                            <Submit
+                                node={node}
+                                action="store-product"
+                                title="确认包装入库"
+                                checks={checkList}
+                                records={meta.fields || []}
+                                feeders={meta.feeders || []}
+                                inputs={[{ key: 'bin', label: '成品库位码' }]}
+                            />
+                        </>
+                    )}
+                </>
+            )}
+        </aside>
+    );
+}
+
+export default function WorkOrderTraveler() {
+    const p = usePage().props;
+    const {
+        order,
+        plan,
+        unit,
+        units,
+        passes,
+        tasks,
+        tests,
+        history,
+        quality,
+        stock,
+        materials,
+        components,
+        base,
+        errors,
+    } = p;
+    const search = new URLSearchParams(window.location.search);
+    const [tab, setTab] = useState(tabs.includes(search.get('tab')) ? search.get('tab') : tabs[0]);
+    const initial = plan.steps.find((s) => s.number === p.current?.number) || plan.steps[0];
+    const nodes = plan.steps.flatMap((s) => [
+        { step: s, feeder: null },
+        ...(s.traveler?.feeders || []).map((f) => ({ step: s, feeder: f })),
+    ]);
+    const [selected, setSelected] = useState(search.get('node') || recordKey(initial));
+    const active = nodes.find((n) => recordKey(n.step, n.feeder) === selected) || nodes[0];
+    const done = passes.filter((s) => s.finished_at && !s.invalidated_at).length;
+    function selectNode(s, f) {
+        setSelected(recordKey(s, f));
+    }
+    const completedFeeders = nodes.filter((n) => n.feeder && nodeStatus(n.step, n.feeder, p)[1] === 'done').length;
+    const productionRows = [
+        ...passes
+            .filter((v) => v.finished_at && v.started_at && plan.steps.find((s) => s.number === v.step_no)?.timed)
+            .map((v) => [v.started_at, stepName(plan, v.step_no), '工位开工', v.starter, '轮次 ' + v.cycle]),
+        ...passes.map((v) => [
+            v.finished_at || v.started_at,
+            stepName(plan, v.step_no),
+            v.finished_at ? '工序完工' : '工位开工',
+            v.finisher || v.starter,
+            (v.invalidated_at ? '历史轮次 · ' : '') +
+                (v.checks ?? []).join('，') +
+                (values(v.production_record?.fields)
+                    ? ' · ' + Object.values(v.production_record.fields).join(' / ')
+                    : ''),
+        ]),
+        ...tasks.map((t) => {
+            const s = plan.steps.find((v) => v.number === t.step_no);
+            const f = (s?.traveler?.[t.kind === 'feeder' ? 'feeders' : 'signers'] || []).find(
+                (v) => v.key === t.task_key,
+            );
+            return [
+                t.performed_at,
+                f?.label || t.task_key,
+                t.kind === 'feeder' ? '预装完成' : '岗位签认',
+                t.person,
+                [t.reference, t.notes].filter(Boolean).join(' · '),
+            ];
+        }),
+        ...history
+            .filter((h) =>
+                [
+                    'fqc_signed',
+                    'packed',
+                    'finished_stock_received',
+                    'label_applied',
+                    'component_bound',
+                    'unit_started',
+                ].includes(h.parameters?.event),
+            )
+            .map((h) => [
+                h.processed_at,
+                h.workstation?.name || '整机',
+                {
+                    fqc_signed: 'FQC 放行',
+                    packed: '完成包装',
+                    finished_stock_received: '成品过账',
+                    label_applied: '成品贴标',
+                    component_bound: '部件绑定',
+                    unit_started: '首站上线',
+                }[h.parameters.event],
+                h.operator?.name,
+                [
+                    h.parameters?.identifier,
+                    h.parameters?.sn,
+                    h.parameters?.pallet_no,
+                    h.parameters?.location,
+                    h.parameters?.document,
+                ]
+                    .filter(Boolean)
+                    .join(' · '),
+            ]),
+    ].sort((a, b) => Date.parse(a[0]) - Date.parse(b[0]));
+    return (
+        <div className="tr-page">
+            <Head title={order.title + ' · ' + order.order_no} />
+            <nav className="tr-breadcrumb">
+                {p.shell === 'admin' ? (
+                    <Link href="/admin/work-orders">全部工单</Link>
+                ) : (
+                    <Link href="/operator/queue">待加工队列</Link>
+                )}
+                <span> / </span>
+                <Link href={(p.shell === 'admin' ? '/admin/work-orders/' : '/operator/work-order/') + order.id}>
+                    {order.order_no}
+                </Link>
+                <span> / 工艺流转卡</span>
+            </nav>
+            <header className="tr-title">
+                <div>
+                    <h1>{order.title}</h1>
+                    <p>
+                        {order.order_no}　·　{order.product}　·　{plan.revision} 版　·　{p.line?.name}
+                        {order.rehearsal && '　·　本机演练'}
+                    </p>
+                </div>
+                {order.reference_available && (
+                    <a href={base + '/reference'} target="_blank" rel="noreferrer" className="tr-button tr-secondary">
+                        查看来源工艺图
+                    </a>
+                )}
+            </header>
+            <div className="tr-bar">
+                <label>
+                    整机
+                    {units.length > 0 ? (
+                        <select
+                            aria-label="选择整机"
+                            value={unit?.serial_unit_id ?? ''}
+                            onChange={(e) => router.get(base, { unit: e.target.value })}
+                        >
+                            {units.map((u) => (
+                                <option value={u.id} key={u.id}>
+                                    {u.label} · {u.psn}
+                                </option>
+                            ))}
+                        </select>
+                    ) : (
+                        <span> 尚未上线</span>
+                    )}
+                </label>
+                <span>
+                    主工序{' '}
+                    <strong>
+                        {done} / {plan.steps.length}
+                    </strong>
+                </span>
+                <span>
+                    预装{' '}
+                    <strong>
+                        {completedFeeders} / {nodes.length - plan.steps.length}
+                    </strong>
+                </span>
+                <span className={'tr-state ' + (stock ? 'done' : 'current')}>
+                    {stock ? '成品已入库' : p.current ? '生产中' : '待生产'}
+                </span>
+            </div>
+            <nav aria-label="工单记录" className="tr-tabs">
+                {tabs.map((t) => (
+                    <button key={t} type="button" aria-pressed={tab === t} onClick={() => setTab(t)}>
+                        {t}
+                    </button>
+                ))}
+            </nav>
+            {Object.values(errors || {}).length > 0 && (
+                <p role="alert" className="tr-error">
+                    {Object.values(errors).join(' ')}
+                </p>
+            )}
+            {tab === '工艺流程' && (
+                <>
+                    <div className="tr-io">
+                        <section>
+                            <h2>输入</h2>
+                            <span>原材 · {materials.length} 笔发料</span>
+                            <span>
+                                图纸 · {order.drawings?.length ? order.drawings.length + ' 份' : '装配图原件待提供'}
+                            </span>
+                            <span>生产计划 · {Number(order.planned_qty)} 台</span>
+                            <span>销售计划 · {order.customer_order_no || '未关联'}</span>
+                        </section>
+                        <section>
+                            <h2>输出</h2>
+                            <span>合格成品 · {stock ? '本台已入库' : '本台待入库'}</span>
+                            <button onClick={() => setTab('生产记录')}>生产记录</button>
+                            <button onClick={() => setTab('检测记录')}>检测记录</button>
+                        </section>
+                    </div>
+                    <div className="tr-columns">
+                        <section className="tr-panel tr-diagram" aria-label="工艺流程图">
+                            <div className="tr-legend">
+                                {Object.entries(classes).map(([k, v]) => (
+                                    <span className="tr-legend-item" key={k}>
+                                        <i className={'tr-dot ' + k} />
+                                        {v}
+                                    </span>
+                                ))}
+                            </div>
+                            <div className="tr-grid tr-grid-head">
+                                <span>预装支线</span>
+                                <span>过程</span>
+                                <span>责任人</span>
+                            </div>
+                            {plan.steps.map((s, index) => {
+                                const meta = s.traveler ?? {};
+                                const [status, tone] = nodeStatus(s, null, p);
+                                return (
+                                    <div
+                                        className={'tr-grid tr-row ' + (index === plan.steps.length - 1 ? 'last' : '')}
+                                        key={s.number}
+                                    >
+                                        <div className="tr-branches">
+                                            {(meta.feeders || []).map((f) => (
+                                                <button
+                                                    type="button"
+                                                    key={f.key}
+                                                    className={
+                                                        'tr-branch ' +
+                                                        (f.class || 'general') +
+                                                        (selected === recordKey(s, f) ? ' selected' : '')
+                                                    }
+                                                    data-node={recordKey(s, f)}
+                                                    onClick={() => selectNode(s, f)}
+                                                >
+                                                    {f.label}
+                                                    <small>{nodeStatus(s, f, p)[0]}</small>
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <div className="tr-main">
+                                            <button
+                                                type="button"
+                                                data-node={recordKey(s)}
+                                                className={
+                                                    'tr-node ' +
+                                                    (meta.class || 'general') +
+                                                    (selected === recordKey(s) ? ' selected' : '')
+                                                }
+                                                onClick={() => selectNode(s, null)}
+                                            >
+                                                <span>
+                                                    <b className="tr-num">{String(s.number).padStart(2, '0')}</b>
+                                                    {s.name}
+                                                </span>
+                                                <small className={'tr-state ' + tone}>{status}</small>
+                                            </button>
+                                        </div>
+                                        <span className="tr-role">{meta.responsible || '—'}</span>
+                                    </div>
+                                );
+                            })}
+                        </section>
+                        <Detail
+                            key={
+                                recordKey(active.step, active.feeder) +
+                                '/' +
+                                (unit?.id || '') +
+                                '/' +
+                                (unit?.cycle || 0)
+                            }
+                            {...active}
+                            node={recordKey(active.step, active.feeder)}
+                        />
+                    </div>
+                </>
+            )}
+            {tab === '生产记录' && (
+                <section className="tr-panel">
+                    <h2>生产与签认记录</h2>
+                    <Table
+                        headers={['记录时间', '工序或工位', '作业', '实际人员', '记录内容']}
+                        rows={productionRows.map(([t, ...rest]) => [time(t), ...rest])}
+                    />
+                    {p.reworks.length > 0 && (
+                        <>
+                            <h3>返工记录</h3>
+                            <Table
+                                headers={['返工工序', '原因', '处理记录', '关闭时间']}
+                                rows={p.reworks.map((r) => [
+                                    stepName(plan, r.target_step),
+                                    r.reason,
+                                    r.repair_notes,
+                                    time(r.closed_at),
+                                ])}
+                            />
+                        </>
+                    )}
+                    {p.holds.length > 0 && (
+                        <>
+                            <h3>冻结记录</h3>
+                            <Table
+                                headers={['工序', '原因', '解除依据', '解除时间']}
+                                rows={p.holds.map((r) => [
+                                    stepName(plan, r.step_no),
+                                    r.reason,
+                                    r.clear_reason,
+                                    time(r.cleared_at),
+                                ])}
+                            />
+                        </>
+                    )}
+                </section>
+            )}
+            {tab === '检测记录' && (
+                <div className="tr-columns">
+                    <section className="tr-panel">
+                        <h2>设备测试记录 · {tests.length}</h2>
+                        <TestList rows={tests} />
+                    </section>
+                    <aside className="tr-panel">
+                        <h2>成品质量放行</h2>
+                        <Definition
+                            items={[
+                                ['签放行人', unit?.fqc_person],
+                                ['签放行时间', time(unit?.fqc_at)],
+                                ['检验项', unit?.fqc_checks?.join('、')],
+                            ]}
+                        />
+                        {quality.length > 0 && (
+                            <>
+                                <h3>过程检验</h3>
+                                <Table
+                                    headers={['工序', '人员', '结果']}
+                                    rows={quality.map((q) => [
+                                        stepName(plan, q.step_no),
+                                        q.person,
+                                        (q.passed ? '合格' : '不合格') + ' · ' + q.observations,
+                                    ])}
+                                />
+                            </>
+                        )}
+                    </aside>
+                </div>
+            )}
+            {tab === '物料与入库' && (
+                <section className="tr-panel">
+                    <MaterialReadyList availability={p.availableMaterials} />
+                    <h2>本工单原材与领用记录</h2>
+                    <Table
+                        headers={['物料', '来料批号', '采购单 / 送货单', '来料检验', '发料 / 签收', '数量']}
+                        rows={materials.map((m) => [
+                            m.code + ' · ' + m.name,
+                            m.lot_number,
+                            [m.order_no, m.delivery_no].filter(Boolean).join(' / '),
+                            m.inspection_id ? (
+                                p.canInspect ? (
+                                    <Link className="text-om-accent" href={'/operator/inspections/' + m.inspection_id}>
+                                        {resultName(m.inspection_status)} · #{m.inspection_id}
+                                    </Link>
+                                ) : (
+                                    resultName(m.inspection_status)
+                                )
+                            ) : null,
+                            [m.warehouse, m.receiver].filter(Boolean).join(' / '),
+                            Number(m.quantity),
+                        ])}
+                    />
+                    <h3>本台装入部件</h3>
+                    <Table
+                        headers={['物料', '标识', '人员', '绑定时间', '状态']}
+                        rows={components.map((c) => [
+                            c.material?.name,
+                            c.identifier,
+                            c.bound_by?.name,
+                            time(c.bound_at),
+                            c.unbound_at ? '已拆下' : '在装',
+                        ])}
+                    />
+                    <h3>成品入库凭据</h3>
+                    <Definition
+                        items={[
+                            ['成品 SN', unit?.serial_no],
+                            ['托盘号', unit?.pallet],
+                            ['入库单号', stock?.document_no],
+                            ['成品库位', stock?.location],
+                            ['实际入库人', stock?.person],
+                            ['过账时间', time(stock?.posted_at)],
+                        ]}
+                    />
+                </section>
+            )}
+        </div>
+    );
+}
+function TravelerLayout({ children }) {
+    return usePage().props.shell === 'admin' ? (
+        <AppLayout>{children}</AppLayout>
+    ) : (
+        <OperatorLayout>{children}</OperatorLayout>
+    );
+}
+WorkOrderTraveler.layout = (page) => <TravelerLayout>{page}</TravelerLayout>;

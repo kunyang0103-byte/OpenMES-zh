@@ -1,0 +1,130 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\Workstation;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+
+class RouteRequirements
+{
+    /** Validate the template's traveler metadata before quality approves the recipe. */
+    public function freeze(array $meta, int $lineId): array
+    {
+        if ($meta === []) {
+            return [];
+        }
+        $data = Validator::make($meta, [
+            'class' => 'required|in:general,important,key,special',
+            'responsible' => 'required|string|max:100',
+            'pack_to_stock' => 'sometimes|boolean',
+            'fields' => 'sometimes|array|max:16',
+            'fields.*.key' => ['required', 'regex:/^[a-z][a-z0-9_]{0,47}$/', 'distinct:strict'],
+            'fields.*.label' => 'required|string|max:100',
+            'feeders' => 'sometimes|array|max:16',
+            'signers' => 'sometimes|array|max:10',
+            ...$this->taskRules('feeders'), ...$this->taskRules('signers'),
+        ])->validate();
+        foreach (array_merge($data['feeders'] ?? [], $data['signers'] ?? []) as $task) {
+            Execution::require(Workstation::whereKey($task['station'])->where('line_id', $lineId)->where('is_active', true)->exists(), '预装或签认工位与产线不符。');
+        }
+
+        return $data;
+    }
+
+    private function taskRules(string $list): array
+    {
+        return [
+            $list.'.*.key' => ['required', 'regex:/^[a-z][a-z0-9_]{0,47}$/', 'distinct:strict'],
+            $list.'.*.label' => 'required|string|max:100',
+            $list.'.*.responsible' => 'required|string|max:100',
+            $list.'.*.station' => 'required|integer|min:1',
+            $list.'.*.class' => 'sometimes|in:general,important,key,special',
+        ];
+    }
+
+    public static function packStep(array $plan): ?array
+    {
+        $last = collect($plan['steps'])->last();
+
+        return ($last['traveler']['pack_to_stock'] ?? false) ? $last : null;
+    }
+
+    /** The controller holds the order and serial row locks for this entire action. */
+    public function record(SerialUnit $unit, int $number, string $kind, string $key, int $station, ?string $reference, ?string $notes, User $actor): void
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $step = Execution::step($plan, $number);
+        $task = collect($step['traveler'][$kind === 'feeder' ? 'feeders' : 'signers'] ?? [])->firstWhere('key', $key);
+        Execution::require($task && (int) $task['station'] === $station, '任务或责任工位与已下达的工艺不符。');
+        Execution::qualify($actor, $station, $step['critical'] || in_array($task['class'] ?? '', ['key', 'special'], true));
+        $identity = ['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
+        $reference = $kind === 'feeder' ? trim((string) $reference) : null;
+        Execution::require($kind !== 'feeder' || $reference !== '', '请扫描本次预装件的唯一标识。');
+        $prior = DB::table('execution_route_tasks')->where($identity)->first();
+        if ($prior) {
+            Execution::require($prior->performed_by === $actor->id && $prior->reference === $reference, '这项作业已有其他人员或其他预装件记录。');
+
+            return;
+        }
+        $next = Execution::nextStep($card, $plan);
+        Execution::require($next && $next['number'] <= $number, '该台已越过这道工序。');
+        if ($repair = Execution::openRework($card)) {
+            Execution::require(in_array($repair->status, ['claimed', 'awaiting_retest'], true) && $number >= $repair->target_step
+                && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && empty($unit->extra_data['hold'])
+                && ! Execution::holds($card)->where('kind', '!=', 'test')->exists(), '返工尚未签收或仍有其他冻结。');
+            $unit->workOrder->assertProductionAvailable();
+        } else {
+            Execution::eligible($unit, $card);
+        }
+        if ($kind === 'signer') {
+            Execution::require($next['number'] === $number, '请在本台到达共同作业工序后签认。');
+            Execution::require(! DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => 'signer', 'performed_by' => $actor->id])->exists(), '两个责任岗位须由不同人员分别签认。');
+        }
+        $written = DB::table('execution_route_tasks')->insertOrIgnore([...$identity, 'tenant_key' => $unit->tenant_id ?? 0, 'reference' => $reference,
+            'workstation_id' => $station, 'performed_by' => $actor->id, 'notes' => $notes, 'performed_at' => now()]);
+        Execution::require($written === 1, '预装件标识已被占用，或任务已登记。');
+        Execution::event($unit, $actor, $kind === 'feeder' ? 'preassembly_completed' : 'station_cosigned',
+            ['step' => $number, 'task' => $task['label'], 'role' => $task['responsible'], 'reference' => $reference, 'notes' => $notes, 'cycle' => $card->cycle], $station);
+    }
+
+    public function assertFeedersReady(object $card, array $step): void
+    {
+        $feeders = $step['traveler']['feeders'] ?? [];
+        if (! $feeders) {
+            return;
+        }
+        $done = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle, 'kind' => 'feeder'])->pluck('task_key')->all();
+        Execution::require(! array_diff(array_column($feeders, 'key'), $done), '请先完成本工序需要的预装支线。');
+    }
+
+    public function validateCompletion(object $card, array $step, array $scanned, array $values): array
+    {
+        $meta = $step['traveler'] ?? [];
+        if (! $meta) {
+            return ['feeders' => [], 'fields' => []];
+        }
+        $rows = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])->get();
+        $links = [];
+        foreach ($meta['feeders'] ?? [] as $feeder) {
+            $row = $rows->first(fn ($r) => $r->kind === 'feeder' && $r->task_key === $feeder['key']);
+            Execution::require($row && ($scanned[$feeder['key']] ?? '') === $row->reference, '请先完成并复扫正确的预装件：'.$feeder['label']);
+            $links[$feeder['key']] = $row->reference;
+        }
+        foreach ($meta['signers'] ?? [] as $signer) {
+            Execution::require($rows->contains(fn ($r) => $r->kind === 'signer' && $r->task_key === $signer['key']), '缺少共同作业签认：'.$signer['responsible']);
+        }
+        $record = [];
+        foreach ($meta['fields'] ?? [] as $field) {
+            $value = $values[$field['key']] ?? null;
+            Execution::require(is_string($value) && trim($value) !== '' && mb_strlen($value) <= 250, '请填写生产记录：'.$field['label']);
+            $record[$field['key']] = trim($value);
+        }
+
+        return ['feeders' => $links, 'fields' => $record];
+    }
+}

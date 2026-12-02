@@ -80,10 +80,10 @@ class SerialExecutionWorkflowTest extends TestCase
         return $response;
     }
 
-    private function setupOrder(int $qty = 4): void
+    private function setupOrder(int $qty = 4, ?array $rules = null): void
     {
         foreach ($this->fixture['revisions'] as $rev) {
-            $this->act('engineer', 'configure', ['revision_id' => $rev->id, 'rules' => SerialExecutionFixture::rules(), 'fqc' => ['外观', '铭牌']]);
+            $this->act('engineer', 'configure', ['revision_id' => $rev->id, 'rules' => $rules ?? SerialExecutionFixture::rules(), 'fqc' => ['外观', '铭牌']]);
             $this->act('quality', 'approve-recipe', ['revision_id' => $rev->id]);
         }
         foreach (['operator', 'tester', 'quality', 'fqc'] as $role) {
@@ -351,6 +351,100 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('rejected', MaterialLot::where('id', $receipt->resolution()->held_lot_id)->value('status'));
         $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $receipt->putAwayLotNumber(), 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
         $this->assertEquals(3, $this->fixture['material']->fresh()->stock_quantity);
+    }
+
+    public function test_parallel_supply_joint_work_and_pack_to_stock_are_visible_on_the_native_order(): void
+    {
+        foreach ($this->fixture['revisions'] as $revision) {
+            $steps = $revision->processTemplate->steps();
+            $steps->where('step_number', 1)->firstOrFail()->update(['config' => ['traveler' => [
+                'class' => 'key', 'responsible' => '装配岗与复核岗',
+                'feeders' => [['key' => 'sub', 'label' => '子件预装', 'responsible' => '预装岗', 'class' => 'key', 'station' => $this->stations[1]]],
+                'signers' => [['key' => 'primary', 'label' => '装配签认', 'responsible' => '装配岗', 'station' => $this->stations[0]],
+                    ['key' => 'peer', 'label' => '复核签认', 'responsible' => '复核岗', 'station' => $this->stations[1]]],
+                'fields' => [['key' => 'reference', 'label' => '作业记录号']],
+            ]]]);
+            \App\Models\TemplateStep::create(['process_template_id' => $revision->process_template_id, 'step_number' => 3, 'name' => '包装入库演练',
+                'workstation_id' => $this->stations[1], 'config' => ['traveler' => ['class' => 'general', 'responsible' => '包装岗', 'pack_to_stock' => true]]]);
+        }
+        $rules = SerialExecutionFixture::rules();
+        $rules[0]['ipqc_every'] = 0;
+        $rules[] = ['number' => 3, 'critical' => false, 'timed' => false, 'test' => false, 'ipqc_every' => 0, 'checks' => []];
+        $this->fixture['users']['tester']->givePermissionTo(\App\Services\Execution\Execution::OPERATE);
+        $this->setupOrder(1, $rules);
+        $receipt = $this->receive(1, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(1, 'TRANSFER');
+        $this->launch(1);
+        $u = ['serial' => 'E-PSN-1'];
+        $at = ['number' => 1, 'station_id' => $this->stations[0]];
+        $bind = [...$u, 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1];
+        $this->act('operator', 'bind', $bind, false);
+        $branch = [...$u, 'number' => 1, 'station_id' => $this->stations[1], 'kind' => 'feeder', 'key' => 'sub', 'reference' => 'SUB-001'];
+        $this->act('tester', 'route-task', $branch);
+        $this->act('tester', 'route-task', $branch);
+        $this->act('operator', 'bind', $bind);
+        $this->act('operator', 'route-task', [...$u, ...$at, 'kind' => 'signer', 'key' => 'primary']);
+        $peer = [...$u, 'number' => 1, 'station_id' => $this->stations[1], 'kind' => 'signer', 'key' => 'peer'];
+        $this->act('operator', 'route-task', $peer, false);
+        $this->act('tester', 'route-task', $peer);
+        $finish = [...$u, ...$at, 'checks' => ['装配方向正确', '已阅读作业指导'], 'records' => ['reference' => 'SYN-EVIDENCE']];
+        $this->act('operator', 'finish', [...$finish, 'feeders' => ['sub' => 'WRONG']], false);
+        $this->act('operator', 'finish', [...$finish, 'feeders' => ['sub' => 'SUB-001']]);
+        $step2 = [...$u, 'number' => 2, 'station_id' => $this->stations[1]];
+        $this->act('operator', 'start', $step2);
+        $this->runTest(1, 'ROUTE-T1', 'pass')->assertCreated();
+        $this->act('operator', 'finish', [...$step2, 'checks' => []]);
+        $this->act('operator', 'label', [...$u, 'station_id' => $this->stations[1], 'sn' => 'E-SN-1']);
+        $this->act('operator', 'finish', [...$u, 'number' => 3, 'station_id' => $this->stations[1], 'checks' => []], false);
+        $pallet = Pallet::create(['work_order_id' => $this->order->id, 'batch_id' => $this->order->batches()->sole()->id, 'status' => 'open', 'qty' => 0]);
+        $pack = ['psn' => 'E-SN-1', 'pallet_id' => $pallet->id];
+        $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertUnprocessable();
+        $this->act('fqc', 'fqc', [...$u, 'checks' => ['外观', '铭牌']]);
+        $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01'], false);
+        $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertOk();
+        $this->assertEquals(0, $this->order->fresh()->produced_qty);
+        $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01']);
+        $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01']);
+        $this->assertSame('DONE', $this->order->fresh()->status);
+        $this->assertDatabaseCount('execution_route_tasks', 3);
+        $this->assertDatabaseCount('execution_stock_units', 1);
+        $admin = \App\Models\User::factory()->create();
+        $admin->assignRole('Admin');
+        $this->app['session']->flush();
+        $this->actingAs($admin, 'web')->get('/admin/work-orders/'.$this->order->id.'/traveler')->assertOk()
+            ->assertInertia(fn ($page) => $page->component('production/WorkOrderTraveler')->where('shell', 'admin')->has('passes', 3)
+                ->has('tasks', 3)->has('tests', 1)->where('passes.0.production_record.fields.reference', 'SYN-EVIDENCE')->where('stock.status', 'posted'));
+        $this->get('/admin/work-orders/'.$this->order->id.'/traveler?unit=99999999')->assertNotFound();
+    }
+
+    public function test_available_lots_and_local_simulation_support_an_independent_trial(): void
+    {
+        $this->setupOrder(1);
+        $receipt = $this->receive(2, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $plan = \App\Services\Execution\Execution::plan($this->order->execution_release_id);
+        $stock = app(\App\Services\Execution\MaterialReadiness::class);
+        $available = $stock->forPlan($plan, $this->fixture['users']['receiving']);
+        $this->assertSame(2, $available['capacity']);
+        $this->assertEquals(2, $available['items'][0]['available']);
+        $this->assertSame($this->lot, $available['items'][0]['lots'][0]['code']);
+        $this->transfer(1, 'TRIAL-ISSUE');
+        $this->assertSame(1, $stock->forPlan($plan, $this->fixture['users']['operator'])['capacity']);
+        $this->launch(1);
+        $this->assemble(1);
+        $input = ['serial' => 'E-PSN-1', 'number' => 2, 'verdict' => 'pass'];
+        $this->asRole('tester')->postJson('/operator/execution/training-test', $input)->assertForbidden();
+        config(['execution.local_training_product' => 'CDU-SERIAL', 'app.url' => 'http://127.0.0.1:18767']);
+        $this->asRole('operator')->postJson('/operator/execution/training-test', $input)->assertForbidden();
+        $this->act('tester', 'training-test', $input);
+        $this->act('tester', 'training-test', $input);
+        $run = DB::table('execution_tests')->sole();
+        $this->assertSame('simulation', $run->source);
+        $this->assertSame('pass', $run->verdict);
+        $this->finishStore(1);
     }
 
     private function finishStore(int $i): void

@@ -64,7 +64,8 @@ class ExecutionController extends Controller
         $orderData = null;
         if ($order) {
             $orderData = [...$order->only('id', 'order_no', 'status', 'planned_qty', 'produced_qty', 'customer_order_no'),
-                'plan' => Execution::plan($order->execution_release_id),
+                'plan' => $orderPlan=Execution::plan($order->execution_release_id),
+                'available_materials'=>app(\App\Services\Execution\MaterialReadiness::class)->forPlan($orderPlan,$actor),
                 'units' => DB::table('execution_cards as c')->join('serial_units as u', 'c.serial_unit_id', '=', 'u.id')->where('c.work_order_id', $order->id)
                     ->orderBy('c.ordinal')->get(['c.ordinal', 'u.psn', 'u.serial_no', 'u.status', 'c.fqc_at']),
                 'transfers' => DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
