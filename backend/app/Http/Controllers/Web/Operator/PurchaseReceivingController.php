@@ -48,7 +48,20 @@ class PurchaseReceivingController extends Controller
 
         $receipts = PurchaseReceipt::where('tenant_id', $actor->tenant_id)
             ->with('inspection:id,lot_number,status,disposition,material_id', 'inspection.material:id,code,name,tracking_type', 'location:id,code')
-            ->when(isset($filter['lot_code']), fn ($rows) => $rows->whereHas('inspection', fn ($inspection) => $inspection->where('lot_number', $filter['lot_code'])))
+            ->when(isset($filter['lot_code']), function ($rows) use ($filter) {
+                $code = $filter['lot_code'];
+                $rows->where(function ($match) use ($code) {
+                    $match->whereHas('inspection', fn ($inspection) => $inspection->where('lot_number', $code));
+                    if (preg_match('/^(RCV-[[:alnum:]]+)-(P|H)$/D', $code, $parts)) {
+                        $match->orWhere(function ($split) use ($parts) {
+                            $split->whereHas('inspection', fn ($inspection) => $inspection->where('lot_number', $parts[1]))
+                                ->whereIn('id', \Illuminate\Support\Facades\DB::table('receiving_resolutions')
+                                    ->when($parts[2] === 'H', fn ($resolution) => $resolution->where('held_qty', '>', 0))
+                                    ->select('purchase_receipt_id'));
+                        });
+                    }
+                });
+            })
             ->latest('id')->limit(40)->get()->map(fn (PurchaseReceipt $receipt) => [
                 ...$receipt->only('id', 'delivery_no', 'delivery_line_no', 'received_qty', 'put_away_at', 'inspection', 'location'),
                 'can_put_away' => $receipt->canPutAway(), 'putaway_lot' => $receipt->putAwayLotNumber(),

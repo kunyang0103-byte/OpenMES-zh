@@ -282,6 +282,10 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->get($base.'/sampling/photo')->assertOk();
         $this->act('quality', 'resolution', ['receipt_id' => $receipt->id, 'quantity' => 7, 'deviation' => false, 'reason' => '逐件分拣后 7 件合格']);
         $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $receipt->fresh()->putAwayLotNumber(), 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        foreach (['-P', '-H'] as $suffix) {
+            $this->get('/operator/receiving?lot_code='.$inspection->lot_number.$suffix)
+                ->assertInertia(fn ($page) => $page->has('receipts', 1)->where('receipts.0.id', $receipt->id));
+        }
         $this->assertEquals(7, $this->fixture['material']->fresh()->stock_quantity);
         $this->assertEquals(1, MaterialLot::where('status', 'quarantine')->sole()->quantity_received);
     }
@@ -366,15 +370,15 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('quality', 'resolution', ['receipt_id' => $r->id, 'quantity' => 3, 'deviation' => true, 'reason' => '分拣复核确认三件可让步']);
         $data = ['lot_code' => $r->fresh()->putAwayLotNumber(), 'location_code' => 'CDU-R01'];
         $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", $data)->assertSessionHasErrors('lot_code');
-        $this->act('engineer','approve-resolution',['receipt_id' => $r->id, 'side' => 'engineering']);
-        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away",$data)->assertSessionHasErrors('lot_code');
-        $this->act('buyer','approve-resolution',['receipt_id' => $r->id, 'side' => 'purchasing']);
-        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away",$data)->assertSessionHasNoErrors();
-        $this->assertEquals(3,$this->fixture['material']->fresh()->stock_quantity);
-        $this->assertEquals(2,MaterialLot::where('status','quarantine')->sole()->quantity_received);
-        $this->assertEquals(3,MaterialLot::where('status','released')->sole()->quantity_available);
+        $this->act('engineer', 'approve-resolution', ['receipt_id' => $r->id, 'side' => 'engineering']);
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", $data)->assertSessionHasErrors('lot_code');
+        $this->act('buyer', 'approve-resolution', ['receipt_id' => $r->id, 'side' => 'purchasing']);
+        $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", $data)->assertSessionHasNoErrors();
+        $this->assertEquals(3, $this->fixture['material']->fresh()->stock_quantity);
+        $this->assertEquals(2, MaterialLot::where('status', 'quarantine')->sole()->quantity_received);
+        $this->assertEquals(3, MaterialLot::where('status', 'released')->sole()->quantity_available);
         $this->sync(['snapshot_at' => now()->toIso8601String(), 'posted_receipts' => [['supplier_code' => 'CDU-SUP', 'delivery_no' => 'D-E2E', 'delivery_line_no' => '1', 'quantity' => 3, 'erp_reference' => 'ERP-REC-1/1']]]);
-        $this->assertSame('ERP-REC-1/1',$r->fresh()->stockDocument->erp_reference);
-        $this->assertSame(95.0,$r->purchaseOrderLine->remainingQuantity());
+        $this->assertSame('ERP-REC-1/1', $r->fresh()->stockDocument->erp_reference);
+        $this->assertSame(95.0, $r->purchaseOrderLine->remainingQuantity());
     }
 }
