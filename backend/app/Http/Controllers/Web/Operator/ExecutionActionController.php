@@ -205,9 +205,11 @@ class ExecutionActionController extends Controller
             throw $error;
         }
         if ($request->boolean('return_traveler') && $unitCode && ($performed = Execution::lookup($unitCode,$actor))) {
-            $name = $actor->hasRole('Admin') ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
+            $name = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR
+                ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
             return redirect()->route($name,['workOrder'=>$performed->work_order_id,'unit'=>$performed->id,
-                'node'=>$request->string('traveler_node')->limit(70)->toString()])
+                'node'=>$request->string('traveler_node')->limit(70)->toString(),
+                'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
                 ->with('success','作业记录已保存。');
         }
         if ($createdShipment) {

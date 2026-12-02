@@ -1,0 +1,124 @@
+<?php
+
+namespace App\Services\Production;
+
+use App\Models\Inspection;
+use App\Models\User;
+use App\Services\Execution\Execution;
+use App\Support\InspectionPermissions;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+/** Navigation for personal accounts working on lines with released per-unit BOMs. */
+class OperatorWorkspace
+{
+    public function profile(Request $request, ?User $user, ?int $chosenLine = null): ?array
+    {
+        if (! $user || $user->isWorkstationAccount() || ! $user->hasRole('Operator') || $user->hasAnyRole(['Admin', 'Supervisor'])) {
+            return null;
+        }
+        $candidate = $chosenLine ?? $request->query('line') ?? ($request->hasSession() ? $request->session()->get('selected_line_id') : null);
+        $key = 'execution.workspace.'.$user->id.'.'.(is_numeric($candidate) ? (int) $candidate : 0);
+        if ($request->attributes->has($key)) {
+            return $request->attributes->get($key);
+        }
+        $assigned = $user->lines()->where('lines.is_active', true)->pluck('lines.id')->map(fn ($id) => (int) $id);
+        $lineId = $assigned->contains((int) $candidate) ? (int) $candidate : null;
+        $lines = $lineId ? collect([$lineId]) : $assigned;
+        $steps = DB::table('execution_boms as b')->join('product_revisions as r', 'r.id', '=', 'b.product_revision_id')
+            ->join('product_types as p', 'p.id', '=', 'r.product_type_id')
+            ->join('template_steps as s', 's.process_template_id', '=', 'r.process_template_id')
+            ->join('workstations as w', 'w.id', '=', 's.workstation_id')
+            ->where('p.tenant_id', $user->tenant_id)->where('p.is_active', true)->whereNull('p.deleted_at')
+            ->where('r.lifecycle_status', 'released')->whereNull('r.deleted_at')->whereNull('s.deleted_at')
+            ->whereNull('w.deleted_at')->where('w.is_active', true)
+            ->when($lines->isNotEmpty(), fn ($q) => $q->whereIn('w.line_id', $lines))
+            ->orderBy('s.step_number')->get(['s.process_template_id', 's.workstation_id', 'w.line_id']);
+        if ($steps->isEmpty()) {
+            $request->attributes->set($key, null);
+
+            return null;
+        }
+
+        $has = fn (string $permission) => Execution::can($user, $permission);
+        $operate = $has(Execution::OPERATE);
+        $device = $has(Execution::DEVICE);
+        $fqc = $has(Execution::FINAL);
+        $quality = $has(Execution::QUALITY);
+        $engineering = $has(Execution::ENGINEER);
+        $supervise = $has(Execution::SUPERVISE);
+        $ship = $has(Execution::SHIP);
+        $receive = $has(InspectionPermissions::RECEIVE);
+        $buyer = $has(InspectionPermissions::CLOSE_RECEIVING);
+        $disposition = $has(InspectionPermissions::DISPOSITION);
+        $inspect = $user->can('viewAny', Inspection::class);
+        $plan = $has('create work orders');
+        $floor = ($operate || $device || $fqc) && $assigned->isNotEmpty();
+        if (! $floor && ($operate || $device || $fqc) && ! ($quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan)) {
+            $tab = ['key' => 'lines', 'label' => '我的产线', 'url' => '/operator/select-line', 'prefixes' => ['/operator/select-line'], 'workspace' => true];
+            $profile = ['tabs' => [$tab], 'home' => $tab, 'line' => null];
+            $request->attributes->set($key, $profile);
+
+            return $profile;
+        }
+        if (! ($floor || $quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan)) {
+            $request->attributes->set($key, null);
+
+            return null;
+        }
+
+        $qualified = DB::table('execution_qualifications')->where('user_id', $user->id)
+            ->whereDate('valid_until', '>=', today())->whereIn('workstation_id', $steps->pluck('workstation_id'))->pluck('workstation_id');
+        $starts = $steps->groupBy('process_template_id')->map(fn ($route) => $route->first()->workstation_id);
+        $canSignMaterial = $operate && $qualified->intersect($starts)->isNotEmpty();
+        $entries = [];
+        $add = function (string $key, string $label, string $url, array $prefixes, ?string $area = null) use (&$entries) {
+            $entries[$key] = compact('key', 'label', 'url', 'prefixes', 'area') + ['workspace' => true];
+        };
+        $area = function (string $key, string $label) use ($add) {
+            $add($key, $label, '/operator/execution?area='.$key, $key === 'shipping' ? ['/operator/execution', '/logistics/loading'] : ['/operator/execution'], $key);
+        };
+        if ($floor) {
+            $add('queue', $fqc && ! $operate ? '待放行工单' : '生产工单', '/operator/queue', ['/operator/queue', '/operator/workstation', '/operator/work-order', '/operator/packaging', '/operator/unit-labels']);
+        }
+        if ($receive || $buyer) {
+            $add('receiving', $receive ? '扫码收货' : '采购收货', '/operator/receiving', ['/operator/receiving']);
+        }
+        if ($inspect) {
+            $add('inspections', '来料检验', '/operator/inspections', ['/operator/inspections']);
+        }
+        if ($receive || $canSignMaterial || $quality || $engineering) {
+            $area('materials', $receive ? '工单发料' : ($canSignMaterial ? '领料签收' : '超领审批'));
+        }
+        if ($quality || $disposition || $buyer || $receive || $engineering) {
+            $area('quality', $quality ? '过程质量' : ($disposition ? '异常处置' : '来料异常'));
+        }
+        if ($ship || $receive) {
+            $area('shipping', $ship ? '销售发运' : '成品库存');
+        }
+        if ($plan || $engineering || $supervise || $quality) {
+            $area('setup', $plan ? '生产计划' : ($engineering ? '工艺设置' : ($supervise ? '岗位授权' : '质量标准')));
+        }
+        $area('trace', '追溯查询');
+
+        $priority = match (true) {
+            $receive => ['receiving'], $ship => ['shipping'], $floor => ['queue'],
+            $plan => ['setup'], $buyer => ['receiving'], $inspect => ['inspections'],
+            $quality => ['quality'], default => ['setup', 'trace'],
+        };
+        $home = collect($priority)->first(fn ($id) => isset($entries[$id])) ?? array_key_first($entries);
+        $entries = [$home => $entries[$home]] + $entries;
+        $profile = ['tabs' => array_values($entries), 'home' => $entries[$home], 'line' => $lineId ?? ($assigned->count() === 1 ? $assigned->first() : null)];
+        $request->attributes->set($key, $profile);
+
+        return $profile;
+    }
+
+    public function homeUrl(array $profile, ?int $station = null): string
+    {
+        $url = $profile['home']['url'];
+        $params = array_filter(['line' => $profile['line'], 'workstation' => $station]);
+
+        return url($url).($params ? (str_contains($url,'?') ? '&' : '?').http_build_query($params) : '');
+    }
+}

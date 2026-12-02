@@ -42,24 +42,8 @@ class UnitProductionService
         }
         $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
         Execution::require($count < $order->planned_qty, '上线台数已达到工单计划。');
-        $previous = DB::table('execution_cards')->where('work_order_id', $order->id)->selectRaw('release_id, count(*) as qty')->groupBy('release_id')->get();
-        foreach ($plan['bom'] as $item) {
-            $need = collect($plan['bom'])->where('id', $item['id'])->filter(fn ($m) => $m['revision'] === $item['revision'])->sum('qty');
-            foreach ($previous as $group) {
-                $needed = collect(Execution::plan($group->release_id)['bom'])->where('id', $item['id'])->filter(fn ($m) => $m['revision'] === $item['revision'])->sum('qty');
-                $need += $needed * $group->qty;
-            }
-            $lots = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
-                ->where('l.material_id', $item['id'])->where('t.work_order_id', $order->id)->whereNotNull('t.signed_at')
-                ->whereIn('l.status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])->distinct()->pluck('l.id');
-            $available = 0;
-            foreach (MaterialLot::whereIn('id', $lots)->get() as $lot) {
-                if ($this->materials->revision($lot) === $item['revision']) {
-                    $available += $this->materials->netSigned($order->id, $lot->id);
-                }
-            }
-            Execution::require(round($available, 3) >= round($need, 3), '产线已签收的合格物料不足以开工：'.$item['code']);
-        }
+        $shortages = $this->launchShortages($order,$plan);
+        Execution::require(!$shortages, '产线已签收的合格物料不足以开工：'.implode('、',array_column($shortages,'code')));
         $batches = $order->batches()->where('snapshot_version', $plan['version'])->orderBy('id')->get();
         $batch = $batches->first(fn ($b) => DB::table('execution_cards')->where('batch_id', $b->id)->count() < $b->target_qty);
         $batch ??= app(WorkOrderService::class)->createBatch($order, $order->planned_qty - $count, $first['station']);
@@ -73,6 +57,49 @@ class UnitProductionService
         Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $first['station']);
 
         return $unit;
+    }
+
+    /** Compare the signed quantities to all previously launched units and one additional unit. */
+    public function launchShortages(WorkOrder $order, array $plan): array
+    {
+        $keyFor = static fn ($material, $revision) => json_encode([(int) $material, $revision], JSON_THROW_ON_ERROR);
+        $needed = [];
+        foreach ($plan['bom'] as $item) {
+            $key = $keyFor($item['id'], $item['revision']);
+            $needed[$key] ??= ['code' => $item['code'], 'revision' => $item['revision'], 'qty' => 0.0];
+            $needed[$key]['qty'] += $item['qty'];
+        }
+        $launched = DB::table('execution_cards')->where('work_order_id', $order->id)
+            ->groupBy('release_id')->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
+        $releases = DB::table('execution_releases')->whereIn('id', $launched->keys())->pluck('plan', 'id');
+        foreach ($releases as $releaseId => $saved) {
+            foreach (json_decode($saved, true, 512, JSON_THROW_ON_ERROR)['bom'] as $item) {
+                $key = $keyFor($item['id'], $item['revision']);
+                if (isset($needed[$key])) {
+                    $needed[$key]['qty'] += $item['qty'] * $launched[$releaseId];
+                }
+            }
+        }
+        $signed = DB::table('execution_transfers')->where('work_order_id', $order->id)->whereNotNull('signed_at')
+            ->groupBy('material_lot_id')->selectRaw('material_lot_id, sum(quantity - returned_qty) as qty')->pluck('qty', 'material_lot_id');
+        $lots = MaterialLot::whereIn('id', $signed->keys())->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
+            ->get(['id', 'material_id', 'inspection_id', 'extra_data']);
+        $revisions = \App\Models\PurchaseReceipt::whereIn('inspection_id', $lots->pluck('inspection_id')->filter())
+            ->pluck('material_revision', 'inspection_id');
+        $available = [];
+        foreach ($lots as $lot) {
+            $revision = $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null);
+            $key = $keyFor($lot->material_id, $revision);
+            $available[$key] = ($available[$key] ?? 0) + $signed[$lot->id];
+        }
+        $shortages = [];
+        foreach ($needed as $key => $item) {
+            $missing = round($item['qty'], 3) - round($available[$key] ?? 0, 3);
+            if ($missing > 0) {
+                $shortages[] = ['code' => $item['code'], 'revision' => $item['revision'], 'short' => round($missing, 3)];
+            }
+        }
+        return $shortages;
     }
 
     public function station(SerialUnit $unit, int $number, int $station, User $actor, bool $repair = false): array

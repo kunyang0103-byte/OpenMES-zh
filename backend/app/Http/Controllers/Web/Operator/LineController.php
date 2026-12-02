@@ -103,6 +103,11 @@ class LineController extends Controller
         $request->session()->put('selected_line_id', $line->id);
         $request->session()->put('selected_workstation_id', $workstationId);
 
+        $workspace=app(\App\Services\Production\OperatorWorkspace::class);
+        if ($profile=$workspace->profile($request,$request->user(),(int)$line->id)) {
+            return redirect()->to($workspace->homeUrl($profile,$workstationId ? (int)$workstationId:null));
+        }
+
         // The bench's first screen: a packing bench opens on packing, an assembly
         // bench on the line's default production view.
         $screens = app(\App\Services\Production\OperatorScreens::class);

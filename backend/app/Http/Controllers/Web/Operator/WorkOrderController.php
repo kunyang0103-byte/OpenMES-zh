@@ -284,6 +284,17 @@ class WorkOrderController extends Controller
             return redirect()->route('operator.queue')
                 ->with('error', __('This work order does not belong to the selected line.'));
         }
+        if ($workOrder->execution_release_id) {
+            $params = ['workOrder'=>$workOrder];
+            if ($request->filled('step')) {
+                $number = \App\Models\BatchStep::whereKey($request->integer('step'))
+                    ->whereHas('batch', fn ($query) => $query->where('work_order_id', $workOrder->id))->value('step_number');
+                if ($number !== null) {
+                    $params['node'] = 'm-'.$number;
+                }
+            }
+            return redirect()->route('operator.work-order.traveler',$params);
+        }
         $syncLineId = $selection->syncLineId($request, $workOrder);
 
         $workOrder->load([
@@ -422,6 +433,11 @@ class WorkOrderController extends Controller
             return response()->json(['message' => __('This work order does not belong to the selected line.')], 403);
         }
 
+        if ($workOrder->execution_release_id) {
+            $this->authorize('view',$workOrder);
+            return response()->json(['work_order'=>$workOrder->only('id','order_no','status','planned_qty','produced_qty','execution_release_id'),
+                'serial_work'=>app(\App\Services\Execution\UnitWorklist::class)->forOrder($workOrder,$request->user()), 'steps'=>[]]);
+        }
         $workOrder->load([
             'productType',
             'batches.steps.workstation',

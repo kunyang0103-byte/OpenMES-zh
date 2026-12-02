@@ -303,7 +303,7 @@ function ActiveWoCard({ wo, lineStatuses, workflowMode, doneStatusIds, onReport,
                 </div>
             </div>
 
-            {lineStatuses.length > 0 && (
+            {!wo.execution_release_id && lineStatuses.length > 0 && (
                 <div className="mb-3" onClick={(e) => e.stopPropagation()}>
                     <p className={monoLabelCls}>{__("Board Status")}</p>
                     <Dropdown
@@ -436,7 +436,7 @@ function activeColumns({ lineStatuses, cycleStatus, onReport }) {
             id: 'board_status',
             accessorFn: (r) => r.line_status?.name ?? '—',
             header: __("Board Status"),
-            cell: ({ row }) => (
+            cell: ({ row }) => row.original.execution_release_id ? <BoardStatusBadge lineStatus={row.original.line_status} /> : (
                 <button type="button" className="cursor-pointer" onClick={() => cycleStatus(row.original)} title={__("Tap to cycle status")}>
                     <BoardStatusBadge lineStatus={row.original.line_status ?? null} />
                 </button>
@@ -539,8 +539,8 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
     const { planned, produced, remaining, pct } = progressOf(wo);
     const due = dueInfo(wo.due_date ?? wo.completed_at, wo.status);
     const batch = currentBatch(wo);
-    const step = wo.uses_step_ledger ? batchCurrentStep(batch) : null;
-    const primary = primaryOf(wo.status);
+    const step = !wo.execution_release_id && wo.uses_step_ledger ? batchCurrentStep(batch) : null;
+    const primary = wo.execution_release_id ? {label:wo.status==='DONE'?'查看记录':'工艺作业',cls:'bg-om-ink text-om-on-ink'} : primaryOf(wo.status);
     const done = wo.status === 'DONE';
     return (
         <div
@@ -572,7 +572,7 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
                           className="font-mono text-[10.5px] text-om-faint hover:text-om-accent truncate">
                         {wo.order_no}
                     </Link>
-                    {lineStatuses.length > 0 && !done && (
+                    {lineStatuses.length > 0 && !done && !wo.execution_release_id && (
                         <button type="button" className="shrink-0 cursor-pointer" title={__('Tap to cycle status')}
                                 onClick={(e) => { e.stopPropagation(); cycleStatus(wo); }}>
                             <BoardStatusBadge lineStatus={wo.line_status ?? null} />
@@ -654,7 +654,9 @@ export default function Queue() {
     // design's view; table and cards are the earlier ones, kept beside it).
     // Per user, so the next shift on a shared tablet does not inherit a filter.
     const userId = usePage().props.auth?.user?.id ?? 'guest';
-    const [view, setView] = useStoredState(`operatorQueueView:${userId}`, 'list');
+    const focused = (usePage().props.operatorTabs || []).some(tab => tab.key === 'queue' && tab.workspace);
+    const [savedView, setView] = useStoredState(`operatorQueueView:${userId}`, 'list');
+    const view = focused ? 'list' : savedView;
     const [filter, setFilter] = useStoredState(`operatorQueueFilter:${userId}`, 'all');
     const [query, setQuery] = useState('');
     const clearFilters = filter !== 'all' || query ? () => { setFilter('all'); setQuery(''); } : null;
@@ -683,7 +685,7 @@ export default function Queue() {
         const seen = new Set();
         return [...workstationQueue, ...workstationNotStarted].filter((wo) => (seen.has(wo.id) ? false : seen.add(wo.id)));
     }, [showWorkstationQueue, workstationQueue, workstationNotStarted]);
-    const listSource = view === 'list' && stationOrders ? stationOrders : allOrders;
+    const listSource = !focused && view === 'list' && stationOrders ? stationOrders : allOrders;
     const visible = useMemo(() => applyFilter(listSource, filter, query, orderSearchText), [listSource, filter, query]);
     const visibleIds = useMemo(() => new Set(visible.map((wo) => wo.id)), [visible]);
     const visibleActive = activeWorkOrders.filter((wo) => visibleIds.has(wo.id));
@@ -769,7 +771,7 @@ export default function Queue() {
                 )}
 
                 <ListToolbar
-                    leading={showWorkstationFilter && (
+                    leading={!focused && showWorkstationFilter && (
                         <StationPicker
                             stations={stationPicker}
                             selectedId={selectedWorkstation?.id ?? null}
@@ -784,7 +786,7 @@ export default function Queue() {
                     query={query} onQuery={setQuery}
                     filter={filter} onFilter={setFilter}
                     count={visible.length}
-                    views={[['list', __('List')], ['table', __('Table')], ['cards', __('Cards')]]}
+                    views={focused ? null : [['list', __('List')], ['table', __('Table')], ['cards', __('Cards')]]}
                     view={view} onView={setView}
                 >
                     {!activeDowntime && downtimeReasons.length > 0 && (

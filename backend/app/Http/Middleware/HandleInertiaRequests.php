@@ -186,6 +186,9 @@ class HandleInertiaRequests extends Middleware
      */
     private function operatorTabs($user, Request $request): array
     {
+        if ($profile = app(\App\Services\Production\OperatorWorkspace::class)->profile($request,$user)) {
+            return array_values(app(\App\Extension\FilterRegistry::class)->filter('operator.tabs',$profile['tabs'],['user'=>$user]));
+        }
         $tabs = [
             ['key' => 'queue', 'label' => 'Queue', 'url' => '/operator/queue', 'prefixes' => ['/operator/queue', '/operator/work-order']],
             ['key' => 'workstation', 'label' => 'Workstation', 'url' => '/operator/workstation', 'prefixes' => ['/operator/workstation']],

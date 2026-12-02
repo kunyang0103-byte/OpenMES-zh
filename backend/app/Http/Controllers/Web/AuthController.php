@@ -236,6 +236,11 @@ class AuthController extends Controller
             }
         }
 
+        $workspace=app(\App\Services\Production\OperatorWorkspace::class);
+        if (($profile=$workspace->profile(request(),$user)) && $profile['home']['key'] !== 'queue') {
+            return $workspace->homeUrl($profile);
+        }
+
         // Operators always land on line selection — their primary screen. Any
         // admin tabs they've been granted are reached from there via the "Panel"
         // link (OperatorLayout), and the panel sidebar lists "Lines" first so

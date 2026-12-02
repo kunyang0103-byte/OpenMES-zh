@@ -39,6 +39,12 @@ class WorkstationController extends Controller
             return redirect()->route('operator.select-line');
         }
 
+        $workspace = app(\App\Services\Production\OperatorWorkspace::class);
+        if (($profile = $workspace->profile($request, $request->user(), (int) $lineId))
+            && $profile['home']['key'] === 'queue'
+            && \App\Services\Execution\ReleaseService::onlyManagedProducts($request->user()->tenant_id)) {
+            return redirect()->to($workspace->homeUrl($profile));
+        }
         $line = Line::with(['viewColumns', 'viewTemplate'])->findOrFail($lineId);
 
         $query = WorkOrder::availableForProduction()->where('line_id', $lineId)

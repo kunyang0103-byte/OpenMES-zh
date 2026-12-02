@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Head, Link, usePage } from '@inertiajs/react';
 import { Button, InlineAlert, Modal, useToast } from '@openmes/ui';
-import AppLayout from '../../layouts/AppLayout';
+import ShopfloorShell from '../../components/operator/ShopfloorShell';
 import {
     ExpectedList, LoadTotals, Panel, RESULT_STYLE, ScanLog, ShipmentStatusPill, resultLabel, useShipmentLive,
 } from '../../components/shipments/shipmentUi';
@@ -247,4 +247,4 @@ export default function Loading() {
     );
 }
 
-Loading.layout = (page) => <AppLayout>{page}</AppLayout>;
+Loading.layout = (page) => <ShopfloorShell>{page}</ShopfloorShell>;

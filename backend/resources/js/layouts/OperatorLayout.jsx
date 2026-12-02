@@ -9,6 +9,7 @@ import { initialsOf, pillCls } from '../components/operator/operatorUi';
 import { Hook } from '../lib/hooks';
 import { __ } from '../lib/i18n';
 import { useOperatorHeartbeat } from '../lib/operatorHeartbeat';
+import { currentOperatorTab, operatorHref } from '../lib/operatorNavigation';
 
 /**
  * Full-screen tablet chrome for operator screens (design ref: OpenMES
@@ -33,7 +34,8 @@ export default function OperatorLayout({ children, flush = false }) {
     } = props;
     // Tabs an enabled module registered via MenuRegistry::addOperatorItem().
     const moduleTabs = moduleNav?.operator ?? [];
-    const visibleTabs = line ? operatorTabs : operatorTabs.filter((tab) => ['receiving', 'inspections', 'execution'].includes(tab.key));
+    const focused = operatorTabs.some(tab=>tab.workspace);
+    const visibleTabs = line || focused ? operatorTabs : operatorTabs.filter((tab) => ['receiving', 'inspections', 'execution'].includes(tab.key));
     const path = typeof window !== 'undefined' ? window.location.pathname : '';
     // Matched at a path boundary, so a tab for /operator/team is not also
     // active on /operator/teams.
@@ -45,9 +47,9 @@ export default function OperatorLayout({ children, flush = false }) {
     const knowsBench = Object.prototype.hasOwnProperty.call(props, 'selectedWorkstation');
     // Reports this panel (who, IP, line, bench, active/inactive) to Admin -> Workstation devices.
     useOperatorHeartbeat(line?.id, knowsBench ? (selectedWorkstation?.id ?? null) : undefined);
-    const ctx = line ? `?line=${line.id}${knowsBench ? `&workstation=${selectedWorkstation?.id ?? 'all'}` : ''}` : '';
-    // The core tabs (the server keeps only the ones this bench needs) carry that context.
-    const withCtx = (url) => (url.startsWith('/operator/') && !url.includes('?') ? `${url}${ctx}` : url);
+    const withCtx = (url) => operatorHref(url,{line:line?.id,workstation:knowsBench ? selectedWorkstation?.id ?? 'all' : null,
+        order:props.order?.order_no ?? props.workOrder?.order_no});
+    const businessArea=props.area ?? (typeof window==='undefined'?'':new URLSearchParams(window.location.search).get('area'));
     // Admin tabs granted to this operator in Settings → Access. When there are
     // any, a sidebar lists them (with "Lines" first) so the operator can reach
     // those panel pages; without a grant the screen stays plain full-screen.
@@ -78,7 +80,7 @@ export default function OperatorLayout({ children, flush = false }) {
                 {/* One row from xl up; below that the view switch takes a row of its
                     own under the line and the operator, and the bar grows with it. */}
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-[22px] py-2 min-h-[60px]">
-                    <Link href="/operator/select-line" className="flex items-center gap-[9px] shrink-0">
+                    <Link href={focused ? withCtx(operatorTabs[0].url) : '/operator/select-line'} className="flex items-center gap-[9px] shrink-0">
                         <img src="/logo_open_mes.png" alt="OpenMES" className="h-7 w-auto" />
                         <span className="font-mono text-[9px] text-om-faint border border-om-line rounded px-[5px] py-px">{__('OPERATOR')}</span>
                     </Link>
@@ -107,7 +109,7 @@ export default function OperatorLayout({ children, flush = false }) {
                             <div className="flex flex-wrap gap-[3px] bg-om-bg border border-om-line rounded-[10px] p-[3px]">
                                 {/* Core tabs arrive as data (filter `operator.tabs`), so a module can drop or reorder them. */}
                                 {visibleTabs.map((tab) => (
-                                    <Link key={tab.key} href={withCtx(tab.url)} className={pillCls((tab.prefixes ?? [tab.url]).some(isActive))}>
+                                    <Link key={tab.key} href={withCtx(tab.url)} aria-current={currentOperatorTab(tab,path,businessArea)?'page':undefined} className={pillCls(currentOperatorTab(tab,path,businessArea))}>
                                         {__(tab.label)}
                                     </Link>
                                 ))}

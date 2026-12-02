@@ -22,10 +22,12 @@ class WorkOrderTravelerController extends Controller
         $order = Execution::order($workOrder->id, $actor, false);
         $this->authorize('view', $order);
         abort_unless($order->execution_release_id, 404);
+        $desk = app(\App\Services\Execution\UnitWorklist::class)->forOrder($order, $actor);
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
             ->get(['c.*', 'u.psn', 'u.serial_no', 'u.packed_at', 'u.pallet_id', 'u.status as serial_status']);
-        $card = $request->filled('unit') ? $cards->firstWhere('serial_unit_id', (int) $request->input('unit')) : $cards->first();
+        $preferredUnit = $request->filled('unit') ? $request->integer('unit') : ($desk['tasks'][0]['unit'] ?? null);
+        $card = $preferredUnit !== null ? $cards->firstWhere('serial_unit_id', $preferredUnit) : $cards->first();
         abort_if($request->filled('unit') && ! $card, 404);
         $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
@@ -62,7 +64,9 @@ class WorkOrderTravelerController extends Controller
                 ->orderBy('id')->get()->map(fn ($row) => $this->dates($row, ['created_at', 'cleared_at']));
             $unit = SerialUnit::findOrFail($card->serial_unit_id);
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
-            $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')->get();
+            $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
+                ->leftJoin('batch_steps as bs', 'bs.id', '=', 'serial_unit_components.batch_step_id')
+                ->get(['serial_unit_components.*', 'bs.step_number as bound_step']);
             $stored = DB::table('execution_stock_units as s')->join('receiving_locations as l', 'l.id', '=', 's.location_id')
                 ->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')->leftJoin('users as u', 'u.id', '=', 'd.posted_by_id')
                 ->where('s.card_id', $card->id)->first(['l.code as location', 'd.document_no', 'd.status', 'd.posted_at', 'u.name as person']);
@@ -83,7 +87,13 @@ class WorkOrderTravelerController extends Controller
         $shell = $request->routeIs('admin.*') ? 'admin' : 'operator';
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';
 
+        $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
         return Inertia::render('production/WorkOrderTraveler', [
+            'desk' => $desk, 'firstTask' => $firstTask,
+            'canQuality' => Execution::can($actor, Execution::QUALITY),
+            'canReceive' => Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
+            'shipment' => $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
+                ->where('d.card_id', $card->id)->first(['s.shipment_no', 's.erp_reference', 's.status']) : null,
             'availableMaterials' => app(\App\Services\Execution\MaterialReadiness::class)->forPlan($plan, $actor),
             'shell' => $shell, 'base' => $base, 'line' => $order->line?->only('id', 'name', 'code'),
             'order' => [...$order->only('id', 'order_no', 'planned_qty', 'produced_qty', 'status', 'customer_order_no'), 'product' => $order->productType?->name,

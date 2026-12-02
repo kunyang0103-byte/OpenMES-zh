@@ -159,7 +159,7 @@ function ShiftCell({ wo, shift, shiftEntries, qtyEditPolicy, qtyEditWindowMinute
         router.post(`/operator/workstation/${wo.id}/shift-entry`, { shift_id: shift.id, quantity: qty });
     }, [inputVal, wo.id, shift.id]);
 
-    if (isDone || wo.uses_step_ledger) {
+    if (isDone || wo.uses_step_ledger || wo.execution_release_id) {
         return (
             <div className="text-center" onClick={(e) => e.stopPropagation()}>
                 <span className="font-mono text-[13px] text-om-faint">{entryQty > 0 ? Math.round(entryQty) : 0}</span>
@@ -526,13 +526,14 @@ function RowActions({ wo, labelTemplates, routingOpen, onToggleRouting, onComple
         <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
             {/* compact: one row, and no +1 at all when no step can take a piece — the
                 link beside it opens the order, where the step says why. */}
-            {wo.uses_step_ledger && <QuickStepCount order={wo} compact />}
-            {wo.uses_step_ledger && (
+            {wo.execution_release_id && <Link href={'/operator/work-order/'+wo.id+'/traveler'} className="px-3 py-2 text-sm font-semibold text-om-accent">工艺流程与记录</Link>}
+            {!wo.execution_release_id && wo.uses_step_ledger && <QuickStepCount order={wo} compact />}
+            {!wo.execution_release_id && wo.uses_step_ledger && (
                 <Link href={`/operator/work-order/${wo.id}`} className="px-3 py-2 text-sm font-semibold text-om-accent whitespace-nowrap">
                     {__('Record output')}
                 </Link>
             )}
-            {!isDone && !wo.uses_step_ledger && (
+            {!isDone && !wo.execution_release_id && !wo.uses_step_ledger && (
                 <Tooltip label={__("Add produced quantity")}>
                     <IconButton
                         variant="primary"
@@ -667,7 +668,7 @@ function ShiftValue({ wo, shift, shiftEntries, qtyEditPolicy, qtyEditWindowMinut
     const { hooks } = usePage().props;
     const entry = (shiftEntries[`${wo.id}_${shift.id}`] ?? [])[0] ?? null;
     const qty = entry ? parseFloat(entry.quantity) : 0;
-    const editable = wo.status !== 'DONE' && !wo.uses_step_ledger;
+    const editable = wo.status !== 'DONE' && !wo.execution_release_id && !wo.uses_step_ledger;
     const canCorrect = editable && entry && qty > 0 && qtyEditPolicy !== 'none'
         && (qtyEditPolicy === 'full' || (qtyEditPolicy === 'timed'
             && new Date(entry.updated_at).getTime() + qtyEditWindowMinutes * 60 * 1000 > Date.now()));
@@ -702,6 +703,7 @@ function LogOutput({ wo, lineShifts, defaultShiftId, moduleCell, onAddQuantity }
     if (wo.status === 'DONE') return <span className="text-[12px] text-om-faint">{__('Completed')}</span>;
     if (wo.status === 'BLOCKED') return <span className="text-[12px] text-om-blocked">{__('Blocked — resolve issue')}</span>;
     if (OUTPUT_STOPPED.includes(wo.status)) return <span className="text-[12px] text-om-faint">{statusLabel(wo.status)}</span>;
+    if (wo.execution_release_id) return <Link className="text-om-accent" href={'/operator/work-order/'+wo.id+'/traveler'}>工艺作业</Link>;
     if (wo.uses_step_ledger) {
         return (
             <div className="flex items-center gap-2">
@@ -937,14 +939,14 @@ export default function Workstation() {
     // otherwise the start / add-quantity dialog, as before.
     const handleRowClick = (wo) => {
         select(wo.id);
-        if (wo.uses_step_ledger) { router.visit(`/operator/work-order/${wo.id}`); return; }
+        if (wo.execution_release_id || wo.uses_step_ledger) { router.visit(`/operator/work-order/${wo.id}`); return; }
         if (wo.status === 'DONE') return;
         if (wo.status !== 'IN_PROGRESS') startFor(wo); else completeFor(wo);
     };
 
     // The panel's footer for an order counted by quantity: start it, then add pieces.
     const quantityAction = (() => {
-        if (!selected || selected.uses_step_ledger) return null;
+        if (!selected || selected.execution_release_id || selected.uses_step_ledger) return null;
         if (selected.status === 'IN_PROGRESS') return { label: __('Add produced quantity'), onClick: () => completeFor(selected) };
         if (['PENDING', 'ACCEPTED', 'PAUSED'].includes(selected.status)) return { label: __('Start Production'), onClick: () => startFor(selected) };
         return null;

@@ -5,9 +5,16 @@ import OperatorLayout from '../../layouts/OperatorLayout';
 import { formatDateTime } from '../../lib/i18n';
 import './traveler.css';
 import MaterialReadyList from '../../components/MaterialReadyList';
+import UnitQualityActions from './UnitQualityActions';
+import Action, { choice, option, reason } from '../operator/execution/ActionForm';
 
-const classes = { key: '关键工序', important: '重要工序', general: '一般工序', special: '特殊工序' };
-const tabs = ['工艺流程', '生产记录', '检测记录', '物料与入库'];
+const classes = {
+    key: '关键工序',
+    important: '重要工序',
+    general: '一般工序',
+    special: '特殊工序',
+};
+const recordTabs = ['工艺流程', '生产记录', '检测记录', '物料与入库'];
 const time = (v) =>
     v
         ? formatDateTime(v, {
@@ -33,7 +40,18 @@ function Input({ label, ...props }) {
     );
 }
 
-function Submit({ action, title, fixed, inputs = [], checks = [], records = [], feeders = [], node, children }) {
+function Submit({
+    action,
+    title,
+    fixed,
+    inputs = [],
+    checks = [],
+    records = [],
+    feeders = [],
+    node,
+    tab = '工艺流程',
+    children,
+}) {
     const { unit } = usePage().props;
     const form = useForm({
         ...Object.fromEntries(inputs.map((f) => [f.key, f.initial ?? ''])),
@@ -46,11 +64,15 @@ function Submit({ action, title, fixed, inputs = [], checks = [], records = [], 
         form.transform((d) => ({
             ...d,
             ...fixed,
-            serial: unit.serial_no || unit.psn,
+            serial: action === 'launch' ? undefined : unit?.serial_no || unit?.psn,
+            traveler_tab: tab,
             return_traveler: 1,
             traveler_node: node,
         }));
-        form.post('/operator/execution/' + action, { preserveScroll: true, preserveState: 'errors' });
+        form.post('/operator/execution/' + action, {
+            preserveScroll: true,
+            preserveState: 'errors',
+        });
     }
     return (
         <form className="tr-action" onSubmit={send}>
@@ -61,6 +83,9 @@ function Submit({ action, title, fixed, inputs = [], checks = [], records = [], 
                     label={f.label}
                     value={form.data[f.key]}
                     required={!f.optional}
+                    type={f.type || 'text'}
+                    min={f.min}
+                    step={f.step}
                     maxLength={f.max || 100}
                     onChange={(e) => form.setData(f.key, e.target.value)}
                 />
@@ -71,7 +96,12 @@ function Submit({ action, title, fixed, inputs = [], checks = [], records = [], 
                     required
                     label={'复扫 · ' + f.label + '标识'}
                     value={form.data.feeders[f.key] || ''}
-                    onChange={(e) => form.setData('feeders', { ...form.data.feeders, [f.key]: e.target.value })}
+                    onChange={(e) =>
+                        form.setData('feeders', {
+                            ...form.data.feeders,
+                            [f.key]: e.target.value,
+                        })
+                    }
                 />
             ))}
             {records.map((f) => (
@@ -81,7 +111,12 @@ function Submit({ action, title, fixed, inputs = [], checks = [], records = [], 
                     label={f.label}
                     maxLength={250}
                     value={form.data.records[f.key] || ''}
-                    onChange={(e) => form.setData('records', { ...form.data.records, [f.key]: e.target.value })}
+                    onChange={(e) =>
+                        form.setData('records', {
+                            ...form.data.records,
+                            [f.key]: e.target.value,
+                        })
+                    }
                 />
             ))}
             {checks.map((c) => (
@@ -227,8 +262,18 @@ function Detail({ step, feeder, node }) {
     const cycle = unit?.cycle;
     const pass = passes.find((v) => v.step_no === step.number && !v.invalidated_at);
     const relevant = tasks.filter((t) => t.step_no === step.number && t.cycle === (pass?.cycle ?? cycle));
-    const acting = unit && current?.number === step.number;
-    const common = { node, fixed: { number: step.number, station_id: step.station } };
+    const rework = p.reworks.find((r) => !r.closed_at);
+    const openHolds = p.holds.filter((h) => !h.cleared_at);
+    const retesting = rework?.status === 'awaiting_retest' && openHolds.every((h) => h.kind === 'test');
+    const active =
+        unit &&
+        !['shipped', 'scrapped'].includes(unit.serial_status) &&
+        ((!openHolds.length && !rework && unit.serial_status !== 'blocked') || retesting);
+    const acting = active && current?.number === step.number;
+    const common = {
+        node,
+        fixed: { number: step.number, station_id: step.station },
+    };
     if (feeder) {
         const row = relevant.find((t) => t.kind === 'feeder' && t.task_key === feeder.key);
         return (
@@ -252,16 +297,27 @@ function Detail({ step, feeder, node }) {
                 {unit &&
                     !row &&
                     current?.number <= step.number &&
+                    active &&
                     canOperate &&
                     permit(feeder.station, step.critical || ['key', 'special'].includes(feeder.class)) && (
                         <Submit
                             node={node}
                             action="route-task"
                             title="完成预装登记"
-                            fixed={{ number: step.number, station_id: feeder.station, kind: 'feeder', key: feeder.key }}
+                            fixed={{
+                                number: step.number,
+                                station_id: feeder.station,
+                                kind: 'feeder',
+                                key: feeder.key,
+                            }}
                             inputs={[
                                 { key: 'reference', label: '预装件标识' },
-                                { key: 'notes', label: '预装记录', max: 500, optional: true },
+                                {
+                                    key: 'notes',
+                                    label: '预装记录',
+                                    max: 500,
+                                    optional: true,
+                                },
                             ]}
                         />
                     )}
@@ -269,7 +325,24 @@ function Detail({ step, feeder, node }) {
         );
     }
     const production = pass?.production_record?.fields ?? {};
+    const fitted = p.components.filter(
+        (c) =>
+            !c.unbound_at &&
+            (c.bound_step === step.number ||
+                (c.bound_step == null && plan.bom.some((m) => m.id === c.material_id && m.step === step.number))),
+    );
     const fqcLast = meta.pack_to_stock;
+    const last = plan.steps[plan.steps.length - 1];
+    const inspection = last.traveler?.pack_to_stock ? plan.steps[plan.steps.length - 2] : last;
+    const feedersReady = (meta.feeders || []).every((f) =>
+        relevant.some((t) => t.kind === 'feeder' && t.task_key === f.key),
+    );
+    const signersReady = (meta.signers || []).every((s) =>
+        relevant.some((t) => t.kind === 'signer' && t.task_key === s.key),
+    );
+    const recentTest = tests.filter((t) => t.step_no === step.number && t.cycle === cycle).at(-1);
+    const timedReady = !step.timed || !!pass?.started_at;
+    const testReady = !step.test || recentTest?.verdict === 'pass';
     const checkList = [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
     return (
         <aside className="tr-panel tr-detail">
@@ -309,14 +382,25 @@ function Detail({ step, feeder, node }) {
                 return (
                     <div className="tr-item" key={s.key}>
                         {s.label} · {x ? x.person + ' · ' + time(x.performed_at) : '待签认'}
-                        {!x && acting && canOperate && permit(s.station, step.critical) && (
-                            <Submit
-                                action="route-task"
-                                node={node}
-                                title={s.label}
-                                fixed={{ number: step.number, station_id: s.station, kind: 'signer', key: s.key }}
-                            />
-                        )}
+                        {!x &&
+                            acting &&
+                            canOperate &&
+                            permit(s.station, step.critical) &&
+                            !relevant.some(
+                                (t) => t.kind === 'signer' && Number(t.performed_by) === Number(p.auth.user.id),
+                            ) && (
+                                <Submit
+                                    action="route-task"
+                                    node={node}
+                                    title={s.label}
+                                    fixed={{
+                                        number: step.number,
+                                        station_id: s.station,
+                                        kind: 'signer',
+                                        key: s.key,
+                                    }}
+                                />
+                            )}
                     </div>
                 );
             })}
@@ -355,7 +439,7 @@ function Detail({ step, feeder, node }) {
                     ]}
                 />
             )}
-            {acting && canOperate && permit(step.station, step.critical) && !fqcLast && (
+            {acting && feedersReady && canOperate && permit(step.station, step.critical) && !fqcLast && (
                 <>
                     {step.timed && !pass?.started_at && <Submit {...common} action="start" title="登记工位开工" />}
                     {plan.bom.some((m) => m.step === step.number) && (
@@ -363,18 +447,51 @@ function Detail({ step, feeder, node }) {
                             node={node}
                             action="bind"
                             title="扫描并绑定部件"
-                            fixed={{ station_id: step.station, quantity: 1 }}
-                            inputs={[{ key: 'lot', label: '物料批次或部件 SN' }]}
+                            fixed={{ station_id: step.station }}
+                            inputs={[
+                                { key: 'lot', label: '物料批次或部件 SN' },
+                                {
+                                    key: 'quantity',
+                                    label: '数量',
+                                    type: 'number',
+                                    min: '0.001',
+                                    step: '0.001',
+                                    initial: '1',
+                                },
+                            ]}
                         />
                     )}
-                    <Submit
-                        {...common}
-                        action="finish"
-                        title="确认本工序完工"
-                        checks={checkList}
-                        records={meta.fields || []}
-                        feeders={meta.feeders || []}
-                    />
+                    {fitted.length > 0 && (
+                        <Action
+                            action="remove"
+                            title="拆下部件"
+                            fixed={{
+                                serial: unit.serial_no || unit.psn,
+                                station_id: step.station,
+                                return_traveler: 1,
+                                traveler_node: node,
+                            }}
+                            fields={[
+                                choice(
+                                    'component_id',
+                                    '在装部件',
+                                    fitted.map((c) => option(c.id, c.identifier)),
+                                ),
+                                reason,
+                            ]}
+                        />
+                    )}
+                    {signersReady && timedReady && testReady && (
+                        <Submit
+                            {...common}
+                            action="finish"
+                            title="确认本工序完工"
+                            checks={checkList}
+                            records={meta.fields || []}
+                            feeders={meta.feeders || []}
+                        />
+                    )}
+                    {step.test && timedReady && !testReady && <p className="tr-note">等待该工位的合格测试记录。</p>}
                 </>
             )}
             {acting && fqcLast && (
@@ -388,37 +505,69 @@ function Detail({ step, feeder, node }) {
                             inputs={[{ key: 'sn', label: '成品 SN' }]}
                         />
                     )}
-                    {unit.serial_no && !unit.fqc_at && canSignFinal && (
+                    {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspection.station, true) && (
                         <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
                     )}
                     {unit.fqc_at && canOperate && permit(step.station, step.critical) && (
                         <>
-                            <Link
-                                className="tr-button tr-secondary"
-                                href={
-                                    '/operator/packaging?line=' +
-                                    p.line.id +
-                                    '&workstation=' +
-                                    step.station +
-                                    '&work_order=' +
-                                    order.id
-                                }
-                            >
-                                打开包装工位
-                            </Link>
-                            <Submit
-                                node={node}
-                                action="store-product"
-                                title="确认包装入库"
-                                checks={checkList}
-                                records={meta.fields || []}
-                                feeders={meta.feeders || []}
-                                inputs={[{ key: 'bin', label: '成品库位码' }]}
-                            />
+                            {!unit.packed_at && (
+                                <Link
+                                    className="tr-button tr-secondary"
+                                    href={
+                                        '/operator/packaging?line=' +
+                                        p.line.id +
+                                        '&workstation=' +
+                                        step.station +
+                                        '&work_order=' +
+                                        order.id
+                                    }
+                                >
+                                    打开包装工位
+                                </Link>
+                            )}
+                            {unit.packed_at && (
+                                <Submit
+                                    node={node}
+                                    action="store-product"
+                                    title="确认包装入库"
+                                    checks={checkList}
+                                    records={meta.fields || []}
+                                    feeders={meta.feeders || []}
+                                    inputs={[{ key: 'bin', label: '成品库位码' }]}
+                                />
+                            )}
                         </>
                     )}
                 </>
             )}
+            {active &&
+                !last.traveler?.pack_to_stock &&
+                !current &&
+                unit.completed_at &&
+                step.number === last.number && (
+                    <>
+                        {!unit.serial_no && canOperate && permit(last.station, last.critical) && (
+                            <Submit
+                                node={node}
+                                action="label"
+                                title="绑定成品 SN"
+                                fixed={{ station_id: last.station }}
+                                inputs={[{ key: 'sn', label: '成品 SN' }]}
+                            />
+                        )}
+                        {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspection.station, true) && (
+                            <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
+                        )}
+                        {unit.fqc_at && !stock && p.canReceive && (
+                            <Submit
+                                node={node}
+                                action="store-product"
+                                title="成品扫码入库"
+                                inputs={[{ key: 'bin', label: '成品库位码' }]}
+                            />
+                        )}
+                    </>
+                )}
         </aside>
     );
 }
@@ -442,13 +591,17 @@ export default function WorkOrderTraveler() {
         errors,
     } = p;
     const search = new URLSearchParams(window.location.search);
-    const [tab, setTab] = useState(tabs.includes(search.get('tab')) ? search.get('tab') : tabs[0]);
+    const tabs =
+        unit && (p.canQuality || p.holds.length || p.reworks.length) ? [...recordTabs, '质量与返工'] : recordTabs;
+    const defaultTab = search.get('tab') || p.firstTask?.tab;
+    const [tab, setTab] = useState(tabs.includes(defaultTab) ? defaultTab : tabs[0]);
+    const [showLaunch, setShowLaunch] = useState(!unit || search.has('launch'));
     const initial = plan.steps.find((s) => s.number === p.current?.number) || plan.steps[0];
     const nodes = plan.steps.flatMap((s) => [
         { step: s, feeder: null },
         ...(s.traveler?.feeders || []).map((f) => ({ step: s, feeder: f })),
     ]);
-    const [selected, setSelected] = useState(search.get('node') || recordKey(initial));
+    const [selected, setSelected] = useState(search.get('node') || p.firstTask?.node || recordKey(initial));
     const active = nodes.find((n) => recordKey(n.step, n.feeder) === selected) || nodes[0];
     const done = passes.filter((s) => s.finished_at && !s.invalidated_at).length;
     function selectNode(s, f) {
@@ -527,9 +680,11 @@ export default function WorkOrderTraveler() {
                     <Link href="/operator/queue">待加工队列</Link>
                 )}
                 <span> / </span>
-                <Link href={(p.shell === 'admin' ? '/admin/work-orders/' : '/operator/work-order/') + order.id}>
-                    {order.order_no}
-                </Link>
+                {p.shell === 'admin' ? (
+                    <Link href={'/admin/work-orders/' + order.id}>{order.order_no}</Link>
+                ) : (
+                    <span>{order.order_no}</span>
+                )}
                 <span> / 工艺流转卡</span>
             </nav>
             <header className="tr-title">
@@ -581,6 +736,61 @@ export default function WorkOrderTraveler() {
                     {stock ? '成品已入库' : p.current ? '生产中' : '待生产'}
                 </span>
             </div>
+            {p.desk.can_launch && (
+                <section className="tr-panel" aria-label="首站上线">
+                    {!showLaunch && (
+                        <button type="button" className="tr-button tr-secondary" onClick={() => setShowLaunch(true)}>
+                            再上线一台
+                        </button>
+                    )}
+                    {showLaunch && (
+                        <>
+                            <h2>首站上线 · {p.desk.first.name}</h2>
+                            <p>
+                                已上线 {p.desk.launched} 台，还可上线 {p.desk.remaining} 台。
+                            </p>
+                            {p.desk.shortages.length ? (
+                                <>
+                                    <p>下一台上线前需要产线签收以下物料。</p>
+                                    <ul>
+                                        {p.desk.shortages.map((m) => (
+                                            <li key={m.code + '-' + m.revision}>
+                                                {m.code} · {m.revision || '通用'} · 待签收 {Number(m.short)}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                    <Link
+                                        className="tr-button tr-secondary"
+                                        href={
+                                            '/operator/execution?area=materials&order=' +
+                                            encodeURIComponent(order.order_no)
+                                        }
+                                    >
+                                        查看领料签收
+                                    </Link>
+                                </>
+                            ) : (
+                                <Submit
+                                    action="launch"
+                                    title="首站登记上线"
+                                    fixed={{
+                                        order_id: order.id,
+                                        station_id: p.desk.first.station,
+                                    }}
+                                    node={recordKey(p.desk.first)}
+                                    inputs={[
+                                        {
+                                            key: 'psn',
+                                            label: '过程码（留空自动发号）',
+                                            optional: true,
+                                        },
+                                    ]}
+                                />
+                            )}
+                        </>
+                    )}
+                </section>
+            )}
             <nav aria-label="工单记录" className="tr-tabs">
                 {tabs.map((t) => (
                     <button key={t} type="button" aria-pressed={tab === t} onClick={() => setTab(t)}>
@@ -592,6 +802,34 @@ export default function WorkOrderTraveler() {
                 <p role="alert" className="tr-error">
                     {Object.values(errors).join(' ')}
                 </p>
+            )}
+            {tab === '质量与返工' && (
+                <>
+                    <UnitQualityActions />
+                    <section className="tr-panel">
+                        <h2>质量处置记录</h2>
+                        <Table
+                            headers={['类型', '工序', '处理记录']}
+                            rows={[
+                                ...p.holds.map((h) => [
+                                    h.cleared_at ? '已解冻' : '冻结',
+                                    stepName(plan, h.step_no),
+                                    [h.reason, h.clear_reason].filter(Boolean).join(' / '),
+                                ]),
+                                ...p.reworks.map((r) => [
+                                    '返工 #' + r.id,
+                                    stepName(plan, r.target_step),
+                                    [r.reason, r.repair_notes].filter(Boolean).join(' / '),
+                                ]),
+                                ...quality.map((q) => [
+                                    'IPQC',
+                                    stepName(plan, q.step_no),
+                                    [q.person, q.passed ? '合格' : '不合格', q.observations].join(' · '),
+                                ]),
+                            ]}
+                        />
+                    </section>
+                </>
             )}
             {tab === '工艺流程' && (
                 <>
@@ -760,6 +998,14 @@ export default function WorkOrderTraveler() {
             )}
             {tab === '物料与入库' && (
                 <section className="tr-panel">
+                    {p.desk.materials_link && (
+                        <Link
+                            className="tr-button tr-secondary"
+                            href={'/operator/execution?area=materials&order=' + encodeURIComponent(order.order_no)}
+                        >
+                            本工单领退料
+                        </Link>
+                    )}
                     <MaterialReadyList availability={p.availableMaterials} />
                     <h2>本工单原材与领用记录</h2>
                     <Table
@@ -792,6 +1038,29 @@ export default function WorkOrderTraveler() {
                             c.unbound_at ? '已拆下' : '在装',
                         ])}
                     />
+                    {unit && (
+                        <a
+                            className="tr-button tr-secondary"
+                            target="_blank"
+                            rel="noreferrer"
+                            href={'/packaging/labels/serial-unit/' + unit.serial_unit_id + '/pdf'}
+                        >
+                            打印本台标签
+                        </a>
+                    )}
+                    {p.shipment && (
+                        <p>
+                            发运单 {p.shipment.shipment_no} · {p.shipment.erp_reference}
+                        </p>
+                    )}
+                    {p.canReceive && stock && !unit?.packed_at && unit?.serial_status !== 'shipped' && (
+                        <Submit
+                            action="reverse-product"
+                            title="撤销未包装成品入库"
+                            tab="物料与入库"
+                            inputs={[{ key: 'reason', label: '撤销原因' }]}
+                        />
+                    )}
                     <h3>成品入库凭据</h3>
                     <Definition
                         items={[

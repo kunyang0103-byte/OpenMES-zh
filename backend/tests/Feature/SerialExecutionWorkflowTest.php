@@ -145,6 +145,44 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'start', [...$p, 'number' => 2, 'station_id' => $this->stations[1]]);
     }
 
+    public function test_personal_workspace_and_legacy_unit_links_open_the_correct_role_and_traveler(): void
+    {
+        $this->setupOrder(2);
+        $line = $this->fixture['line']->id;
+        foreach (['receiving' => '/operator/receiving', 'pmc' => '/operator/execution?area=setup', 'shipping' => '/operator/execution?area=shipping'] as $role => $destination) {
+            $this->app['session']->flush();
+            $this->app['auth']->forgetGuards();
+            $response = $this->post('/login', ['username' => $this->fixture['users'][$role]->username, 'password' => 'synthetic-test-password']);
+            $response->assertRedirect();
+            $this->assertStringContainsString($destination, $response->headers->get('Location'));
+        }
+        $panel = '/operator/work-order/'.$this->order->id.'/panel?line='.$line;
+        $this->asRole('operator')->getJson($panel)->assertOk()->assertJsonPath('serial_work.can_launch', true)
+            ->assertJsonPath('serial_work.remaining', 2)->assertJsonCount(1, 'serial_work.shortages')->assertJsonCount(0, 'steps');
+        $this->asRole('tester')->getJson($panel)->assertOk()->assertJsonPath('serial_work.can_launch', false);
+        $this->asRole('pmc')->get('/operator/execution?area=setup')->assertOk()
+            ->assertInertia(fn ($page) => $page->where('operatorTabs.0.key', 'setup')->where('areaLabel', '生产计划'));
+        $this->asRole('operator')->get('/operator/work-order/'.$this->order->id.'?line='.$line)
+            ->assertRedirect(route('operator.work-order.traveler', $this->order->id));
+        $receipt = $this->receive(2, 10, 'UI');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(2, 'UI-ISSUE');
+        $this->asRole('operator')->getJson($panel)->assertJsonCount(0, 'serial_work.shortages');
+        $this->post('/operator/execution/launch', ['order_id' => $this->order->id, 'station_id' => $this->stations[0],
+            'psn' => 'UI-001', 'return_traveler' => 1, 'traveler_node' => 'm-1', 'traveler_tab' => '工艺流程'])->assertSessionHasNoErrors();
+        $unit = SerialUnit::findByIdentifier('UI-001');
+        $url = route('operator.work-order.traveler', ['workOrder' => $this->order->id, 'unit' => $unit->id, 'tab' => '生产记录']);
+        $this->get('/operator/execution?area=trace&serial=UI-001')->assertRedirect($url);
+        $this->get($url)->assertOk()->assertInertia(fn ($page) => $page->component('production/WorkOrderTraveler')
+            ->where('desk.launched',1)->where('unit.psn','UI-001')->has('firstTask'));
+        $this->getJson($panel)->assertOk()->assertJsonPath('serial_work.tasks.0.unit', $unit->id);
+        $this->asRole('tester')->getJson($panel)->assertJsonCount(0, 'serial_work.tasks');
+        $this->get('/operator/work-order/'.$this->order->id.'/traveler?unit=0')->assertNotFound();
+        $this->fixture['users']['operator']->lines()->detach();
+        $this->asRole('operator')->get('/operator/execution')->assertRedirect(route('operator.select-line'));
+    }
+
     public function test_controlled_order_cannot_be_accepted_without_product_in_managed_only_site(): void
     {
         $order = WorkOrder::create(['order_no' => 'UNCONFIGURED', 'planned_qty' => 2, 'tenant_id' => $this->fixture['product']->tenant_id,

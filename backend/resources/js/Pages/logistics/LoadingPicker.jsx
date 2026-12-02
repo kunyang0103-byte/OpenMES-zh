@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { Head, Link, usePage } from '@inertiajs/react';
-import AppLayout from '../../layouts/AppLayout';
+import ShopfloorShell from '../../components/operator/ShopfloorShell';
 import { ShipmentStatusPill } from '../../components/shipments/shipmentUi';
 import { useSyncedShape } from '../../lib/useSyncedShape';
 import { __, formatDateTime } from '../../lib/i18n';
@@ -71,4 +71,4 @@ export default function LoadingPicker() {
     );
 }
 
-LoadingPicker.layout = (page) => <AppLayout>{page}</AppLayout>;
+LoadingPicker.layout = (page) => <ShopfloorShell>{page}</ShopfloorShell>;

@@ -1,0 +1,158 @@
+import { usePage } from '@inertiajs/react';
+import Action, { choice, field, option, reason } from '../operator/execution/ActionForm';
+
+export default function UnitQualityActions() {
+    const {
+        unit,
+        plan,
+        current,
+        reworks,
+        holds,
+        components,
+        stationPermits,
+        stock,
+        passes,
+        canQuality,
+        canOperate,
+        auth,
+    } = usePage().props;
+    if (!unit) return null;
+    const permits = (step, critical) =>
+        step &&
+        stationPermits.some((p) => Number(p.workstation_id) === Number(step.station) && (!critical || p.approved_by));
+    const steps = plan.steps;
+    const toOptions = (rows) => rows.map((s) => option(s.number, s.number + '. ' + s.name));
+    const open = reworks.find((r) => !r.closed_at);
+    const held = holds.filter((h) => !h.cleared_at && h.kind === 'ipqc');
+    const target = steps.find((s) => s.number === open?.target_step);
+    const canRepair = canOperate && permits(target, target?.critical);
+    const isOwner = open?.status === 'claimed' && Number(open.claimed_by) === Number(auth.user.id);
+    const eligible = !['shipped', 'scrapped'].includes(unit.serial_status);
+    const tests = steps.filter((s) => s.test);
+    const testStations = (unit.completed_at ? tests : current?.test ? [current] : []).filter(
+        (s) =>
+            permits(s, true) &&
+            (!s.timed ||
+                passes.some(
+                    (p) => p.step_no === s.number && p.cycle === unit.cycle && p.started_at && !p.invalidated_at,
+                )),
+    );
+    const inspected = steps.filter((s) => permits(s, true));
+    const fitted = components.filter(
+        (c) =>
+            !c.unbound_at &&
+            (c.bound_step === target?.number ||
+                (c.bound_step == null && plan.bom.some((m) => m.id === c.material_id && m.step === target?.number))),
+    );
+    const form = (title, action, fields, fixed = {}) => (
+        <Action
+            key={action}
+            title={title}
+            action={action}
+            fields={fields}
+            fixed={{
+                serial: unit.serial_no || unit.psn,
+                return_traveler: 1,
+                traveler_tab: '质量与返工',
+                ...fixed,
+            }}
+        />
+    );
+    return (
+        <div className="grid gap-4 md:grid-cols-2">
+            {open && (
+                <section className="tr-panel">
+                    <h3>返工单 #{open.id}</h3>
+                    <p>
+                        {target?.name} · {open.reason}
+                    </p>
+                    <p>
+                        {
+                            {
+                                open: '待签收',
+                                claimed: '返工中',
+                                awaiting_retest: '待复测',
+                            }[open.status]
+                        }
+                    </p>
+                </section>
+            )}
+            {eligible &&
+                canQuality &&
+                inspected.length > 0 &&
+                form('登记 IPQC 巡检', 'ipqc', [
+                    choice(
+                        'number',
+                        '巡检工序',
+                        toOptions(inspected),
+                        inspected.find((s) => s.number === current?.number)?.number,
+                    ),
+                    choice('passed', '检验判定', [option(1, '合格'), option(0, '不合格')]),
+                    choice('scope', '影响范围', [option('unit', '本台'), option('batch', '整批')], 'unit'),
+                    reason,
+                ])}
+            {canQuality &&
+                held.length > 0 &&
+                form('解除巡检冻结', 'clear-hold', [
+                    choice(
+                        'hold_id',
+                        '冻结记录',
+                        held.map((h) => option(h.id, h.reason)),
+                    ),
+                    reason,
+                ])}
+            {eligible &&
+                canQuality &&
+                !open &&
+                !stock &&
+                !unit.packed_at &&
+                tests.length > 0 &&
+                form('开单台返工单', 'rework', [
+                    choice(
+                        'number',
+                        '返工工序',
+                        toOptions(steps.filter((s) => !current || s.number <= current.number)),
+                    ),
+                    choice('test_step', '复测工序', toOptions(tests)),
+                    reason,
+                ])}
+            {open?.status === 'open' && canRepair && form('扫码签收返工单', 'claim', [])}
+            {canRepair && isOwner && form('登记返工完成', 'repair', [reason])}
+            {canRepair &&
+                isOwner &&
+                fitted.length > 0 &&
+                form(
+                    '拆下部件',
+                    'remove',
+                    [
+                        choice(
+                            'component_id',
+                            '在装部件',
+                            fitted.map((c) => option(c.id, c.material?.name + ' · ' + c.identifier)),
+                        ),
+                        reason,
+                    ],
+                    { station_id: target.station },
+                )}
+            {eligible &&
+                canQuality &&
+                testStations.length > 0 &&
+                (!open || open.status === 'awaiting_retest') &&
+                form('质量补录测试结果', 'supplement', [
+                    choice(
+                        'station_id',
+                        '测试工位',
+                        testStations.map((s) => option(s.station, s.name)),
+                        testStations.length === 1 ? testStations[0].station : '',
+                    ),
+                    field('run_id', '测试运行号'),
+                    choice('verdict', '测试判定', [option('pass', '合格'), option('fail', '不合格')]),
+                    field('ended_at', '实际测试结束时间', {
+                        type: 'datetime-local',
+                    }),
+                    field('original', '原始测试记录', { type: 'file' }),
+                    reason,
+                ])}
+        </div>
+    );
+}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, router, usePage } from '@inertiajs/react';
 import { Icon } from '@openmes/ui';
 import LabelPrintMenu from '../LabelPrintMenu';
+import SerialQueuePanel from './SerialQueuePanel';
 import { CompleteReworkModal, ConfirmTimesModal, LotPickModal, SkipStepModal, canSkipStep } from './StepModals';
 import { apiGet } from '../../lib/http';
 import { __, formatNumber } from '../../lib/i18n';
@@ -102,6 +103,10 @@ export default function ExecutionPanel({ workOrderId, fallback = null, labelTemp
                 </div>
             </PanelFrame>
         );
+    }
+
+    if (data?.serial_work || fallback?.execution_release_id) {
+        return <PanelFrame mobileOpen={mobileOpen} onClose={onClose}><SerialQueuePanel desk={data?.serial_work} loading={error} /></PanelFrame>;
     }
 
     // Header figures: the fresh read when there is one, the list's row until then.
