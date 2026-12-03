@@ -43,7 +43,7 @@ class LogRequest
     {
         // Resolve user from the current guard, falling back to sanctum for
         // API requests where session-bound resolution may not have run.
-        $user = $request->user() ?? auth('sanctum')->user();
+        $user = $request->attributes->get('stationBadgeUser') ?? $request->user() ?? auth('sanctum')->user();
         if (! $user) {
             return; // do not log anonymous traffic
         }

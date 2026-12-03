@@ -4,11 +4,14 @@ namespace App\Providers;
 
 use App\Console\Commands\ResetPackagingShiftCommand;
 use App\Listeners\LogAuthEvent;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\MenuRegistry;
 use App\Services\ModuleManager;
 use App\Services\WidgetRegistry;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\App;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
@@ -81,6 +84,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        Auth::viaRequest('station-badge', fn (Request $request) => $request->attributes->get('stationBadgeUser'));
+
         // Until the installer has run (no storage/installed flag yet) there is
         // no configured database. The shipped .env defaults to database-backed
         // sessions (correct for the Docker stack, whose entrypoint sets the
@@ -137,6 +142,14 @@ class AppServiceProvider extends ServiceProvider
             $id = $key?->id ?? $request->ip();
 
             return Limit::perMinute(120)->by('erp-read:'.$id);
+        });
+        RateLimiter::for('station-badge', function (Request $request) {
+            $token = $request->cookie(StationBadgeAccess::COOKIE);
+            $key = is_string($token) ? hash('sha256', $token) : $request->ip();
+            $working = is_string($token) && app(StationBadgeAccess::class)->binding($token)
+                ->where('expires_at', '>', now()->timestamp)->whereNotNull('active_user_id')->exists();
+
+            return Limit::perMinute($working ? 90 : 20)->by($key.($working ? ':working' : ':waiting'));
         });
 
         // Scramble API docs — only logged-in users can view /docs/api and /docs/api.json.

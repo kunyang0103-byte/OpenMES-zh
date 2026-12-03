@@ -1,0 +1,355 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\AuditLog;
+use App\Models\StationBadge;
+use App\Models\StationTerminal;
+use App\Models\User;
+use App\Models\Workstation;
+use App\Scopes\TenantScope;
+use Closure;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class StationBadgeAccess
+{
+    public const COOKIE = 'station_terminal';
+
+    public const IDLE_MINUTES = 30;
+
+    public const SHIFT_HOURS = 8;
+
+    public const BINDING_DAYS = 90;
+
+    private const SCAN_DEBOUNCE_MS = 1500;
+
+    public const CODE_RULES = ['string', 'min:1', 'max:128', 'regex:/\A[^\p{C}]+\z/u'];
+
+    public function __construct(private ShiftSupport $support, private ProductionTimeService $time) {}
+
+    public function eligible(User $user): bool
+    {
+        return ! $user->isWorkstationAccount()
+            && $user->hasRole('Operator')
+            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
+            && Execution::can($user, Execution::OPERATE)
+            && $user->worker()->where('is_active', true)->where('tenant_id', $user->tenant_id)->exists();
+    }
+
+    public function stations(?int $tenantId): Builder
+    {
+        return Workstation::active()->whereHas('line', fn (Builder $line) => $line
+            ->withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId)->where('is_active', true));
+    }
+
+    public function binding(mixed $token): Builder
+    {
+        return StationTerminal::where('token_hash', $this->tokenHash($token))->whereNotNull('token_hash')
+            ->where('bound_at', '>', now()->subDays(self::BINDING_DAYS));
+    }
+
+    public function station(StationTerminal $terminal): ?Workstation
+    {
+        $station = $this->stations($terminal->tenant_id)
+            ->with(['line' => fn ($query) => $query->withoutGlobalScope(TenantScope::class)])
+            ->find($terminal->workstation_id);
+        $terminal->setRelation('workstation', $station);
+
+        return $station;
+    }
+
+    public function bind(User $admin, int $stationId, mixed $browserToken, bool $replace): string
+    {
+        $this->authorizeAdmin($admin);
+        $this->stations($admin->tenant_id)->findOrFail($stationId);
+        $existing = $this->binding($browserToken)->first();
+        Execution::require(! $existing || (int) $existing->workstation_id === $stationId,
+            '此浏览器已绑定另一工位，请先解绑原工位。');
+        $token = bin2hex(random_bytes(32));
+
+        DB::transaction(function () use ($admin, $stationId, $token, $replace) {
+            $terminal = StationTerminal::firstOrCreate(['workstation_id' => $stationId], ['tenant_id' => $admin->tenant_id]);
+            $terminal = StationTerminal::lockForUpdate()->findOrFail($terminal->id);
+            Execution::require($terminal->token_hash === null || $replace, '此工位已绑定终端，请明确选择替换。');
+            $bound = $terminal->token_hash !== null;
+            $this->close($terminal, 'terminal_replaced');
+            $terminal->update([
+                'tenant_id' => $admin->tenant_id, 'token_hash' => $this->tokenHash($token),
+                'bound_at' => now(), 'revision' => $terminal->revision + 1,
+                'last_badge_id' => null, 'last_badge_at' => null,
+            ]);
+            $this->audit($terminal, $bound ? 'terminal_replaced' : 'terminal_bound', $admin->id);
+        }, 3);
+
+        return $token;
+    }
+
+    public function unbind(User $admin, int $stationId): void
+    {
+        $this->authorizeAdmin($admin);
+        DB::transaction(function () use ($admin, $stationId) {
+            $terminal = StationTerminal::where('tenant_id', $admin->tenant_id)->where('workstation_id', $stationId)
+                ->lockForUpdate()->firstOrFail();
+            if ($terminal->token_hash !== null) {
+                $this->close($terminal, 'terminal_unbound');
+                $terminal->update([
+                    'token_hash' => null, 'bound_at' => null, 'revision' => $terminal->revision + 1,
+                    'last_badge_id' => null, 'last_badge_at' => null,
+                ]);
+                $this->audit($terminal, 'terminal_unbound', $admin->id);
+            }
+        }, 3);
+    }
+
+    public function assign(User $admin, int $userId, string $code): void
+    {
+        $this->authorizeAdmin($admin);
+        try {
+            DB::transaction(function () use ($admin, $userId, $code) {
+                $user = User::where('tenant_id', $admin->tenant_id)->findOrFail($userId);
+                Execution::require($this->eligible($user), '此人员没有可用于工位刷卡的操作员账号。');
+                $badge = StationBadge::firstOrCreate(['user_id' => $userId], [
+                    'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id,
+                ]);
+                $badge = StationBadge::lockForUpdate()->findOrFail($badge->id);
+                $fingerprint = $this->fingerprint($user->tenant_id, $code);
+                if ($badge->fingerprint === $fingerprint && $badge->worker_id === $user->worker_id) {
+                    return;
+                }
+
+                $replacing = $badge->fingerprint !== null;
+                $badge->update([
+                    'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id, 'fingerprint' => $fingerprint,
+                ]);
+                $this->closeUserTerminal($userId, 'badge_replaced');
+                $this->audit($badge, $replacing ? 'badge_replaced' : 'badge_assigned', $admin->id, $userId);
+            }, 3);
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['badge_code' => '此工牌码已分配给其他员工。']);
+        }
+    }
+
+    public function revoke(User $admin, int $userId): void
+    {
+        $this->authorizeAdmin($admin);
+        DB::transaction(function () use ($admin, $userId) {
+            $badge = StationBadge::where('tenant_id', $admin->tenant_id)->where('user_id', $userId)
+                ->lockForUpdate()->firstOrFail();
+            if ($badge->fingerprint !== null) {
+                $badge->update(['fingerprint' => null]);
+                $this->closeUserTerminal($userId, 'badge_revoked');
+                $this->audit($badge, 'badge_revoked', $admin->id, $userId);
+            }
+        }, 3);
+    }
+
+    public function scan(mixed $token, string $code, string $intent, int $revision, ?Closure $isWorkCode = null): array
+    {
+        $binding = $this->binding($token)->first();
+        if (! $binding) {
+            return [403, ['message' => '此浏览器尚未绑定工位。']];
+        }
+
+        try {
+            return DB::transaction(function () use ($binding, $token, $code, $intent, $revision, $isWorkCode) {
+                // Lock badge before terminals for assignment and transfer. Lock the destination and
+                // any previous terminal in id order so two workers may switch in opposite directions.
+                $badge = StationBadge::where('fingerprint', $this->fingerprint($binding->tenant_id, $code))
+                    ->where('tenant_id', $binding->tenant_id)->lockForUpdate()->first();
+                $terminals = StationTerminal::where(fn (Builder $query) => $query->whereKey($binding->id)
+                    ->when($badge, fn (Builder $query) => $query->orWhere('active_user_id', $badge->user_id)))
+                    ->orderBy('id')->lockForUpdate()->get();
+                $terminal = $terminals->find($binding->id);
+                $station = $terminal?->token_hash === $this->tokenHash($token) ? $this->station($terminal) : null;
+                if (! $station) {
+                    return [403, ['message' => '此浏览器的工位绑定已失效。']];
+                }
+
+                $current = $this->currentUser($terminal);
+                $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+                if ($intent === 'auto' && $actor && $terminal->last_badge_id === $badge->id
+                    && now()->getTimestampMs() - $terminal->last_badge_at < self::SCAN_DEBOUNCE_MS) {
+                    return [200, ['status' => 'debounced', ...$this->state($terminal, $current)]];
+                }
+                if ($terminal->revision !== $revision) {
+                    return [409, ['message' => '工位人员已变化，请重新刷卡。', ...$this->state($terminal, $current)]];
+                }
+                if ($intent === 'auto') {
+                    if (! $actor) {
+                        return [200, ['status' => 'not_badge', ...$this->state($terminal, $current)]];
+                    }
+                    $intent = $current?->id === $actor->id ? 'leave' : 'enter';
+                    // Check the current operator's work scope before a different
+                    // badge can take the bench. A choice has no side effects.
+                    if ($isWorkCode === null || $isWorkCode($code, $current ?? $actor)
+                        || ($current && $current->id !== $actor->id && $isWorkCode($code, $actor))) {
+                        return [200, ['status' => 'choose', 'badge_intent' => $intent, ...$this->state($terminal, $current)]];
+                    }
+                }
+                if (! $actor || ($intent === 'leave' && $current?->id !== $actor->id)) {
+                    return [403, ['message' => '工牌无效或无权在此工位使用。']];
+                }
+                if ($intent === 'leave') {
+                    $this->close($terminal, 'badge_leave');
+                    $terminal->update(['last_badge_id' => $badge->id, 'last_badge_at' => now()->getTimestampMs()]);
+
+                    return [200, ['status' => 'left', ...$this->state($terminal, null)]];
+                }
+                if ($actor->id !== $current?->id) {
+                    foreach ($terminals as $prior) {
+                        if ($prior->id !== $terminal->id) {
+                            $this->close($prior, 'badge_transfer');
+                        }
+                    }
+                    $this->close($terminal, 'badge_handover');
+                    $terminal->update([
+                        'active_user_id' => $actor->id, 'session_id' => (string) Str::uuid(),
+                        'opened_at' => now()->timestamp, 'expires_at' => $this->idleDeadline($actor, $terminal),
+                        'revision' => $terminal->revision + 1,
+                        'last_badge_id' => $badge->id, 'last_badge_at' => now()->getTimestampMs(),
+                    ]);
+                    $this->audit($terminal, 'badge_enter', $actor->id, $actor->id);
+                }
+
+                return [200, ['status' => 'entered', ...$this->state($terminal, $actor)]];
+            }, 3);
+        } catch (UniqueConstraintViolationException) {
+            return [409, ['message' => '工位人员已变化，请刷新后重新刷卡。']];
+        }
+    }
+
+    public function currentUser(StationTerminal $terminal): ?User
+    {
+        if ($terminal->active_user_id === null) {
+            return null;
+        }
+        if ($terminal->expires_at === null || $terminal->expires_at <= now()->timestamp) {
+            $this->close($terminal, 'badge_expired');
+
+            return null;
+        }
+        $badge = StationBadge::where('user_id', $terminal->active_user_id)
+            ->where('tenant_id', $terminal->tenant_id)->whereNotNull('fingerprint')->first();
+        $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+        if (! $actor) {
+            $this->close($terminal, 'badge_invalidated');
+        }
+
+        return $actor;
+    }
+
+    public function refresh(StationTerminal $terminal, User $actor): void
+    {
+        $expiresAt = min($this->idleDeadline($actor, $terminal), $terminal->opened_at + self::SHIFT_HOURS * 3600);
+        $terminal->update(['expires_at' => $expiresAt]);
+    }
+
+    public function state(?StationTerminal $terminal, ?User $worker): array
+    {
+        $station = $terminal?->workstation;
+
+        return [
+            'station' => $station ? [
+                'id' => $station->id, 'code' => $station->code, 'name' => $station->name,
+                'line_id' => $station->line_id, 'line_name' => $station->line?->name,
+            ] : null,
+            'worker' => $worker ? [
+                'id' => $worker->worker_id, 'user_id' => $worker->id, 'name' => $worker->name,
+                'session_id' => $terminal->session_id, 'expires_at' => now()->setTimestamp($terminal->expires_at)->toIso8601String(),
+            ] : null,
+            'revision' => $station ? $terminal->revision : null,
+        ];
+    }
+
+    public function expire(): void
+    {
+        StationTerminal::whereNotNull('active_user_id')->where('expires_at', '<=', now()->timestamp)
+            ->eachById(fn (StationTerminal $candidate) => DB::transaction(function () use ($candidate) {
+                $terminal = StationTerminal::lockForUpdate()->find($candidate->id);
+                if ($terminal?->active_user_id !== null && $terminal->expires_at <= now()->timestamp) {
+                    $this->close($terminal, 'badge_expired');
+                }
+            }, 3));
+    }
+
+    private function badgeUser(StationBadge $badge, StationTerminal $terminal): ?User
+    {
+        $actor = User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id);
+
+        return $actor && $this->eligible($actor) && $this->lineAccessEnd($actor, $terminal) > now()->timestamp ? $actor : null;
+    }
+
+    private function idleDeadline(User $actor, StationTerminal $terminal): int
+    {
+        return min(now()->addMinutes(self::IDLE_MINUTES)->timestamp, $this->lineAccessEnd($actor, $terminal));
+    }
+
+    private function lineAccessEnd(User $actor, StationTerminal $terminal): int
+    {
+        $line = $terminal->workstation->line_id;
+        if ($this->support->permanent($actor, $line)) {
+            return PHP_INT_MAX;
+        }
+        $grant = $this->support->active($actor)->where('line_id', $line)->orderByDesc('expires_at')->first();
+
+        return $grant ? $this->support->expiresAt($grant)->timestamp : 0;
+    }
+
+    private function closeUserTerminal(int $userId, string $reason): void
+    {
+        $terminal = StationTerminal::where('active_user_id', $userId)->lockForUpdate()->first();
+        if ($terminal) {
+            $this->close($terminal, $reason);
+        }
+    }
+
+    private function close(StationTerminal $terminal, string $reason): void
+    {
+        if ($terminal->active_user_id === null) {
+            return;
+        }
+        $actor = User::withoutGlobalScope(TenantScope::class)->withTrashed()
+            ->where('tenant_id', $terminal->tenant_id)->find($terminal->active_user_id);
+        if ($actor) {
+            $at = now()->startOfSecond();
+            if ($terminal->expires_at) {
+                $at = $at->min(now()->setTimestamp($terminal->expires_at));
+            }
+            $this->time->leaveStation($terminal->workstation_id, $actor, $at, $reason);
+        }
+
+        $this->audit($terminal, $reason, $actor?->id, $terminal->active_user_id);
+        $terminal->update([
+            'active_user_id' => null, 'session_id' => null, 'opened_at' => null, 'expires_at' => null,
+            'last_badge_id' => null, 'last_badge_at' => null,
+            'revision' => $terminal->revision + 1,
+        ]);
+    }
+
+    private function tokenHash(mixed $token): ?string
+    {
+        return is_string($token) && preg_match('/\A[a-f0-9]{64}\z/', $token) ? hash('sha256', $token) : null;
+    }
+
+    private function fingerprint(?int $tenantId, string $code): string
+    {
+        return hash_hmac('sha256', "station-badge|".($tenantId ?? 'unassigned')."|".$code, config('app.key'));
+    }
+
+    private function authorizeAdmin(User $admin): void
+    {
+        abort_unless(! $admin->isWorkstationAccount() && $admin->hasRole('Admin'), 403);
+    }
+
+    private function audit(StationBadge|StationTerminal $entity, string $action, ?int $actor, ?int $operator = null): void
+    {
+        AuditLog::create([
+            'user_id' => $actor, 'entity_type' => $entity::class, 'entity_id' => $entity->id,
+            'action' => $action, 'after_state' => ['operator_id' => $operator, 'tenant_id' => $entity->tenant_id],
+        ]);
+    }
+}

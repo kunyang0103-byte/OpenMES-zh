@@ -161,6 +161,8 @@ Route::get('/locale/{locale}', function (string $locale) {
     return back();
 })->name('locale.switch');
 
+require __DIR__.'/station-terminal.php';
+
 // Guest routes (unauthenticated)
 Route::middleware('guest')->group(function () {
     Route::get('/login', [AuthController::class, 'showLoginForm'])->name('login');

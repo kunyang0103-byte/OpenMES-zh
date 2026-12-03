@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Scopes\TenantScope;
 use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Database\Query\Builder;
@@ -73,6 +74,33 @@ class ProductionTimeService
     public function returnUnused(object $pass, User $actor): void
     {
         $this->stopPass($pass, $actor, 'returned');
+    }
+
+    /** Badge departure closes only the person's time at this station. */
+    public function leaveStation(int $stationId, User $actor, Carbon $at, string $reason): void
+    {
+        $segments = DB::table('execution_time_segments as s')
+            ->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('r.workstation_id', $stationId)->where('u.tenant_id', $actor->tenant_id)
+            ->where('s.user_id', $actor->id)->whereNull('s.ended_at')->whereNull('s.superseded_at')
+            ->where('s.started_at', '<=', $at)->orderBy('s.id')
+            ->get(['s.id', 's.run_id', 's.shift_ends_at', 'p.step_no', 'p.cycle', 'c.serial_unit_id']);
+
+        foreach ($segments as $segment) {
+            $shiftEnd = Carbon::parse($segment->shift_ends_at);
+            $updated = DB::table('execution_time_segments')->where('id', $segment->id)
+                ->whereNull('ended_at')->whereNull('superseded_at')->update([
+                    'ended_at' => $at->min($shiftEnd),
+                    'end_reason' => $at->greaterThanOrEqualTo($shiftEnd) ? 'shift_end' : $reason,
+                ]);
+            if ($updated) {
+                $unit = SerialUnit::withoutGlobalScope(TenantScope::class)->findOrFail($segment->serial_unit_id);
+                $this->event($unit, $segment, $actor, $segment->run_id, $stationId, 'leave', ['reason' => $reason]);
+            }
+        }
     }
 
     /** The existing quality/issue transaction freezes the same order before ending its clocks. */

@@ -1,0 +1,55 @@
+<?php
+
+namespace App\Http\Middleware;
+
+use App\Services\Execution\StationBadgeAccess;
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\Response;
+
+class AuthenticateStationBadge
+{
+    public function __construct(private StationBadgeAccess $badges) {}
+
+    public function handle(Request $request, Closure $next): Response
+    {
+        if ($request->user()) {
+            return response()->json(['message' => '请先退出个人登录，然后在工位刷卡。'], 403);
+        }
+
+        return DB::transaction(function () use ($request, $next) {
+            $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->lockForUpdate()->first();
+            if (! $terminal || ! $this->badges->station($terminal)) {
+                return response()->json(['message' => '此浏览器尚未绑定有效工位。'], 403);
+            }
+            $actor = $this->badges->currentUser($terminal);
+            if (! $actor) {
+                return response()->json(['message' => '请在工位刷本人卡。'], 401);
+            }
+
+            $writing = ! $request->isMethodSafe();
+            if ($writing && $request->header('X-Station-Session') !== $terminal->session_id) {
+                return response()->json(['message' => '工位人员已变化，请重新确认当前作业。'], 409);
+            }
+
+            $request->attributes->set('stationTerminal', $terminal);
+            $request->attributes->set('stationBadgeUser', $actor);
+            $defaultGuard = Auth::getDefaultDriver();
+            Auth::shouldUse('station-badge');
+            try {
+                $response = $next($request);
+                if ($writing && $response->isSuccessful()) {
+                    $this->badges->refresh($terminal, $actor);
+                }
+                $response->headers->set('Cache-Control', 'private, no-store');
+
+                return $response;
+            } finally {
+                Auth::guard('station-badge')->forgetUser();
+                Auth::shouldUse($defaultGuard);
+            }
+        });
+    }
+}
