@@ -10,6 +10,8 @@ use App\Models\SerialUnit;
 use App\Models\Shipment;
 use App\Models\StockDocument;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\ProductionTimeService;
 use App\Services\Warehouse\StockDocumentService;
 use Database\Seeders\IssueTypesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -467,6 +469,12 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => $wrong->lot_number, 'quantity' => 1], false);
         for ($i = 1; $i <= 4; $i++) {
             $this->assemble($i);
+            $unit = SerialUnit::findByIdentifier('E-PSN-'.$i);
+            $clock = app(ProductionTimeService::class)->status(Execution::card($unit), 2, $this->fixture['users']['operator']);
+            // The automated tester keeps running while the person moves to the next unit.
+            $this->asRole('operator')->post('/operator/production-time/stop', [
+                'serial' => $unit->psn, 'run_id' => $clock['id'], 'revision' => $clock['revision'], 'action' => 'leave',
+            ])->assertSessionHasNoErrors();
         }
         $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []], false);
         $this->runTest(1, 'R1', 'fail')->assertCreated();
