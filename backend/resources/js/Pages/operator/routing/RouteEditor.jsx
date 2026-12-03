@@ -1,8 +1,12 @@
-import { router, useForm } from '@inertiajs/react';
-import { useState } from 'react';
-import { Button } from '@openmes/ui';
+import { router } from '@inertiajs/react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Icon } from '@openmes/ui';
 import TestReportConfig from '../../production/testing/TestReportConfig';
-import { Field, Select, field, options, panel, uniqueId } from './RoutingShell';
+import { Field, Select, field, options, uniqueId } from './RoutingShell';
+import RouteCanvas, { layoutRoute, nodeWidth, RoutePalette, RouteTool } from './RouteCanvas';
+import { EdgeProperties, PreviewPanel, RouteOptions, StepLinks } from './RoutePanels';
+import QualityDispositionProperty from './QualityDispositionProperty';
+import { ancestorIds, connectionProblem, edgeKey, relations, routeGraph, simulateRoute, stepProblems } from './routeGraph';
 
 const nullableNumber = (value) => value === '' || value == null ? null : Number(value);
 const replace = (items, index, item) => items.map((value, i) => i === index ? item : value);
@@ -22,6 +26,8 @@ function OrderButtons({ list, index, update, type }) {
         </div>
     );
 }
+
+const actionDragType = 'application/openmes-action';
 
 function Dependencies({ label, entries, value, onChange }) {
     if (entries.length === 0 && !value?.length) return null;
@@ -84,10 +90,29 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
     const update = (data) => setList(replace(list, index, { ...action, ...data }));
     const signers = action.dual_sign ?? [];
     const feeders = action.parallel_preassembly ?? [];
+    const reorder = (event) => {
+        if (!event.dataTransfer.types.includes(actionDragType)) return;
+        event.preventDefault();
+        const from = list.findIndex((entry) => entry.id === event.dataTransfer.getData(actionDragType));
+        if (from < 0 || from === index) return;
+        const next = list.filter((entry) => entry.id !== list[from].id);
+        next.splice(index, 0, list[from]);
+        setList(next);
+    };
 
     return (
-        <fieldset className="space-y-3 rounded border border-om-line p-3">
+        <fieldset className="route-detail-block" onDragOver={(event) => {
+            if (event.dataTransfer.types.includes(actionDragType)) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'move';
+            }
+        }} onDrop={reorder}>
             <legend className="px-1 font-medium">动作 {index + 1}{executor && ' · ' + executor.label}</legend>
+            <button type="button" className="route-action-grip" title="拖到另一个动作以排序，也可使用上移、下移按钮" draggable
+                onDragStart={(event) => {
+                    event.dataTransfer.setData(actionDragType, action.id);
+                    event.dataTransfer.effectAllowed = 'move';
+                }}><Icon name="grip-vertical" size={16} /> 拖动排序</button>
             <Select label={'动作版本 ' + (index + 1)} value={action.action_version_id} options={actionChoices}
                 onChange={(value) => {
                     const version = versions.find((candidate) => candidate.id === nullableNumber(value));
@@ -132,17 +157,21 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
     );
 }
 
-function Operation({ step, index, steps, setSteps, props, actionChoices, stationChoices, capabilities, url }) {
+function Operation({ step, index, steps, graph, setStep, props, actionChoices, stationChoices, capabilities, url, problems, connections }) {
     const [templateName, setTemplateName] = useState('');
-    const update = (delta) => setSteps(replace(steps, index, { ...step, ...delta }));
+    const update = (delta) => setStep({ ...step, ...delta });
     const list = step.actions ?? [];
-    const previousActions = steps.slice(0, index).flatMap((row) => row.actions ?? []);
+    const { incoming } = relations(steps, graph.edges);
+    const predecessors = ancestorIds(step.id, incoming);
+    const previousActions = steps.filter((row) => predecessors.has(row.id) && row.id !== step.id).flatMap((row) => row.actions ?? []);
     const display = (action) => props.actions.find((version) => version.id === action.action_version_id)?.name ?? '尚未选版本';
+    const linkedSteps = steps.map((entry) => ({ ...entry, depends_on: incoming.get(entry.id) }));
 
     return (
-        <section className={panel}>
-            <h2 className="font-semibold">工序 {index + 1}{step.name && ' · ' + step.name}</h2>
-            <div className="grid gap-3 md:grid-cols-3">
+        <section className="route-properties space-y-4">
+            <header><h3>{step.name || '未命名工序'}</h3><p>工序 {step.number ?? '—'} · {list.length} 个动作</p></header>
+            {problems.length > 0 && <ul className="route-issues" aria-label="工序检查问题">{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul>}
+            <div className="grid gap-3 sm:grid-cols-2">
                 <Field label={'工序编号 ' + (index + 1)}>
                     <input className={field} type="number" min="1" max="9999" value={step.number ?? ''}
                         onChange={(event) => update({ number: nullableNumber(event.target.value) })} />
@@ -154,6 +183,8 @@ function Operation({ step, index, steps, setSteps, props, actionChoices, station
                     <input className={field} value={step.responsible ?? ''} maxLength={100}
                         onChange={(event) => update({ responsible: event.target.value })} />
                 </Field>
+                {(props.crafts ?? []).length > 0 && <Select label="作业工种" empty="不限工种" value={step.craft_id} options={options(props.crafts)}
+                    onChange={(value) => update({ craft_id: nullableNumber(value) })} />}
                 <Select label="执行工位" value={step.station_id} options={stationChoices.selected}
                     onChange={(value) => update({ station_id: nullableNumber(value) })} />
                 <Select label="工位能力" value={step.capability_id} options={capabilities}
@@ -165,19 +196,20 @@ function Operation({ step, index, steps, setSteps, props, actionChoices, station
                     <input className={field} type="number" min="0" value={step.ipqc_every ?? 0}
                         onChange={(event) => update({ ipqc_every: nullableNumber(event.target.value) })} />
                 </Field>
-                <Dependencies label="前置工序" entries={steps.slice(0, index).map((entry) => ({ id: entry.id, label: entry.name ?? entry.number }))}
-                    value={step.depends_on} onChange={(value) => update({ depends_on: value })} />
             </div>
+            {step.craft_id && <p className="text-xs text-om-muted">执行者须同时拥有工位授权和所选工种。</p>}
+            {connections}
+            <QualityDispositionProperty step={linkedSteps[index]} steps={linkedSteps} actionVersions={props.actions}
+                graph conditions={graph.conditions} onChange={(value) => update({ quality_disposition: value })} />
             {list.map((action, i) => (
                 <RouteAction key={action.id} action={action} index={i} list={list}
                     setList={(actions) => update({ actions })} versions={props.actions} actionChoices={actionChoices}
                     earlier={[...previousActions, ...list.slice(0, i)].map((entry) => ({ id: entry.id, label: display(entry) }))}
                     executors={props.executors} stations={stationChoices.selected} allStations={stationChoices.all} capabilities={capabilities} />
             ))}
-            <Select label="添加动作版本" options={actionChoices} value="" onChange={(value) => {
+            <Select label="添加动作版本" disabled={list.length >= 24} options={actionChoices} value="" onChange={(value) => {
                 if (value) update({ actions: [...list, { id: uniqueId('action'), action_version_id: Number(value), parameters: {}, depends_on: [] }] });
             }} />
-            <OrderButtons list={steps} index={index} update={setSteps} type="工序" />
             {list.length > 0 && (
                 <details>
                     <summary>工序模板</summary>
@@ -202,15 +234,15 @@ function Materials({ design, update, props }) {
     const list = design.bom ?? [];
     const patch = (index, key, value) => update('bom', replace(list, index, { ...list[index], [key]: value }));
     return (
-        <section className={panel} aria-label="工序 BOM">
-            <h2 className="font-semibold">工序 BOM</h2>
+        <section className="route-properties space-y-3" aria-label="工序 BOM">
+            <header><h3>工序 BOM</h3></header>
             {design.source === 'erp' ? (
                 <>
                     <p>{props.erpRef ? 'ERP BOM ' + props.erpRef : '尚未导入该产品版本的已发布 ERP BOM。'}</p>
                     {props.erpRows.map((row) => {
                         const assignment = list.find((entry) => entry.key === row.key);
                         return (
-                            <div key={row.key} className="grid items-center gap-2 md:grid-cols-2">
+                            <div key={row.key} className="route-detail-block">
                                 <span>{row.code} · {row.revision ?? '无版本'} · 每台 {row.qty}</span>
                                 <Select label={'安装工序 · ' + row.code + '（来源工序 ' + row.step + '）'} options={stepOptions}
                                     value={assignment?.step_id} onChange={(value) => update('bom', [
@@ -226,7 +258,7 @@ function Materials({ design, update, props }) {
                         <input className={field} value={design.trial_ref ?? ''} onChange={(event) => update('trial_ref', event.target.value)} />
                     </Field>
                     {list.map((row, index) => (
-                        <fieldset key={row.key} className="grid gap-3 rounded border border-om-line p-3 md:grid-cols-4">
+                        <fieldset key={row.key} className="route-detail-block">
                             <legend>试制物料 {index + 1}</legend>
                             <Select label="物料" value={row.id} options={options(props.materials, (item) => item.code + ' · ' + item.name)}
                                 onChange={(value) => patch(index, 'id', nullableNumber(value))} />
@@ -253,6 +285,7 @@ function fromTemplate(step, number) {
     const ids = Object.fromEntries((step.actions ?? []).map((entry) => [entry.id, uniqueId('action')]));
     return {
         ...step, id: uniqueId('step'), number, station_id: null, depends_on: [],
+        ...(step.quality_disposition?.target_step_id ? { quality_disposition: null } : {}),
         actions: (step.actions ?? []).map((entry) => ({
             ...entry, id: ids[entry.id],
             depends_on: (entry.depends_on ?? []).map((id) => ids[id]).filter(Boolean),
@@ -260,75 +293,241 @@ function fromTemplate(step, number) {
     };
 }
 
+function RouteSettings({ design, props, update, commit }) {
+    return (
+        <section className="route-properties space-y-3">
+            <header><h3>路线属性</h3></header>
+            <Field label="路线名称">
+                <input className={field} value={design.title ?? ''} maxLength={120} onChange={(event) => update('title', event.target.value)} />
+            </Field>
+            <Select label="生产线" value={design.line_id} options={options(props.lines)} onChange={(value) => update('line_id', nullableNumber(value))} />
+            <Select label="BOM 来源" value={design.source}
+                options={props.erpRef ? [{ value: 'erp', label: 'ERP 已发布 BOM' }] : [{ value: 'trial', label: '独立试制 BOM' }, { value: 'erp', label: 'ERP 已发布 BOM' }]}
+                onChange={(value) => value && value !== design.source && commit({ ...design, source: value, bom: [] })} />
+            <Field label="版面备注">
+                <textarea className={field} value={design.notes ?? ''} maxLength={1500} onChange={(event) => update('notes', event.target.value)} />
+            </Field>
+            <Field label="成品检验项目（每行一项）">
+                <textarea className={field} rows="4" value={(design.fqc ?? []).join('\n')}
+                    onChange={(event) => update('fqc', event.target.value.split('\n'))} />
+            </Field>
+            {design.source === 'trial' && <p className="text-sm text-om-muted">包含包装入库的试制路线须填写成品检验项目。</p>}
+        </section>
+    );
+}
+
+const tabs = [['step', '工序'], ['route', '路线'], ['bom', 'BOM'], ['configuration', '产品配置']];
+const bound = (value) => Math.max(-99000, Math.min(99000, Math.round(value / 20) * 20));
+const snap = ({ x, y }) => ({ x: bound(x), y: bound(y) });
+const clamped = ({ x, y }) => ({ x: Math.max(-99000, Math.min(99000, x)), y: Math.max(-99000, Math.min(99000, y)) });
+const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) === edgeKey(edge)
+    ? [{ from: item.from, to: id }, { from: id, to: item.to }]
+    : [item]);
+
 export default function RouteEditor({ props, url, draft, onDirty }) {
-    const form = useForm({ token: draft.token, design: draft.design });
-    const design = form.data.design;
+    const [history, setHistory] = useState(() => ({ past: [], current: draft.design, future: [] }));
+    const [saved, setSaved] = useState(draft.design);
+    const [processing, setProcessing] = useState(false);
+    const [selection, setSelection] = useState(() => ({ step: draft.design.steps?.[0]?.id }));
+    const [tab, setTab] = useState('step');
+    const [notice, setNotice] = useState('');
+    const [preview, setPreview] = useState(false);
+    const [role, setRole] = useState('');
+    const [choices, setChoices] = useState({});
+    const [completed, setCompleted] = useState(() => new Set());
+    const api = useRef(null);
+    const design = history.current;
     const steps = design.steps ?? [];
-    const update = (key, value) => {
-        onDirty(true);
-        form.setData('design', { ...design, [key]: value });
+    const graph = useMemo(() => routeGraph(design), [design]);
+    // Keep the default placement stable while properties are edited.
+    const layoutKey = JSON.stringify([steps.map(({ id }) => id), graph.edges]);
+    const layout = useMemo(() => layoutRoute(...JSON.parse(layoutKey)), [layoutKey]);
+    const positions = { ...layout, ...graph.positions };
+    const selectedStep = steps.find((step) => step.id === selection?.step);
+    const selectedEdge = graph.edges.find((edge) => edgeKey(edge) === selection?.edge);
+    const currentSelection = selectedStep ? { step: selectedStep.id } : selectedEdge ? { edge: edgeKey(selectedEdge) } : null;
+    const dirty = design !== saved;
+    const problems = stepProblems(design, graph, props, props.errors ?? {});
+    if (!dirty) for (const step of steps) {
+        if (step.name) problems[step.id].push(...(props.inspection?.errors ?? []).filter((message) => message.includes(`工序「${step.name}」`)));
+    }
+
+    useEffect(() => onDirty(dirty), [dirty, onDirty]);
+
+    const focusStep = (id, position) => {
+        const point = position ?? positions[id];
+        const canvas = api.current;
+        if (point && canvas) canvas.setCenter(point.x + nodeWidth / 2, point.y + 52, { zoom: Math.max(0.85, canvas.getZoom()), duration: 220 });
     };
-    const replaceSteps = (rows) => {
-        // Numbers are order slot identifiers and remain stable when possible.
-        const slots = steps.map((row) => row.number);
-        const changedOrder = rows.length === steps.length && rows.some((row, index) => row.id !== steps[index].id);
-        update('steps', changedOrder ? rows.map((row, i) => ({ ...row, number: slots[i] })) : rows);
+    const select = (next) => { setSelection(next); setTab('step'); setNotice(''); };
+    const commit = (next) => {
+        if (processing) return;
+        setNotice('');
+        setHistory(({ past, current }) => ({ past: [...past.slice(-79), current], current: next, future: [] }));
     };
+    const review = (redo) => {
+        if (processing || preview) return;
+        setNotice('');
+        setHistory(({ past, current, future }) => {
+            if (redo && future.length) return { past: [...past, current], current: future[0], future: future.slice(1) };
+            if (!redo && past.length) return { past: past.slice(0, -1), current: past.at(-1), future: [current, ...future] };
+            return { past, current, future };
+        });
+    };
+    const update = (key, value) => commit({ ...design, [key]: value });
+    const updateGraph = (patch) => update('graph', { ...graph, positions, ...patch });
+    const updateStep = (step) => update('steps', steps.map((entry) => entry.id === step.id ? step : entry)
+        .sort((a, b) => (a.number ?? Number.MAX_SAFE_INTEGER) - (b.number ?? Number.MAX_SAFE_INTEGER)));
+    const add = (templateId, point, insertOn) => {
+        if (steps.length >= 60) return setNotice('一条路线最多包含 60 道工序。');
+        const edge = graph.edges.find((item) => edgeKey(item) === insertOn);
+        if (edge && graph.edges.length >= 240) return setNotice('一条路线最多包含 240 条连线。');
+        const candidate = Math.max(0, ...steps.map((step) => step.number ?? 0)) + 1;
+        const occupied = new Set(steps.map((step) => step.number));
+        const number = candidate <= 9999 ? candidate : Array.from({ length: 61 }, (_, i) => i + 1).find((slot) => !occupied.has(slot));
+        const template = props.operationTemplates.find(({ id }) => id === Number(templateId));
+        if (!template && templateId !== 'operation') return;
+        const step = template ? fromTemplate(template.step, number) : {
+            id: uniqueId('step'), number, name: '', responsible: '', class: 'general', actions: [], depends_on: [],
+        };
+        const locations = Object.values(positions);
+        const laneEnd = Math.max(-nodeWidth - 76, ...locations.map(({ x }) => x));
+        const middle = edge && { x: (positions[edge.from].x + positions[edge.to].x) / 2, y: (positions[edge.from].y + positions[edge.to].y) / 2 };
+        const position = snap(point ?? middle ?? { x: laneEnd + nodeWidth + 90, y: Math.min(40, ...locations.map(({ y }) => y)) });
+        commit({ ...design, steps: [...steps, step].sort((a, b) => (a.number ?? 10000) - (b.number ?? 10000)), graph: {
+            ...graph, positions: { ...positions, [step.id]: position },
+            edges: edge ? withInserted(graph.edges, edge, step.id) : graph.edges,
+        } });
+        select({ step: step.id });
+        if (!point) focusStep(step.id, position);
+    };
+    const wire = (next, previous) => {
+        const problem = connectionProblem(steps, graph.edges, next, previous);
+        if (problem) return setNotice(problem);
+        if (edgeKey(next) === previous) return;
+        const edges = previous ? graph.edges.map((edge) => edgeKey(edge) === previous ? next : edge) : [...graph.edges, next];
+        updateGraph({ edges });
+        setSelection({ edge: edgeKey(next) });
+    };
+    const place = (moved, insertOn) => {
+        const edge = graph.edges.find((item) => edgeKey(item) === insertOn);
+        const entries = Object.entries(moved).map(([id, position]) => [id, clamped(position)]);
+        const changed = entries.some(([id, position]) => positions[id]?.x !== position.x || positions[id]?.y !== position.y);
+        if (!changed) return;
+        updateGraph({
+            positions: { ...positions, ...Object.fromEntries(entries) },
+            ...(edge && graph.edges.length < 240 ? { edges: withInserted(graph.edges, edge, entries[0][0]) } : {}),
+        });
+    };
+    const removeEdge = (id) => {
+        updateGraph({ edges: graph.edges.filter((edge) => edgeKey(edge) !== id) });
+        select(null);
+    };
+    const removeStep = (step) => {
+        const id = step.id;
+        const actionIds = new Set(step.actions?.map((action) => action.id));
+        const { [id]: removed, ...remaining } = positions;
+        commit({ ...design,
+            steps: steps.filter((entry) => entry.id !== id).map((entry) => ({
+                ...entry,
+                depends_on: (entry.depends_on ?? []).filter((predecessor) => predecessor !== id),
+                actions: (entry.actions ?? []).map((action) => ({ ...action, depends_on: (action.depends_on ?? []).filter((key) => !actionIds.has(key)) })),
+            })),
+            bom: (design.bom ?? []).map((row) => row.step_id === id ? { ...row, step_id: null } : row),
+            graph: { ...graph, positions: remaining, edges: graph.edges.filter((edge) => edge.from !== id && edge.to !== id),
+                conditions: graph.conditions.filter((rule) => rule.step_id !== id) },
+        });
+        select(null);
+    };
+
+    const shortcuts = (event) => {
+        if (preview || processing || event.target.closest('input, select, textarea, [contenteditable=true]')) return;
+        if ((event.metaKey || event.ctrlKey) && ['z', 'y'].includes(event.key.toLowerCase())) {
+            event.preventDefault();
+            review(event.shiftKey || event.key.toLowerCase() === 'y');
+        } else if (event.key === 'Delete' && currentSelection) {
+            event.preventDefault();
+            if (selectedEdge) removeEdge(edgeKey(selectedEdge));
+            else if (selectedStep) removeStep(selectedStep);
+        }
+    };
+    const save = (event) => {
+        event.preventDefault();
+        if (processing) return;
+        const fqc = (design.fqc ?? []).map((item) => item.trim()).filter(Boolean);
+        router.put(url + '/draft', { token: draft.token, design: { ...design, fqc } }, {
+            preserveScroll: true, onStart: () => setProcessing(true), onFinish: () => setProcessing(false),
+            onSuccess: () => { setSaved(design); setNotice(''); },
+            onError: () => setNotice('保存失败。请核对页面提示后重试。'),
+        });
+    };
+
     const actionChoices = options(props.actions, (action) => action.code + ' · V' + action.version + ' · ' + action.name);
     const stations = options(props.stations, (row) => row.code + ' · ' + row.name);
     const available = new Set(props.stations.filter((row) => !design.line_id || row.line_id === design.line_id).map((row) => row.id));
     const stationChoices = { all: stations, selected: stations.filter((option) => available.has(option.value)) };
     const capabilityChoices = options(props.capabilities);
-    const nextNumber = Math.max(0, ...steps.map((row) => row.number ?? 0)) + 1;
+    const roles = [...new Set(steps.map((step) => step.responsible?.trim()).filter(Boolean))].map((name) => ({ label: name, value: name }));
+    const simulation = preview ? simulateRoute(steps, graph, choices, completed) : null;
 
     return (
-        <form className="space-y-4" onSubmit={(event) => {
-            event.preventDefault();
-            form.put(url + '/draft', { preserveScroll: true, onSuccess: () => onDirty(false) });
-        }}>
-            <section className={panel}>
-                <div className="grid gap-3 md:grid-cols-3">
-                    <Field label="路线名称">
-                        <input className={field} value={design.title ?? ''} maxLength={120} onChange={(event) => update('title', event.target.value)} />
-                    </Field>
-                    <Select label="生产线" value={design.line_id} options={options(props.lines)}
-                        onChange={(value) => update('line_id', nullableNumber(value))} />
-                    <Select label="BOM 来源" value={design.source}
-                        options={props.erpRef ? [{ value: 'erp', label: 'ERP 已发布 BOM' }] : [{ value: 'trial', label: '独立试制 BOM' }, { value: 'erp', label: 'ERP 已发布 BOM' }]}
-                        onChange={(value) => {
-                            if (!value || value === design.source) return;
-                            onDirty(true);
-                            form.setData('design', { ...design, source: value, bom: [] });
-                        }} />
+        <form className="route-workspace" aria-label="工艺路线设计器" onSubmit={save} onKeyDown={shortcuts}>
+            <div className="route-workspace-toolbar">
+                <div className="route-workspace-heading"><span><Icon name="waypoints" size={19} /></span><div><h2>工艺路线设计</h2><p>{dirty ? '有未保存修改' : '草稿已保存'}</p></div></div>
+                <div className="route-workspace-actions">
+                    <RouteTool icon="undo-2" disabled={preview || processing || !history.past.length} onClick={() => review(false)} title="撤销 (Ctrl+Z)">撤销</RouteTool>
+                    <RouteTool icon="redo-2" disabled={preview || processing || !history.future.length} onClick={() => review(true)} title="重做 (Ctrl+Shift+Z)">重做</RouteTool>
+                    <RouteTool icon="maximize" onClick={() => api.current?.frame()}>适应画布</RouteTool>
+                    <RouteTool icon="layout-grid" disabled={preview || processing || !steps.length} onClick={() => {
+                        updateGraph({ positions: layout });
+                        requestAnimationFrame(() => api.current?.frame());
+                    }}>自动排版</RouteTool>
+                    <RouteTool icon="play" aria-pressed={preview} data-testid="route-preview" onClick={() => {
+                        setCompleted(new Set()); setChoices({}); setNotice(''); setPreview(!preview);
+                    }}>{preview ? '返回设计' : '工程预览'}</RouteTool>
+                    <Button type="submit" loading={processing} disabled={preview}>保存草稿</Button>
                 </div>
-                <Field label="版面备注">
-                    <textarea className={field} value={design.notes ?? ''} onChange={(event) => update('notes', event.target.value)} />
-                </Field>
-            </section>
-            {steps.map((step, index) => (
-                <Operation key={step.id} step={step} index={index} steps={steps} setSteps={replaceSteps} props={props}
-                    actionChoices={actionChoices} stationChoices={stationChoices} capabilities={capabilityChoices} url={url} />
-            ))}
-            <div className="grid items-end gap-3 md:grid-cols-[auto_1fr]">
-                <Button type="button" variant="secondary" onClick={() => update('steps', [...steps, {
-                    id: uniqueId('step'), number: nextNumber, name: '', responsible: '', class: 'general', actions: [], depends_on: [],
-                }])}>添加工序</Button>
-                {props.operationTemplates.length > 0 && (
-                    <Select label="引用工序模板" value="" options={options(props.operationTemplates)} onChange={(value) => {
-                        const template = props.operationTemplates.find((item) => item.id === Number(value));
-                        if (template) update('steps', [...steps, fromTemplate(template.step, nextNumber)]);
-                    }} />
-                )}
             </div>
-            <Materials design={design} update={update} props={props} />
-            <section className={panel}>
-                <Field label="成品检验项目（每行一项）">
-                    <textarea className={field} rows="4" defaultValue={(design.fqc ?? []).join('\n')}
-                        onChange={(event) => update('fqc', event.target.value.split('\n').map((value) => value.trim()).filter(Boolean))} />
-                </Field>
-                {design.source === 'trial' && <p className="text-sm text-om-muted">基础试制可留空，包含包装入库时须填写。</p>}
-            </section>
-            <Button type="submit" loading={form.processing}>保存草稿</Button>
+            {notice && <p role="status" className="route-notice">{notice}</p>}
+            <fieldset className="route-workspace-body" disabled={processing} data-preview={preview}>
+                {!preview && <RoutePalette templates={props.operationTemplates} onAdd={add} disabled={processing || steps.length >= 60} />}
+                <RouteCanvas steps={steps} graph={graph} positions={positions} props={props} selection={currentSelection} onSelect={select}
+                    editable={!preview && !processing} problems={problems} simulation={simulation}
+                    showRole={preview && role ? (step) => step.responsible?.trim() === role : undefined}
+                    onAdd={add} onPlace={place} onWire={wire} onNotice={setNotice} api={api} />
+                <aside className="route-inspector" aria-label="属性面板" data-testid="route-inspector">
+                    {preview ? <PreviewPanel steps={steps} step={selectedStep} graph={graph} choices={choices} simulation={simulation}
+                        onChoice={(option, value) => { setChoices({ ...choices, [option]: value }); setCompleted(new Set()); }}
+                        onReset={() => { setCompleted(new Set()); setChoices({}); }} onComplete={(id) => setCompleted(new Set([...completed, id]))}
+                        onSelect={(id) => { select(id ? { step: id } : null); if (id) focusStep(id); }}
+                        role={role} onRole={setRole} roles={roles} props={props} /> : (
+                        <>
+                            <nav className="route-inspector-tabs" aria-label="属性类别">
+                                {tabs.map(([id, title]) => <button type="button" key={id} aria-current={tab === id ? 'true' : undefined} onClick={() => setTab(id)}>{title}</button>)}
+                            </nav>
+                            {tab === 'route' && <RouteSettings design={design} props={props} update={update} commit={commit} />}
+                            {tab === 'bom' && <Materials design={design} update={update} props={props} />}
+                            {tab === 'configuration' && <RouteOptions graph={graph} onUpdate={updateGraph} />}
+                            {tab === 'step' && <>
+                                <div className="route-inspector-picker">
+                                    <Select label="选择工序" value={selectedStep?.id} options={options(steps, (step) => `${step.number ?? '—'} · ${step.name || '未命名工序'}`)}
+                                        onChange={(id) => { select(id ? { step: id } : null); if (id) focusStep(id); }} />
+                                </div>
+                                {selectedEdge && <EdgeProperties edge={selectedEdge} steps={steps} onWire={wire} onRemove={removeEdge} onInsert={(id) => add('operation', null, id)} />}
+                                {selectedStep && <>
+                                    <Operation key={selectedStep.id} step={selectedStep} index={steps.indexOf(selectedStep)} steps={steps} graph={graph}
+                                        setStep={updateStep} props={props} actionChoices={actionChoices} stationChoices={stationChoices}
+                                        capabilities={capabilityChoices} url={url} problems={[...new Set(problems[selectedStep.id])]}
+                                        connections={<StepLinks step={selectedStep} steps={steps} graph={graph} onWire={wire} onEdge={(id) => select({ edge: id })}
+                                            onRemove={() => removeStep(selectedStep)} onUpdate={updateGraph} onConfigure={() => setTab('configuration')}
+                                            onPosition={(x, y) => place({ [selectedStep.id]: { x: positions[selectedStep.id].x + x, y: positions[selectedStep.id].y + y } })} />} />
+                                </>}
+                                {!selectedEdge && !selectedStep && <p className="route-properties text-sm text-om-muted">选择工序或连线，在这里编辑属性。</p>}
+                            </>}
+                        </>
+                    )}
+                </aside>
+            </fieldset>
         </form>
     );
 }

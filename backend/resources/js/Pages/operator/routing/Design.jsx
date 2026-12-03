@@ -1,10 +1,26 @@
 import { Link, router, usePage } from '@inertiajs/react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Button } from '@openmes/ui';
 import RoutingShell, { linkStyle, panel, routesUrl, routingLayout } from './RoutingShell';
 import RouteEditor from './RouteEditor';
+import RouteCanvas, { layoutRoute } from './RouteCanvas';
+import QualityDispositionProperty from './QualityDispositionProperty';
+import { routeGraph } from './routeGraph';
 
-function RouteSummary({ route, stations, lines, executors, title }) {
+function PublishedCanvas({ route, props }) {
+    const api = useRef(null);
+    const graph = routeGraph(route);
+    const [selection, select] = useState(null);
+    const positions = { ...layoutRoute(route.steps.map(({ id }) => id), graph.edges), ...graph.positions };
+    return (
+        <div className="route-workspace">
+            <RouteCanvas steps={route.steps} graph={graph} positions={positions} props={props} selection={selection}
+                onSelect={select} editable={false} api={api} />
+        </div>
+    );
+}
+
+function RouteSummary({ route, stations, lines, executors, actions, title }) {
     const site = (id) => stations.find((station) => station.id === id)?.name ?? id;
     return (
         <section className={panel} aria-label={title}>
@@ -17,9 +33,11 @@ function RouteSummary({ route, stations, lines, executors, title }) {
                         <h3 className="font-semibold">{step.number}. {step.name} · {site(step.station)}</h3>
                         <p className="text-sm">
                             {step.traveler.responsible}
+                            {step.craft_name && ' · ' + step.craft_name}
                             {step.critical && ' · 关键岗位资质'}
                             {step.ipqc_every > 0 && ' · 每 ' + step.ipqc_every + ' 台巡检'}
                         </p>
+                        <QualityDispositionProperty step={step} steps={route.steps} actionVersions={actions} readOnly />
                         <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm">
                             {step.actions.map((action) => (
                                 <li key={action.id}>
@@ -77,7 +95,7 @@ export default function Design() {
     };
 
     return (
-        <RoutingShell title={label} engineer={engineer}>
+        <RoutingShell title={label} engineer={engineer} wide>
             <div className="flex flex-wrap items-center gap-3" aria-label="路线版本">
                 {selectedVersion > 0 && <Link className={linkStyle} href={url}>返回当前草稿</Link>}
                 {versions.map((entry) => (
@@ -92,10 +110,11 @@ export default function Design() {
                     </Button>
                 )}
             </div>
-            {published && <RouteSummary route={published} title={'已发布 V' + selectedVersion} {...props} />}
+            {published && <><PublishedCanvas key={selectedVersion} route={published} props={props} />
+                <RouteSummary route={published} title={'已发布 V' + selectedVersion} {...props} /></>}
             {!published && draft && (
                 <>
-                    {engineer && <RouteEditor key={draft.token} props={props} url={url} draft={draft} onDirty={setDirty} />}
+                    {engineer && <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={setDirty} />}
                     {inspection?.errors?.length > 0 && (
                         <section className={panel} aria-label="发布前检查">
                             <h2 className="font-semibold">发布前检查</h2>
