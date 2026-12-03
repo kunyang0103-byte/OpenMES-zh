@@ -8,11 +8,11 @@ export const panel = 'rounded-lg border border-om-line bg-om-card p-4 space-y-3'
 export const linkStyle = 'text-om-accent hover:underline';
 export const labelStyle = 'block space-y-1 text-sm';
 
-export default function RoutingShell({ title, engineer = true, children }) {
+export default function RoutingShell({ title, engineer = true, wide = false, children }) {
     const { errors = {} } = usePage().props;
     const messages = [...new Set(Object.values(errors))];
     return (
-        <main className="mx-auto max-w-6xl space-y-4 px-4 pb-10">
+        <main className={`mx-auto space-y-4 px-4 pb-10 ${wide ? 'max-w-[1680px]' : 'max-w-6xl'}`}>
             <Head title={title} />
             <nav className="flex flex-wrap items-center gap-4 text-sm" aria-label="工艺配置">
                 {engineer && <Link className={linkStyle} href={actionsUrl}>标准动作库</Link>}
