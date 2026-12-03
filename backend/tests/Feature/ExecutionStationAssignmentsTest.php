@@ -171,11 +171,16 @@ class ExecutionStationAssignmentsTest extends TestCase
             ->where('productionTime.state', 'active')->where('productionTime.participant_count', 1));
 
         $this->travel(10)->minutes();
-        $this->actingAs($nextOperator)->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])->assertSessionHasNoErrors();
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($nextOperator, 'web')->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])
+            ->assertRedirect('/operator/execution?serial='.$unit->psn.'&area=production')->assertSessionHasNoErrors();
         $this->travel(10)->minutes();
         $clock = app(ProductionTimeService::class)->status($card, 1, $actor);
         $this->assertSame(2, $clock['participant_count']);
-        $this->actingAs($actor)->post('/operator/production-time/stop', [
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($actor, 'web')->post('/operator/production-time/stop', [
             'run_id' => $clock['id'], 'revision' => $clock['revision'], 'serial' => $unit->psn, 'action' => 'paused',
         ])->assertSessionHasNoErrors();
         $this->actingAs($actor)->get($href)->assertInertia(fn (Assert $page) => $page->where('productionTime.state', 'paused')->etc());
@@ -189,7 +194,9 @@ class ExecutionStationAssignmentsTest extends TestCase
         ])->assertSessionHasNoErrors();
 
         $this->travelTo(Carbon::parse('2026-12-04 06:10:00'));
-        $this->actingAs($nextOperator)->get($href)->assertInertia(fn (Assert $page) => $page
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($nextOperator, 'web')->get($href)->assertInertia(fn (Assert $page) => $page
             ->where('productionTime.state', 'awaiting_scan')->where('productionTime.handoff_note', '等待下一班确认。')->etc());
         $this->postJson('/operator/execution/start', [...$payload, 'time_mode' => 'manual'])->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])->assertSessionHasNoErrors();
