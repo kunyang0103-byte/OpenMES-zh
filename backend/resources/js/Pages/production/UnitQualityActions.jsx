@@ -9,6 +9,7 @@ export default function UnitQualityActions() {
         plan,
         current,
         readyOperations = [],
+        retestOperations = [],
         operationCycles,
         selectedOperationStation,
         reworks,
@@ -49,7 +50,8 @@ export default function UnitQualityActions() {
     const arrived = plan.graph ? steps.filter((s) => readyOperations.includes(s.number) ||
         passes.some((p) => p.step_no === s.number && p.finished_at && !p.invalidated_at))
         : steps.filter((s) => !current || s.number <= current.number);
-    const activeTests = plan.graph ? tests.filter((s) => readyOperations.includes(s.number)) : current?.test ? [current] : [];
+    const activeTests = plan.graph ? tests.filter((s) => readyOperations.includes(s.number) &&
+        (!open || retestOperations.includes(s.number))) : current?.test ? [current] : [];
     const testStations = (unit.completed_at ? tests : activeTests).filter(
         (s) =>
             !s.test_report &&

@@ -145,10 +145,13 @@ class UnitWorklist
                 && $card->box_state !== 'open' && $palletState !== 'open';
             $completed = $signed->get($card->id, collect())->filter(fn ($task) => (int) $task->cycle === Execution::stepCycle($card, $task->step_no));
             if ($isGraph) {
-                $this->addFeeders($pending, $completed, $operator, $qualified, $add);
+                $feederSteps = $pending;
                 if ($rw) {
-                    $ready = array_values(array_filter($ready, fn ($stage) => Execution::allowsRetestStep($frozenPlan, $rw, $stage['number'])));
+                    $canRetest = fn ($stage) => Execution::allowsRetestStep($frozenPlan, $rw, $stage['number']);
+                    $ready = array_filter($ready, $canRetest);
+                    $feederSteps = array_filter($feederSteps, $canRetest);
                 }
+                $this->addFeeders($feederSteps, $completed, $operator, $qualified, $add);
             }
             foreach ($pending ? $ready : [null] as $step) {
                 $beforePacking = $packing && $step && $step['number'] === $last['number'];
