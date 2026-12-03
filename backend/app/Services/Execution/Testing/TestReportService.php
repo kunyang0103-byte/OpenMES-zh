@@ -130,7 +130,7 @@ class TestReportService
         $plan = Execution::plan($card->release_id);
         $steps = collect(Execution::readySteps($card, $plan));
         if (Execution::hasGraph($plan) && $run?->station) {
-            $station = Workstation::where('code', $run->station)->whereHas('line', fn ($line) => $line->where('tenant_id', $unit->tenant_id))->value('id');
+            $station = Workstation::where('code', $run->station)->where('line_id', $unit->workOrder->line_id)->value('id');
             $assignments = app(StationAssignments::class);
             $steps = $steps->filter(fn (array $step) => $assignments->actual($card, $step) === $station);
         }
