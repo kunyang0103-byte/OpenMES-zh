@@ -6,7 +6,6 @@ use App\Models\Issue;
 use App\Models\Line;
 use App\Models\User;
 use App\Models\WorkOrder;
-use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -48,17 +47,28 @@ class ProductionShiftReport
         }
 
         $dateLimit = $date->copy()->addDays(2)->startOfDay();
-        foreach ((clone $passes)->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)->pluck('p.finished_at') as $at) {
-            $window = $this->time->window($line->id, Carbon::parse($at));
-            if ($window->businessDate === $day) {
-                $key = $this->includeWindow($shifts, $window);
+        $countedUnits = [];
+        $finished = (clone $passes)->join('execution_cards as card', 'card.id', '=', 'p.card_id')
+            ->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)->orderByDesc('p.step_no')
+            ->get(['p.finished_at', 'p.invalidated_at', 'p.completion_shift', 'card.id as card_id', 'card.completed_at']);
+        foreach ($finished as $pass) {
+            $snapshot = $pass->completion_shift ? json_decode($pass->completion_shift, true, 512, JSON_THROW_ON_ERROR)
+                : $this->time->shiftSnapshot($this->time->window($line->id, Carbon::parse($pass->finished_at)));
+            $countsUnit = ! $pass->invalidated_at && $pass->finished_at === $pass->completed_at && ! isset($countedUnits[$pass->card_id]);
+            if ($countsUnit) {
+                $countedUnits[$pass->card_id] = true;
+            }
+            if ($snapshot['business_date'] === $day) {
+                $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_steps']++;
+                $shifts[$key]['completed_units'] += (int) $countsUnit;
             }
         }
-        foreach ((clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at') as $at) {
-            $window = $this->time->window($line->id, Carbon::parse($at));
-            if ($window->businessDate === $day) {
-                $key = $this->includeWindow($shifts, $window);
+        $otherCompletions = (clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at', 'c.id');
+        foreach ($otherCompletions->except(array_keys($countedUnits)) as $at) {
+            $snapshot = $this->time->shiftSnapshot($this->time->window($line->id, Carbon::parse($at)));
+            if ($snapshot['business_date'] === $day) {
+                $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_units']++;
             }
         }
@@ -79,11 +89,10 @@ class ProductionShiftReport
         return ['shifts' => array_values($shifts), 'issues' => $issues, 'holds' => $holds];
     }
 
-    private function includeWindow(array &$shifts, ShiftWindow $window): string
+    private function includeWindow(array &$shifts, array $snapshot): string
     {
-        $start = $window->start->toDateTimeString();
-        $shifts[$start] ??= ['name' => $window->shift?->name ?? ($window->start->hour === 6 ? '白班' : '夜班'),
-            'start' => $start, 'end' => $window->end->toDateTimeString(), 'completed_steps' => 0,
+        $start = $snapshot['start'];
+        $shifts[$start] ??= ['name' => $snapshot['name'], 'start' => $start, 'end' => $snapshot['end'], 'completed_steps' => 0,
             'completed_units' => 0, 'pending' => 0, 'workers' => [], 'equipment' => [], 'segments' => []];
 
         return $start;

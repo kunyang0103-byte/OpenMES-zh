@@ -56,16 +56,18 @@ class ProductionTimeService
     public function finish(SerialUnit $unit, object $card, object $pass, int $station, User $actor, Carbon $finishedAt): void
     {
         $run = $this->latest($pass->id, true);
-        if (! $run || in_array($run->state, ['returned', 'correction'], true)) {
-            return;
-        }
         $window = $this->window((int) $unit->workOrder->line_id, $finishedAt);
-        Execution::require($run->state !== 'handoff' && $this->sameShift($run, $window), '前班已交接，请先由本班扫码接续。');
-        Execution::require($run->state === 'active', '作业计时已暂停，请先恢复再完工。');
-        Execution::require((int) $run->workstation_id === $station, '请在实际占用工位完工。');
-        $this->close($run, $finishedAt, 'finish');
-        $this->setState($run, 'completed', $finishedAt);
-        $this->event($unit, $pass, $actor, $run->id, $station, 'finish');
+        if ($run && ! in_array($run->state, ['returned', 'correction'], true)) {
+            Execution::require($run->state !== 'handoff' && $this->sameShift($run, $window), '前班已交接，请先由本班扫码接续。');
+            Execution::require($run->state === 'active', '作业计时已暂停，请先恢复再完工。');
+            Execution::require((int) $run->workstation_id === $station, '请在实际占用工位完工。');
+            $this->close($run, $finishedAt, 'finish');
+            $this->setState($run, 'completed', $finishedAt);
+            $this->event($unit, $pass, $actor, $run->id, $station, 'finish');
+        }
+        DB::table('execution_passes')->where('id', $pass->id)->update([
+            'completion_shift' => Execution::json($this->shiftSnapshot($window)),
+        ]);
     }
 
     public function returnUnused(object $pass, User $actor): void
@@ -174,6 +176,14 @@ class ProductionTimeService
             'business_date' => $window->businessDate, 'shift_started_at' => $window->start, 'shift_ends_at' => $window->end,
             'started_at' => $from, 'ended_at' => $until, 'source' => $source, 'end_reason' => $until ? 'correction' : null,
         ]);
+    }
+
+    public function shiftSnapshot(ShiftWindow $window): array
+    {
+        return [
+            'name' => $window->shift?->name ?? ($window->start->hour === 6 ? '白班' : '夜班'),
+            'start' => $window->start->toDateTimeString(), 'end' => $window->end->toDateTimeString(), 'business_date' => $window->businessDate,
+        ];
     }
 
     public function assertWorkerAvailable(int $person, Carbon $from, Carbon $until, ?int $excluding = null): void

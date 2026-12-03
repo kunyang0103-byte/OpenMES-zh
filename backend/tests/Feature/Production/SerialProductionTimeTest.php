@@ -5,6 +5,7 @@ namespace Tests\Feature\Production;
 use App\Models\Batch;
 use App\Models\Line;
 use App\Models\SerialUnit;
+use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -186,5 +187,37 @@ class SerialProductionTimeTest extends TestCase
         $this->assertSame(900, $night['workers'][0]['seconds']);
         $this->assertSame([], $night['equipment']->all());
         $this->assertSame(1, $night['completed_units']);
+    }
+
+    public function test_approved_replacement_preserves_the_original_shift_after_schedule_changes(): void
+    {
+        $job = $this->unit();
+        [$unit,, $pass] = $job;
+        $this->start($job, $this->operator);
+        $this->travel(30)->minutes();
+        $this->finish($job, $this->operator);
+        $segment = DB::table('execution_time_segments')->whereNull('user_id')->sole();
+        Shift::create(['line_id' => $this->line->id, 'name' => '新夜班定义', 'code' => 'NEW-NIGHT',
+            'start_time' => '21:00', 'end_time' => '06:00', 'is_active' => true]);
+        $input = ['serial' => $unit->serial_no, 'pass_id' => $pass->id, 'segment_id' => $segment->id, 'kind' => 'equipment',
+            'started_at' => '2026-12-03T22:01', 'ended_at' => '2026-12-03T22:30', 'reason' => '核对设备记录'];
+        $this->actingAs($this->operator)->post('/operator/production-time/corrections', $input)->assertSessionHasNoErrors();
+        $row = DB::table('execution_time_corrections')->sole();
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($this->supervisor, 'web')->post('/operator/production-time/corrections/'.$row->id, [
+            'serial' => $unit->serial_no, 'decision' => 'approve', 'note' => '已核对',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_time_segments', [
+            'run_id' => $segment->run_id, 'shift_name' => $segment->shift_name, 'shift_started_at' => $segment->shift_started_at,
+            'business_date' => $segment->business_date, 'source' => 'correction', 'started_at' => '2026-12-03 22:01:00',
+        ]);
+        $this->assertNotNull(DB::table('execution_time_segments')->where('id', $segment->id)->value('superseded_at'));
+        $report = app(ProductionShiftReport::class)->forDate($this->line, $this->operator, today());
+        $this->assertCount(1, $report['shifts']);
+        $this->assertSame('夜班', $report['shifts'][0]['name']);
+        $this->assertSame(1, $report['shifts'][0]['completed_steps']);
+        $this->assertSame(1, $report['shifts'][0]['completed_units']);
+        $this->assertSame(1740, $report['shifts'][0]['equipment'][0]['seconds']);
     }
 }

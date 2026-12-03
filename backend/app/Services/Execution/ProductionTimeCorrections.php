@@ -6,6 +6,7 @@ use App\Models\SerialUnit;
 use App\Models\User;
 use App\Support\ShiftWindow;
 use Carbon\Carbon;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -96,31 +97,39 @@ class ProductionTimeCorrections
             Execution::require(! $overlap, '本工序已有重叠的设备占用记录。');
         }
 
-        $run = $segment?->run_id ?? DB::table('execution_time_runs')->where('pass_id', $pass->id)
+        if ($segment) {
+            DB::table('execution_time_segments')->where('id', $segment->id)->update(['superseded_at' => now()]);
+
+            return DB::table('execution_time_segments')->insertGetId([
+                ...Arr::only((array) $segment, ['run_id', 'user_id', 'shift_id', 'shift_name', 'business_date', 'shift_started_at', 'shift_ends_at']),
+                'started_at' => $from, 'ended_at' => $until, 'source' => 'correction', 'end_reason' => 'correction',
+            ]);
+        }
+
+        $run = DB::table('execution_time_runs')->where('pass_id', $pass->id)
             ->where('workstation_id', $row->workstation_id)->latest('id')->value('id');
         $run ??= DB::table('execution_time_runs')->insertGetId(['pass_id' => $pass->id, 'workstation_id' => $row->workstation_id,
             'coordinator_id' => $actor->id, 'state' => 'correction', 'shift_started_at' => $window->start, 'shift_ends_at' => $window->end,
             'created_at' => now(), 'updated_at' => now()]);
 
-        if ($segment) {
-            DB::table('execution_time_segments')->where('id', $segment->id)->update(['superseded_at' => now()]);
-        }
-
         return $this->time->addSegment($run, $row->user_id, $window, $from, 'correction', $until);
     }
 
-    private function validateBounds(SerialUnit $unit, object $card, object $pass, Carbon $from, Carbon $until, ?object $segment): ShiftWindow
+    private function validateBounds(SerialUnit $unit, object $card, object $pass, Carbon $from, Carbon $until, ?object $segment): ?ShiftWindow
     {
         $end = $pass->finished_at ?? $pass->invalidated_at;
-        $window = $this->time->window((int) $unit->workOrder->line_id, $from);
         Execution::require($from->lessThan($until) && $until->lessThanOrEqualTo(now())
             && $from->greaterThanOrEqualTo(Carbon::parse($card->created_at))
             && (! $end || $until->lessThanOrEqualTo(Carbon::parse($end))), '补正区间须在整机上线之后、该工序结束之前。');
-        Execution::require($until->lessThanOrEqualTo($window->end), '请按实际班次拆分补正区间。');
         if ($segment) {
-            Execution::require(Carbon::parse($segment->shift_started_at)->equalTo($window->start),
+            Execution::require($from->greaterThanOrEqualTo(Carbon::parse($segment->shift_started_at))
+                && $until->lessThanOrEqualTo(Carbon::parse($segment->shift_ends_at)),
                 '补正已有时段时必须使用原班次。另一个班次请另行登记。');
+
+            return null;
         }
+        $window = $this->time->window((int) $unit->workOrder->line_id, $from);
+        Execution::require($until->lessThanOrEqualTo($window->end), '请按实际班次拆分补正区间。');
 
         return $window;
     }
