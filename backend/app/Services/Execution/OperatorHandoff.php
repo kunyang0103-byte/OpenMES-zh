@@ -61,6 +61,18 @@ class OperatorHandoff
         return [$card, $step];
     }
 
+    public function activeUnitAt(User $actor, int $station): ?object
+    {
+        return DB::table('execution_time_segments as s')
+            ->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->where('s.user_id', $actor->id)->where('r.workstation_id', $station)->where('r.state', 'active')
+            ->whereNull('s.ended_at')->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now())
+            ->whereNull('p.finished_at')->whereNull('p.invalidated_at')->whereColumn('c.cycle', 'p.cycle')
+            ->latest('s.id')->first(['c.work_order_id', 'c.serial_unit_id']);
+    }
+
     public function pending(Request $request): bool
     {
         return $request->session()->has(self::PENDING);

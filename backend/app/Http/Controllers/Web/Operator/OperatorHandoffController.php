@@ -26,10 +26,16 @@ class OperatorHandoffController extends Controller
         $station = $handoff->station($actor, $data['station_id']);
         abort_unless($station, 404);
         $context = DB::transaction(function () use ($data, $actor, $station, $handoff) {
-            $order = isset($data['order_id']) ? $handoff->order($actor, $data['order_id'], lock: true) : null;
-            abort_if(isset($data['order_id']) && ! $order, 404);
-            $unit = $order && isset($data['unit_id']) ? $handoff->unit($order, $data['unit_id'], lock: true) : null;
-            abort_if(isset($data['unit_id']) && ! $unit, 404);
+            $orderId = $data['order_id'] ?? null;
+            $unitId = $data['unit_id'] ?? null;
+            if ($active = $handoff->activeUnitAt($actor, $station->id)) {
+                $orderId = (int) $active->work_order_id;
+                $unitId = (int) $active->serial_unit_id;
+            }
+            $order = $orderId ? $handoff->order($actor, $orderId, lock: true) : null;
+            abort_if($orderId && ! $order, 404);
+            $unit = $order && $unitId ? $handoff->unit($order, $unitId, lock: true) : null;
+            abort_if($unitId && ! $unit, 404);
             [$card, $step] = $unit ? ($handoff->step($unit, $station->id) ?? [null, null]) : [null, null];
             $run = $step ? app(ProductionTimeService::class)->status($card, $step['number'], $actor) : null;
             if ($run && $run['participating'] && (int) $run['station_id'] === $station->id) {

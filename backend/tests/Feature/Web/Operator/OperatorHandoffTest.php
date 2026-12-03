@@ -117,7 +117,7 @@ class OperatorHandoffTest extends TestCase
         $this->actingAs($this->outgoing)->post('/operator/execution/start', ['number' => 1, 'station_id' => $this->station->id,
             'serial' => $unit->psn])->assertSessionHasNoErrors();
         $this->travel(3)->minutes();
-        $this->post('/operator/handoff', ['station_id' => $this->station->id, 'order_id' => $order->id, 'unit_id' => $unit->id])
+        $this->post('/operator/handoff', ['station_id' => $this->station->id])
             ->assertRedirect(route('login'));
         $this->assertGuest();
         $this->app['auth']->forgetGuards();

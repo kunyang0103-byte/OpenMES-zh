@@ -6,6 +6,7 @@ use App\Models\Inspection;
 use App\Models\User;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Support\InspectionPermissions;
 use Illuminate\Http\Request;
@@ -23,6 +24,18 @@ class OperatorWorkspace
         $key = 'execution.workspace.'.$user->id.'.'.(is_numeric($candidate) ? (int) $candidate : 0);
         if ($request->attributes->has($key)) {
             return $request->attributes->get($key);
+        }
+        $support = app(ShiftSupport::class);
+        if ($candidate && is_numeric($candidate) && ! $support->permanent($user, (int) $candidate)
+            && $support->allows($user, (int) $candidate)) {
+            $production = ['key' => 'support-production', 'label' => '生产工单', 'url' => '/operator/execution?area=production',
+                'prefixes' => ['/operator/execution', '/operator/work-order'], 'workspace' => true];
+            $lines = ['key' => 'lines', 'label' => '我的产线', 'url' => '/operator/select-line',
+                'prefixes' => ['/operator/select-line'], 'workspace' => true];
+            $profile = ['tabs' => [$production, $lines], 'home' => $production, 'line' => (int) $candidate];
+            $request->attributes->set($key, $profile);
+
+            return $profile;
         }
         $assigned = $user->lines()->where('lines.is_active', true)->pluck('lines.id')->map(fn ($id) => (int) $id);
         $lineId = $assigned->contains((int) $candidate) ? (int) $candidate : null;

@@ -2,11 +2,12 @@ import { Head, useForm, usePage } from '@inertiajs/react';
 import { __ } from '../../lib/i18n';
 import { Button, Dropdown, StatusPill } from '@openmes/ui';
 import OperatorLayout from '../../layouts/OperatorLayout';
+import { ShiftSupportNotice } from '../../components/operator/OperatorHandoffControls';
 
 // Geist White restyle: light-only v1 — former `dark:` classes removed.
 
 export default function SelectLine() {
-    const { lines = [] } = usePage().props;
+    const { lines = [], timezone } = usePage().props;
 
     return (
         <>
@@ -27,7 +28,7 @@ export default function SelectLine() {
                     </div>
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                        {lines.map((line) => <LineCard key={line.id} line={line} />)}
+                        {lines.map((line) => <LineCard key={line.id} line={line} timezone={timezone} />)}
                     </div>
                 )}
             </div>
@@ -35,7 +36,7 @@ export default function SelectLine() {
     );
 }
 
-function LineCard({ line }) {
+function LineCard({ line, timezone }) {
     const form = useForm({ line_id: line.id, workstation_id: '' });
     const submit = (e) => {
         e.preventDefault();
@@ -51,6 +52,7 @@ function LineCard({ line }) {
                 </div>
 
                 {line.description && <p className="text-sm text-om-muted mb-4">{line.description}</p>}
+                <ShiftSupportNotice expiry={line.support_expires_at} timezone={timezone} />
 
                 <div className="border-t border-om-line2 pt-4 mb-4">
                     {line.workstations.length > 0 ? (

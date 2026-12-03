@@ -38,7 +38,7 @@ class LineController extends Controller
 
         // One line leaves nothing to choose: open it straight away. The bench stays
         // switchable from the queue, so keep the one already picked on this line.
-        if ($assigned->count() === 1) {
+        if ($assigned->count() === 1 && $support->permanent($user, $assigned->first()->id)) {
             $line = $assigned->first();
             $keep = $request->session()->get('selected_line_id') == $line->id
                 ? $request->session()->get('selected_workstation_id')
@@ -50,11 +50,13 @@ class LineController extends Controller
             return $this->land($request, $line, $workstationId);
         }
 
+        $activeSupport = $support->active($user)->get()->keyBy('line_id');
         $lines = $assigned
             ->map(fn ($line) => [
                 'id' => $line->id,
                 'name' => $line->name,
                 'description' => $line->description,
+                'support_expires_at' => $activeSupport->has($line->id) ? $support->expiresAt($activeSupport->get($line->id))->toIso8601String() : null,
                 'workstations' => $line->workstations
                     ->where('is_active', true)
                     ->sortBy('name')

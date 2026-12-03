@@ -19,7 +19,9 @@ class HandleInertiaRequests extends Middleware
             Inertia::encryptHistory();
         }
         $response = parent::handle($request, $next);
-        if ($operatorScreen || $request->is('login', 'login/pin', '2fa/challenge')) {
+        $inertiaPage = $response->headers->has('X-Inertia')
+            || str_starts_with($response->headers->get('Content-Type', ''), 'text/html');
+        if (($operatorScreen && $inertiaPage) || $request->is('login', 'login/pin', '2fa/challenge')) {
             $response->headers->set('Cache-Control', 'private, no-store');
         }
 

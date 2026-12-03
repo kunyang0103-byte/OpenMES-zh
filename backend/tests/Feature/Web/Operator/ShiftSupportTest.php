@@ -55,10 +55,13 @@ class ShiftSupportTest extends TestCase
         $grant = DB::table('execution_shift_support')->sole();
         $support = app(ShiftSupport::class);
         $this->assertTrue($support->expiresAt($grant)->equalTo(Carbon::parse('2026-12-04 06:00:00')));
-        $this->actingAs($this->member)->post('/operator/select-line', ['line_id' => $this->line->id])
+        $this->actingAs($this->member)->get('/operator/select-line')->assertOk()
+            ->assertInertia(fn ($page) => $page->where('lines.0.id', $this->line->id)->has('lines.0.support_expires_at'));
+        $this->post('/operator/select-line', ['line_id' => $this->line->id])
             ->assertRedirect(route('operator.execution.index', ['line' => $this->line->id, 'workstation' => 'all']));
         $this->get('/operator/execution?line='.$this->line->id)->assertOk()
-            ->assertInertia(fn ($page) => $page->where('line.id', $this->line->id)->has('operatorShiftSupportExpiry'));
+            ->assertInertia(fn ($page) => $page->where('line.id', $this->line->id)->has('operatorShiftSupportExpiry')
+                ->where('operatorTabs.0.key', 'support-production'));
 
         $legacy = WorkOrder::factory()->create(['line_id' => $this->line->id]);
         $this->assertFalse($support->constrainOrders(WorkOrder::query(), $this->member)->whereKey($legacy->id)->exists());
