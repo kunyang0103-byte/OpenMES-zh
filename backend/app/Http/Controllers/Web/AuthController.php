@@ -230,6 +230,10 @@ class AuthController extends Controller
             return route('supervisor.dashboard');
         }
 
+        if ($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE)) {
+            return route('after-sales.index');
+        }
+
         // Workstation accounts skip line selection and open on their bench's
         // first screen - a packing bench on packing, not on a queue it has no tab for.
         if ($user->account_type === 'workstation' && $user->workstation_id) {

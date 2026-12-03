@@ -128,7 +128,8 @@ class MaterialHandoffService
         }
         Execution::require($qty >= 0 && $qty <= (float) $row->quantity, '实收数量须介于零和仓库发料数量之间。');
         Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists()
-            && in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '该批物料当前不可签收。');
+            && in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
+            && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可签收。');
         DB::table('execution_transfers')->where('id', $id)->update(['received_qty' => $qty, 'signed_by' => $actor->id, 'signed_at' => now()]);
     }
 
@@ -149,7 +150,8 @@ class MaterialHandoffService
         $pending = $this->transferQuantities($row)['pending_qty'];
         Execution::require($qty > 0 && $qty <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
         if (! $writeOff) {
-            Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '该批物料当前不可补签。');
+            Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
+                && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可补签。');
         }
         DB::table('execution_transfer_adjustments')->insert(['transfer_id' => $id, 'kind' => $kind, 'quantity' => $qty,
             'reference' => $ref, 'reason' => $reason, 'recorded_by' => $actor->id, 'created_at' => now()]);

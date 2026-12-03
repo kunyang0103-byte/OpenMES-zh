@@ -94,7 +94,7 @@ class SettingsController extends Controller
         // the old password — by re-storing the hash the guard now compares against.
         auth()->guard('web')->logoutOtherDevices($validated['password']);
 
-        return redirect()->route('settings.index')
+        return redirect()->route($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) ? 'after-sales.index' : 'settings.index')
             ->with('success', __('Password changed successfully.'));
     }
 

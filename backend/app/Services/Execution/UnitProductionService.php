@@ -125,6 +125,7 @@ class UnitProductionService
         $repairing = $repair && $rw && $rw->status === 'claimed' && $rw->claimed_by === $actor->id && $rw->target_step === $number;
         $retesting = $rw && $rw->status === 'awaiting_retest';
         if ($repairing || $retesting) {
+            Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
             Execution::require(empty($unit->extra_data['hold']) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
                 && ! Execution::holds($card)->where('kind', '!=', 'test')->exists(), '仍有其他冻结，应先由质量确认。');
         } else {
@@ -335,7 +336,8 @@ class UnitProductionService
         }
         foreach ($unit->components()->installed()->with('materialLot')->get() as $bound) {
             if ($lot = $bound->materialLot) {
-                Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件的来源批次已被冻结或拒收。');
+                Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
+                    && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '在装件的来源批次已被冻结或拒收。');
             }
         }
     }

@@ -87,6 +87,19 @@ class MaterialLot extends Model
         ];
     }
 
+    protected static function booted(): void
+    {
+        static::updating(function (self $lot) {
+            if ($lot->isDirty('status') && in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)) {
+                \App\Services\Execution\Execution::require(! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id),
+                    '此批次有质量停用单，须从停用单本人签署放行。');
+            }
+        });
+        static::deleting(fn (self $lot) => \App\Services\Execution\Execution::require(
+            ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '有生效质量停用单的批次不能删除。',
+        ));
+    }
+
     public function isOnHold(): bool
     {
         return $this->status === self::STATUS_QUARANTINE;
@@ -175,7 +188,8 @@ class MaterialLot extends Model
 
     public function isAvailable(): bool
     {
-        return $this->status === self::STATUS_RELEASED && (float) $this->quantity_available > 0;
+        return $this->status === self::STATUS_RELEASED && (float) $this->quantity_available > 0
+            && ! \App\Services\Quality\MaterialLotStopService::isStopped($this->id);
     }
 
     public function isExpired(): bool
@@ -212,6 +226,9 @@ class MaterialLot extends Model
             throw new \InvalidArgumentException('Consume quantity must be positive.');
         }
 
+        if (\App\Services\Quality\MaterialLotStopService::isStopped($this->id)) {
+            throw new \DomainException('该批次已质量停用，不能耗用。');
+        }
         $available = (float) $this->quantity_available;
         if ($quantity > $available) {
             throw new \DomainException(sprintf(
@@ -236,7 +253,8 @@ class MaterialLot extends Model
 
     public function scopeReleased(Builder $query): Builder
     {
-        return $query->where('status', self::STATUS_RELEASED);
+        return $query->where('status', self::STATUS_RELEASED)
+            ->whereNotIn('material_lots.id', \App\Services\Quality\MaterialLotStopService::stoppedLots());
     }
 
     /**
@@ -244,8 +262,7 @@ class MaterialLot extends Model
      */
     public function scopeAvailable(Builder $query): Builder
     {
-        return $query->where('status', self::STATUS_RELEASED)
-            ->where('quantity_available', '>', 0);
+        return $query->released()->where('quantity_available', '>', 0);
     }
 
     /** Children soft-deleted/restored together with this model (mirrors DB FK cascades). */

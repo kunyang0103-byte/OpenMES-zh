@@ -529,7 +529,10 @@ class SerialTraceService
             $controlled = (bool) $unit->workOrder?->execution_release_id;
             if ($controlled) {
                 \App\Services\Execution\Execution::order($unit->work_order_id, $operator, shiftSupport: $shiftSupport);
-                $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            }
+            $unit = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unit->id);
+            if (in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) || \App\Services\Quality\MaterialLotStopService::holds($unit)) {
+                throw new BindingException(__('Unit :sn cannot accept components while subject to a stop or terminal status.', ['sn' => $unit->display_id]));
             }
             $installed = $unit->components()->installed()->where('identifier', $identifier);
             if (! $controlled && ($existing = $installed->first())) {
@@ -540,9 +543,14 @@ class SerialTraceService
             $componentUnit = SerialUnit::findByIdentifier($identifier);
             // Lot numbers are stored as typed; compare both sides folded (case,
             // spacing) so the match does not depend on the normalise setting.
-            $lot = $componentUnit ? null : MaterialLot::whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])
-                ->when($controlled, fn ($q) => $q->where('tenant_id', $unit->tenant_id)->lockForUpdate())->first();
+            $lot = $componentUnit ? null : MaterialLot::where('tenant_id', $operator->tenant_id)
+                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])->lockForUpdate()->first();
 
+            $sourceLot = $componentUnit?->extra_data['received_lot_id'] ?? null;
+            if ($sourceLot) {
+                $lot = MaterialLot::where('tenant_id', $operator->tenant_id)->whereKey($sourceLot)
+                    ->where('material_id', $componentUnit->material_id)->lockForUpdate()->firstOrFail();
+            }
             if ($controlled) {
                 $card = \App\Services\Execution\Execution::card($unit);
                 $plan = \App\Services\Execution\Execution::plan($card->release_id);
@@ -550,9 +558,6 @@ class SerialTraceService
                 \App\Services\Execution\Execution::require($current && (! isset($context['step_number']) || $current['number'] === (int) $context['step_number']),
                     '本台当前工序已变更，请刷新工艺卡再扫码。');
                 $stepId = $unit->batch->steps()->where('step_number', $current['number'])->firstOrFail()->id;
-                if ($componentUnit && ($sourceLot=$componentUnit->extra_data['received_lot_id']??null)) {
-                    $lot=MaterialLot::whereKey($sourceLot)->where('tenant_id', $unit->tenant_id)->where('material_id',$componentUnit->material_id)->lockForUpdate()->firstOrFail();
-                }
                 $singleStep = collect(\App\Services\Execution\Execution::directBom($plan))->where('id', $lot?->material_id ?? $componentUnit?->material_id)->count() === 1;
                 $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
                     ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
@@ -563,12 +568,20 @@ class SerialTraceService
                 }
                 $context['batch_step_id'] = $stepId;
             }
+            if ($lot && \App\Services\Quality\MaterialLotStopService::isStopped($lot->id)) {
+                throw new BindingException(\App\Services\Quality\MaterialLotStopService::MESSAGE);
+            }
             if ($componentUnit) {
                 // Locked: two benches scanning the same board into two products at
                 // once must not both find it free.
-                $componentUnit = SerialUnit::whereKey($componentUnit->id)->lockForUpdate()->first();
+                $componentUnit = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($componentUnit->id);
+                if (($componentUnit->extra_data['received_lot_id'] ?? null) !== $sourceLot) {
+                    throw new BindingException(__('The component lot changed while it was scanned. Scan the component again.'));
+                }
                 // A sub-assembly that is held, scrapped or gone does not go into a product.
-                if (in_array($componentUnit->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)) {
+                if (in_array($componentUnit->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)
+                    || \App\Services\Quality\MaterialLotStopService::holds($componentUnit)
+                    || \App\Services\Quality\ComponentRecoveryService::unavailable($componentUnit)) {
                     throw new BindingException(__('Component :id is :status and cannot be installed.', ['id' => $identifier, 'status' => $componentUnit->status_label]));
                 }
                 $elsewhere = SerialUnitComponent::installed()->where('component_serial_unit_id', $componentUnit->id)->with('unit:id,serial_no,psn')->first();
@@ -824,12 +837,21 @@ class SerialTraceService
     }
 
     /** @throws BindingException when the product has shipped or been scrapped - its genealogy is final */
-    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $shiftSupport = false): SerialUnitComponent
+    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $approvedScrapRemoval = false, bool $shiftSupport = false): SerialUnitComponent
     {
-        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $shiftSupport) {
-            $component = SerialUnitComponent::whereKey($component->id)->lockForUpdate()->firstOrFail();
-            if ($component->unit->workOrder?->execution_release_id) {
-                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport);
+        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport) {
+            if ($component->unit->workOrder?->execution_release_id || $approvedScrapRemoval) {
+                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
+            }
+            $parent = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->serial_unit_id);
+            $component = SerialUnitComponent::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->id);
+            $component->setRelation('unit', $parent);
+            if ($approvedScrapRemoval) {
+                \App\Services\Execution\Execution::authorize($operator, \App\Services\Execution\Execution::OPERATE);
+                \App\Services\Execution\Execution::require($parent->status === SerialUnit::STATUS_SCRAPPED && trim($reason ?? '') !== ''
+                    && DB::table('execution_component_recoveries')->where('binding_id', $component->id)->whereNotNull('approved_at')->exists(),
+                    '请由质量预先指定可拆回的已报废整机部件。');
+            } elseif ($parent->workOrder?->execution_release_id) {
                 app(\App\Services\Execution\UnitProductionService::class)->verifyRemoval($component, $operator, $workstationId, $reason ?? '', $shiftSupport);
             }
             if ($component->unbound_at !== null) {
@@ -837,10 +859,16 @@ class SerialTraceService
             }
             // What left the plant (or was scrapped) keeps the parts it had: removing
             // one would rewrite the record and free the part for another product.
-            if (in_array($component->unit->status, SerialUnit::TERMINAL_STATUSES, true)) {
+            if (! $approvedScrapRemoval && in_array($parent->status, SerialUnit::TERMINAL_STATUSES, true)) {
                 throw new BindingException(__('Unit :sn is :status and can no longer be bound.', ['sn' => $component->unit->display_id, 'status' => $component->unit->status_label]));
             }
+            if ($component->component_serial_unit_id) {
+                SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->component_serial_unit_id);
+            }
             $component->update(['unbound_at' => now(), 'unbound_by_id' => $operator->id, 'unbind_reason' => $reason]);
+            if ($approvedScrapRemoval || $parent->workOrder?->execution_release_id) {
+                app(\App\Services\Quality\ComponentRecoveryService::class)->recordRemoval($component, $operator);
+            }
             $this->recordStep($component->unit, $operator, null, [
                 'workstation_id' => $workstationId ?? $operator->workstation_id,
                 'parameters' => ['event' => 'component_unbound', 'identifier' => $component->identifier],

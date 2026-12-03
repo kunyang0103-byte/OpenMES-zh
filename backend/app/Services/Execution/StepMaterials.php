@@ -6,6 +6,7 @@ use App\Models\MaterialLot;
 use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
 use App\Models\WorkOrder;
+use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Support\Facades\DB;
 
 class StepMaterials
@@ -25,9 +26,10 @@ class StepMaterials
         $lots = MaterialLot::whereIn('id', $signed->keys()->merge($components->pluck('material_lot_id')->filter())->unique())
             ->get(['id', 'material_id', 'status', 'inspection_id', 'extra_data'])->keyBy('id');
         $revisions = PurchaseReceipt::whereIn('inspection_id', $lots->pluck('inspection_id')->filter()->unique())->pluck('material_revision', 'inspection_id');
+        $stoppedLots = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->keys())->pluck('l.material_lot_id')->flip();
         $lotInfo = $lots->map(fn ($lot) => [
             'key' => $this->key($lot->material_id, $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null)),
-            'qualified' => $this->qualified($lot),
+            'qualified' => $this->qualified($lot) && ! $stoppedLots->has($lot->id),
         ]);
         $serials = SerialUnit::whereIn('id', $components->whereNull('material_lot_id')->pluck('component_serial_unit_id')->filter()->unique())
             ->get(['id', 'extra_data'])->keyBy('id');

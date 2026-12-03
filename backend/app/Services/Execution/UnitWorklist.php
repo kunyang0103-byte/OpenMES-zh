@@ -36,6 +36,8 @@ class UnitWorklist
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
         $tests = DB::table('execution_tests')->whereIn('card_id', $ids)->orderByDesc('tested_at')->orderByDesc('id')->get(['card_id', 'cycle', 'step_no', 'verdict'])->groupBy('card_id');
         $ipqc = DB::table('execution_ipqc')->whereIn('card_id', $ids)->latest('id')->get(['card_id', 'cycle', 'step_no', 'passed'])->groupBy('card_id');
+        $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
+            ->pluck('u.serial_unit_id')->flip();
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
         $permissions = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->get()->keyBy('workstation_id');
         $qualified = fn ($station, $critical = false) => ($q = $permissions->get($station)) && (! $critical || $q->approved_by);
@@ -74,13 +76,21 @@ class UnitWorklist
             $href = $url.'?unit='.$card->serial_unit_id;
             $identifier = $card->serial_no ?? $card->psn;
             $units[] = ['id' => $card->serial_unit_id, 'label' => $identifier, 'psn' => $card->psn, 'href' => $href, 'current' => $needsLabel ? '待实物回扫' : ($step['name'] ?? '工序已完成'),
-                'status' => $card->status, 'stored' => $stored->has($card->id)];
+                'status' => $recallHolds->has($card->serial_unit_id) && $card->status !== 'scrapped' ? 'blocked' : $card->status, 'stored' => $stored->has($card->id)];
             $add = function (string $action, string $place, string $node, string $tab = '工艺流程', array $stations = []) use (&$tasks, $card, $identifier, $href) {
                 $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => $action, 'place' => $place, 'node' => $node, 'tab' => $tab,
                     'stations' => $stations,
                     'href' => $href.'&'.http_build_query(['node' => $node, 'tab' => $tab])];
             };
             if ($orderBlocker || in_array($card->status, ['shipped', 'scrapped'], true)) {
+                continue;
+            }
+            if ($recallHolds->has($card->serial_unit_id)) {
+                if ($quality) {
+                    $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => '处置质量停用',
+                        'place' => $step['name'] ?? '质量', 'node' => 'm-'.($step['number'] ?? $steps[0]['number']), 'tab' => '质量与返工',
+                        'href' => '/production-containment?'.http_build_query(['serial' => $identifier])];
+                }
                 continue;
             }
             $rw = $repairs->get($card->id);

@@ -304,6 +304,9 @@ class UnitPackingService
      */
     public function assertPackable(SerialUnit $unit): void
     {
+        if (\App\Services\Quality\MaterialLotStopService::holds($unit)) {
+            throw new BindingException(\App\Services\Quality\MaterialLotStopService::MESSAGE);
+        }
         if ($unit->workOrder?->execution_release_id) {
             app(\App\Services\Execution\FinishedGoodsService::class)->assertPackable($unit);
         }

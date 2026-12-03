@@ -55,6 +55,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
             // one-off redirect at login it enforced nothing — the session was
             // already authenticated by then, so any other URL walked past it.
             \App\Http\Middleware\EnsurePasswordChanged::class,
+            \App\Http\Middleware\EnsureAfterSalesScope::class,
             \App\Http\Middleware\HandleInertiaRequests::class,
         ]);
 
@@ -67,6 +68,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
             // the browser and not to the mobile app or an integration, which
             // is the half that matters least.
             \App\Http\Middleware\EnsurePasswordChanged::class,
+            \App\Http\Middleware\EnsureAfterSalesScope::class,
             // Machine-gateway tokens work on the gateway routes only — applied to
             // the whole group so module route files are covered too (fail closed).
             \App\Http\Middleware\RejectMachineGatewayToken::class,

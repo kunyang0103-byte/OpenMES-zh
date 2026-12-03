@@ -201,6 +201,10 @@ class MaterialLotController extends Controller
 
         try {
             $consumption = DB::transaction(function () use ($materialLot, $data, $quantity, $request) {
+                $materialLot = MaterialLot::whereKey($materialLot->id)->lockForUpdate()->firstOrFail();
+                if (! $materialLot->isAvailable()) {
+                    throw new \DomainException(__('Lot is not available for consumption (status=:status).', ['status' => $materialLot->status]));
+                }
                 // consume() throws on overflow — bubble up as 422.
                 $materialLot->consume($quantity);
 

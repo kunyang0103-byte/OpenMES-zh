@@ -119,8 +119,7 @@ class LotPickingService
             // Lock the chosen lots, scoped to this material + released status.
             $lots = MaterialLot::whereIn('id', array_keys($lines))
                 ->where('material_id', $material->id)
-                ->where('status', MaterialLot::STATUS_RELEASED)
-                ->lockForUpdate()
+                ->released()->lockForUpdate()
                 ->get()
                 ->keyBy('id');
 
@@ -310,8 +309,7 @@ class LotPickingService
     private function availableLotsQuery(int $materialId): \Illuminate\Database\Eloquent\Builder
     {
         return MaterialLot::where('material_id', $materialId)
-            ->where('status', MaterialLot::STATUS_RELEASED)
-            ->where('quantity_available', '>', 0);
+            ->available();
     }
 
     /**

@@ -145,17 +145,19 @@ class SalesDispatchService
             : ['unit_type' => 'carton', 'identifier' => $package['carton']];
     }
 
-    private function units(?Pallet $pallet, ?UnitCarton $carton)
+    private function units(?Pallet $pallet, ?UnitCarton $carton, bool $lock = false)
     {
         return SerialUnit::where('status', '!=', SerialUnit::STATUS_SCRAPPED)
             ->when($pallet, fn ($q) => $q->where(fn ($where) => $where->where('pallet_id', $pallet->id)
                 ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id'))))
-            ->when(! $pallet, fn ($q) => $q->where('carton_id', $carton->id))->orderBy('id')->get();
+            ->when(! $pallet, fn ($q) => $q->where('carton_id', $carton->id))->orderBy('id')
+            ->when($lock, fn ($q) => $q->lockForUpdate())->get();
     }
 
     public function assertShippingDocument(?Pallet $pallet, ?UnitCarton $carton): void
     {
-        foreach ($this->units($pallet, $carton) as $unit) {
+        foreach ($this->units($pallet, $carton, lock: true) as $unit) {
+            Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
             if (! $unit->workOrder?->execution_release_id) {
                 continue;
             }
@@ -172,6 +174,9 @@ class SalesDispatchService
             return null;
         }
         $units = $this->units($pallet, $carton);
+        if ($units->contains(fn ($unit) => \App\Services\Quality\MaterialLotStopService::holds($unit))) {
+            return \App\Services\Quality\MaterialLotStopService::MESSAGE;
+        }
         $manifest = DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id);
         $managed = $manifest->exists();
         if (! $managed && ! $units->contains(fn ($u) => $u->workOrder?->execution_release_id)) {

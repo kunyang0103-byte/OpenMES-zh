@@ -40,6 +40,7 @@ class MaterialReadiness
             ->where('l.tenant_id', $actor->tenant_id)->where('w.tenant_id', $actor->tenant_id)
             ->where('w.is_active', true)->whereNull('w.deleted_at')->whereNull('l.deleted_at')
             ->whereIn('s.material_id', $bom->pluck('id'))->whereColumn('s.material_id', 'l.material_id')->whereColumn('s.warehouse_id', 'l.warehouse_id')
+            ->whereNotIn('l.id', \App\Services\Quality\MaterialLotStopService::stoppedLots())
             ->where('l.status', MaterialLot::STATUS_RELEASED)->where('l.quantity_available', '>', 0)->where('s.quantity', '>', 0)
             ->orderBy('l.received_at')->orderBy('l.id')->get(['l.material_id', 'l.lot_number', 'l.extra_data', 's.quantity as balance', 'l.quantity_available',
                 'w.code as warehouse', 'loc.code as bin', 'r.id as receipt_id', 'r.material_revision']);

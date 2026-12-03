@@ -11,6 +11,7 @@ use App\Models\WorkOrder;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Unit-level "where-used" for a material lot: which serialised units the lot
@@ -44,6 +45,7 @@ class LotWhereUsedService
         int $maxDepth = self::DEFAULT_MAX_DEPTH,
         int $limit = self::DEFAULT_LIMIT,
         bool $includeRemoved = false,
+        bool $exactBindings = false,
     ): array {
         $maxDepth = max(0, min($maxDepth, self::MAX_DEPTH));
         $limit = max(1, min($limit, self::MAX_LIMIT));
@@ -52,7 +54,7 @@ class LotWhereUsedService
 
         // --- 1. Units the lot was bound into directly --------------------------
         // One scan for every count: active / removed bindings, distinct units.
-        $stats = $this->directBindings($lot)
+        $stats = $this->directBindings($lot, $exactBindings)
             ->selectRaw('COUNT(*) AS bindings')
             ->selectRaw('SUM(CASE WHEN unbound_at IS NULL THEN 1 ELSE 0 END) AS active_bindings')
             ->selectRaw('COUNT(DISTINCT serial_unit_id) AS units')
@@ -64,7 +66,7 @@ class LotWhereUsedService
         $hasUnitBindings = $includeRemoved ? (int) $stats->bindings > 0 : (int) $stats->active_bindings > 0;
         $directTotal = $includeRemoved ? (int) $stats->units : (int) $stats->active_units;
 
-        $direct = $this->directBindings($lot)
+        $direct = $this->directBindings($lot, $exactBindings)
             ->when(! $includeRemoved, fn (Builder $q) => $q->whereNull('unbound_at'));
         $directIds = (clone $direct)
             ->select('serial_unit_id')
@@ -92,15 +94,29 @@ class LotWhereUsedService
         $truncatedByLimit = $directTotal > count($directIds);
         $truncatedByDepth = false;
 
+        $hasPreassembly = Schema::hasTable('execution_preassembly_bindings');
+        $hasDetach = $hasPreassembly && Schema::hasColumn('execution_preassembly_bindings', 'detached_at');
         for ($depth = 1; ! empty($frontier); $depth++) {
             $edges = collect();
             foreach (array_chunk($frontier, self::CHUNK) as $chunk) {
                 $edges = $edges->concat(
                     SerialUnitComponent::query()
+                        ->where('tenant_id', $lot->tenant_id)
                         ->whereIn('component_serial_unit_id', $chunk)
                         ->when(! $includeRemoved, fn (Builder $q) => $q->whereNull('unbound_at'))
                         ->get(['id', 'serial_unit_id', 'component_serial_unit_id', 'unbound_at'])
                 );
+                if ($hasPreassembly) {
+                    $edges = $edges->concat(DB::table('execution_preassembly_bindings as binding')
+                        ->join('execution_preassembly_parts as part', 'part.id', '=', 'binding.preassembly_part_id')
+                        ->join('execution_cards as source', 'source.id', '=', 'part.source_card_id')
+                        ->join('execution_cards as destination', 'destination.id', '=', 'binding.card_id')
+                        ->join('serial_units as parent', 'parent.id', '=', 'destination.serial_unit_id')
+                        ->where('parent.tenant_id', $lot->tenant_id)->whereIn('source.serial_unit_id', $chunk)
+                        ->when($hasDetach && ! $includeRemoved, fn ($q) => $q->whereNull('binding.detached_at'))
+                        ->selectRaw('parent.id as serial_unit_id, source.serial_unit_id as component_serial_unit_id')
+                        ->selectRaw($hasDetach ? 'binding.detached_at as unbound_at' : 'null as unbound_at')->get());
+                }
             }
             if ($edges->isEmpty()) {
                 break;
@@ -138,7 +154,7 @@ class LotWhereUsedService
         // --- 3. Load every unit once, with its context -------------------------
         $units = collect();
         foreach (array_chunk(array_keys($depthOf), self::CHUNK) as $chunk) {
-            $units = $units->concat($this->unitQuery()->whereIn('id', $chunk)->get());
+            $units = $units->concat($this->unitQuery()->where('tenant_id', $lot->tenant_id)->whereIn('id', $chunk)->get());
         }
         $units = $units->keyBy('id');
 
@@ -237,11 +253,16 @@ class LotWhereUsedService
      * Bindings that name this lot: resolved to it at scan time, or scanned by
      * its number before the lot was known (identifier-only rows).
      */
-    private function directBindings(MaterialLot $lot): Builder
+    private function directBindings(MaterialLot $lot, bool $exact): Builder
     {
+        $bindings = SerialUnitComponent::where('tenant_id', $lot->tenant_id)
+            ->whereIn('serial_unit_id', SerialUnit::where('tenant_id', $lot->tenant_id)->select('id'));
+        if ($exact) {
+            return $bindings->whereIntegerInRaw('material_lot_id', \App\Services\Quality\ComponentRecoveryService::lotFamily($lot));
+        }
         $folded = strtoupper(str_replace(' ', '', (string) $lot->lot_number));
 
-        return SerialUnitComponent::query()->where(function (Builder $q) use ($lot, $folded) {
+        return $bindings->where(function (Builder $q) use ($lot, $folded) {
             $q->where('material_lot_id', $lot->id)
                 ->orWhere(fn (Builder $q) => $q->whereNull('material_lot_id')
                     ->whereNull('component_serial_unit_id')
@@ -348,6 +369,9 @@ class LotWhereUsedService
     {
         $consumptions = BatchStepLotConsumption::query()
             ->where('material_lot_id', $lot->id)
+            ->whereHas('batchStep', fn ($q) => $q->withTrashed()->whereHas('batch', fn ($q) => $q->withTrashed()->whereHas(
+                'workOrder', fn ($q) => $q->withTrashed()->where('tenant_id', $lot->tenant_id),
+            )))
             ->with([
                 // Deleting a batch soft-deletes its steps: the consumption must still show.
                 'batchStep' => fn ($q) => $q->withTrashed()->select('id', 'batch_id'),
@@ -363,7 +387,7 @@ class LotWhereUsedService
         $batchIds = $byBatch->keys()->all();
         $candidates = [];
         foreach (array_chunk($batchIds, self::CHUNK) as $chunk) {
-            $candidates += SerialUnit::query()
+            $candidates += SerialUnit::where('tenant_id', $lot->tenant_id)
                 ->whereIn('batch_id', $chunk)
                 ->groupBy('batch_id')
                 ->select('batch_id', DB::raw('COUNT(*) as units'))

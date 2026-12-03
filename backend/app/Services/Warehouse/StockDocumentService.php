@@ -279,7 +279,7 @@ class StockDocumentService
         );
 
         if ($line->material_lot_id !== null) {
-            $this->adjustLot($line->material_lot_id, $signed, (int) $line->material_id);
+            $this->adjustLot($line->material_lot_id, $signed, (int) $line->material_id, ! $reverse && $signed < 0);
         }
     }
 
@@ -318,7 +318,7 @@ class StockDocumentService
     }
 
     /** Keep the lot's remaining quantity in step with what was issued/returned. */
-    private function adjustLot(int $lotId, float $signed, int $materialId): void
+    private function adjustLot(int $lotId, float $signed, int $materialId, bool $issuing): void
     {
         $lot = MaterialLot::where('id', $lotId)->lockForUpdate()->first();
 
@@ -327,6 +327,10 @@ class StockDocumentService
         // slip past that.
         if (! $lot || (int) $lot->material_id !== $materialId) {
             return;
+        }
+
+        if ($issuing && \App\Services\Quality\MaterialLotStopService::isStopped($lotId)) {
+            throw ValidationException::withMessages(['lines' => '该批次已质量停用，不能过账发料。']);
         }
 
         $lot->quantity_available = max(0, round((float) $lot->quantity_available + $signed, 4));

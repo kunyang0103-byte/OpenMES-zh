@@ -135,6 +135,10 @@ Route::get('/', function () {
             return redirect()->route('operator.queue', ['line' => $user->workstation->line_id]);
         }
 
+        if ($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE)) {
+            return redirect()->route('after-sales.index');
+        }
+
         // Operators land on line selection (their primary screen); granted admin
         // tabs are reached from there via the OperatorLayout "Panel" link.
         return redirect()->route('operator.select-line');
@@ -176,6 +180,20 @@ Route::middleware('auth')->group(function () {
 
     // Logout
     Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
+
+    Route::get('/after-sales', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'index'])->name('after-sales.index');
+    Route::get('/after-sales/evidence/{test}', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'evidence'])
+        ->whereNumber('test')->name('after-sales.evidence');
+
+    Route::prefix('production-containment')->name('containment.')->controller(\App\Http\Controllers\Web\ProductionContainmentController::class)->group(function () {
+        Route::get('/', 'index')->name('index');
+        Route::post('/lots/{lot}/stop', 'stop')->whereNumber('lot')->name('stop');
+        Route::post('/bindings/{binding}/approve', 'approval')->whereNumber('binding')->name('approval');
+        Route::post('/bindings/{binding}/remove', 'remove')->whereNumber('binding')->name('remove');
+        Route::post('/units/{unit}/issue', 'issue')->whereNumber('unit')->name('issue');
+        Route::post('/{action}/{subject}/challenge', 'signed')->whereNumber('subject')->middleware('throttle:30,1')->name('challenge');
+        Route::post('/{action}/{subject}/sign', 'signed')->whereNumber('subject')->middleware('throttle:30,1')->name('sign');
+    });
 
     // Administrator's view switcher: look at the interface as a supervisor or an
     // operator sees it. Presentation only; SwitchViewRequest admits Admins only.

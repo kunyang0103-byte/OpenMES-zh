@@ -119,6 +119,7 @@ class Execution
 
     public static function eligible(SerialUnit $unit, object $card): void
     {
+        self::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
         self::require(! in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
             && ! self::holds($card)->exists() && ! self::openRework($card), '该台存在冻结、未结束返工或终态记录。');
         $blocker = self::orderBlocker($unit->workOrder);

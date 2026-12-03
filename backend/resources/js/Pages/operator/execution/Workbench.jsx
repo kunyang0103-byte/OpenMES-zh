@@ -107,6 +107,9 @@ export default function Workbench() {
             <Head title={title} />
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-semibold">{title}</h1>
+                {(operator || engineer || quality || warehouse || allowed('create work orders')) && (
+                    <Link className="text-om-accent" href="/production-containment">异常与质量停用</Link>
+                )}
                 {['materials', 'quality'].includes(area) && (warehouse || allowed('inspections.disposition')) && (
                     <Link href="/operator/receiving/opening-stock" className="text-om-accent">期初物料库存</Link>
                 )}
