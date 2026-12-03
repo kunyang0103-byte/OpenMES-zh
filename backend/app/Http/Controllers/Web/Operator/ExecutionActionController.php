@@ -16,6 +16,7 @@ use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationOperation;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
@@ -28,6 +29,7 @@ use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
 use App\Support\InspectionPermissions;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -36,7 +38,24 @@ use Illuminate\Validation\Rule;
 
 class ExecutionActionController extends Controller
 {
-    public function __invoke(Request $request, string $action): RedirectResponse
+    private const RECOVERABLE = [
+        'dispatch-material', 'sign-material', 'return-material', 'extra', 'approve-extra',
+        'launch', 'label', 'start', 'route-task', 'finish', 'bind', 'remove',
+        'ipqc', 'rework', 'claim', 'repair', 'store-product',
+    ];
+
+    public function __invoke(Request $request, string $action, StationOperation $operation): RedirectResponse|JsonResponse
+    {
+        if (in_array($action, self::RECOVERABLE, true)) {
+            return $operation->capture($request, fn () => $this->perform($request, $action));
+        }
+
+        abort_if($request->hasHeader('Idempotency-Key'), 400);
+
+        return $this->perform($request, $action);
+    }
+
+    private function perform(Request $request, string $action): RedirectResponse
     {
         if (in_array($action, UnitQualitySignature::ACTIONS, true)) {
             $unit = app(UnitQualitySignatureController::class)->submitFromWeb($request, $action);

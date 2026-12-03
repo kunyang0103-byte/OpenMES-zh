@@ -7,6 +7,7 @@ use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\PurchaseReceipt;
 use App\Models\Tenant;
+use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
@@ -21,12 +22,14 @@ class SyncExecutionErp extends Command
 
     protected $description = 'Read purchase orders, released BOMs, sales lines and posted receipt acknowledgements into MES';
 
-    public function handle(): int
+    public function handle(ErpSnapshotStatus $status): int
     {
+        $tenantValidated = false;
         try {
             $tenant = $this->option('tenant');
             Execution::require($tenant === null || (ctype_digit($tenant) && Tenant::whereKey($tenant)->exists()), '组织参数无效。');
             $tenant = $tenant === null ? null : (int) $tenant;
+            $tenantValidated = true;
             if ($file = $this->argument('file')) {
                 Execution::require(is_file($file) && is_readable($file), '快照文件不可读。');
                 $raw = file_get_contents($file);
@@ -60,11 +63,12 @@ class SyncExecutionErp extends Command
                 'posted_receipts.*.erp_reference' => 'required|string|max:100', 'posted_receipts.*.quantity' => 'required|numeric|gt:0',
             ])->validate();
             Execution::require(! empty($p['lines']) || ! empty($p['delivery_lines']) || ! empty($data['boms']) || ! empty($data['sales']) || ! empty($data['posted_receipts']), '快照没有业务记录。');
-            DB::transaction(function () use ($p, $data, $tenant) {
+            DB::transaction(function () use ($p, $data, $tenant, $status, $digest) {
+                $at = Carbon::parse($data['snapshot_at'])->utc()->startOfSecond();
+                $status->recordSuccess($tenant, $at, $digest, $p);
                 if (! empty($p['lines']) || ! empty($p['delivery_lines'])) {
                     app(ImportPurchaseReceivingSnapshot::class)->importData($p, $tenant);
                 }
-                $at = Carbon::parse($data['snapshot_at'])->utc()->startOfSecond();
                 foreach ($data['boms'] ?? [] as $bom) {
                     $product = $this->product($tenant, $bom['product']);
                     $rev = ProductRevision::where('product_type_id', $product->id)->where('revision_code', $bom['revision'])->sole();
@@ -125,6 +129,9 @@ class SyncExecutionErp extends Command
                 }
             }, 3);
         } catch (\Throwable $e) {
+            if ($tenantValidated) {
+                $status->recordFailure($tenant);
+            }
             $this->error($e instanceof ValidationException ? collect($e->errors())->flatten()->implode(' ') : '快照读取或匹配失败，已回滚本次导入。');
 
             return self::FAILURE;

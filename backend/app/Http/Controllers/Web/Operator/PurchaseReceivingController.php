@@ -9,7 +9,9 @@ use App\Models\PurchaseIntakeStandard;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
 use App\Models\User;
+use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
+use App\Services\Execution\StationOperation;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use App\Services\Warehouse\PurchaseReceivingService;
@@ -92,6 +94,7 @@ class PurchaseReceivingController extends Controller
         $lineId = app(OperatorWorkstationSelection::class)->resolveLine($request);
 
         return Inertia::render('operator/receiving/Index', [
+            'erpWarning' => app(ErpSnapshotStatus::class)->warning($actor->tenant_id, 'purchase'),
             'line' => $lineId ? Line::find($lineId)?->only('id', 'name') : null,
             'filter' => $filter,
             'purchaseLines' => $purchaseLines,
@@ -106,7 +109,12 @@ class PurchaseReceivingController extends Controller
         ]);
     }
 
-    public function store(Request $request): RedirectResponse
+    public function store(Request $request, StationOperation $operation): RedirectResponse|JsonResponse
+    {
+        return $operation->capture($request, fn () => $this->receive($request));
+    }
+
+    private function receive(Request $request): RedirectResponse
     {
         abort_unless($this->allowed($request->user(), InspectionPermissions::RECEIVE), 403);
         $data = $request->validate([
@@ -249,7 +257,12 @@ class PurchaseReceivingController extends Controller
         ]);
     }
 
-    public function putAway(Request $request, PurchaseReceipt $receipt): RedirectResponse
+    public function putAway(Request $request, PurchaseReceipt $receipt, StationOperation $operation): RedirectResponse|JsonResponse
+    {
+        return $operation->capture($request, fn () => $this->postPutAway($request, $receipt));
+    }
+
+    private function postPutAway(Request $request, PurchaseReceipt $receipt): RedirectResponse
     {
         abort_unless($this->allowed($request->user(), InspectionPermissions::RECEIVE), 403);
         $data = $request->validate([

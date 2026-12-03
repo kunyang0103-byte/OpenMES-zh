@@ -1,7 +1,9 @@
-import { useForm } from '@inertiajs/react';
+import { useForm, usePage } from '@inertiajs/react';
 import { useState } from 'react';
 import { Button } from '@openmes/ui';
 import QualitySignatureDialog from '../../../components/QualitySignatureDialog';
+import { StationDraftStatus } from '../../../components/operator/StationRecovery';
+import { useStationOperation } from '../../../lib/stationOperation';
 
 export const url = '/operator/execution';
 export const panel = 'rounded-om border border-om-line bg-om-card p-4 space-y-3';
@@ -19,6 +21,19 @@ export const reason = field('reason', '原因或处理记录', { type: 'textarea
 export const lot = field('lot', '物料批次码');
 export const reference = field('reference', '本次业务凭据号');
 
+const recoverable = {
+    'dispatch-material': ['lot', 'quantity', 'substitute_approval_id', 'release_id'],
+    'return-material': ['transfer_id', 'lot', 'quantity', 'reason'],
+    extra: ['material_id', 'material_revision', 'quantity', 'reason'],
+    'approve-extra': ['request_id'],
+    bind: ['lot', 'quantity'],
+    remove: ['component_id', 'reason'],
+    ipqc: ['number', 'passed', 'scope', 'reason'],
+    rework: ['number', 'test_step', 'reason'],
+    claim: ['station_id', 'scanned_unit'],
+    repair: ['reason'],
+};
+
 export default function Action({
     title,
     action,
@@ -30,6 +45,7 @@ export default function Action({
     collapsible = false,
     requiresSignature = false,
 }) {
+    const { order, unit } = usePage().props;
     const [open, setOpen] = useState(false);
     const [signature, setSignature] = useState(null);
     const implied = Object.fromEntries(
@@ -37,9 +53,17 @@ export default function Action({
             .filter((f) => !f.optional && f.options?.length === 1 && f.type !== 'checks')
             .map((f) => [f.key, f.options[0].value]),
     );
-    const form = useForm(
-        Object.fromEntries(fields.map((f) => [f.key, implied[f.key] ?? f.initial ?? (f.type === 'checks' ? [] : '')])),
-    );
+    const initial = Object.fromEntries(fields.map((f) => [f.key, implied[f.key] ?? f.initial ?? (f.type === 'checks' ? [] : '')]));
+    const enabled = !requiresSignature && Object.hasOwn(recoverable, action);
+    const inertia = useForm(initial);
+    const station = useStationOperation({
+        group: enabled ? (area ? `workbench:${area}` : `traveler:${order?.id}`) : null,
+        context: [action, fixed.order_id, unit?.id, unit?.cycle, fixed.station_id, fixed.traveler_node, fixed.side],
+        title,
+        initial,
+        recover: enabled ? recoverable[action].filter((key) => Object.hasOwn(initial, key)) : [],
+    });
+    const form = enabled ? station : inertia;
     function send(e) {
         e.preventDefault();
         const data = { ...form.data, ...implied, ...fixed, area };
@@ -47,17 +71,25 @@ export default function Action({
             setSignature({ actionUrl: url + '/' + action, challengeUrl: url + '/' + action + '/signature', data });
             return;
         }
-        form.transform(() => data);
-        form.post(url + '/' + action, {
+        if (enabled) {
+            station.submit(url + '/' + action, (values, operation) => ({
+                ...values, ...implied, ...fixed, area,
+                ...(action === 'dispatch-material' ? { reference: 'FL-' + operation } : {}),
+                ...(action === 'return-material' ? { reference: 'TL-' + operation } : {}),
+            }), () => setOpen(false));
+            return;
+        }
+        inertia.transform((values) => ({ ...values, ...implied, ...fixed, area }));
+        inertia.post(url + '/' + action, {
             preserveScroll: true,
             preserveState: true,
             onSuccess: () => {
-                form.reset();
+                inertia.reset();
                 setOpen(false);
             },
         });
     }
-    if (collapsible && !open) {
+    if (collapsible && !open && !station.hasDraft && !station.pending) {
         return (
             <button
                 type="button"
@@ -72,7 +104,8 @@ export default function Action({
         <form onSubmit={send} className={panel} aria-busy={form.processing}>
             {title !== submit && <h3 className="font-semibold">{title}</h3>}
             {children}
-            <div className="grid gap-3 sm:grid-cols-2">
+            {enabled && <StationDraftStatus form={station} />}
+            <fieldset className="grid gap-3 sm:grid-cols-2" disabled={form.processing || station.pending || station.recorded}>
                 {fields.map((f) =>
                     f.type === 'checks' ? (
                         <fieldset key={f.key} className="space-y-2 sm:col-span-2">
@@ -146,24 +179,24 @@ export default function Action({
                         </label>
                     ),
                 )}
-            </div>
+            </fieldset>
             {form.errors.execution && (
                 <p role="alert" className="text-sm text-om-blocked">
                     {form.errors.execution}
                 </p>
             )}
             <div className="flex gap-2">
-                <Button type="submit" loading={form.processing}>
+                <Button type="submit" loading={form.processing} disabled={station.recorded}>
                     {collapsible && submit === title ? '确认' + submit : submit}
                 </Button>
                 {collapsible && (
                     <Button
                         type="button"
                         variant="secondary"
-                        disabled={form.processing}
+                        disabled={form.processing || station.pending}
                         onClick={() => {
                             form.reset();
-                            form.clearErrors();
+                            if (!enabled) inertia.clearErrors();
                             setOpen(false);
                         }}
                     >

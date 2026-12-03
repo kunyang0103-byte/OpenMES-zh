@@ -468,6 +468,87 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertDatabaseCount('execution_scrap_decisions', 1);
     }
 
+    public function test_station_recovery_confirms_once_and_rejects_changed_intents(): void
+    {
+        $this->setupOrder(2);
+        $received = $this->receive(2, 10, 'STATION-RECOVERY');
+        $this->lot = $received->inspection->lot_number;
+        $warehouse = $this->fixture['users']['receiving'];
+        $actor = ($warehouse->tenant_id ?? 0).':'.$warehouse->id;
+        $putawayKey = (string) Str::uuid();
+        $putaway = '/operator/receiving/'.$received->id.'/put-away';
+        $params = ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'];
+        $this->asRole('receiving')->postJson($putaway, $params, [
+            'Idempotency-Key' => $putawayKey, 'X-MES-Actor' => $actor, 'Referer' => url('/operator/receiving'),
+        ])->assertOk()->assertJsonPath('status', 'recorded')->assertJsonPath('redirect', '/operator/receiving');
+        $this->postJson($putaway, $params, ['Idempotency-Key' => $putawayKey])->assertOk();
+        $this->assertTrue($received->fresh()->stockDocument->isPosted());
+
+        $key = (string) Str::uuid();
+        $status = '/operator/execution/operations/'.$key;
+        $url = '/operator/execution/dispatch-material';
+        $headers = ['Idempotency-Key' => $key, 'X-MES-Actor' => $actor];
+        $intent = ['order_id' => $this->order->id, 'lot' => $this->lot, 'quantity' => 1, 'reference' => 'FL-RECOVERY'];
+        $this->getJson($status)->assertOk()->assertJsonPath('status', 'unknown');
+        $this->postJson($url, [...$intent, 'quantity' => 3], $headers)->assertUnprocessable();
+        $this->getJson($status)->assertOk()->assertJsonPath('status', 'unknown');
+
+        // Treat the first HTTP reply as lost. The reconnect check and replay see the same receipt.
+        $this->postJson($url, $intent, $headers)->assertOk()->assertJsonPath('status', 'recorded');
+        $this->getJson($status)->assertOk()->assertJsonPath('status', 'recorded')->assertHeader('Cache-Control', 'no-store, private');
+        $this->postJson($url, array_reverse($intent, true), $headers)->assertOk();
+        $this->postJson($url, [...$intent, 'quantity' => 2], $headers)->assertConflict();
+        $this->assertDatabaseCount('execution_transfers', 1);
+        $this->assertEquals(1, MaterialLot::where('lot_number', $this->lot)->sole()->quantity_available);
+
+        $transfer = DB::table('execution_transfers')->sole();
+        $signKey = (string) Str::uuid();
+        $sign = ['order_id' => $this->order->id, 'transfer_id' => $transfer->id, 'lot' => $this->lot, 'quantity' => 1];
+        $this->asRole('operator')->getJson($status)->assertOk()->assertJsonPath('status', 'unknown');
+        $this->getJson($status, ['X-MES-Actor' => $actor])->assertConflict();
+        $this->postJson('/operator/execution/sign-material', $sign, ['Idempotency-Key' => $signKey])->assertOk();
+        $before = DB::table('execution_transfers')->sole();
+        $this->travel(1)->minute();
+        $this->postJson('/operator/execution/sign-material', $sign, ['Idempotency-Key' => $signKey])->assertOk();
+        $after = DB::table('execution_transfers')->sole();
+        $this->assertSame($this->fixture['users']['operator']->id, $after->signed_by);
+        $this->assertSame($before->signed_at, $after->signed_at);
+        $this->assertDatabaseCount('station_operations', 3);
+    }
+
+    public function test_erp_failure_keeps_last_sources_and_does_not_block_locked_station_work(): void
+    {
+        $this->setupOrder(1);
+        $release = $this->order->execution_release_id;
+        $receipt = $this->receive(1, 10, 'ERP-OUTAGE');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', [
+            'lot_code' => $this->lot, 'location_code' => 'CDU-R01',
+        ])->assertSessionHasNoErrors();
+        $this->transfer(1, 'FL-ERP-OUTAGE');
+        $before = DB::table('execution_erp_sync_states')->sole();
+
+        Http::swap(new \Illuminate\Http\Client\Factory);
+        Http::fake(['erp.example.test/*' => Http::response(status: 503)]);
+        $this->assertSame(1, Artisan::call('execution:sync-erp'));
+        Http::assertSent(fn (ClientRequest $request) => $request->method() === 'GET');
+        $after = DB::table('execution_erp_sync_states')->sole();
+        $this->assertNotNull($after->failed_at);
+        $this->assertSame($before->sha256, $after->sha256);
+        $this->assertSame($before->purchase_at, $after->purchase_at);
+        $this->asRole('receiving')->get('/operator/receiving')->assertInertia(fn ($page) => $page
+            ->where('erpWarning.condition', 'unavailable'));
+        $this->asRole('pmc')->get('/operator/execution?area=setup')->assertInertia(fn ($page) => $page
+            ->where('erpWarning.condition', 'unavailable'));
+        $this->launch(1);
+        $this->assertSame($release, $this->order->fresh()->execution_release_id);
+
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-12-04T03:00:00Z'));
+        $this->sync(SerialExecutionFixture::snapshot());
+        $this->asRole('shipping')->get('/operator/execution?area=shipping')->assertInertia(fn ($page) => $page
+            ->where('erpWarning.condition', 'stale'));
+    }
+
     public function test_personal_workspace_and_legacy_unit_links_open_the_correct_role_and_traveler(): void
     {
         $this->setupOrder(2);

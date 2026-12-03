@@ -4,6 +4,8 @@ import { Button } from '@openmes/ui';
 import ShopfloorShell from '../../../components/operator/ShopfloorShell';
 import SamplingRules from './SamplingRules';
 import MaterialReadyList from '../../../components/MaterialReadyList';
+import ErpSnapshotWarning from '../../../components/operator/ErpSnapshotWarning';
+import StationRecovery from '../../../components/operator/StationRecovery';
 
 import Action, { url, panel, input, field, choice, option, amount, reason, lot, reference } from './ActionForm';
 import RecipeEditor from './RecipeEditor';
@@ -125,6 +127,8 @@ export default function Workbench() {
                     <Link className="text-om-accent underline" href="/operator/production-time/corrections">工时补正</Link>
                 </nav>
             )}
+            <StationRecovery group={`workbench:${area}`} />
+            <ErpSnapshotWarning warning={page.erpWarning} />
             {!focused && (
                 <nav className="flex flex-wrap gap-2" aria-label="业务环节">
                     {sections.map(([key, label]) => (

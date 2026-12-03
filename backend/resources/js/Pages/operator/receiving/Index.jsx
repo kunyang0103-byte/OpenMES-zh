@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from 'react';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import { __ } from '../../../lib/i18n';
 import DeliveryIntake from './DeliveryIntake';
+import { useStationOperation } from '../../../lib/stationOperation';
+import StationRecovery, { StationDraftStatus } from '../../../components/operator/StationRecovery';
+import ErpSnapshotWarning from '../../../components/operator/ErpSnapshotWarning';
 
 const route = '/operator/receiving';
 const panel = 'rounded-om bg-om-card border border-om-line p-5 space-y-4';
@@ -23,7 +26,7 @@ function Field({ label, error, inputRef, ...input }) {
 }
 
 export default function Receiving() {
-    const { filter, purchaseLines, receipts, can, errors } = usePage().props;
+    const { filter, purchaseLines, receipts, can, errors, erpWarning } = usePage().props;
     const [orderNo, setOrderNo] = useState(filter.order_no ?? '');
     const [material, setMaterial] = useState(filter.material_code ?? '');
     const [chosen, setChosen] = useState('');
@@ -68,6 +71,8 @@ export default function Receiving() {
                 {can.receive && <Link href={`${route}/opening-stock`} className="text-om-accent">期初物料库存</Link>}
             </div>
 
+            <StationRecovery group="receiving" />
+            <ErpSnapshotWarning warning={erpWarning} />
             {can.receive && <DeliveryIntake filter={filter} />}
 
             <form onSubmit={search} className={panel}>
@@ -337,11 +342,14 @@ function ReviewControls({ receipt, can, purchaseLines, filter }) {
 }
 
 function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
-    const verifiedLot = scannedLot && scannedLot === receipt.putaway_lot;
-    const form = useForm({ lot_code: '', location_code: '' });
+    const initial = { lot_code: scannedLot === receipt.putaway_lot ? scannedLot : '', location_code: '', serials: '', batchSerials: {} };
+    const form = useStationOperation({
+        group: 'receiving', context: ['put-away', receipt.id], title: '扫码上架',
+        initial, recover: ['lot_code', 'location_code', 'serials', 'batchSerials'],
+    });
+    const verifiedLot = scannedLot && scannedLot === form.data.lot_code && scannedLot === receipt.putaway_lot;
+    const locked = form.processing || form.pending || form.recorded;
     const locationInput = useRef(null);
-    const [serials, setSerials] = useState('');
-    const [batchSerials, setBatchSerials] = useState({});
     const inspection = receipt.inspection;
     const lots = receipt.supplier_lots ?? [];
     const state = receipt.put_away_at
@@ -413,23 +421,24 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
                     className="flex flex-wrap gap-3 items-end"
                     onSubmit={(event) => {
                         event.preventDefault();
-                        form.transform((v) => ({
+                        form.submit(route + '/' + receipt.id + '/put-away', (v) => ({
                             ...v,
                             lot_code: verifiedLot ? scannedLot : v.lot_code,
-                            serials: serials.split(/\s+/).filter(Boolean),
+                            serials: v.serials.split(/\s+/).filter(Boolean),
                             serials_by_lot: receipt.material?.tracking_type === 'serial' && lots.length > 1
-                                ? lots.map((batch) => (batchSerials[batch.reference] ?? '').split(/\s+/).filter(Boolean))
+                                ? lots.map((batch) => (v.batchSerials[batch.reference] ?? '').split(/\s+/).filter(Boolean))
                                 : [],
                         }));
-                        form.post(route + '/' + receipt.id + '/put-away', { preserveScroll: true });
                     }}
                 >
+                    <StationDraftStatus form={form} />
                     {!verifiedLot && (
                         <Field
                             label="Receiving batch barcode"
                             value={form.data.lot_code}
                             required
                             maxLength={100}
+                            readOnly={locked}
                             error={form.errors.lot_code}
                             onChange={(event) => form.setData('lot_code', event.target.value)}
                             onKeyDown={(event) => {
@@ -446,6 +455,7 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
                         value={form.data.location_code}
                         required
                         maxLength={100}
+                        readOnly={locked}
                         error={form.errors.location_code}
                         onChange={(event) => form.setData('location_code', event.target.value)}
                     />
@@ -455,24 +465,25 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
                             <textarea
                                 className="form-input w-full"
                                 required
-                                value={serials}
-                                onChange={(e) => setSerials(e.target.value)}
+                                value={form.data.serials}
+                                readOnly={locked}
+                                onChange={(e) => form.setData('serials', e.target.value)}
                             />
                         </label>
                     )}
                     {receipt.material?.tracking_type === 'serial' && lots.length > 1 && lots.map((batch) => (
                         <label key={batch.reference}>
                             {batch.reference}序列号
-                            <textarea className="form-input w-full" required value={batchSerials[batch.reference] ?? ''}
-                                onChange={(event) => setBatchSerials((previous) => ({ ...previous, [batch.reference]: event.target.value }))} />
+                            <textarea className="form-input w-full" required readOnly={locked} value={form.data.batchSerials[batch.reference] ?? ''}
+                                onChange={(event) => form.setData('batchSerials', { ...form.data.batchSerials, [batch.reference]: event.target.value })} />
                         </label>
                     ))}
-                    {form.errors.execution && (
+                    {Object.keys(form.errors).length > 0 && (
                         <p role="alert" className="text-om-blocked">
-                            {form.errors.execution}
+                            {Object.values(form.errors).flat().join(' ')}
                         </p>
                     )}
-                    <Button type="submit" loading={form.processing}>
+                    <Button type="submit" loading={form.processing} disabled={form.recorded}>
                         {__('Confirm put-away')}
                     </Button>
                 </form>

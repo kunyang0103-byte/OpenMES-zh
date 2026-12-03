@@ -6,6 +6,8 @@ import { formatDateTime } from '../../lib/i18n';
 import './traveler.css';
 import MaterialReadyList from '../../components/MaterialReadyList';
 import QualitySignatureDialog from '../../components/QualitySignatureDialog';
+import StationRecovery, { StationDraftStatus } from '../../components/operator/StationRecovery';
+import { useStationOperation } from '../../lib/stationOperation';
 import UnitQualityActions from './UnitQualityActions';
 import UnitLabelPanel, { PrepareUnitLabel } from './UnitLabelPanel';
 import TestReportPanel from './testing/TestReportPanel';
@@ -34,6 +36,11 @@ const stepName = (plan, n) => plan.steps.find((s) => s.number === Number(n))?.na
 const resultName = (r) => ({ pass: '合格', fail: '不合格', rework: '返工' })[r] || r || '—';
 const recordKey = (s, f = null) => (f ? 'f-' + s.number + '-' + f.key : 'm-' + s.number);
 const values = (reference) => reference && Object.entries(reference).length > 0;
+const stationDraftFields = {
+    'route-task': ['reference', 'notes'], launch: ['psn', 'station_id'], label: ['sn'], start: ['station_id', 'scanned_unit'],
+    bind: ['lot', 'quantity', 'substitute_approval_id'], remove: [], finish: ['checks', 'records', 'feeders', 'stock_feeders', 'scanned_unit'],
+    'store-product': ['bin', 'checks', 'records', 'feeders'],
+};
 
 function Input({ label, ...props }) {
     return (
@@ -58,46 +65,63 @@ function Submit({
     children,
     cautious = false,
 }) {
-    const { unit } = usePage().props;
+    const { order, unit } = usePage().props;
     const [expanded, setExpanded] = useState(false);
     const [signature, setSignature] = useState(null);
-    const form = useForm({
+    const initial = {
         ...Object.fromEntries(inputs.map((f) => [f.key, f.initial ?? ''])),
         checks: [],
         records: {},
         feeders: {},
         stock_feeders: {},
+    };
+    const recoverable = Object.hasOwn(stationDraftFields, action);
+    const inertia = useForm(initial);
+    const station = useStationOperation({
+        group: recoverable ? `traveler:${order.id}` : null,
+        context: [action, unit?.id, unit?.cycle, node, fixed?.station_id, fixed?.kind, fixed?.key, fixed?.component_id],
+        title,
+        initial,
+        recover: (stationDraftFields[action] || []).filter((field) => Object.hasOwn(initial, field)),
     });
+    const form = recoverable ? station : inertia;
     function send(e) {
         e.preventDefault();
-        const scannedUnit = form.data.scanned_unit?.trim();
-        const data = {
-            ...form.data,
-            ...fixed,
-            serial: action === 'launch'
-                ? undefined
-                : action === 'start' && fixed?.time_mode === 'scan'
-                  ? scannedUnit
-                  : scannedUnit || unit?.serial_no || unit?.psn,
-            traveler_tab: tab,
-            return_traveler: 1,
-            traveler_node: node,
+        const payload = (values) => {
+            const scannedUnit = values.scanned_unit?.trim();
+            return {
+                ...values,
+                ...fixed,
+                serial: action === 'launch'
+                    ? undefined
+                    : action === 'start' && fixed?.time_mode === 'scan'
+                      ? scannedUnit
+                      : scannedUnit || unit?.serial_no || unit?.psn,
+                traveler_tab: tab,
+                return_traveler: 1,
+                traveler_node: node,
+            };
         };
+        const url = '/operator/execution/' + action;
         if (action === 'fqc') {
-            setSignature({ actionUrl: '/operator/execution/fqc', challengeUrl: '/operator/execution/fqc/signature', data });
+            setSignature({ actionUrl: url, challengeUrl: url + '/signature', data: payload(form.data) });
             return;
         }
-        form.transform(() => data);
-        form.post('/operator/execution/' + action, {
+        if (recoverable) {
+            station.submit(url, payload, () => setExpanded(false));
+            return;
+        }
+        inertia.transform(payload);
+        inertia.post(url, {
             preserveScroll: true,
             preserveState: true,
             onSuccess: () => {
-                form.reset();
+                inertia.reset();
                 setExpanded(false);
             },
         });
     }
-    if (cautious && !expanded) {
+    if (cautious && !expanded && !station.hasDraft && !station.pending) {
         return (
             <button type="button" className="tr-button tr-secondary" onClick={() => setExpanded(true)}>
                 {title}
@@ -107,10 +131,12 @@ function Submit({
     return (<>
         <form className="tr-action" onSubmit={send} aria-busy={form.processing}>
             {children}
+            {recoverable && <StationDraftStatus form={station} />}
             {inputs.map((f) => f.options ? (
                 <label className="tr-input" key={f.key}>
                     <span>{f.label}</span>
-                    <select aria-label={f.label} value={form.data[f.key]} required={!f.optional} onChange={(e) => form.setData(f.key, e.target.value)}>
+                    <select aria-label={f.label} value={form.data[f.key]} required={!f.optional}
+                        disabled={form.processing || station.pending || station.recorded} onChange={(e) => form.setData(f.key, e.target.value)}>
                         <option value="">{f.emptyLabel || '请选择'}</option>
                         {f.options.map((row) => <option key={row.id} value={row.id}>{row.label || `${row.code} · ${row.name}`}</option>)}
                     </select>
@@ -125,6 +151,7 @@ function Submit({
                     min={f.min}
                     step={f.step}
                     maxLength={f.max || 100}
+                    readOnly={form.processing || station.pending || station.recorded}
                     onChange={(e) => form.setData(f.key, e.target.value)}
                 />
             ))}
@@ -134,6 +161,7 @@ function Submit({
                     required
                     label={'复扫 · ' + f.label + '标识'}
                     value={form.data.feeders[f.key] || ''}
+                    readOnly={form.processing || station.pending || station.recorded}
                     onChange={(e) =>
                         form.setData('feeders', {
                             ...form.data.feeders,
@@ -150,6 +178,7 @@ function Submit({
                     data-preassembly-scan
                     label={`扫描 · ${f.label}（${index + 1}/${f.quantity}）`}
                     value={form.data.stock_feeders[f.key]?.[index] || ''}
+                    readOnly={form.processing || station.pending || station.recorded}
                     onChange={(e) => {
                         const items = [...(form.data.stock_feeders[f.key] || [])];
                         items[index] = e.target.value;
@@ -170,6 +199,7 @@ function Submit({
                     label={f.label}
                     maxLength={250}
                     value={form.data.records[f.key] || ''}
+                    readOnly={form.processing || station.pending || station.recorded}
                     onChange={(e) =>
                         form.setData('records', {
                             ...form.data.records,
@@ -183,6 +213,7 @@ function Submit({
                     <input
                         type="checkbox"
                         checked={form.data.checks.includes(c)}
+                        disabled={form.processing || station.recorded || (station.pending && stationDraftFields[action]?.includes('checks'))}
                         onChange={(e) =>
                             form.setData(
                                 'checks',
@@ -193,11 +224,14 @@ function Submit({
                     {c}
                 </label>
             ))}
+            {recoverable && Object.keys(form.errors).length > 0 && (
+                <p role="alert" className="tr-error">{Object.values(form.errors).flat().join(' ')}</p>
+            )}
             <div className="flex flex-wrap gap-2">
                 <button
                     className="tr-button"
                     type="submit"
-                    disabled={form.processing || (checks.length > 0 && form.data.checks.length !== checks.length)}
+                    disabled={form.processing || station.recorded || (checks.length > 0 && form.data.checks.length !== checks.length)}
                 >
                     {form.processing ? '正在保存…' : cautious ? '确认' + title : title}
                 </button>
@@ -205,7 +239,7 @@ function Submit({
                     <button
                         type="button"
                         className="tr-button tr-secondary"
-                        disabled={form.processing}
+                        disabled={form.processing || station.pending}
                         onClick={() => {
                             setExpanded(false);
                             form.reset();
@@ -975,6 +1009,7 @@ export default function WorkOrderTraveler() {
     return (
         <div className="tr-page">
             <Head title={order.title + ' · ' + order.order_no} />
+            <StationRecovery group={`traveler:${order.id}`} />
             <nav className="tr-breadcrumb">
                 {p.shell === 'admin' ? (
                     <Link href="/admin/work-orders">全部工单</Link>

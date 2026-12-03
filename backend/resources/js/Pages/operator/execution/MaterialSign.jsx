@@ -1,9 +1,16 @@
-import { useForm } from '@inertiajs/react';
 import { Button } from '@openmes/ui';
+import { StationDraftStatus } from '../../../components/operator/StationRecovery';
+import { useStationOperation } from '../../../lib/stationOperation';
 import { input, panel, url } from './ActionForm';
 
 export default function MaterialSign({ pending, orderId }) {
-    const form = useForm({ lot: '', transfer_id: '', quantity: '' });
+    const form = useStationOperation({
+        group: 'workbench:materials',
+        context: ['sign-material', orderId],
+        title: '确认签收',
+        initial: { lot: '', transfer_id: '', quantity: '' },
+        recover: ['lot', 'transfer_id', 'quantity'],
+    });
     const matches = pending.filter((row) => row.lot_number.toUpperCase() === form.data.lot.trim().toUpperCase());
     const matched = matches.length === 1 ? matches[0] : matches.find((row) => String(row.id) === form.data.transfer_id);
     const difference = matched && form.data.quantity !== ''
@@ -12,21 +19,18 @@ export default function MaterialSign({ pending, orderId }) {
     function submit(event) {
         event.preventDefault();
         if (!matched || form.data.quantity === '') return;
-        form.transform(() => ({
+        form.submit(url + '/sign-material', () => ({
             area: 'materials',
             order_id: orderId,
             transfer_id: matched.id,
             lot: matched.lot_number,
             quantity: form.data.quantity,
         }));
-        form.post(url + '/sign-material', {
-            preserveScroll: true,
-            onSuccess: () => form.reset(),
-        });
     }
     return (
         <form className={panel} onSubmit={submit}>
             <h2 className="font-semibold">待签收 {pending.length} 笔</h2>
+            <StationDraftStatus form={form} />
             <label>
                 扫描发来的物料批次码
                 <input
@@ -34,6 +38,7 @@ export default function MaterialSign({ pending, orderId }) {
                     value={form.data.lot}
                     autoComplete="off"
                     required
+                    readOnly={form.processing || form.pending || form.recorded}
                     onChange={(event) => {
                         form.setData({ lot: event.target.value, transfer_id: '', quantity: '' });
                     }}
@@ -50,6 +55,7 @@ export default function MaterialSign({ pending, orderId }) {
                     <select
                         className={input}
                         value={form.data.transfer_id}
+                        disabled={form.processing || form.pending || form.recorded}
                         onChange={(event) => {
                             form.setData({ ...form.data, transfer_id: event.target.value, quantity: '' });
                         }}
@@ -79,16 +85,18 @@ export default function MaterialSign({ pending, orderId }) {
                             max={matched.quantity}
                             step="0.001"
                             value={form.data.quantity}
+                            readOnly={form.processing || form.pending || form.recorded}
                             onChange={(event) => form.setData('quantity', event.target.value)}
                             required
                         />
                     </label>
                     {difference > 0 && <p role="status" className="text-sm text-om-muted">本次少收 {difference}，差异将留待核对。</p>}
-                    <Button type="submit" disabled={form.data.quantity === ''} loading={form.processing}>
+                    <Button type="submit" disabled={form.data.quantity === '' || form.recorded} loading={form.processing}>
                         按实收签收
                     </Button>
                 </>
             )}
+            {Object.keys(form.errors).length > 0 && <p role="alert">{Object.values(form.errors).flat().join(' ')}</p>}
         </form>
     );
 }

@@ -13,6 +13,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
@@ -165,6 +166,11 @@ class ExecutionController extends Controller
         }
 
         return Inertia::render('operator/execution/Workbench', [
+            'erpWarning' => match ($area) {
+                'setup' => app(ErpSnapshotStatus::class)->warning($actor->tenant_id, 'bom'),
+                'shipping' => app(ErpSnapshotStatus::class)->warning($actor->tenant_id, 'sales'),
+                default => null,
+            },
             'exceptionFilter' => $exceptionFilter,
             'traceTerm' => $term, 'traceUnits' => $traceUnits, 'traceLots' => $traceLots,
             'line' => $lineId ? Line::find($lineId)?->only('id', 'name') : null,
