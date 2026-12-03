@@ -11,6 +11,7 @@ export const nodeHeight = 108;
 const spacing = 20;
 const paletteType = 'application/openmes-operation';
 const graphBounds = [[-99000, -99000], [99000, 99000]];
+const nodeDimensions = { width: nodeWidth, height: nodeHeight };
 const fitOptions = { padding: 0.12, maxZoom: 1 };
 const fitNodes = { ...fitOptions, duration: 240 };
 const keyLabels = { general: '一般', important: '重要', key: '关键', special: '特殊' };
@@ -67,7 +68,7 @@ function OperationNode({ data, id, isConnectable, selected }) {
     const label = step.name || '未命名工序';
     const problemLabel = problems.join(' ');
     return (
-        <div data-testid={'route-node-' + id} data-status={state} className="route-node" data-selected={selected}
+        <div data-testid={'route-node-' + id} data-status={state} className="route-node" style={nodeDimensions} data-selected={selected}
             data-muted={muted} data-invalid={problems.length > 0}>
             {editable && <Handle type="target" position={Position.Left} isConnectable={isConnectable} title="输入端口" />}
             <div className="route-node-head">
@@ -103,7 +104,7 @@ const ariaLabels = {
     'controls.ariaLabel': '画布视图',
     'controls.zoomIn.ariaLabel': '放大',
     'controls.zoomOut.ariaLabel': '缩小',
-    'controls.fitView.ariaLabel': '适应画布',
+    'controls.fitView.ariaLabel': '显示完整路线',
 };
 
 export default function RouteCanvas({ steps, graph, positions, props, selection, onSelect, editable, problems = {}, simulation, showRole,
@@ -129,6 +130,8 @@ export default function RouteCanvas({ steps, graph, positions, props, selection,
         id: step.id,
         type: 'operation',
         position: dragPositions[step.id] ?? positions[step.id] ?? { x: 0, y: 0 },
+        // Cards have a fixed size, so React Flow can retain port bounds on controlled updates.
+        measured: nodeDimensions,
         selected: selection?.step === step.id,
         ariaLabel: named[step.id],
         data: {
