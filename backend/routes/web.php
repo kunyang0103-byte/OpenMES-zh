@@ -290,6 +290,8 @@ Route::middleware('auth')->group(function () {
         Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
         Route::get('/execution/dispatch-scan', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'dispatchScan'])->name('execution.dispatch-scan');
         Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
+        Route::post('/execution/{action}/signature', [\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class, 'prepare'])
+            ->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1')->name('execution.signature');
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
             Route::get('/', 'index')->name('index');

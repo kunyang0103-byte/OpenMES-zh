@@ -15,6 +15,7 @@ use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TestLog\TestLogImporter;
@@ -31,6 +32,11 @@ class ExecutionActionController extends Controller
 {
     public function __invoke(Request $request, string $action): RedirectResponse
     {
+        if (in_array($action, UnitQualitySignature::ACTIONS, true)) {
+            $unit = app(UnitQualitySignatureController::class)->submitFromWeb($request, $action);
+
+            return $this->redirectAfterAction($request, $action, $unit->serial_no ?: $unit->psn);
+        }
         $actor = $request->user();
         $id = 'required|integer|min:1';
         $text = 'required|string|max:100';
@@ -64,11 +70,10 @@ class ExecutionActionController extends Controller
             'bind' => [...$unit, 'station_id' => $id, 'lot' => $text, 'quantity' => $qty],
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
-            'clear-hold' => [...$unit, 'hold_id' => $id, 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
             'claim' => [...$unit], 'repair' => [...$unit, 'reason' => $reason],
             'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
-            'fqc' => [...$unit, ...$checks], 'store-product' => [...$unit, 'bin' => $text,'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
+            'store-product' => [...$unit, 'bin' => $text,'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
             'resolution' => ['receipt_id' => $id, 'quantity' => $qty, 'deviation' => 'required|boolean', 'reason' => $reason],
             'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason],
@@ -155,8 +160,6 @@ class ExecutionActionController extends Controller
                         break;
                     case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor);
                         break;
-                    case 'clear-hold': $quality->clearInspectionHold($unit, (int) $d['hold_id'], $d['reason'], $actor);
-                        break;
                     case 'rework': $quality->openRework($unit, (int) $d['number'], (int) $d['test_step'], $d['reason'], $actor);
                         break;
                     case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor);
@@ -173,8 +176,6 @@ class ExecutionActionController extends Controller
                         if ($result['status'] === TestLogImporter::DUPLICATE) {
                             Storage::disk('local')->delete($filePath);
                         }
-                        break;
-                    case 'fqc': $quality->signFinal($unit, $d['checks'], $actor);
                         break;
                     case 'store-product': app(FinishedGoodsService::class)->store($unit, $d['bin'], $actor,$d['checks']??[],$d['records']??[],$d['feeders']??[]);
                         break;
@@ -205,6 +206,16 @@ class ExecutionActionController extends Controller
             }
             throw $error;
         }
+        if ($createdShipment) {
+            return redirect('/logistics/loading/'.$createdShipment->id);
+        }
+
+        return $this->redirectAfterAction($request, $action, $unitCode, $resultOrder);
+    }
+
+    private function redirectAfterAction(Request $request, string $action, ?string $unitCode, ?string $resultOrder = null): RedirectResponse
+    {
+        $actor = $request->user();
         if ($request->boolean('return_traveler') && $unitCode && ($performed = Execution::lookup($unitCode,$actor))) {
             $name = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR
                 ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
@@ -213,10 +224,6 @@ class ExecutionActionController extends Controller
                 'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
                 ->with('success','作业记录已保存。');
         }
-        if ($createdShipment) {
-            return redirect('/logistics/loading/'.$createdShipment->id);
-        }
-
         return redirect()->route('operator.execution.index',array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $request->input('area','production')]))
             ->with('success','操作已登记。');
     }

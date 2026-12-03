@@ -5,6 +5,7 @@ import OperatorLayout from '../../layouts/OperatorLayout';
 import { formatDateTime } from '../../lib/i18n';
 import './traveler.css';
 import MaterialReadyList from '../../components/MaterialReadyList';
+import QualitySignatureDialog from '../../components/QualitySignatureDialog';
 import UnitQualityActions from './UnitQualityActions';
 import Action, { choice, option, reason } from '../operator/execution/ActionForm';
 
@@ -55,6 +56,7 @@ function Submit({
 }) {
     const { unit } = usePage().props;
     const [expanded, setExpanded] = useState(false);
+    const [signature, setSignature] = useState(null);
     const form = useForm({
         ...Object.fromEntries(inputs.map((f) => [f.key, f.initial ?? ''])),
         checks: [],
@@ -63,14 +65,19 @@ function Submit({
     });
     function send(e) {
         e.preventDefault();
-        form.transform((d) => ({
-            ...d,
+        const data = {
+            ...form.data,
             ...fixed,
             serial: action === 'launch' ? undefined : unit?.serial_no || unit?.psn,
             traveler_tab: tab,
             return_traveler: 1,
             traveler_node: node,
-        }));
+        };
+        if (action === 'fqc') {
+            setSignature({ actionUrl: '/operator/execution/fqc', challengeUrl: '/operator/execution/fqc/signature', data });
+            return;
+        }
+        form.transform(() => data);
         form.post('/operator/execution/' + action, {
             preserveScroll: true,
             preserveState: true,
@@ -87,7 +94,7 @@ function Submit({
             </button>
         );
     }
-    return (
+    return (<>
         <form className="tr-action" onSubmit={send} aria-busy={form.processing}>
             {children}
             {inputs.map((f) => (
@@ -170,7 +177,11 @@ function Submit({
                 )}
             </div>
         </form>
-    );
+        {signature && (
+            <QualitySignatureDialog request={signature} title={title} description={'整机 ' + signature.data.serial}
+                onClose={() => setSignature(null)} onSuccess={() => { form.reset(); setSignature(null); }} />
+        )}
+    </>);
 }
 
 function Definition({ items }) {
@@ -747,6 +758,7 @@ export default function WorkOrderTraveler() {
             .filter((h) =>
                 [
                     'fqc_signed',
+                    'ipqc_hold_cleared',
                     'packed',
                     'finished_stock_received',
                     'label_applied',
@@ -759,6 +771,7 @@ export default function WorkOrderTraveler() {
                 h.workstation?.name || '整机',
                 {
                     fqc_signed: 'FQC 放行',
+                    ipqc_hold_cleared: '解除巡检冻结',
                     packed: '完成包装',
                     finished_stock_received: '成品过账',
                     label_applied: '成品贴标',
@@ -772,6 +785,8 @@ export default function WorkOrderTraveler() {
                     h.parameters?.pallet_no,
                     h.parameters?.location,
                     h.parameters?.document,
+                    h.parameters?.hold && '冻结记录 #' + h.parameters.hold,
+                    h.parameters?.signature_id && '已本人核验',
                 ]
                     .filter(Boolean)
                     .join(' · '),

@@ -18,8 +18,10 @@ use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -27,6 +29,8 @@ use Tests\TestCase;
 class SerialExecutionWorkflowTest extends TestCase
 {
     use RefreshDatabase;
+
+    private const TEST_PASSWORD = 'synthetic-test-password';
 
     private array $fixture;
 
@@ -42,7 +46,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->withoutVite();
         $this->seed(RolesAndPermissionsSeeder::class);
         $this->seed(IssueTypesSeeder::class);
-        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->fixture = SerialExecutionFixture::install(self::TEST_PASSWORD);
         $this->stations = array_map(fn ($s) => $s->id, $this->fixture['stations']);
         $this->sync(SerialExecutionFixture::snapshot());
     }
@@ -60,6 +64,7 @@ class SerialExecutionWorkflowTest extends TestCase
 
     private function asRole(string $key): self
     {
+        unset($this->defaultCookies[config('session.cookie')]);
         $this->app['session']->flush();
         $this->app['auth']->forgetGuards();
         $this->actingAs($this->fixture['users'][$key], 'web');
@@ -69,7 +74,13 @@ class SerialExecutionWorkflowTest extends TestCase
 
     private function act(string $role, string $action, array $data, bool $ok = true)
     {
-        $response = $this->asRole($role)->post('/operator/execution/'.$action, $data);
+        $this->asRole($role);
+        if ($ok && in_array($action, ['clear-hold', 'fqc'], true)) {
+            $challenge = $this->postJson('/operator/execution/'.$action.'/signature', $data)->assertOk()->json('challenge');
+            $this->withCookie(config('session.cookie'), session()->getId());
+            $data += ['quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD, 'quality_challenge' => $challenge];
+        }
+        $response = $this->post('/operator/execution/'.$action, $data);
         if ($ok) {
             $response->assertRedirect()->assertSessionHasNoErrors();
             $this->assertStringContainsString($action === 'shipment' ? '/logistics/loading/' : '/operator/execution', (string) $response->headers->get('Location'), $role.' '.$action);
@@ -416,7 +427,32 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(2);
         $this->act('quality', 'ipqc', ['serial' => 'E-PSN-1', 'number' => 1, 'passed' => false, 'scope' => 'batch', 'reason' => '影响范围待核对']);
         $this->act('operator', 'bind', ['serial' => 'E-PSN-2', 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1], false);
-        $this->act('quality', 'clear-hold', ['serial' => 'E-PSN-1', 'hold_id' => DB::table('execution_holds')->value('id'), 'reason' => '已全批复核']);
+        $hold = ['serial' => 'E-PSN-1', 'hold_id' => DB::table('execution_holds')->value('id'), 'reason' => '已全批复核'];
+        $this->act('quality', 'clear-hold', $hold, false)->assertSessionHasErrors('quality_challenge');
+        $actor = $this->fixture['users']['quality'];
+        $pin = '742019';
+        $actor->update(['pin' => Hash::make($pin)]);
+        $challenge = $this->postJson('/operator/execution/clear-hold/signature', $hold)->assertOk()
+            ->assertJsonPath('methods.0', 'pin')->json('challenge');
+        $sessionId = session()->getId();
+        $signed = [...$hold, 'quality_challenge' => $challenge, 'quality_method' => 'pin', 'quality_credential' => $pin];
+        $this->withCookie(config('session.cookie'), Str::random(40))->post('/operator/execution/clear-hold', $signed)
+            ->assertSessionHasErrors('quality_challenge');
+        $this->withCookie(config('session.cookie'), $sessionId);
+        $this->post('/operator/execution/clear-hold', [...$signed, 'quality_credential' => '111111'])->assertSessionHasErrors('quality_credential');
+        $this->assertNull(session()->getOldInput('quality_credential'));
+        $this->assertNull(session()->getOldInput('quality_challenge'));
+        $this->post('/operator/execution/clear-hold', [...$signed, 'reason' => '复核内容发生变化'])->assertSessionHasErrors('quality_challenge');
+        $this->post('/operator/execution/clear-hold', [...$signed, 'serial' => 'E-PSN-2'])->assertSessionHasErrors('quality_challenge');
+        $this->assertNull(DB::table('execution_holds')->value('cleared_at'));
+        $this->post('/operator/execution/clear-hold', $signed)->assertSessionHasNoErrors();
+        $this->post('/operator/execution/clear-hold', $signed)->assertSessionHasNoErrors();
+        $receipt = DB::table('execution_signatures')->sole();
+        $this->assertSame($actor->id, $receipt->user_id);
+        $this->assertSame('pin', $receipt->method);
+        $this->assertArrayNotHasKey('quality_credential', (array) $receipt);
+        $history = SerialUnit::findByIdentifier('E-PSN-1')->history()->where('parameters->event', 'ipqc_hold_cleared')->sole();
+        $this->assertSame($receipt->id, $history->parameters['signature_id']);
         $this->assemble(1);
         $data = ['serial' => 'E-PSN-1', 'station_id' => $this->stations[1], 'run_id' => 'SUP-1', 'verdict' => 'pass', 'ended_at' => now()->toIso8601String(), 'reason' => '设备离线，核对原记录'];
         $this->act('quality', 'supplement', $data, false);
@@ -495,7 +531,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('operator')->postJson('/packaging/pallets/'.$pallet->id.'/close')->assertUnprocessable();
         $pack = ['psn' => 'E-SN-1'];
         $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertUnprocessable();
-        $this->act('fqc', 'fqc', [...$u, 'checks' => ['外观', '铭牌']]);
+        $this->signThroughApi([...$u, 'checks' => ['外观', '铭牌']]);
         $this->act('operator', 'store-product', [...$u, 'bin' => 'CDU-F01'], false);
         $this->asRole('operator')->postJson('/packaging/scan-unit', $pack)->assertOk()
             ->assertJsonPath('package.pallet_id', $pallet->id)->assertJsonPath('package.state', 'open');
@@ -519,6 +555,47 @@ class SerialExecutionWorkflowTest extends TestCase
             ->assertInertia(fn ($page) => $page->component('production/WorkOrderTraveler')->where('shell', 'admin')->has('passes', 3)
                 ->has('tasks', 3)->has('tests', 1)->where('passes.0.production_record.fields.reference', 'SYN-EVIDENCE')->where('stock.status', 'posted'));
         $this->get('/admin/work-orders/'.$this->order->id.'/traveler?unit=99999999')->assertNotFound();
+    }
+
+    private function signThroughApi(array $inspection): void
+    {
+        $endpoint = '/api/v1/execution/fqc';
+        $signer = $this->fixture['users']['fqc'];
+        $token = $signer->createToken('fixture-a')->plainTextToken;
+        $otherToken = $signer->createToken('fixture-b')->plainTextToken;
+        $post = function (string $url, array $data, string $bearer) {
+            $this->app['auth']->forgetGuards();
+            $this->app['auth']->shouldUse('web');
+
+            return $this->postJson($url, $data, ['Authorization' => 'Bearer '.$bearer]);
+        };
+        $post($endpoint, $inspection, $token)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $challenge = $post($endpoint.'/signature', $inspection, $token)->assertOk()->json('challenge');
+        $signed = [...$inspection, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD];
+        $post($endpoint, $signed, $otherToken)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $this->travel(121)->seconds();
+        try {
+            $post($endpoint, $signed, $token)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        } finally {
+            $this->travelBack();
+        }
+        $signed['quality_challenge'] = $post($endpoint.'/signature', $inspection, $token)->assertOk()->json('challenge');
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $post($endpoint, [...$signed, 'quality_credential' => 'invalid-fixture-password'], $token)
+                ->assertUnprocessable()->assertJsonValidationErrors('quality_credential');
+        }
+        $post($endpoint, $signed, $token)->assertTooManyRequests()->assertJsonValidationErrors('quality_credential');
+        $this->assertNull(DB::table('execution_cards')->value('fqc_at'));
+        $this->travel(301)->seconds();
+        try {
+            $signed['quality_challenge'] = $post($endpoint.'/signature', $inspection, $token)->assertOk()->json('challenge');
+            $post($endpoint, $signed, $token)->assertOk();
+            $post($endpoint, $signed, $token)->assertOk();
+        } finally {
+            $this->travelBack();
+        }
+        $this->assertDatabaseHas('execution_signatures', ['user_id' => $signer->id, 'action' => 'fqc', 'method' => 'password']);
+        $this->assertDatabaseCount('execution_signatures', 1);
     }
 
     public function test_available_lots_and_local_simulation_support_an_independent_trial(): void

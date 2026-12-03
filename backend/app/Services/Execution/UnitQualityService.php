@@ -6,6 +6,7 @@ use App\Models\SerialUnit;
 use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\Workstation;
+use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -63,17 +64,62 @@ class UnitQualityService
             ->update(['status' => SerialUnit::STATUS_BLOCKED]);
     }
 
-    public function clearInspectionHold(SerialUnit $unit, int $holdId, string $reason, User $actor): void
+    public function finishSignature(Request $request, string $action, SerialUnit $unit, array $data, User $actor, bool $prepare): ?array
     {
-        Execution::authorize($actor, Execution::QUALITY);
+        abort_unless(in_array($action, UnitQualitySignature::ACTIONS, true) && $actor->isUserAccount() && ! $actor->force_password_change, 403);
+        Execution::authorize($actor, $action === 'fqc' ? Execution::FINAL : Execution::QUALITY);
         $card = Execution::card($unit);
-        $hold = Execution::holds($card)->where('id', $holdId)->where('kind', 'ipqc')->firstOrFail();
-        DB::table('execution_holds')->where('id', $holdId)->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $reason]);
+        $holds = DB::table('execution_holds')->where('batch_id', $card->batch_id)
+            ->where(fn ($query) => $query->whereNull('card_id')->orWhere('card_id', $card->id));
+        $hold = null;
+        if ($action === 'fqc') {
+            $plan = Execution::plan($card->release_id);
+            $inspectionSteps = $plan['steps'];
+            $packing = RouteRequirements::packStep($plan);
+            if ($packing) {
+                array_pop($inspectionSteps);
+            }
+            Execution::qualify($actor, collect($inspectionSteps)->last()['station'], true);
+            $checks = array_values($data['checks']);
+            sort($checks, SORT_STRING);
+            $payload = ['checks' => $checks, 'release' => $card->release_id, 'latest_hold' => $holds->max('id')];
+        } else {
+            $hold = $holds->where('id', $data['hold_id'])->where('kind', 'ipqc')->lockForUpdate()->firstOrFail();
+            $payload = ['reason' => $data['reason']];
+        }
+
+        $subject = ['action' => $action, 'serial_unit_id' => $unit->id, 'card_id' => $card->id,
+            'cycle' => (int) $card->cycle, 'hold_id' => $hold?->id];
+        $signature = app(UnitQualitySignature::class);
+        if ($prepare) {
+            Execution::require(! $card->fqc_at || $hold, '本台已完成 FQC 放行。');
+            Execution::require(! $hold?->cleared_at, '该巡检冻结已解除。');
+
+            return $signature->prepare($request, $actor, $subject, $payload);
+        }
+        $signatureId = $signature->record($request, $actor, $subject, $payload);
+        if ($signatureId === null) {
+            return null;
+        }
+        if ($hold) {
+            Execution::require(! $hold->cleared_at, '该巡检冻结已解除。');
+            $this->clearInspectionHold($unit, $card, $hold, $data['reason'], $actor, $signatureId);
+        } else {
+            Execution::require(! $card->fqc_at, '本台已完成 FQC 放行。');
+            $this->signFinal($unit, $card, $plan, $inspectionSteps, $packing, $data['checks'], $actor, $signatureId);
+        }
+
+        return null;
+    }
+
+    private function clearInspectionHold(SerialUnit $unit, object $card, object $hold, string $reason, User $actor, string $signatureId): void
+    {
+        DB::table('execution_holds')->where('id', $hold->id)->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $reason]);
         $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when($hold->card_id, fn ($q) => $q->where('id', $hold->card_id))->get();
         foreach ($cards as $affected) {
             $this->syncStatus($affected);
         }
-        Execution::event($unit, $actor, 'ipqc_hold_cleared', ['hold' => $holdId, 'reason' => $reason]);
+        Execution::event($unit, $actor, 'ipqc_hold_cleared', ['hold' => $hold->id, 'reason' => $reason, 'signature_id' => $signatureId]);
     }
 
     private function syncStatus(object $card): void
@@ -188,17 +234,8 @@ class UnitQualityService
         $unit->fresh()->pallet?->recomputeQualityStatus();
     }
 
-    public function signFinal(SerialUnit $unit, array $checks, User $actor): void
+    private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, ?array $packing, array $checks, User $actor, string $signatureId): void
     {
-        Execution::authorize($actor, Execution::FINAL);
-        $card = Execution::card($unit);
-        $plan = Execution::plan($card->release_id);
-        $inspectionSteps = $plan['steps'];
-        $packing = RouteRequirements::packStep($plan);
-        if ($packing) {
-            array_pop($inspectionSteps);
-        }
-        Execution::qualify($actor, collect($inspectionSteps)->last()['station'], true);
         Execution::eligible($unit, $card);
         $next = Execution::nextStep($card, $plan);
         $ready = $card->completed_at && ! $next;
@@ -216,9 +253,7 @@ class UnitQualityService
             }
         }
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');
-        if (! $card->fqc_at) {
-            DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);
-            Execution::event($unit, $actor, 'fqc_signed', ['checks' => $checks, 'cycle' => $card->cycle]);
-        }
+        DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);
+        Execution::event($unit, $actor, 'fqc_signed', ['checks' => $checks, 'cycle' => $card->cycle, 'signature_id' => $signatureId]);
     }
 }

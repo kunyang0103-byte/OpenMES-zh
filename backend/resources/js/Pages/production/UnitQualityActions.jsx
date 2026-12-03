@@ -55,6 +55,7 @@ export default function UnitQualityActions() {
             action={action}
             fields={fields}
             collapsible={collapsible}
+            requiresSignature={action === 'clear-hold'}
             fixed={{
                 serial: unit.serial_no || unit.psn,
                 return_traveler: 1,

@@ -1,6 +1,7 @@
 import { useForm } from '@inertiajs/react';
 import { useState } from 'react';
 import { Button } from '@openmes/ui';
+import QualitySignatureDialog from '../../../components/QualitySignatureDialog';
 
 export const url = '/operator/execution';
 export const panel = 'rounded-om border border-om-line bg-om-card p-4 space-y-3';
@@ -27,8 +28,10 @@ export default function Action({
     children,
     submit = title,
     collapsible = false,
+    requiresSignature = false,
 }) {
     const [open, setOpen] = useState(false);
+    const [signature, setSignature] = useState(null);
     const implied = Object.fromEntries(
         fields
             .filter((f) => !f.optional && f.options?.length === 1 && f.type !== 'checks')
@@ -39,7 +42,12 @@ export default function Action({
     );
     function send(e) {
         e.preventDefault();
-        form.transform((values) => ({ ...values, ...implied, ...fixed, area }));
+        const data = { ...form.data, ...implied, ...fixed, area };
+        if (requiresSignature) {
+            setSignature({ actionUrl: url + '/' + action, challengeUrl: url + '/' + action + '/signature', data });
+            return;
+        }
+        form.transform(() => data);
         form.post(url + '/' + action, {
             preserveScroll: true,
             preserveState: true,
@@ -60,7 +68,7 @@ export default function Action({
             </button>
         );
     }
-    return (
+    return (<>
         <form onSubmit={send} className={panel} aria-busy={form.processing}>
             {title !== submit && <h3 className="font-semibold">{title}</h3>}
             {children}
@@ -164,5 +172,9 @@ export default function Action({
                 )}
             </div>
         </form>
-    );
+        {signature && (
+            <QualitySignatureDialog request={signature} title={submit} description={'冻结记录 #' + signature.data.hold_id}
+                onClose={() => setSignature(null)} onSuccess={() => { form.reset(); setSignature(null); }} />
+        )}
+    </>);
 }

@@ -224,6 +224,11 @@ Route::prefix('v1/machine-connections/{machineConnection}')
 
 // Protected API routes (require authentication)
 Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
+    Route::prefix('execution')->controller(\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class)->group(function () {
+        Route::post('/{action}/signature', 'prepare')->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1');
+        Route::post('/{action}', 'store')->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS);
+    });
+
     // Lines (read for any authenticated user; admin-only mutations below)
     Route::get('/lines', [LineController::class, 'index']);
     Route::get('/lines/{line}', [LineController::class, 'show']);
