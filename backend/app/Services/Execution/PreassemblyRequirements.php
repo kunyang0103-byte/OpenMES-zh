@@ -20,7 +20,7 @@ class PreassemblyRequirements
             && ($revision->productType->isCountedInPieces() || in_array($revision->productType->unit_of_measure, ['件', '套', '个', '台'], true))
             && $station && $bom, '预装件 '.$feeder['item_code'].' '.$feeder['revision'].' 须有按件生产的已发布 ERP BOM。');
         if ($route = RouteDesignService::latest($revision->id)) {
-            $frozen = RouteDesignService::frozen($route);
+            $frozen = RouteDesignService::applicable($route);
             $steps = $frozen['steps'];
             Execution::require($route->quality_by && $frozen['source'] === 'erp' && $frozen['source_ref'] === $bom->source_ref
                 && (int) $frozen['line_id'] === (int) $station->line_id && (int) $steps[0]['station'] === (int) $station->id,

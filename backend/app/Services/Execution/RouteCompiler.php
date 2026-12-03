@@ -24,23 +24,33 @@ class RouteCompiler
         $lineId = (int) ($design['line_id'] ?? 0);
         Execution::require(Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->whereKey($lineId)->exists(), '请选择有效的生产线。');
         Execution::require(filled($design['title'] ?? null) && ! empty($design['steps']), '发布前须填写路线名称和工序。');
+        $graph = isset($design['graph']) ? RouteGraph::compile($design['graph'], $design['steps']) : null;
+        $designSteps = $graph?->steps ?? $design['steps'];
         $versions = $this->actions->versions($actor)->keyBy('id');
         $seenSteps = [];
+        $seenNumbers = [];
         $seenActions = [];
         $previous = 0;
         $hasLabel = false;
         $hasPack = false;
         $steps = [];
-        foreach ($design['steps'] as $index => $step) {
+        foreach ($designSteps as $index => $step) {
             $number = (int) ($step['number'] ?? 0);
-            Execution::require($number > $previous && ! isset($seenSteps[$step['id']]), '工序编号须按显示顺序递增，且工序不得重复。');
-            Execution::require(! array_diff($step['depends_on'] ?? [], array_keys($seenSteps)), '工序依赖须指向本路线中的前序工序。');
+            if ($graph) {
+                Execution::require($number > 0 && ! isset($seenNumbers[$number]), '工艺图中的工序编号须填写且不得重复。');
+                $seenNumbers[$number] = true;
+            } else {
+                Execution::require($number > $previous && ! isset($seenSteps[$step['id']]), '工序编号须按显示顺序递增，且工序不得重复。');
+                Execution::require(! array_diff($step['depends_on'] ?? [], array_keys($seenSteps)), '工序依赖须指向本路线中的前序工序。');
+            }
             Execution::require(filled($step['name'] ?? null) && filled($step['responsible'] ?? null) && ! empty($step['actions']), '每道工序需要名称、责任岗位和动作。');
             $previous = $number;
             $seenSteps[$step['id']] = $number;
-            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($design['steps']));
+            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($designSteps), $graph !== null);
         }
         Execution::require($hasLabel, '请在路线中指定一次首次贴码并回扫。');
+        $graph?->validate($steps);
+        $steps = QualityDispositionRule::freeze($designSteps, $steps, $graph?->design['conditions']);
         $fqc = array_values($design['fqc'] ?? []);
         Execution::require(($design['source'] === 'trial' && ! $hasPack) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
@@ -58,15 +68,27 @@ class RouteCompiler
         }
         unset($step);
 
-        return [
+        $frozen = [
             'title' => $design['title'], 'notes' => $design['notes'] ?? null,
             'line_id' => $lineId, 'source' => $design['source'], 'source_ref' => $sourceRef,
             'steps' => $steps, 'bom' => $materials, 'fqc' => $fqc,
+            ...($graph ? ['graph' => $graph->design] : []),
             ...($directMaterials === null ? [] : ['direct_bom' => $directMaterials]),
         ];
+        if ($graph && $design['source'] === 'erp') {
+            $active = array_fill_keys(array_column(RouteGraph::applicable($frozen)['steps'], 'number'), true);
+            $omitted = array_values(array_filter($materials, fn ($row) => ! isset($active[$row['step']])));
+            if ($omitted !== []) {
+                $first = $omitted[0];
+                Execution::require(false, '当前选配会跳过工序 '.$first['step'].' 的必用 ERP 物料 '.$first['code']
+                    .'（共 '.count($omitted).' 条）。请启用对应分支，或将物料分配到本版本必做的安装工序。');
+            }
+        }
+
+        return $frozen;
     }
 
-    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total): array
+    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total, bool $graph): array
     {
         $station = $this->station($step, $actor, $lineId);
         $traveler = ['class' => $step['class'] ?? 'general', 'responsible' => $step['responsible']];
@@ -100,14 +122,18 @@ class RouteCompiler
                 Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
                 $hasLabel = true;
             } elseif ($kind === WorkOrderPreparation::KIND) {
-                Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
+                Execution::require(($graph || ! $hasLabel) && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
             } else {
-                Execution::require($hasLabel, '首次贴码回扫须先于逐台追溯动作。');
+                Execution::require($graph || $hasLabel, '首次贴码回扫须先于逐台追溯动作。');
+            }
+            $dependencies = array_values(array_unique($entry['depends_on'] ?? []));
+            if ($graph) {
+                sort($dependencies);
             }
             $frozen['actions'][] = [
                 'id' => $entry['id'], 'action_version_id' => $version['id'], 'version' => $version['version'],
                 'code' => $version['code'], 'name' => $version['name'], 'kind' => $kind, 'parameters' => $parameters,
-                'depends_on' => array_values(array_unique($entry['depends_on'] ?? [])),
+                'depends_on' => $dependencies,
                 'requires_unit_trace' => $version['requires_unit_trace'],
                 'parallel_preassembly' => $feeders, 'dual_sign' => $signers,
             ];
@@ -133,7 +159,7 @@ class RouteCompiler
                     $traveler['fields'][] = ['key' => $entry['id'], 'label' => $parameters['label']];
                     break;
                 case 'pack_to_stock':
-                    Execution::require(! $hasPack && $labelInEarlierStep && $index === $total - 1, '包装入库须安排在贴标之后独立的最后一道工序。');
+                    Execution::require(! $hasPack && ($graph || ($labelInEarlierStep && $index === $total - 1)), '包装入库须安排在贴标之后独立的最后一道工序。');
                     $hasPack = true;
                     $traveler['pack_to_stock'] = true;
                     break;
@@ -154,7 +180,7 @@ class RouteCompiler
                 $traveler['signers'][] = ['key' => $entry['id'].'_'.($i + 1), ...$task, 'station' => $station];
             }
         }
-        Execution::require($hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
+        Execution::require($graph || $hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
         if ($traveler['pack_to_stock'] ?? false) {
             Execution::require(! $frozen['timed'] && ! $frozen['test'] && ! isset($used['material_bind']), '包装入库工序不能要求计时、设备测试或装料。');
         }
@@ -259,7 +285,7 @@ class RouteCompiler
 
     public static function hasQualityControls(array $plan): bool
     {
-        return ! empty($plan['fqc']) || collect($plan['steps'])->contains(self::hasStepControl(...));
+        return isset($plan['graph']) || ! empty($plan['fqc']) || collect($plan['steps'])->contains(self::hasStepControl(...));
     }
 
     private static function hasStepControl(array $step): bool
@@ -273,7 +299,15 @@ class RouteCompiler
     private static function qualityConditions(array $frozen): array
     {
         $steps = collect($frozen['steps']);
-        if (empty($frozen['fqc'])) {
+        if (isset($frozen['graph'])) {
+            unset($frozen['graph']['positions']);
+            $frozen['graph']['options'] = array_map(fn ($option) => [
+                'id' => $option['id'], 'values' => array_column($option['values'], 'id'), 'selected' => $option['selected'],
+            ], $frozen['graph']['options']);
+            $frozen['graph']['conditions'] = array_map(fn ($condition) => [
+                'step_id' => $condition['step_id'], 'option' => $condition['option'], 'equals' => $condition['equals'],
+            ], $frozen['graph']['conditions']);
+        } elseif (empty($frozen['fqc'])) {
             $last = $steps->last(self::hasStepControl(...));
             if (! $last) {
                 return [];
