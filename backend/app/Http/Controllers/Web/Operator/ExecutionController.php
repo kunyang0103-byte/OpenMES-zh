@@ -204,7 +204,7 @@ class ExecutionController extends Controller
                 ->latest('q.id')->limit(300)->get(['q.id', 'u.username', 'w.name', 'q.valid_until', 'q.approved_by', 'q.assigned_by', 'q.user_id']) : [],
             'exceptions' => $area === 'quality' && $perms->intersect([Execution::ENGINEER, InspectionPermissions::DISPOSITION, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::RECEIVE])->isNotEmpty()
                 ? $receipts->map(fn ($r) => ['id' => $r->id, 'delivery' => $r->delivery_no.'/'.$r->delivery_line_no, 'lot' => $r->inspection->lot_number,
-                    'qty' => $r->received_qty, 'resolution' => $r->resolution(), 'ready' => $r->canPutAway(), 'put_away' => (bool) $r->put_away_at,
+                    'qty' => $r->received_qty, 'supplier_lots' => $r->supplier_lots ?? [], 'resolution' => $r->resolution(), 'ready' => $r->canPutAway(), 'put_away' => (bool) $r->put_away_at,
                     'disposition' => $r->inspection->disposition, 'returned' => DB::table('receiving_supplier_returns')->where('purchase_receipt_id', $r->id)->sum('quantity')]) : [],
             'shipmentNumber' => $area === 'shipping' && $perms->contains(Execution::SHIP) ? SalesDispatchService::newShipmentNumber() : null,
             'canDispatch' => $area === 'shipping' && $perms->contains(Execution::SHIP)

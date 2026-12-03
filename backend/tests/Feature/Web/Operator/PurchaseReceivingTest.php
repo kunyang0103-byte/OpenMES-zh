@@ -254,6 +254,69 @@ class PurchaseReceivingTest extends TestCase
         $this->assertEquals(4, $this->material->fresh()->stock_quantity);
     }
 
+    public function test_multi_batch_resolution_requires_explicit_quantities_and_only_releases_named_batches(): void
+    {
+        $quality = $this->operator(InspectionPermissions::DISPOSITION);
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $this->paper([
+            'purchase_line_no' => '1', 'supplier_lots' => [
+                ['reference' => 'SYN-HOLD', 'quantity' => 3], ['reference' => 'SYN-OK', 'quantity' => 1],
+            ],
+        ]))->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::sole();
+        $inspection = $receipt->inspection;
+        $inspection->update(['status' => Inspection::STATUS_FAIL]);
+        $resolution = ['receipt_id' => $receipt->id, 'deviation' => false, 'reason' => 'Synthetic sorting record'];
+        $path = '/operator/execution/resolution';
+        $this->actingAs($quality)->post($path, [...$resolution, 'quantity' => 1])->assertSessionHasErrors('execution');
+        $this->post($path, [...$resolution, 'batches' => [
+            ['reference' => 'SYN-HOLD', 'accepted_qty' => 0], ['reference' => 'SYN-OTHER', 'accepted_qty' => 1],
+        ]])->assertSessionHasErrors('execution');
+        $this->assertDatabaseCount('material_lots', 0);
+        $this->post($path, [...$resolution, 'batches' => [
+            ['reference' => 'SYN-HOLD', 'accepted_qty' => 0], ['reference' => 'SYN-OK', 'accepted_qty' => 1],
+        ]])->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('material_lots', ['supplier_lot_no' => 'SYN-HOLD', 'quantity_available' => 0,
+            'lot_number' => $receipt->intake_code.'-H-B1', 'status' => MaterialLot::STATUS_QUARANTINE]);
+        $location = ReceivingLocation::create([
+            'warehouse_id' => Warehouse::factory()->rawMaterial()->create()->id, 'code' => 'SYN-LOT-BIN', 'name' => 'Synthetic batch bin',
+        ]);
+        $putAway = "/operator/receiving/{$receipt->id}/put-away";
+        $this->actingAs($this->receiver)->post($putAway, ['lot_code' => $receipt->intake_code.'-P', 'location_code' => $location->code])
+            ->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('material_lots', ['supplier_lot_no' => 'SYN-OK', 'quantity_available' => 1,
+            'lot_number' => $receipt->intake_code.'-P-B2', 'status' => MaterialLot::STATUS_RELEASED]);
+        $this->assertEquals(1, $this->material->fresh()->stock_quantity);
+        $this->get("/operator/receiving/{$receipt->id}/label?batch=0")->assertNotFound();
+        $this->get("/operator/receiving/{$receipt->id}/label?part=held&batch=0")->assertOk();
+        $this->get("/operator/receiving/{$receipt->id}/label?batch=1")->assertOk();
+    }
+
+    public function test_quality_builds_and_publishes_web_plan_that_new_receipts_use(): void
+    {
+        $path = '/operator/inspections/plans';
+        $original = InspectionPlan::sole();
+        $this->actingAs($this->receiver)->get($path)->assertForbidden();
+        $quality = $this->operator(Execution::QUALITY, InspectionPermissions::DISPOSITION);
+        $data = ['material_id' => $this->material->id, 'name' => 'Synthetic visual release', 'criteria' => []];
+        $this->actingAs($quality)->get($path)->assertInertia(fn (Assert $page) => $page->component('operator/inspections/Plans'));
+        $this->patch("$path/{$original->id}", $data)->assertSessionHasNoErrors();
+        $draft = InspectionPlan::where('root_id', $original->id)->sole();
+        $this->assertTrue($draft->isDraft());
+        $this->post("$path/{$draft->id}/publish")->assertSessionHasErrors('criteria');
+        $this->patch("$path/{$draft->id}", [...$data, 'criteria' => [['name' => 'Synthetic visual check', 'type' => 'visual', 'required' => true]]])
+            ->assertSessionHasNoErrors();
+        $this->post("$path/{$draft->id}/publish")->assertSessionHasNoErrors();
+        $this->assertFalse($original->fresh()->is_active);
+        $this->assertTrue($draft->fresh()->is_active);
+
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $this->paper(['purchase_line_no' => '1']))
+            ->assertSessionHasNoErrors();
+        $inspection = PurchaseReceipt::sole()->inspection;
+        $this->assertSame($draft->id, $inspection->inspection_plan_id);
+        $this->assertSame(2, $inspection->plan_version);
+        $this->assertSame('Synthetic visual check', $inspection->results->sole()->criterion_name);
+    }
+
     private function paper(array $changes = []): array
     {
         return array_replace([

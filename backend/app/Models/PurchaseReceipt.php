@@ -55,7 +55,12 @@ class PurchaseReceipt extends Model
 
     public function resolution(): ?object
     {
-        return \Illuminate\Support\Facades\DB::table('receiving_resolutions')->where('purchase_receipt_id', $this->id)->first();
+        $resolution = \Illuminate\Support\Facades\DB::table('receiving_resolutions')->where('purchase_receipt_id', $this->id)->first();
+        if ($resolution?->batch_allocations) {
+            $resolution->batch_allocations = json_decode($resolution->batch_allocations, true, flags: JSON_THROW_ON_ERROR);
+        }
+
+        return $resolution;
     }
 
     public function putAwayLotNumber(): ?string
@@ -68,6 +73,26 @@ class PurchaseReceipt extends Model
         return (float) ($this->resolution()?->accepted_qty ?? $this->received_qty);
     }
 
+    public function putAwayBatches(): array
+    {
+        $batches = $this->supplier_lots ?? [];
+        if (count($batches) <= 1) {
+            return [[
+                'reference' => $batches[0]['reference'] ?? $this->inspection?->supplier_lot_ref,
+                'quantity' => $this->clearedQuantity(),
+            ]];
+        }
+
+        $allocation = $this->resolution()?->batch_allocations;
+        if ($allocation === null) {
+            return $batches;
+        }
+
+        return array_filter(array_map(fn ($batch) => [
+            'reference' => $batch['reference'], 'quantity' => $batch['accepted_qty'],
+        ], $allocation), fn ($batch) => (float) $batch['quantity'] > 0);
+    }
+
     public function canPutAway(): bool
     {
         if ($this->put_away_at || $this->intake_hold || ! $this->purchase_order_line_id) {
@@ -78,7 +103,6 @@ class PurchaseReceipt extends Model
         }
         if ($resolution = $this->resolution()) {
             return ! $this->inspection->isRejected() && $resolution->accepted_qty > 0
-                && (count($this->supplier_lots ?? []) <= 1 || (float) $resolution->held_qty === 0.0)
                 && (! $resolution->deviation || ($resolution->engineering_by && $resolution->purchasing_by));
         }
 

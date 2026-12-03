@@ -30,7 +30,10 @@ export default function InspectionsIndex() {
     return (
         <div className="max-w-5xl mx-auto space-y-6">
             <Head title={__('Inspections')} />
-            <h1 className="text-2xl font-bold text-om-ink">{__('Inspections')}</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="text-2xl font-bold text-om-ink">{__('Inspections')}</h1>
+                {can.manage_plans && <Link href="/operator/inspections/plans" className="text-om-accent">来料检验方案</Link>}
+            </div>
 
             {can.perform && (
                 <form onSubmit={submit} className="bg-om-card rounded-om-sm shadow-sm p-5 space-y-4">

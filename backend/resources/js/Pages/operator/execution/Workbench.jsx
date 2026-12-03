@@ -15,6 +15,7 @@ import MaterialSign from './MaterialSign';
 import { CreateWorkOrderPlan, ManageWorkOrderPlan } from './WorkOrderPlanning';
 import SubstituteApprovals from './SubstituteApprovals';
 import EngineeringChange from './EngineeringChange';
+import ReceivingBatchResolution from './ReceivingBatchResolution';
 const sectionNames = {
     production: '逐台作业',
     materials: '领退料',
@@ -379,6 +380,7 @@ export default function Workbench() {
                 )}
                 {area === 'quality' && (
                     <>
+                        {quality && <Link href="/operator/inspections/plans" className="text-om-accent">来料检验方案</Link>}
                         {quality && page.sampleStats.length > 0 && (
                             <div className={panel}>
                                 <h3 className="font-semibold">供应商抽检统计</h3>
@@ -429,6 +431,9 @@ export default function Workbench() {
                                         ['reject', 'return_to_supplier'].includes(r.disposition)) &&
                                     actions('确认实物退供应商', 'supplier-return', { receipt_id: r.id }, [
                                         reference,
+                                        ...(r.supplier_lots.length > 1 ? [
+                                            field('supplier_batch', '实际退货供应商批号'),
+                                        ] : []),
                                         amount,
                                         reason,
                                     ])}
@@ -437,7 +442,9 @@ export default function Workbench() {
                                     !r.resolution &&
                                     !['reject', 'return_to_supplier', 'scrap'].includes(r.disposition) &&
                                     allowed('inspections.disposition') &&
-                                    actions('质量确认拆批处置', 'resolution', { receipt_id: r.id }, [
+                                    (r.supplier_lots.length > 1
+                                        ? <ReceivingBatchResolution receipt={r} area={area} />
+                                        : actions('质量确认拆批处置', 'resolution', { receipt_id: r.id }, [
                                         field('quantity', '分拣合格或拟让步数量', {
                                             type: 'number',
                                             min: 0.001,
@@ -448,7 +455,10 @@ export default function Workbench() {
                                             option(1, '让步接收须会签'),
                                         ]),
                                         reason,
-                                    ])}
+                                    ]))}
+                                {r.resolution?.batch_allocations?.map((batch) => (
+                                    <p key={batch.reference}>{batch.reference} · 拟放行 {Number(batch.accepted_qty)} · 隔离待核 {Number(batch.held_qty)}</p>
+                                ))}
                                 {r.resolution && (
                                     <p>
                                         拟放行 {Number(r.resolution.accepted_qty)} · 隔离{' '}

@@ -53,7 +53,8 @@ class InspectionController extends Controller
                 ->limit(50)
                 ->get(),
             'materials' => $this->materialOptions(),
-            'can' => $this->abilities($request->user()),
+            'can' => [...$this->abilities($request->user()),
+                'manage_plans' => \App\Services\Execution\Execution::can($request->user(), \App\Services\Execution\Execution::QUALITY)],
         ]);
     }
 

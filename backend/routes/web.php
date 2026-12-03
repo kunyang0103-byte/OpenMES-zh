@@ -448,6 +448,12 @@ Route::middleware('auth')->group(function () {
     // role gate here: InspectionPolicy alone authorises every action, the
     // same policy as /api/v1/inspections, so the two let in the same people.
     Route::prefix('operator')->name('operator.')->group(function () {
+        Route::prefix('inspections/plans')->name('inspections.plans.')->controller(\App\Http\Controllers\Web\Operator\ReceivingInspectionPlanController::class)->group(function () {
+            Route::get('/', 'index')->name('index');
+            Route::post('/', 'store')->name('store');
+            Route::patch('/{inspectionPlan}', 'update')->name('update')->whereNumber('inspectionPlan');
+            Route::post('/{inspectionPlan}/publish', 'publish')->name('publish')->whereNumber('inspectionPlan');
+        });
         Route::get('/inspections', [OperatorInspectionController::class, 'index'])->name('inspections.index');
         Route::post('/inspections', [OperatorInspectionController::class, 'store'])->name('inspections.store');
         Route::get('/inspections/{inspection}', [OperatorInspectionController::class, 'show'])->name('inspections.show')->whereNumber('inspection');

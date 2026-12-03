@@ -129,13 +129,7 @@ class PurchaseReceivingService
             }
 
             $material = $inspection?->material ?? $receipt->purchaseOrderLine->material;
-            $batches = $receipt->supplier_lots ?? [];
-            if (count($batches) <= 1) {
-                $batches = [[
-                    'reference' => $batches[0]['reference'] ?? $inspection?->supplier_lot_ref,
-                    'quantity' => $receipt->clearedQuantity(),
-                ]];
-            }
+            $batches = $receipt->putAwayBatches();
             $groups = $this->serialGroups($receipt, $batches, $material->tracking_type, $serials, $serialsByLot);
             if ($receipt->put_away_at) {
                 return $receipt;
@@ -143,7 +137,7 @@ class PurchaseReceivingService
 
             $documentLines = [];
             foreach ($batches as $index => $batch) {
-                $number = $receipt->putAwayLotNumber().(count($batches) > 1 ? '-B'.($index + 1) : '');
+                $number = $receipt->putAwayLotNumber().(count($receipt->supplier_lots ?? []) > 1 ? '-B'.($index + 1) : '');
                 $lot = MaterialLot::create([
                     'tenant_id' => $receipt->tenant_id,
                     'material_id' => $material->id,
@@ -205,9 +199,11 @@ class PurchaseReceivingService
             return [];
         }
 
-        $groups = count($batches) > 1 ? $serialsByLot : [$serials];
-        \App\Services\Execution\Execution::require(array_keys($groups) === array_keys($batches)
-            && (count($batches) > 1 ? ! $serials : ! $serialsByLot), '请按各供应商批号录入序列号。');
+        $multiple = count($receipt->supplier_lots ?? []) > 1;
+        \App\Services\Execution\Execution::require(! $multiple || count($batches) === count($serialsByLot), '请按放行的供应商批号录入序列号。');
+        $groups = $multiple
+            ? array_combine(array_keys($batches), $serialsByLot) : [$serials];
+        \App\Services\Execution\Execution::require($multiple ? ! $serials : ! $serialsByLot, '请按各供应商批号录入序列号。');
         $normalizer = app(\App\Support\UnitSerialisation::class);
         foreach ($batches as $index => $batch) {
             $group = array_map($normalizer->normalize(...), $groups[$index]);
@@ -215,14 +211,14 @@ class PurchaseReceivingService
             \App\Services\Execution\Execution::require((float) count($group) === (float) $batch['quantity'], '各批号序列号数量须与放行数量相等。');
             $groups[$index] = $group;
         }
-        $all = array_merge(...$groups);
+        $all = array_merge(...array_values($groups));
         \App\Services\Execution\Execution::require(count($all) === count(array_filter(array_unique($all), 'strlen')), '零件序列号不能为空或重复。');
 
         if ($receipt->put_away_at) {
             $lotIds = $receipt->stockDocument->lines()->orderBy('sort_order')->pluck('material_lot_id');
             $saved = \App\Models\SerialUnit::where('extra_data->purchase_receipt_id', $receipt->id)->get()->groupBy('extra_data.received_lot_id');
             foreach ($lotIds as $index => $id) {
-                \App\Services\Execution\Execution::require($groups[$index] === $saved->get($id, collect())->pluck('serial_no')->sort(SORT_STRING)->values()->all(),
+                \App\Services\Execution\Execution::require(array_values($groups)[$index] === $saved->get($id, collect())->pluck('serial_no')->sort(SORT_STRING)->values()->all(),
                     '重复上架的零件序列号与首笔不一致。');
             }
         }

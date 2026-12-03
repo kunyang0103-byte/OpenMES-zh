@@ -123,8 +123,11 @@ class ExecutionActionController extends Controller
             'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
             'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
-            'resolution' => ['receipt_id' => $id, 'quantity' => $qty, 'deviation' => 'required|boolean', 'reason' => $reason],
-            'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason],
+            'resolution' => ['receipt_id' => $id, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
+                'batches' => 'sometimes|array|list|max:100', 'batches.*' => 'array:reference,accepted_qty',
+                'batches.*.reference' => 'required|string|max:100|distinct:strict', 'batches.*.accepted_qty' => 'required|numeric|decimal:0,3|min:0|max:999999999999.999',
+                'deviation' => 'required|boolean', 'reason' => $reason],
+            'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
             'approve-resolution' => ['receipt_id' => $id, 'side' => 'required|in:engineering,purchasing'],
             'shipment' => ['shipment_no' => $text, 'sales_order' => $text, 'rows' => 'required|array|min:1|max:500', 'rows.*.line' => $text, 'rows.*.serial' => $text],
             default => abort(404),
@@ -291,11 +294,11 @@ class ExecutionActionController extends Controller
                         app(\App\Services\Warehouse\StockDocumentService::class)->cancel(\App\Models\StockDocument::findOrFail($link->stock_document_id), $actor, $d['reason']);
                         Execution::event($unit, $actor, 'finished_receipt_reversed', ['reason' => $d['reason']]);
                         break;
-                    case 'resolution': $lotQuality->propose(PurchaseReceipt::findOrFail($d['receipt_id']), (float) $d['quantity'], (bool) $d['deviation'], $d['reason'], $actor);
+                    case 'resolution': $lotQuality->propose(PurchaseReceipt::findOrFail($d['receipt_id']), isset($d['quantity']) ? (float) $d['quantity'] : null, (bool) $d['deviation'], $d['reason'], $actor, $d['batches'] ?? null);
                         break;
                     case 'allow-return': $lotQuality->allowReturn(PurchaseReceipt::findOrFail($d['receipt_id']), $actor);
                         break;
-                    case 'supplier-return': $lotQuality->returnToSupplier(PurchaseReceipt::findOrFail($d['receipt_id']), $d['reference'], (float) $d['quantity'], $d['reason'], $actor);
+                    case 'supplier-return': $lotQuality->returnToSupplier(PurchaseReceipt::findOrFail($d['receipt_id']), $d['reference'], (float) $d['quantity'], $d['reason'], $actor, $d['supplier_batch'] ?? null);
                         break;
                     case 'approve-resolution': $lotQuality->approve(PurchaseReceipt::findOrFail($d['receipt_id']), $d['side'], $actor);
                         break;

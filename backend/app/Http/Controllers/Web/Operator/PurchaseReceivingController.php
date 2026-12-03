@@ -66,7 +66,7 @@ class PurchaseReceivingController extends Controller
                 $code = $filter['lot_code'];
                 $rows->where(function ($match) use ($code) {
                     $match->where('intake_code', $code)->orWhereHas('inspection', fn ($inspection) => $inspection->where('lot_number', $code));
-                    if (preg_match('/^(RCV-[[:alnum:]]+)(?:-P)?-B[1-9][0-9]*$/D', $code, $parts)) {
+                    if (preg_match('/^(RCV-[[:alnum:]]+)(?:-[PH])?-B[1-9][0-9]*$/D', $code, $parts)) {
                         $match->orWhere('intake_code', $parts[1]);
                     }
                     if (preg_match('/^(RCV-[[:alnum:]]+)-(P|H)$/D', $code, $parts)) {
@@ -86,6 +86,7 @@ class PurchaseReceivingController extends Controller
                 'material' => $receipt->inspection?->material ?? $receipt->purchaseOrderLine?->material,
                 'purchase_line' => $receipt->purchaseOrderLine?->only('order_no', 'line_no', 'organization_code'),
                 'certificate_name' => $receipt->intakeStandard?->certificate_name,
+                'putaway_batches' => array_values($receipt->putAwayBatches()),
                 'can_put_away' => $receipt->canPutAway(), 'putaway_lot' => $receipt->putAwayLotNumber(),
                 'erp_reference' => $receipt->stockDocument?->erp_reference, 'erp_synced' => (bool) $receipt->stockDocument?->erp_synced_at,
                 'resolution' => $receipt->resolution(),
@@ -231,18 +232,25 @@ class PurchaseReceivingController extends Controller
         $inspection = $receipt->inspection;
         $number = $receipt->putAwayLotNumber();
         abort_unless($number, 404);
-        if ($request->query('part') === 'held') {
-            abort_unless($receipt->resolution()?->held_lot_id, 404);
-            $number = $inspection->lot_number.'-H';
-        }
+        $held = $request->query('part') === 'held';
         $batchIndex = $request->query('batch');
         $batch = null;
         if ($batchIndex !== null) {
             $batches = $receipt->supplier_lots ?? [];
-            abort_unless($request->query('part') === null && is_string($batchIndex) && ctype_digit($batchIndex)
+            abort_unless(is_string($batchIndex) && ctype_digit($batchIndex)
                 && count($batches) > 1 && isset($batches[(int) $batchIndex]), 404);
-            $batch = $batches[(int) $batchIndex];
-            $number .= '-B'.((int) $batchIndex + 1);
+            $index = (int) $batchIndex;
+            $batch = $batches[$index];
+            if ($held) {
+                abort_unless($receipt->resolution()?->batch_allocations[$index]['held_lot_id'] ?? false, 404);
+                $number = $inspection->lot_number.'-H';
+            } else {
+                abort_unless(isset($receipt->putAwayBatches()[$index]), 404);
+            }
+            $number .= '-B'.($index + 1);
+        } elseif ($held) {
+            abort_unless($receipt->resolution()?->held_lot_id, 404);
+            $number = $inspection->lot_number.'-H';
         }
         $barcode = (new BarcodeGeneratorPNG)->getBarcode($number, BarcodeGeneratorPNG::TYPE_CODE_128, 2, 50);
 
