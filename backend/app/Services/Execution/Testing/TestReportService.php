@@ -6,7 +6,9 @@ use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
@@ -33,6 +35,9 @@ class TestReportService
             $unit = Execution::unit($sn, $actor);
             Execution::require($unit->id === $unitId && $unit->serial_no !== null && $unit->serial_no === $this->identifiers->normalize($sn), '请回扫当前流转卡对应的出厂 SN。');
             [$card, $step] = $this->current($unit, $number, $station, $actor);
+            if (! empty($step['quality_disposition'])) {
+                QualityDispositionService::assertReportIntakeAllowed($card, $step);
+            }
             Execution::require($number === $step['number'], '测试任务与当前工序不符。');
             $key = ['card_id' => $card->id, 'step_no' => $number, 'cycle' => Execution::stepCycle($card, $number), 'active_slot' => 1];
             $existing = DB::table('execution_test_tasks')->where($key)->first();
@@ -316,6 +321,9 @@ class TestReportService
             && $run->endedAt->lte(now()->addMinutes(5)) && (! $run->startedAt || $run->startedAt->lte($run->endedAt)), '报告测试时间与本次任务不符或缺少结束时间。');
         $comparison = TestReportPolicy::assess($run, $policy);
         $review = $comparison['issues'] !== [];
+        if ($review && ! empty($step['quality_disposition'])) {
+            app(UnitQualityService::class)->closeConfiguredRetest(Execution::card($unit), $step['number']);
+        }
         DB::table('execution_test_tasks')->where('id', $task->id)->whereNull('started_at')
             ->update(['started_at' => $this->nowStamp(), 'started_by' => $actor->id]);
         DB::table('execution_test_reports')->where('id', $report->id)->update([
@@ -438,6 +446,7 @@ class TestReportService
         $tasks = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])]);
         $task = (clone $tasks)->where('active_slot', 1)->first();
         $canTest = $station && Execution::can($actor, Execution::DEVICE) && $this->isQualified($actor, $station);
+        $canTest = $canTest && (empty($step['quality_disposition']) || ! QualityDispositionService::blocksReportIntake($card, $step));
         $canReview = $station && Execution::can($actor, Execution::QUALITY) && $this->isQualified($actor, $station);
         $query = DB::table('execution_test_reports as r')->leftJoin('users as a', 'a.id', '=', 'r.attached_by')
             ->where('r.tenant_key', $actor->tenant_id ?? 0)->where('r.workstation_id', $station)
