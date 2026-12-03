@@ -8,7 +8,7 @@ const states = {
     awaiting_scan: '等待本班扫码接续',
 };
 
-export default function ProductionTimeControls({ unit, step, node, stationId, timing, enabled }) {
+export default function ProductionTimeControls({ unit, step, node, stationId, timing, enabled, actionPending }) {
     const { plan, operationCycles, selectedOperationStation } = usePage().props;
     const serial = unit?.serial_no || unit?.psn;
     const current = timing?.step === step.number ? timing : null;
@@ -20,9 +20,10 @@ export default function ProductionTimeControls({ unit, step, node, stationId, ti
     if (!serial || (!current && !enabled)) return null;
 
     const awaitingScan = current?.state === 'awaiting_scan';
-    const canStart = enabled && current?.state !== 'handoff' && !current?.participating;
+    const confirmAction = actionPending && current?.state === 'active' && current.participating;
+    const canStart = enabled && current?.state !== 'handoff' && (!current?.participating || confirmAction);
     const startLabel =
-        current?.state === 'paused' ? '恢复作业' : current?.state === 'active' ? '加入作业' : '开始计时';
+        confirmAction ? '确认工序计时' : current?.state === 'paused' ? '恢复作业' : current?.state === 'active' ? '加入作业' : '开始计时';
     const startAtStation = (mode) => {
         start.transform((data) => ({
             serial: mode === 'scan' ? data.scan : serial,
