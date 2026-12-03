@@ -377,7 +377,7 @@ function nodeStatus(step, feeder, context) {
 
 function Detail({ step, feeder, node }) {
     const p = usePage().props;
-    const { unit, order, plan, current, tasks, tests, passes, stock, canOperate, canSignFinal, stationPermits } = p;
+    const { unit, order, plan, current, tasks, tests, passes, stock, canOperate, canSignFinal, stationPermits, shiftSupportOnly } = p;
     const meta = step.traveler ?? {};
     const [status, tone] = nodeStatus(step, feeder, p);
     const permit = (id, critical) =>
@@ -574,6 +574,7 @@ function Detail({ step, feeder, node }) {
                         {!x &&
                             acting &&
                             canOperate &&
+                            !shiftSupportOnly &&
                             (!mapped || station) &&
                             permit(signingStation, step.critical) &&
                             !relevant.some(
@@ -663,7 +664,7 @@ function Detail({ step, feeder, node }) {
                     node={node}
                     stationId={station}
                     timing={timing}
-                    enabled={acting && feedersReady && (timing || !materialShortages.length) && (!fqcLast || Boolean(unit.fqc_at))}
+                    enabled={acting && !p.handoffTakeover && feedersReady && (timing || !materialShortages.length) && (!fqcLast || Boolean(unit.fqc_at))}
                 />
             )}
             {acting && feedersReady && canOperate && permit(station, step.critical) && !fqcLast && (
@@ -749,7 +750,7 @@ function Detail({ step, feeder, node }) {
             )}
             {acting && fqcLast && (
                 <>
-                    {!unit.serial_no && canOperate && permit(station, step.critical) && (
+                    {!unit.serial_no && canOperate && !shiftSupportOnly && permit(station, step.critical) && (
                         <Submit
                             node={node}
                             action="label"
@@ -807,7 +808,7 @@ function Detail({ step, feeder, node }) {
                 unit.completed_at &&
                 step.number === last.number && (
                     <>
-                        {!unit.serial_no && canOperate && permit(lastStation, last.critical) && (
+                        {!unit.serial_no && canOperate && !shiftSupportOnly && permit(lastStation, last.critical) && (
                             <Submit
                                 node={node}
                                 action="label"
@@ -1145,7 +1146,7 @@ export default function WorkOrderTraveler() {
                     )}
                 </section>
             )}
-            {p.unitLabel && (
+            {p.unitLabel && !p.shiftSupportOnly && (
                 <UnitLabelPanel key={unit.serial_unit_id + '-' + p.unitLabel.station_id}
                     unit={unit.serial_unit_id} label={p.unitLabel} formatTime={time} />
             )}
@@ -1409,7 +1410,7 @@ export default function WorkOrderTraveler() {
                             c.unbound_at ? '已拆下' : '在装',
                         ])}
                     />
-                    {unit && !p.unitLabel && (
+                    {unit && !p.unitLabel && !p.shiftSupportOnly && (
                         <a
                             className="tr-button tr-secondary"
                             target="_blank"

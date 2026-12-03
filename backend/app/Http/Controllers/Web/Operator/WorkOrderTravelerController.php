@@ -50,6 +50,9 @@ class WorkOrderTravelerController extends Controller
             $desk['first_stations'] = array_values(array_intersect($desk['first_stations'], [$selectedStation]));
             $desk['can_launch'] = $desk['can_launch'] && $desk['first_stations'] !== [];
         }
+        if ($borrowed && $desk['requires_unit_label']) {
+            $desk['can_launch'] = false;
+        }
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
             ->get(['c.*', 'u.psn', 'u.serial_no', 'u.packed_at', 'u.pallet_id', 'u.status as serial_status']);
@@ -189,7 +192,7 @@ class WorkOrderTravelerController extends Controller
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
-            'testReports' => $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
+            'testReports' => ! $borrowed && $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
             'substitutes' => $card && $current && Execution::can($actor, Execution::OPERATE)
                 ? app(SubstituteApprovals::class)->list($order, $card->release_id)->where('step_no', $current['number'])->values() : [],
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,

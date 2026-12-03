@@ -310,10 +310,10 @@ class PreassemblyInventory
     }
 
     /** Called in the locked main-line completion transaction, after all other pass checks. */
-    public function bind(SerialUnit $unit, object $card, array $step, int $station, array $scanned, User $actor): array
+    public function bind(SerialUnit $unit, object $card, array $step, int $station, array $scanned, User $actor, bool $shiftSupport = false): array
     {
         $feeders = collect($step['traveler']['stock_feeders'] ?? [])->keyBy('key');
-        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor);
+        app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, shiftSupport: $shiftSupport);
         Execution::require(array_diff(array_keys($scanned), $feeders->keys()->all()) === [], '扫描项与本台锁定的通用预装需求不符。');
         if ($feeders->isEmpty()) {
             return [];
