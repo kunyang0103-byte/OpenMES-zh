@@ -528,7 +528,7 @@ class UnitLabelStationController extends Controller
             ->when(! $request->user()->hasRole('Admin'), fn ($q) => $q->where(fn ($q) => $q
                 ->whereNull('work_order_id')
                 ->orWhereHas('workOrder', fn ($w) => $w->where('line_id', $lineId ?? 0))))
-            ->with('workOrder:id,order_no')
+            ->with('workOrder:id,order_no,execution_release_id')
             ->orderByDesc('id')
             ->limit(50)
             ->get()

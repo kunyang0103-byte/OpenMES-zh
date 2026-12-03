@@ -822,6 +822,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $review = ['note' => '已复核本台外观'];
         $this->asRole('operator')->postJson($web.'/block'.$line, ['scrap_reason_id' => $reason->id])
             ->assertOk()->assertJsonPath('unit.requires_release_signature', true);
+        $this->getJson('/operator/unit-labels/units'.$line.'&work_order_id='.$this->order->id)
+            ->assertOk()->assertJsonPath('units.0.requires_release_signature', true);
         $this->postJson($web.'/unblock/signature'.$line, $review)->assertForbidden();
         $this->asRole('supervisor')->postJson($web.'/unblock'.$line, $review)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
         $challenge = $this->postJson($web.'/unblock/signature'.$line, $review)->assertOk()->json('challenge');
