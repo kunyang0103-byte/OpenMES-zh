@@ -197,6 +197,12 @@ export default function Login({ pinEnabled = false, regEnabled = false, sharedSt
                 password. Under whichever form is showing. */}
             <Hook name="display.auth.login.after" hooks={hooks} />
 
+            {!sharedStationLogin && (
+                <Link href="/station-terminal" className="mt-5 block rounded-om-sm border border-om-line px-4 py-2.5 text-center text-sm font-semibold hover:bg-om-chip">
+                    {__('Open workstation scanner')}
+                </Link>
+            )}
+
             {/* Register link */}
             {regEnabled && (
                 <p className="mt-6 text-center text-sm text-om-muted">

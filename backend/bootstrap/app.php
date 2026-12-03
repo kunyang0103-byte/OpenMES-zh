@@ -14,7 +14,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        $middleware->trimStrings(except: ['quality_credential', 'quality_challenge']);
+        $middleware->trimStrings(except: [
+            'quality_credential', 'quality_challenge', 'badge_code',
+            fn (\Illuminate\Http\Request $request) => $request->is('station-terminal/badge'),
+        ]);
         $middleware->trustProxies(at: ['127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']);
 
         // Sanctum SPA mode: same-origin requests carrying the session cookie are
@@ -94,6 +97,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
             'tab.access' => \App\Http\Middleware\TabAccessMiddleware::class,
             // ERP integration API: key auth + per-endpoint scope check.
             'auth.apikey' => \App\Http\Middleware\AuthenticateApiKey::class,
+            'station.badge' => \App\Http\Middleware\AuthenticateStationBadge::class,
             'scope' => \App\Http\Middleware\EnsureApiScope::class,
             // Gate a route on an optional feature module (ModuleRegistry) being on.
             'module' => \App\Http\Middleware\EnsureModuleEnabled::class,
@@ -102,7 +106,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code']);
+        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line
         // are kept — never the message, which in this system routinely names
@@ -116,6 +120,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         });
 
         $exceptions->render(function (\Illuminate\Session\TokenMismatchException $e, \Illuminate\Http\Request $request) {
+            if ($request->is('station-terminal/*') && $request->expectsJson()) {
+                return response()->json(['message' => '工位页面会话已过期，请刷新页面后重新扫描。'], 419);
+            }
+
             return redirect()->route('login')->withErrors(['session' => 'Your session has expired. Please log in again.']);
         });
 
