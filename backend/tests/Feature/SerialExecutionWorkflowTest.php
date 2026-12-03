@@ -159,6 +159,15 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'start', [...$p, 'number' => 2, 'station_id' => $this->stations[1]]);
     }
 
+    private function leaveAutomatedTest(int $number): void
+    {
+        $unit = SerialUnit::findByIdentifier('E-PSN-'.$number);
+        $clock = app(ProductionTimeService::class)->status(Execution::card($unit), 2, $this->fixture['users']['operator']);
+        $this->asRole('operator')->post('/operator/production-time/stop', [
+            'serial' => $unit->psn, 'run_id' => $clock['id'], 'revision' => $clock['revision'], 'action' => 'leave',
+        ])->assertSessionHasNoErrors();
+    }
+
     public function test_frozen_step_materials_are_reserved_only_for_work_that_has_reached_the_step(): void
     {
         $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id);
@@ -470,12 +479,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'bind', [...$psn, 'station_id' => $this->stations[0], 'lot' => $wrong->lot_number, 'quantity' => 1], false);
         for ($i = 1; $i <= 4; $i++) {
             $this->assemble($i);
-            $unit = SerialUnit::findByIdentifier('E-PSN-'.$i);
-            $clock = app(ProductionTimeService::class)->status(Execution::card($unit), 2, $this->fixture['users']['operator']);
-            // The automated tester keeps running while the person moves to the next unit.
-            $this->asRole('operator')->post('/operator/production-time/stop', [
-                'serial' => $unit->psn, 'run_id' => $clock['id'], 'revision' => $clock['revision'], 'action' => 'leave',
-            ])->assertSessionHasNoErrors();
+            $this->leaveAutomatedTest($i);
         }
         $this->act('operator', 'finish', [...$psn, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []], false);
         $this->runTest(1, 'R1', 'fail')->assertCreated();
@@ -696,6 +700,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(2);
         foreach ([1, 2] as $i) {
             $this->assemble($i);
+            $this->leaveAutomatedTest($i);
             $this->act('operator', 'label', ['serial' => 'E-PSN-'.$i, 'sn' => 'REPORT-SN-'.$i, 'station_id' => $this->stations[1]]);
         }
 
