@@ -9,9 +9,13 @@ use App\Http\Requests\Web\Admin\UpdateLineRequest;
 use App\Models\Line;
 use App\Models\LineStatus;
 use App\Models\ProductType;
+use App\Models\User;
 use App\Models\WorkstationState;
 use App\Services\CustomFieldService;
+use App\Services\Execution\Execution;
+use App\Services\Line\LineOperatorAssignment;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 
 class LineManagementController extends Controller
@@ -136,11 +140,13 @@ class LineManagementController extends Controller
     /**
      * Display the specified line (configure page)
      */
-    public function show(Line $line)
+    public function show(Request $request, Line $line, LineOperatorAssignment $assignment)
     {
+        $canManageLinePersonnel = $request->user()->tenant_id === $line->tenant_id && Gate::allows('manageAssignments', $line);
         $line->load([
             'workstations.workers:id,name,workstation_id',
-            'users', 'productTypes', 'viewColumns', 'viewTemplate',
+            'users' => fn ($query) => $query->where('users.tenant_id', $line->tenant_id),
+            'productTypes', 'viewColumns', 'viewTemplate',
         ]);
         $line->loadCount(['workOrders', 'workstations', 'users']);
 
@@ -167,10 +173,10 @@ class LineManagementController extends Controller
             ->limit(self::WORK_ORDER_PANEL_LIMIT)
             ->get();
 
-        $availableOperators = \App\Models\User::role('Operator')
+        $availableOperators = $canManageLinePersonnel ? $assignment->eligibleMembers($line)
             ->whereNotIn('id', $line->users->pluck('id'))
             ->orderBy('name')
-            ->get(['id', 'name', 'username']);
+            ->get(['id', 'name', 'username']) : collect();
 
         $lineStatuses = LineStatus::forLine($line->id)->get();
         $allProductTypes = ProductType::active()->orderBy('name')->get(['id', 'code', 'name']);
@@ -236,6 +242,8 @@ class LineManagementController extends Controller
             )->pluck('name', 'id'),
             'batchCounts' => $workOrders->mapWithKeys(fn ($wo) => [$wo->id => $wo->batches_count]),
             'availableOperators' => $availableOperators->map(fn ($u) => $u->only('id', 'name', 'username'))->values(),
+            'canManageLinePersonnel' => $canManageLinePersonnel,
+            'canAuthorizeWorkstations' => $canManageLinePersonnel && Execution::can($request->user(), Execution::SUPERVISE),
             'lineStatuses' => $lineStatuses->map(fn ($s) => [
                 'id' => $s->id,
                 'name' => $s->name,
@@ -323,24 +331,25 @@ class LineManagementController extends Controller
     }
 
     /**
-     * Assign an operator to the line
+     * Assign shop-floor personnel to the line.
      */
-    public function assignOperator(Request $request, Line $line)
+    public function assignOperator(Request $request, Line $line, LineOperatorAssignment $assignment)
     {
-        $validated = $request->validate([
-            'user_id' => 'required|exists:users,id',
-        ]);
+        $this->authorize('manageAssignments', $line);
+        abort_unless($request->user()->tenant_id === $line->tenant_id, 404);
+        $validated = $request->validate(['user_id' => 'required|integer|min:1']);
 
-        $user = \App\Models\User::findOrFail($validated['user_id']);
+        $user = User::where('tenant_id', $line->tenant_id)->findOrFail($validated['user_id']);
+        $destination = route('admin.lines.show', $line).'#operators';
 
         try {
-            app(\App\Services\Line\LineOperatorAssignment::class)->assign($line, $user);
+            $assignment->assign($line, $user);
         } catch (\DomainException $e) {
-            return redirect()->route('admin.lines.show', $line)->with('error', $e->getMessage());
+            return redirect()->to($destination)->with('error', $e->getMessage());
         }
 
-        return redirect()->route('admin.lines.show', $line)
-            ->with('success', __('Operator :name assigned successfully.', ['name' => $user->name]));
+        return redirect()->to($destination)
+            ->with('success', __('Assigned :name to this line.', ['name' => $user->name]));
     }
 
     /**
@@ -359,16 +368,18 @@ class LineManagementController extends Controller
     }
 
     /**
-     * Unassign an operator from the line
+     * Remove line responsibility.
      */
-    public function unassignOperator(Line $line, $userId)
+    public function unassignOperator(Request $request, Line $line, int $userId, LineOperatorAssignment $assignment)
     {
-        $user = \App\Models\User::findOrFail($userId);
+        $this->authorize('manageAssignments', $line);
+        abort_unless($request->user()->tenant_id === $line->tenant_id, 404);
+        $user = User::where('tenant_id', $line->tenant_id)->findOrFail($userId);
 
-        app(\App\Services\Line\LineOperatorAssignment::class)->unassign($line, $user);
+        $assignment->unassign($line, $user);
 
-        return redirect()->route('admin.lines.show', $line)
-            ->with('success', __('Operator :name unassigned successfully.', ['name' => $user->name]));
+        return redirect()->to(route('admin.lines.show', $line).'#operators')
+            ->with('success', __('Removed :name from this line.', ['name' => $user->name]));
     }
 
     /**

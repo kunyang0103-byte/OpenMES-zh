@@ -511,7 +511,7 @@ function initialsOf(name) {
         .toUpperCase();
 }
 
-function OperatorsCard({ line, availableOperators }) {
+function OperatorsCard({ line, availableOperators, canManage, canAuthorizeWorkstations }) {
     const form = useForm({ user_id: '' });
     const { confirm, dialog } = useConfirm();
 
@@ -530,9 +530,9 @@ function OperatorsCard({ line, availableOperators }) {
     };
 
     return (
-        <Card title={__('Assigned Operators')} count={line.users.length}>
+        <Card title={__('Assigned line personnel')} count={line.users.length}>
             {line.users.length === 0 ? (
-                <EmptyNote>{__('No operators assigned yet')}</EmptyNote>
+                <EmptyNote>{__('No personnel assigned to this line')}</EmptyNote>
             ) : (
                 <div>
                     {line.users.map((user, i) => (
@@ -552,22 +552,22 @@ function OperatorsCard({ line, availableOperators }) {
                                 <p className="truncate text-[13px] font-semibold text-om-ink">{user.name}</p>
                                 <p className="mt-px truncate font-mono text-[10px] text-om-faint">{user.username}</p>
                             </div>
-                            <RemoveButton
-                                label={__('Remove operator')}
+                            {canManage && <RemoveButton
+                                label={__('Remove line assignment')}
                                 onClick={() => unassign(user.id, user.name)}
                                 className="p-1"
-                            />
+                            />}
                         </div>
                     ))}
                 </div>
             )}
 
-            {availableOperators.length > 0 ? (
+            {canManage && availableOperators.length > 0 && (
                 <form onSubmit={submit} className="mt-3.5 flex items-end gap-2">
                     <Dropdown
                         className="min-w-0 flex-1"
-                        aria-label={__('Assign New Operator')}
-                        placeholder={__('Select an operator..')}
+                        aria-label={__('Select line personnel')}
+                        placeholder={__('Select line personnel')}
                         options={availableOperators.map((op) => ({
                             value: String(op.id),
                             label: `${op.name} · ${op.username}`,
@@ -584,12 +584,18 @@ function OperatorsCard({ line, availableOperators }) {
                         {__('Assign')}
                     </Button>
                 </form>
-            ) : (
+            )}
+            {canManage && availableOperators.length === 0 && (
                 <p className="mt-3.5 text-[12.5px] text-om-muted">
-                    {__('All available operators are already assigned to this line.')}
+                    {__('No eligible personnel to add.')}
                 </p>
             )}
             {form.errors.user_id && <p className="mt-1 text-[11px] text-om-blocked">{form.errors.user_id}</p>}
+            {canAuthorizeWorkstations && (
+                <Link href={`/operator/execution?area=setup&line=${line.id}`} className="mt-3 inline-block text-[12.5px] text-om-accent">
+                    {__('Manage workstation qualifications')}
+                </Link>
+            )}
             {dialog}
         </Card>
     );
@@ -920,6 +926,8 @@ export default function LineShow() {
         line,
         workOrders = [],
         availableOperators = [],
+        canManageLinePersonnel = false,
+        canAuthorizeWorkstations = false,
         lineStatuses = [],
         allProductTypes = [],
         assignedTypeIds = [],
@@ -959,7 +967,7 @@ export default function LineShow() {
                         tint="bg-om-running-bg text-om-running"
                     />
                     <Stat
-                        label={__('Assigned Operators')}
+                        label={__('Assigned line personnel')}
                         value={line.users_count}
                         icon="users"
                         tint="bg-om-accepted-bg text-om-accepted"
@@ -984,7 +992,8 @@ export default function LineShow() {
                             assignedTypeIds={assignedTypeIds}
                         />
                         <div id="operators" className="scroll-mt-4">
-                            <OperatorsCard line={line} availableOperators={availableOperators} />
+                            <OperatorsCard line={line} availableOperators={availableOperators} canManage={canManageLinePersonnel}
+                                canAuthorizeWorkstations={canAuthorizeWorkstations} />
                         </div>
                         <DefaultViewCard line={line} />
                         <CustomFieldsDisplay definitions={customFields} values={line.custom_fields ?? {}} />
