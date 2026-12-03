@@ -99,7 +99,7 @@ export default function Login({ pinEnabled = false, regEnabled = false, sharedSt
                         value={passwordForm.data.username}
                         onChange={(v) => passwordForm.setData('username', v)}
                         error={passwordForm.errors.username}
-                        autoComplete="username"
+                        autoComplete={sharedStationLogin ? 'off' : 'username'}
                         autoFocus
                         required
                     />
@@ -113,7 +113,7 @@ export default function Login({ pinEnabled = false, regEnabled = false, sharedSt
                         value={passwordForm.data.password}
                         onChange={(v) => passwordForm.setData('password', v)}
                         error={passwordForm.errors.password}
-                        autoComplete="current-password"
+                        autoComplete={sharedStationLogin ? 'new-password' : 'current-password'}
                         required
                     />
 
@@ -149,7 +149,7 @@ export default function Login({ pinEnabled = false, regEnabled = false, sharedSt
                         value={pinForm.data.username}
                         onChange={(v) => pinForm.setData('username', v)}
                         error={pinForm.errors.username}
-                        autoComplete="username"
+                        autoComplete={sharedStationLogin ? 'off' : 'username'}
                         required
                     />
 
