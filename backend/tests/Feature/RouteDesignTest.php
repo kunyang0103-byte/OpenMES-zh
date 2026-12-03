@@ -21,12 +21,15 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
 class RouteDesignTest extends TestCase
 {
     use RefreshDatabase;
+
+    private const TEST_PASSWORD = 'synthetic-test-password';
 
     private array $fixture;
 
@@ -39,7 +42,7 @@ class RouteDesignTest extends TestCase
         parent::setUp();
         $this->withoutVite();
         $this->seed(RolesAndPermissionsSeeder::class);
-        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->fixture = SerialExecutionFixture::install(self::TEST_PASSWORD);
 
         $product = ProductType::factory()->create(['is_active' => true]);
         $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id]);
@@ -48,6 +51,176 @@ class RouteDesignTest extends TestCase
             'lifecycle_status' => RevisionLifecycle::Released,
         ]);
         $this->url = '/operator/product-routes/'.$this->revision->id;
+    }
+
+    public static function controlledRetestModes(): array
+    {
+        return [
+            ['direct_retest', 20],
+            ['rework_retest', 80],
+        ];
+    }
+
+    #[DataProvider('controlledRetestModes')]
+    public function test_configured_ng_requires_signed_frozen_disposition_before_retesting(string $mode, int $target): void
+    {
+        [$unit, $plan] = $this->launchConfiguredInspection($mode);
+        $role = $this->fixture['users'];
+        $station = $this->fixture['stations'][1]->id;
+        $root = '/operator/execution/';
+        $open = ['sn' => $unit->serial_no, 'unit_id' => $unit->id, 'number' => 20, 'station_id' => $station];
+        $task = $this->openConfiguredTest($open);
+        $failed = $this->configuredTestReport($task, 'SYNTHETIC-NG', 'fail', 0.4);
+        $this->postJson('/api/v1/test-reports', $failed)->assertCreated();
+        $original = DB::table('execution_test_reports')->where('run_key', $failed['run_id'])->sole();
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+        $this->assertDatabaseHas('execution_tests', ['run_key' => $failed['run_id'], 'verdict' => 'fail', 'evidence_sha256' => $original->sha256]);
+        $this->assertSame(['mode' => $mode, 'target_step_id' => $target === 80 ? 'assembly' : 'inspection', 'target_step' => $target],
+            Execution::step($plan, 20)['quality_disposition']);
+
+        $this->postJson($root.'test-reports/tasks', $open)->assertUnprocessable();
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($task, 'UNAUTHORIZED-RETEST', 'pass', 1.1))
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+        $action = ['serial' => $unit->serial_no, 'number' => 20, 'report_id' => $original->id, 'reason' => '确认本轮测试未通过'];
+        $url = $root.'authorize-retest';
+        $this->postJson($url.'/signature', $action)->assertForbidden();
+        $this->asActor($role['quality'])->postJson($root.'rework', ['serial' => $unit->serial_no, 'number' => 20,
+            'test_step' => 20, 'reason' => '绕过锁定处置'])->assertUnprocessable();
+        $this->postJson($url, $action)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $challenge = $this->postJson($url.'/signature', $action)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
+        $signed = [...$action, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD];
+        $this->postJson($url, [...$signed, 'reason' => '不同的签字理由'])->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $this->post($url, $signed)->assertRedirect()->assertSessionHasNoErrors();
+        unset($this->defaultCookies[config('session.cookie')]);
+        $rework = DB::table('execution_reworks')->sole();
+        $this->assertSame($target, (int) $rework->target_step);
+        $this->assertSame($target === 80 ? 'open' : 'awaiting_retest', $rework->status);
+        $this->assertSame($original->id, $rework->failed_report_id);
+        $this->assertDatabaseHas('execution_signatures', ['id' => $rework->signature_id, 'subject_id' => $original->id,
+            'subject_type' => 'test_report', 'user_id' => $role['quality']->id, 'action' => 'authorize-retest']);
+        $this->assertDatabaseCount('execution_tests', 1);
+
+        $step = ['serial' => $unit->serial_no, 'station_id' => $station, 'checks' => []];
+        if ($mode === 'rework_retest') {
+            $this->asActor($role['tester'])->postJson($root.'test-reports/tasks', $open)->assertUnprocessable();
+            $this->asActor($role['operator'])->post($root.'claim', ['serial' => $unit->serial_no])->assertSessionHasNoErrors();
+            $this->post($root.'repair', ['serial' => $unit->serial_no, 'reason' => '定位并重新固定接头'])->assertSessionHasNoErrors();
+            $this->post($root.'finish', [...$step, 'number' => 80])->assertSessionHasNoErrors();
+        }
+
+        $this->travel(2)->seconds();
+        $retry = $this->openConfiguredTest($open);
+        $this->assertNotSame($task, $retry);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($retry, 'SYNTHETIC-RETEST-1', 'pass', 1.1))->assertCreated();
+        $this->assertSame('awaiting_retest', DB::table('execution_reworks')->sole()->status);
+        $this->asActor($role['operator'])->postJson($root.'finish', [...$step, 'number' => 5])->assertUnprocessable();
+        $this->asActor($role['tester'])->postJson('/api/v1/test-reports', $this->configuredTestReport($retry, 'SYNTHETIC-RETEST-2', 'pass', 1.2))->assertCreated();
+        $this->assertSame(SerialUnit::STATUS_IN_PRODUCTION, $unit->fresh()->status);
+        $this->assertSame('closed', DB::table('execution_reworks')->sole()->status);
+        $this->assertDatabaseCount('execution_tests', 3);
+        $this->assertDatabaseHas('execution_test_reports', ['id' => $original->id, 'sha256' => $original->sha256,
+            'original_base64' => $original->original_base64, 'status' => 'recorded']);
+        $this->asActor($role['operator'])->post($root.'finish', [...$step, 'number' => 20])->assertSessionHasNoErrors();
+        $this->post($root.'finish', [...$step, 'number' => 5])->assertSessionHasNoErrors();
+        $this->assertNull(Execution::nextStep(Execution::card($unit), $plan));
+    }
+
+    public function test_report_conflict_uses_independent_quality_review_instead_of_frozen_retest_rule(): void
+    {
+        [$unit] = $this->launchConfiguredInspection('direct_retest');
+        $root = '/operator/execution/';
+        $task = $this->openConfiguredTest(['sn' => $unit->serial_no, 'unit_id' => $unit->id, 'number' => 20,
+            'station_id' => $this->fixture['stations'][1]->id]);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($task, 'SYNTHETIC-CONFLICT', 'pass', 0.4))
+            ->assertAccepted()->assertJsonPath('status', 'review');
+        $report = DB::table('execution_test_reports')->sole();
+        $action = ['serial' => $unit->serial_no, 'number' => 20, 'report_id' => $report->id, 'reason' => '核查压力测点'];
+        $this->asActor($this->fixture['users']['quality']);
+        $this->postJson($root.'authorize-retest/signature', $action)->assertUnprocessable();
+        $manual = ['serial' => $unit->serial_no, 'number' => 20, 'test_step' => 20, 'reason' => '质量复核后安排复测'];
+        $this->postJson($root.'rework', $manual)->assertUnprocessable();
+        $this->post($root.'test-reports/'.$report->id.'/review', ['reason' => '已核对原件，压力低于下限'])->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_tests', ['run_key' => $report->run_key, 'verdict' => 'fail']);
+        $this->postJson($root.'authorize-retest/signature', $action)->assertUnprocessable();
+        $this->post($root.'rework', $manual)->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_reworks', ['status' => 'open', 'disposition_mode' => null]);
+        $this->assertDatabaseCount('execution_signatures', 0);
+    }
+
+    private function launchConfiguredInspection(string $mode): array
+    {
+        $this->travelTo(now()->startOfSecond());
+        $role = $this->fixture['users'];
+        [$label, $production] = $this->fixture['stations'];
+        $this->asActor($role['engineer']);
+        $design = $this->design();
+        $this->post('/operator/standard-actions', ['code' => 'SYNTHETIC-TEST', 'name' => '压力检验', 'kind' => 'device_test'])->assertSessionHasNoErrors();
+        $test = DB::table('execution_action_versions')->latest('id')->value('id');
+        $this->post('/operator/standard-actions', ['code' => 'SYNTHETIC-EXIT', 'name' => '完工', 'kind' => 'finish_step'])->assertSessionHasNoErrors();
+        $finish = DB::table('execution_action_versions')->latest('id')->value('id');
+        $design['steps'][1]['number'] = 80;
+        $design['steps'][] = ['id' => 'inspection', 'name' => '压力检验', 'number' => 20, 'responsible' => '检验岗',
+            'station_id' => $production->id, 'actions' => [['id' => 'pressure_test', 'action_version_id' => $test,
+                'test_report' => ['mode' => 'device', 'min_reports' => 2, 'measurements' => [['id' => '压力', 'unit' => 'MPa', 'min' => 1]]]]],
+            'quality_disposition' => ['mode' => $mode, ...($mode === 'rework_retest' ? ['target_step_id' => 'assembly'] : [])]];
+        $design['steps'][] = ['id' => 'downstream', 'name' => '后续工序', 'number' => 5, 'responsible' => '成品岗', 'station_id' => $production->id,
+            'actions' => [['id' => 'downstream_finish', 'action_version_id' => $finish]]];
+        $design['graph'] = ['version' => 1, 'edges' => [
+            ['from' => 'label', 'to' => 'assembly'], ['from' => 'assembly', 'to' => 'inspection'], ['from' => 'inspection', 'to' => 'downstream'],
+        ]];
+        $this->save($design);
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
+        $this->asActor($role['quality'])->post($this->url.'/approve', $approval)->assertSessionHasNoErrors();
+        $this->asActor($role['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasNoErrors();
+        $this->openOrder('CONFIGURED-INSPECTION');
+        $order = WorkOrder::where('order_no', 'CONFIGURED-INSPECTION')->sole();
+        $plan = Execution::plan($order->execution_release_id);
+
+        foreach ([$label, $production] as $station) {
+            foreach ([$role['operator'], $role['tester'], $role['quality']] as $person) {
+                DB::table('execution_qualifications')->insert(['user_id' => $person->id, 'workstation_id' => $station->id,
+                    'assigned_by' => $role['supervisor']->id, 'approved_by' => $role['engineer']->id, 'valid_until' => today()->addMonth()]);
+            }
+        }
+        $material = $this->fixture['material'];
+        $material->update(['stock_quantity' => 2]);
+        $lot = MaterialLot::factory()->create(['material_id' => $material->id, 'warehouse_id' => $this->fixture['line']->warehouse_id,
+            'quantity_received' => 2, 'unit_of_measure' => $material->unit_of_measure, 'extra_data' => ['revision' => 'A']]);
+        WarehouseStock::factory()->create(['warehouse_id' => $lot->warehouse_id, 'material_id' => $material->id, 'material_lot_id' => $lot->id,
+            'quantity' => 2, 'unit_of_measure' => $lot->unit_of_measure]);
+        $root = '/operator/execution/';
+        $transfer = ['order_id' => $order->id, 'lot' => $lot->lot_number, 'quantity' => 2];
+        $this->asActor($role['receiving'])->post($root.'dispatch-material', [...$transfer, 'reference' => 'SYNTHETIC-INSPECTION-ISSUE'])
+            ->assertSessionHasNoErrors();
+        $this->asActor($role['operator'])->post($root.'sign-material', [...$transfer, 'transfer_id' => DB::table('execution_transfers')->value('id')])
+            ->assertSessionHasNoErrors();
+        $sn = 'CONFIGURED-TEST-SN';
+        $this->post($root.'launch', ['order_id' => $order->id, 'station_id' => $label->id, 'sn' => $sn, 'request_key' => (string) Str::uuid()])
+            ->assertSessionHasNoErrors();
+        $unit = SerialUnit::findByIdentifier($sn);
+        $this->post($root.'unit-label/'.$unit->id.'/confirm', ['scan' => $sn, 'station_id' => $label->id])->assertSessionHasNoErrors();
+        $this->post($root.'finish', ['serial' => $sn, 'station_id' => $label->id, 'number' => 1, 'checks' => []])->assertSessionHasNoErrors();
+        $assembly = ['serial' => $sn, 'station_id' => $production->id, 'number' => 80];
+        $this->post($root.'bind', [...$assembly, 'lot' => $lot->lot_number, 'quantity' => 2])->assertSessionHasNoErrors();
+        $this->post($root.'finish', [...$assembly, 'checks' => []])->assertSessionHasNoErrors();
+
+        return [$unit, $plan];
+    }
+
+    private function openConfiguredTest(array $data): string
+    {
+        $this->asActor($this->fixture['users']['tester'])->post('/operator/execution/test-reports/tasks', $data)
+            ->assertRedirect()->assertSessionHasNoErrors();
+
+        return DB::table('execution_test_tasks')->where('step_no', $data['number'])->orderByDesc('cycle')->value('id');
+    }
+
+    private function configuredTestReport(string $task, string $run, string $verdict, float $value): array
+    {
+        return ['task_id' => $task, 'run_id' => $run, 'station' => $this->fixture['stations'][1]->code,
+            'verdict' => $verdict, 'ended_at' => now()->toIso8601String(),
+            'steps' => [['id' => 'pressure', 'measurements' => [['name' => '压力', 'unit' => 'MPa', 'value' => $value]]]]];
     }
 
     public function test_engineer_can_publish_a_second_products_trial_route_without_erp_and_reuse_approved_content(): void
