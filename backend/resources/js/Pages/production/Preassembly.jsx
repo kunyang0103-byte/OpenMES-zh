@@ -46,7 +46,8 @@ function Allocation({ order, demand, batch, from }) {
     return (
         <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => {
             e.preventDefault();
-            form.transform((data) => ({ ...data, request_id: request })).post(`${root}/allocations`, {
+            form.transform((data) => ({ ...data, request_id: request }));
+            form.post(`${root}/allocations`, {
                 preserveScroll: true, onSuccess: () => { form.reset('quantity', 'reason'); setRequest(randomId()); },
             });
         }}>
