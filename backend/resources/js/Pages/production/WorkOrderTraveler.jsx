@@ -9,6 +9,7 @@ import QualitySignatureDialog from '../../components/QualitySignatureDialog';
 import UnitQualityActions from './UnitQualityActions';
 import UnitLabelPanel, { PrepareUnitLabel } from './UnitLabelPanel';
 import TestReportPanel from './testing/TestReportPanel';
+import ProductionTimeControls from './ProductionTimeControls';
 import Action, { choice, option, reason } from '../operator/execution/ActionForm';
 
 const classes = {
@@ -72,7 +73,11 @@ function Submit({
         const data = {
             ...form.data,
             ...fixed,
-            serial: action === 'launch' ? undefined : (d.scanned_unit ?? (unit?.serial_no || unit?.psn)),
+            serial: action === 'launch'
+                ? undefined
+                : action === 'start' && fixed?.time_mode === 'scan'
+                  ? d.scanned_unit?.trim()
+                  : d.scanned_unit?.trim() || unit?.serial_no || unit?.psn,
             traveler_tab: tab,
             return_traveler: 1,
             traveler_node: node,
@@ -358,6 +363,7 @@ function Detail({ step, feeder, node }) {
     const assignment = p.stationAssignments?.[step.number];
     const mapped = Array.isArray(step.stations);
     const station = mapped ? assignment?.actual : step.station;
+    const timing = p.productionTime?.step === step.number ? p.productionTime : null;
     const common = {
         node,
         fixed: { number: step.number, station_id: station },
@@ -430,7 +436,12 @@ function Detail({ step, feeder, node }) {
     const signersReady = (meta.signers || []).every((s) =>
         relevant.some((t) => t.kind === 'signer' && t.task_key === s.key),
     );
-    const pendingFinish = acting ? p.progress.blockers : [];
+    const clockBlocker = {
+        paused: '请先恢复作业计时。',
+        handoff: '待下一班扫码接续。',
+        awaiting_scan: '请先由本班扫码接续。',
+    }[timing?.state];
+    const pendingFinish = acting ? [...p.progress.blockers, ...(clockBlocker ? [clockBlocker] : [])] : [];
     const parts = acting ? p.progress.materials : [];
     const materialShortages = acting ? p.progress.material_shortages ?? [] : [];
     const missingParts = parts.filter((part) => part.installed < part.required);
@@ -607,13 +618,19 @@ function Detail({ step, feeder, node }) {
                     <Submit {...common} action="return-station" title="退回待领" cautious inputs={[{ key: 'reason', label: '退回原因', max: 1500 }]} />
                 )
             )}
+            {unit && canOperate && station && (acting || timing) && permit(station, step.critical) && (
+                <ProductionTimeControls
+                    key={unit.serial_unit_id + '-' + step.number}
+                    unit={unit}
+                    step={step}
+                    node={node}
+                    stationId={station}
+                    timing={timing}
+                    enabled={acting && feedersReady && (timing || !materialShortages.length) && (!fqcLast || Boolean(unit.fqc_at))}
+                />
+            )}
             {acting && feedersReady && canOperate && permit(station, step.critical) && !fqcLast && (
                 <>
-                    {step.timed && !pass?.started_at && !materialShortages.length && (
-                        <Submit {...common} action="start" title="登记工位开工"
-                            fixed={mapped ? { ...common.fixed, unit_id: unit.serial_unit_id, time_mode: 'scan' } : common.fixed}
-                            inputs={mapped ? [{ key: 'scanned_unit', label: '扫描本台整机条码' }] : []} />
-                    )}
                     {missingParts.length > 0 && !materialShortages.length && (
                         <Submit
                             node={node}
@@ -669,6 +686,8 @@ function Detail({ step, feeder, node }) {
                             {...common}
                             action="finish"
                             title="确认本工序完工"
+                            fixed={{ ...common.fixed, unit_id: unit.serial_unit_id }}
+                            inputs={[{ key: 'scanned_unit', label: '复扫整机码（可选）', optional: true }]}
                             checks={checkList}
                             records={meta.fields || []}
                             feeders={meta.feeders || []}
@@ -700,6 +719,7 @@ function Detail({ step, feeder, node }) {
                     )}
                     {unit.fqc_at &&
                         !stock &&
+                        !clockBlocker &&
                         p.package?.state === 'sealed' &&
                         canOperate &&
                         permit(station, step.critical) && (
@@ -885,6 +905,12 @@ export default function WorkOrderTraveler() {
                     'unit_label_reprint_authorized',
                     'station_claimed',
                     'station_returned',
+                    'production_time_join',
+                    'production_time_leave',
+                    'production_time_paused',
+                    'production_time_resume',
+                    'production_time_handoff',
+                    'production_time_takeover',
                 ].includes(h.parameters?.event),
             )
             .map((h) => [
@@ -905,6 +931,12 @@ export default function WorkOrderTraveler() {
                     unit_label_reprint_authorized: '原 SN 补打登记',
                     station_claimed: '工位认领',
                     station_returned: '退回待领',
+                    production_time_join: '加入作业',
+                    production_time_leave: '结束个人参与',
+                    production_time_paused: '暂停工位作业',
+                    production_time_resume: '恢复工位作业',
+                    production_time_handoff: '交接下一班',
+                    production_time_takeover: '扫码接续作业',
                 }[h.parameters.event],
                 h.operator?.name,
                 [
@@ -920,6 +952,7 @@ export default function WorkOrderTraveler() {
                     h.parameters?.document,
                     h.parameters?.hold && '冻结记录 #' + h.parameters.hold,
                     h.parameters?.signature_id && '已本人核验',
+                    h.parameters?.note,
                 ]
                     .filter(Boolean)
                     .join(' · '),
@@ -941,6 +974,11 @@ export default function WorkOrderTraveler() {
                     <span>{order.order_no}</span>
                 )}
                 <span> / 工艺流转卡</span>
+                {unit && p.canOperate && (
+                    <Link href={'/operator/production-time/corrections?serial=' + encodeURIComponent(unit.serial_no || unit.psn)}>
+                        工时补正
+                    </Link>
+                )}
             </nav>
             <header className="tr-title">
                 <div>

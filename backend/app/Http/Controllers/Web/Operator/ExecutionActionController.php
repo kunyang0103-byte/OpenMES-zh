@@ -81,7 +81,7 @@ class ExecutionActionController extends Controller
             'return-station' => [...$unit, ...$station, 'reason' => $reason],
             'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
             'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
-            'finish' => [...$unit, ...$station, ...$checks,...$entries,
+            'finish' => [...$unit, ...$station, ...$checks, ...$entries, 'unit_id' => 'sometimes|integer|min:1',
                 'stock_feeders' => 'sometimes|array|max:16', 'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
             'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty],
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
@@ -185,7 +185,10 @@ class ExecutionActionController extends Controller
                     case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit,(int)$d['number'],$d['verdict'],$actor); break;
                     case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit,(int)$d['number'],$d['kind'],$d['key'],(int)$d['station_id'],$d['reference']??null,$d['notes']??null,$actor);
                         break;
-                    case 'finish': $production->finish($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $actor,$d['feeders']??[], $d['records']??[], stockScans: $d['stock_feeders'] ?? []);
+                    case 'finish':
+                        Execution::require(! isset($d['unit_id']) || (int) $d['unit_id'] === $unit->id, '扫描的整机编号与当前流转卡不符。');
+                        $production->finish($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $actor,
+                            $d['feeders'] ?? [], $d['records'] ?? [], stockScans: $d['stock_feeders'] ?? []);
                         break;
                     case 'bind': Execution::card($unit);
                         $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'],

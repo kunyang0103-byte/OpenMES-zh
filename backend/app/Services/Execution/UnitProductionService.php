@@ -144,18 +144,16 @@ class UnitProductionService
             [$card, $plan, $step] = $this->station($unit, $number, $station, $actor, true, true);
             app(RouteRequirements::class)->assertFeedersReady($card, $step);
             $mapped = isset($step['stations']);
-            Execution::require($mapped || $step['timed'] || class_exists(ProductionTimeService::class), '该工序只需扫码完工。');
             $assignments = app(StationAssignments::class);
-            $actual = $mapped ? $assignments->actual($card, $step) : null;
-            Execution::require(! $mapped || $mode === 'scan' || $actual === $station, '请扫描本台整机条码登记工位开工。');
-            if ($actual === null) {
+            Execution::require(! $mapped || $mode === 'scan' || $assignments->actual($card, $step) === $station, '请扫描本台整机条码登记工位开工。');
+            $priorStart = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])
+                ->whereNotNull('started_at')->exists();
+            if (! $priorStart) {
                 $this->assertMaterialReady($unit, $plan, $step);
             }
             $assignments->claim($unit, $card, $step, $station, $actor);
             $pass = $this->passRecord($card, $number, $actor);
-            if (class_exists(ProductionTimeService::class)) {
-                app(ProductionTimeService::class)->start($unit, $card, $pass, $station, $actor, $mode);
-            }
+            app(ProductionTimeService::class)->start($unit, $card, $pass, $station, $actor, $mode);
         }, 3);
     }
 
@@ -174,9 +172,7 @@ class UnitProductionService
             $assignments->returnUnused($unit, $card, $step, $station, $actor, $reason);
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])->first();
             if ($pass) {
-                if (class_exists(ProductionTimeService::class)) {
-                    app(ProductionTimeService::class)->returnUnused($pass, $actor);
-                }
+                app(ProductionTimeService::class)->returnUnused($pass, $actor);
                 DB::table('execution_passes')->where('id', $pass->id)->update(['started_at' => null, 'started_by' => null]);
             }
         }, 3);
@@ -227,9 +223,7 @@ class UnitProductionService
         }
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();
-        if (class_exists(ProductionTimeService::class)) {
-            app(ProductionTimeService::class)->finish($unit, $card, $pass, $station, $actor, $finishedAt);
-        }
+        app(ProductionTimeService::class)->finish($unit, $card, $pass, $station, $actor, $finishedAt);
         DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => $finishedAt, 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record'=>Execution::json($record)]);
         app(StationAssignments::class)->finish($card, $step, $finishedAt);
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();

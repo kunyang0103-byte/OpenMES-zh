@@ -8,15 +8,7 @@ const states = {
     awaiting_scan: '等待本班扫码接续',
 };
 
-export default function ProductionTimeControls({
-    unit,
-    step,
-    node,
-    stationId,
-    timing,
-    enabled,
-    scanRequired = false,
-}) {
+export default function ProductionTimeControls({ unit, step, node, stationId, timing, enabled }) {
     const serial = unit?.serial_no || unit?.psn;
     const current = timing?.step === step.number ? timing : null;
     const [scanOpen, setScanOpen] = useState(false);
@@ -77,16 +69,14 @@ export default function ProductionTimeControls({
             {current?.handoff_note && <p>交接说明 · {current.handoff_note}</p>}
             {canStart && !awaitingScan && (
                 <>
-                    {!scanRequired && (
-                        <button
-                            type="button"
-                            className="tr-button tr-primary"
-                            disabled={start.processing}
-                            onClick={() => startAtStation('manual')}
-                        >
-                            {startLabel}
-                        </button>
-                    )}
+                    <button
+                        type="button"
+                        className="tr-button"
+                        disabled={start.processing}
+                        onClick={() => startAtStation('manual')}
+                    >
+                        {startLabel}
+                    </button>
                     <button
                         type="button"
                         className="tr-button tr-secondary"

@@ -10,15 +10,18 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitWorklist;
+use Carbon\Carbon;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use Inertia\Testing\AssertableInertia as Assert;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -149,6 +152,55 @@ class ExecutionStationAssignmentsTest extends TestCase
             ->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($unit)->id, 'cycle' => 2,
             'workstation_id' => $this->right->id]);
+    }
+
+    public function test_scanned_claim_and_handoff_write_clock_events_through_the_live_routes(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-03 23:30:00'));
+        $actor = $this->fixture['users']['operator'];
+        $nextOperator = $this->fixture['users']['tester'];
+        $nextOperator->givePermissionTo(Execution::OPERATE);
+        $this->permit($actor, $this->left);
+        $this->permit($nextOperator, $this->left);
+        $unit = $this->unit('p1-time-live');
+        $card = Execution::card($unit);
+        $payload = ['number' => 1, 'station_id' => $this->left->id, 'serial' => $unit->psn, 'unit_id' => $unit->id];
+        $href = '/operator/work-order/'.$unit->work_order_id.'/traveler?unit='.$unit->id;
+        $this->actingAs($actor)->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])->assertSessionHasNoErrors();
+        $this->actingAs($actor)->get($href)->assertInertia(fn (Assert $page) => $page->component('production/WorkOrderTraveler')
+            ->where('productionTime.state', 'active')->where('productionTime.participant_count', 1));
+
+        $this->travel(10)->minutes();
+        $this->actingAs($nextOperator)->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])->assertSessionHasNoErrors();
+        $this->travel(10)->minutes();
+        $clock = app(ProductionTimeService::class)->status($card, 1, $actor);
+        $this->assertSame(2, $clock['participant_count']);
+        $this->actingAs($actor)->post('/operator/production-time/stop', [
+            'run_id' => $clock['id'], 'revision' => $clock['revision'], 'serial' => $unit->psn, 'action' => 'paused',
+        ])->assertSessionHasNoErrors();
+        $this->actingAs($actor)->get($href)->assertInertia(fn (Assert $page) => $page->where('productionTime.state', 'paused')->etc());
+
+        $this->travelTo(Carbon::parse('2026-12-04 00:10:00'));
+        $this->actingAs($actor)->post('/operator/execution/start', [...$payload, 'time_mode' => 'manual'])->assertSessionHasNoErrors();
+        $this->travel(10)->minutes();
+        $clock = app(ProductionTimeService::class)->status($card, 1, $actor);
+        $this->actingAs($actor)->post('/operator/production-time/stop', [
+            'run_id' => $clock['id'], 'revision' => $clock['revision'], 'serial' => $unit->psn, 'action' => 'handoff', 'note' => '等待下一班确认。',
+        ])->assertSessionHasNoErrors();
+
+        $this->travelTo(Carbon::parse('2026-12-04 06:10:00'));
+        $this->actingAs($nextOperator)->get($href)->assertInertia(fn (Assert $page) => $page
+            ->where('productionTime.state', 'awaiting_scan')->where('productionTime.handoff_note', '等待下一班确认。')->etc());
+        $this->postJson('/operator/execution/start', [...$payload, 'time_mode' => 'manual'])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->post('/operator/execution/start', [...$payload, 'time_mode' => 'scan'])->assertSessionHasNoErrors();
+        $this->travel(10)->minutes();
+        $this->post('/operator/execution/finish', [...$payload, 'checks' => []])->assertSessionHasNoErrors();
+        $this->post('/operator/execution/finish', [...$payload, 'checks' => []])->assertSessionHasNoErrors();
+        $this->assertDatabaseCount('execution_station_claims', 1);
+        $this->assertDatabaseCount('execution_time_runs', 1);
+        $this->assertDatabaseCount('execution_time_segments', 7);
+        $this->get('/operator/production-time?line='.$this->left->line_id.'&date=2026-12-04')->assertInertia(fn (Assert $page) => $page
+            ->where('report.shifts.0.completed_units', 1)->where('report.shifts.0.equipment.0.seconds', 600)->etc());
     }
 
     private function permit(User $user, Workstation $station): void

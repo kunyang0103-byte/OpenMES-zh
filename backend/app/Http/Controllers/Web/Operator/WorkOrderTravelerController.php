@@ -173,7 +173,7 @@ class WorkOrderTravelerController extends Controller
             'testReports' => $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
             'stationAssignments' => $stationAssignments, 'stationOptions' => $stations, 'stationReturn' => $stationReturn,
-            'productionTime' => $card && $current && class_exists(ProductionTimeService::class)
+            'productionTime' => $card && $current
                 ? app(ProductionTimeService::class)->status($card, $current['number'], $actor) : null,
             'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
             'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
