@@ -25,7 +25,8 @@ export function PrepareUnitLabel({ order, station, node }) {
             order_id: order,
             return_traveler: 1,
             traveler_node: node,
-        })).post('/operator/execution/launch', {
+        }));
+        form.post('/operator/execution/launch', {
             preserveScroll: true,
             onSuccess: () => {
                 setKey(requestKey());
