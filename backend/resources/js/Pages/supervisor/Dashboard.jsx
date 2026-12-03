@@ -1,5 +1,5 @@
 // Geist White restyle: light-only v1 — om-* tokens + @openmes/ui (props shape, line switch and stats untouched).
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { useMemo } from 'react';
 import { Dropdown, StatusPill } from '@openmes/ui';
 import { DataTable } from '@openmes/ui/table';
@@ -16,7 +16,7 @@ const ISSUE_PILL_STATUS = {
 };
 
 export default function SupervisorDashboard() {
-    const { lines = [], selectedLineId, stats = {}, throughput = {}, issueStats = {}, recentIssues = [], operatorRates = [] } = usePage().props;
+    const { lines = [], selectedLineId, stats = {}, throughput = {}, issueStats = {}, recentIssues = [], operatorRates = [], operatorCanManageShiftSupport } = usePage().props;
 
     const changeLine = (id) => router.get('/supervisor/dashboard', id ? { line_id: id } : {}, { preserveState: false });
 
@@ -98,6 +98,7 @@ export default function SupervisorDashboard() {
             <div className="max-w-7xl mx-auto space-y-6">
                 <div className="flex items-center justify-between">
                     <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-om-ink">{__('Supervisor Dashboard')}</h1>
+                    {operatorCanManageShiftSupport && <Link href="/operator/shift-support" className="ml-auto mr-4 text-sm text-om-accent">跨线支援</Link>}
                     <Dropdown
                         options={lines.map((l) => ({ value: String(l.id), label: l.name }))}
                         value={selectedLineId == null ? '' : String(selectedLineId)}

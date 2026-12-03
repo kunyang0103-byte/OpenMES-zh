@@ -19,7 +19,7 @@ import { __ } from '../../lib/i18n';
  *
  * Geist White restyle: light-only v1 — @openmes/ui fields/buttons, om-* tokens.
  */
-export default function Login({ pinEnabled = false, regEnabled = false, hooks = {} }) {
+export default function Login({ pinEnabled = false, regEnabled = false, sharedStationLogin = false, hooks = {} }) {
     const [tab, setTab] = useState('password');
 
     const passwordForm = useForm({
@@ -35,12 +35,12 @@ export default function Login({ pinEnabled = false, regEnabled = false, hooks = 
 
     const submitPassword = (e) => {
         e.preventDefault();
-        passwordForm.post('/login');
+        passwordForm.post('/login', { onFinish: () => passwordForm.reset('password') });
     };
 
     const submitPin = (e) => {
         e.preventDefault();
-        pinForm.post('/login/pin');
+        pinForm.post('/login/pin', { onFinish: () => pinForm.reset('pin') });
     };
 
     const switchTab = (t) => {
@@ -117,14 +117,14 @@ export default function Login({ pinEnabled = false, regEnabled = false, hooks = 
                         required
                     />
 
-                    <div className="mb-6 flex items-center">
+                    {!sharedStationLogin && <div className="mb-6 flex items-center">
                         <Checkbox
                             id="remember"
                             checked={passwordForm.data.remember}
                             onChange={(v) => passwordForm.setData('remember', v)}
                             label={__('Remember me')}
                         />
-                    </div>
+                    </div>}
 
                     <Button
                         type="submit"

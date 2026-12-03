@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Auth\AuthService;
+use App\Services\Execution\OperatorHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -36,6 +37,7 @@ class AuthController extends Controller
         return Inertia::render('auth/Login', [
             'pinEnabled' => $pinEnabled,
             'regEnabled' => $regEnabled,
+            'sharedStationLogin' => app(OperatorHandoff::class)->pending(request()),
             // What a module adds around the form: above it and below it. No
             // context, because nobody is signed in yet. `{}` when none.
             'hooks' => app(\App\Extension\HookRegistry::class)->renderMany([
@@ -54,12 +56,13 @@ class AuthController extends Controller
             'username' => 'required|string',
             'password' => 'required|string',
         ]);
+        $remember = ! app(OperatorHandoff::class)->pending($request) && $request->filled('remember');
 
         // Attempt authentication
         if (! Auth::attempt([
             'username' => $request->input('username'),
             'password' => $request->input('password'),
-        ], $request->filled('remember'))) {
+        ], $remember)) {
             throw ValidationException::withMessages([
                 'username' => [__('The provided credentials are incorrect.')],
             ]);
@@ -72,7 +75,7 @@ class AuthController extends Controller
         if ($user->two_factor_enabled) {
             Auth::logout();
             $request->session()->put('2fa_user_id', $user->id);
-            $request->session()->put('2fa_remember', $request->filled('remember'));
+            $request->session()->put('2fa_remember', $remember);
 
             return redirect()->route('two-factor.challenge');
         }
@@ -167,7 +170,7 @@ class AuthController extends Controller
                 $request->input('new_password')
             );
 
-            return redirect()->route('operator.select-line')
+            return redirect()->route(app(OperatorHandoff::class)->pending($request) ? 'operator.handoff.resume' : 'operator.select-line')
                 ->with('success', __('Password changed successfully.'));
         } catch (ValidationException $e) {
             return back()
@@ -205,6 +208,10 @@ class AuthController extends Controller
 
         if ($user->hasRole('Admin') && OnboardingController::shouldShowWizard()) {
             return redirect()->route('onboarding.index');
+        }
+
+        if (app(OperatorHandoff::class)->pending(request()) && $user->hasAnyRole(['Operator', 'Supervisor', 'Admin'])) {
+            return redirect()->route('operator.handoff.resume');
         }
 
         return redirect()->intended($this->dashboardUrl($user));

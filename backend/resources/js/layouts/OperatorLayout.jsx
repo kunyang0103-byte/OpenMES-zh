@@ -10,6 +10,7 @@ import { Hook } from '../lib/hooks';
 import { __ } from '../lib/i18n';
 import { useOperatorHeartbeat } from '../lib/operatorHeartbeat';
 import { currentOperatorTab, operatorHref } from '../lib/operatorNavigation';
+import OperatorHandoffControls, { TakeOverWork, ShiftSupportNotice } from '../components/operator/OperatorHandoffControls';
 
 /**
  * Full-screen tablet chrome for operator screens (design ref: OpenMES
@@ -130,6 +131,9 @@ export default function OperatorLayout({ children, flush = false }) {
                     </div>
 
                     <ThemeSwitch />
+                    {props.operatorCanManageShiftSupport && !path.startsWith('/operator/shift-support') && (
+                        <Link href="/operator/shift-support" className="text-xs text-om-accent">跨线支援</Link>
+                    )}
 
                     <div className="flex items-center gap-[9px]">
                         <span className="w-[30px] h-[30px] rounded-full bg-om-ink text-om-on-ink flex items-center justify-center text-[11px] font-semibold shrink-0">
@@ -155,11 +159,14 @@ export default function OperatorLayout({ children, flush = false }) {
                                 </Tooltip>
                             </form>
                         )}
+                        {operatorCanLogout && <OperatorHandoffControls />}
                     </div>
                 </div>
             </header>
 
             <ShiftStrip summary={shiftSummary} />
+            <ShiftSupportNotice expiry={props.operatorShiftSupportExpiry} timezone={props.timezone} />
+            {props.handoffTakeover && <TakeOverWork />}
 
             {flush ? (
                 <main className="flex-1 min-h-0 flex flex-col">

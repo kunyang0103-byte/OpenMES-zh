@@ -11,8 +11,10 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\Testing\TestReportService;
@@ -31,8 +33,15 @@ class WorkOrderTravelerController extends Controller
     public function show(Request $request, WorkOrder $workOrder): Response
     {
         $actor = $request->user();
-        $order = Execution::order($workOrder->id, $actor, false);
-        $this->authorize('view', $order);
+        $support = app(ShiftSupport::class);
+        $isOperatorPage = $request->routeIs('operator.*');
+        $order = Execution::order($workOrder->id, $actor, false, shiftSupport: $isOperatorPage);
+        $borrowed = $isOperatorPage && ! $support->permanent($actor, (int) $order->line_id);
+        if ($borrowed) {
+            abort_unless($actor->checkPermissionTo('view work orders'), 403);
+        } else {
+            $this->authorize('view', $order);
+        }
         abort_unless($order->execution_release_id, 404);
         $desk = app(\App\Services\Execution\UnitWorklist::class)->forOrder($order, $actor);
         $selectedStation = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
@@ -146,6 +155,10 @@ class WorkOrderTravelerController extends Controller
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';
         $isPreassemblyBranch = PreassemblyInventory::isBranchOrder($order->id);
         $hasPreassembly = $isPreassemblyBranch || collect($plan['steps'])->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']));
+        $handoff = app(OperatorHandoff::class);
+        $pending = $handoff->context($request);
+        $actualStation = $card && $current ? app(StationAssignments::class)->actual($card, $current) : null;
+        $handoffStation = $isOperatorPage ? $handoff->station($actor, $request->integer('workstation') ?: $selectedStation ?: $actualStation ?: 0) : null;
 
         $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
         $destinations = $card && $package['state'] === 'sealed' && ! $stock
@@ -153,10 +166,14 @@ class WorkOrderTravelerController extends Controller
                 ->filter(fn ($location) => $location->warehouse?->is_active && $location->warehouse->acceptsProducts()) : collect();
 
         return Inertia::render('production/WorkOrderTraveler', [
+            'handoffStation' => $handoffStation?->only('id', 'name'),
+            'handoffTakeover' => $pending && $card && $pending['unit_id'] === (int) $card->serial_unit_id
+                && $current && $pending['step'] === $current['number'] && $pending['station_id'] === $actualStation,
+            'shiftSupportOnly' => $borrowed,
             'destination' => $destinations->count() === 1 ? $destinations->first()->code : null,
             'desk' => $desk, 'firstTask' => $firstTask,
-            'canQuality' => Execution::can($actor, Execution::QUALITY),
-            'canReceive' => Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
+            'canQuality' => ! $borrowed && Execution::can($actor, Execution::QUALITY),
+            'canReceive' => ! $borrowed && Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
             'shipment' => $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
                 ->where('d.card_id', $card->id)->first(['s.shipment_no', 's.erp_reference', 's.status']) : null,
             'availableMaterials' => app(\App\Services\Execution\MaterialReadiness::class)->forPlan($plan, $actor),
@@ -176,9 +193,9 @@ class WorkOrderTravelerController extends Controller
             'productionTime' => $card && $current
                 ? app(ProductionTimeService::class)->status($card, $current['number'], $actor) : null,
             'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
-            'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
+            'canSimulateTest' => ! $borrowed && $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
             'canInspect' => $actor->can('viewAny', \App\Models\Inspection::class),
-            'canOperate' => Execution::can($actor, Execution::OPERATE), 'canSignFinal' => Execution::can($actor, Execution::FINAL),
+            'canOperate' => Execution::can($actor, Execution::OPERATE), 'canSignFinal' => ! $borrowed && Execution::can($actor, Execution::FINAL),
             'canTestEvidence' => Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL),
             'stationPermits' => $permits->values(),
         ]);
@@ -186,8 +203,8 @@ class WorkOrderTravelerController extends Controller
 
     public function reference(Request $request, WorkOrder $workOrder)
     {
-        $order = Execution::order($workOrder->id, $request->user(), false);
-        $this->authorize('view', $order);
+        $order = app(OperatorHandoff::class)->order($request->user(), $workOrder->id);
+        abort_unless($order, 404);
         $disk = Storage::disk('local');
         abort_unless($disk->exists($this->referencePath($order)), 404);
 

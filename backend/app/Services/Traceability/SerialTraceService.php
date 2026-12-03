@@ -514,11 +514,11 @@ class SerialTraceService
      *
      * @throws BindingException
      */
-    public function bindComponent(SerialUnit $unit, string $identifier, User $operator, array $context = []): SerialUnitComponent
+    public function bindComponent(SerialUnit $unit, string $identifier, User $operator, array $context = [], bool $shiftSupport = false): SerialUnitComponent
     {
         $identifier = app(UnitSerialisation::class)->normalize($identifier) ?? '';
 
-        return DB::transaction(function () use ($unit, $identifier, $operator, $context) {
+        return DB::transaction(function () use ($unit, $identifier, $operator, $context, $shiftSupport) {
             if (in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)) {
                 throw new BindingException(__('Unit :sn is :status and can no longer be bound.', ['sn' => $unit->display_id, 'status' => $unit->status_label]));
             }
@@ -528,7 +528,7 @@ class SerialTraceService
 
             $controlled = (bool) $unit->workOrder?->execution_release_id;
             if ($controlled) {
-                \App\Services\Execution\Execution::order($unit->work_order_id, $operator);
+                \App\Services\Execution\Execution::order($unit->work_order_id, $operator, shiftSupport: $shiftSupport);
                 $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
             }
             $installed = $unit->components()->installed()->where('identifier', $identifier);
@@ -557,7 +557,7 @@ class SerialTraceService
                 $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
                     ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
                 \App\Services\Execution\Execution::require(! $existing || (float)$existing->quantity === (float)($context['quantity'] ?? 1), '同一部件重复扫码时数量不一致。');
-                app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing);
+                app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
                 if ($existing) {
                     return $existing;
                 }
@@ -824,13 +824,13 @@ class SerialTraceService
     }
 
     /** @throws BindingException when the product has shipped or been scrapped - its genealogy is final */
-    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null): SerialUnitComponent
+    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $shiftSupport = false): SerialUnitComponent
     {
-        return DB::transaction(function () use ($component, $operator, $reason, $workstationId) {
+        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $shiftSupport) {
             $component = SerialUnitComponent::whereKey($component->id)->lockForUpdate()->firstOrFail();
             if ($component->unit->workOrder?->execution_release_id) {
-                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator);
-                app(\App\Services\Execution\UnitProductionService::class)->verifyRemoval($component,$operator,$workstationId,$reason ?? '');
+                \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport);
+                app(\App\Services\Execution\UnitProductionService::class)->verifyRemoval($component, $operator, $workstationId, $reason ?? '', $shiftSupport);
             }
             if ($component->unbound_at !== null) {
                 return $component;

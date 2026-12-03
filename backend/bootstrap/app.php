@@ -100,7 +100,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        $exceptions->dontFlash(\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS);
+        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line
         // are kept — never the message, which in this system routinely names

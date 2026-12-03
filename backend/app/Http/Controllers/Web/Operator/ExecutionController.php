@@ -20,6 +20,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\OperatorWorkspace;
@@ -41,7 +42,14 @@ class ExecutionController extends Controller
         $perms = collect([...Execution::GRANTS, InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, 'create work orders'])
             ->filter(fn ($p) => Execution::can($actor, $p))->values();
         abort_if($perms->isEmpty(), 403);
-        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->whereNotNull('execution_release_id');
+        $production = $request->query('area', 'production') === 'production' && $perms->contains(Execution::OPERATE);
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->whereNotNull('execution_release_id');
+        $orders = $production ? app(ShiftSupport::class)->constrainOrders($orders, $actor) : $orders->forUser($actor);
+        $lineId = app(OperatorWorkstationSelection::class)->resolveLine($request, allowShiftSupport: $production);
+        $borrowed = $lineId && (int) $request->session()->get('selected_shift_support_line_id') === $lineId;
+        if ($borrowed) {
+            $orders->where('line_id', $lineId);
+        }
         $order = null;
         $unit = null;
         $searched = trim((string) $request->query('serial', ''));
@@ -92,9 +100,10 @@ class ExecutionController extends Controller
             };
             $admin = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR;
             return redirect()->route($admin ? 'admin.work-orders.traveler' : 'operator.work-order.traveler',
-                array_filter(['workOrder' => $order->id, 'unit' => $unit?->id, 'tab' => $tab]));
+                array_filter(['workOrder' => $order->id, 'unit' => $unit?->id, 'tab' => $tab,
+                    'workstation' => $request->integer('workstation') ?: null]));
         }
-        if ($area === 'production' && $profile && ! $request->filled('order') && $searched === '') {
+        if ($area === 'production' && $profile && ! $borrowed && ! $request->filled('order') && $searched === '') {
             return redirect()->to($workspace->homeUrl($profile));
         }
 
@@ -132,7 +141,6 @@ class ExecutionController extends Controller
                         ? ReleaseService::approvalFingerprint($rule) : null];
             });
         $stations = ! $manage ? [] : Workstation::whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->orderBy('code')->get(['id', 'line_id', 'code', 'name']);
-        $lineId = app(OperatorWorkstationSelection::class)->resolveLine($request);
         $exceptionFilter = mb_substr(trim((string) $request->query('delivery', '')), 0, 100);
         $receipts = $area !== 'quality' ? collect() : PurchaseReceipt::where('tenant_id', $actor->tenant_id)->whereHas('inspection', fn ($q) => $q->whereIn('status', ['fail', 'conditional_pass']))
             ->with('inspection:id,lot_number,status,disposition')
@@ -155,6 +163,8 @@ class ExecutionController extends Controller
             'exceptionFilter' => $exceptionFilter,
             'traceTerm' => $term, 'traceUnits' => $traceUnits, 'traceLots' => $traceLots,
             'line' => $lineId ? Line::find($lineId)?->only('id', 'name') : null,
+            'handoffStation' => $lineId ? app(\App\Services\Execution\OperatorHandoff::class)->station($actor,
+                $request->integer('workstation') ?: (int) $request->session()->get('selected_workstation_id'))?->only('id', 'name') : null,
             'samplingPlans' => $area === 'setup' && $perms->contains(Execution::QUALITY) ? \App\Models\InspectionPlan::active()->published()->whereNotNull('material_id')
                 ->whereHas('material', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->with('material:id,code')->get(['id', 'material_id', 'name', 'version']) : [],
             'sampleStats' => $area === 'quality' && $perms->contains(Execution::QUALITY) ? DB::table('receiving_samples as s')->join('purchase_receipts as r', 'r.inspection_id', '=', 's.inspection_id')

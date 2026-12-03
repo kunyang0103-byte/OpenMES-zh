@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
 use App\Models\Line;
+use App\Services\Execution\ShiftSupport;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 
@@ -17,7 +18,8 @@ class LineController extends Controller
         $user = $request->user();
 
         // Users with a default workstation auto-redirect (both workstation accounts and operators with assigned workstation)
-        if ($user->workstation_id) {
+        $support = app(ShiftSupport::class);
+        if ($user->workstation_id && ! $support->active($user)->exists()) {
             $workstation = $user->workstation;
             $lineId = $workstation?->line_id;
             if ($lineId) {
@@ -32,7 +34,7 @@ class LineController extends Controller
         }
 
         // Operators see only assigned lines
-        $assigned = $user->lines()->where('is_active', true)->with('workstations')->get();
+        $assigned = $support->visibleLines($user)->with('workstations')->get();
 
         // One line leaves nothing to choose: open it straight away. The bench stays
         // switchable from the queue, so keep the one already picked on this line.
@@ -76,7 +78,8 @@ class LineController extends Controller
         $lineId = $request->input('line_id');
 
         // Verify operator has access to this line
-        if (! $request->user()->lines()->where('lines.id', $lineId)->exists()) {
+        $line = app(ShiftSupport::class)->visibleLines($request->user())->find($lineId);
+        if (! $line) {
             return back()->with('error', 'You do not have access to this line.');
         }
 
@@ -92,7 +95,7 @@ class LineController extends Controller
             }
         }
 
-        return $this->land($request, Line::find($lineId), $workstationId);
+        return $this->land($request, $line, $workstationId);
     }
 
     /**
@@ -102,6 +105,11 @@ class LineController extends Controller
     {
         $request->session()->put('selected_line_id', $line->id);
         $request->session()->put('selected_workstation_id', $workstationId);
+        $borrowed = ! app(ShiftSupport::class)->permanent($request->user(), $line->id);
+        $request->session()->put('selected_shift_support_line_id', $borrowed ? $line->id : null);
+        if ($borrowed) {
+            return redirect()->route('operator.execution.index', ['line' => $line->id, 'workstation' => $workstationId ?: 'all']);
+        }
 
         $workspace=app(\App\Services\Production\OperatorWorkspace::class);
         if ($profile=$workspace->profile($request,$request->user(),(int)$line->id)) {

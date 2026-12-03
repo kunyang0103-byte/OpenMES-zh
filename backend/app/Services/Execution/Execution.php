@@ -50,10 +50,12 @@ class Execution
         abort_unless(self::can($user, $permission), 403);
     }
 
-    public static function order(int $id, User $actor, bool $lock = true): WorkOrder
+    public static function order(int $id, User $actor, bool $lock = true, bool $shiftSupport = false): WorkOrder
     {
-        return WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)
-            ->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id);
+        $orders = $shiftSupport ? app(ShiftSupport::class)->constrainOrders($orders, $actor) : $orders->forUser($actor);
+
+        return $orders->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
     }
 
     public static function plan(int $releaseId): array
@@ -87,11 +89,11 @@ class Execution
         return (clone $units)->where('serial_no', $code)->first() ?? $units->where('psn', $code)->latest('id')->first();
     }
 
-    public static function unit(string $code, User $actor): SerialUnit
+    public static function unit(string $code, User $actor, bool $shiftSupport = false): SerialUnit
     {
         $unit = self::lookup($code, $actor);
         abort_unless($unit && $unit->tenant_id === $actor->tenant_id, 404);
-        self::order((int) $unit->work_order_id, $actor);
+        self::order((int) $unit->work_order_id, $actor, shiftSupport: $shiftSupport);
 
         return SerialUnit::lockForUpdate()->findOrFail($unit->id);
     }

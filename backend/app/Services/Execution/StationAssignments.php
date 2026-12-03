@@ -61,13 +61,13 @@ class StationAssignments
         return array_map('intval', $step['stations'] ?? [$step['station']]);
     }
 
-    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null): void
+    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false): void
     {
         Execution::require(in_array($station, self::stationIds($step), true), '扫描工位不属于本台锁定的工序。');
         if (isset($step['stations'])) {
             Execution::require($order->tenant_id === $actor->tenant_id
                 && $this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
-            Execution::order($order->id, $actor, false);
+            Execution::order($order->id, $actor, false, shiftSupport: $shiftSupport);
         }
         Execution::qualify($actor, $station, $critical ?? $step['critical']);
     }
@@ -100,24 +100,24 @@ class StationAssignments
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
     }
 
-    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null): int
+    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null, bool $shiftSupport = false): int
     {
         $actual = $this->actual($card, $step);
         Execution::require($actual !== null && ($station === null || $station === $actual), '请在本台本工序实际认领的工位办理。');
-        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical);
+        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical, $shiftSupport);
 
         return $actual;
     }
 
     /** Called with the order and serial row locked. The workstation lock serializes capacity across orders. */
-    public function claim(SerialUnit $unit, object $card, array $step, int $station, User $actor): void
+    public function claim(SerialUnit $unit, object $card, array $step, int $station, User $actor, bool $shiftSupport = false): void
     {
         if (! isset($step['stations'])) {
             return;
         }
         $bench = $this->lineStations($unit->workOrder->line_id, $unit->tenant_id)->whereKey($station)->lockForUpdate()->first();
         Execution::require((bool) $bench, '工位未启用或不属于本工单产线。');
-        $this->qualify($unit->workOrder, $step, $station, $actor);
+        $this->qualify($unit->workOrder, $step, $station, $actor, shiftSupport: $shiftSupport);
         $key = $this->key($card, $step);
         $existing = DB::table('execution_station_claims')->where($key)->first();
         if ($existing) {

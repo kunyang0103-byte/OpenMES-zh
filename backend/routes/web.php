@@ -286,6 +286,7 @@ Route::middleware('auth')->group(function () {
 
     // Operator routes (Operator, Supervisor, Admin)
     Route::prefix('operator')->name('operator.')->middleware('role:Operator|Supervisor|Admin')->group(function () {
+        require __DIR__.'/operator-handoff.php';
         Route::post('/execution/sampling-rule', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'publish']);
         Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'record'])->whereNumber('inspection');
         Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'photo'])->whereNumber('inspection');

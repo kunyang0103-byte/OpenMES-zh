@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\Execution\OperatorHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
@@ -114,6 +115,10 @@ class TwoFactorChallengeController extends Controller
         if ($user->force_password_change) {
             return redirect()->route('change-password')
                 ->with('error', __('You must change your password before continuing.'));
+        }
+
+        if (app(OperatorHandoff::class)->pending($request) && $user->hasAnyRole(['Operator', 'Supervisor', 'Admin'])) {
+            return redirect()->route('operator.handoff.resume');
         }
 
         // Redirect based on role (same logic as AuthController), back to the

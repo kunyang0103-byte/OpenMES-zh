@@ -70,14 +70,15 @@ function Submit({
     });
     function send(e) {
         e.preventDefault();
+        const scannedUnit = form.data.scanned_unit?.trim();
         const data = {
             ...form.data,
             ...fixed,
             serial: action === 'launch'
                 ? undefined
                 : action === 'start' && fixed?.time_mode === 'scan'
-                  ? d.scanned_unit?.trim()
-                  : d.scanned_unit?.trim() || unit?.serial_no || unit?.psn,
+                  ? scannedUnit
+                  : scannedUnit || unit?.serial_no || unit?.psn,
             traveler_tab: tab,
             return_traveler: 1,
             traveler_node: node,

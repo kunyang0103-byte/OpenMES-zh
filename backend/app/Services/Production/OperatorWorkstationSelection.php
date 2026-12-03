@@ -7,6 +7,7 @@ use App\Models\BatchStep;
 use App\Models\Line;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\ShiftSupport;
 use App\Support\ProductionFlow;
 use App\Support\ProductionRules;
 use Illuminate\Database\Eloquent\Collection;
@@ -30,7 +31,7 @@ class OperatorWorkstationSelection
      * picker. With the address carrying the context, a link to the queue or a
      * station opens on the right line for whoever follows it.
      */
-    public function resolveLine(Request $request): ?int
+    public function resolveLine(Request $request, bool $allowShiftSupport = false): ?int
     {
         $user = $request->user();
         $raw = $request->query('line');
@@ -39,12 +40,14 @@ class OperatorWorkstationSelection
             $allowed = $user->hasRole('Admin') || $user->hasRole('Supervisor')
                 ? Line::whereKey($id)->exists()
                 : $user->lines()->where('lines.id', $id)->exists();
-            if ($allowed) {
+            $borrowed = ! $allowed && $allowShiftSupport && app(ShiftSupport::class)->allows($user, $id);
+            if ($allowed || $borrowed) {
                 if ((int) $request->session()->get('selected_line_id') !== $id) {
                     // Another line: the old workstation would not belong to it.
                     $request->session()->forget('selected_workstation_id');
                 }
                 $request->session()->put('selected_line_id', $id);
+                $request->session()->put('selected_shift_support_line_id', $borrowed ? $id : null);
 
                 return $id;
             }
@@ -52,6 +55,17 @@ class OperatorWorkstationSelection
 
         $id = $request->session()->get('selected_line_id')
             ?? ($user?->account_type === 'workstation' ? $user->workstation?->line_id : null);
+        if ($id && (int) $request->session()->get('selected_shift_support_line_id') === (int) $id) {
+            if (! $allowShiftSupport) {
+                return null;
+            }
+            if (! app(ShiftSupport::class)->allows($user, (int) $id)) {
+                $request->session()->forget(['selected_line_id', 'selected_workstation_id', 'selected_shift_support_line_id']);
+                $request->session()->flash('warning', '本班临时支援已结束或已被撤销。');
+
+                return null;
+            }
+        }
         if ($id) {
             $request->session()->put('selected_line_id', $id);
         }
@@ -141,6 +155,9 @@ class OperatorWorkstationSelection
         $user = $request->user();
         $lineId = $request->session()->get('selected_line_id')
             ?? ($user?->account_type === 'workstation' ? $user->workstation?->line_id : null);
+        if ($lineId && (int) $request->session()->get('selected_shift_support_line_id') === (int) $lineId) {
+            return false;
+        }
 
         return $lineId && (int) $workOrder->line_id === (int) $lineId;
     }

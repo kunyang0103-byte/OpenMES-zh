@@ -103,12 +103,15 @@ class ProductionTimeService
         $this->event($unit, $pass, $actor, $run->id, $run->workstation_id, $reason);
     }
 
-    public function stop(SerialUnit $unit, int $runId, User $actor, string $action, ?string $note, ?int $revision = null): void
+    public function stop(SerialUnit $unit, int $runId, User $actor, string $action, ?string $note, ?int $revision = null, bool $shiftSupport = false): void
     {
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
         $run = DB::table('execution_time_runs')->where('id', $runId)->lockForUpdate()->firstOrFail();
         $pass = DB::table('execution_passes')->where('id', $run->pass_id)->where('card_id', $card->id)->firstOrFail();
+        if ($shiftSupport) {
+            app(ShiftSupport::class)->guardStation($actor, $unit->workOrder->line_id, $run->workstation_id);
+        }
         Execution::require(! $pass->finished_at && ! $pass->invalidated_at && (int) $pass->cycle === (int) $card->cycle
             && (int) $this->latest($pass->id)?->id === $runId, '作业已结束或已更换认领，请刷新流转卡。');
         if ($run->state === $action) {

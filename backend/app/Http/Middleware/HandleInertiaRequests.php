@@ -2,12 +2,29 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\Execution\ShiftSupport;
+use Closure;
 use Illuminate\Http\Request;
+use Inertia\Inertia;
 use Inertia\Middleware;
 
 class HandleInertiaRequests extends Middleware
 {
     protected $rootView = 'inertia';
+
+    public function handle(Request $request, Closure $next)
+    {
+        $operatorScreen = $request->is('operator/*');
+        if ($operatorScreen) {
+            Inertia::encryptHistory();
+        }
+        $response = parent::handle($request, $next);
+        if ($operatorScreen || $request->is('login', 'login/pin', '2fa/challenge')) {
+            $response->headers->set('Cache-Control', 'private, no-store');
+        }
+
+        return $response;
+    }
 
     public function version(Request $request): ?string
     {
@@ -106,8 +123,20 @@ class HandleInertiaRequests extends Middleware
                 ->renderMany(['display.admin.layout'], ['user' => $user]),
             // With a single line, select-line opens it directly, so a "switch
             // line" button would only land back where the operator already is.
-            'operatorCanSwitchLine' => fn () => $user !== null
-                && $user->lines()->where('is_active', true)->count() > 1,
+            'operatorCanSwitchLine' => fn () => $user !== null && $request->routeIs('operator.*')
+                && app(ShiftSupport::class)->visibleLines($user)->count() > 1,
+            'operatorCanManageShiftSupport' => fn () => $user && app(ShiftSupport::class)->mayManage($user),
+            'operatorShiftSupportExpiry' => function () use ($user, $request) {
+                if (! $user || ! $request->routeIs('operator.*')) {
+                    return null;
+                }
+                $order = $request->route('workOrder');
+                $lineId = $order instanceof \App\Models\WorkOrder ? $order->line_id : $request->session()->get('selected_shift_support_line_id');
+                $support = app(ShiftSupport::class);
+                $grant = $lineId ? $support->active($user)->where('line_id', $lineId)->first() : null;
+
+                return $grant ? $support->expiresAt($grant)->toIso8601String() : null;
+            },
             // Which part of the installation the user is looking at, when a
             // module divides it into scopes (plants, …) — the header switcher.
             // Null without such a module, and then the header shows nothing.

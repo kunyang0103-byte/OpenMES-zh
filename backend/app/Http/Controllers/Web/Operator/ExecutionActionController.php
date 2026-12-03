@@ -7,12 +7,14 @@ use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
@@ -112,11 +114,23 @@ class ExecutionActionController extends Controller
                 $quality = app(UnitQualityService::class);
                 $lotQuality = app(ReceivingResolutionService::class);
                 $trace = app(SerialTraceService::class);
-                $order = isset($d['order_id']) ? Execution::order($d['order_id'], $actor) : null;
+                $shiftSupport = in_array($action, ['launch', 'start', 'finish', 'bind', 'remove', 'return-station'], true)
+                    || ($action === 'route-task' && $d['kind'] === 'feeder');
+                $order = isset($d['order_id']) ? Execution::order($d['order_id'], $actor, shiftSupport: $shiftSupport) : null;
                 if ($order && in_array($action, ['register-scrap', 'authorize-replacement'], true)) {
                     Execution::require(Execution::lookup($d['serial'], $actor)?->work_order_id === $order->id, '整机与所选工单不匹配。');
                 }
-                $unit = isset($d['serial']) ? Execution::unit($d['serial'], $actor) : null;
+                $unit = isset($d['serial']) ? Execution::unit($d['serial'], $actor, shiftSupport: $shiftSupport) : null;
+                if ($shiftSupport) {
+                    app(ShiftSupport::class)->guardStation($actor, (int) ($order?->line_id ?? $unit->workOrder->line_id), (int) $d['station_id']);
+                }
+                $handoff = app(OperatorHandoff::class);
+                $pending = $handoff->context($request);
+                if ($pending && $unit && $pending['unit_id'] === $unit->id
+                    && in_array($action, ['start', 'finish', 'bind', 'remove', 'route-task'], true)) {
+                    $work = $handoff->step($unit, $pending['station_id']);
+                    Execution::require(! $work || $work[1]['number'] !== $pending['step'], '请先在流转卡扫描当前整机码接手。');
+                }
                 if ($order) {
                     Execution::require((bool) $order->execution_release_id, '请选择已锁版的逐台工单。');
                     $resultOrder = $order->order_no;
@@ -165,7 +179,8 @@ class ExecutionActionController extends Controller
                     case 'launch':
                         $selected = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
                         Execution::require(! isset($d['request_key']) || $selected === null || $selected === (int) $d['station_id'], '请在当前登录的工位登记标签。');
-                        $unitCode = $production->launch($order, $d['psn'] ?? '', $actor, (int) $d['station_id'], $d['sn'] ?? null, $d['request_key'] ?? null)->display_id;
+                        $unitCode = $production->launch($order, $d['psn'] ?? '', $actor, (int) $d['station_id'], $d['sn'] ?? null,
+                            $d['request_key'] ?? null, shiftSupport: true)->display_id;
                         break;
                     case 'label':
                         Execution::authorize($actor, Execution::OPERATE);
@@ -178,9 +193,9 @@ class ExecutionActionController extends Controller
                         break;
                     case 'start':
                         Execution::require(! isset($d['unit_id']) || (int) $d['unit_id'] === $unit->id, '扫描的整机编号与当前流转卡不符。');
-                        $production->start($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['time_mode'] ?? 'manual');
+                        $production->start($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['time_mode'] ?? 'manual', shiftSupport: true);
                         break;
-                    case 'return-station': $production->returnStation($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['reason']);
+                    case 'return-station': $production->returnStation($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['reason'], shiftSupport: true);
                         break;
                     case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit,(int)$d['number'],$d['verdict'],$actor); break;
                     case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit,(int)$d['number'],$d['kind'],$d['key'],(int)$d['station_id'],$d['reference']??null,$d['notes']??null,$actor);
@@ -188,14 +203,14 @@ class ExecutionActionController extends Controller
                     case 'finish':
                         Execution::require(! isset($d['unit_id']) || (int) $d['unit_id'] === $unit->id, '扫描的整机编号与当前流转卡不符。');
                         $production->finish($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $actor,
-                            $d['feeders'] ?? [], $d['records'] ?? [], stockScans: $d['stock_feeders'] ?? []);
+                            $d['feeders'] ?? [], $d['records'] ?? [], stockScans: $d['stock_feeders'] ?? [], shiftSupport: true);
                         break;
                     case 'bind': Execution::card($unit);
                         $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'],
-                            'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity']]);
+                            'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity']], shiftSupport: true);
                         break;
                     case 'remove': Execution::card($unit);
-                        $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id']);
+                        $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id'], shiftSupport: true);
                         break;
                     case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor, $request->integer('station_id') ?: null);
                         break;

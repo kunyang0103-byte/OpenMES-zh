@@ -75,8 +75,8 @@ class ProductionTimeController extends Controller
             'revision' => 'required|integer|min:0', 'action' => 'required|in:leave,paused,handoff',
             'note' => 'required_if:action,handoff|nullable|string|max:500']);
         DB::transaction(function () use ($request, $d, $time) {
-            $unit = Execution::unit($d['serial'], $request->user());
-            $time->stop($unit, $d['run_id'], $request->user(), $d['action'], $d['note'] ?? null, $d['revision']);
+            $unit = Execution::unit($d['serial'], $request->user(), shiftSupport: true);
+            $time->stop($unit, $d['run_id'], $request->user(), $d['action'], $d['note'] ?? null, $d['revision'], shiftSupport: true);
         }, 3);
 
         return back()->with('success', '作业计时已更新。');
