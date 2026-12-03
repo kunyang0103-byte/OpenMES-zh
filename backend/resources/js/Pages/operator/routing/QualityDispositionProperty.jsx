@@ -41,11 +41,14 @@ export default function QualityDispositionProperty({ step, steps, actionVersions
     const predecessors = predecessorIds(step, steps);
     const index = steps.findIndex((item) => item.id === step.id);
     const labelIndex = steps.findIndex((item) => kinds(item).includes('unit_label_confirm'));
+    const label = steps[labelIndex];
     const ownerCondition = conditions.find((condition) => condition.step_id === step.id);
-    const targets = steps.slice(labelIndex + 1, index).filter((item) => {
+    const candidates = graph ? steps : steps.slice(labelIndex + 1, index);
+    const targets = candidates.filter((item) => {
         const actions = kinds(item);
         const condition = conditions.find((entry) => entry.step_id === item.id);
-        return (!graph || predecessors.has(item.id)) && !actions.includes('device_test') && !actions.includes('pack_to_stock')
+        return (!graph || (predecessors.has(item.id) && label && predecessorIds(item, steps).has(label.id)))
+            && !actions.includes('device_test') && !actions.includes('pack_to_stock')
             && (!condition || (condition.option === ownerCondition?.option && condition.equals === ownerCondition?.equals));
     });
 

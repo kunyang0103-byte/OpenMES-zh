@@ -44,9 +44,10 @@ class QualityDispositionRule
             $target = $step;
             if ($mode === self::REWORK) {
                 $target = $frozen[$targetId] ?? null;
-                Execution::require($target && $target['number'] < $step['number'] && $target['number'] > ($label['number'] ?? 0)
-                    && ! $target['test'] && empty($target['traveler']['pack_to_stock'])
-                    && ($conditions === null || isset($ancestors[$id][$targetId])),
+                $validPrior = $conditions === null
+                    ? $target && $target['number'] < $step['number'] && $target['number'] > ($label['number'] ?? 0)
+                    : isset($ancestors[$id][$targetId], $ancestors[$targetId][$label['id']]);
+                Execution::require($validPrior && ! $target['test'] && empty($target['traveler']['pack_to_stock']),
                     '返工目标须为已贴码后的前置生产工序。');
                 $condition = $conditionsByStep[$targetId] ?? null;
                 $owner = $conditionsByStep[$id] ?? null;

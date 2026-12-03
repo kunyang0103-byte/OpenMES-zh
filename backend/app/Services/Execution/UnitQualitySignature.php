@@ -21,7 +21,7 @@ class UnitQualitySignature
 
     private const LIMIT_SECONDS = 300;
 
-    public const ACTIONS = ['fqc', 'clear-hold'];
+    public const ACTIONS = ['fqc', 'clear-hold', QualityDispositionService::ACTION];
 
     public const PRIVATE_FIELDS = ['quality_credential', 'quality_challenge'];
 
