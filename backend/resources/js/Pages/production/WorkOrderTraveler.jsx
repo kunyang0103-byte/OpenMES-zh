@@ -399,7 +399,7 @@ function nodeStatus(step, feeder, context) {
     if (passes.some((p) => p.step_no === step.number && !p.invalidated_at && p.finished_at)) return ['已完成', 'done'];
     if (context.plan.graph) {
         if (!context.readyOperations.includes(step.number)) return ['等待前置工序', 'pending'];
-        if (context.orderBlocker || unit.serial_status === 'blocked') return ['已暂停', 'hold'];
+        if (context.orderBlocker || (unit.serial_status === 'blocked' && !context.retestOperations.includes(step.number))) return ['已暂停', 'hold'];
         if (passes.some((p) => p.step_no === step.number && !p.invalidated_at && p.started_at)) return ['作业中', 'current'];
         return ['可作业', 'current'];
     }
@@ -420,7 +420,8 @@ function Detail({ step, feeder, node }) {
     const relevant = tasks.filter((t) => t.step_no === step.number && t.cycle === (pass?.cycle ?? cycle));
     const rework = p.reworks.find((r) => !r.closed_at);
     const openHolds = p.holds.filter((h) => !h.cleared_at);
-    const retesting = rework?.status === 'awaiting_retest' && openHolds.every((h) => h.kind === 'test');
+    const retesting = rework?.status === 'awaiting_retest' && openHolds.every((h) => h.kind === 'test') &&
+        (!plan.graph || p.retestOperations.includes(step.number));
     const active =
         unit &&
         (!p.unitLabel || p.unitLabel.confirmed_at) &&

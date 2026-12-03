@@ -77,6 +77,7 @@ class WorkOrderTravelerController extends Controller
             : $desk['preparations'];
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
         $stock = null;
+        $retestOperations = [];
         $readySteps = $card ? Execution::readySteps($card, $plan) : [];
         $current = $readySteps[0] ?? null;
         $progress = ['materials' => [], 'material_shortages' => [], 'blockers' => []];
@@ -162,6 +163,11 @@ class WorkOrderTravelerController extends Controller
             }
             if ($graph && ($repair = $reworks->firstWhere('closed_at', null))) {
                 $progress['rework_materials'] = app(UnitProductionService::class)->materialProgress($unit, $plan, $repair->target_step);
+                if ($repair->status === 'awaiting_retest' && empty($unit->extra_data['hold'])
+                    && ! $holds->contains(fn ($hold) => ! $hold->cleared_at && $hold->kind !== 'test')) {
+                    $retestOperations = array_column(array_filter(Execution::unitSteps($plan),
+                        fn ($step) => Execution::allowsRetestStep($plan, $repair, $step['number'])), 'number');
+                }
             }
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
             $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
@@ -225,6 +231,7 @@ class WorkOrderTravelerController extends Controller
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
             'readyOperations' => array_column($readySteps, 'number'),
+            'retestOperations' => $retestOperations,
             'operationCycles' => $card && $graph ? Execution::operationCycles($card) : [],
             'selectedOperationStation' => $graph ? $selectedStation : null,
             'inspectionOperation' => $graph ? (RouteRequirements::inspectionStep($plan)['number'] ?? null) : null,
