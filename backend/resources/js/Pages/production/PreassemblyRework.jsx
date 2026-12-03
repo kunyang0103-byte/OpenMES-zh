@@ -31,7 +31,7 @@ function Decision({ binding, onSign }) {
 }
 
 export default function PreassemblyRework({ canDetach, step, rework }) {
-    const { unit, canQuality, preassemblyBindings = [] } = usePage().props;
+    const { unit, canQuality, preassemblyBindings = [], stationAssignments = {} } = usePage().props;
     const [signature, setSignature] = useState(null);
     const rows = preassemblyBindings.filter((row) => row.step_no === step?.number && (!row.detached_at || row.rework_id === rework?.id));
     if (!rework || rows.length === 0) return null;
@@ -44,7 +44,7 @@ export default function PreassemblyRework({ canDetach, step, rework }) {
                         {' · '}{binding.detached_at ? (binding.recovery?.decision === 'rejected' ? '已判隔离，可领新件更换' : '拆下待判') : '在装'}</p>
                     {binding.detach_reason && <p>{binding.detach_reason}</p>}
                     {binding.recovery?.decision_reason && <p>{binding.recovery.decision_reason}</p>}
-                    {canDetach && !binding.detached_at && <Detach binding={binding} unit={unit} station={step.station} />}
+                    {canDetach && !binding.detached_at && <Detach binding={binding} unit={unit} station={stationAssignments[step.number]?.actual ?? step.station} />}
                     {canQuality && binding.detached_at && !binding.recovery?.decision && <Decision binding={binding} onSign={setSignature} />}
                 </div>
             ))}

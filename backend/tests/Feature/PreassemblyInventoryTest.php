@@ -173,6 +173,7 @@ class PreassemblyInventoryTest extends TestCase
         $signatureUrl = '/production-containment/stock-preassembly-decide/'.$oldBinding->id;
         $decision = ['reason' => '原件异常，隔离审结并批准更换'];
         $challenge = $this->as('quality')->postJson($signatureUrl.'/challenge', $decision)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
         $this->post($signatureUrl.'/sign', [...$decision, 'quality_challenge' => $challenge, 'quality_method' => 'password',
             'quality_credential' => 'synthetic-test-password'])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('execution_component_recoveries', ['preassembly_binding_id' => $oldBinding->id,

@@ -218,7 +218,7 @@ class UnitProductionService
         $blockers = $this->completionBlockers($unit, $card, $plan, $step);
         Execution::require($blockers === [], $blockers[0] ?? '');
         if (! empty($step['traveler']['stock_feeders']) || $stockScans !== []) {
-            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $stockScans, $actor);
+            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station, $stockScans, $actor);
         }
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();

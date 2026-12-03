@@ -162,10 +162,14 @@ class PreassemblyInventory
             $batch = $this->batches($actor)->where('id', $batch->id)->lockForUpdate()->firstOrFail();
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
+            $first = $plan['steps'][0];
             $last = collect($plan['steps'])->last();
-            Execution::qualify($actor, $last['station'], $last['critical']);
+            $origin = isset($first['stations']) ? app(StationAssignments::class)->actual($card, $first) : (int) $first['station'];
+            $handoff = isset($last['stations']) ? app(StationAssignments::class)->actual($card, $last) : (int) $last['station'];
             Execution::require((int) $card->release_id === (int) $batch->release_id && (int) $card->work_order_id === (int) $batch->work_order_id,
                 '过程码不属于这个预装批次的下达版本。');
+            Execution::require($origin === (int) $batch->workstation_id && $handoff !== null, '本件未完成指定预装支线的工位作业。');
+            Execution::qualify($actor, $handoff, $last['critical']);
             if (DB::table(self::PARTS)->where('source_card_id', $card->id)->exists()) {
                 return;
             }
@@ -176,7 +180,7 @@ class PreassemblyInventory
             $code = 'PA-U-'.(string) Str::ulid();
             DB::table(self::PARTS)->insert(['preassembly_batch_id' => $batch->id, 'source_card_id' => $card->id,
                 'code' => $code, 'recorded_by' => $actor->id, 'recorded_at' => now()]);
-            Execution::event($unit, $actor, 'stock_preassembly_received', ['reference' => $code, 'batch' => $batch->code], $last['station']);
+            Execution::event($unit, $actor, 'stock_preassembly_received', ['reference' => $code, 'batch' => $batch->code], $handoff);
             if ($this->physical($batch->id) === (int) $batch->planned_qty) {
                 DB::table(self::BATCHES)->where('id', $batch->id)->update(['status' => $batch->requires_quality ? 'inspection' : 'released', 'updated_at' => now()]);
             }
@@ -194,6 +198,8 @@ class PreassemblyInventory
             }
             Execution::require($batch->status === 'inspection' && $this->physical($batch->id) === (int) $batch->planned_qty,
                 '预装批次还未交接齐套或已经检验。');
+            Execution::require(! $passed || $this->usablePieces($batch->id) === (int) $batch->planned_qty,
+                '批次内仍有未完工或冻结件，请先核对支线状态。');
             Execution::require(! DB::table(self::PARTS)->where('preassembly_batch_id', $batch->id)->where('recorded_by', $actor->id)->exists(),
                 '交接记录人员与检验签放人员须分别登记。');
             DB::table(self::BATCHES)->where('id', $batch->id)->update(['status' => $status, 'inspected_by' => $actor->id,
@@ -230,6 +236,8 @@ class PreassemblyInventory
             if ($targetOrder) {
                 $slot = $this->target($orders->get($targetOrder), $data['release'], $data['step'], $data['feeder']);
                 $this->assertCompatible($batch, $slot['feeder']);
+                Execution::require(! $from || $this->usablePieces($batch->id) >= $this->reservations($batch->id)->sum('remaining_qty'),
+                    '有预留件已被冻结或失效，请先核对数量并办理预留归还。');
                 Execution::require($quantity <= $slot['shortage'], '预留数量超过工单剩余未预留需求。');
                 if ($to) {
                     $this->reservations($batch->id)->where('id', $to->id)->increment('remaining_qty', $quantity, ['updated_at' => now()]);
@@ -296,7 +304,7 @@ class PreassemblyInventory
     }
 
     /** Called in the locked main-line completion transaction, after all other pass checks. */
-    public function bind(SerialUnit $unit, object $card, array $step, array $scanned, User $actor): array
+    public function bind(SerialUnit $unit, object $card, array $step, int $station, array $scanned, User $actor): array
     {
         $feeders = collect($step['traveler']['stock_feeders'] ?? [])->keyBy('key');
         $station = app(StationAssignments::class)->at($unit, $card, $step, $actor);
@@ -381,9 +389,17 @@ class PreassemblyInventory
     public function available(object $batch): int
     {
         return $batch->status === 'released'
-            ? $this->physical($batch->id) - $this->reservations($batch->id)->sum('remaining_qty')
-                - DB::table(self::BINDINGS)->whereIn('reservation_id', $this->reservations($batch->id)->select('id'))->count()
+            ? max(0, $this->usablePieces($batch->id) - $this->reservations($batch->id)->sum('remaining_qty'))
             : 0;
+    }
+
+    private function usablePieces(int $batch): int
+    {
+        return DB::table(self::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('p.preassembly_batch_id', $batch)
+            ->whereNotNull('c.completed_at')->whereNotNull('u.produced_at')
+            ->whereNotIn('u.status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
+            ->whereNotExists(fn ($q) => $q->from(self::BINDINGS.' as b')->whereColumn('b.preassembly_part_id', 'p.id'))->count();
     }
 
     private function sourceIsGood(object $card, SerialUnit $unit): bool
