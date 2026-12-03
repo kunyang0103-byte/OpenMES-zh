@@ -6,12 +6,14 @@ use App\Models\Inspection;
 use App\Models\InspectionPlan;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\PurchaseIntakeStandard;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Services\Execution\Execution;
 use App\Support\InspectionPermissions;
 use Database\Seeders\IssueTypesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -135,6 +137,129 @@ class PurchaseReceivingTest extends TestCase
             'lot_code' => $inspection->lot_number, 'location_code' => $location->code,
         ])->assertSessionHasErrors('lot_code');
         $this->assertDatabaseCount('stock_documents', 0);
+    }
+
+    public function test_paper_delivery_independently_records_short_and_complete_rows_and_supports_rescans(): void
+    {
+        $second = $this->purchaseLine('2', '4.000');
+        $this->actingAs($this->receiver);
+        $short = $this->paper(['purchase_line_no' => '1', 'received_qty' => 2]);
+        $this->post('/operator/receiving/intake', $short)->assertSessionHasNoErrors();
+        $this->post('/operator/receiving/intake', $short)->assertSessionHasNoErrors();
+        $this->post('/operator/receiving/intake', [...$short, 'received_qty' => 1])->assertSessionHasErrors('delivery_line_no');
+        $this->post('/operator/receiving/intake', $this->paper(['delivery_line_no' => '2', 'purchase_line_no' => '2']))
+            ->assertSessionHasNoErrors();
+        $this->post('/operator/receiving/intake', $this->paper(['delivery_no' => 'SYN-D2', 'purchase_line_no' => '1']))
+            ->assertSessionHasNoErrors();
+
+        $held = PurchaseReceipt::where('intake_hold', 'short')->sole();
+        $this->assertNull($held->inspection_id);
+        $this->assertSame('2.000', $held->received_qty);
+        $this->assertSame($second->id, PurchaseReceipt::where('delivery_line_no', '2')->sole()->purchase_order_line_id);
+        $this->assertDatabaseCount('inspections', 2);
+        $this->assertSame(2.0, $this->line->remainingQuantity());
+
+        $path = "/operator/receiving/{$held->id}/review";
+        $this->post($path, ['purchase_review_note' => 'Supplier confirmed delivered quantity'])->assertForbidden();
+        $buyer = $this->operator(InspectionPermissions::CLOSE_RECEIVING);
+        $this->actingAs($buyer)->post($path, ['purchase_review_note' => 'Supplier confirmed delivered quantity'])->assertSessionHasNoErrors();
+        $this->assertSame($buyer->id, $held->fresh()->purchase_reviewed_by_id);
+        $this->assertNotNull($held->fresh()->inspection_id);
+        $this->assertDatabaseCount('purchase_receipts', 3);
+    }
+
+    public function test_electronic_delivery_line_matches_exact_purchase_line_and_unknown_rows_remain_on_hold(): void
+    {
+        $second = $this->purchaseLine('2', '4.000');
+        $unknown = [...$this->paper(), 'delivery_line_no' => '3'];
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $unknown)->assertSessionHasNoErrors();
+        $ambiguous = PurchaseReceipt::sole();
+        $this->assertSame('unmatched', $ambiguous->intake_hold);
+        $this->assertNull($ambiguous->purchase_order_line_id);
+
+        app(\App\Console\Commands\ImportPurchaseReceivingSnapshot::class)->importData([
+            'snapshot_at' => now()->format('Y-m-d H:i:s'),
+            'delivery_lines' => [[
+                'supplier_code' => 'SYN-SUP', 'delivery_no' => 'SYN-D1', 'delivery_line_no' => '1',
+                'organization_code' => 'SYN-ORG', 'order_no' => 'SYN-PO-1', 'purchase_line_no' => '2',
+                'material_code' => $this->material->code, 'material_revision' => 'A', 'expected_qty' => 4,
+            ]],
+        ], $this->receiver->tenant_id);
+        $this->getJson('/operator/receiving/delivery?supplier_code=SYN-SUP&delivery_no=SYN-D1')
+            ->assertOk()->assertJsonPath('rows.0.purchase_line_no', '2')->assertJsonPath('recorded.0', '3');
+        $this->post('/operator/receiving/intake', $this->paper())->assertSessionHasNoErrors();
+        $this->post('/operator/receiving/intake', $this->paper(['delivery_line_no' => '2', 'purchase_line_no' => '1']))
+            ->assertSessionHasNoErrors();
+        $this->assertSame($second->id, PurchaseReceipt::where('delivery_line_no', '1')->sole()->purchase_order_line_id);
+        $this->assertSame('electronic_mismatch', PurchaseReceipt::where('delivery_line_no', '2')->sole()->intake_hold);
+        $this->assertDatabaseCount('inspections', 1);
+    }
+
+    public function test_required_certificate_and_quality_signature_each_gate_paper_intake(): void
+    {
+        $quality = $this->operator(Execution::QUALITY, InspectionPermissions::DISPOSITION);
+        $this->actingAs($quality)->post("/operator/receiving/purchase-lines/{$this->line->id}/standard", [
+            'mode' => PurchaseIntakeStandard::MODE_QUALITY, 'certificate_name' => 'Synthetic material certificate',
+        ])->assertSessionHasNoErrors();
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $this->paper(['purchase_line_no' => '1']))
+            ->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::sole();
+        $this->assertSame('certificate_pending', $receipt->intake_hold);
+        $this->assertNull($receipt->inspection_id);
+        $doc = "/operator/receiving/{$receipt->id}/certificate";
+        $this->post($doc, ['certificate_ref' => 'SYN-CERT-1'])->assertForbidden();
+        $this->actingAs($quality)->post($doc, ['certificate_ref' => 'SYN-CERT-1'])->assertSessionHasNoErrors();
+        $inspection = $receipt->fresh()->inspection;
+        $base = "/operator/inspections/{$inspection->id}";
+        $this->actingAs($this->receiver)
+            ->patch("$base/results/{$inspection->results->sole()->id}", ['value_numeric' => 10])->assertSessionHasNoErrors();
+        $this->post("$base/complete")->assertSessionHasNoErrors();
+        $this->assertFalse($receipt->fresh()->canPutAway());
+        $this->post("$base/disposition", ['disposition' => 'accept'])->assertForbidden();
+        $this->actingAs($quality)->post("$base/disposition", ['disposition' => 'accept'])->assertSessionHasNoErrors();
+        $this->assertTrue($receipt->fresh()->canPutAway());
+        $this->assertDatabaseCount('stock_documents', 0);
+    }
+
+    public function test_ordinary_delivery_retains_multiple_supplier_batches_and_posts_to_mes_once(): void
+    {
+        $quality = $this->operator(Execution::QUALITY);
+        $this->actingAs($quality)->post("/operator/receiving/purchase-lines/{$this->line->id}/standard", [
+            'mode' => PurchaseIntakeStandard::MODE_ORDINARY,
+        ])->assertSessionHasNoErrors();
+        $row = $this->paper(['purchase_line_no' => '1', 'supplier_lots' => [
+            ['reference' => 'SYN-B-2', 'quantity' => 3], ['reference' => 'SYN-B-1', 'quantity' => 1],
+        ]]);
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $row)->assertSessionHasNoErrors();
+        $this->post('/operator/receiving/intake', [...$row, 'supplier_lots' => array_reverse($row['supplier_lots'])])
+            ->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::sole();
+        $this->assertNull($receipt->inspection_id);
+        $this->assertTrue($receipt->canPutAway());
+        $this->get('/operator/receiving?supplier_code=SYN-SUP&delivery_no=SYN-D1')
+            ->assertInertia(fn (Assert $page) => $page->has('receipts', 1)->where('receipts.0.supplier_lots.0.reference', 'SYN-B-1')
+                ->where('receipts.0.erp_synced', false));
+        $location = ReceivingLocation::create([
+            'warehouse_id' => Warehouse::factory()->rawMaterial()->create()->id, 'code' => 'SYN-BIN', 'name' => 'Synthetic bin',
+        ]);
+        $url = "/operator/receiving/{$receipt->id}/put-away";
+        $scans = ['lot_code' => $receipt->intake_code, 'location_code' => $location->code];
+        $this->post($url, $scans)->assertSessionHasNoErrors();
+        $this->post($url, $scans)->assertSessionHasNoErrors();
+        $this->assertDatabaseCount('inspections', 0);
+        $this->assertDatabaseCount('stock_documents', 1);
+        $this->assertDatabaseCount('material_lots', 2);
+        $this->assertDatabaseHas('material_lots', ['supplier_lot_no' => 'SYN-B-1', 'quantity_available' => 1]);
+        $this->assertDatabaseHas('material_lots', ['supplier_lot_no' => 'SYN-B-2', 'quantity_available' => 3]);
+        $this->assertEquals(4, $this->material->fresh()->stock_quantity);
+    }
+
+    private function paper(array $changes = []): array
+    {
+        return array_replace([
+            'supplier_code' => 'SYN-SUP', 'delivery_no' => 'SYN-D1', 'delivery_line_no' => '1',
+            'order_no' => 'SYN-PO-1', 'material_code' => $this->material->code, 'expected_qty' => 4, 'received_qty' => 4,
+        ], $changes);
     }
 
     private function operator(string ...$permissions): User

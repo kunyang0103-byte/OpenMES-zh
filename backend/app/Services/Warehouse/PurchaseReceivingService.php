@@ -56,26 +56,14 @@ class PurchaseReceivingService
                     throw ValidationException::withMessages(['received_qty' => __('Received quantity exceeds the remaining :qty.', ['qty' => $line->remainingQuantity()])]);
                 }
 
-                $sampling = app(\App\Services\Quality\ReceivingSamplingService::class);
-                $spec = $sampling->rule($line->material_id, $line->revision ?? '', (float) $data['received_qty']);
-                $plan = $spec ? \App\Models\InspectionPlan::whereKey($spec['rule']->inspection_plan_id)->active()->published()->first()
-                    : $this->inspections->applicablePlan($line->material);
-                if (! $plan || ! collect($plan->criteria)->contains(fn ($criterion) => $criterion['required'] ?? true)) {
-                    throw ValidationException::withMessages(['purchase_line_id' => __('A published inspection plan with a required criterion is needed for this material.')]);
+                if (\App\Models\PurchaseIntakeStandard::where('material_id', $line->material_id)->where('revision', $line->revision ?? '')->exists()
+                    || \App\Models\PurchaseDeliveryLine::where('tenant_key', $actor->tenant_id ?? 0)->where('supplier_code', $data['supplier_code'])
+                        ->where('delivery_no', $data['delivery_no'])->exists()) {
+                    throw ValidationException::withMessages(['purchase_line_id' => '请使用逐行交付收货入口，核对送货信息和收货标准。']);
                 }
 
-                $inspection = $this->inspections->start(
-                    $line->material,
-                    'RCV-'.Str::ulid(),
-                    (float) $data['received_qty'],
-                    $plan,
-                    $actor,
-                    $data['supplier_lot_ref'] ?? null,
-                );
-
-                if ($spec) {
-                    $sampling->attach($inspection, $spec);
-                }
+                $inspection = $this->startInspection($line, (float) $data['received_qty'], $actor,
+                    'RCV-'.Str::ulid(), $data['supplier_lot_ref'] ?? null);
 
                 return PurchaseReceipt::create([
                     ...$matchesDelivery,
@@ -99,11 +87,31 @@ class PurchaseReceivingService
         }
     }
 
-    public function putAway(PurchaseReceipt $receipt, string $lotCode, string $locationCode, User $actor, array $serials = []): PurchaseReceipt
+    public function startInspection(PurchaseOrderLine $line, float $quantity, User $actor, string $lotCode, ?string $supplierLot): Inspection
     {
-        return DB::transaction(function () use ($receipt, $lotCode, $locationCode, $actor, $serials) {
+        $sampling = app(\App\Services\Quality\ReceivingSamplingService::class);
+        $spec = $sampling->rule($line->material_id, $line->revision ?? '', $quantity);
+        $plan = $spec ? \App\Models\InspectionPlan::whereKey($spec['rule']->inspection_plan_id)->active()->published()->first()
+            : $this->inspections->applicablePlan($line->material);
+        if (! $plan || ! collect(\App\Models\InspectionPlan::normalizeCriteria($plan->criteria))->contains(fn ($criterion) => $criterion['required'] ?? true)) {
+            throw ValidationException::withMessages(['purchase_line_id' => __('A published inspection plan with a required criterion is needed for this material.')]);
+        }
+
+        return DB::transaction(function () use ($line, $quantity, $lotCode, $plan, $actor, $supplierLot, $sampling, $spec) {
+            $inspection = $this->inspections->start($line->material, $lotCode, $quantity, $plan, $actor, $supplierLot);
+            if ($spec) {
+                $sampling->attach($inspection, $spec);
+            }
+
+            return $inspection;
+        });
+    }
+
+    public function putAway(PurchaseReceipt $receipt, string $lotCode, string $locationCode, User $actor, array $serials = [], array $serialsByLot = []): PurchaseReceipt
+    {
+        return DB::transaction(function () use ($receipt, $lotCode, $locationCode, $actor, $serials, $serialsByLot) {
             $receipt = PurchaseReceipt::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($receipt->id);
-            $inspection = Inspection::whereKey($receipt->inspection_id)->lockForUpdate()->firstOrFail();
+            $inspection = $receipt->inspection_id ? Inspection::whereKey($receipt->inspection_id)->lockForUpdate()->firstOrFail() : null;
             $receipt->setRelation('inspection', $inspection);
 
             if ($lotCode !== $receipt->putAwayLotNumber()) {
@@ -116,51 +124,57 @@ class PurchaseReceivingService
                 throw ValidationException::withMessages(['location_code' => __('Scan an active receiving location for raw materials.')]);
             }
 
-            $material = $inspection->material;
-            $serials = array_map(fn ($v) => app(\App\Support\UnitSerialisation::class)->normalize($v), $serials);
-            if ($material->tracking_type === 'serial') {
-                \App\Services\Execution\Execution::require(count($serials) === count(array_filter(array_unique($serials), 'strlen'))
-                    && (float) count($serials) === $receipt->clearedQuantity(), '序列号物料必须逐件扫码，数量须与放行数量相等。');
-            } else {
-                \App\Services\Execution\Execution::require($serials === [], '批次物料不需要逐件录序列号。');
-            }
-
-            if ($receipt->put_away_at && $receipt->receiving_location_id === $location->id) {
-                if ($serials) {
-                    $saved = \App\Models\SerialUnit::where('extra_data->purchase_receipt_id', $receipt->id)->pluck('serial_no')->sort()->values()->all();
-                    sort($serials);
-                    \App\Services\Execution\Execution::require($serials === $saved, '重复上架的零件序列号与首笔不一致。');
-                }
-
-                return $receipt;
-            }
-
-            if (! $receipt->canPutAway()) {
+            if (! $receipt->canPutAway() && ! ($receipt->put_away_at && $receipt->receiving_location_id === $location->id)) {
                 throw ValidationException::withMessages(['lot_code' => __('This receipt is not cleared for put-away.')]);
             }
 
-            $lot = MaterialLot::create([
-                'tenant_id' => $receipt->tenant_id,
-                'material_id' => $material->id,
-                'warehouse_id' => $location->warehouse_id,
-                'inspection_id' => $inspection->id,
-                'lot_number' => $receipt->putAwayLotNumber(),
-                'extra_data' => ['parent_lot' => $inspection->lot_number, 'revision' => $receipt->material_revision],
-                'supplier_lot_no' => $inspection->supplier_lot_ref,
-                'supplier_reference' => $receipt->delivery_no,
-                'unit_of_measure' => $material->unit_of_measure,
-                'quantity_received' => $receipt->clearedQuantity(),
-                'quantity_available' => 0,
-                'received_at' => $receipt->created_at,
-                'status' => MaterialLot::STATUS_RELEASED,
-                'created_by_id' => $actor->id,
-            ]);
+            $material = $inspection?->material ?? $receipt->purchaseOrderLine->material;
+            $batches = $receipt->supplier_lots ?? [];
+            if (count($batches) <= 1) {
+                $batches = [[
+                    'reference' => $batches[0]['reference'] ?? $inspection?->supplier_lot_ref,
+                    'quantity' => $receipt->clearedQuantity(),
+                ]];
+            }
+            $groups = $this->serialGroups($receipt, $batches, $material->tracking_type, $serials, $serialsByLot);
+            if ($receipt->put_away_at) {
+                return $receipt;
+            }
 
-            foreach ($serials as $sn) {
-                \App\Services\Execution\Execution::require(! \App\Models\SerialUnit::findByIdentifier($sn), '零件序列号已登记。');
-                $component = \App\Models\SerialUnit::create(['serial_no' => $sn, 'tenant_id' => $receipt->tenant_id, 'material_id' => $material->id, 'status' => \App\Models\SerialUnit::STATUS_COMPLETED,
-                    'extra_data' => ['revision' => $receipt->material_revision, 'received_lot_id' => $lot->id, 'purchase_receipt_id' => $receipt->id]]);
-                \App\Services\Execution\Execution::claim($component, $sn);
+            $documentLines = [];
+            foreach ($batches as $index => $batch) {
+                $number = $receipt->putAwayLotNumber().(count($batches) > 1 ? '-B'.($index + 1) : '');
+                $lot = MaterialLot::create([
+                    'tenant_id' => $receipt->tenant_id,
+                    'material_id' => $material->id,
+                    'warehouse_id' => $location->warehouse_id,
+                    'inspection_id' => $inspection?->id,
+                    'lot_number' => $number,
+                    'extra_data' => ['parent_lot' => $inspection?->lot_number ?? $receipt->intake_code, 'revision' => $receipt->material_revision],
+                    'supplier_lot_no' => $batch['reference'],
+                    'supplier_reference' => $receipt->delivery_no,
+                    'unit_of_measure' => $material->unit_of_measure,
+                    'quantity_received' => $batch['quantity'],
+                    'quantity_available' => 0,
+                    'received_at' => $receipt->created_at,
+                    'status' => MaterialLot::STATUS_RELEASED,
+                    'created_by_id' => $actor->id,
+                ]);
+
+                foreach ($groups[$index] ?? [] as $sn) {
+                    \App\Services\Execution\Execution::require(! \App\Models\SerialUnit::findByIdentifier($sn), '零件序列号已登记。');
+                    $component = \App\Models\SerialUnit::create(['serial_no' => $sn, 'tenant_id' => $receipt->tenant_id, 'material_id' => $material->id, 'status' => \App\Models\SerialUnit::STATUS_COMPLETED,
+                        'extra_data' => ['revision' => $receipt->material_revision, 'received_lot_id' => $lot->id, 'purchase_receipt_id' => $receipt->id]]);
+                    \App\Services\Execution\Execution::claim($component, $sn);
+                }
+
+                $documentLines[] = [
+                    'material_id' => $material->id,
+                    'material_lot_id' => $lot->id,
+                    'lot_number' => $lot->lot_number,
+                    'quantity' => $batch['quantity'],
+                    'unit_of_measure' => $material->unit_of_measure,
+                ];
             }
 
             $document = $this->stock->createDraft([
@@ -168,13 +182,7 @@ class PurchaseReceivingService
                 'type' => StockDocument::TYPE_MATERIAL_RECEIPT,
                 'warehouse_id' => $location->warehouse_id,
                 'notes' => __('Delivery :delivery, row :row.', ['delivery' => $receipt->delivery_no, 'row' => $receipt->delivery_line_no]),
-                'lines' => [[
-                    'material_id' => $material->id,
-                    'material_lot_id' => $lot->id,
-                    'lot_number' => $lot->lot_number,
-                    'quantity' => $receipt->clearedQuantity(),
-                    'unit_of_measure' => $material->unit_of_measure,
-                ]],
+                'lines' => $documentLines,
             ], $actor);
             $this->stock->post($document, $actor);
 
@@ -187,6 +195,39 @@ class PurchaseReceivingService
 
             return $receipt;
         });
+    }
+
+    private function serialGroups(PurchaseReceipt $receipt, array $batches, ?string $tracking, array $serials, array $serialsByLot): array
+    {
+        if ($tracking !== 'serial') {
+            \App\Services\Execution\Execution::require($serials === [] && $serialsByLot === [], '批次物料不需要逐件录序列号。');
+
+            return [];
+        }
+
+        $groups = count($batches) > 1 ? $serialsByLot : [$serials];
+        \App\Services\Execution\Execution::require(array_keys($groups) === array_keys($batches)
+            && (count($batches) > 1 ? ! $serials : ! $serialsByLot), '请按各供应商批号录入序列号。');
+        $normalizer = app(\App\Support\UnitSerialisation::class);
+        foreach ($batches as $index => $batch) {
+            $group = array_map($normalizer->normalize(...), $groups[$index]);
+            sort($group, SORT_STRING);
+            \App\Services\Execution\Execution::require((float) count($group) === (float) $batch['quantity'], '各批号序列号数量须与放行数量相等。');
+            $groups[$index] = $group;
+        }
+        $all = array_merge(...$groups);
+        \App\Services\Execution\Execution::require(count($all) === count(array_filter(array_unique($all), 'strlen')), '零件序列号不能为空或重复。');
+
+        if ($receipt->put_away_at) {
+            $lotIds = $receipt->stockDocument->lines()->orderBy('sort_order')->pluck('material_lot_id');
+            $saved = \App\Models\SerialUnit::where('extra_data->purchase_receipt_id', $receipt->id)->get()->groupBy('extra_data.received_lot_id');
+            foreach ($lotIds as $index => $id) {
+                \App\Services\Execution\Execution::require($groups[$index] === $saved->get($id, collect())->pluck('serial_no')->sort(SORT_STRING)->values()->all(),
+                    '重复上架的零件序列号与首笔不一致。');
+            }
+        }
+
+        return $groups;
     }
 
     public function closeShort(PurchaseOrderLine $purchaseLine, string $reason, User $actor): void
@@ -205,7 +246,7 @@ class PurchaseReceivingService
 
     private function existingReceipt(PurchaseReceipt $existing, array $data): PurchaseReceipt
     {
-        if ((int) $existing->purchase_order_line_id !== (int) $data['purchase_line_id']
+        if ($existing->source_line || (int) $existing->purchase_order_line_id !== (int) $data['purchase_line_id']
             || (float) $existing->received_qty !== (float) $data['received_qty']
             || $existing->delivery_date !== ($data['delivery_date'] ?? null)
             || $existing->material_revision !== ($data['material_revision'] ?? null)

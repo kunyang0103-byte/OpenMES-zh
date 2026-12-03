@@ -59,9 +59,9 @@ class SyncExecutionErp extends Command
                 'posted_receipts.*.delivery_no' => 'required|string|max:80', 'posted_receipts.*.delivery_line_no' => 'required|string|max:40',
                 'posted_receipts.*.erp_reference' => 'required|string|max:100', 'posted_receipts.*.quantity' => 'required|numeric|gt:0',
             ])->validate();
-            Execution::require(! empty($p['lines']) || ! empty($data['boms']) || ! empty($data['sales']) || ! empty($data['posted_receipts']), '快照没有业务记录。');
+            Execution::require(! empty($p['lines']) || ! empty($p['delivery_lines']) || ! empty($data['boms']) || ! empty($data['sales']) || ! empty($data['posted_receipts']), '快照没有业务记录。');
             DB::transaction(function () use ($p, $data, $tenant) {
-                if (! empty($p['lines'])) {
+                if (! empty($p['lines']) || ! empty($p['delivery_lines'])) {
                     app(ImportPurchaseReceivingSnapshot::class)->importData($p, $tenant);
                 }
                 $at = Carbon::parse($data['snapshot_at'])->utc()->startOfSecond();

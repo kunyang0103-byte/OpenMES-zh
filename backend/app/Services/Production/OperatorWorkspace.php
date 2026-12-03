@@ -106,7 +106,7 @@ class OperatorWorkspace
         if ($floor) {
             $add('queue', $fqc && ! $operate ? '待放行工单' : '生产工单', '/operator/queue', ['/operator/queue', '/operator/workstation', '/operator/work-order', '/operator/packaging', '/operator/unit-labels']);
         }
-        if ($receive || $buyer) {
+        if ($receive || $buyer || $quality || $disposition) {
             $add('receiving', $receive ? '扫码收货' : '采购收货', '/operator/receiving', ['/operator/receiving']);
         }
         if ($inspect) {

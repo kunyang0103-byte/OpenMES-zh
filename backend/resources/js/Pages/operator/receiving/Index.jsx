@@ -3,6 +3,7 @@ import { Button, InlineAlert } from '@openmes/ui';
 import { useEffect, useRef, useState } from 'react';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import { __ } from '../../../lib/i18n';
+import DeliveryIntake from './DeliveryIntake';
 
 const route = '/operator/receiving';
 const panel = 'rounded-om bg-om-card border border-om-line p-5 space-y-4';
@@ -44,7 +45,7 @@ export default function Receiving() {
         event.preventDefault();
         router.get(
             route,
-            { order_no: orderNo.trim(), material_code: material.trim() },
+            { ...filter, order_no: orderNo.trim(), material_code: material.trim() },
             {
                 preserveState: true,
                 preserveScroll: true,
@@ -63,6 +64,8 @@ export default function Receiving() {
         <div className="mx-auto max-w-6xl space-y-5 px-3 pb-6">
             <Head title={__('Scan receiving')} />
             <h1 className="text-2xl font-semibold">{__('Scan receiving')}</h1>
+
+            {can.receive && <DeliveryIntake filter={filter} />}
 
             <form onSubmit={search} className={panel}>
                 <h2 className="text-lg font-semibold">{__('Find purchase lines')}</h2>
@@ -156,9 +159,7 @@ export default function Receiving() {
                         </details>
                     )}
 
-                    {matched?.receivable && matched.remaining_qty > 0 && can.receive && (
-                        <ReceiptForm key={matched.id} row={matched} />
-                    )}
+                    {matched && can.publish_standard && <StandardForm key={'standard-' + matched.id} row={matched} />}
                     {matched?.receivable && matched.remaining_qty > 0 && can.close && (
                         <CloseForm key={'close-' + matched.id} row={matched} />
                     )}
@@ -167,7 +168,13 @@ export default function Receiving() {
 
             <section className={panel}>
                 <div className="flex flex-wrap items-end justify-between gap-3">
-                    <h2 className="text-lg font-semibold">{__('Receiving records')}</h2>
+                    <div>
+                        <h2 className="text-lg font-semibold">
+                            {filter.delivery_no ? filter.supplier_code + ' / ' + filter.delivery_no : __('Receiving records')}
+                        </h2>
+                        <p className="text-sm text-om-muted">ERP 状态来自只读快照和回读凭据。</p>
+                        {filter.delivery_no && <Link href={route}>查看近期所有送货单</Link>}
+                    </div>
                     <form onSubmit={searchLot} className="flex gap-2 items-end">
                         <Field
                             label="Receiving batch barcode"
@@ -183,7 +190,7 @@ export default function Receiving() {
                 {receipts.length === 0 && <p className="text-sm text-om-muted">{__('No receiving records found.')}</p>}
                 <ul className="divide-y divide-om-line">
                     {receipts.map((receipt) => (
-                        <ReceiptRow key={receipt.id} receipt={receipt} can={can} scannedLot={filter.lot_code} />
+                        <ReceiptRow key={receipt.id} receipt={receipt} can={can} scannedLot={filter.lot_code} purchaseLines={purchaseLines} filter={filter} />
                     ))}
                 </ul>
             </section>
@@ -191,67 +198,23 @@ export default function Receiving() {
     );
 }
 
-function ReceiptForm({ row }) {
-    const form = useForm({
-        purchase_line_id: row.id,
-        order_no: row.order_no,
-        material_code: row.material.code,
-        delivery_no: '',
-        delivery_line_no: '',
-        supplier_code: row.supplier_code,
-        delivery_date: '',
-        material_revision: '',
-        supplier_lot_ref: '',
-        received_qty: '',
-    });
-    function submit(event) {
-        event.preventDefault();
-        form.post(route, { onSuccess: () => form.reset('delivery_line_no', 'supplier_lot_ref', 'received_qty') });
-    }
-    const field = (key, label, props) => (
-        <Field
-            label={label}
-            value={form.data[key]}
-            onChange={(event) => form.setData(key, event.target.value)}
-            error={form.errors[key]}
-            {...props}
-        />
-    );
+function StandardForm({ row }) {
+    const form = useForm({ mode: 'quality', certificate_name: '' });
     return (
-        <form onSubmit={submit} className="border-t border-om-line pt-4 space-y-3">
-            <h3 className="font-semibold">{__('Register delivery row')}</h3>
-            <div className="grid gap-3 sm:grid-cols-4">
-                {field('delivery_no', 'Delivery note number', { required: true, maxLength: 80 })}
-                {field('delivery_line_no', 'Delivery row number', { required: true, maxLength: 40 })}
-                {form.errors.supplier_code && (
-                    <p role="alert" className="text-om-blocked">
-                        {form.errors.supplier_code}
-                    </p>
-                )}
-                {row.revision &&
-                    field('material_revision', 'Scanned material revision', { required: true, maxLength: 80 })}
-                {field('received_qty', 'Quantity received', {
-                    required: true,
-                    type: 'number',
-                    min: '0.001',
-                    step: '0.001',
-                })}
-            </div>
-            <details open={form.errors.delivery_date || form.errors.supplier_lot_ref ? true : undefined}>
-                <summary className="cursor-pointer text-sm text-om-muted">补充送货日期或供应商批号</summary>
-                <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                    {field('delivery_date', 'Delivery date', { type: 'date' })}
-                    {field('supplier_lot_ref', 'Supplier lot ref', { maxLength: 100 })}
-                </div>
-            </details>
-            {form.errors.purchase_line_id && (
-                <p role="alert" className="text-sm text-om-blocked">
-                    {form.errors.purchase_line_id}
-                </p>
-            )}
-            <Button type="submit" loading={form.processing}>
-                {__('Register and send to inspection')}
-            </Button>
+        <form className="border-t border-om-line pt-4 flex flex-wrap gap-3 items-end" onSubmit={(event) => {
+            event.preventDefault();
+            form.post(route + '/purchase-lines/' + row.id + '/standard', { preserveScroll: true });
+        }}>
+            <label>
+                <span className="block mb-1.5 text-sm font-semibold">物料版本收货标准</span>
+                <select className="form-input" value={form.data.mode} onChange={(event) => form.setData('mode', event.target.value)}>
+                    <option value="quality">质量检验及签放</option>
+                    <option value="ordinary">普通收货</option>
+                </select>
+            </label>
+            <Field label="必需证件名称（选填）" maxLength={120} value={form.data.certificate_name} error={form.errors.certificate_name}
+                onChange={(event) => form.setData('certificate_name', event.target.value)} />
+            <Button type="submit" variant="secondary" loading={form.processing}>发布收货标准</Button>
         </form>
     );
 }
@@ -302,37 +265,123 @@ function CloseForm({ row }) {
     );
 }
 
-function ReceiptRow({ receipt, can, scannedLot }) {
+const holdLabels = {
+    unmatched: '暂收待采购核对',
+    electronic_mismatch: '送货明细不符 · 暂收待核',
+    purchase_unavailable: '采购行不可收或超出采购余额 · 暂收待核',
+    short: '短少 · 待采购核对',
+    over: '超出本行应到量 · 暂收待核',
+    no_arrival: '采购已核对 · 实到为零',
+    certificate_pending: '待补资料',
+    standard_pending: '待核对收货标准或检验方案',
+};
+
+function ReviewControls({ receipt, can, purchaseLines, filter }) {
+    const buyer = useForm({ purchase_review_note: '', purchase_line_id: '' });
+    const quality = useForm({ certificate_ref: '' });
+    const standard = useForm({});
+    if (receipt.intake_hold === 'certificate_pending' && can.record_certificate) {
+        return <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            quality.post(route + '/' + receipt.id + '/certificate', { preserveScroll: true });
+        }}>
+            <Field label={receipt.certificate_name + '的证件编号或存档索引'} required maxLength={150}
+                value={quality.data.certificate_ref} error={quality.errors.certificate_ref}
+                onChange={(event) => quality.setData('certificate_ref', event.target.value)} />
+            <Button type="submit" variant="secondary" loading={quality.processing}>质量确认资料齐全</Button>
+        </form>;
+    }
+    if (receipt.intake_hold === 'standard_pending' && can.publish_standard) {
+        return <Button type="button" variant="secondary" loading={standard.processing}
+            onClick={() => standard.post(route + '/' + receipt.id + '/refresh-standard', { preserveScroll: true })}>重新核对标准</Button>;
+    }
+    if (!can.close || !['unmatched', 'electronic_mismatch', 'purchase_unavailable', 'short', 'over'].includes(receipt.intake_hold)) return null;
+
+    const source = receipt.source_line;
+    const candidates = purchaseLines.filter((row) =>
+        row.order_no === source.order_no && row.material.code === source.material_code && row.supplier_code === receipt.supplier_code
+        && (source.purchase_line_no == null || row.line_no === source.purchase_line_no)
+        && (source.organization_code == null || row.organization_code === source.organization_code)
+        && (source.material_revision == null || row.revision === source.material_revision)
+    );
+    return (
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            buyer.post(route + '/' + receipt.id + '/review', { preserveScroll: true });
+        }}>
+            {receipt.intake_hold === 'unmatched' && candidates.length > 1 && (
+                <label>
+                    <span className="block mb-1.5 text-sm font-semibold">核对采购行</span>
+                    <select className="form-input" required value={buyer.data.purchase_line_id}
+                        onChange={(event) => buyer.setData('purchase_line_id', event.target.value)}>
+                        <option value="">选择采购行</option>
+                        {candidates.map((row) => <option key={row.id} value={row.id}>
+                            {[row.organization_code, row.order_no, row.line_no, row.project_no].filter(Boolean).join(' / ')}
+                        </option>)}
+                    </select>
+                </label>
+            )}
+            {receipt.intake_hold === 'unmatched' && candidates.length === 0 && (
+                <Link className="text-om-accent" href={route} data={{ ...filter, order_no: source.order_no, material_code: source.material_code }}>
+                    查找候选采购行
+                </Link>
+            )}
+            <Field label="采购核对依据" required maxLength={500} value={buyer.data.purchase_review_note} error={buyer.errors.purchase_review_note}
+                onChange={(event) => buyer.setData('purchase_review_note', event.target.value)} />
+            <Button type="submit" variant="secondary" loading={buyer.processing}>确认实收及采购行</Button>
+        </form>
+    );
+}
+
+function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
     const verifiedLot = scannedLot && scannedLot === receipt.putaway_lot;
     const form = useForm({ lot_code: '', location_code: '' });
     const locationInput = useRef(null);
     const [serials, setSerials] = useState('');
+    const [batchSerials, setBatchSerials] = useState({});
     const inspection = receipt.inspection;
+    const lots = receipt.supplier_lots ?? [];
     const state = receipt.put_away_at
         ? 'Put away in MES'
-        : receipt.can_put_away
-          ? 'Ready for put-away'
-          : inspection.status === 'pending'
-            ? 'Awaiting inspection'
-            : 'Held for quality decision';
+        : receipt.intake_hold ? holdLabels[receipt.intake_hold]
+        : receipt.can_put_away ? 'Ready for put-away'
+        : inspection?.status === 'pending' ? 'Awaiting inspection'
+        : inspection?.status === 'pass' && !inspection.disposition ? '待质量签放'
+        : 'Held for quality decision';
     return (
         <li className="py-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <p className="font-semibold">
-                        {receipt.delivery_no} / {receipt.delivery_line_no} · {inspection.material.name}
+                        {receipt.supplier_code} · {receipt.delivery_no} / {receipt.delivery_line_no} · {receipt.material?.name ?? receipt.source_line?.material_code}
                     </p>
                     <p className="font-mono text-sm">
-                        {receipt.putaway_lot ?? inspection.lot_number} ·{' '}
-                        {Number(receipt.resolution?.accepted_qty ?? receipt.received_qty)}
+                        {receipt.putaway_lot} · 实到 {Number(receipt.received_qty)}
+                        {receipt.expected_qty != null && ' / 应到 ' + Number(receipt.expected_qty)}
+                        {receipt.resolution && ' · 放行 ' + Number(receipt.resolution.accepted_qty)}
                     </p>
+                    {(receipt.purchase_line || receipt.source_line) && <p className="text-sm text-om-muted">
+                        采购单 {receipt.purchase_line?.order_no ?? receipt.source_line?.order_no}
+                        {(receipt.purchase_line?.line_no ?? receipt.source_line?.purchase_line_no) &&
+                            ' / ' + (receipt.purchase_line?.line_no ?? receipt.source_line?.purchase_line_no)}
+                    </p>}
+                    {receipt.certificate_name && <p className="text-sm">{receipt.certificate_name} · {receipt.certificate_ref ?? '待补'}</p>}
+                    {receipt.purchase_review_note && <p className="text-sm">采购核对 · {receipt.purchase_review_note}</p>}
+                    {lots.map((batch, index) => (
+                        <p className="text-sm" key={batch.reference}>
+                            {batch.reference} · {Number(batch.quantity)}
+                            {lots.length > 1 && can.receive && (
+                                <a className="ml-2 text-om-accent" target="_blank" rel="noreferrer" href={route + '/' + receipt.id + '/label?batch=' + index}>批次标签</a>
+                            )}
+                        </p>
+                    ))}
                 </div>
                 <span className="text-sm text-om-muted">
                     {__(state)}
                     {receipt.location && ' · ' + receipt.location.code}
                     {receipt.put_away_at &&
-                        (receipt.erp_synced ? ' · ERP 已过账 ' + receipt.erp_reference : ' · ERP 待核对')}
-                    {['reject', 'return_to_supplier', 'scrap', 'quarantine'].includes(inspection.disposition) &&
+                        (receipt.erp_synced ? ' · ERP 回读已匹配 ' + receipt.erp_reference : ' · ERP 回读待核对')}
+                    {['reject', 'return_to_supplier', 'scrap', 'quarantine'].includes(inspection?.disposition) &&
                         !receipt.resolution &&
                         ' · ' +
                             { reject: '拒收', return_to_supplier: '退供应商', scrap: '报废', quarantine: '已隔离' }[
@@ -345,16 +394,17 @@ function ReceiptRow({ receipt, can, scannedLot }) {
                             隔离批标签 · {Number(receipt.resolution.held_qty)}
                         </a>
                     )}
-                    {can.inspect && (
+                    {can.inspect && inspection && (
                         <Link href={'/operator/inspections/' + inspection.id}>{__('Open inspection')}</Link>
                     )}
-                    {can.receive && (
+                    {can.receive && receipt.putaway_lot && (
                         <a target="_blank" rel="noreferrer" href={route + '/' + receipt.id + '/label'}>
                             {__('Receiving batch label')}
                         </a>
                     )}
                 </div>
             </div>
+            <ReviewControls receipt={receipt} can={can} purchaseLines={purchaseLines} filter={filter} />
             {can.receive && receipt.can_put_away && (
                 <form
                     className="flex flex-wrap gap-3 items-end"
@@ -364,6 +414,9 @@ function ReceiptRow({ receipt, can, scannedLot }) {
                             ...v,
                             lot_code: verifiedLot ? scannedLot : v.lot_code,
                             serials: serials.split(/\s+/).filter(Boolean),
+                            serials_by_lot: receipt.material?.tracking_type === 'serial' && lots.length > 1
+                                ? lots.map((batch) => (batchSerials[batch.reference] ?? '').split(/\s+/).filter(Boolean))
+                                : [],
                         }));
                         form.post(route + '/' + receipt.id + '/put-away', { preserveScroll: true });
                     }}
@@ -393,7 +446,7 @@ function ReceiptRow({ receipt, can, scannedLot }) {
                         error={form.errors.location_code}
                         onChange={(event) => form.setData('location_code', event.target.value)}
                     />
-                    {inspection.material.tracking_type === 'serial' && (
+                    {receipt.material?.tracking_type === 'serial' && lots.length <= 1 && (
                         <label>
                             零件序列号（逐件扫码）
                             <textarea
@@ -404,6 +457,13 @@ function ReceiptRow({ receipt, can, scannedLot }) {
                             />
                         </label>
                     )}
+                    {receipt.material?.tracking_type === 'serial' && lots.length > 1 && lots.map((batch) => (
+                        <label key={batch.reference}>
+                            {batch.reference}序列号
+                            <textarea className="form-input w-full" required value={batchSerials[batch.reference] ?? ''}
+                                onChange={(event) => setBatchSerials((previous) => ({ ...previous, [batch.reference]: event.target.value }))} />
+                        </label>
+                    ))}
                     {form.errors.execution && (
                         <p role="alert" className="text-om-blocked">
                             {form.errors.execution}

@@ -91,7 +91,7 @@ class InspectionController extends Controller
                 'results' => fn ($q) => $q->orderBy('id'),
                 'material:id,code,name,unit_of_measure',
                 'plan:id,name,version',
-                'inspector:id,name', 'purchaseReceipt:id,inspection_id,delivery_no,delivery_line_no,put_away_at',
+                'inspector:id,name', 'purchaseReceipt:id,inspection_id,delivery_no,delivery_line_no,supplier_lots,intake_code,put_away_at',
             ]),
             'dispositions' => array_values(array_filter(
                 Inspection::DISPOSITIONS,

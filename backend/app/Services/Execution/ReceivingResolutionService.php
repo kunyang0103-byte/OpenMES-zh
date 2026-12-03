@@ -19,6 +19,8 @@ class ReceivingResolutionService
         Execution::require(! $receipt->put_away_at && in_array($inspection->status, [Inspection::STATUS_FAIL, Inspection::STATUS_CONDITIONAL], true)
             && ! $inspection->isRejected() && ! DB::table('receiving_resolutions')->where('purchase_receipt_id', $receipt->id)->exists(), '该批次不允许新建分拣或让步处置。');
         $held = round((float) $receipt->received_qty - $qty, 3);
+        Execution::require($held === 0.0 || count($receipt->supplier_lots ?? []) <= 1,
+            '多个供应商批号的送货行需按实际批号核清隔离数量，不能按合计数量释放。');
         Execution::require($qty > 0 && $held >= 0 && ($held > 0 || $deviation), '整批检验异常要全量接收，须走让步会签。');
         $lot = null;
         if ($held > 0) {
@@ -46,6 +48,7 @@ class ReceivingResolutionService
     public function returnToSupplier(PurchaseReceipt $receipt, string $reference, float $qty, string $reason, User $actor): void
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
+        Execution::require((bool) $receipt->inspection_id && (bool) $receipt->purchase_order_line_id, '该收货行没有可办理退货的质量处置。');
         \App\Models\PurchaseOrderLine::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($receipt->purchase_order_line_id);
         $receipt = PurchaseReceipt::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($receipt->id);
         $r = $receipt->resolution();

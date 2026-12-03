@@ -110,7 +110,14 @@ export default function InspectionShow() {
                 </section>
             )}
 
-            {!pending && !decided && !can.disposition && !(inspection.purchase_receipt && inspection.status === 'pass') && (
+            {!!inspection.purchase_receipt?.supplier_lots?.length && (
+                <ul className="text-sm text-om-muted">
+                    {inspection.purchase_receipt.supplier_lots.map((batch) => <li key={batch.reference}>
+                        供应商批号 {batch.reference} · {Number(batch.quantity)}
+                    </li>)}
+                </ul>
+            )}
+            {!pending && !decided && !can.disposition && (!inspection.purchase_receipt || inspection.purchase_receipt.intake_code || inspection.status !== 'pass') && (
                 <InlineAlert severity="info" title={__('Awaiting disposition.')}>
                     {__('A person with the quality disposition permission decides whether this lot is released.')}
                 </InlineAlert>

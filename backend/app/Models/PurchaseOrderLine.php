@@ -38,12 +38,13 @@ class PurchaseOrderLine extends Model
         return $this->hasMany(PurchaseReceipt::class);
     }
 
-    public function remainingQuantity(string|float|null $received = null): float
+    public function remainingQuantity(string|float|null $received = null, ?int $excludingReceiptId = null): float
     {
-        $received ??= $this->receipts()->sum('received_qty');
+        $included = $this->receipts()->when($excludingReceiptId !== null, fn ($rows) => $rows->whereKeyNot($excludingReceiptId));
+        $received ??= (clone $included)->sum('received_qty');
 
         $returned = \Illuminate\Support\Facades\DB::table('receiving_supplier_returns')
-            ->whereIn('purchase_receipt_id', $this->receipts()->select('id'))->sum('quantity');
+            ->whereIn('purchase_receipt_id', $included->select('id'))->sum('quantity');
 
         return max(0, round((float) $this->ordered_qty - (float) $this->baseline_received_qty - (float) $received + (float) $returned, 3));
     }

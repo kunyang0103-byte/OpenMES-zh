@@ -3,11 +3,14 @@
 namespace App\Console\Commands;
 
 use App\Models\Material;
+use App\Models\PurchaseDeliveryLine;
 use App\Models\PurchaseOrderLine;
 use App\Models\ReceivingLocation;
 use App\Models\Tenant;
 use App\Models\Warehouse;
+use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -44,7 +47,7 @@ class ImportPurchaseReceivingSnapshot extends Command
             return self::FAILURE;
         }
 
-        $this->info(sprintf('Loaded %d purchase lines and %d receiving locations.', count($data['lines']), count($data['locations'] ?? [])));
+        $this->info(sprintf('Loaded %d purchase lines and %d receiving locations.', count($data['lines'] ?? []), count($data['locations'] ?? [])));
 
         return self::SUCCESS;
     }
@@ -53,7 +56,7 @@ class ImportPurchaseReceivingSnapshot extends Command
     {
         $data = Validator::make($payload, [
             'snapshot_at' => ['required', 'date'],
-            'lines' => ['required', 'array', 'min:1'],
+            'lines' => ['required_without:delivery_lines', 'array', 'min:1'],
             'lines.*' => ['array:organization_code,order_no,line_no,material_code,supplier_code,project_no,revision,ordered_qty,baseline_received_qty,erp_receivable'],
             'lines.*.organization_code' => ['required', 'string', 'max:40'],
             'lines.*.order_no' => ['required', 'string', 'max:80'],
@@ -65,6 +68,17 @@ class ImportPurchaseReceivingSnapshot extends Command
             'lines.*.ordered_qty' => ['required', 'numeric', 'decimal:0,3', 'min:0.001', 'max:999999999999.999'],
             'lines.*.baseline_received_qty' => ['required', 'numeric', 'decimal:0,3', 'min:0', 'max:999999999999.999'],
             'lines.*.erp_receivable' => ['required', 'boolean'],
+            'delivery_lines' => ['sometimes', 'array', 'min:1'],
+            'delivery_lines.*' => ['array:supplier_code,delivery_no,delivery_line_no,organization_code,order_no,purchase_line_no,material_code,material_revision,expected_qty'],
+            'delivery_lines.*.supplier_code' => ['required', 'string', 'max:80'],
+            'delivery_lines.*.delivery_no' => ['required', 'string', 'max:80'],
+            'delivery_lines.*.delivery_line_no' => ['required', 'string', 'max:40'],
+            'delivery_lines.*.organization_code' => ['nullable', 'string', 'max:40'],
+            'delivery_lines.*.order_no' => ['required', 'string', 'max:80'],
+            'delivery_lines.*.purchase_line_no' => ['nullable', 'string', 'max:40'],
+            'delivery_lines.*.material_code' => ['required', 'string', 'max:100'],
+            'delivery_lines.*.material_revision' => ['nullable', 'string', 'max:80'],
+            'delivery_lines.*.expected_qty' => ['required', 'numeric', 'decimal:0,3', 'min:0.001', 'max:999999999999.999'],
             'locations' => ['sometimes', 'array'],
             'locations.*' => ['array:warehouse_code,code,name'],
             'locations.*.warehouse_code' => ['required', 'string', 'max:100'],
@@ -75,13 +89,31 @@ class ImportPurchaseReceivingSnapshot extends Command
         DB::transaction(function () use ($data, $tenantId) {
             $at = Carbon::parse($data['snapshot_at'])->utc()->startOfSecond();
             $seen = [];
-            foreach ($data['lines'] as $line) {
+            foreach ($data['lines'] ?? [] as $line) {
                 $key = json_encode([$line['organization_code'], $line['order_no'], $line['line_no']], JSON_THROW_ON_ERROR);
                 if (isset($seen[$key])) {
                     throw new \DomainException('The snapshot contains a duplicate purchase line.');
                 }
                 $seen[$key] = true;
                 $this->syncLine($line, $tenantId, $at);
+            }
+            $seenDelivery = [];
+            foreach ($data['delivery_lines'] ?? [] as $line) {
+                $key = ['tenant_key' => $tenantId ?? 0, ...Arr::only($line, ['supplier_code', 'delivery_no', 'delivery_line_no'])];
+                $identity = json_encode($key, JSON_THROW_ON_ERROR);
+                if (isset($seenDelivery[$identity])) {
+                    throw new \DomainException('The snapshot contains a duplicate supplier delivery row.');
+                }
+                $seenDelivery[$identity] = true;
+
+                $source = array_replace(array_fill_keys(PurchaseDeliveryIntakeService::SOURCE_FIELDS, null),
+                    Arr::only($line, PurchaseDeliveryIntakeService::SOURCE_FIELDS));
+                $source['expected_qty'] = PurchaseDeliveryIntakeService::decimal($line['expected_qty']);
+                $previous = PurchaseDeliveryLine::where($key)->lockForUpdate()->first();
+                if ($previous && ($previous->snapshot_at->gt($at) || Arr::sortRecursive($previous->source_line) !== Arr::sortRecursive($source))) {
+                    throw new \DomainException('The snapshot changes a supplier delivery row or is older than its loaded version.');
+                }
+                ($previous ?? new PurchaseDeliveryLine($key))->fill(['source_line' => $source, 'snapshot_at' => $at])->save();
             }
             foreach ($data['locations'] ?? [] as $location) {
                 $this->syncLocation($location, $tenantId);

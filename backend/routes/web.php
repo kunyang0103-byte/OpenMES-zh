@@ -309,6 +309,12 @@ Route::middleware('auth')->group(function () {
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
             Route::get('/', 'index')->name('index');
             Route::post('/', 'store')->name('store');
+            Route::get('/delivery', 'deliveryLookup')->name('delivery');
+            Route::post('/intake', 'intake')->name('intake');
+            Route::post('/{receipt}/review', 'review')->name('review')->whereNumber('receipt');
+            Route::post('/{receipt}/certificate', 'certificate')->name('certificate')->whereNumber('receipt');
+            Route::post('/{receipt}/refresh-standard', 'refreshStandard')->name('refresh-standard')->whereNumber('receipt');
+            Route::post('/purchase-lines/{purchaseLine}/standard', 'publishStandard')->name('publish-standard')->whereNumber('purchaseLine');
             Route::get('/{receipt}/label', 'label')->name('label')->whereNumber('receipt');
             Route::post('/{receipt}/put-away', 'putAway')->name('put-away')->whereNumber('receipt');
             Route::post('/purchase-lines/{purchaseLine}/close', 'close')->name('close')->whereNumber('purchaseLine');

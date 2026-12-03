@@ -13,12 +13,19 @@ class PurchaseReceipt extends Model
     protected $fillable = [
         'tenant_id', 'purchase_order_line_id', 'inspection_id', 'supplier_code', 'delivery_no',
         'delivery_line_no', 'delivery_date', 'material_revision', 'received_qty', 'received_by_id',
+        'intake_code', 'source_line', 'supplier_lots', 'expected_qty', 'intake_hold', 'intake_standard_id',
+        'purchase_reviewed_by_id', 'purchase_reviewed_at', 'purchase_review_note', 'certificate_ref',
+        'certificate_recorded_by_id', 'certificate_recorded_at',
         'receiving_location_id', 'stock_document_id', 'put_away_by_id', 'put_away_at',
     ];
 
     protected function casts(): array
     {
-        return ['received_qty' => 'decimal:3', 'put_away_at' => 'datetime'];
+        return [
+            'received_qty' => 'decimal:3', 'expected_qty' => 'decimal:3', 'put_away_at' => 'datetime',
+            'source_line' => 'array', 'supplier_lots' => 'array',
+            'purchase_reviewed_at' => 'datetime', 'certificate_recorded_at' => 'datetime',
+        ];
     }
 
     public function purchaseOrderLine(): BelongsTo
@@ -29,6 +36,11 @@ class PurchaseReceipt extends Model
     public function inspection(): BelongsTo
     {
         return $this->belongsTo(Inspection::class);
+    }
+
+    public function intakeStandard(): BelongsTo
+    {
+        return $this->belongsTo(PurchaseIntakeStandard::class);
     }
 
     public function location(): BelongsTo
@@ -46,9 +58,9 @@ class PurchaseReceipt extends Model
         return \Illuminate\Support\Facades\DB::table('receiving_resolutions')->where('purchase_receipt_id', $this->id)->first();
     }
 
-    public function putAwayLotNumber(): string
+    public function putAwayLotNumber(): ?string
     {
-        return $this->inspection->lot_number.($this->resolution() ? '-P' : '');
+        return $this->inspection ? $this->inspection->lot_number.($this->resolution() ? '-P' : '') : $this->intake_code;
     }
 
     public function clearedQuantity(): float
@@ -58,14 +70,19 @@ class PurchaseReceipt extends Model
 
     public function canPutAway(): bool
     {
+        if ($this->put_away_at || $this->intake_hold || ! $this->purchase_order_line_id) {
+            return false;
+        }
+        if (! $this->inspection) {
+            return $this->intakeStandard?->mode === PurchaseIntakeStandard::MODE_ORDINARY;
+        }
         if ($resolution = $this->resolution()) {
-            return ! $this->put_away_at && ! $this->inspection->isRejected() && $resolution->accepted_qty > 0
+            return ! $this->inspection->isRejected() && $resolution->accepted_qty > 0
+                && (count($this->supplier_lots ?? []) <= 1 || (float) $resolution->held_qty === 0.0)
                 && (! $resolution->deviation || ($resolution->engineering_by && $resolution->purchasing_by));
         }
 
-        return $this->put_away_at === null && (
-            $this->inspection->isAccepted()
-            || ($this->inspection->status === Inspection::STATUS_PASS && ! $this->inspection->hasDecision())
-        );
+        return $this->inspection->isAccepted()
+            || (! $this->source_line && $this->inspection->status === Inspection::STATUS_PASS && ! $this->inspection->hasDecision());
     }
 }

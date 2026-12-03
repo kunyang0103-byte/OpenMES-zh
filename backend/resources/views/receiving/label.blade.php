@@ -12,6 +12,9 @@
 <main>
     <strong>{{ $material }}</strong>
     <p>{{ $delivery }} / {{ $row }}</p>
+    @if ($supplierLot)
+        <p>{{ $supplierLot }}</p>
+    @endif
     <img width="{{ $width }}" height="50" alt="{{ $number }}" src="data:image/png;base64,{{ base64_encode($barcode) }}">
     <p>{{ $number }}</p>
 </main>
