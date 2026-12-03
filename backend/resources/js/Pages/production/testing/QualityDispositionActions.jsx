@@ -18,23 +18,26 @@ function Disposition({ offer, unit, steps }) {
             <p>{process}</p>
             {offer.pending_review && <p role="status">本次返工范围内仍有报告待质量复核。</p>}
             {offer.can_sign && (
-                <form className="tr-action" onSubmit={(event) => {
-                    event.preventDefault();
-                    setSignature({ actionUrl, challengeUrl: actionUrl + '/signature', data: {
-                        serial: unit.serial_no || unit.psn,
-                        number: offer.test_step,
-                        report_id: offer.report_id,
-                        reason: reason.trim(),
-                        return_traveler: 1,
-                        traveler_tab: '质量与返工',
-                    } });
-                }}>
-                    <label className="tr-input">
-                        <span>质量处置说明</span>
-                        <input required maxLength={1500} value={reason} onChange={(event) => setReason(event.target.value)} />
-                    </label>
-                    <button type="submit" className="tr-button" disabled={!reason.trim()}>{title}</button>
-                </form>
+                <>
+                    <a href={'/operator/execution/test-reports/' + offer.report_id + '/original'}>获取原始测试报告</a>
+                    <form className="tr-action" onSubmit={(event) => {
+                        event.preventDefault();
+                        setSignature({ actionUrl, challengeUrl: actionUrl + '/signature', data: {
+                            serial: unit.serial_no || unit.psn,
+                            number: offer.test_step,
+                            report_id: offer.report_id,
+                            reason: reason.trim(),
+                            return_traveler: 1,
+                            traveler_tab: '质量与返工',
+                        } });
+                    }}>
+                        <label className="tr-input">
+                            <span>质量处置说明</span>
+                            <input required maxLength={1500} value={reason} onChange={(event) => setReason(event.target.value)} />
+                        </label>
+                        <button type="submit" className="tr-button" disabled={!reason.trim()}>{title}</button>
+                    </form>
+                </>
             )}
             {signature && (
                 <QualitySignatureDialog request={signature} title={title} description={process}
