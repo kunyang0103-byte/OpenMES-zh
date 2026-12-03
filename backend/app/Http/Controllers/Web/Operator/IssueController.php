@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
-use App\Models\Issue;
 use App\Models\IssueType;
 use App\Models\WorkOrder;
 use App\Services\CustomFieldService;
@@ -31,21 +30,14 @@ class IssueController extends Controller
 
         $issueType = IssueType::findOrFail($validated['issue_type_id']);
 
-        $issue = Issue::create([
+        $issues->createIssue([
             'work_order_id' => $workOrder->id,
             'issue_type_id' => $issueType->id,
             'title' => $validated['title'],
             'description' => $validated['description'] ?? null,
-            'status' => Issue::STATUS_OPEN,
             'reported_by_id' => auth()->id(),
-            'reported_at' => now(),
             'custom_fields' => $cf->touched($request) ? ($cf->fromRequest($request, 'issue') ?: null) : null,
         ]);
-
-        // If the issue type is blocking, block the work order
-        if ($issue->blocks_work_order) {
-            $issues->blockWorkOrder($workOrder->id);
-        }
 
         return redirect()->back()->with('success', __('Issue reported successfully.'));
     }

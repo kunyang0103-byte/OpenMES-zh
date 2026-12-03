@@ -1,0 +1,107 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\Issue;
+use App\Models\Line;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Support\ShiftWindow;
+use Carbon\Carbon;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+class ProductionShiftReport
+{
+    public function __construct(private ProductionTimeService $time) {}
+
+    public function forDate(Line $line, User $actor, Carbon $date): array
+    {
+        $day = $date->toDateString();
+        $orders = WorkOrder::query()->where('tenant_id', $actor->tenant_id)->forUser($actor)->where('line_id', $line->id)
+            ->whereNotNull('execution_release_id')->select('work_orders.id');
+        $cards = DB::table('execution_cards as c')->whereIn('c.work_order_id', clone $orders);
+        $passes = DB::table('execution_passes as p')->whereIn('p.card_id', (clone $cards)->select('c.id'));
+        $rows = DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
+            ->join('workstations as w', 'w.id', '=', 'r.workstation_id')->leftJoin('users as a', 'a.id', '=', 's.user_id')
+            ->whereIn('p.id', (clone $passes)->select('p.id'))->where('s.business_date', $day)->whereNull('s.superseded_at')
+            ->orderBy('s.started_at')->orderBy('s.id')->get([
+                's.id', 's.user_id', 'a.name as person', 'r.workstation_id', 'w.code as station_code', 'w.name as station',
+                's.started_at', 's.ended_at', 's.shift_started_at', 's.shift_ends_at', 's.shift_name', 's.source', 's.end_reason',
+                'o.order_no', 'u.serial_no', 'u.psn', 'p.step_no', 'p.cycle',
+            ]);
+
+        $shifts = [];
+        foreach ($rows->groupBy('shift_started_at') as $start => $segments) {
+            $first = $segments->first();
+            $shifts[$start] = [
+                'name' => $first->shift_name, 'start' => $start, 'end' => $first->shift_ends_at,
+                'completed_steps' => 0, 'completed_units' => 0, 'pending' => $segments->whereNull('ended_at')->count(),
+                'workers' => $this->totals($segments->whereNotNull('user_id'), 'user_id', 'person'),
+                'equipment' => $this->totals($segments->whereNull('user_id'), 'workstation_id', 'station'),
+                'segments' => $segments->map(fn ($row) => [
+                    ...((array) $row), 'state' => $row->ended_at ? 'closed' : (Carbon::parse($row->shift_ends_at)->lte(now()) ? 'missing_end' : 'active'),
+                ])->values(),
+            ];
+        }
+
+        $dateLimit = $date->copy()->addDays(2)->startOfDay();
+        foreach ((clone $passes)->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)->pluck('p.finished_at') as $at) {
+            $window = $this->time->window($line->id, Carbon::parse($at));
+            if ($window->businessDate === $day) {
+                $key = $this->includeWindow($shifts, $window);
+                $shifts[$key]['completed_steps']++;
+            }
+        }
+        foreach ((clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at') as $at) {
+            $window = $this->time->window($line->id, Carbon::parse($at));
+            if ($window->businessDate === $day) {
+                $key = $this->includeWindow($shifts, $window);
+                $shifts[$key]['completed_units']++;
+            }
+        }
+        ksort($shifts);
+        $end = $shifts ? Carbon::parse(max(array_column($shifts, 'end'))) : $date->copy()->endOfDay();
+        $start = $shifts ? Carbon::parse(array_key_first($shifts)) : $date;
+        $issues = Issue::query()->whereIn('work_order_id', clone $orders)->where('reported_at', '<', $end)
+            ->where(fn ($query) => $query->whereNull('resolved_at')->orWhere('resolved_at', '>', $start))
+            ->with('workOrder:id,order_no')->latest('reported_at')->get()->map(fn ($issue) => [
+                'id' => $issue->id, 'order' => $issue->workOrder?->order_no, 'reason' => $issue->title, 'state' => $issue->status,
+                'started_at' => $issue->reported_at?->toDateTimeString(), 'ended_at' => $issue->resolved_at?->toDateTimeString(),
+            ]);
+        $holds = DB::table('execution_holds as h')->join('batches as b', 'b.id', '=', 'h.batch_id')
+            ->join('work_orders as w', 'w.id', '=', 'b.work_order_id')->whereIn('w.id', clone $orders)
+            ->where('h.created_at', '<', $end)->where(fn ($query) => $query->whereNull('h.cleared_at')->orWhere('h.cleared_at', '>', $start))
+            ->latest('h.created_at')->get(['h.id', 'w.order_no as order', 'h.reason', 'h.kind as state', 'h.created_at as started_at', 'h.cleared_at as ended_at']);
+
+        return ['shifts' => array_values($shifts), 'issues' => $issues, 'holds' => $holds];
+    }
+
+    private function includeWindow(array &$shifts, ShiftWindow $window): string
+    {
+        $start = $window->start->toDateTimeString();
+        $shifts[$start] ??= ['name' => $window->shift?->name ?? ($window->start->hour === 6 ? '白班' : '夜班'),
+            'start' => $start, 'end' => $window->end->toDateTimeString(), 'completed_steps' => 0,
+            'completed_units' => 0, 'pending' => 0, 'workers' => [], 'equipment' => [], 'segments' => []];
+
+        return $start;
+    }
+
+    private function totals(Collection $segments, string $key, string $label): Collection
+    {
+        return $segments->groupBy($key)->map(function (Collection $rows, $id) use ($label) {
+            $seconds = 0;
+            $cursor = 0;
+            foreach ($rows->whereNotNull('ended_at') as $row) {
+                $from = Carbon::parse($row->started_at)->timestamp;
+                $until = Carbon::parse($row->ended_at)->min(Carbon::parse($row->shift_ends_at))->timestamp;
+                $seconds += max(0, $until - max($from, $cursor));
+                $cursor = max($until, $cursor);
+            }
+
+            return ['id' => (int) $id, 'label' => $rows->first()->$label, 'seconds' => $seconds];
+        })->values();
+    }
+}

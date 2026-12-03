@@ -156,13 +156,22 @@ class WorkOrderController extends Controller
 
         // The panel's Report issue asks for the issue custom fields too.
         $issueCustomFields = app(\App\Services\CustomFieldService::class)->clientConfig('issue');
+        $actor = $request->user();
+        $canOperateSerial = \App\Services\Execution\Execution::can($actor, \App\Services\Execution\Execution::OPERATE);
+        $canReadProductionTime = $canOperateSerial || \App\Services\Execution\Execution::can($actor, \App\Services\Execution\Execution::SUPERVISE);
+        $dispatchQueue = null;
+        if ($canOperateSerial && $activeWorkOrders->contains(fn (WorkOrder $order) => $order->execution_release_id)) {
+            $ranked = WorkOrder::whereIn('id', $activeWorkOrders->modelKeys())->whereNotNull('execution_release_id')
+                ->where('tenant_id', $actor->tenant_id)->forUser($actor)->byPriority()->get();
+            $dispatchQueue = app(\App\Services\Execution\ProductionDispatchQueue::class)->forOrders($ranked, $actor);
+        }
 
         return Inertia::render('operator/Queue', compact(
             'hooks', 'shiftSummary', 'stationPicker', 'issueCustomFields',
             'activeWorkOrders', 'completedWorkOrders', 'line', 'selectedWorkstation',
             'lineStatuses', 'issueTypes', 'workflowMode', 'doneStatusIds',
             'trackingMode', 'workstationQueue', 'workstationNotStarted', 'lineWorkstations',
-            'downtimeReasons', 'activeDowntime'
+            'downtimeReasons', 'activeDowntime', 'dispatchQueue', 'canReadProductionTime'
         ));
     }
 

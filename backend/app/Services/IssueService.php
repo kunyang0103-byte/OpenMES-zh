@@ -10,6 +10,7 @@ use App\Models\ScrapEntry;
 use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\ProductionTimeService;
 use App\Services\Production\DowntimeService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -41,7 +42,7 @@ class IssueService
 
             // If this is a blocking issue, block the work order
             if ($issue->blocks_work_order) {
-                $this->blockWorkOrder($issue->work_order_id);
+                $this->blockWorkOrder($issue->work_order_id, $issue->reportedBy);
             }
 
             Log::info('Issue created', [
@@ -127,10 +128,11 @@ class IssueService
     {
         $line = Line::findOrFail($issue->workOrder->line_id);
 
+        $reporter = User::findOrFail($userId);
         $downtime = $this->downtimes()->start(
             line: $line,
             reasonId: (int) $lineBlock['downtime_reason_id'],
-            user: User::findOrFail($userId),
+            user: $reporter,
             workstationId: $lineBlock['workstation_id'] ?? null,
             notes: $issue->title,
         );
@@ -139,8 +141,9 @@ class IssueService
 
         WorkOrder::where('line_id', $line->id)
             ->whereIn('status', WorkOrder::BLOCKABLE_STATUSES)
+            ->orderBy('id')
             ->pluck('id')
-            ->each(fn (int $id) => $this->blockWorkOrder($id));
+            ->each(fn (int $id) => $this->blockWorkOrder($id, $reporter));
     }
 
     /**
@@ -282,12 +285,16 @@ class IssueService
      * Block a work order, remembering the status the block replaces so
      * unblocking can put it back.
      */
-    public function blockWorkOrder(int $workOrderId): void
+    public function blockWorkOrder(int $workOrderId, ?User $reporter = null): void
     {
-        $workOrder = WorkOrder::findOrFail($workOrderId);
-
-        // Already blocked, finished, or held by a stop of its own: leave it.
-        if (in_array($workOrder->status, WorkOrder::BLOCKABLE_STATUSES, true)) {
+        DB::transaction(function () use ($workOrderId, $reporter) {
+            $workOrder = WorkOrder::whereKey($workOrderId)->lockForUpdate()->firstOrFail();
+            if (! in_array($workOrder->status, WorkOrder::BLOCKABLE_STATUSES, true)) {
+                return;
+            }
+            if ($reporter && $workOrder->execution_release_id) {
+                app(ProductionTimeService::class)->interruptCards(DB::table('execution_cards')->where('work_order_id', $workOrderId), $reporter);
+            }
             $workOrder->update([
                 'status_before_block' => $workOrder->status,
                 'status' => WorkOrder::STATUS_BLOCKED,
@@ -296,7 +303,7 @@ class IssueService
             Log::info('Work order blocked due to issue', [
                 'work_order_id' => $workOrderId,
             ]);
-        }
+        });
     }
 
     /**

@@ -652,6 +652,8 @@ export default function Queue() {
         downtimeReasons = [],
         activeDowntime = null,
         stationPicker = [],
+        dispatchQueue = null,
+        canReadProductionTime = false,
     } = usePage().props;
 
     // View, filter: remembered per operator in the browser (the list is the
@@ -740,7 +742,7 @@ export default function Queue() {
             <Head title={__("Work Order Queue")} />
 
             {/* Live sync */}
-            <LineSync lineId={line.id} reloadOnly={['activeWorkOrders', 'completedWorkOrders', 'workstationQueue', 'workstationNotStarted', 'shiftSummary', 'stationPicker']} />
+            <LineSync lineId={line.id} reloadOnly={['activeWorkOrders', 'completedWorkOrders', 'workstationQueue', 'workstationNotStarted', 'shiftSummary', 'stationPicker', 'dispatchQueue']} />
 
             <div className="h-full flex">
             <div className="flex-1 min-w-0 overflow-auto px-4 md:px-[22px] pt-[18px] pb-10">
@@ -802,6 +804,28 @@ export default function Queue() {
                         </button>
                     )}
                 </ListToolbar>
+
+                {canReadProductionTime && (
+                    <nav className="mb-3 flex gap-4 text-sm">
+                        <Link className="text-om-accent underline" href={`/operator/production-time?line=${line.id}`}>逐台生产班报</Link>
+                        <Link className="text-om-accent underline" href="/operator/production-time/corrections">工时补正</Link>
+                    </nav>
+                )}
+                {dispatchQueue && (dispatchQueue.ready.length > 0 || dispatchQueue.waiting.length > 0) && (
+                    <section className="mb-4 grid gap-4 rounded-xl border border-om-line bg-om-card p-4 md:grid-cols-2" aria-label="逐台作业顺序">
+                        {[['当前可做', dispatchQueue.ready], ['等待处理', dispatchQueue.waiting]].map(([title, orders]) => (
+                            <div key={title}>
+                                <h2 className="mb-2 font-semibold">{title}</h2>
+                                {orders.length === 0 && <p className="text-sm text-om-muted">暂无工单</p>}
+                                <ol className="space-y-1 text-sm">
+                                    {orders.map((order) => <li key={order.id}><Link className="text-om-accent underline" href={order.href}>
+                                        {order.order_no}
+                                    </Link> · {order.reason}</li>)}
+                                </ol>
+                            </div>
+                        ))}
+                    </section>
+                )}
 
                 {/* ── Workstation queue (filtered) ── */}
                 {view !== 'list' && showWorkstationQueue && workstationQueue.length > 0 && (

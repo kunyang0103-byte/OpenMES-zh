@@ -109,6 +109,12 @@ export default function Workbench() {
             {(operator || quality || allowed('create work orders') || allowed('execution.supervise') || page.auth?.user?.can?.editWorkOrders) && (
                 <Link href="/preassembly" className="text-sm font-semibold text-om-accent hover:underline">通用预装与追溯</Link>
             )}
+            {(operator || allowed('execution.supervise')) && (
+                <nav className="flex gap-4 text-sm">
+                    <Link className="text-om-accent underline" href="/operator/production-time">逐台生产班报</Link>
+                    <Link className="text-om-accent underline" href="/operator/production-time/corrections">工时补正</Link>
+                </nav>
+            )}
             {!focused && (
                 <nav className="flex flex-wrap gap-2" aria-label="业务环节">
                     {sections.map(([key, label]) => (

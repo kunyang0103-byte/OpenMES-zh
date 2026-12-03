@@ -290,6 +290,13 @@ Route::middleware('auth')->group(function () {
         Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'record'])->whereNumber('inspection');
         Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'photo'])->whereNumber('inspection');
         Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
+        Route::prefix('production-time')->name('production-time.')->controller(\App\Http\Controllers\Web\Operator\ProductionTimeController::class)->group(function () {
+            Route::get('/', 'index')->name('report');
+            Route::get('/corrections', 'index')->name('corrections');
+            Route::post('/stop', 'stop')->name('stop');
+            Route::post('/corrections', 'store')->name('corrections.store');
+            Route::post('/corrections/{correction}', 'review')->whereNumber('correction')->name('corrections.review');
+        });
         Route::get('/execution/dispatch-scan', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'dispatchScan'])->name('execution.dispatch-scan');
         Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
         Route::post('/execution/{action}/signature', [\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class, 'prepare'])

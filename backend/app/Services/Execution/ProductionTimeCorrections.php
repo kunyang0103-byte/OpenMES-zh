@@ -1,0 +1,143 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Support\ShiftWindow;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+class ProductionTimeCorrections
+{
+    public function __construct(private ProductionTimeService $time) {}
+
+    public function request(SerialUnit $unit, int $passId, User $actor, array $input): void
+    {
+        $card = Execution::card($unit);
+        $pass = $this->pass($card, $passId);
+        $segment = null;
+        if ($input['segment_id'] ?? null) {
+            $segment = DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+                ->where('r.pass_id', $passId)->where('s.id', $input['segment_id'])->first(['s.*', 'r.workstation_id']);
+            Execution::require($segment && ! $segment->superseded_at
+                && ($segment->ended_at || Carbon::parse($segment->shift_ends_at)->lessThanOrEqualTo(now())),
+                '该时段仍在运行或已经被更正。');
+        }
+        $person = $segment ? $segment->user_id : ($input['kind'] === 'equipment' ? null : ($input['user_id'] ?? $actor->id));
+        if (($person !== null && (int) $person !== $actor->id) || ! Execution::can($actor, Execution::OPERATE)) {
+            $this->authorizeSupervisor($actor);
+        }
+        if ($person !== null) {
+            User::where('tenant_id', $actor->tenant_id)->where('account_type', '!=', 'workstation')->findOrFail($person);
+        }
+        $from = Carbon::parse($input['started_at']);
+        $until = Carbon::parse($input['ended_at']);
+        $this->validateBounds($unit, $card, $pass, $from, $until, $segment);
+        $station = $segment?->workstation_id ?? $this->recordedStation($card, $pass);
+        $details = ['pass_id' => $passId, 'workstation_id' => $station, 'user_id' => $person,
+            'segment_id' => $segment?->id, 'started_at' => $from, 'ended_at' => $until,
+            'requested_by' => $actor->id, 'state' => 'pending'];
+        if (DB::table('execution_time_corrections')->where($details)->exists()) {
+            return;
+        }
+        $id = DB::table('execution_time_corrections')->insertGetId([...$details, 'reason' => $input['reason'],
+            'created_at' => now(), 'updated_at' => now()]);
+        Execution::event($unit, $actor, 'production_time_correction_requested', ['correction' => $id, 'step' => $pass->step_no], $station);
+    }
+
+    public function review(SerialUnit $unit, int $correctionId, User $actor, bool $approve, string $note): void
+    {
+        $this->authorizeSupervisor($actor);
+        $card = Execution::card($unit);
+        $row = DB::table('execution_time_corrections')->where('id', $correctionId)->lockForUpdate()->firstOrFail();
+        $pass = $this->pass($card, $row->pass_id);
+        Execution::require((int) $row->requested_by !== $actor->id && (int) $row->user_id !== $actor->id, '请由其他主管确认这项补正。');
+        if ($row->state !== 'pending') {
+            return;
+        }
+
+        $result = $approve ? $this->apply($unit, $card, $pass, $row, $actor) : null;
+        DB::table('execution_time_corrections')->where('id', $row->id)->update([
+            'state' => $approve ? 'approved' : 'rejected', 'reviewed_by' => $actor->id, 'review_note' => $note,
+            'reviewed_at' => now(), 'result_id' => $result, 'updated_at' => now(),
+        ]);
+        Execution::event($unit, $actor, $approve ? 'production_time_correction_approved' : 'production_time_correction_rejected',
+            ['correction' => $row->id, 'step' => $pass->step_no], $row->workstation_id);
+    }
+
+    public function canReview(User $actor): bool
+    {
+        return Execution::can($actor, Execution::SUPERVISE);
+    }
+
+    public function authorizeSupervisor(User $actor): void
+    {
+        abort_unless($this->canReview($actor), 403);
+    }
+
+    private function apply(SerialUnit $unit, object $card, object $pass, object $row, User $actor): int
+    {
+        $segment = $row->segment_id ? DB::table('execution_time_segments')->where('id', $row->segment_id)->lockForUpdate()->firstOrFail() : null;
+        Execution::require(! $segment?->superseded_at, '该时段已由其他补正代替，请驳回并重新核对。');
+        $from = Carbon::parse($row->started_at);
+        $until = Carbon::parse($row->ended_at);
+        $window = $this->validateBounds($unit, $card, $pass, $from, $until, $segment);
+
+        if ($row->user_id) {
+            $this->time->assertWorkerAvailable($row->user_id, $from, $until, $row->segment_id);
+        } else {
+            $overlap = DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+                ->where('r.pass_id', $pass->id)->where('r.workstation_id', $row->workstation_id)->whereNull('s.user_id')->whereNull('s.superseded_at')
+                ->when($row->segment_id, fn ($q) => $q->where('s.id', '!=', $row->segment_id))
+                ->where('s.started_at', '<', $until)->where('s.shift_ends_at', '>', $from)
+                ->where(fn ($q) => $q->whereNull('s.ended_at')->orWhere('s.ended_at', '>', $from))->exists();
+            Execution::require(! $overlap, '本工序已有重叠的设备占用记录。');
+        }
+
+        $run = $segment?->run_id ?? DB::table('execution_time_runs')->where('pass_id', $pass->id)
+            ->where('workstation_id', $row->workstation_id)->latest('id')->value('id');
+        $run ??= DB::table('execution_time_runs')->insertGetId(['pass_id' => $pass->id, 'workstation_id' => $row->workstation_id,
+            'coordinator_id' => $actor->id, 'state' => 'correction', 'shift_started_at' => $window->start, 'shift_ends_at' => $window->end,
+            'created_at' => now(), 'updated_at' => now()]);
+
+        if ($segment) {
+            DB::table('execution_time_segments')->where('id', $segment->id)->update(['superseded_at' => now()]);
+        }
+
+        return $this->time->addSegment($run, $row->user_id, $window, $from, 'correction', $until);
+    }
+
+    private function validateBounds(SerialUnit $unit, object $card, object $pass, Carbon $from, Carbon $until, ?object $segment): ShiftWindow
+    {
+        $end = $pass->finished_at ?? $pass->invalidated_at;
+        $window = $this->time->window((int) $unit->workOrder->line_id, $from);
+        Execution::require($from->lessThan($until) && $until->lessThanOrEqualTo(now())
+            && $from->greaterThanOrEqualTo(Carbon::parse($card->created_at))
+            && (! $end || $until->lessThanOrEqualTo(Carbon::parse($end))), '补正区间须在整机上线之后、该工序结束之前。');
+        Execution::require($until->lessThanOrEqualTo($window->end), '请按实际班次拆分补正区间。');
+        if ($segment) {
+            Execution::require(Carbon::parse($segment->shift_started_at)->equalTo($window->start),
+                '补正已有时段时必须使用原班次。另一个班次请另行登记。');
+        }
+
+        return $window;
+    }
+
+    private function pass(object $card, int $id): object
+    {
+        return DB::table('execution_passes')->where('card_id', $card->id)->where('id', $id)->firstOrFail();
+    }
+
+    private function recordedStation(object $card, object $pass): int
+    {
+        $station = DB::table('execution_time_runs')->where('pass_id', $pass->id)->latest('id')->value('workstation_id');
+        if (! $station && Schema::hasTable('execution_station_claims')) {
+            $station = DB::table('execution_station_claims')->where(['card_id' => $card->id, 'step_no' => $pass->step_no, 'cycle' => $pass->cycle])
+                ->latest('id')->value('workstation_id');
+        }
+
+        return (int) ($station ?? Execution::step(Execution::plan($card->release_id), $pass->step_no)['station']);
+    }
+}
