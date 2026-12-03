@@ -126,7 +126,7 @@ function Review({ id }) {
     );
 }
 
-export default function TestReportPanel({ step, report, unit, canOpen }) {
+export default function TestReportPanel({ step, report, unit, canOpen, canRun = true }) {
     const policy = step.test_report;
     if (!policy) return null;
     return (
@@ -144,7 +144,7 @@ export default function TestReportPanel({ step, report, unit, canOpen }) {
             {report?.can_test && !report.task && unit?.serial_no && canOpen && (
                 <Claim key={unit.serial_unit_id} step={step} station={report.station} unit={unit} />
             )}
-            {report?.can_test && report.mine && (
+            {canRun && report?.can_test && report.mine && (
                 <>
                     {!report.started && <Start key={report.task + '-start'} task={report.task} />}
                     {policy.mode === 'manual'

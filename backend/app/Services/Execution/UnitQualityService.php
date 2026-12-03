@@ -217,7 +217,9 @@ class UnitQualityService
         $assignments->at($unit, $card, $step, $actor, $station, true);
         if ($next) {
             app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
-            app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
+            if (StationActionSequence::actions($step) === []) {
+                app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
+            }
         }
         Execution::require(isset($entry->parameters['run_id']) && $entry->parameters['run_id'] !== '' && ! empty($entry->parameters['ended_at']), '测试结果须包含唯一运行号及结束时间。');
         $tested = Carbon::parse($entry->parameters['ended_at'])->utc();
@@ -226,12 +228,15 @@ class UnitQualityService
         if ($claim) {
             Execution::require($tested->gte(Carbon::parse($claim->claimed_at)), '测试结束时间不能早于该工位本次认领。');
         }
-        if ($step['timed'] && (StationActionSequence::actions($step) === [] ||
-                array_search('timed_operation', array_column(StationActionSequence::actions($step), 'kind'), true) <
-                array_search('device_test', array_column(StationActionSequence::actions($step), 'kind'), true))) {
+        if ($step['timed'] && StationActionSequence::actions($step) === []) {
             $started = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle])
                 ->whereNull('invalidated_at')->value('started_at');
             Execution::require($started && $tested->gte(Carbon::parse($started)->startOfSecond()), '测试结束时间不能早于该工位本次开工。');
+        }
+        if ($next) {
+            app(StationActionSequence::class)->assertTestTime(
+                $unit, $card, $plan, $step, Carbon::parse($entry->parameters['started_at'] ?? $entry->parameters['ended_at']),
+            );
         }
         Execution::require($tested->lte(now()->addMinutes(5)) && $tested->gte(Carbon::parse($card->created_at)->subSecond()), '测试时间超出本台生产记录。');
         $rw = Execution::openRework($card);

@@ -616,11 +616,13 @@ function Detail({ step, feeder, node }) {
                             acting &&
                             canOperate &&
                             !shiftSupportOnly &&
-                            (!ordered || nextAction?.pending_signers.includes(s.key)) &&
+                            (!ordered || (nextAction?.pending_signers.includes(s.key)
+                                && (nextAction.recorded || nextAction.kind === 'finish_step'))) &&
                             (!mapped || station) &&
                             permit(signingStation, step.critical) &&
                             !relevant.some(
-                                (t) => t.kind === 'signer' && Number(t.performed_by) === Number(p.auth.user.id),
+                                (t) => t.kind === 'signer' && Number(t.performed_by) === Number(p.auth.user.id)
+                                    && (!ordered || [nextAction.id + '_1', nextAction.id + '_2'].includes(t.task_key)),
                             ) && (
                                 <Submit
                                     action="route-task"
@@ -644,6 +646,7 @@ function Detail({ step, feeder, node }) {
                     report={current?.number === step.number ? p.testReports : null}
                     unit={unit}
                     canOpen={acting && (ordered ? actionReady('device_test') : (!step.timed || !!pass?.started_at))}
+                    canRun={!ordered || actionReady('device_test')}
                 />
             )}
             {acting &&

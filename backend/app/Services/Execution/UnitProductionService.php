@@ -276,8 +276,9 @@ class UnitProductionService
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
         $blockers = $this->completionBlockers($unit, $card, $plan, $step);
         Execution::require($blockers === [], $blockers[0] ?? '');
-        if (! isset($record['stock_feeders']) && (! empty($step['traveler']['stock_feeders']) || $stockScans !== [])) {
-            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station, $stockScans, $actor, shiftSupport: $shiftSupport);
+        if (! empty($step['traveler']['stock_feeders']) || $stockScans !== []) {
+            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station,
+                $record['stock_feeders'] ?? $stockScans, $actor, shiftSupport: $shiftSupport);
         }
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();

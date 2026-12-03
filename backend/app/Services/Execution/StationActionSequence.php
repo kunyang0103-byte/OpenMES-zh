@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Services\Execution\Testing\TestReportService;
+use Illuminate\Support\Carbon;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -57,7 +58,8 @@ class StationActionSequence
                 'device_test' => TestReportService::requirementsMet($card, $step),
                 'material_bind' => collect($materials)->every(fn ($m) => $m['installed'] === $m['required'] && ! $m['invalid'])
                     && ! array_diff(array_column($step['traveler']['stock_feeders'] ?? [], 'key'), array_keys($record['stock_feeders'] ?? [])),
-                'pack_to_stock' => (bool) ($card->fqc_at && $unit->packed_at),
+                'pack_to_stock' => (bool) ($card->fqc_at && $unit->packed_at)
+                    && app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed',
                 'finish_step' => (bool) $pass?->finished_at,
                 default => isset($record['action_records'][$id]),
             };
@@ -76,6 +78,8 @@ class StationActionSequence
 
     public function blocker(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null): ?string
     {
+        // Publish only permits dependencies pointing to earlier rows. The current-step
+        // gate checks earlier steps, and this prefix checks every earlier action here.
         $rows = $this->progress($unit, $card, $step, record: $record);
         if ($rows === []) {
             return null;
@@ -90,6 +94,40 @@ class StationActionSequence
         }
 
         return null;
+    }
+
+    public function assertTestTime(SerialUnit $unit, object $card, array $plan, array $step, Carbon $tested): void
+    {
+        $actions = self::actions($step);
+        if ($actions === []) {
+            return;
+        }
+        $prerequisites = collect($actions)->takeUntil(fn ($action) => $action['kind'] === 'device_test');
+        $record = $this->record($card, $step);
+        $dates = $prerequisites->map(fn ($action) => $record['action_records'][$action['id']]['performed_at'] ?? null)
+            ->filter()->values();
+        $earlierSteps = collect($plan['steps'])->takeUntil(fn ($prior) => $prior['number'] === $step['number'])->pluck('number');
+        $dates->push(DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $earlierSteps)
+            ->whereNull('invalidated_at')->max('finished_at'));
+        $kinds = $prerequisites->pluck('kind');
+        if ($kinds->contains('unit_label_confirm')) {
+            $dates->push(app(UnitLabelService::class)->record($card)?->confirmed_at);
+        }
+        if ($kinds->contains('timed_operation')) {
+            $dates->push(self::pass($card, $step)->value('started_at'));
+        }
+        if ($kinds->contains('material_bind')) {
+            $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
+            $dates->push($unit->components()->where('batch_step_id', $batchStep)->whereNull('unbound_at')->max('bound_at'));
+            if (! empty($record['stock_feeders'])) {
+                $dates->push(DB::table(PreassemblyInventory::BINDINGS)->where('card_id', $card->id)->where('step_no', $step['number'])->max('bound_at'));
+            }
+        }
+        $signers = $prerequisites->flatMap(fn ($action) => [$action['id'].'_1', $action['id'].'_2'])->all();
+        $dates->push(DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
+            'cycle' => $card->cycle, 'kind' => 'signer'])->whereIn('task_key', $signers)->max('performed_at'));
+        Execution::require($dates->filter()->every(fn ($date) => $tested->gte(Carbon::parse($date)->startOfSecond())),
+            '测试实际时间早于前序动作的完成时间。');
     }
 
     public function assertReady(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null): void
@@ -170,10 +208,23 @@ class StationActionSequence
         $rows = $this->progress($unit, $card, $step);
         foreach ($rows as $row) {
             if (in_array($key, $row['pending_signers'], true)) {
-                Execution::require($row['state'] === 'ready', '请先完成该签认之前的工序动作。');
+                Execution::require($row['state'] === 'ready' && ($row['recorded'] || $row['kind'] === 'finish_step'),
+                    '请先完成本签认对应的工序动作。');
 
                 return;
             }
         }
+    }
+
+    public static function signerPair(array $step, string $key): array
+    {
+        foreach (self::actions($step) as $action) {
+            $pair = [$action['id'].'_1', $action['id'].'_2'];
+            if (in_array($key, $pair, true)) {
+                return $pair;
+            }
+        }
+
+        return [];
     }
 }

@@ -140,9 +140,9 @@ class SerialExecutionWorkflowTest extends TestCase
         return $id;
     }
 
-    private function runTest(int $n, string $key, string $verdict)
+    private function runTest(int $n, string $key, string $verdict, ?string $endedAt = null)
     {
-        $payload = ['serial_no' => 'E-PSN-'.$n, 'station' => 'CDU-S2', 'run_id' => $key, 'verdict' => $verdict, 'ended_at' => now()->utc()->toIso8601String(),
+        $payload = ['serial_no' => 'E-PSN-'.$n, 'station' => 'CDU-S2', 'run_id' => $key, 'verdict' => $verdict, 'ended_at' => $endedAt ?? now()->utc()->toIso8601String(),
             'steps' => [['id' => 'P', 'verdict' => $verdict, 'measurements' => [['name' => '压力', 'value' => $verdict === 'pass' ? 1.1 : 0.8, 'unit' => 'MPa', 'low' => 1.0]]]]];
 
         return $this->asRole('tester')->postJson('/api/v1/test-runs', $payload);
@@ -1474,8 +1474,11 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'start', $test, false);
         $this->runTest(1, 'SYN-ACTIONS-PREMATURE', 'pass')->assertUnprocessable();
         $this->assertDatabaseCount('execution_tests', 0);
+        $premature = now()->utc()->toIso8601String();
+        $this->travel(2)->seconds();
         $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'SYN-GAUGE']]);
         $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'CHANGED']], false);
+        $this->runTest(1, 'SYN-ACTIONS-BACKDATED', 'pass', $premature)->assertUnprocessable();
         $this->runTest(1, 'SYN-ACTIONS-VALID', 'pass')->assertSuccessful();
         $this->act('operator', 'start', $test);
         $this->act('operator', 'finish', [...$test, 'checks' => []], false);
