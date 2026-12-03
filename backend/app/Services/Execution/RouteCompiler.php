@@ -285,7 +285,7 @@ class RouteCompiler
 
     public static function hasQualityControls(array $plan): bool
     {
-        return isset($plan['graph']) || ! empty($plan['fqc']) || collect($plan['steps'])->contains(self::hasStepControl(...));
+        return ! empty($plan['fqc']) || collect(RouteGraph::applicable($plan)['steps'])->contains(self::hasStepControl(...));
     }
 
     private static function hasStepControl(array $step): bool
@@ -300,13 +300,10 @@ class RouteCompiler
     {
         $steps = collect($frozen['steps']);
         if (isset($frozen['graph'])) {
-            unset($frozen['graph']['positions']);
-            $frozen['graph']['options'] = array_map(fn ($option) => [
-                'id' => $option['id'], 'values' => array_column($option['values'], 'id'), 'selected' => $option['selected'],
-            ], $frozen['graph']['options']);
-            $frozen['graph']['conditions'] = array_map(fn ($condition) => [
-                'step_id' => $condition['step_id'], 'option' => $condition['option'], 'equals' => $condition['equals'],
-            ], $frozen['graph']['conditions']);
+            $frozen = self::graphQualityConditions($frozen);
+            if ($frozen === []) {
+                return [];
+            }
         } elseif (empty($frozen['fqc'])) {
             $last = $steps->last(self::hasStepControl(...));
             if (! $last) {
@@ -345,6 +342,40 @@ class RouteCompiler
         }
         unset($step);
         $frozen['fqc'] = array_map(self::normalizeText(...), $frozen['fqc']);
+
+        return $frozen;
+    }
+
+    private static function graphQualityConditions(array $frozen): array
+    {
+        $frozen = RouteGraph::applicable($frozen);
+        // Work-order applicability is already represented by the selected steps
+        // and their effective dependencies, independent of the drawing or choice labels.
+        $frozen['graph'] = ['version' => $frozen['graph']['version']];
+        if (empty($frozen['fqc'])) {
+            $required = [];
+            foreach (array_reverse($frozen['steps']) as $step) {
+                if (isset($required[$step['id']]) || self::hasStepControl($step)) {
+                    $required[$step['id']] = true;
+                    $required += array_fill_keys($step['depends_on'], true);
+                }
+            }
+            if ($required === []) {
+                return [];
+            }
+            $frozen['steps'] = array_values(array_filter($frozen['steps'], fn ($step) => isset($required[$step['id']])));
+            $numbers = array_fill_keys(array_column($frozen['steps'], 'number'), true);
+            foreach (['bom', 'direct_bom'] as $key) {
+                if (isset($frozen[$key])) {
+                    $frozen[$key] = array_values(array_filter($frozen[$key], fn ($item) => isset($numbers[$item['step']])));
+                }
+            }
+        }
+        if (($frozen['direct_bom'] ?? null) === $frozen['bom']) {
+            unset($frozen['direct_bom']);
+        }
+        // Independent branches can be traversed in either order for validation.
+        usort($frozen['steps'], fn ($left, $right) => strcmp($left['id'], $right['id']));
 
         return $frozen;
     }

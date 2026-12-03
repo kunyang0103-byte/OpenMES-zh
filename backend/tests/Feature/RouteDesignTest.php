@@ -584,6 +584,65 @@ class RouteDesignTest extends TestCase
         $this->assertStringContainsString('全部路线汇合后的独立必作末站', $this->inspection()['errors'][0]);
     }
 
+    public function test_graph_quality_review_tracks_effective_gates_and_their_upstream_steps(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $quality = $this->fixture['users']['quality'];
+        $this->asActor($engineer);
+        $design = $this->graphDesign();
+        $actions = app(\App\Services\Execution\StandardActions::class);
+        $finish = $actions->add($engineer, ['code' => 'GRAPH-FINISH', 'name' => '工序完工', 'kind' => 'finish_step']);
+        $test = $actions->add($engineer, ['code' => 'GRAPH-TEST', 'name' => '设备测试', 'kind' => 'device_test']);
+        $design['fqc'] = [];
+        $design['steps'][2]['actions'] = [['id' => 'join_finish', 'action_version_id' => $finish]];
+        $design['steps'][3]['actions'] = [['id' => 'side_finish', 'action_version_id' => $finish]];
+        $design['steps'][] = [...$design['steps'][2], 'id' => 'tail', 'number' => 7, 'name' => '并行收尾', 'actions' => [
+            ['id' => 'tail_finish', 'action_version_id' => $finish],
+        ]];
+        $design['graph']['edges'][] = ['from' => 'label', 'to' => 'tail'];
+        $this->save($design);
+        $this->assertFalse($this->inspection()['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
+        $this->assertNull(RouteDesignService::latest($this->revision->id)->quality_by);
+        $this->openOrder('GRAPH-WITHOUT-CONTROLS');
+        $order = WorkOrder::where('order_no', 'GRAPH-WITHOUT-CONTROLS')->sole();
+        $this->assertSame([], Execution::plan($order->execution_release_id)['fqc']);
+
+        $this->asActor($engineer)->post($this->url.'/draft', ['version' => 1])->assertRedirect()->assertSessionHasNoErrors();
+        $design['steps'][0]['actions'][] = ['id' => 'assembly_test', 'action_version_id' => $test];
+        $this->save($design);
+        $inspection = $this->inspection();
+        $this->assertTrue($inspection['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $this->asActor($quality)->post($this->url.'/approve', [
+            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=2')->assertSessionHasNoErrors();
+
+        $this->post($this->url.'/draft', ['version' => 2])->assertRedirect()->assertSessionHasNoErrors();
+        $design['graph']['edges'][5]['from'] = 'assembly';
+        $design['graph']['positions']['tail'] = ['x' => 900, 'y' => 300];
+        $this->save($design);
+        $this->assertTrue($this->inspection()['from_previous']);
+        $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=3')->assertSessionHasNoErrors();
+
+        $this->post($this->url.'/draft', ['version' => 3])->assertRedirect()->assertSessionHasNoErrors();
+        $changed = $design;
+        $changed['graph']['edges'][] = ['from' => 'side', 'to' => 'assembly'];
+        $this->save($changed);
+        $this->assertFalse($this->inspection()['reviewed']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+
+        array_pop($design['steps'][0]['actions']);
+        $this->save($design);
+        $this->assertTrue($this->inspection()['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+    }
+
     private function graphDesign(): array
     {
         $design = $this->design();
