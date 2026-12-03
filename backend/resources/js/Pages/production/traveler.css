@@ -335,7 +335,8 @@
     gap: 3px;
     font-size: 13px;
 }
-.tr-input input {
+.tr-input input,
+.tr-input select {
     width: 100%;
     border: 1px solid var(--om-line, #bac8bf);
     border-radius: 4px;

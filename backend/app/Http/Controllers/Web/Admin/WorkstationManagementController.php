@@ -8,8 +8,12 @@ use App\Http\Requests\UpdateWorkstationRequest;
 use App\Models\Line;
 use App\Models\Worker;
 use App\Models\Workstation;
+use App\Models\WorkstationType;
 use App\Services\CustomFieldService;
+use App\Services\Execution\Execution;
+use App\Services\Execution\StationAssignments;
 use App\Services\Production\OperatorScreens;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class WorkstationManagementController extends Controller
@@ -20,6 +24,7 @@ class WorkstationManagementController extends Controller
     public function index(Line $line, CustomFieldService $cf, OperatorScreens $screens)
     {
         $workstations = $line->workstations()
+            ->with('executionCapabilities:id,is_active', 'workstationType:id,name')
             ->withCount(['templateSteps', 'workers'])
             ->orderBy('code')
             ->get();
@@ -27,10 +32,11 @@ class WorkstationManagementController extends Controller
 
         return Inertia::render('admin/workstations/Index', [
             'workers' => $this->workerOptions(),
+            'executionCapabilities' => $this->executionCapabilityOptions(),
             'customFields' => $cf->clientConfig('workstation'),
             'line' => $line->only('id', 'name', 'code'),
             'workstations' => $workstations->map(fn ($ws) => array_merge(
-                $ws->only('id', 'code', 'name', 'workstation_type', 'operator_screens', 'unit_label_actions', 'is_active', 'custom_fields'),
+                $this->formData($ws),
                 [
                     'template_steps_count' => $ws->template_steps_count,
                     'workers_count' => $ws->workers_count,
@@ -48,6 +54,7 @@ class WorkstationManagementController extends Controller
     {
         return Inertia::render('admin/workstations/Create', [
             'line' => $line->only('id', 'name', 'code'),
+            'executionCapabilities' => $this->executionCapabilityOptions(),
             'customFields' => $cf->clientConfig('workstation'),
         ]);
     }
@@ -73,7 +80,11 @@ class WorkstationManagementController extends Controller
             $validated['custom_fields'] = $cf->fromRequest($request, 'workstation') ?: null;
         }
 
-        Workstation::create($validated);
+        $capabilities = $validated['execution_capability_ids'] ?? [];
+        unset($validated['execution_capability_ids']);
+        DB::transaction(function () use ($validated, $capabilities) {
+            Workstation::create($validated)->executionCapabilities()->sync($capabilities);
+        });
 
         return redirect()->route('admin.lines.workstations.index', $line)
             ->with('success', 'Workstation created successfully.');
@@ -90,7 +101,8 @@ class WorkstationManagementController extends Controller
 
         return Inertia::render('admin/workstations/Edit', [
             'line' => $line->only('id', 'name', 'code'),
-            'workstation' => [...$workstation->only('id', 'code', 'name', 'workstation_type', 'operator_screens', 'unit_label_actions', 'is_active', 'custom_fields'), 'derived_screens' => $screens->derived($workstation)],
+            'workstation' => [...$this->formData($workstation), 'derived_screens' => $screens->derived($workstation)],
+            'executionCapabilities' => $this->executionCapabilityOptions(),
             'customFields' => $cf->clientConfig('workstation'),
             'workers' => $this->workerOptions(),
         ]);
@@ -110,6 +122,18 @@ class WorkstationManagementController extends Controller
             'workstation_name' => $w->workstation?->name,
             'crew_name' => Worker::hasModuleRelation('crew') ? $w->crew?->name : null,
         ])->values();
+    }
+
+    private function formData(Workstation $workstation): array
+    {
+        return [...$workstation->only('id', 'code', 'name', 'workstation_type', 'operator_screens', 'unit_label_actions', 'is_active', 'custom_fields', 'execution_capacity'),
+            'execution_capability_ids' => $workstation->executionCapabilities->filter(fn ($type) => $type->is_active)->modelKeys(),
+            'primary_capability' => $workstation->workstationType?->name];
+    }
+
+    private function executionCapabilityOptions()
+    {
+        return WorkstationType::active()->orderBy('name')->get(['id', 'name', 'code']);
     }
 
     /**
@@ -138,7 +162,19 @@ class WorkstationManagementController extends Controller
             $validated['custom_fields'] = $cf->fromRequest($request, 'workstation', $workstation->custom_fields) ?: null;
         }
 
-        $workstation->update($validated);
+        $capabilities = $validated['execution_capability_ids'] ?? null;
+        unset($validated['execution_capability_ids']);
+        DB::transaction(function () use ($workstation, $validated, $capabilities) {
+            $locked = Workstation::lockForUpdate()->findOrFail($workstation->id);
+            if (isset($validated['execution_capacity']) && $validated['execution_capacity'] < $locked->execution_capacity) {
+                Execution::require($validated['execution_capacity'] >= app(StationAssignments::class)->occupied($locked->id, true),
+                    '新容量低于该工位当前已认领台数。');
+            }
+            $locked->update($validated);
+            if ($capabilities !== null) {
+                $locked->executionCapabilities()->sync($capabilities);
+            }
+        });
 
         // Update worker assignments
         $workerIds = $request->input('worker_ids', []);

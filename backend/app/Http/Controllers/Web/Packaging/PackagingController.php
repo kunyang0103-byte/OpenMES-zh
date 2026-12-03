@@ -88,7 +88,7 @@ class PackagingController extends Controller
             $card = Execution::card($unit);
             $step = RouteRequirements::packStep(Execution::plan($card->release_id));
             abort_unless($step && Execution::can($request->user(), Execution::OPERATE), 403);
-            Execution::qualify($request->user(), $step['station'], $step['critical']);
+            app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $step, $request->user(), $selectedWorkstation['id'] ?? null);
             $base = $request->user()->hasRole('Admin') ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
             $packingUnit = ['id' => $unit->id, 'serial' => $unit->serial_no, 'order_no' => $order->order_no,
                 'package' => app(FinishedGoodsService::class)->packageStatus($unit),

@@ -1,0 +1,178 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Batch;
+use App\Models\Line;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use App\Services\Execution\Execution;
+use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\StationAssignments;
+use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\UnitWorklist;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Tests\Support\SerialExecutionFixture;
+use Tests\TestCase;
+
+class ExecutionStationAssignmentsTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $fixture;
+
+    private WorkstationType $capability;
+
+    private Workstation $left;
+
+    private Workstation $right;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->capability = WorkstationType::factory()->create(['is_active' => true]);
+        $this->left = $this->fixture['stations'][0];
+        $this->left->update(['workstation_type_id' => $this->capability->id]);
+        $this->right = $this->fixture['stations'][1];
+        $this->right->executionCapabilities()->attach($this->capability->id);
+    }
+
+    public function test_capabilities_resolve_on_the_order_line_and_report_missing_mapping(): void
+    {
+        $assignments = app(StationAssignments::class);
+        $other = Line::factory()->create(['is_active' => true]);
+        $onOtherLine = Workstation::factory()->create(['line_id' => $other->id, 'is_active' => true]);
+        $additionalCapability = WorkstationType::factory()->create(['is_active' => true]);
+        $onOtherLine->executionCapabilities()->attach([$additionalCapability->id, $this->capability->id]);
+        $order = new WorkOrder(['line_id' => $this->left->line_id]);
+        $rule = ['number' => 1, 'name' => '装配', 'capability_id' => $this->capability->id];
+        $this->assertSame([$this->left->id, $this->right->id], $assignments->freeze($order, $rule)['stations']);
+        $order->line_id = $other->id;
+        $this->assertSame([$onOtherLine->id], $assignments->freeze($order, $rule)['stations']);
+        $this->assertSame([$onOtherLine->id], $assignments->freeze($order, [...$rule, 'capability_id' => $additionalCapability->id])['stations']);
+        $onOtherLine->update(['is_active' => false]);
+        $this->rejected(fn () => $assignments->freeze($order, $rule), '未映射');
+        $this->assertSame(['station' => $this->left->id], $assignments->freeze(new WorkOrder(['line_id' => $this->left->line_id]),
+            ['number' => 1, 'name' => '旧工序', 'station' => $this->left->id]));
+    }
+
+    public function test_shared_work_has_one_claim_and_capacity_is_shared_across_orders(): void
+    {
+        $actor = $this->fixture['users']['operator'];
+        $otherActor = $this->fixture['users']['tester'];
+        $otherActor->givePermissionTo(Execution::OPERATE);
+        $this->permit($actor, $this->left);
+        $this->permit($otherActor, $this->left);
+        $this->permit($otherActor, $this->right);
+        $first = $this->unit('first');
+        $second = $this->unit('second');
+        $production = app(UnitProductionService::class);
+        $worklist = app(UnitWorklist::class);
+
+        $this->assertSame([$this->left->id], $worklist->forOrder($first->workOrder, $actor)['tasks'][0]['stations']);
+        $this->assertSame([$this->left->id, $this->right->id], $worklist->forOrder($first->workOrder, $otherActor)['tasks'][0]['stations']);
+        $data = ['number' => 1, 'station_id' => $this->left->id, 'serial' => $first->psn, 'time_mode' => 'scan'];
+        $this->actingAs($actor, 'web')->postJson('/operator/execution/start', [...$data, 'unit_id' => $second->id])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->actingAs($actor, 'web')->post('/operator/execution/start', [...$data, 'unit_id' => $first->id])->assertRedirect()->assertSessionHasNoErrors();
+        $production->start($first, 1, $this->left->id, $otherActor, 'scan');
+        $this->assertDatabaseCount('execution_station_claims', 1);
+        $this->assertDatabaseCount('execution_passes', 1);
+        $this->rejected(fn () => $production->start($first, 1, $this->right->id, $otherActor, 'scan'), '已由其他工位');
+        $this->rejected(fn () => $production->start($second, 1, $this->left->id, $actor, 'scan'), '并行容量');
+        $this->rejected(fn () => $production->finish($first, 1, $this->right->id, [], $otherActor), '实际认领');
+        $this->rejected(fn () => $production->returnStation($first, 1, $this->left->id, $otherActor, '换工位'), '原认领人');
+        $this->rejected(fn () => $production->returnStation($first, 1, $this->left->id, $actor, ' '), '填写原因');
+        $production->returnStation($first, 1, $this->left->id, $actor, '设备校准');
+        $this->assertSame('设备校准', $first->history()->where('parameters->event', 'station_returned')->sole()->parameters['reason']);
+        $this->assertSame([$this->left->id, $this->right->id], $worklist->forOrder($first->workOrder, $otherActor)['tasks'][0]['stations']);
+        $production->start($first, 1, $this->right->id, $otherActor, 'scan');
+        $production->start($second, 1, $this->left->id, $actor, 'scan');
+        $production->finish($first, 1, $this->right->id, [], $otherActor);
+        $this->assertSame(1, app(StationAssignments::class)->occupied($this->left->id));
+        $this->assertSame(0, app(StationAssignments::class)->occupied($this->right->id));
+        $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($first)->id, 'workstation_id' => $this->right->id]);
+    }
+
+    public function test_testing_and_distinct_signatures_require_the_actual_claim_and_block_return(): void
+    {
+        $this->travelTo(now()->startOfSecond());
+        $actor = $this->fixture['users']['operator'];
+        $other = $this->fixture['users']['tester'];
+        $other->givePermissionTo(Execution::OPERATE);
+        foreach ([$actor, $other] as $person) {
+            $this->permit($person, $this->left);
+            $this->permit($person, $this->right);
+        }
+        $unit = $this->unit('test', ['test' => true, 'traveler' => ['signers' => [
+            ['key' => 'primary', 'station' => $this->left->id, 'label' => '操作', 'responsible' => '工位'],
+            ['key' => 'review', 'station' => $this->left->id, 'label' => '复核', 'responsible' => '复核岗'],
+        ]]]);
+        $production = app(UnitProductionService::class);
+        $requirements = app(RouteRequirements::class);
+        $this->rejected(fn () => $requirements->record($unit, 1, 'signer', 'primary', $this->left->id, null, null, $actor), '扫描整机开工');
+        $production->start($unit, 1, $this->right->id, $actor, 'scan');
+        $this->rejected(fn () => $requirements->record($unit, 1, 'signer', 'primary', $this->left->id, null, null, $actor), '实际认领');
+        $requirements->record($unit, 1, 'signer', 'primary', $this->right->id, null, null, $actor);
+        $this->rejected(fn () => $requirements->record($unit, 1, 'signer', 'review', $this->right->id, null, null, $actor), '不同人员');
+        $requirements->record($unit, 1, 'signer', 'review', $this->right->id, null, null, $other);
+        $quality = app(UnitQualityService::class);
+        $this->rejected(fn () => $quality->capture($unit, $this->testEntry($unit, $other, $this->left, now()->toIso8601String()), $other), '待测工序');
+        $this->rejected(fn () => $quality->capture($unit, $this->testEntry($unit, $other, $this->right, now()->subSecond()->toIso8601String()), $other), '早于');
+        $quality->capture($unit, $this->testEntry($unit, $other, $this->right, now()->toIso8601String()), $other);
+        $this->rejected(fn () => $production->returnStation($unit, 1, $this->right->id, $actor, '换工位'), '已有测试');
+        $production->finish($unit, 1, $this->right->id, [], $actor);
+        $this->assertDatabaseCount('execution_tests', 1);
+        $this->assertDatabaseCount('execution_route_tasks', 2);
+    }
+
+    private function permit(User $user, Workstation $station): void
+    {
+        DB::table('execution_qualifications')->insert(['user_id' => $user->id, 'workstation_id' => $station->id,
+            'assigned_by' => $this->fixture['users']['supervisor']->id, 'approved_by' => $this->fixture['users']['engineer']->id,
+            'valid_until' => today()->addDay()]);
+    }
+
+    private function unit(string $psn, array $overrides = []): SerialUnit
+    {
+        $revision = $this->fixture['revisions']['A'];
+        $order = WorkOrder::factory()->inProgress()->create(['line_id' => $this->left->line_id,
+            'product_type_id' => $revision->product_type_id, 'product_revision_id' => $revision->id, 'planned_qty' => 1]);
+        $step = ['number' => 1, 'name' => '并行工序', 'station' => $this->left->id, 'stations' => [$this->left->id, $this->right->id],
+            'critical' => true, 'timed' => false, 'test' => false, 'sop' => false, 'ipqc_every' => 0, 'checks' => [], ...$overrides];
+        $release = DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,
+            'version' => 1, 'created_at' => now(), 'plan' => Execution::json(['steps' => [$step], 'bom' => [], 'fqc' => []])]);
+        $order->forceFill(['execution_release_id' => $release])->saveQuietly();
+        $batch = Batch::factory()->inProgress()->create(['work_order_id' => $order->id, 'target_qty' => 1]);
+        $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => strtoupper($psn), 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        DB::table('execution_cards')->insert(['work_order_id' => $order->id, 'release_id' => $release, 'batch_id' => $batch->id,
+            'serial_unit_id' => $unit->id, 'ordinal' => 1, 'created_at' => now()]);
+
+        return $unit;
+    }
+
+    private function testEntry(SerialUnit $unit, User $tester, Workstation $station, string $endedAt): \App\Models\UnitStepHistory
+    {
+        return $unit->history()->create(['operator_id' => $tester->id, 'workstation_id' => $station->id, 'result' => 'pass',
+            'processed_at' => now(), 'parameters' => ['run_id' => 'run-1', 'ended_at' => $endedAt]]);
+    }
+
+    private function rejected(callable $action, string $message): void
+    {
+        try {
+            $action();
+            $this->fail('Expected an execution validation error.');
+        } catch (ValidationException $error) {
+            $this->assertStringContainsString($message, implode(' ', $error->errors()['execution']));
+        }
+    }
+}

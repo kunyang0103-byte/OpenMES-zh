@@ -12,12 +12,12 @@ use Illuminate\Support\Facades\DB;
 
 class FinishedGoodsService
 {
-    public function store(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = []): StockDocument
+    public function store(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
     {
         $card = Execution::card($unit);
         $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
         if ($packing && Execution::can($actor,Execution::OPERATE)) {
-            Execution::qualify($actor,$packing['station'],$packing['critical']);
+            $station = app(StationAssignments::class)->at($unit, $card, $packing, $actor, $station);
         } else {
             Execution::authorize($actor, InspectionPermissions::RECEIVE);
         }
@@ -33,7 +33,7 @@ class FinishedGoodsService
         }
         if ($packing) {
             $this->requireSealedPackage($unit);
-            app(UnitProductionService::class)->finish($unit,$packing['number'],$packing['station'],$checks,$actor,$feeders,$records,true);
+            app(UnitProductionService::class)->finish($unit, $packing['number'], $station ?? $packing['station'], $checks, $actor, $feeders, $records, true);
         }
         $stock = app(StockDocumentService::class);
         $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => $location->warehouse_id,

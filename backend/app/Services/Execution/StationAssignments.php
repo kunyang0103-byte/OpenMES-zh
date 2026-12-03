@@ -1,0 +1,186 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+
+class StationAssignments
+{
+    public function freeze(WorkOrder $order, array $step): array
+    {
+        $capability = (int) ($step['capability_id'] ?? 0);
+        $label = '工序 '.$step['number'].' '.$step['name'];
+        if (! $capability) {
+            $station = (int) ($step['station'] ?? 0);
+            Execution::require($this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(),
+                $label.'缺少本产线启用的工位。');
+
+            return ['station' => $station];
+        }
+
+        $stations = $this->candidates($order, $capability)->modelKeys();
+        Execution::require($stations !== [], $label.'在所选产线未映射到启用的工位能力，请在产线工位维护中配置。');
+
+        return ['station' => $stations[0], 'stations' => $stations, 'capability_id' => $capability];
+    }
+
+    public function candidates(WorkOrder $order, int $capabilityId): Collection
+    {
+        return $this->stations($order->line_id, $order->tenant_id, $capabilityId);
+    }
+
+    public function stations(int $lineId, ?int $tenantId, int $capabilityId): Collection
+    {
+        if (! WorkstationType::active()->whereKey($capabilityId)->exists()) {
+            return new Collection;
+        }
+
+        return $this->lineStations($lineId, $tenantId)
+            ->where(fn ($q) => $q->where('workstation_type_id', $capabilityId)
+                ->orWhereHas('executionCapabilities', fn ($types) => $types->whereKey($capabilityId)))
+            ->orderBy('id')->get();
+    }
+
+    private function lineStations(int $lineId, ?int $tenantId): Builder
+    {
+        return Workstation::active()->where('line_id', $lineId)
+            ->whereHas('line', fn ($q) => $q->where('tenant_id', $tenantId)->where('is_active', true));
+    }
+
+    public static function stationIds(array $step): array
+    {
+        return array_map('intval', $step['stations'] ?? [$step['station']]);
+    }
+
+    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null): void
+    {
+        Execution::require(in_array($station, self::stationIds($step), true), '扫描工位不属于本台锁定的工序。');
+        if (isset($step['stations'])) {
+            Execution::require($order->tenant_id === $actor->tenant_id
+                && $this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
+        }
+        Execution::qualify($actor, $station, $critical ?? $step['critical']);
+    }
+
+    private function key(object $card, array $step): array
+    {
+        return ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
+    }
+
+    public function actual(object $card, array $step): ?int
+    {
+        if (! isset($step['stations'])) {
+            return (int) $step['station'];
+        }
+        $claim = $this->record($card, $step);
+
+        return $claim ? (int) $claim->workstation_id : null;
+    }
+
+    public function record(object $card, array $step): ?object
+    {
+        if (! isset($step['stations'])) {
+            return null;
+        }
+        $key = $this->key($card, $step);
+        // A valid completed pass from a previous cycle stays on the bench that completed it.
+        $key['cycle'] = DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $step['number'])
+            ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle') ?? $card->cycle;
+        return DB::table('execution_station_claims')->where($key)
+            ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
+    }
+
+    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null): int
+    {
+        $actual = $this->actual($card, $step);
+        Execution::require($actual !== null && ($station === null || $station === $actual), '请在本台本工序实际认领的工位办理。');
+        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical);
+
+        return $actual;
+    }
+
+    /** Called with the order and serial row locked. The workstation lock serializes capacity across orders. */
+    public function claim(SerialUnit $unit, object $card, array $step, int $station, User $actor): void
+    {
+        if (! isset($step['stations'])) {
+            return;
+        }
+        $bench = $this->lineStations($unit->workOrder->line_id, $unit->tenant_id)->whereKey($station)->lockForUpdate()->first();
+        Execution::require((bool) $bench, '工位未启用或不属于本工单产线。');
+        $this->qualify($unit->workOrder, $step, $station, $actor);
+        $key = $this->key($card, $step);
+        $existing = DB::table('execution_station_claims')->where($key)->first();
+        if ($existing) {
+            Execution::require(! $existing->released_at && (int) $existing->workstation_id === $station,
+                '该台该工序已由其他工位认领。');
+
+            return;
+        }
+        Execution::require($this->occupied($station, true) < $bench->execution_capacity, '所选工位已达到并行容量，请选择其他合格工位。');
+        DB::table('execution_station_claims')->insert([...$key, 'workstation_id' => $station, 'claimed_by' => $actor->id,
+            'claimed_at' => now()->format('Y-m-d H:i:s.u')]);
+        Execution::event($unit, $actor, 'station_claimed', ['step' => $step['number'], 'cycle' => $card->cycle], $station);
+    }
+
+    public function occupied(int $station, bool $lock = false): int
+    {
+        $claims = DB::table('execution_station_claims as a')->where('a.workstation_id', $station)->whereNull('a.released_at')
+            ->whereExists(fn ($q) => $q->from('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+                ->join('work_orders as o', 'o.id', '=', 'c.work_order_id')->whereColumn('c.id', 'a.card_id')
+                ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->where('o.status', '!=', WorkOrder::STATUS_CANCELLED));
+
+        return $lock ? $claims->lockForUpdate()->get(['a.id'])->count() : $claims->count();
+    }
+
+    public function finish(object $card, array $step, \DateTimeInterface $at): void
+    {
+        if (isset($step['stations'])) {
+            DB::table('execution_station_claims')->where($this->key($card, $step))->whereNull('released_at')
+                ->update(['finished_at' => $at, 'released_at' => $at]);
+        }
+    }
+
+    public function interrupt(object $card): void
+    {
+        DB::table('execution_station_claims')->where('card_id', $card->id)->whereNull('released_at')->update(['released_at' => now()]);
+    }
+
+    public function returnBlocker(SerialUnit $unit, object $card, array $step, object $claim): ?string
+    {
+        $key = $this->key($card, $step);
+        if (DB::table('execution_tests')->where($key)->exists() || DB::table('execution_ipqc')->where($key)->exists()
+            || DB::table('execution_route_tasks')->where($key)->where('kind', 'signer')->exists()
+            || DB::table('execution_passes')->where($key)->whereNotNull('finished_at')->exists()) {
+            return '已有测试、巡检、签认或完工结果，请提交质量处置或返工。';
+        }
+        $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
+        if (($batchStep && $unit->components()->where('batch_step_id', $batchStep)->where('bound_at', '>=', Carbon::parse($claim->claimed_at)->startOfSecond())->exists())
+            || (($step['traveler']['pack_to_stock'] ?? false) && $unit->packed_at)) {
+            return '已有安装或包装记录，请提交质量处置或返工。';
+        }
+
+        return null;
+    }
+
+    public function returnUnused(SerialUnit $unit, object $card, array $step, int $station, User $actor, string $reason): void
+    {
+        Execution::require(isset($step['stations']), '该工序按旧版固定工位执行。');
+        Execution::require(trim($reason) !== '', '退回待领必须填写原因。');
+        $a = DB::table('execution_station_claims')->where($this->key($card, $step))->whereNull('released_at')->first();
+        Execution::require($a && (int) $a->workstation_id === $station
+            && ((int) $a->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE)), '仅原认领人或具备权限的主管可在实际工位退回。');
+        $blocker = $this->returnBlocker($unit, $card, $step, $a);
+        Execution::require($blocker === null, $blocker ?? '');
+        DB::table('execution_station_claims')->where('id', $a->id)->delete();
+        Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $card->cycle,
+            'claimed_by' => $a->claimed_by, 'reason' => trim($reason)], $station);
+    }
+}

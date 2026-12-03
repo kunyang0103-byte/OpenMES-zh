@@ -17,17 +17,21 @@ export default function UnitQualityActions() {
         auth,
         progress,
         orderBlocker,
+        stationAssignments = {},
+        stationOptions = {},
     } = usePage().props;
     if (!unit) return null;
+    const station = (step) => step?.stations ? stationAssignments[step.number]?.actual : step?.station;
     const permits = (step, critical) =>
         step &&
-        stationPermits.some((p) => Number(p.workstation_id) === Number(step.station) && (!critical || p.approved_by));
+        stationPermits.some((p) => Number(p.workstation_id) === Number(station(step)) && (!critical || p.approved_by));
     const steps = plan.steps;
     const toOptions = (rows) => rows.map((s) => option(s.number, s.number + '. ' + s.name));
     const open = reworks.find((r) => !r.closed_at);
     const held = holds.filter((h) => !h.cleared_at && h.kind === 'ipqc');
     const target = steps.find((s) => s.number === open?.target_step);
-    const canRepair = canOperate && !orderBlocker && permits(target, target?.critical);
+    const repairChoices = target?.stations && open?.status === 'open' ? stationAssignments[target.number]?.choices ?? [] : [];
+    const canRepair = canOperate && !orderBlocker && (repairChoices.length > 0 || permits(target, target?.critical));
     const isOwner = open?.status === 'claimed' && Number(open.claimed_by) === Number(auth.user.id);
     const eligible = !['shipped', 'scrapped'].includes(unit.serial_status);
     const tests = steps.filter((s) => s.test);
@@ -122,7 +126,10 @@ export default function UnitQualityActions() {
                     choice('test_step', '复测工序', toOptions(tests)),
                     reason,
                 ])}
-            {open?.status === 'open' && canRepair && form('扫码签收返工单', 'claim', [])}
+            {open?.status === 'open' && canRepair && form('签收返工单', 'claim', target.stations ? [choice(
+                'station_id', '实际返工工位', repairChoices.map((id) => option(id, stationOptions[id]?.name || id)),
+                repairChoices.length === 1 ? repairChoices[0] : '',
+            )] : [])}
             {canRepair && isOwner && missing.length === 0 && form('登记返工完成', 'repair', [reason])}
             {canRepair && isOwner && missing.length > 0 && (
                 <div className="tr-panel space-y-2">
@@ -150,7 +157,7 @@ export default function UnitQualityActions() {
                                       }),
                                   ]),
                         ],
-                        { station_id: target.station, ...(singlePiece ? { quantity: 1 } : {}) },
+                        { station_id: station(target), ...(singlePiece ? { quantity: 1 } : {}) },
                     )}
                 </div>
             )}
@@ -168,7 +175,7 @@ export default function UnitQualityActions() {
                         ),
                         reason,
                     ],
-                    { station_id: target.station },
+                    { station_id: station(target) },
                     true,
                 )}
             {eligible &&
@@ -179,13 +186,14 @@ export default function UnitQualityActions() {
                     choice(
                         'station_id',
                         '测试工位',
-                        testStations.map((s) => option(s.station, s.name)),
-                        testStations.length === 1 ? testStations[0].station : '',
+                        testStations.map((s) => option(station(s), s.name)),
+                        testStations.length === 1 ? station(testStations[0]) : '',
                     ),
                     field('run_id', '测试运行号'),
                     choice('verdict', '测试判定', [option('pass', '合格'), option('fail', '不合格')]),
                     field('ended_at', '实际测试结束时间', {
                         type: 'datetime-local',
+                        step: 1,
                     }),
                     field('original', '原始测试记录', { type: 'file' }),
                     reason,

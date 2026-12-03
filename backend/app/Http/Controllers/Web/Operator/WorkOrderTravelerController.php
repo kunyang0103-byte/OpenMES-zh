@@ -7,9 +7,12 @@ use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
@@ -30,6 +33,11 @@ class WorkOrderTravelerController extends Controller
         $this->authorize('view', $order);
         abort_unless($order->execution_release_id, 404);
         $desk = app(\App\Services\Execution\UnitWorklist::class)->forOrder($order, $actor);
+        $selectedStation = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+        if ($desk['requires_unit_label'] && $selectedStation !== null) {
+            $desk['first_stations'] = array_values(array_intersect($desk['first_stations'], [$selectedStation]));
+            $desk['can_launch'] = $desk['can_launch'] && $desk['first_stations'] !== [];
+        }
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->orderBy('c.ordinal')
             ->get(['c.*', 'u.psn', 'u.serial_no', 'u.packed_at', 'u.pallet_id', 'u.status as serial_status']);
@@ -43,6 +51,20 @@ class WorkOrderTravelerController extends Controller
         $progress = ['materials' => [], 'material_shortages' => [], 'blockers' => []];
         $package = null;
         $unitLabel = null;
+        $assignments = app(StationAssignments::class);
+        $stations = Workstation::where('line_id', $order->line_id)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->get(['id', 'name', 'code', 'is_active'])->keyBy('id');
+        $permits = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())
+            ->get(['workstation_id', 'approved_by'])->keyBy('workstation_id');
+        $stationAssignments = collect($plan['steps'])->mapWithKeys(function ($step) use ($card, $assignments, $stations, $permits) {
+            $ids = StationAssignments::stationIds($step);
+            $choices = array_values(array_filter($ids, fn ($id) => $stations->get($id)?->is_active
+                && ($permit = $permits->get($id)) && (! $step['critical'] || $permit->approved_by)));
+            $actual = $card ? $assignments->actual($card, $step) : null;
+
+            return [$step['number'] => ['actual' => $actual, 'choices' => $choices]];
+        })->all();
+        $stationReturn = null;
         if ($card) {
             $passes = DB::table('execution_passes as p')->leftJoin('users as a', 'a.id', '=', 'p.started_by')
                 ->leftJoin('users as f', 'f.id', '=', 'p.finished_by')->where('p.card_id', $card->id)->orderBy('p.id')
@@ -76,7 +98,7 @@ class WorkOrderTravelerController extends Controller
             $unit = SerialUnit::findOrFail($card->serial_unit_id);
             $package = app(FinishedGoodsService::class)->packageStatus($unit);
             $unitLabel = app(UnitLabelService::class)->forTraveler(
-                $unit, $card, $plan, $current, $actor, app(OperatorWorkstationSelection::class)->storedWorkstationId($request),
+                $unit, $card, $plan, $current, $actor, $selectedStation,
             );
             if ($current) {
                 $production = app(UnitProductionService::class);
@@ -85,6 +107,10 @@ class WorkOrderTravelerController extends Controller
                 $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number'], $inventory),
                     'material_shortages' => $stepMaterials->shortages($plan, $current['number'], $inventory, $card->id),
                     'blockers' => $production->completionBlockers($unit, $card, $plan, $current, $inventory)];
+                if (($claim = $assignments->record($card, $current)) && ! $claim->released_at && ! Execution::openRework($card)
+                    && ((int) $claim->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE))) {
+                    $stationReturn = ['blocker' => $assignments->returnBlocker($unit, $card, $current, $claim)];
+                }
             }
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
             $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
@@ -135,13 +161,15 @@ class WorkOrderTravelerController extends Controller
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
+            'stationAssignments' => $stationAssignments, 'stationOptions' => $stations, 'stationReturn' => $stationReturn,
+            'productionTime' => $card && $current && class_exists(ProductionTimeService::class)
+                ? app(ProductionTimeService::class)->status($card, $current['number'], $actor) : null,
             'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
             'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),
             'canInspect' => $actor->can('viewAny', \App\Models\Inspection::class),
             'canOperate' => Execution::can($actor, Execution::OPERATE), 'canSignFinal' => Execution::can($actor, Execution::FINAL),
             'canTestEvidence' => Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL),
-            'stationPermits' => DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())
-                ->get(['workstation_id', 'approved_by']),
+            'stationPermits' => $permits->values(),
         ]);
     }
 

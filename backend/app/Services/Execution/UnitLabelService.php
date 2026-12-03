@@ -101,6 +101,8 @@ class UnitLabelService
         }
         Execution::eligible($unit, $card);
         Execution::require((Execution::nextStep($card, $plan)['number'] ?? null) === $first['number'], '本台当前不在首站。');
+        app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $first);
+        app(StationAssignments::class)->claim($unit, $card, $first, $station, $actor);
         DB::table('execution_unit_labels')->where('card_id', $card->id)->update(['confirmed_at' => now(), 'confirmed_by' => $actor->id]);
         Execution::event($unit, $actor, 'unit_label_confirmed', [
             'sn' => $label->serial_no, 'step' => $first['number'], 'action_id' => self::action($plan)['id'],
@@ -131,6 +133,8 @@ class UnitLabelService
         $step = Execution::nextStep($card, $plan) ?? collect($plan['steps'])->last();
         if ($label->confirmed_at === null) {
             Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的首站工位补打。');
+        } else {
+            Execution::require(app(StationAssignments::class)->actual($card, $step) === $station, '请在本台本工序实际认领的工位补打。');
         }
         $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable');
 
@@ -183,8 +187,9 @@ class UnitLabelService
             return null;
         }
         $step = $current ?? collect($plan['steps'])->last();
-        $station = $label->confirmed_at ? (int) $step['station'] : (int) $label->workstation_id;
-        $atStation = ($selected === null || $selected === $station) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true);
+        $station = $label->confirmed_at ? app(StationAssignments::class)->actual($card, $step) : (int) $label->workstation_id;
+        $atStation = $station !== null && ($selected === null || $selected === $station)
+            && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true);
         $permit = DB::table('execution_qualifications')->where('user_id', $actor->id)->where('workstation_id', $station)
             ->whereDate('valid_until', '>=', today())->first();
         $operator = $atStation && $permit && (! $step['critical'] || $permit->approved_by) && Execution::can($actor, Execution::OPERATE);
@@ -208,10 +213,10 @@ class UnitLabelService
 
     private function authorizeAtStation(WorkOrder $order, array $step, int $station, User $actor, bool $qualified): void
     {
-        Execution::require((int) $step['station'] === $station
+        Execution::require(in_array($station, StationAssignments::stationIds($step), true)
             && Workstation::whereKey($station)->where('line_id', $order->line_id)->where('is_active', true)->exists(), '工位与本台锁定的工艺不符。');
         if ($qualified) {
-            Execution::qualify($actor, $station, $step['critical']);
+            app(StationAssignments::class)->qualify($order, $step, $station, $actor);
         }
     }
 

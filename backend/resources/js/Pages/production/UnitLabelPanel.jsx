@@ -12,16 +12,15 @@ function requestKey() {
 
 const errorText = (errors) => Object.values(errors ?? {}).flat().join(' ');
 
-export function PrepareUnitLabel({ order, station, node }) {
+export function PrepareUnitLabel({ order, stations, node }) {
     const [key, setKey] = useState(requestKey);
-    const form = useForm({ sn: '' });
+    const form = useForm({ sn: '', station_id: stations.length === 1 ? stations[0].id : '' });
 
     function prepare(event) {
         event.preventDefault();
         form.transform((data) => ({
             ...data,
             request_key: key,
-            station_id: station,
             order_id: order,
             return_traveler: 1,
             traveler_node: node,
@@ -37,11 +36,20 @@ export function PrepareUnitLabel({ order, station, node }) {
 
     return (
         <form className="tr-action" onSubmit={prepare}>
+            {stations.length > 1 && (
+                <label className="tr-input">
+                    <span>实际工位</span>
+                    <select value={form.data.station_id} onChange={(event) => form.setData('station_id', event.target.value)} required>
+                        <option value="">请选择工位</option>
+                        {stations.map((station) => <option key={station.id} value={station.id}>{station.name}</option>)}
+                    </select>
+                </label>
+            )}
             <label className="tr-input">
                 <span>已分配的最终 SN（留空按规则发号）</span>
                 <input value={form.data.sn} onChange={(e) => form.setData('sn', e.target.value)} maxLength={100} autoComplete="off" />
             </label>
-            <button className="tr-button" disabled={form.processing}>确定最终 SN</button>
+            <button className="tr-button" disabled={form.processing || !form.data.station_id}>确定最终 SN</button>
             {form.hasErrors && <p role="alert">{errorText(form.errors)}</p>}
         </form>
     );

@@ -37,7 +37,7 @@ class UnitQualitySignatureController
     private function run(Request $request, string $action, bool $prepare): array
     {
         $rules = match ($action) {
-            'fqc' => ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict'],
+            'fqc' => ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict', 'station_id' => 'sometimes|integer|min:1'],
             'clear-hold' => ['hold_id' => 'required|integer|min:1', 'reason' => 'required|string|max:1500'],
             default => abort(404),
         };

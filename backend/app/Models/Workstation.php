@@ -7,6 +7,7 @@ use App\Models\Concerns\SoftDeletesWithAudit;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Workstation extends Model
@@ -24,6 +25,7 @@ class Workstation extends Model
         'unit_label_actions',
         'ideal_rate_per_hour',
         'is_active',
+        'execution_capacity',
     ];
 
     protected function casts(): array
@@ -33,6 +35,7 @@ class Workstation extends Model
             'ideal_rate_per_hour' => 'decimal:2',
             'operator_screens' => 'array',
             'unit_label_actions' => 'array',
+            'execution_capacity' => 'integer',
         ];
     }
 
@@ -50,6 +53,11 @@ class Workstation extends Model
     public function workstationType(): BelongsTo
     {
         return $this->belongsTo(WorkstationType::class);
+    }
+
+    public function executionCapabilities(): BelongsToMany
+    {
+        return $this->belongsToMany(WorkstationType::class, 'execution_workstation_capabilities');
     }
 
     /**

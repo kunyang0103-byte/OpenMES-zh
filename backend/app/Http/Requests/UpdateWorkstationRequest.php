@@ -23,6 +23,7 @@ class UpdateWorkstationRequest extends FormRequest
             'worker_ids' => ['nullable', 'array'],
             'worker_ids.*' => ['exists:workers,id'],
             ...StoreWorkstationRequest::operatorScreenRules(),
+            ...StoreWorkstationRequest::executionRules(),
         ], app(CustomFieldService::class)->rules('workstation'));
     }
 

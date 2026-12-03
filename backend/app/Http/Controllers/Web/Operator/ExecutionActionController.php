@@ -14,6 +14,7 @@ use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\StationAssignments;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
@@ -65,17 +66,18 @@ class ExecutionActionController extends Controller
             'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
             'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id, 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
             'label' => [...$unit, 'sn' => $text, 'station_id' => $id],
-            'start' => [...$unit, ...$station],
+            'start' => [...$unit, ...$station, 'unit_id' => 'required_if:time_mode,scan|integer|min:1', 'time_mode' => 'sometimes|in:scan,manual'],
+            'return-station' => [...$unit, ...$station, 'reason' => $reason],
             'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
             'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
             'finish' => [...$unit, ...$station, ...$checks,...$entries],
             'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty],
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
-            'ipqc' => [...$unit, 'number' => $id, 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
+            'ipqc' => [...$unit, 'number' => $id, 'station_id' => 'sometimes|integer|min:1', 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
-            'claim' => [...$unit], 'repair' => [...$unit, 'reason' => $reason],
+            'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1'], 'repair' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'reason' => $reason],
             'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
-            'store-product' => [...$unit, 'bin' => $text,'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
+            'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
             'resolution' => ['receipt_id' => $id, 'quantity' => $qty, 'deviation' => 'required|boolean', 'reason' => $reason],
             'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason],
@@ -148,12 +150,16 @@ class ExecutionActionController extends Controller
                         Execution::authorize($actor, Execution::OPERATE);
                         $card = Execution::card($unit);
                         $last = collect(Execution::plan($card->release_id)['steps'])->last();
-                        Execution::qualify($actor, $last['station'], $last['critical']);
-                        Execution::require($d['station_id'] == $last['station'] && $unit->psn && (! $unit->serial_no || $unit->serial_no === $d['sn']), '请在正确工位绑定本台未占用的成品编号。');
-                        $trace->bindProcessSerial($d['sn'], $unit->psn, $actor, ['work_order_id' => $unit->work_order_id, 'workstation_id' => $last['station']]);
+                        $station = app(StationAssignments::class)->at($unit, $card, $last, $actor, (int) $d['station_id']);
+                        Execution::require($unit->psn && (! $unit->serial_no || $unit->serial_no === $d['sn']), '请在正确工位绑定本台未占用的成品编号。');
+                        $trace->bindProcessSerial($d['sn'], $unit->psn, $actor, ['work_order_id' => $unit->work_order_id, 'workstation_id' => $station]);
                         $unitCode = $d['sn'];
                         break;
-                    case 'start': $production->start($unit, (int) $d['number'], (int) $d['station_id'], $actor);
+                    case 'start':
+                        Execution::require(! isset($d['unit_id']) || (int) $d['unit_id'] === $unit->id, '扫描的整机编号与当前流转卡不符。');
+                        $production->start($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['time_mode'] ?? 'manual');
+                        break;
+                    case 'return-station': $production->returnStation($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['reason']);
                         break;
                     case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit,(int)$d['number'],$d['verdict'],$actor); break;
                     case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit,(int)$d['number'],$d['kind'],$d['key'],(int)$d['station_id'],$d['reference']??null,$d['notes']??null,$actor);
@@ -167,11 +173,11 @@ class ExecutionActionController extends Controller
                     case 'remove': Execution::card($unit);
                         $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id']);
                         break;
-                    case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor);
+                    case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor, $request->integer('station_id') ?: null);
                         break;
                     case 'rework': $quality->openRework($unit, (int) $d['number'], (int) $d['test_step'], $d['reason'], $actor);
                         break;
-                    case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor);
+                    case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor, $request->integer('station_id') ?: null);
                         break;
                     case 'supplement':
                         Execution::authorize($actor, Execution::QUALITY);
@@ -186,7 +192,7 @@ class ExecutionActionController extends Controller
                             Storage::disk('local')->delete($filePath);
                         }
                         break;
-                    case 'store-product': app(FinishedGoodsService::class)->store($unit, $d['bin'], $actor,$d['checks']??[],$d['records']??[],$d['feeders']??[]);
+                    case 'store-product': app(FinishedGoodsService::class)->store($unit, $d['bin'], $actor, $d['checks'] ?? [], $d['records'] ?? [], $d['feeders'] ?? [], $request->integer('station_id') ?: null);
                         break;
                     case 'reverse-product':
                         Execution::authorize($actor, InspectionPermissions::RECEIVE);

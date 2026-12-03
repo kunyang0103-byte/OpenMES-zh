@@ -1,4 +1,4 @@
-import { Link, useForm } from '@inertiajs/react';
+import { Link, useForm, usePage } from '@inertiajs/react';
 import { Button, Checkbox } from '@openmes/ui';
 import CustomFields from '../../../components/CustomFields';
 import { customFieldInitial, customFieldProps, submitForm } from '../../../lib/customFieldForm';
@@ -22,6 +22,7 @@ const LABEL_ACTIONS = [
 ];
 
 export default function WorkstationForm({ line, workstation = null, workers = [], customFields = [], onSuccess, onCancel }) {
+    const { executionCapabilities = [] } = usePage().props;
     const editing = workstation != null;
     const assignedWorkerIds = workers
         .filter((w) => editing && w.workstation_id === workstation.id)
@@ -31,6 +32,8 @@ export default function WorkstationForm({ line, workstation = null, workers = []
         code: workstation?.code ?? '',
         name: workstation?.name ?? '',
         workstation_type: workstation?.workstation_type ?? '',
+        execution_capacity: workstation?.execution_capacity ?? 1,
+        execution_capability_ids: workstation?.execution_capability_ids ?? [],
         is_active: editing ? !!workstation.is_active : true,
         worker_ids: assignedWorkerIds,
         // null = the tabs follow the routing; a list pins them.
@@ -124,6 +127,36 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                     onChange={(next) => form.setData('is_active', next)}
                     label={__('Active (workstation is ready for use)')}
                 />
+
+                <fieldset className="space-y-3 border-t border-om-line2 pt-5">
+                    <legend className="text-base font-semibold text-om-ink">逐台生产工位能力</legend>
+                    {workstation?.primary_capability && <p>已有工位类型 · {workstation.primary_capability}</p>}
+                    {executionCapabilities.length ? executionCapabilities.map((capability) => (
+                        <Checkbox
+                            key={capability.id}
+                            label={`${capability.name} · ${capability.code}`}
+                            checked={form.data.execution_capability_ids.includes(capability.id)}
+                            onChange={(checked) => form.setData('execution_capability_ids', checked
+                                ? [...form.data.execution_capability_ids, capability.id]
+                                : form.data.execution_capability_ids.filter((id) => id !== capability.id))}
+                        />
+                    )) : <p className="text-sm text-om-muted">请先在工位类型中维护标准能力。</p>}
+                    <label className="block text-sm font-medium text-om-muted">
+                        并行容量（台）
+                        <input
+                            className="form-input mt-1 w-full"
+                            type="number"
+                            min="1"
+                            max="1000"
+                            required
+                            value={form.data.execution_capacity}
+                            onChange={(e) => form.setData('execution_capacity', e.target.value)}
+                        />
+                    </label>
+                    {(form.errors.execution || form.errors.execution_capacity || form.errors['execution_capability_ids.0']) && (
+                        <p className="text-xs text-om-blocked">{form.errors.execution || form.errors.execution_capacity || form.errors['execution_capability_ids.0']}</p>
+                    )}
+                </fieldset>
 
                 {/* Operator tabs: what the person at this bench sees in the top bar */}
                 <div className="border-t border-om-line2 pt-5" data-testid="operator-screens">

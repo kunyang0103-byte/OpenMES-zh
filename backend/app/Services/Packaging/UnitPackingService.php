@@ -340,9 +340,7 @@ class UnitPackingService
                 $packStep = \App\Services\Execution\RouteRequirements::packStep(\App\Services\Execution\Execution::plan($card->release_id));
                 if ($packStep) {
                     \App\Services\Execution\Execution::authorize($operator,\App\Services\Execution\Execution::OPERATE);
-                    \App\Services\Execution\Execution::qualify($operator,$packStep['station'],$packStep['critical']);
-                    \App\Services\Execution\Execution::require(! $workstationId || $workstationId === $packStep['station'], '请在该产品的包装工位操作。');
-                    $workstationId = $packStep['station'];
+                    $workstationId = app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $packStep, $operator, $workstationId);
                     if (! $carton && ! $pallet && ! $unit->carton_id && ! $unit->pallet_id) {
                         $pallet = $this->palletForScan($unit, $operator, $workstationId);
                     }

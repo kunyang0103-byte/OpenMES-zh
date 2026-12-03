@@ -4,6 +4,7 @@ namespace App\Services\Execution;
 
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use Illuminate\Support\Facades\DB;
 
 class UnitWorklist
@@ -25,8 +26,11 @@ class UnitWorklist
         $ids = $cards->pluck('id');
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
-        $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')->get(['card_id', 'step_no', 'started_at', 'finished_at'])->groupBy('card_id');
         $labels = DB::table('execution_unit_labels')->whereIn('card_id', $ids)->get(['card_id', 'workstation_id', 'confirmed_at'])->keyBy('card_id');
+        $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
+        $claims = DB::table('execution_station_claims')->whereIn('card_id', $ids)
+            ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))
+            ->get()->groupBy('card_id')->map(fn ($rows) => $rows->keyBy(fn ($row) => $row->step_no.':'.$row->cycle));
         $signed = DB::table('execution_route_tasks')->whereIn('card_id', $ids)->get(['card_id', 'cycle', 'step_no', 'kind', 'task_key', 'performed_by'])->groupBy('card_id');
         $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')->get(['card_id', 'batch_id', 'kind'])->groupBy('batch_id');
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
@@ -35,6 +39,11 @@ class UnitWorklist
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
         $permissions = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->get()->keyBy('workstation_id');
         $qualified = fn ($station, $critical = false) => ($q = $permissions->get($station)) && (! $critical || $q->approved_by);
+        $activeStations = Workstation::active()->where('line_id', $order->line_id)
+            ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->pluck('name', 'id');
+        $candidates = fn ($step, $critical = null) => array_values(array_filter(StationAssignments::stationIds($step),
+            fn ($id) => (! isset($step['stations']) || $activeStations->has($id)) && $qualified($id, $critical ?? $step['critical'])));
         $operator = Execution::can($actor, Execution::OPERATE);
         $quality = Execution::can($actor, Execution::QUALITY);
         $final = Execution::can($actor, Execution::FINAL);
@@ -48,6 +57,17 @@ class UnitWorklist
             $frozenPlan = $plans[$card->release_id];
             $steps = $frozenPlan['steps'];
             $records = $passes->get($card->id, collect())->keyBy('step_no');
+            $unitClaims = $claims->get($card->id, collect());
+            $actual = function (array $step) use ($unitClaims, $card, $records): ?int {
+                if (! isset($step['stations'])) {
+                    return (int) $step['station'];
+                }
+                $cycle = $records->get($step['number'])?->cycle ?? $card->cycle;
+                $station = $unitClaims->get($step['number'].':'.$cycle)?->workstation_id;
+
+                return $station === null ? null : (int) $station;
+            };
+            $qualifiedAt = fn ($step, $critical = null) => in_array($actual($step), $candidates($step, $critical), true);
             $step = collect($steps)->first(fn ($s) => ! $records->get($s['number'])?->finished_at);
             $label = $labels->get($card->id);
             $needsLabel = UnitLabelService::required($plans[$card->release_id]) && ! $label?->confirmed_at;
@@ -55,8 +75,9 @@ class UnitWorklist
             $identifier = $card->serial_no ?? $card->psn;
             $units[] = ['id' => $card->serial_unit_id, 'label' => $identifier, 'psn' => $card->psn, 'href' => $href, 'current' => $needsLabel ? '待实物回扫' : ($step['name'] ?? '工序已完成'),
                 'status' => $card->status, 'stored' => $stored->has($card->id)];
-            $add = function (string $action, string $place, string $node, string $tab = '工艺流程') use (&$tasks, $card, $identifier, $href) {
+            $add = function (string $action, string $place, string $node, string $tab = '工艺流程', array $stations = []) use (&$tasks, $card, $identifier, $href) {
                 $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => $action, 'place' => $place, 'node' => $node, 'tab' => $tab,
+                    'stations' => $stations,
                     'href' => $href.'&'.http_build_query(['node' => $node, 'tab' => $tab])];
             };
             if ($orderBlocker || in_array($card->status, ['shipped', 'scrapped'], true)) {
@@ -66,7 +87,7 @@ class UnitWorklist
             $blocked = $holds->get($card->batch_id, collect())->filter(fn ($h) => ! $h->card_id || $h->card_id === $card->id);
             if ($rw && $rw->status !== 'awaiting_retest') {
                 $target = collect($steps)->firstWhere('number', $rw->target_step);
-                if ($target && $operator && $qualified($target['station'], $target['critical']) && ($rw->status === 'open' || $rw->claimed_by === $actor->id)) {
+                if ($target && $operator && ($rw->status === 'open' ? $candidates($target) : $qualifiedAt($target) && $rw->claimed_by === $actor->id)) {
                     $add($rw->status === 'open' ? '签收返工' : '处理返工', $target['name'], 'm-'.$target['number'], '质量与返工');
                 }
 
@@ -92,11 +113,14 @@ class UnitWorklist
             $beforePacking = $packing && $step && $step['number'] === $last['number'];
             if ($beforePacking || ! $step) {
                 $inspection = $packing ? $steps[count($steps) - 2] : $last;
-                if (! $card->serial_no && $operator && $qualified($last['station'], $last['critical'])) {
+                if ($beforePacking && isset($last['stations']) && $actual($last) === null && ($card->fqc_at || ! $card->serial_no)
+                    && $operator && ($stations = $candidates($last))) {
+                    $add('扫描认领包装工位', $last['name'], 'm-'.$last['number'], '工艺流程', $stations);
+                } elseif (! $card->serial_no && $operator && $qualifiedAt($last)) {
                     $add('绑定成品 SN', $last['name'], 'm-'.$last['number']);
-                } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualified($inspection['station'], true)) {
+                } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualifiedAt($inspection, true)) {
                     $add('签署 FQC 放行', $inspection['name'], 'm-'.$last['number']);
-                } elseif ($card->fqc_at && $packing && $operator && $qualified($last['station'], $last['critical'])) {
+                } elseif ($card->fqc_at && $packing && $operator && $qualifiedAt($last)) {
                     $palletState = $card->direct_state ?? $card->stacked_state;
                     $sealed = $card->packed_at && ($card->box_state || $palletState)
                         && $card->box_state !== 'open' && $palletState !== 'open';
@@ -112,7 +136,8 @@ class UnitWorklist
             $number = $step['number'];
             $node = 'm-'.$number;
             $shortages = [];
-            if (($operator || $device && $step['test']) && $qualified($step['station'], $step['critical'])) {
+            $candidateStations = $actual($step) === null ? $candidates($step) : [];
+            if (($operator || $device && $step['test']) && ($qualifiedAt($step) || $candidateStations !== [])) {
                 $shortages = $materials->shortages($frozenPlan, $number, $inventory, $card->id);
                 if ($shortages !== []) {
                     $materialWaits[] = ['identifier' => $identifier, 'place' => $step['name'], 'shortages' => $shortages,
@@ -121,15 +146,18 @@ class UnitWorklist
             }
             if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
                 && ! $ipqc->get($card->id, collect())->first(fn ($q) => $q->step_no === $number && $q->cycle === $card->cycle)?->passed
-                && $qualified($step['station'], true)) {
+                && $qualifiedAt($step, true)) {
                 $add('登记必检 IPQC', $step['name'], $node, '质量与返工');
             }
             $completed = $signed->get($card->id, collect())->where('cycle', $card->cycle);
             $prerequisites = true;
+            $feedersReady = true;
             foreach ($step['traveler']['signers'] ?? [] as $signer) {
                 if (! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer' && $t->task_key === $signer['key'])) {
                     $prerequisites = false;
-                    if ($operator && $qualified($signer['station'], $step['critical'])
+                    $signingStation = isset($step['stations']) && in_array((int) $signer['station'], StationAssignments::stationIds($step), true)
+                        ? $actual($step) : (int) $signer['station'];
+                    if ($operator && $actual($step) && $qualified($signingStation, $step['critical'])
                         && ! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer' && $t->performed_by === $actor->id)) {
                         $add($signer['label'], $step['name'], $node);
                     }
@@ -145,13 +173,16 @@ class UnitWorklist
                     }
                     if ($stage['number'] === $number) {
                         $prerequisites = false;
+                        $feedersReady = false;
                     }
                     if ($operator && $qualified($feeder['station'], $stage['critical'] || in_array($feeder['class'] ?? '', ['key', 'special'], true))) {
                         $add('登记预装', $feeder['label'], 'f-'.$stage['number'].'-'.$feeder['key']);
                     }
                 }
             }
-            if ($shortages === [] && $prerequisites && $qualified($step['station'], $step['critical']) && ($operator || ($device && $step['test']))) {
+            if ($shortages === [] && $feedersReady && $operator && $candidateStations !== []) {
+                $add('扫描认领并开工', $step['name'], $node, '工艺流程', $candidateStations);
+            } elseif ($shortages === [] && $prerequisites && $qualifiedAt($step) && ($operator || ($device && $step['test']))) {
                 $tested = $tests->get($card->id, collect())->first(fn ($r) => $r->step_no === $number && $r->cycle === $card->cycle)?->verdict === 'pass';
                 if (! $operator && ($tested || ($step['timed'] && ! $records->get($number)?->started_at))) {
                     continue;
@@ -165,11 +196,11 @@ class UnitWorklist
         $remaining = max(0, (int) $order->planned_qty - $cards->count());
 
         return ['url' => $url, 'tasks' => $tasks, 'units' => $units, 'remaining' => $remaining, 'launched' => $cards->count(),
-            'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $qualified($first['station'], $first['critical']),
+            'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $candidates($first) !== [],
             'materials_link' => $warehouse || $operator || $quality || Execution::can($actor, Execution::ENGINEER),
             'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order, $plan, $inventory) : [],
             'material_waits' => $materialWaits,
-            'first' => $first, 'requires_unit_label' => UnitLabelService::required($plan),
+            'first' => $first, 'first_stations' => $candidates($first), 'requires_unit_label' => UnitLabelService::required($plan),
             'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
             'planned' => (int) $order->planned_qty, 'done' => (int) $order->produced_qty];
     }

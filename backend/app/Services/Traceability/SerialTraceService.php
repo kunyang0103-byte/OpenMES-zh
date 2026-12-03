@@ -365,9 +365,9 @@ class SerialTraceService
                 $last=collect($plan['steps'])->last();
                 $next=\App\Services\Execution\Execution::nextStep($card,$plan);
                 \App\Services\Execution\Execution::eligible($managedUnit,$card);
-                \App\Services\Execution\Execution::require((!$next || $next['number']===$last['number'])
-                    && (int)($context['workstation_id']??$operator->workstation_id)===$last['station'],'请在到达末站后完成贴标。');
-                \App\Services\Execution\Execution::qualify($operator,$last['station'],$last['critical']);
+                \App\Services\Execution\Execution::require(! $next || $next['number'] === $last['number'], '请在到达末站后完成贴标。');
+                app(\App\Services\Execution\StationAssignments::class)->at($managedUnit, $card, $last, $operator,
+                    (int) ($context['workstation_id'] ?? $operator->workstation_id));
             }
             // A number issued ahead of the line (a batch of SN labels) is only a
             // placeholder until its label goes onto a unit: scanned together with

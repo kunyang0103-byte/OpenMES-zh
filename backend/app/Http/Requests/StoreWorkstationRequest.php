@@ -23,6 +23,7 @@ class StoreWorkstationRequest extends FormRequest
             'workstation_type' => ['nullable', 'string', 'max:100'],
             'is_active' => ['boolean'],
             ...self::operatorScreenRules(),
+            ...self::executionRules(),
         ], app(CustomFieldService::class)->rules('workstation'));
     }
 
@@ -39,6 +40,16 @@ class StoreWorkstationRequest extends FormRequest
             'operator_screens.*' => ['string', Rule::in(OperatorScreens::ALL)],
             'unit_label_actions' => ['nullable', 'array'],
             'unit_label_actions.*' => ['string', Rule::in(\App\Support\UnitLabelActions::ALL)],
+        ];
+    }
+
+    public static function executionRules(): array
+    {
+        return [
+            'execution_capacity' => ['sometimes', 'required', 'integer', 'min:1', 'max:1000'],
+            'execution_capability_ids' => ['sometimes', 'array'],
+            'execution_capability_ids.*' => ['required', 'integer', 'distinct',
+                Rule::exists('workstation_types', 'id')->where('is_active', true)->withoutTrashed()],
         ];
     }
 }

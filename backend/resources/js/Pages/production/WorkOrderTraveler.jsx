@@ -69,7 +69,7 @@ function Submit({
         const data = {
             ...form.data,
             ...fixed,
-            serial: action === 'launch' ? undefined : unit?.serial_no || unit?.psn,
+            serial: action === 'launch' ? undefined : (d.scanned_unit ?? (unit?.serial_no || unit?.psn)),
             traveler_tab: tab,
             return_traveler: 1,
             traveler_node: node,
@@ -98,7 +98,15 @@ function Submit({
     return (<>
         <form className="tr-action" onSubmit={send} aria-busy={form.processing}>
             {children}
-            {inputs.map((f) => (
+            {inputs.map((f) => f.options ? (
+                <label className="tr-input" key={f.key}>
+                    <span>{f.label}</span>
+                    <select aria-label={f.label} value={form.data[f.key]} required onChange={(e) => form.setData(f.key, e.target.value)}>
+                        <option value="">请选择</option>
+                        {f.options.map((o) => <option key={o.id} value={o.id}>{o.code} · {o.name}</option>)}
+                    </select>
+                </label>
+            ) : (
                 <Input
                     key={f.key}
                     label={f.label}
@@ -183,6 +191,10 @@ function Submit({
                 onClose={() => setSignature(null)} onSuccess={() => { form.reset(); setSignature(null); }} />
         )}
     </>);
+}
+
+function stationField(ids, catalog) {
+    return { key: 'station_id', label: '实际工位', options: ids.map((id) => catalog[id]).filter(Boolean), initial: ids.length === 1 ? ids[0] : '' };
 }
 
 function Definition({ items }) {
@@ -316,9 +328,12 @@ function Detail({ step, feeder, node }) {
         !['shipped', 'scrapped'].includes(unit.serial_status) &&
         ((!openHolds.length && !rework && unit.serial_status !== 'blocked') || retesting);
     const acting = active && current?.number === step.number;
+    const assignment = p.stationAssignments?.[step.number];
+    const mapped = Array.isArray(step.stations);
+    const station = mapped ? assignment?.actual : step.station;
     const common = {
         node,
-        fixed: { number: step.number, station_id: step.station },
+        fixed: { number: step.number, station_id: station },
     };
     if (feeder) {
         const row = relevant.find((t) => t.kind === 'feeder' && t.task_key === feeder.key);
@@ -380,6 +395,8 @@ function Detail({ step, feeder, node }) {
     const fqcLast = meta.pack_to_stock;
     const last = plan.steps[plan.steps.length - 1];
     const inspection = last.traveler?.pack_to_stock ? plan.steps[plan.steps.length - 2] : last;
+    const lastStation = last.stations ? p.stationAssignments?.[last.number]?.actual : last.station;
+    const inspectionStation = inspection.stations ? p.stationAssignments?.[inspection.number]?.actual : inspection.station;
     const feedersReady = (meta.feeders || []).every((f) =>
         relevant.some((t) => t.kind === 'feeder' && t.task_key === f.key),
     );
@@ -396,7 +413,7 @@ function Detail({ step, feeder, node }) {
         '/operator/packaging?' +
             new URLSearchParams({
                 line: p.line.id,
-                workstation: step.station,
+                workstation: station,
                 work_order: order.id,
                 unit: unit.serial_unit_id,
             });
@@ -405,7 +422,7 @@ function Detail({ step, feeder, node }) {
         active &&
         unit.fqc_at &&
         canOperate &&
-        permit(step.station, step.critical) &&
+        permit(station, step.critical) &&
         p.package?.state !== 'sealed';
     const checkList = [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
     return (
@@ -418,6 +435,7 @@ function Detail({ step, feeder, node }) {
             <span className={'tr-state ' + tone}>{status}</span>
             <Definition
                 items={[
+                    ...(mapped ? [['实际工位', p.stationOptions?.[station]?.name || '待认领']] : []),
                     ['责任岗位', meta.responsible],
                     [meta.signers?.length ? '完工确认人' : '实际操作人', pass?.finisher || pass?.starter],
                     ...(step.timed ? [['工位开工', time(pass?.started_at)]] : []),
@@ -463,13 +481,15 @@ function Detail({ step, feeder, node }) {
             })}
             {(meta.signers || []).map((s) => {
                 const x = relevant.find((t) => t.kind === 'signer' && t.task_key === s.key);
+                const signingStation = mapped && step.stations.includes(s.station) ? station : s.station;
                 return (
                     <div className="tr-item" key={s.key}>
                         {s.label} · {x ? x.person + ' · ' + time(x.performed_at) : '待签认'}
                         {!x &&
                             acting &&
                             canOperate &&
-                            permit(s.station, step.critical) &&
+                            (!mapped || station) &&
+                            permit(signingStation, step.critical) &&
                             !relevant.some(
                                 (t) => t.kind === 'signer' && Number(t.performed_by) === Number(p.auth.user.id),
                             ) && (
@@ -479,7 +499,7 @@ function Detail({ step, feeder, node }) {
                                     title={s.label}
                                     fixed={{
                                         number: step.number,
-                                        station_id: s.station,
+                                        station_id: signingStation,
                                         kind: 'signer',
                                         key: s.key,
                                     }}
@@ -492,7 +512,7 @@ function Detail({ step, feeder, node }) {
             {acting &&
                 step.test &&
                 p.canSimulateTest &&
-                permit(step.station, true) &&
+                permit(station, true) &&
                 (!step.timed || pass?.started_at) &&
                 !tests.some((t) => t.step_no === step.number && t.cycle === unit.cycle) && (
                     <div className="tr-item">
@@ -523,16 +543,37 @@ function Detail({ step, feeder, node }) {
                     ]}
                 />
             )}
-            {acting && feedersReady && canOperate && permit(step.station, step.critical) && !fqcLast && (
+            {acting && mapped && !station && canOperate && feedersReady && !materialShortages.length && (!fqcLast || unit.fqc_at || !unit.serial_no) && (
+                assignment?.choices?.length ? (
+                    <Submit
+                        key={unit.serial_unit_id + '-' + step.number}
+                        node={node}
+                        action="start"
+                        title="扫描认领并开工"
+                        fixed={{ number: step.number, unit_id: unit.serial_unit_id, time_mode: 'scan' }}
+                        inputs={[stationField(assignment.choices, p.stationOptions), { key: 'scanned_unit', label: '扫描本台整机条码' }]}
+                    />
+                ) : <p className="tr-note">请在本产线配置有效工位和人员资质。</p>
+            )}
+            {acting && mapped && station && p.stationReturn && permit(station, step.critical) && (
+                p.stationReturn.blocker ? <p className="tr-note">{p.stationReturn.blocker}</p> : (
+                    <Submit {...common} action="return-station" title="退回待领" cautious inputs={[{ key: 'reason', label: '退回原因', max: 1500 }]} />
+                )
+            )}
+            {acting && feedersReady && canOperate && permit(station, step.critical) && !fqcLast && (
                 <>
-                    {step.timed && !pass?.started_at && !materialShortages.length && <Submit {...common} action="start" title="登记工位开工" />}
+                    {step.timed && !pass?.started_at && !materialShortages.length && (
+                        <Submit {...common} action="start" title="登记工位开工"
+                            fixed={mapped ? { ...common.fixed, unit_id: unit.serial_unit_id, time_mode: 'scan' } : common.fixed}
+                            inputs={mapped ? [{ key: 'scanned_unit', label: '扫描本台整机条码' }] : []} />
+                    )}
                     {missingParts.length > 0 && !materialShortages.length && (
                         <Submit
                             node={node}
                             action="bind"
                             title="扫描并绑定部件"
                             fixed={{
-                                station_id: step.station,
+                                station_id: station,
                                 number: step.number,
                                 ...(missingParts.every((part) => part.required - part.installed === 1)
                                     ? { quantity: 1 }
@@ -562,7 +603,7 @@ function Detail({ step, feeder, node }) {
                             collapsible
                             fixed={{
                                 serial: unit.serial_no || unit.psn,
-                                station_id: step.station,
+                                station_id: station,
                                 return_traveler: 1,
                                 traveler_node: node,
                             }}
@@ -597,23 +638,23 @@ function Detail({ step, feeder, node }) {
             )}
             {acting && fqcLast && (
                 <>
-                    {!unit.serial_no && canOperate && permit(step.station, step.critical) && (
+                    {!unit.serial_no && canOperate && permit(station, step.critical) && (
                         <Submit
                             node={node}
                             action="label"
                             title="绑定成品 SN"
-                            fixed={{ station_id: step.station }}
+                            fixed={{ station_id: station }}
                             inputs={[{ key: 'sn', label: '成品 SN' }]}
                         />
                     )}
-                    {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspection.station, true) && (
-                        <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
+                    {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true) && (
+                        <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} fixed={{ station_id: inspectionStation }} />
                     )}
                     {unit.fqc_at &&
                         !stock &&
                         p.package?.state === 'sealed' &&
                         canOperate &&
-                        permit(step.station, step.critical) && (
+                        permit(station, step.critical) && (
                             <Submit
                                 node={node}
                                 action="store-product"
@@ -621,7 +662,7 @@ function Detail({ step, feeder, node }) {
                                 checks={checkList}
                                 records={meta.fields || []}
                                 feeders={meta.feeders || []}
-                                fixed={p.destination ? { bin: p.destination } : undefined}
+                                fixed={{ station_id: station, ...(p.destination ? { bin: p.destination } : {}) }}
                                 inputs={p.destination ? [] : [{ key: 'bin', label: '成品库位码' }]}
                             >
                                 {p.destination && (
@@ -653,17 +694,17 @@ function Detail({ step, feeder, node }) {
                 unit.completed_at &&
                 step.number === last.number && (
                     <>
-                        {!unit.serial_no && canOperate && permit(last.station, last.critical) && (
+                        {!unit.serial_no && canOperate && permit(lastStation, last.critical) && (
                             <Submit
                                 node={node}
                                 action="label"
                                 title="绑定成品 SN"
-                                fixed={{ station_id: last.station }}
+                                fixed={{ station_id: lastStation }}
                                 inputs={[{ key: 'sn', label: '成品 SN' }]}
                             />
                         )}
-                        {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspection.station, true) && (
-                            <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} />
+                        {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true) && (
+                            <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} fixed={{ station_id: inspectionStation }} />
                         )}
                         {unit.fqc_at && !stock && p.canReceive && (
                             <Submit
@@ -791,6 +832,8 @@ export default function WorkOrderTraveler() {
                     'unit_label_prepared',
                     'unit_label_confirmed',
                     'unit_label_reprint_authorized',
+                    'station_claimed',
+                    'station_returned',
                 ].includes(h.parameters?.event),
             )
             .map((h) => [
@@ -807,6 +850,8 @@ export default function WorkOrderTraveler() {
                     unit_label_prepared: '确定最终 SN',
                     unit_label_confirmed: '实物回扫确认',
                     unit_label_reprint_authorized: '原 SN 补打登记',
+                    station_claimed: '工位认领',
+                    station_returned: '退回待领',
                 }[h.parameters.event],
                 h.operator?.name,
                 [
@@ -928,17 +973,19 @@ export default function WorkOrderTraveler() {
                                     </Link>
                                 </>
                             ) : p.desk.requires_unit_label ? (
-                                <PrepareUnitLabel order={order.id} station={p.desk.first.station} node={recordKey(p.desk.first)} />
+                                <PrepareUnitLabel order={order.id} stations={p.desk.first_stations.map((id) => p.stationOptions[id]).filter(Boolean)}
+                                    node={recordKey(p.desk.first)} />
                             ) : (
                                 <Submit
                                     action="launch"
                                     title="首站登记上线"
                                     fixed={{
                                         order_id: order.id,
-                                        station_id: p.desk.first.station,
+                                        ...(!p.desk.first.stations ? { station_id: p.desk.first.station } : {}),
                                     }}
                                     node={recordKey(p.desk.first)}
                                     inputs={[
+                                        ...(p.desk.first.stations ? [stationField(p.desk.first_stations, p.stationOptions)] : []),
                                         {
                                             key: 'psn',
                                             label: '过程码（留空自动发号）',

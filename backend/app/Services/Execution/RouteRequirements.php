@@ -61,8 +61,21 @@ class RouteRequirements
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::step($plan, $number);
         $task = collect($step['traveler'][$kind === 'feeder' ? 'feeders' : 'signers'] ?? [])->firstWhere('key', $key);
-        Execution::require($task && (int) $task['station'] === $station, '任务或责任工位与已下达的工艺不符。');
-        Execution::qualify($actor, $station, $step['critical'] || in_array($task['class'] ?? '', ['key', 'special'], true));
+        Execution::require((bool) $task, '任务与已下达的工艺不符。');
+        $assignments = app(StationAssignments::class);
+        $critical = $step['critical'] || in_array($task['class'] ?? '', ['key', 'special'], true);
+        if ($kind === 'signer' && isset($step['stations'])) {
+            $actual = $assignments->actual($card, $step);
+            Execution::require($actual !== null, '请先在合格工位扫描整机开工。');
+            if (in_array((int) $task['station'], StationAssignments::stationIds($step), true)) {
+                $assignments->at($unit, $card, $step, $actor, $station, $critical);
+            } else {
+                $assignments->qualify($unit->workOrder, ['station' => $task['station'], 'stations' => [$task['station']]], $station, $actor, $critical);
+            }
+        } else {
+            Execution::require((int) $task['station'] === $station, '任务责任工位与已下达的工艺不符。');
+            Execution::qualify($actor, $station, $critical);
+        }
         $identity = ['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
         $reference = $kind === 'feeder' ? trim((string) $reference) : null;
         Execution::require($kind !== 'feeder' || $reference !== '', '请扫描本次预装件的唯一标识。');
