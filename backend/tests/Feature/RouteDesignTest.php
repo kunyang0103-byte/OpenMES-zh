@@ -215,6 +215,56 @@ class RouteDesignTest extends TestCase
         $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2]], $plan['bom']);
     }
 
+    public function test_basic_trial_can_start_without_quality_signoff_but_added_or_removed_test_controls_require_it(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $quality = $this->fixture['users']['quality'];
+        $this->asActor($engineer);
+        $design = $this->design();
+        unset($design['fqc']);
+        $this->save($design);
+        $inspection = $this->inspection();
+        $this->assertFalse($inspection['requires_quality']);
+        $this->assertTrue($inspection['may_publish']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=1');
+        $this->assertNull(RouteDesignService::latest($this->revision->id)->quality_by);
+        $this->openOrder('TRIAL-WITHOUT-REVIEW');
+        $order = WorkOrder::where('order_no', 'TRIAL-WITHOUT-REVIEW')->sole();
+        $this->assertSame(WorkOrder::STATUS_ACCEPTED, $order->status);
+        $this->assertSame([], Execution::plan($order->execution_release_id)['fqc']);
+
+        $this->asActor($engineer);
+        $this->post('/operator/standard-actions', [
+            'code' => 'TRIAL-TEST', 'name' => '试制台检验', 'kind' => 'device_test',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $testId = DB::table('execution_action_versions')->latest('id')->value('id');
+        $this->post($this->url.'/draft', ['version' => 1])->assertRedirect()->assertSessionHasNoErrors();
+        $design['steps'][1]['actions'][] = ['id' => 'trial_test', 'action_version_id' => $testId, 'depends_on' => ['scan_install']];
+        $this->save($design);
+        $inspection = $this->inspection();
+        $this->assertTrue($inspection['requires_quality']);
+        $this->assertFalse($inspection['may_publish']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint']];
+        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=2');
+        $this->assertSame($quality->id, RouteDesignService::latest($this->revision->id)->quality_by);
+
+        $this->post($this->url.'/draft', ['version' => 2])->assertRedirect()->assertSessionHasNoErrors();
+        $design['steps'][1]['name'] = '装配（重新排版）';
+        $design['notes'] = '更新版面备注。';
+        $this->save($design);
+        $this->assertTrue($this->inspection()['from_previous']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertRedirect($this->url.'?version=3');
+        $this->assertSame($quality->id, RouteDesignService::latest($this->revision->id)->quality_by);
+
+        $this->post($this->url.'/draft', ['version' => 3])->assertRedirect()->assertSessionHasNoErrors();
+        array_pop($design['steps'][1]['actions']);
+        $this->save($design);
+        $this->assertTrue($this->inspection()['requires_quality']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+    }
+
     private function asActor(User $user): self
     {
         $this->app['session']->flush();

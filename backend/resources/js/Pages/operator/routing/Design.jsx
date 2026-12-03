@@ -50,7 +50,7 @@ function RouteSummary({ route, stations, lines, executors, title }) {
                     </li>
                 ))}
             </ol>
-            <p>成品检验 · {route.fqc.join('、')}</p>
+            {route.fqc.length > 0 && <p>成品检验 · {route.fqc.join('、')}</p>}
         </section>
     );
 }
@@ -62,6 +62,9 @@ export default function Design() {
     const [dirty, setDirty] = useState(false);
     const [busy, setBusy] = useState(false);
     const label = product.code + ' · ' + product.name + ' · ' + product.revision;
+    const qualityStatus = !inspection?.requires_quality ? '工艺可直接发布'
+        : inspection.from_previous ? '沿用已确认的质量签名'
+            : inspection.reviewed ? '质量已确认' : '等待独立质量确认';
     const submit = (path, fields) => router.post(url + path, fields, {
         preserveScroll: true, onStart: () => setBusy(true), onFinish: () => setBusy(false),
     });
@@ -103,7 +106,7 @@ export default function Design() {
                         <>
                             <RouteSummary route={inspection.frozen} title="待发布预览" {...props} />
                             <section className={panel}>
-                                <p>{inspection.from_previous ? '沿用已确认的质量签名' : (inspection.reviewed ? '质量已确认' : '等待独立质量确认')}</p>
+                                <p>{qualityStatus}</p>
                                 {dirty && <p>请先保存草稿，以更新待发布内容。</p>}
                                 <div className="flex flex-wrap gap-3">
                                     {inspection.may_approve && (
@@ -112,7 +115,7 @@ export default function Design() {
                                             质量确认
                                         </Button>
                                     )}
-                                    {engineer && inspection.reviewed && (
+                                    {engineer && inspection.may_publish && (
                                         <Button type="button" disabled={dirty || busy} onClick={() => submit('/publish', { token: draft.token })}>
                                             发布路线
                                         </Button>

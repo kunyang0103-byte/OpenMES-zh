@@ -319,6 +319,7 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
                     <textarea className={field} rows="4" defaultValue={(design.fqc ?? []).join('\n')}
                         onChange={(event) => update('fqc', event.target.value.split('\n').map((value) => value.trim()).filter(Boolean))} />
                 </Field>
+                {design.source === 'trial' && <p className="text-sm text-om-muted">基础试制可留空，包含包装入库时须填写。</p>}
             </section>
             <Button type="submit" loading={form.processing}>保存草稿</Button>
         </form>

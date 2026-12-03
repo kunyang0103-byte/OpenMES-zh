@@ -142,7 +142,7 @@ class ExecutionController extends Controller
                 return ['id' => $r->id, 'released' => $r->isReleased(), 'product_id' => $r->product_type_id, 'label' => $label, 'designed' => (bool) $designed,
                     'steps' => $r->processTemplate?->steps->map(fn ($s) => ['number' => $s->step_number, 'name' => $s->name, 'station' => $s->workstation?->name])->values() ?? [],
                     'rules' => $rule ? json_decode($rule->rules, true) : [], 'fqc' => $rule ? json_decode($rule->fqc_checks, true) : [],
-                    'approved' => (bool) ($designed?->quality_by ?? $rule?->quality_by),
+                    'approved' => (bool) ($designed || $rule?->quality_by),
                     'approval' => ! $designed && $rule && ! $rule->quality_by && (int) $rule->configured_by !== $actor->id
                         ? ReleaseService::approvalFingerprint($rule) : null];
             });

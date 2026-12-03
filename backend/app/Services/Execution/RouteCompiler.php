@@ -23,7 +23,7 @@ class RouteCompiler
     {
         $lineId = (int) ($design['line_id'] ?? 0);
         Execution::require(Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->whereKey($lineId)->exists(), '请选择有效的生产线。');
-        Execution::require(filled($design['title'] ?? null) && ! empty($design['steps']) && ! empty($design['fqc']), '发布前须填写路线名称、工序和成品检验项目。');
+        Execution::require(filled($design['title'] ?? null) && ! empty($design['steps']), '发布前须填写路线名称和工序。');
         $versions = $this->actions->versions($actor)->keyBy('id');
         $seenSteps = [];
         $seenActions = [];
@@ -41,6 +41,8 @@ class RouteCompiler
             $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($design['steps']));
         }
         Execution::require($hasLabel, '首道工序的第一项动作必须是首次贴码并回扫。');
+        $fqc = array_values($design['fqc'] ?? []);
+        Execution::require(($design['source'] === 'trial' && ! $hasPack) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
         [$sourceRef, $materials] = $this->materials($revision, $design, $actor, $seenSteps);
         $directMaterials = null;
@@ -59,7 +61,7 @@ class RouteCompiler
         return [
             'title' => $design['title'], 'notes' => $design['notes'] ?? null,
             'line_id' => $lineId, 'source' => $design['source'], 'source_ref' => $sourceRef,
-            'steps' => $steps, 'bom' => $materials, 'fqc' => array_values($design['fqc']),
+            'steps' => $steps, 'bom' => $materials, 'fqc' => $fqc,
             ...($directMaterials === null ? [] : ['direct_bom' => $directMaterials]),
         ];
     }
@@ -248,6 +250,39 @@ class RouteCompiler
 
     public static function qualityFingerprint(array $frozen): string
     {
+        return hash('sha256', Execution::json(self::qualityConditions($frozen)));
+    }
+
+    public static function hasQualityControls(array $plan): bool
+    {
+        return ! empty($plan['fqc']) || collect($plan['steps'])->contains(self::hasStepControl(...));
+    }
+
+    private static function hasStepControl(array $step): bool
+    {
+        return ! empty($step['test']) || ! empty($step['test_report']) || ! empty($step['checks'])
+            || ! empty($step['ipqc_every']) || ! empty($step['critical'])
+            || ! empty($step['traveler']['pack_to_stock']) || ! empty($step['traveler']['signers'])
+            || collect($step['traveler']['stock_feeders'] ?? [])->contains(fn ($task) => ! empty($task['requires_quality']));
+    }
+
+    private static function qualityConditions(array $frozen): array
+    {
+        $steps = collect($frozen['steps']);
+        if (empty($frozen['fqc'])) {
+            $last = $steps->last(self::hasStepControl(...));
+            if (! $last) {
+                return [];
+            }
+            // The last quality-controlled step includes the conditions of the ordered steps
+            // leading to it. Steps after that check cannot affect its release decision.
+            $frozen['steps'] = $steps->takeUntil(fn ($step) => $step['number'] > $last['number'])->all();
+            foreach (['bom', 'direct_bom'] as $key) {
+                if (isset($frozen[$key])) {
+                    $frozen[$key] = array_values(array_filter($frozen[$key], fn ($item) => $item['step'] <= $last['number']));
+                }
+            }
+        }
         unset($frozen['title'], $frozen['notes']);
         foreach ($frozen['steps'] as &$step) {
             unset($step['name']);
@@ -273,7 +308,7 @@ class RouteCompiler
         unset($step);
         $frozen['fqc'] = array_map(self::normalizeText(...), $frozen['fqc']);
 
-        return hash('sha256', Execution::json($frozen));
+        return $frozen;
     }
 
     private static function normalizeText(?string $input): ?string

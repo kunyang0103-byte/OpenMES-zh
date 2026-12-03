@@ -125,12 +125,15 @@ class RouteDesignService
         }
 
         $previous = self::latest($revision->id);
-        $approval = $this->approval($draft, $previous, $fingerprint);
+        $required = $this->requiresQuality($revision, $frozen, $previous);
+        $approval = $required ? $this->approval($draft, $previous, $fingerprint) : null;
 
         return [
+            'requires_quality' => $required,
             'fingerprint' => $fingerprint, 'reviewed' => $approval !== null,
             'from_previous' => $approval && $approval->id !== $draft->id,
-            'may_approve' => $approval === null && (int) $draft->edited_by !== $actor->id
+            'may_publish' => Execution::can($actor, Execution::ENGINEER) && $this->mayPublish($actor, $draft, $required, $approval),
+            'may_approve' => $required && $approval === null && (int) $draft->edited_by !== $actor->id
                 && Execution::can($actor, Execution::QUALITY),
             'frozen' => $frozen,
         ];
@@ -143,9 +146,12 @@ class RouteDesignService
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
             Execution::require((int) $draft->edited_by !== $actor->id, '工艺编制和质量确认须由不同人员操作。');
-            $fingerprint = RouteCompiler::qualityFingerprint($this->compiler->compile($revision, self::definition($draft), $actor));
+            $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
+            $previous = self::latest($revision->id);
+            Execution::require($this->requiresQuality($revision, $frozen, $previous), '该草稿可直接由工艺发布。');
+            $fingerprint = RouteCompiler::qualityFingerprint($frozen);
             Execution::require(hash_equals($fingerprint, $reviewed), '待审核路线已变更，请重新核对。');
-            if ($this->approval($draft, self::latest($revision->id), $fingerprint)) {
+            if ($this->approval($draft, $previous, $fingerprint)) {
                 return;
             }
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
@@ -165,19 +171,43 @@ class RouteDesignService
             $previous = self::latest($revision->id);
             $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
             $fingerprint = RouteCompiler::qualityFingerprint($frozen);
-            $approval = $this->approval($draft, $previous, $fingerprint);
-            Execution::require($approval && ($approval->id !== $draft->id || (int) $approval->quality_by !== $actor->id),
+            $required = $this->requiresQuality($revision, $frozen, $previous);
+            $approval = $required ? $this->approval($draft, $previous, $fingerprint) : null;
+            Execution::require($this->mayPublish($actor, $draft, $required, $approval),
                 '此版本须由独立质量人员确认后，再由工艺人员发布。');
             $version = ($previous->version ?? 0) + 1;
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'version' => $version, 'frozen' => Execution::json($frozen),
-                'quality_by' => $approval->quality_by, 'quality_at' => $approval->quality_at,
+                'quality_by' => $approval?->quality_by, 'quality_at' => $approval?->quality_at,
                 'quality_fingerprint' => $fingerprint, 'published_by' => $actor->id,
                 'published_at' => now(), 'updated_at' => now(),
             ]);
 
             return $version;
         });
+    }
+
+    private function mayPublish(User $actor, object $draft, bool $required, ?object $approval): bool
+    {
+        return ! $required || ($approval && ($approval->id !== $draft->id || (int) $approval->quality_by !== $actor->id));
+    }
+
+    private function requiresQuality(ProductRevision $revision, array $frozen, ?object $previous): bool
+    {
+        if (RouteCompiler::hasQualityControls($frozen)) {
+            return true;
+        }
+        if ($previous) {
+            return RouteCompiler::hasQualityControls(self::frozen($previous));
+        }
+        // A new route cannot bypass inspection or release conditions from the
+        // legacy approved recipe by publishing a first edition without them.
+        $legacy = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
+
+        return $legacy && RouteCompiler::hasQualityControls([
+            'steps' => json_decode($legacy->rules, true, 512, JSON_THROW_ON_ERROR),
+            'fqc' => json_decode($legacy->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
+        ]);
     }
 
     private function approval(object $draft, ?object $previous, string $fingerprint): ?object
