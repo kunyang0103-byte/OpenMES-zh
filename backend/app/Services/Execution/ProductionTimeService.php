@@ -79,13 +79,7 @@ class ProductionTimeService
     /** Badge departure closes only the person's time at this station. */
     public function leaveStation(int $stationId, User $actor, Carbon $at, string $reason): void
     {
-        $segments = DB::table('execution_time_segments as s')
-            ->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
-            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
-            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
-            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('r.workstation_id', $stationId)->where('u.tenant_id', $actor->tenant_id)
-            ->where('s.user_id', $actor->id)->whereNull('s.ended_at')->whereNull('s.superseded_at')
+        $segments = $this->stationParticipation($stationId, $actor)
             ->where('s.started_at', '<=', $at)->orderBy('s.id')
             ->get(['s.id', 's.run_id', 's.shift_ends_at', 'p.step_no', 'p.cycle', 'c.serial_unit_id']);
 
@@ -101,6 +95,28 @@ class ProductionTimeService
                 $this->event($unit, $segment, $actor, $segment->run_id, $stationId, 'leave', ['reason' => $reason]);
             }
         }
+    }
+
+    /** An open run from an earlier shift cannot keep a fresh badge session open. */
+    public function participationShiftEnd(int $stationId, User $actor, Carbon $badgeOpenedAt, Carbon $at): ?Carbon
+    {
+        $shiftEnd = $this->stationParticipation($stationId, $actor)
+            ->where('r.state', 'active')->whereNull('p.finished_at')->whereNull('p.invalidated_at')
+            ->where('s.started_at', '<=', $at)
+            ->where('s.shift_ends_at', '>', $badgeOpenedAt)->max('s.shift_ends_at');
+
+        return $shiftEnd ? Carbon::parse($shiftEnd) : null;
+    }
+
+    private function stationParticipation(int $stationId, User $actor): Builder
+    {
+        return DB::table('execution_time_segments as s')
+            ->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('r.workstation_id', $stationId)->where('u.tenant_id', $actor->tenant_id)
+            ->where('s.user_id', $actor->id)->whereNull('s.ended_at')->whereNull('s.superseded_at');
     }
 
     /** The existing quality/issue transaction freezes the same order before ending its clocks. */

@@ -21,8 +21,6 @@ class StationBadgeAccess
 
     public const IDLE_MINUTES = 30;
 
-    public const SHIFT_HOURS = 8;
-
     public const BINDING_DAYS = 90;
 
     private const SCAN_DEBOUNCE_MS = 1500;
@@ -171,6 +169,10 @@ class StationBadgeAccess
 
                 $current = $this->currentUser($terminal);
                 $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+                $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
+                if ($accessEnd <= now()->timestamp) {
+                    $actor = null;
+                }
                 if ($intent === 'auto' && $actor && $terminal->last_badge_id === $badge->id
                     && now()->getTimestampMs() - $terminal->last_badge_at < self::SCAN_DEBOUNCE_MS) {
                     return [200, ['status' => 'debounced', ...$this->state($terminal, $current)]];
@@ -206,12 +208,13 @@ class StationBadgeAccess
                         }
                     }
                     $this->close($terminal, 'badge_handover');
-                    $terminal->update([
+                    $terminal->fill([
                         'active_user_id' => $actor->id, 'session_id' => (string) Str::uuid(),
-                        'opened_at' => now()->timestamp, 'expires_at' => $this->idleDeadline($actor, $terminal),
+                        'opened_at' => now()->timestamp, 'last_activity_at' => now()->timestamp,
                         'revision' => $terminal->revision + 1,
                         'last_badge_id' => $badge->id, 'last_badge_at' => now()->getTimestampMs(),
                     ]);
+                    $terminal->update(['expires_at' => $this->deadline($actor, $terminal, $accessEnd)]);
                     $this->audit($terminal, 'badge_enter', $actor->id, $actor->id);
                 }
 
@@ -227,16 +230,27 @@ class StationBadgeAccess
         if ($terminal->active_user_id === null) {
             return null;
         }
-        if ($terminal->expires_at === null || $terminal->expires_at <= now()->timestamp) {
-            $this->close($terminal, 'badge_expired');
-
-            return null;
-        }
         $badge = StationBadge::where('user_id', $terminal->active_user_id)
             ->where('tenant_id', $terminal->tenant_id)->whereNotNull('fingerprint')->first();
         $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
-        if (! $actor) {
-            $this->close($terminal, 'badge_invalidated');
+        $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
+        if ($accessEnd === 0) {
+            $reason = $terminal->expires_at <= now()->timestamp ? 'badge_expired' : 'badge_invalidated';
+            $this->close($terminal, $reason, $terminal->expires_at);
+
+            return null;
+        }
+        // A terminal upgraded with an open session keeps its previous idle
+        // deadline until it records a new operator action.
+        $terminal->last_activity_at ??= max($terminal->opened_at, $terminal->expires_at - self::IDLE_MINUTES * 60);
+        $deadline = $this->deadline($actor, $terminal, $accessEnd);
+        if ($deadline <= now()->timestamp) {
+            $this->close($terminal, 'badge_expired', $deadline);
+
+            return null;
+        }
+        if ($deadline !== $terminal->expires_at || $terminal->isDirty('last_activity_at')) {
+            $terminal->update(['expires_at' => $deadline]);
         }
 
         return $actor;
@@ -244,8 +258,14 @@ class StationBadgeAccess
 
     public function refresh(StationTerminal $terminal, User $actor): void
     {
-        $expiresAt = min($this->idleDeadline($actor, $terminal), $terminal->opened_at + self::SHIFT_HOURS * 3600);
-        $terminal->update(['expires_at' => $expiresAt]);
+        $accessEnd = $this->lineAccessEnd($actor, $terminal);
+        if ($accessEnd === 0) {
+            $this->close($terminal, 'badge_invalidated', $terminal->expires_at);
+
+            return;
+        }
+        $terminal->last_activity_at = now()->timestamp;
+        $terminal->update(['expires_at' => $this->deadline($actor, $terminal, $accessEnd)]);
     }
 
     public function state(?StationTerminal $terminal, ?User $worker): array
@@ -271,7 +291,11 @@ class StationBadgeAccess
             ->eachById(fn (StationTerminal $candidate) => DB::transaction(function () use ($candidate) {
                 $terminal = StationTerminal::lockForUpdate()->find($candidate->id);
                 if ($terminal?->active_user_id !== null && $terminal->expires_at <= now()->timestamp) {
-                    $this->close($terminal, 'badge_expired');
+                    if ($this->station($terminal)) {
+                        $this->currentUser($terminal);
+                    } else {
+                        $this->close($terminal, 'badge_invalidated', $terminal->expires_at);
+                    }
                 }
             }, 3));
     }
@@ -280,12 +304,18 @@ class StationBadgeAccess
     {
         $actor = User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
-        return $actor && $this->eligible($actor) && $this->lineAccessEnd($actor, $terminal) > now()->timestamp ? $actor : null;
+        return $actor && $this->eligible($actor) ? $actor : null;
     }
 
-    private function idleDeadline(User $actor, StationTerminal $terminal): int
+    private function deadline(User $actor, StationTerminal $terminal, int $accessEnd): int
     {
-        return min(now()->addMinutes(self::IDLE_MINUTES)->timestamp, $this->lineAccessEnd($actor, $terminal));
+        $shiftEnd = $this->time->participationShiftEnd(
+            $terminal->workstation_id, $actor, now()->setTimestamp($terminal->opened_at), now(),
+        );
+
+        $idleEnd = $terminal->last_activity_at + self::IDLE_MINUTES * 60;
+
+        return min($shiftEnd?->timestamp ?? $idleEnd, $accessEnd);
     }
 
     private function lineAccessEnd(User $actor, StationTerminal $terminal): int
@@ -307,7 +337,7 @@ class StationBadgeAccess
         }
     }
 
-    private function close(StationTerminal $terminal, string $reason): void
+    private function close(StationTerminal $terminal, string $reason, ?int $cutoff = null): void
     {
         if ($terminal->active_user_id === null) {
             return;
@@ -316,8 +346,8 @@ class StationBadgeAccess
             ->where('tenant_id', $terminal->tenant_id)->find($terminal->active_user_id);
         if ($actor) {
             $at = now()->startOfSecond();
-            if ($terminal->expires_at) {
-                $at = $at->min(now()->setTimestamp($terminal->expires_at));
+            if ($cutoff !== null) {
+                $at = $at->min(now()->setTimestamp($cutoff));
             }
             $this->time->leaveStation($terminal->workstation_id, $actor, $at, $reason);
         }
@@ -325,6 +355,7 @@ class StationBadgeAccess
         $this->audit($terminal, $reason, $actor?->id, $terminal->active_user_id);
         $terminal->update([
             'active_user_id' => null, 'session_id' => null, 'opened_at' => null, 'expires_at' => null,
+            'last_activity_at' => null,
             'last_badge_id' => null, 'last_badge_at' => null,
             'revision' => $terminal->revision + 1,
         ]);

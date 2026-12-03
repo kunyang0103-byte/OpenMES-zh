@@ -23,6 +23,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -137,10 +138,17 @@ class StationBadgeTest extends TestCase
 
         $this->guest()->scan('00000123', 2)->assertForbidden();
         $this->scan($new, 2)->assertOk()->assertJsonPath('worker.user_id', $first->id);
+        [, $run] = $this->labor($first, $second);
+        $this->travel(65)->minutes();
         $this->actingAs($this->admin)->delete($path)->assertRedirect();
         $this->guest()->getJson('/station-terminal/session')->assertJsonPath('worker', null)->assertJsonPath('revision', 4);
         $this->scan($new, 4)->assertForbidden();
         $this->assertNull(StationBadge::sole()->fingerprint);
+        $this->assertDatabaseHas('execution_time_segments', [
+            'run_id' => $run, 'user_id' => $first->id, 'end_reason' => 'badge_revoked', 'ended_at' => now()->toDateTimeString(),
+        ]);
+        $this->assertDatabaseHas('execution_time_segments', ['run_id' => $run, 'user_id' => $second->id, 'ended_at' => null]);
+        $this->assertDatabaseHas('execution_time_segments', ['run_id' => $run, 'user_id' => null, 'ended_at' => null]);
         $this->assertSame(['badge_assigned', 'badge_replaced', 'badge_revoked'], DB::table('audit_logs')
             ->where('entity_type', StationBadge::class)->orderBy('id')->pluck('action')->all());
     }
@@ -164,10 +172,14 @@ class StationBadgeTest extends TestCase
         app(ShiftSupport::class)->grant($this->admin, $this->line->id, $borrowed->id, 'Synthetic scheduled assistance');
         $result = $this->scan('00000456', 0)->assertOk()->assertJsonPath('worker.user_id', $borrowed->id);
         $this->assertSame(now()->addMinutes(12)->timestamp, StationTerminal::sole()->expires_at);
+        [, $run] = $this->labor($borrowed, $this->operator($this->line));
         $this->getJson('/_badge-test-operation')->assertOk();
         $this->travel(12)->minutes();
         $this->postJson('/_badge-test-operation', [], ['X-Station-Session' => $result->json('worker.session_id')])->assertUnauthorized();
         $this->scan('00000456', 2)->assertForbidden();
+        $this->assertDatabaseHas('execution_time_segments', [
+            'run_id' => $run, 'user_id' => $borrowed->id, 'end_reason' => 'shift_end', 'ended_at' => now()->toDateTimeString(),
+        ]);
     }
 
     public function test_handover_and_transfer_close_only_departing_person_and_block_replays(): void
@@ -204,23 +216,79 @@ class StationBadgeTest extends TestCase
         $this->assertDatabaseCount('execution_time_segments', 3);
     }
 
-    public function test_expiry_ends_personal_clock_at_cutoff_even_without_a_browser_request(): void
+    public function test_an_idle_terminal_locks_without_starting_any_time(): void
     {
+        $operator = $this->operator($this->line);
+        $this->access->assign($this->admin, $operator->id, '00000123');
+        $this->usingTerminal($this->bind($this->station))->scan('00000123', 0)->assertOk();
+        $this->travel(15)->minutes();
+        $this->getJson('/station-terminal/session')->assertJsonPath('worker.user_id', $operator->id);
+        $this->travel(16)->minutes();
+        $this->access->expire();
+        $this->getJson('/station-terminal/session')->assertOk()->assertJsonPath('worker', null)->assertJsonPath('revision', 2);
+        $this->assertDatabaseCount('execution_time_segments', 0);
+    }
+
+    public function test_personal_clock_can_run_past_eight_hours_and_locks_at_the_actual_shift_end(): void
+    {
+        $this->travelTo(now()->setTime(6, 5));
         $operator = $this->operator($this->line);
         $partner = $this->operator($this->line);
         $this->access->assign($this->admin, $operator->id, '00000123');
-        $this->usingTerminal($this->bind($this->station))->scan('00000123', 0)->assertOk();
-        [, $run] = $this->labor($operator, $partner);
-        $cutoff = now()->addMinutes(30)->toDateTimeString();
+        $entered = $this->usingTerminal($this->bind($this->station))->scan('00000123', 0)->assertOk();
+        [$pass, $run] = $this->labor($operator, $partner);
+        // A separate graph branch can advance the card's global cycle
+        // while this operation's existing personal work remains valid.
+        DB::table('execution_cards')->where('id', DB::table('execution_passes')->where('id', $pass)->value('card_id'))
+            ->update(['cycle' => 2]);
+        $cutoff = now()->setTime(18, 0);
 
-        $this->travel(35)->minutes();
+        $this->travel(9)->hours();
+        // The clock can begin while the previously saved deadline still
+        // represents idle time. The scheduler must recheck before closing.
         $this->access->expire();
+        $this->getJson('/station-terminal/session')->assertJsonPath('worker.session_id', $entered->json('worker.session_id'))
+            ->assertJsonPath('worker.expires_at', $cutoff->toIso8601String());
+        $this->assertDatabaseHas('execution_time_segments', ['run_id' => $run, 'user_id' => $operator->id, 'ended_at' => null]);
+        $this->travelTo($cutoff->copy()->addMinute());
         $this->access->expire();
         $this->getJson('/station-terminal/session')->assertOk()->assertJsonPath('worker', null)->assertJsonPath('revision', 2);
         $this->assertDatabaseHas('execution_time_segments', [
-            'run_id' => $run, 'user_id' => $operator->id, 'ended_at' => $cutoff, 'end_reason' => 'badge_expired',
+            'run_id' => $run, 'user_id' => $operator->id, 'ended_at' => $cutoff->toDateTimeString(), 'end_reason' => 'shift_end',
         ]);
         $this->assertDatabaseHas('execution_time_segments', ['run_id' => $run, 'user_id' => $partner->id, 'ended_at' => null]);
+    }
+
+    public function test_one_badge_scan_keeps_the_same_worker_through_a_long_operation_and_their_finish_sn_scan(): void
+    {
+        $operator = $this->operator($this->line);
+        $this->access->assign($this->admin, $operator->id, '00000123');
+        DB::table('execution_qualifications')->insert([
+            'user_id' => $operator->id, 'workstation_id' => $this->station->id,
+            'assigned_by' => $this->admin->id, 'approved_by' => $this->admin->id,
+            'valid_until' => today()->addDay(), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        [$unit, $card] = $this->unit();
+        $this->usingTerminal($this->bind($this->station));
+        $entered = $this->scan('00000123', 0, 'auto')->assertOk()->assertJsonPath('status', 'entered');
+        $headers = ['X-Station-Session' => $entered->json('worker.session_id')];
+        $originalStart = now()->toDateTimeString();
+        $this->postJson('/station-terminal/scan', ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'started');
+
+        $this->travel(75)->minutes();
+        $this->access->expire();
+        $this->getJson('/station-terminal/session')->assertJsonPath('worker.session_id', $entered->json('worker.session_id'));
+        $this->postJson('/station-terminal/scan', ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'completed');
+        $pass = DB::table('execution_passes')->where('card_id', $card->id)->sole();
+        $this->assertSame($operator->id, (int) $pass->finished_by);
+        $this->assertSame(now()->toDateTimeString(), $pass->finished_at);
+        $person = DB::table('execution_time_segments')->where('user_id', $operator->id)->sole();
+        $this->assertSame($originalStart, $person->started_at);
+        $this->assertSame(now()->toDateTimeString(), $person->ended_at);
+        $this->assertSame('finish', $person->end_reason);
+        $this->assertSame(now()->addMinutes(30)->timestamp, StationTerminal::sole()->expires_at);
     }
 
     public function test_unified_scan_distinguishes_unknown_codes_and_collisions_and_debounces_badges(): void
@@ -291,20 +359,7 @@ class StationBadgeTest extends TestCase
 
     private function labor(User $operator, User $partner): array
     {
-        $fixture = SerialExecutionFixture::install('synthetic-test-password');
-        $order = WorkOrder::factory()->create(['line_id' => $this->line->id]);
-        $release = DB::table('execution_releases')->insertGetId([
-            'work_order_id' => $order->id, 'product_revision_id' => $fixture['revisions']['A']->id,
-            'version' => 1, 'plan' => Execution::json(['steps' => [['number' => 1, 'station' => $this->station->id]]]),
-            'created_at' => now(),
-        ]);
-        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
-        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id]);
-        DB::table('execution_cards')->insert([
-            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'serial_unit_id' => $unit->id,
-            'release_id' => $release, 'ordinal' => 1, 'created_at' => now(), 'updated_at' => now(),
-        ]);
-        $card = Execution::card($unit);
+        [$unit, $card] = $this->unit();
         $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card->id, 'step_no' => 1, 'cycle' => 1]);
         $record = DB::table('execution_passes')->where('id', $pass)->firstOrFail();
         $time = app(ProductionTimeService::class);
@@ -314,5 +369,26 @@ class StationBadgeTest extends TestCase
         });
 
         return [$pass, (int) DB::table('execution_time_runs')->where('pass_id', $pass)->value('id')];
+    }
+
+    private function unit(): array
+    {
+        $fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $order = WorkOrder::factory()->create(['line_id' => $this->line->id, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $step = ['number' => 1, 'station' => $this->station->id, 'name' => '合成长工序', 'sop' => false,
+            'timed' => false, 'critical' => false, 'test' => false, 'ipqc_every' => 0, 'checks' => []];
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $fixture['revisions']['A']->id,
+            'version' => 1, 'plan' => Execution::json(['steps' => [$step], 'bom' => [], 'fqc' => []]),
+            'created_at' => now(),
+        ]);
+        $order->forceFill(['execution_release_id' => $release, 'product_revision_id' => $fixture['revisions']['A']->id])->save();
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'serial_no' => 'SYNTHETIC-LONG-WORK']);
+        DB::table('execution_cards')->insert([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'serial_unit_id' => $unit->id,
+            'release_id' => $release, 'ordinal' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        return [$unit, Execution::card($unit)];
     }
 }
