@@ -82,7 +82,7 @@ class InboundInspectionService
      */
     public function applicablePlan(Material $material): ?InspectionPlan
     {
-        return InspectionPlan::applicableTo($material)->get()
+        return InspectionPlan::applicableTo($material)->orderByDesc('published_at')->orderByDesc('id')->get()
             ->sortBy(fn (InspectionPlan $p) => $p->material_id ? 0 : ($p->material_type_id ? 1 : 2))
             ->first();
     }

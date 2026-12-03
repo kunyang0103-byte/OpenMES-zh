@@ -317,6 +317,24 @@ class PurchaseReceivingTest extends TestCase
         $this->assertSame('Synthetic visual check', $inspection->results->sole()->criterion_name);
     }
 
+    public function test_newly_published_material_plan_is_used_by_new_receipts_alongside_older_plans(): void
+    {
+        $older = InspectionPlan::sole();
+        $quality = $this->operator(Execution::QUALITY);
+        $path = '/operator/inspections/plans';
+        $this->actingAs($quality)->post($path, [
+            'material_id' => $this->material->id, 'name' => 'Synthetic latest material plan',
+            'criteria' => [['name' => 'Synthetic newest criterion', 'type' => 'visual', 'required' => true]],
+        ])->assertSessionHasNoErrors();
+        $new = InspectionPlan::where('name', 'Synthetic latest material plan')->sole();
+        $this->post("$path/{$new->id}/publish")->assertSessionHasNoErrors();
+        $this->assertTrue($older->fresh()->is_active);
+        $this->actingAs($this->receiver)->post('/operator/receiving/intake', $this->paper(['purchase_line_no' => '1']))
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame($new->id, PurchaseReceipt::sole()->inspection->inspection_plan_id);
+    }
+
     private function paper(array $changes = []): array
     {
         return array_replace([
