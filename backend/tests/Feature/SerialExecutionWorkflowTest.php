@@ -787,8 +787,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'LOAD', 'rows' => $parts]);
         $ship = Shipment::where('shipment_no', 'LOAD')->sole();
         $dock = '/logistics/loading/'.$ship->id;
-        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk();
-        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk();
+        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk()->assertJsonPath('data.scan.result', 'loaded');
+        $this->postJson($dock.'/scan', ['code' => $pallet->pallet_no])->assertOk()->assertJsonPath('data.scan.result', 'duplicate');
         $this->postJson($dock.'/confirm')->assertOk();
         $this->assertSame('confirmed', $ship->fresh()->getRawOriginal('status'));
         $this->assertSame(4, SerialUnit::where('work_order_id', $this->order->id)->where('status', 'shipped')->count());
@@ -932,6 +932,7 @@ class SerialExecutionWorkflowTest extends TestCase
 
     private function setupReportTasks(string $mode, int $reports = 1): SerialUnit
     {
+        $this->travelTo(now()->startOfSecond());
         $rules = SerialExecutionFixture::rules();
         $rules[1]['test_report'] = ['mode' => $mode, 'min_reports' => $reports,
             'measurements' => [['id' => '压力', 'unit' => 'MPa', 'min' => 1, 'max' => 1.5]]];
