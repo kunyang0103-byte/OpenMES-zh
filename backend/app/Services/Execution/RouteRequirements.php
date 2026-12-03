@@ -105,6 +105,7 @@ class RouteRequirements
         }
         if ($kind === 'signer') {
             Execution::require($next['number'] === $number, '请在本台到达共同作业工序后签认。');
+            app(StationActionSequence::class)->assertSignerReady($unit, $card, $step, $key);
             Execution::require(! DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => 'signer', 'performed_by' => $actor->id])->exists(), '两个责任岗位须由不同人员分别签认。');
         }
         $written = DB::table('execution_route_tasks')->insertOrIgnore([...$identity, 'tenant_key' => $unit->tenant_id ?? 0, 'reference' => $reference,

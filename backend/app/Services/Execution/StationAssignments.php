@@ -163,6 +163,10 @@ class StationAssignments
             || DB::table('execution_passes')->where($key)->whereNotNull('finished_at')->exists()) {
             return '已有测试、巡检、签认或完工结果，请提交质量处置或返工。';
         }
+        $record = app(StationActionSequence::class)->record($card, $step);
+        if (! empty($record['action_records']) || ! empty($record['stock_feeders'])) {
+            return '已有工序记录或预装安装，请提交质量处置或返工。';
+        }
         $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
         if (($batchStep && $unit->components()->where('batch_step_id', $batchStep)->where('bound_at', '>=', Carbon::parse($claim->claimed_at)->startOfSecond())->exists())
             || (($step['traveler']['pack_to_stock'] ?? false) && $unit->packed_at)) {

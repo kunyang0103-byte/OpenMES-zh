@@ -102,6 +102,9 @@ class FinishedGoodsService
         Execution::eligible($unit,$card);
         $next = Execution::nextStep($card,$plan);
         Execution::require($card->fqc_at && $unit->serial_no && ((! $next && $card->completed_at) || ($next['number'] ?? null) === $packing['number']), '包装前须完成外观检验、成品编号绑定和质量签放行。');
+        if ($next) {
+            app(StationActionSequence::class)->assertReady($unit, $card, $packing, 'pack_to_stock');
+        }
         app(UnitProductionService::class)->verifyFinalAssembly($unit,$plan);
         return $packing;
     }

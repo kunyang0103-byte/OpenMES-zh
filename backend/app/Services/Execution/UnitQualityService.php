@@ -216,6 +216,7 @@ class UnitQualityService
         Execution::require((bool) $step, '设备工位与本台当前待测工序不符。');
         $assignments->at($unit, $card, $step, $actor, $station, true);
         if ($next) {
+            app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
             app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
         }
         Execution::require(isset($entry->parameters['run_id']) && $entry->parameters['run_id'] !== '' && ! empty($entry->parameters['ended_at']), '测试结果须包含唯一运行号及结束时间。');
@@ -225,7 +226,9 @@ class UnitQualityService
         if ($claim) {
             Execution::require($tested->gte(Carbon::parse($claim->claimed_at)), '测试结束时间不能早于该工位本次认领。');
         }
-        if ($step['timed']) {
+        if ($step['timed'] && (StationActionSequence::actions($step) === [] ||
+                array_search('timed_operation', array_column(StationActionSequence::actions($step), 'kind'), true) <
+                array_search('device_test', array_column(StationActionSequence::actions($step), 'kind'), true))) {
             $started = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle])
                 ->whereNull('invalidated_at')->value('started_at');
             Execution::require($started && $tested->gte(Carbon::parse($started)->startOfSecond()), '测试结束时间不能早于该工位本次开工。');

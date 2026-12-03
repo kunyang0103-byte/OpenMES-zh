@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationActionSequence;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
 use App\Support\UnitSerialisation;
@@ -374,7 +375,8 @@ class TestReportService
         $rework = Execution::openRework($card);
         Execution::require(! $rework || ($rework->status === 'awaiting_retest' && $step['number'] >= $rework->target_step
             && $step['number'] <= $rework->test_step), '请先完成本台的返工作业，再办理复测。');
-        if ($step['timed']) {
+        app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
+        if ($step['timed'] && StationActionSequence::actions($step) === []) {
             Execution::require(DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])
                 ->whereNotNull('started_at')->whereNull('invalidated_at')->exists(), '请先登记本工位开工。');
         }

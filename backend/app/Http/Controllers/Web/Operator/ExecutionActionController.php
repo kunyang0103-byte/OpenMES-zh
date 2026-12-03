@@ -41,7 +41,7 @@ class ExecutionActionController extends Controller
     private const RECOVERABLE = [
         'dispatch-material', 'sign-material', 'return-material', 'extra', 'approve-extra',
         'launch', 'label', 'start', 'route-task', 'finish', 'bind', 'remove',
-        'ipqc', 'rework', 'claim', 'repair', 'store-product',
+        'ipqc', 'rework', 'claim', 'repair', 'store-product', 'station-actions', 'install-preassembly',
     ];
 
     public function __invoke(Request $request, string $action, StationOperation $operation): RedirectResponse|JsonResponse
@@ -112,6 +112,9 @@ class ExecutionActionController extends Controller
             'return-station' => [...$unit, ...$station, 'reason' => $reason],
             'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
             'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
+            'station-actions' => [...$unit, ...$station, ...$checks, ...$entries],
+            'install-preassembly' => [...$unit, ...$station, 'stock_feeders' => 'required|array|max:16',
+                'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
             'finish' => [...$unit, ...$station, ...$checks, ...$entries, 'unit_id' => 'sometimes|integer|min:1',
                 'stock_feeders' => 'sometimes|array|max:16', 'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
             'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty, 'substitute_approval_id' => 'nullable|integer|min:1'],
@@ -146,7 +149,7 @@ class ExecutionActionController extends Controller
                 $quality = app(UnitQualityService::class);
                 $lotQuality = app(ReceivingResolutionService::class);
                 $trace = app(SerialTraceService::class);
-                $shiftSupport = in_array($action, ['launch', 'start', 'finish', 'bind', 'remove', 'return-station'], true)
+                $shiftSupport = in_array($action, ['launch', 'start', 'finish', 'bind', 'remove', 'return-station', 'station-actions', 'install-preassembly'], true)
                     || ($action === 'route-task' && $d['kind'] === 'feeder');
                 $order = isset($d['order_id']) ? Execution::order($d['order_id'], $actor, shiftSupport: $shiftSupport) : null;
                 if ($order && in_array($action, ['register-scrap', 'authorize-replacement'], true)) {
@@ -159,7 +162,7 @@ class ExecutionActionController extends Controller
                 $handoff = app(OperatorHandoff::class);
                 $pending = $handoff->context($request);
                 if ($pending && $unit && $pending['unit_id'] === $unit->id
-                    && in_array($action, ['start', 'finish', 'bind', 'remove', 'route-task'], true)) {
+                    && in_array($action, ['start', 'finish', 'bind', 'remove', 'route-task', 'station-actions', 'install-preassembly'], true)) {
                     $work = $handoff->step($unit, $pending['station_id']);
                     Execution::require(! $work || $work[1]['number'] !== $pending['step'], '请先在流转卡扫描当前整机码接手。');
                 }
@@ -252,6 +255,12 @@ class ExecutionActionController extends Controller
                         break;
                     case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit,(int)$d['number'],$d['verdict'],$actor); break;
                     case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit,(int)$d['number'],$d['kind'],$d['key'],(int)$d['station_id'],$d['reference']??null,$d['notes']??null,$actor);
+                        break;
+                    case 'station-actions':
+                        $production->recordStationActions($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $d['records'] ?? [], $actor, shiftSupport: true);
+                        break;
+                    case 'install-preassembly':
+                        $production->installPreassembly($unit, (int) $d['number'], (int) $d['station_id'], $d['stock_feeders'], $actor, shiftSupport: true);
                         break;
                     case 'finish':
                         Execution::require(! isset($d['unit_id']) || (int) $d['unit_id'] === $unit->id, '扫描的整机编号与当前流转卡不符。');

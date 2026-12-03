@@ -1422,6 +1422,72 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertDatabaseHas('execution_passes', ['step_no' => 1, 'finished_by' => $this->fixture['users']['operator']->id]);
     }
 
+    public function test_published_actions_gate_material_scans_test_ingest_and_completion_in_their_frozen_order(): void
+    {
+        $this->setupOrder(1);
+        $releaseId = $this->order->execution_release_id;
+        $plan = \App\Services\Execution\Execution::plan($releaseId);
+        $action = fn (string $id, string $kind, string $name, array $parameters = [], array $dependsOn = []) => [
+            'id' => $id, 'kind' => $kind, 'name' => $name, 'parameters' => $parameters, 'depends_on' => $dependsOn,
+        ];
+        $plan['steps'][0]['id'] = 'assembly';
+        $plan['steps'][0]['actions'] = [
+            $action('read', 'instruction', '核对装配指导', ['text' => '核对装配基准。']),
+            $action('direction', 'check_item', '核对方向', ['label' => '装配方向正确'], ['read']),
+            $action('fit', 'material_bind', '扫描安装', [], ['direction']),
+            $action('finish_assembly', 'finish_step', '扫码完工', [], ['fit']),
+        ];
+        $plan['steps'][1]['id'] = 'test';
+        $plan['steps'][1]['traveler']['fields'] = [
+            ['key' => 'setting', 'label' => '夹具设定'], ['key' => 'remark', 'label' => '压力实测备注'],
+        ];
+        $plan['steps'][1]['actions'] = [
+            $action('setting', 'record_field', '录入夹具设定', ['label' => '夹具设定'], ['finish_assembly']),
+            $action('run', 'device_test', '气密测试', [], ['setting']),
+            $action('clock', 'timed_operation', '登记计时', [], ['run']),
+            $action('remark', 'record_field', '录入实测备注', ['label' => '压力实测备注'], ['clock']),
+            $action('finish_test', 'finish_step', '扫码完工', [], ['remark']),
+        ];
+        DB::table('execution_releases')->where('id', $releaseId)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
+        $receipt = $this->receive(1, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])
+            ->assertSessionHasNoErrors();
+        $this->transfer(1, 'SYN-ACTIONS-ISSUE');
+        $this->launch(1);
+
+        $assembly = ['serial' => 'E-PSN-1', 'number' => 1, 'station_id' => $this->stations[0]];
+        $scan = [...$assembly, 'lot' => $this->lot, 'quantity' => 1];
+        $this->act('operator', 'bind', $scan, false)->assertSessionHasErrors('execution');
+        $this->act('operator', 'finish', [...$assembly, 'checks' => ['read', 'direction']], false);
+        $this->assertDatabaseCount('execution_passes', 0);
+        $this->act('operator', 'station-actions', [...$assembly, 'checks' => ['direction']], false);
+        $manual = [...$assembly, 'checks' => ['read', 'direction']];
+        $this->act('operator', 'station-actions', $manual);
+        $this->act('operator', 'station-actions', $manual);
+        $this->act('operator', 'bind', $scan);
+        $this->act('quality', 'ipqc', [...$assembly, 'scope' => 'unit', 'passed' => true, 'reason' => '合成巡检']);
+        $this->act('operator', 'finish', [...$assembly, 'checks' => []]);
+
+        $test = [...$assembly, 'number' => 2, 'station_id' => $this->stations[1]];
+        $this->act('operator', 'start', $test, false);
+        $this->runTest(1, 'SYN-ACTIONS-PREMATURE', 'pass')->assertUnprocessable();
+        $this->assertDatabaseCount('execution_tests', 0);
+        $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'SYN-GAUGE']]);
+        $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'CHANGED']], false);
+        $this->runTest(1, 'SYN-ACTIONS-VALID', 'pass')->assertSuccessful();
+        $this->act('operator', 'start', $test);
+        $this->act('operator', 'finish', [...$test, 'checks' => []], false);
+        $this->act('operator', 'finish', [...$test, 'checks' => [], 'records' => ['remark' => 'SYN-VALID']]);
+
+        $this->assertDatabaseCount('execution_tests', 1);
+        $unit = SerialUnit::where('psn', 'E-PSN-1')->sole();
+        $this->assertSame(4, $unit->history()->where('parameters->event', 'station_action_recorded')->count());
+        $record = json_decode(DB::table('execution_passes')->where('step_no', 2)->value('production_record'), true);
+        $this->assertSame(['setting' => 'SYN-GAUGE', 'remark' => 'SYN-VALID'], $record['fields']);
+        $this->assertNotNull($unit->produced_at);
+    }
+
     public function test_deviation_needs_three_distinct_people_and_posts_only_accepted_quantity(): void
     {
         $r = $this->receive(5, 10.6, '1');

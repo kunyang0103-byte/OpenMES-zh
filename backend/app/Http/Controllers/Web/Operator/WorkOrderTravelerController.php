@@ -15,6 +15,7 @@ use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
@@ -131,6 +132,11 @@ class WorkOrderTravelerController extends Controller
                 $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number'], $inventory),
                     'material_shortages' => $stepMaterials->shortages($plan, $current['number'], $inventory, $card->id),
                     'blockers' => $production->completionBlockers($unit, $card, $plan, $current, $inventory)];
+                $sequence = app(StationActionSequence::class);
+                $record = $sequence->record($card, $current);
+                $progress['actions'] = $sequence->progress($unit, $card, $current, $progress['materials'], $record);
+                $progress['manual_actions'] = $sequence->manualGroup($progress['actions']);
+                $progress['preassembly_installed'] = ! empty($record['stock_feeders']);
                 if (($claim = $assignments->record($card, $current)) && ! $claim->released_at && ! Execution::openRework($card)
                     && ((int) $claim->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE))) {
                     $stationReturn = ['blocker' => $assignments->returnBlocker($unit, $card, $current, $claim)];

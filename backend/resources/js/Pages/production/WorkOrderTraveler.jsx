@@ -39,6 +39,7 @@ const values = (reference) => reference && Object.entries(reference).length > 0;
 const stationDraftFields = {
     'route-task': ['reference', 'notes'], launch: ['psn', 'station_id'], label: ['sn'], start: ['station_id', 'scanned_unit'],
     bind: ['lot', 'quantity', 'substitute_approval_id'], remove: [], finish: ['checks', 'records', 'feeders', 'stock_feeders', 'scanned_unit'],
+    'station-actions': ['checks', 'records'], 'install-preassembly': ['stock_feeders'],
     'store-product': ['bin', 'checks', 'records', 'feeders'],
 };
 
@@ -208,23 +209,26 @@ function Submit({
                     }
                 />
             ))}
-            {checks.map((c) => (
-                <label className="tr-check" key={c}>
-                    <input
-                        type="checkbox"
-                        checked={form.data.checks.includes(c)}
-                        disabled={form.processing || station.recorded || (station.pending && stationDraftFields[action]?.includes('checks'))}
-                        onChange={(e) =>
-                            form.setData(
-                                'checks',
-                                e.target.checked ? [...form.data.checks, c] : form.data.checks.filter((x) => x !== c),
-                            )
-                        }
-                    />
-                    {c}
-                </label>
-            ))}
-            {recoverable && Object.keys(form.errors).length > 0 && (
+            {checks.map((check) => {
+                const value = check.value ?? check;
+                return (
+                    <label className="tr-check" key={value}>
+                        <input
+                            type="checkbox"
+                            checked={form.data.checks.includes(value)}
+                            disabled={form.processing || station.recorded || (station.pending && stationDraftFields[action]?.includes('checks'))}
+                            onChange={(e) =>
+                                form.setData(
+                                    'checks',
+                                    e.target.checked ? [...form.data.checks, value] : form.data.checks.filter((x) => x !== value),
+                                )
+                            }
+                        />
+                        {check.label ?? check}
+                    </label>
+                );
+            })}
+            {Object.keys(form.errors).length > 0 && (
                 <p role="alert" className="tr-error">{Object.values(form.errors).flat().join(' ')}</p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -484,6 +488,25 @@ function Detail({ step, feeder, node }) {
         awaiting_scan: '请先由本班扫码接续。',
     }[timing?.state];
     const pendingFinish = acting ? [...p.progress.blockers, ...(clockBlocker ? [clockBlocker] : [])] : [];
+    const ordered = Boolean(step.id && step.actions?.some((action) => action.kind !== 'order_preparation'));
+    const sequence = acting ? p.progress.actions ?? [] : [];
+    const nextAction = sequence.find((action) => action.state === 'ready');
+    const actionReady = (kind) => !ordered || nextAction?.kind === kind;
+    const manual = acting ? p.progress.manual_actions ?? [] : [];
+    const lastManual = manual[manual.length - 1];
+    const afterManual = lastManual && sequence[sequence.findIndex((action) => action.id === lastManual.id) + 1];
+    const combineManualWithFinish = Boolean(lastManual && !lastManual.pending_signers.length
+        && (!afterManual || afterManual.kind === 'finish_step') && signersReady && pendingFinish.length === 0);
+    const finishReady = !ordered || !nextAction || actionReady('finish_step') || combineManualWithFinish;
+    const manualChecks = manual.filter((action) => action.kind !== 'record_field').map((action) => ({
+        value: action.id,
+        label: action.parameters.label ?? action.name,
+    }));
+    const manualRecords = manual.filter((action) => action.kind === 'record_field').map((action) => ({
+        key: action.id,
+        label: action.parameters.label,
+    }));
+    const configuredMaterial = step.actions?.some((action) => action.kind === 'material_bind');
     const parts = acting ? p.progress.materials : [];
     const materialShortages = acting ? p.progress.material_shortages ?? [] : [];
     const missingParts = parts.filter((part) => part.installed < part.required);
@@ -504,8 +527,10 @@ function Detail({ step, feeder, node }) {
         unit.fqc_at &&
         canOperate &&
         permit(station, step.critical) &&
+        (actionReady('pack_to_stock') || p.package?.state === 'open') &&
         p.package?.state !== 'sealed';
-    const checkList = [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
+    const checkList = ordered ? manualChecks : [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
+    const recordList = ordered ? manualRecords : meta.fields || [];
     return (
         <aside className="tr-panel tr-detail">
             <div className="tr-legend-item">
@@ -523,7 +548,17 @@ function Detail({ step, feeder, node }) {
                     ['完成时间', time(pass?.finished_at)],
                 ]}
             />
-            {step.instruction && <p className="tr-note">{step.instruction}</p>}
+            {step.instruction && (!ordered || !acting) && <p className="tr-note">{step.instruction}</p>}
+            {sequence.length > 0 && (
+                <ol aria-label="工序动作" className="tr-note">
+                    {sequence.map((action) => (
+                        <li key={action.id} aria-current={action.state === 'ready' ? 'step' : undefined}>
+                            {action.name}{action.parameters.label && action.parameters.label !== action.name ? ' · ' + action.parameters.label : ''}
+                            {' · '}{({ done: '已完成', ready: '待执行', waiting: '待前序' })[action.state]}
+                        </li>
+                    ))}
+                </ol>
+            )}
             {parts.map((part) => (
                 <p className="tr-item" key={`${part.code}/${part.revision}`}>
                     {part.code}{part.revision && ` · 版本 ${part.revision}`} · 应装 {part.required} / 已装 {part.installed}
@@ -581,6 +616,7 @@ function Detail({ step, feeder, node }) {
                             acting &&
                             canOperate &&
                             !shiftSupportOnly &&
+                            (!ordered || nextAction?.pending_signers.includes(s.key)) &&
                             (!mapped || station) &&
                             permit(signingStation, step.critical) &&
                             !relevant.some(
@@ -607,7 +643,7 @@ function Detail({ step, feeder, node }) {
                     step={step}
                     report={current?.number === step.number ? p.testReports : null}
                     unit={unit}
-                    canOpen={acting && (!step.timed || !!pass?.started_at)}
+                    canOpen={acting && (ordered ? actionReady('device_test') : (!step.timed || !!pass?.started_at))}
                 />
             )}
             {acting &&
@@ -615,7 +651,7 @@ function Detail({ step, feeder, node }) {
                 (step.test_report?.min_reports ?? 1) === 1 &&
                 p.canSimulateTest &&
                 permit(station, true) &&
-                (!step.timed || pass?.started_at) &&
+                (ordered ? actionReady('device_test') : (!step.timed || pass?.started_at)) &&
                 !tests.some((t) => t.step_no === step.number && t.cycle === unit.cycle) && (
                     <div className="tr-item">
                         <h3>本机演练测试台</h3>
@@ -645,13 +681,14 @@ function Detail({ step, feeder, node }) {
                     ]}
                 />
             )}
-            {acting && mapped && !station && canOperate && feedersReady && !materialShortages.length && (!fqcLast || unit.fqc_at || !unit.serial_no) && (
+            {acting && mapped && !station && canOperate &&
+                (ordered || (feedersReady && !materialShortages.length && (!fqcLast || unit.fqc_at || !unit.serial_no))) && (
                 assignment?.choices?.length ? (
                     <Submit
                         key={unit.serial_unit_id + '-' + step.number}
                         node={node}
                         action="start"
-                        title="扫描认领并开工"
+                        title={ordered && !actionReady('timed_operation') ? '扫描认领工位' : '扫描认领并开工'}
                         fixed={{ number: step.number, unit_id: unit.serial_unit_id, time_mode: 'scan' }}
                         inputs={[stationField(assignment.choices, p.stationOptions), { key: 'scanned_unit', label: '扫描本台整机条码' }]}
                     />
@@ -662,7 +699,7 @@ function Detail({ step, feeder, node }) {
                     <Submit {...common} action="return-station" title="退回待领" cautious inputs={[{ key: 'reason', label: '退回原因', max: 1500 }]} />
                 )
             )}
-            {unit && canOperate && station && (acting || timing) && permit(station, step.critical) && (
+            {unit && canOperate && station && (acting || timing) && (!ordered || step.timed) && permit(station, step.critical) && (
                 <ProductionTimeControls
                     key={unit.serial_unit_id + '-' + step.number}
                     unit={unit}
@@ -670,12 +707,34 @@ function Detail({ step, feeder, node }) {
                     node={node}
                     stationId={station}
                     timing={timing}
-                    enabled={acting && !p.handoffTakeover && feedersReady && (timing || !materialShortages.length) && (!fqcLast || Boolean(unit.fqc_at))}
+                    enabled={acting && !p.handoffTakeover && feedersReady && (timing || (actionReady('timed_operation') && !materialShortages.length))
+                        && (!fqcLast || Boolean(unit.fqc_at))}
                 />
+            )}
+            {acting && canOperate && permit(station, step.critical) && manual.length > 0 && (
+                <>
+                    {manual.filter((action) => action.kind === 'instruction').map((action) => (
+                        <p key={action.id} className="tr-note">{action.parameters.text}</p>
+                    ))}
+                    {(!combineManualWithFinish || !feedersReady || (fqcLast && p.package?.state !== 'sealed')) && (
+                        <Submit
+                            {...common}
+                            key={manual[0].id}
+                            action="station-actions"
+                            title="保存作业记录"
+                            checks={manualChecks}
+                            records={manualRecords}
+                        />
+                    )}
+                </>
             )}
             {acting && feedersReady && canOperate && permit(station, step.critical) && !fqcLast && (
                 <>
-                    {missingParts.length > 0 && !materialShortages.length && (
+                    {actionReady('material_bind') && configuredMaterial && meta.stock_feeders?.length > 0
+                        && !p.progress.preassembly_installed && (
+                            <Submit {...common} action="install-preassembly" title="扫码安装预装件" stockFeeders={meta.stock_feeders} />
+                    )}
+                    {actionReady('material_bind') && missingParts.length > 0 && !materialShortages.length && (
                         <Submit
                             node={node}
                             action="bind"
@@ -732,7 +791,7 @@ function Detail({ step, feeder, node }) {
                             ]}
                         />
                     )}
-                    {signersReady && pendingFinish.length === 0 && (
+                    {signersReady && finishReady && pendingFinish.length === 0 && (
                         <Submit
                             {...common}
                             action="finish"
@@ -740,9 +799,9 @@ function Detail({ step, feeder, node }) {
                             fixed={{ ...common.fixed, unit_id: unit.serial_unit_id }}
                             inputs={[{ key: 'scanned_unit', label: '复扫整机码（可选）', optional: true }]}
                             checks={checkList}
-                            records={meta.fields || []}
+                            records={recordList}
                             feeders={meta.feeders || []}
-                            stockFeeders={meta.stock_feeders || []}
+                            stockFeeders={configuredMaterial ? [] : meta.stock_feeders || []}
                         />
                     )}
                     {pendingFinish.length > 0 && (
@@ -771,6 +830,8 @@ function Detail({ step, feeder, node }) {
                     {unit.fqc_at &&
                         !stock &&
                         !clockBlocker &&
+                        finishReady &&
+                        signersReady &&
                         p.package?.state === 'sealed' &&
                         canOperate &&
                         permit(station, step.critical) && (
@@ -779,7 +840,7 @@ function Detail({ step, feeder, node }) {
                                 action="store-product"
                                 title="确认包装入库"
                                 checks={checkList}
-                                records={meta.fields || []}
+                                records={recordList}
                                 feeders={meta.feeders || []}
                                 fixed={{ station_id: station, ...(p.destination ? { bin: p.destination } : {}) }}
                                 inputs={p.destination ? [] : [{ key: 'bin', label: '成品库位码' }]}
