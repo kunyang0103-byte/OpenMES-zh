@@ -1,0 +1,275 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enums\RevisionLifecycle;
+use App\Models\Line;
+use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
+use App\Models\ProductType;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use App\Services\Execution\Execution;
+use App\Services\Execution\RouteDesignService;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Inertia\Testing\AssertableInertia;
+use Tests\Support\SerialExecutionFixture;
+use Tests\TestCase;
+
+class RouteDesignTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $fixture;
+
+    private ProductRevision $revision;
+
+    private string $url;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+
+        $product = ProductType::factory()->create(['is_active' => true]);
+        $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id]);
+        $this->revision = ProductRevision::factory()->create([
+            'product_type_id' => $product->id, 'process_template_id' => $template->id,
+            'lifecycle_status' => RevisionLifecycle::Released,
+        ]);
+        $this->url = '/operator/product-routes/'.$this->revision->id;
+    }
+
+    public function test_engineer_can_publish_a_second_products_trial_route_without_erp_and_reuse_approved_content(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $quality = $this->fixture['users']['quality'];
+        $this->asActor($engineer);
+        $this->get('/operator/standard-actions')->assertInertia(fn (AssertableInertia $page) => $page->component('operator/routing/Actions'));
+        $this->get('/operator/product-routes')->assertInertia(fn (AssertableInertia $page) => $page
+            ->component('operator/routing/Routes')->has('revisions', 3));
+        $design = $this->design();
+        $this->save($design);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+
+        // Quality users review the same draft. Engineering users cannot sign it.
+        $inspection = $this->inspection();
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint']];
+        $this->post($this->url.'/approve', $approval)->assertForbidden();
+        $this->asActor($quality)->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame($quality->id, $this->draft()->quality_by);
+        $this->assertSame($engineer->id, $this->draft()->edited_by);
+        $this->assertTrue($this->inspection()['reviewed']);
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
+
+        $this->openOrder('ROUTE-V1');
+        $first = WorkOrder::where('order_no', 'ROUTE-V1')->sole();
+        $plan = Execution::plan($first->execution_release_id);
+        $this->assertSame('trial', $plan['bom_source']);
+        $this->assertNull($plan['erp_ref']);
+        $this->assertSame('TRIAL-ALPHA', $plan['bom_ref']);
+        $this->assertSame('unit_label_confirm', $plan['steps'][0]['actions'][0]['kind']);
+        $this->assertSame($design['steps'][1]['actions'][0]['action_version_id'], $plan['steps'][1]['actions'][0]['action_version_id']);
+        $this->assertSame('PRESS-01', $plan['steps'][1]['actions'][0]['code']);
+        $this->assertSame(2, $plan['steps'][1]['bom_lines'][0]['qty']);
+        $this->assertDatabaseMissing('execution_boms', ['product_revision_id' => $this->revision->id]);
+
+        $this->asActor($engineer);
+        $this->post($this->url.'/draft', ['version' => 1])->assertRedirect()->assertSessionHasNoErrors();
+        $copy = RouteDesignService::definition($this->draft());
+        $copy['title'] = '版面调整';
+        $copy['steps'][1]['name'] = '装配（编辑版）';
+        $installed = DB::table('execution_action_versions')->where('id', $copy['steps'][1]['actions'][0]['action_version_id'])->first();
+        $this->post('/operator/standard-actions/'.$installed->process_segment_id, [
+            'code' => 'PRESS-01', 'name' => '扫码安装（用词调整）', 'kind' => 'material_bind',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $copy['steps'][1]['actions'][0]['action_version_id'] = DB::table('execution_action_versions')->latest('id')->value('id');
+        $this->save($copy);
+        $this->assertTrue($this->inspection()['from_previous']);
+
+        // A queued order still uses the currently published route while the draft is open.
+        $this->openOrder('ROUTE-BEFORE-V2');
+        $before = WorkOrder::where('order_no', 'ROUTE-BEFORE-V2')->sole();
+        $this->assertSame(1, Execution::plan($before->execution_release_id)['route_version']);
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=2')->assertSessionHasNoErrors();
+        $this->openOrder('ROUTE-V2');
+        $second = WorkOrder::where('order_no', 'ROUTE-V2')->sole();
+        $newPlan = Execution::plan($second->execution_release_id);
+        $this->assertSame(2, $newPlan['route_version']);
+        $this->assertSame($copy['steps'][1]['actions'][0]['action_version_id'], $newPlan['steps'][1]['actions'][0]['action_version_id']);
+        $this->assertSame($plan, Execution::plan($first->execution_release_id));
+        $this->assertSame('装配（编辑版）', $second->process_snapshot['steps'][1]['name']);
+
+        $this->asActor($engineer)->post($this->url.'/draft', ['version' => 2])->assertRedirect();
+        $copy['fqc'] = ['放行限值变更'];
+        $this->save($copy);
+        $this->assertFalse($this->inspection()['reviewed']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+    }
+
+    public function test_drafts_can_be_incomplete_but_reject_late_label_cycles_and_stale_reviews_at_publication(): void
+    {
+        $this->asActor($this->fixture['users']['engineer']);
+        $valid = $this->design();
+        $this->save(['source' => 'trial', 'steps' => []]);
+        $this->assertNotEmpty($this->inspection()['errors']);
+
+        $reversed = $valid;
+        $reversed['steps'][0]['actions'] = [$valid['steps'][1]['actions'][0], $valid['steps'][0]['actions'][0]];
+        $reversed['steps'][0]['actions'][0]['depends_on'] = [];
+        $this->save($reversed);
+        $this->assertStringContainsString('首次贴码回扫', $this->inspection()['errors'][0]);
+
+        $cycle = $valid;
+        $cycle['steps'][0]['depends_on'] = ['assembly'];
+        $cycle['steps'][1]['depends_on'] = ['label'];
+        $this->save($cycle);
+        $this->assertStringContainsString('工序依赖', $this->inspection()['errors'][0]);
+
+        $sameStepCycle = $valid;
+        $sameStepCycle['steps'][0]['actions'][0]['depends_on'] = ['scan_install'];
+        $sameStepCycle['steps'][0]['actions'][] = ['id' => 'scan_install', 'action_version_id' => $valid['steps'][1]['actions'][0]['action_version_id']];
+        $this->save($sameStepCycle);
+        $this->assertStringContainsString('动作依赖', $this->inspection()['errors'][0]);
+
+        $this->save($valid);
+        $old = $this->draft()->edit_token;
+        $fingerprint = $this->inspection()['fingerprint'];
+        $valid['fqc'][] = '新增放行检查';
+        $this->save($valid);
+        $this->asActor($this->fixture['users']['quality'])
+            ->post($this->url.'/approve', ['token' => $old, 'fingerprint' => $fingerprint])->assertSessionHasErrors('execution');
+        $this->post($this->url.'/approve', ['token' => $this->draft()->edit_token, 'fingerprint' => $fingerprint])->assertSessionHasErrors('execution');
+    }
+
+    public function test_capability_route_uses_selected_lines_workstations(): void
+    {
+        $capability = WorkstationType::factory()->create(['is_active' => true]);
+        foreach ($this->fixture['stations'] as $station) {
+            $station->update(['workstation_type_id' => $capability->id]);
+        }
+        $line = Line::factory()->create(['is_active' => true]);
+        $target = Workstation::factory()->create(['line_id' => $line->id, 'workstation_type_id' => $capability->id, 'is_active' => true]);
+        $this->fixture['users']['pmc']->lines()->attach($line);
+        $this->asActor($this->fixture['users']['engineer']);
+        $design = $this->design();
+        foreach ($design['steps'] as &$step) {
+            $step['capability_id'] = $capability->id;
+        }
+        unset($step);
+        $this->save($design);
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
+        $this->asActor($this->fixture['users']['quality'])->post($this->url.'/approve', $approval)->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($this->fixture['users']['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->openOrder('ROUTE-CROSS-LINE', $line->id);
+        $order = WorkOrder::where('order_no', 'ROUTE-CROSS-LINE')->sole();
+        $plan = Execution::plan($order->execution_release_id);
+        $this->assertSame([$target->id], $plan['steps'][0]['stations']);
+        $this->assertSame($target->id, $order->process_snapshot['steps'][1]['workstation_id']);
+    }
+
+    public function test_formal_route_uses_all_erp_bom_rows_and_can_reuse_an_operation_template(): void
+    {
+        $this->asActor($this->fixture['users']['engineer']);
+        $design = $this->design();
+        $material = $this->fixture['material'];
+        DB::table('execution_boms')->insert([
+            'product_revision_id' => $this->revision->id, 'source_ref' => 'ERP-FROZEN-TEST',
+            'snapshot_at' => now(), 'materials' => Execution::json([
+                ['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 1],
+            ]),
+        ]);
+        $design['source'] = 'erp';
+        $design['bom'] = [];
+        $this->save($design);
+        $this->assertStringContainsString('ERP BOM', $this->inspection()['errors'][0]);
+        $design['bom'] = [['key' => 'm'.$material->id.'_s1', 'step_id' => 'assembly']];
+
+        $this->post($this->url.'/operation-templates', [
+            'name' => '通用扫码安装', 'step' => $design['steps'][1],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $view = $this->get($this->url)->assertOk()->viewData('page')['props']['operationTemplates'];
+        $this->assertSame('通用扫码安装', $view[0]['name']);
+        $this->assertNull($view[0]['step']['station_id']);
+        $this->assertSame([], $view[0]['step']['actions'][0]['depends_on']);
+        $this->assertSame($design['steps'][1]['actions'][0]['action_version_id'], $view[0]['step']['actions'][0]['action_version_id']);
+
+        $this->save($design);
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
+        $this->asActor($this->fixture['users']['quality'])->post($this->url.'/approve', $approval)
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($this->fixture['users']['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->openOrder('ROUTE-ERP');
+        $plan = Execution::plan(WorkOrder::where('order_no', 'ROUTE-ERP')->sole()->execution_release_id);
+        $this->assertSame('ERP-FROZEN-TEST', $plan['erp_ref']);
+        $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2]], $plan['bom']);
+    }
+
+    private function asActor(User $user): self
+    {
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+
+        return $this->actingAs($user, 'web');
+    }
+
+
+    private function design(): array
+    {
+        foreach (['LABEL-01' => 'unit_label_confirm', 'PRESS-01' => 'material_bind'] as $code => $kind) {
+            $this->post('/operator/standard-actions', ['code' => $code, 'name' => $code, 'kind' => $kind])->assertRedirect()->assertSessionHasNoErrors();
+        }
+        $actionIds = DB::table('execution_action_versions as v')->join('process_segments as s', 's.id', '=', 'v.process_segment_id')
+            ->pluck('v.id', 's.code');
+        $this->post($this->url.'/draft')->assertRedirect()->assertSessionHasNoErrors();
+
+        return [
+            'title' => '台式线束试制', 'source' => 'trial', 'line_id' => $this->fixture['line']->id, 'trial_ref' => 'TRIAL-ALPHA',
+            'fqc' => ['外观放行'],
+            'steps' => [
+                ['id' => 'label', 'number' => 1, 'name' => '贴码', 'responsible' => '上线岗位',
+                    'station_id' => $this->fixture['stations'][0]->id, 'actions' => [
+                        ['id' => 'confirm_label', 'action_version_id' => $actionIds['LABEL-01']],
+                    ]],
+                ['id' => 'assembly', 'number' => 2, 'name' => '装配', 'responsible' => '装配岗位',
+                    'station_id' => $this->fixture['stations'][1]->id, 'depends_on' => ['label'], 'actions' => [
+                        ['id' => 'scan_install', 'action_version_id' => $actionIds['PRESS-01'], 'depends_on' => ['confirm_label']],
+                    ]],
+            ],
+            'bom' => [['key' => 'bom_part', 'id' => $this->fixture['material']->id, 'step_id' => 'assembly', 'qty' => 2, 'revision' => 'A']],
+        ];
+    }
+
+    private function save(array $design): void
+    {
+        $this->put($this->url.'/draft', ['token' => $this->draft()->edit_token, 'design' => $design])->assertRedirect()->assertSessionHasNoErrors();
+    }
+
+    private function draft(): object
+    {
+        return RouteDesignService::versions($this->revision->id)->where('version', 0)->firstOrFail();
+    }
+
+    private function inspection(): array
+    {
+        return $this->get($this->url)->assertOk()->viewData('page')['props']['inspection'];
+    }
+
+    private function openOrder(string $order, ?int $line = null): void
+    {
+        $this->asActor($this->fixture['users']['pmc'])->post('/operator/execution/create-order', [
+            'order_no' => $order, 'revision_id' => $this->revision->id,
+            'line_id' => $line ?? $this->fixture['line']->id, 'quantity' => 3,
+        ])->assertRedirect()->assertSessionHasNoErrors();
+    }
+}

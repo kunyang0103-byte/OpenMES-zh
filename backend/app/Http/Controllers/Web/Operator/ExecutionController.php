@@ -18,6 +18,7 @@ use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ReleaseService;
+use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\OperatorWorkspace;
@@ -110,15 +111,17 @@ class ExecutionController extends Controller
         }
         $manage = $area === 'setup' && $perms->intersect([Execution::ENGINEER, Execution::QUALITY, Execution::SUPERVISE])->isNotEmpty();
         $revisionRows = $area !== 'setup' ? [] : ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-            ->whereIn('id', DB::table('execution_boms')->select('product_revision_id'))
+            ->whereIn('id', ReleaseService::managedRevisionIds())
             ->with('productType:id,code,name', 'processTemplate.steps.workstation')->get()->map(function ($r) use ($actor) {
                 $rule = DB::table('execution_recipes')->where('product_revision_id', $r->id)->first();
+                $designed = RouteDesignService::latest($r->id);
+                $label = $r->productType->code.' / '.$r->revision_code.($designed?->source === 'trial' ? ' · 试制' : '');
 
-                return ['id' => $r->id, 'released' => $r->isReleased(), 'product_id' => $r->product_type_id, 'label' => $r->productType->code.' / '.$r->revision_code,
+                return ['id' => $r->id, 'released' => $r->isReleased(), 'product_id' => $r->product_type_id, 'label' => $label, 'designed' => (bool) $designed,
                     'steps' => $r->processTemplate?->steps->map(fn ($s) => ['number' => $s->step_number, 'name' => $s->name, 'station' => $s->workstation?->name])->values() ?? [],
                     'rules' => $rule ? json_decode($rule->rules, true) : [], 'fqc' => $rule ? json_decode($rule->fqc_checks, true) : [],
-                    'approved' => (bool) $rule?->quality_by,
-                    'approval' => $rule && ! $rule->quality_by && (int) $rule->configured_by !== $actor->id
+                    'approved' => (bool) ($designed?->quality_by ?? $rule?->quality_by),
+                    'approval' => ! $designed && $rule && ! $rule->quality_by && (int) $rule->configured_by !== $actor->id
                         ? ReleaseService::approvalFingerprint($rule) : null];
             });
         $stations = ! $manage ? [] : Workstation::whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->orderBy('code')->get(['id', 'line_id', 'code', 'name']);

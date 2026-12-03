@@ -5,6 +5,8 @@ namespace App\Services\Production;
 use App\Models\Inspection;
 use App\Models\User;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\StationAssignments;
 use App\Support\InspectionPermissions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -25,16 +27,39 @@ class OperatorWorkspace
         $assigned = $user->lines()->where('lines.is_active', true)->pluck('lines.id')->map(fn ($id) => (int) $id);
         $lineId = $assigned->contains((int) $candidate) ? (int) $candidate : null;
         $lines = $lineId ? collect([$lineId]) : $assigned;
+        $published = DB::table('execution_route_versions')->selectRaw('max(id)')
+            ->where('version', '>', 0)->groupBy('product_revision_id');
+        $publishedRoutes = DB::table('execution_route_versions as v')
+            ->join('product_revisions as r', 'r.id', '=', 'v.product_revision_id')
+            ->join('product_types as p', 'p.id', '=', 'r.product_type_id')
+            ->where('p.tenant_id', $user->tenant_id)->where('p.is_active', true)->whereNull('p.deleted_at')
+            ->where('r.lifecycle_status', 'released')->whereNull('r.deleted_at')
+            ->whereIn('v.id', $published)->get(['v.id', 'v.line_id', 'v.frozen']);
         $steps = DB::table('execution_boms as b')->join('product_revisions as r', 'r.id', '=', 'b.product_revision_id')
             ->join('product_types as p', 'p.id', '=', 'r.product_type_id')
             ->join('template_steps as s', 's.process_template_id', '=', 'r.process_template_id')
             ->join('workstations as w', 'w.id', '=', 's.workstation_id')
             ->where('p.tenant_id', $user->tenant_id)->where('p.is_active', true)->whereNull('p.deleted_at')
             ->where('r.lifecycle_status', 'released')->whereNull('r.deleted_at')->whereNull('s.deleted_at')
+            ->whereNotIn('r.id', DB::table('execution_route_versions')->where('version', '>', 0)->select('product_revision_id'))
             ->whereNull('w.deleted_at')->where('w.is_active', true)
             ->when($lines->isNotEmpty(), fn ($q) => $q->whereIn('w.line_id', $lines))
             ->orderBy('s.step_number')->get(['s.process_template_id', 's.workstation_id', 'w.line_id']);
-        if ($steps->isEmpty()) {
+        foreach ($publishedRoutes as $route) {
+            $design = RouteDesignService::frozen($route);
+            foreach ($lines->isEmpty() ? [$route->line_id] : $lines as $targetLine) {
+                foreach ($design['steps'] as $step) {
+                    $candidates = $step['capability_id']
+                        ? app(StationAssignments::class)->stations($targetLine, $user->tenant_id, $step['capability_id'])->modelKeys()
+                        : ($targetLine == $route->line_id ? [$step['station']] : []);
+                    foreach ($candidates as $station) {
+                        $steps->push((object) ['process_template_id' => 'route-'.$route->id.'-'.$targetLine,
+                            'workstation_id' => $station, 'line_id' => $targetLine]);
+                    }
+                }
+            }
+        }
+        if ($steps->isEmpty() && ! Execution::can($user, Execution::ENGINEER) && ! Execution::can($user, Execution::QUALITY)) {
             $request->attributes->set($key, null);
 
             return null;
@@ -101,6 +126,12 @@ class OperatorWorkspace
         }
         if ($plan || $engineering || $supervise || $quality) {
             $area('setup', $plan ? '生产计划' : ($engineering ? '工艺设置' : ($supervise ? '岗位授权' : '质量标准')));
+        }
+        if ($engineering) {
+            $add('standard-actions', '标准动作库', '/operator/standard-actions', ['/operator/standard-actions']);
+        }
+        if ($engineering || $quality) {
+            $add('product-routes', '产品工艺路线', '/operator/product-routes', ['/operator/product-routes']);
         }
         $area('trace', '追溯查询');
 

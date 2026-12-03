@@ -1,0 +1,87 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Services\Execution\Testing\TestReportPolicy;
+use Illuminate\Support\Facades\Validator;
+
+class RouteDesignInput
+{
+    private const KEY = 'regex:/^[a-z][a-z0-9_]{0,39}$/';
+
+    public static function route(array $input): array
+    {
+        return Validator::make($input, [
+            'title' => 'nullable|string|max:120',
+            'notes' => 'nullable|string|max:1500',
+            'line_id' => 'nullable|integer|min:1',
+            'source' => 'required|in:erp,trial',
+            'trial_ref' => 'nullable|string|max:120',
+            'fqc' => 'nullable|array|max:30',
+            'fqc.*' => 'required|string|max:200|distinct:strict',
+            'steps' => 'nullable|array|max:60',
+            ...self::stepRules('steps.*'),
+            'bom' => 'nullable|array|max:500',
+            'bom.*' => 'array:key,id,revision,qty,step_id',
+            'bom.*.key' => ['nullable', self::KEY],
+            'bom.*.id' => 'nullable|integer|min:1',
+            'bom.*.revision' => 'nullable|string|max:80',
+            'bom.*.qty' => 'nullable|numeric|decimal:0,3|gt:0|max:999999999',
+            'bom.*.step_id' => ['nullable', self::KEY],
+        ])->validate();
+    }
+
+    public static function operation(array $input): array
+    {
+        return Validator::make($input, [
+            'name' => 'required|string|max:120',
+            ...self::stepRules('step'),
+        ])->validate();
+    }
+
+    private static function stepRules(string $path): array
+    {
+        return [
+            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions',
+            $path.'.id' => ['required', self::KEY],
+            $path.'.name' => 'nullable|string|max:120',
+            $path.'.number' => 'nullable|integer|min:1|max:9999',
+            $path.'.station_id' => 'nullable|integer|min:1',
+            $path.'.capability_id' => 'nullable|integer|min:1',
+            $path.'.depends_on' => 'nullable|array|max:60',
+            $path.'.depends_on.*' => ['required', self::KEY],
+            $path.'.responsible' => 'nullable|string|max:100',
+            $path.'.class' => 'nullable|in:general,important,key,special',
+            $path.'.ipqc_every' => 'nullable|integer|min:0|max:999999',
+            $path.'.actions' => 'nullable|array|max:24',
+            $path.'.actions.*' => 'array:id,action_version_id,parameters,depends_on,parallel_preassembly,dual_sign,test_report',
+            $path.'.actions.*.id' => ['required', self::KEY],
+            $path.'.actions.*.action_version_id' => 'nullable|integer|min:1',
+            $path.'.actions.*.depends_on' => 'nullable|array|max:24',
+            $path.'.actions.*.depends_on.*' => ['required', self::KEY],
+            ...StandardActions::parameterRules($path.'.actions.*.parameters'),
+            ...TestReportPolicy::rules($path.'.actions.*.test_report'),
+            ...self::tasks($path.'.actions.*.parallel_preassembly', 1, true),
+            ...self::tasks($path.'.actions.*.dual_sign', 2),
+        ];
+    }
+
+    private static function tasks(string $path, int $max, bool $preassembly = false): array
+    {
+        return [
+            $path => 'nullable|array|max:'.$max,
+            $path.'.*' => 'array:station,capability_id,label,responsible'.($preassembly ? ',item_code,revision,quantity,requires_quality,bom_mode' : ''),
+            $path.'.*.station' => 'nullable|integer|min:1',
+            $path.'.*.capability_id' => 'nullable|integer|min:1',
+            $path.'.*.label' => 'nullable|string|max:100',
+            $path.'.*.responsible' => 'nullable|string|max:100',
+            ...($preassembly ? [
+                $path.'.*.item_code' => 'nullable|string|max:100',
+                $path.'.*.revision' => 'nullable|string|max:80',
+                $path.'.*.quantity' => 'nullable|integer|min:1|max:20',
+                $path.'.*.requires_quality' => 'sometimes|boolean',
+                $path.'.*.bom_mode' => 'nullable|in:module,expanded',
+            ] : []),
+        ];
+    }
+}

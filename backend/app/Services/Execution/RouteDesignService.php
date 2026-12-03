@@ -1,0 +1,268 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\ProductRevision;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class RouteDesignService
+{
+    public function __construct(private RouteCompiler $compiler) {}
+
+    public static function versions(int $revisionId): Builder
+    {
+        return DB::table('execution_route_versions')->where('product_revision_id', $revisionId);
+    }
+
+    public static function latest(int $revisionId): ?object
+    {
+        return self::versions($revisionId)->where('version', '>', 0)->latest('version')->first();
+    }
+
+    public static function frozen(object $route): array
+    {
+        return json_decode($route->frozen, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    public static function definition(object $route): array
+    {
+        return json_decode($route->definition, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    public static function revision(int $id, User $actor): ProductRevision
+    {
+        return ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->findOrFail($id);
+    }
+
+    public function start(ProductRevision $revision, User $actor, ?int $version): void
+    {
+        Execution::authorize($actor, Execution::ENGINEER);
+        DB::transaction(function () use ($revision, $actor, $version) {
+            $this->lockRevision($revision, $actor);
+            $query = self::versions($revision->id);
+            Execution::require(! (clone $query)->where('version', 0)->exists(), '该产品已有一份草稿，请先完成或删除当前草稿。');
+            $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : null;
+            $design = $source ? self::definition($source) : $this->seed($revision);
+            DB::table('execution_route_versions')->insert([
+                'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
+                'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),
+                'edited_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+        });
+    }
+
+    private function seed(ProductRevision $revision): array
+    {
+        $template = $revision->processTemplate;
+        $stepIds = [];
+        $steps = [];
+        $lineId = null;
+        foreach ($template->steps as $step) {
+            $id = 'step_'.$step->step_number;
+            $steps[] = [
+                'id' => $id, 'number' => $step->step_number, 'name' => $step->name,
+                'station_id' => $step->workstation_id, 'capability_id' => null,
+                'responsible' => $step->config['traveler']['responsible'] ?? null,
+                'class' => $step->config['traveler']['class'] ?? 'general',
+                'depends_on' => [], 'actions' => [],
+            ];
+            $lineId ??= $step->workstation?->line_id;
+            $stepIds[$step->step_number] = $id;
+        }
+        [$erpRef, $rows] = RouteCompiler::erpRows($revision);
+        $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->first();
+
+        return [
+            'title' => $template->name, 'notes' => null, 'line_id' => $lineId,
+            'source' => $erpRef === null ? 'trial' : 'erp', 'trial_ref' => null,
+            'steps' => $steps, 'fqc' => $recipe ? json_decode($recipe->fqc_checks, true, 512, JSON_THROW_ON_ERROR) : [],
+            'bom' => array_map(fn ($m) => ['key' => $m['key'], 'step_id' => $stepIds[$m['step']] ?? null], $rows),
+        ];
+    }
+
+    public function save(ProductRevision $revision, array $design, string $token, User $actor): void
+    {
+        Execution::authorize($actor, Execution::ENGINEER);
+        $design = RouteDesignInput::route($design);
+        DB::transaction(function () use ($revision, $design, $token, $actor) {
+            $this->lockRevision($revision, $actor);
+            $draft = $this->lockDraft($revision, $token);
+            if (self::definition($draft) === $design) {
+                return;
+            }
+            $line = isset($design['line_id']) ? \App\Models\Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
+            DB::table('execution_route_versions')->where('id', $draft->id)->update([
+                'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
+                'edit_token' => Str::ulid(), 'edited_by' => $actor->id, 'updated_at' => now(),
+            ]);
+        });
+    }
+
+    public function discard(ProductRevision $revision, string $token, User $actor): void
+    {
+        Execution::authorize($actor, Execution::ENGINEER);
+        DB::transaction(function () use ($revision, $token, $actor) {
+            $this->lockRevision($revision, $actor);
+            $draft = $this->lockDraft($revision, $token);
+            DB::table('execution_route_versions')->where('id', $draft->id)->delete();
+        });
+    }
+
+    public function inspection(ProductRevision $revision, object $draft, User $actor): array
+    {
+        try {
+            $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
+            $fingerprint = RouteCompiler::qualityFingerprint($frozen);
+        } catch (ValidationException $exception) {
+            return ['errors' => collect($exception->errors())->flatten()->values()->all()];
+        }
+
+        $previous = self::latest($revision->id);
+        $approval = $this->approval($draft, $previous, $fingerprint);
+
+        return [
+            'fingerprint' => $fingerprint, 'reviewed' => $approval !== null,
+            'from_previous' => $approval && $approval->id !== $draft->id,
+            'may_approve' => $approval === null && (int) $draft->edited_by !== $actor->id
+                && Execution::can($actor, Execution::QUALITY),
+            'frozen' => $frozen,
+        ];
+    }
+
+    public function approve(ProductRevision $revision, string $token, string $reviewed, User $actor): void
+    {
+        Execution::authorize($actor, Execution::QUALITY);
+        DB::transaction(function () use ($revision, $token, $reviewed, $actor) {
+            $this->lockRevision($revision, $actor);
+            $draft = $this->lockDraft($revision, $token);
+            Execution::require((int) $draft->edited_by !== $actor->id, '工艺编制和质量确认须由不同人员操作。');
+            $fingerprint = RouteCompiler::qualityFingerprint($this->compiler->compile($revision, self::definition($draft), $actor));
+            Execution::require(hash_equals($fingerprint, $reviewed), '待审核路线已变更，请重新核对。');
+            if ($this->approval($draft, self::latest($revision->id), $fingerprint)) {
+                return;
+            }
+            DB::table('execution_route_versions')->where('id', $draft->id)->update([
+                'quality_by' => $actor->id, 'quality_at' => now(),
+                'quality_fingerprint' => $fingerprint, 'updated_at' => now(),
+            ]);
+        });
+    }
+
+    public function publish(ProductRevision $revision, string $token, User $actor): int
+    {
+        Execution::authorize($actor, Execution::ENGINEER);
+
+        return DB::transaction(function () use ($revision, $token, $actor) {
+            $this->lockRevision($revision, $actor);
+            $draft = $this->lockDraft($revision, $token);
+            $previous = self::latest($revision->id);
+            $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
+            $fingerprint = RouteCompiler::qualityFingerprint($frozen);
+            $approval = $this->approval($draft, $previous, $fingerprint);
+            Execution::require($approval && ($approval->id !== $draft->id || (int) $approval->quality_by !== $actor->id),
+                '此版本须由独立质量人员确认后，再由工艺人员发布。');
+            $version = ($previous->version ?? 0) + 1;
+            DB::table('execution_route_versions')->where('id', $draft->id)->update([
+                'version' => $version, 'frozen' => Execution::json($frozen),
+                'quality_by' => $approval->quality_by, 'quality_at' => $approval->quality_at,
+                'quality_fingerprint' => $fingerprint, 'published_by' => $actor->id,
+                'published_at' => now(), 'updated_at' => now(),
+            ]);
+
+            return $version;
+        });
+    }
+
+    private function approval(object $draft, ?object $previous, string $fingerprint): ?object
+    {
+        if ($previous?->quality_by && hash_equals($previous->quality_fingerprint, $fingerprint)) {
+            return $previous;
+        }
+        if ($draft->quality_by && $draft->quality_fingerprint && hash_equals($draft->quality_fingerprint, $fingerprint)
+            && (int) $draft->quality_by !== (int) $draft->edited_by) {
+            return $draft;
+        }
+
+        return null;
+    }
+
+    private function lockRevision(ProductRevision $revision, User $actor): void
+    {
+        $locked = ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+        abort_unless($locked->productType?->tenant_id === $actor->tenant_id, 404);
+        Execution::require($locked->isReleased() && (bool) $locked->processTemplate, '请先通过产品模板发布产品版本。');
+    }
+
+    private function lockDraft(ProductRevision $revision, string $token): object
+    {
+        $draft = self::versions($revision->id)->where('version', 0)->lockForUpdate()->first();
+        Execution::require($draft && hash_equals($draft->edit_token, $token), '草稿已经变更，请刷新后重新操作。');
+
+        return $draft;
+    }
+
+    public static function assign(WorkOrder $order, array $steps): array
+    {
+        foreach ($steps as &$step) {
+            $step = array_replace($step, self::freezeStation($order, $step));
+            foreach ($step['traveler']['stock_feeders'] ?? [] as $feeder) {
+                Execution::require(! in_array((int) $feeder['station'], StationAssignments::stationIds($step), true),
+                    '预装支线必须使用与主工序不同的工位。');
+            }
+            foreach ($step['actions'] as $action) {
+                foreach (['parallel_preassembly' => 'feeders', 'dual_sign' => 'signers'] as $config => $list) {
+                    foreach ($action[$config] as $i => $task) {
+                        if ($list === 'feeders' && filled($task['item_code'] ?? null)) {
+                            continue;
+                        }
+                        $key = $action['id'].($list === 'signers' ? '_'.($i + 1) : '');
+                        $target = collect($step['traveler'][$list])->search(fn ($entry) => $entry['key'] === $key);
+                        $station = $step['traveler'][$list][$target]['station'];
+                        $capability = (int) ($task['capability_id'] ?? 0);
+                        $resolved = self::freezeStation($order, [
+                            'number' => $step['number'], 'name' => $task['label'], 'station' => $station, 'capability_id' => $capability ?: null,
+                        ]);
+                        $step['traveler'][$list][$target]['station'] = $resolved['station'];
+                    }
+                }
+            }
+        }
+
+        return $steps;
+    }
+
+    private static function freezeStation(WorkOrder $order, array $requirement): array
+    {
+        $resolved = app(StationAssignments::class)->freeze($order, $requirement);
+        if (in_array($requirement['station'], $resolved['stations'] ?? [], true)) {
+            $resolved['station'] = $requirement['station'];
+        }
+
+        return $resolved;
+    }
+
+    public static function nativeSnapshot(array $snapshot, array $design, object $route, array $steps): array
+    {
+        $names = Workstation::whereIn('id', array_column($steps, 'station'))->pluck('name', 'id');
+        $snapshot['template_name'] = $design['title'];
+        $snapshot['route_version'] = (int) $route->version;
+        $snapshot['route_version_id'] = (int) $route->id;
+        $snapshot['steps'] = array_map(fn (array $step) => [
+            'step_number' => $step['number'], 'name' => $step['name'],
+            'instruction' => $step['instruction'], 'requires_confirmation' => $step['sop'],
+            'workstation_id' => $step['station'], 'workstation_name' => $names->get($step['station']),
+            'workstation_type_id' => $step['capability_id'],
+            'config' => ['traveler' => $step['traveler'], 'actions' => $step['actions']],
+            'variant_group' => null, 'is_optional' => false, 'is_default_variant' => false,
+        ], $steps);
+
+        return $snapshot;
+    }
+}

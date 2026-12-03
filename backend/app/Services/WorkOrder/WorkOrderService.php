@@ -195,6 +195,10 @@ class WorkOrderService
             // product/revision at release time, so a newer document revision
             // uploaded later never alters this (or any historical) work order.
             $processSnapshot = $this->attachEngineeringSnapshot($processSnapshot, $data);
+            if (! empty($data['product_revision_id'])) {
+                $processSnapshot = app(\App\Services\Execution\ReleaseService::class)
+                    ->previewSnapshot($processSnapshot, (int) $data['product_revision_id']);
+            }
 
             // Create work order
             $workOrder = WorkOrder::create([

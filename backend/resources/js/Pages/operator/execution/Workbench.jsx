@@ -563,7 +563,15 @@ export default function Workbench() {
                             <p className={panel}>下达前需要已确认的产品版本和启用的生产线。</p>
                         )}
                         {quality && page.samplingPlans.length > 0 && <SamplingRules options={page.samplingPlans} />}
-                        {engineer && <RecipeEditor revisions={revisions} area={area} />}
+                        {(engineer || quality) && (
+                            <div className={panel + ' flex flex-wrap gap-4 text-om-accent'}>
+                                {engineer && <Link href="/operator/standard-actions">标准动作库</Link>}
+                                <Link href="/operator/product-routes">产品工艺路线</Link>
+                            </div>
+                        )}
+                        {engineer && revisions.some((revision) => !revision.designed) && (
+                            <RecipeEditor revisions={revisions.filter((revision) => !revision.designed)} area={area} />
+                        )}
                         {quality &&
                             approvals.map((r) =>
                                 actions(

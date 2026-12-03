@@ -7,7 +7,6 @@ use App\Models\WorkOrder;
 use App\Models\WorkOrderEan;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ReleaseService;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 
@@ -17,8 +16,7 @@ class PackagingEanController extends Controller
     {
         $search = (string) $request->query('search', '');
 
-        $controlledProducts = DB::table('execution_boms as b')->join('product_revisions as r', 'r.id', '=', 'b.product_revision_id')
-            ->select('r.product_type_id');
+        $controlledProducts = ReleaseService::managedProductIds();
         $workOrders = WorkOrder::with('productType', 'eans')->whereNull('execution_release_id')
             ->where(fn ($q) => $q->whereNull('product_type_id')->orWhereNotIn('product_type_id', $controlledProducts))
             ->when($search !== '', fn ($q) => $q->where('order_no', 'ilike', '%'.$search.'%'))

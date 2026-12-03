@@ -1,0 +1,283 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\Line;
+use App\Models\Material;
+use App\Models\ProductRevision;
+use App\Models\User;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use App\Services\Execution\Testing\TestReportPolicy;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+class RouteCompiler
+{
+    public function __construct(
+        private StandardActions $actions,
+        private RouteRequirements $requirements,
+    ) {}
+
+    public function compile(ProductRevision $revision, array $design, User $actor): array
+    {
+        $lineId = (int) ($design['line_id'] ?? 0);
+        Execution::require(Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->whereKey($lineId)->exists(), '请选择有效的生产线。');
+        Execution::require(filled($design['title'] ?? null) && ! empty($design['steps']) && ! empty($design['fqc']), '发布前须填写路线名称、工序和成品检验项目。');
+        $versions = $this->actions->versions($actor)->keyBy('id');
+        $seenSteps = [];
+        $seenActions = [];
+        $previous = 0;
+        $hasLabel = false;
+        $hasPack = false;
+        $steps = [];
+        foreach ($design['steps'] as $index => $step) {
+            $number = (int) ($step['number'] ?? 0);
+            Execution::require($number > $previous && ! isset($seenSteps[$step['id']]), '工序编号须按显示顺序递增，且工序不得重复。');
+            Execution::require(! array_diff($step['depends_on'] ?? [], array_keys($seenSteps)), '工序依赖须指向本路线中的前序工序。');
+            Execution::require(filled($step['name'] ?? null) && filled($step['responsible'] ?? null) && ! empty($step['actions']), '每道工序需要名称、责任岗位和动作。');
+            $previous = $number;
+            $seenSteps[$step['id']] = $number;
+            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($design['steps']));
+        }
+        Execution::require($hasLabel, '首道工序的第一项动作必须是首次贴码并回扫。');
+
+        [$sourceRef, $materials] = $this->materials($revision, $design, $actor, $seenSteps);
+        $directMaterials = null;
+        if (collect($steps)->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']))) {
+            [$steps, $directMaterials] = app(PreassemblyRequirements::class)->split($materials, $steps, $revision);
+        }
+        foreach ($steps as &$step) {
+            $step['bom_lines'] = array_values(array_filter($materials, fn ($m) => $m['step'] === $step['number']));
+            $hasBind = in_array('material_bind', array_column($step['actions'], 'kind'), true);
+            $hasDirect = collect($directMaterials ?? $materials)->contains(fn ($m) => $m['step'] === $step['number']);
+            Execution::require((! $hasDirect || $hasBind) && (! $hasBind || $step['bom_lines'] !== []),
+                '工序 '.$step['number'].' 的扫码安装动作和 BOM 分配必须同时设置。');
+        }
+        unset($step);
+
+        return [
+            'title' => $design['title'], 'notes' => $design['notes'] ?? null,
+            'line_id' => $lineId, 'source' => $design['source'], 'source_ref' => $sourceRef,
+            'steps' => $steps, 'bom' => $materials, 'fqc' => array_values($design['fqc']),
+            ...($directMaterials === null ? [] : ['direct_bom' => $directMaterials]),
+        ];
+    }
+
+    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total): array
+    {
+        $station = $this->station($step, $actor, $lineId);
+        $traveler = ['class' => $step['class'] ?? 'general', 'responsible' => $step['responsible']];
+        $frozen = [
+            'id' => $step['id'], 'number' => (int) $step['number'], 'name' => $step['name'],
+            'station' => $station->id, 'station_type' => isset($step['capability_id']) ? (int) $step['capability_id'] : null,
+            'capability_id' => isset($step['capability_id']) ? (int) $step['capability_id'] : null,
+            'depends_on' => array_values(array_unique($step['depends_on'] ?? [])),
+            'instruction' => null, 'sop' => false, 'timed' => false, 'test' => false,
+            'critical' => in_array($traveler['class'], ['key', 'special'], true),
+            'ipqc_every' => (int) ($step['ipqc_every'] ?? 0), 'checks' => [], 'actions' => [],
+        ];
+        $instructions = [];
+        $single = ['material_bind', 'timed_operation', 'device_test', 'finish_step'];
+        $used = [];
+        foreach ($step['actions'] as $offset => $entry) {
+            $version = $versions->get($entry['action_version_id'] ?? 0);
+            Execution::require($version && ! isset($seenActions[$entry['id']]), '请为每条动作选择本组织的动作版本，动作编号不得重复。');
+            Execution::require(! array_diff($entry['depends_on'] ?? [], array_keys($seenActions)), '动作依赖须指向本路线中已排列的前置动作。');
+            $seenActions[$entry['id']] = true;
+            $kind = $version['kind'];
+            Execution::require(! in_array($kind, $single, true) || ! isset($used[$kind]), '同一道工序只需一个「'.StandardActions::EXECUTORS[$kind]['label'].'」动作。');
+            Execution::require(! isset($used['finish_step']), '扫码完工须排在本工序的最后。');
+            $used[$kind] = true;
+            $parameters = $this->actions->parameters($kind, array_replace($version['parameters'], array_filter($entry['parameters'] ?? [], fn ($v) => filled($v))), true);
+            $feeders = array_values($entry['parallel_preassembly'] ?? []);
+            $signers = array_values($entry['dual_sign'] ?? []);
+            Execution::require($signers === [] || count($signers) === 2, '双签需要两个责任岗位。');
+            Execution::require($index > 0 || $feeders === [], '预装支线须安排在首次贴码回扫之后的工序。');
+            if ($kind === 'unit_label_confirm') {
+                Execution::require(! $hasLabel && $index === 0 && $offset === 0 && ! $feeders && ! $signers, '首次贴码并回扫只可设置一次，须为首道工序的第一项动作。');
+                $hasLabel = true;
+            }
+            Execution::require($hasLabel || ! $version['requires_unit_trace'], '首次贴码回扫须先于逐台追溯动作。');
+            $frozen['actions'][] = [
+                'id' => $entry['id'], 'action_version_id' => $version['id'], 'version' => $version['version'],
+                'code' => $version['code'], 'name' => $version['name'], 'kind' => $kind, 'parameters' => $parameters,
+                'depends_on' => array_values(array_unique($entry['depends_on'] ?? [])),
+                'requires_unit_trace' => $version['requires_unit_trace'],
+                'parallel_preassembly' => $feeders, 'dual_sign' => $signers,
+            ];
+
+            switch ($kind) {
+                case 'instruction':
+                    $instructions[] = $parameters['text'];
+                    $frozen['sop'] = true;
+                    break;
+                case 'timed_operation':
+                    $frozen['timed'] = true;
+                    break;
+                case 'device_test':
+                    $frozen['test'] = true;
+                    if (! empty($entry['test_report'])) {
+                        $frozen['test_report'] = TestReportPolicy::freeze($entry['test_report']);
+                    }
+                    break;
+                case 'check_item':
+                    $frozen['checks'][] = $parameters['label'];
+                    break;
+                case 'record_field':
+                    $traveler['fields'][] = ['key' => $entry['id'], 'label' => $parameters['label']];
+                    break;
+                case 'pack_to_stock':
+                    Execution::require(! $hasPack && $index > 0 && $index === $total - 1, '包装入库只能安排在最后一道工序。');
+                    $hasPack = true;
+                    $traveler['pack_to_stock'] = true;
+                    break;
+            }
+            foreach ($feeders as $task) {
+                $stock = filled($task['item_code'] ?? null);
+                $key = $stock ? 'stock_feeders' : 'feeders';
+                $station = $this->taskStation($task, $actor, $lineId, $stock);
+                if ($stock) {
+                    $task['quantity'] = (int) ($task['quantity'] ?? 0);
+                    $task['requires_quality'] = (bool) ($task['requires_quality'] ?? false);
+                    $task['bom_mode'] ??= 'module';
+                }
+                $traveler[$key][] = ['key' => $entry['id'], ...$task, 'station' => $station];
+            }
+            foreach ($signers as $i => $task) {
+                $station = $this->taskStation($task, $actor, $lineId);
+                $traveler['signers'][] = ['key' => $entry['id'].'_'.($i + 1), ...$task, 'station' => $station];
+            }
+        }
+        if ($traveler['pack_to_stock'] ?? false) {
+            Execution::require(! $frozen['timed'] && ! $frozen['test'] && ! isset($used['material_bind']), '包装入库工序不能要求计时、设备测试或装料。');
+        }
+        Execution::require(count($frozen['checks']) === count(array_unique($frozen['checks']))
+            && ! in_array('已阅读作业指导', $frozen['checks'], true), '工序检查项须互不重复，作业指导请选择专用动作。');
+        $frozen['instruction'] = $instructions ? implode("\n\n", $instructions) : null;
+        $frozen['traveler'] = $this->requirements->freeze($traveler, $lineId);
+
+        return $frozen;
+    }
+
+    private function station(array $step, User $actor, int $lineId): Workstation
+    {
+        $stationId = (int) ($step['station_id'] ?? 0);
+        $capability = (int) ($step['capability_id'] ?? 0);
+        if ($capability) {
+            Execution::require(WorkstationType::active()->whereKey($capability)->exists(), '所选工位能力已停用。');
+            $stations = app(StationAssignments::class)->stations($lineId, $actor->tenant_id, $capability);
+            $station = $stationId ? $stations->firstWhere('id', $stationId) : $stations->first();
+        } else {
+            $station = Workstation::active()->where('line_id', $lineId)->find($stationId);
+        }
+        Execution::require((bool) $station, '工序 '.$step['number'].' 在该产线没有匹配且启用的工位。');
+
+        return $station;
+    }
+
+    private function taskStation(array $task, User $actor, int $lineId, bool $stock = false): int
+    {
+        Execution::require(filled($task['label'] ?? null) && filled($task['responsible'] ?? null), '预装或签认需要作业名称和责任岗位。');
+        $station = (int) ($task['station'] ?? 0);
+        $capability = (int) ($task['capability_id'] ?? 0);
+        if ($capability && ! $stock) {
+            $candidates = app(StationAssignments::class)->stations($lineId, $actor->tenant_id, $capability);
+            $candidate = $station ? $candidates->firstWhere('id', $station) : $candidates->first();
+            Execution::require((bool) $candidate, '本产线没有匹配预装或签认要求的工位能力。');
+
+            return $candidate->id;
+        }
+        Execution::require(Workstation::active()->when(! $stock, fn ($q) => $q->where('line_id', $lineId))
+            ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->whereKey($station)->exists(),
+            '请选择当前组织中符合预装或签认要求的工位。');
+
+        return $station;
+    }
+
+    public static function erpRows(ProductRevision $revision): array
+    {
+        $record = DB::table('execution_boms')->where('product_revision_id', $revision->id)->first();
+        if (! $record) {
+            return [null, []];
+        }
+        $rows = json_decode($record->materials, true, 512, JSON_THROW_ON_ERROR);
+
+        return [$record->source_ref, array_map(fn ($row) => ['key' => 'm'.$row['id'].'_s'.$row['step'], ...$row], $rows)];
+    }
+
+    private function materials(ProductRevision $revision, array $design, User $actor, array $steps): array
+    {
+        [$erpRef, $erpRows] = self::erpRows($revision);
+        $assignments = $design['bom'] ?? [];
+        $materials = [];
+        $seen = [];
+        if ($design['source'] === 'erp') {
+            Execution::require($erpRef !== null && count($assignments) === count($erpRows), '正式生产须分配该产品版本已发布 ERP BOM 的全部物料行。');
+            $source = collect($erpRows)->keyBy('key');
+            $reference = $erpRef;
+        } else {
+            Execution::require($erpRef === null && $assignments !== [], '试制须使用独立产品版本并填写完整物料清单。');
+            $source = Material::where('tenant_id', $actor->tenant_id)->active()->whereIn('id', array_column($assignments, 'id'))
+                ->get(['id', 'code'])->keyBy('id');
+            $reference = $design['trial_ref'] ?? $revision->revision_code;
+        }
+
+        foreach ($assignments as $assignment) {
+            $step = $steps[$assignment['step_id'] ?? ''] ?? null;
+            Execution::require($step !== null, '每条 BOM 物料都需要选择安装工序。');
+            if ($design['source'] === 'erp') {
+                $key = $assignment['key'] ?? '';
+                $row = $source->pull($key);
+                Execution::require((bool) $row, 'ERP 物料行重复或与当前快照不符。');
+                unset($row['key']);
+            } else {
+                $material = $source->get($assignment['id'] ?? 0);
+                Execution::require($material && isset($assignment['qty']), '请填写试制物料和每台数量。');
+                $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) $assignment['qty']];
+            }
+            $key = $row['id'].':'.$step;
+            Execution::require(! isset($seen[$key]), '同一物料在同一道工序只能分配一次。');
+            $seen[$key] = true;
+            $materials[] = [...$row, 'step' => $step];
+        }
+        usort($materials, fn ($a, $b) => [$a['step'], $a['id']] <=> [$b['step'], $b['id']]);
+
+        return [$reference, $materials];
+    }
+
+    public static function qualityFingerprint(array $frozen): string
+    {
+        unset($frozen['title'], $frozen['notes']);
+        foreach ($frozen['steps'] as &$step) {
+            unset($step['name']);
+            foreach ($step['actions'] as &$action) {
+                unset($action['action_version_id'], $action['version'], $action['name']);
+                $action['parameters'] = array_map(self::normalizeText(...), $action['parameters']);
+                foreach (['parallel_preassembly', 'dual_sign'] as $type) {
+                    foreach ($action[$type] as &$task) {
+                        unset($task['label']);
+                    }
+                    unset($task);
+                }
+            }
+            unset($action);
+            $step['instruction'] = self::normalizeText($step['instruction']);
+            $step['checks'] = array_map(self::normalizeText(...), $step['checks']);
+            foreach (['feeders', 'stock_feeders', 'signers'] as $type) {
+                foreach ($step['traveler'][$type] ?? [] as $i => $task) {
+                    unset($step['traveler'][$type][$i]['label']);
+                }
+            }
+        }
+        unset($step);
+        $frozen['fqc'] = array_map(self::normalizeText(...), $frozen['fqc']);
+
+        return hash('sha256', Execution::json($frozen));
+    }
+
+    private static function normalizeText(?string $input): ?string
+    {
+        return $input === null ? null : trim(preg_replace('/\s+/u', ' ', $input));
+    }
+}

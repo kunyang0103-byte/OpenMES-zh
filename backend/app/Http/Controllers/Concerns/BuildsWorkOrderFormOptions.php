@@ -8,6 +8,7 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Services\CustomFieldService;
+use App\Services\Execution\ReleaseService;
 
 /**
  * Option lists the work-order create form needs to render its pickers.
@@ -24,8 +25,7 @@ trait BuildsWorkOrderFormOptions
     protected function createFormOptions(CustomFieldService $customFields): array
     {
         $products=ProductType::where('is_active',true)->orderBy('name')->get(['id','name']);
-        $managed=\Illuminate\Support\Facades\DB::table('execution_boms as b')->join('product_revisions as r','r.id','=','b.product_revision_id')
-            ->whereIn('r.product_type_id',$products->pluck('id'))->distinct()->pluck('r.product_type_id');
+        $managed = ReleaseService::managedProductIds()->whereIn('product_type_id', $products->modelKeys())->distinct()->pluck('product_type_id');
         $products->each(fn($p)=>$p->setAttribute('unit_controlled',$managed->contains($p->id)));
         return [
             'lines' => Line::where('is_active', true)->orderBy('name')->get(['id', 'name']),

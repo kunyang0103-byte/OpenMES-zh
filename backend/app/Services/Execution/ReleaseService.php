@@ -8,6 +8,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\WorkOrder\WorkOrderService;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 
 class ReleaseService
@@ -72,8 +73,18 @@ class ReleaseService
 
     public static function managedProduct(?int $productId): bool
     {
-        return $productId && DB::table('execution_boms')->join('product_revisions', 'product_revisions.id', '=', 'execution_boms.product_revision_id')
-            ->where('product_revisions.product_type_id', $productId)->exists();
+        return $productId && self::managedProductIds()->where('product_type_id', $productId)->exists();
+    }
+
+    public static function managedRevisionIds(): Builder
+    {
+        return DB::table('execution_boms')->select('product_revision_id')
+            ->union(DB::table('execution_route_versions')->where('version', '>', 0)->select('product_revision_id'));
+    }
+
+    public static function managedProductIds(): Builder
+    {
+        return DB::table('product_revisions')->whereIn('id', self::managedRevisionIds())->select('product_type_id');
     }
 
     /** A legacy pending batch is reusable only while its route is still unexecuted and matches the approved template. */
@@ -89,6 +100,8 @@ class ReleaseService
                 '请补齐受控工单的生产线及已发布产品版本后保存。');
             $workflow = app(WorkOrderService::class);
             $snapshot = $workflow->rebuildProcessSnapshot($locked->product_type_id, [$revision->process_template_id], $revision->id);
+            ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+            $snapshot = $this->previewSnapshot($snapshot, $revision->id, $locked);
             Execution::require(! empty($snapshot['steps']), '所选版本没有可用的工艺路线。');
             Execution::require((float) $locked->produced_qty === 0.0 && ! $locked->serialUnits()->exists()
                 && ! $locked->materialAllocations()->exists() && ! DB::table('stock_documents')->where('work_order_id', $locked->id)->where('status', 'posted')->exists(),
@@ -119,7 +132,7 @@ class ReleaseService
     public static function onlyManagedProducts(?int $tenant): bool
     {
         $active = \App\Models\ProductType::where('tenant_id',$tenant)->where('is_active',true);
-        $managed = DB::table('execution_boms as b')->join('product_revisions as r','r.id','=','b.product_revision_id')->select('r.product_type_id');
+        $managed = self::managedProductIds();
         return (clone $active)->exists() && ! $active->whereNotIn('id',$managed)->exists();
     }
 
@@ -141,6 +154,21 @@ class ReleaseService
         Execution::require($order->product_type_id === $revision->product_type_id && $revision->isReleased(), '产品和已发布版本不匹配。');
         Execution::require((float) $order->planned_qty === floor((float) $order->planned_qty) && $order->planned_qty > 0
             && $order->line_id, '逐台工单需要整数计划量和生产线。');
+        $route = RouteDesignService::latest($revision->id);
+        if ($route) {
+            $frozen = RouteDesignService::frozen($route);
+            $steps = RouteDesignService::assign($order, $frozen['steps']);
+            $snapshot = $order->process_snapshot ?? $revision->processTemplate->toSnapshot();
+            $order->process_snapshot = RouteDesignService::nativeSnapshot($snapshot, $frozen, $route, $steps);
+
+            return $this->persist($order, $revision, $actor, $reason, [
+                'route_title' => $frozen['title'], 'route_version' => (int) $route->version, 'route_version_id' => (int) $route->id,
+                'bom_source' => $frozen['source'], 'bom_ref' => $frozen['source_ref'],
+                'erp_ref' => $frozen['source'] === 'erp' ? $frozen['source_ref'] : null,
+                'bom' => $frozen['bom'], 'steps' => $steps, 'fqc' => $frozen['fqc'],
+                ...(isset($frozen['direct_bom']) ? ['direct_bom' => $frozen['direct_bom']] : []),
+            ]);
+        }
         $erp = DB::table('execution_boms')->where('product_revision_id', $revision->id)->first();
         $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
         Execution::require($erp && $rule, '该版本缺 ERP 已发布 BOM 或质量已确认的工艺规则。');
@@ -159,8 +187,8 @@ class ReleaseService
                 'instruction' => $s['instruction'], 'sop' => (bool) $s['requires_confirmation'], 'timed' => (bool) ($r['timed'] ?? false),
                 'traveler' => $r['traveler'] ?? [],
                 'test' => (bool) ($r['test'] ?? false), 'critical' => (bool) ($r['critical'] ?? false),
-                'test_report' => $r['test_report'] ?? null,
-                'ipqc_every' => (int) ($r['ipqc_every'] ?? 0), 'checks' => array_values($r['checks'] ?? [])];
+                'ipqc_every' => (int) ($r['ipqc_every'] ?? 0), 'checks' => array_values($r['checks'] ?? []),
+                'test_report' => $r['test_report'] ?? null];
         }
         usort($steps, fn ($a, $b) => $a['number'] <=> $b['number']);
         foreach ($steps as $i => $step) {
@@ -173,26 +201,46 @@ class ReleaseService
         foreach ($materials as $m) {
             Execution::require(in_array($m['step'], array_column($steps, 'number'), true), 'ERP 物料没有对应的有效安装工序。');
         }
-        [$steps, $directMaterials] = app(PreassemblyRequirements::class)->split($materials, $steps, $revision);
-        // The native work-order screens must show the very same ERP quantities
-        // and component versions as the unit station.
-        $process = $order->process_snapshot ?? $snapshot;
-        $process['bom'] = $this->nativeBom($materials);
+        $order->process_snapshot ??= $snapshot;
+
+        return $this->persist($order, $revision, $actor, $reason, [
+            'route_title' => $snapshot['template_name'], 'bom_source' => 'erp', 'bom_ref' => $erp->source_ref, 'erp_ref' => $erp->source_ref,
+            'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    private function persist(WorkOrder $order, ProductRevision $revision, ?User $actor, string $reason, array $plan): int
+    {
+        if (! isset($plan['direct_bom']) && collect($plan['steps'])->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']))) {
+            [$plan['steps'], $plan['direct_bom']] = app(PreassemblyRequirements::class)->split($plan['bom'], $plan['steps'], $revision);
+        }
+        $process = $order->process_snapshot;
+        $process['bom'] = $this->nativeBom($plan['bom']);
         $order->process_snapshot = $process;
         $version = (int) DB::table('execution_releases')->where('work_order_id', $order->id)->max('version') + 1;
-        $plan = ['route_title'=>$snapshot['template_name'], 'version' => $version, 'revision' => $revision->revision_code, 'erp_ref' => $erp->source_ref,
-            'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR)];
-        if ($directMaterials !== $materials) {
-            $plan['direct_bom'] = $directMaterials;
-        }
+        $plan += ['version' => $version, 'revision' => $revision->revision_code];
 
         return DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,
             'version' => $version, 'plan' => Execution::json($plan), 'released_by' => $actor?->id, 'reason' => $reason, 'created_at' => now()]);
     }
 
+    public function previewSnapshot(?array $snapshot, int $revisionId, ?WorkOrder $order = null): ?array
+    {
+        $route = RouteDesignService::latest($revisionId);
+        if (! $route) {
+            return $snapshot;
+        }
+        $design = RouteDesignService::frozen($route);
+        $steps = $order ? RouteDesignService::assign($order, $design['steps']) : $design['steps'];
+        $projected = RouteDesignService::nativeSnapshot($snapshot ?? [], $design, $route, $steps);
+        $projected['bom'] = $this->nativeBom($design['bom']);
+
+        return $projected;
+    }
+
     private function nativeBom(array $materials): array
     {
-        $master = \App\Models\Material::whereIn('id', array_column($materials, 'id'))->get()->keyBy('id');
+        $master = \App\Models\Material::withTrashed()->whereIn('id', array_column($materials, 'id'))->get()->keyBy('id');
 
         return array_map(function ($row) use ($master) {
             $m = $master->get($row['id']);
@@ -211,9 +259,9 @@ class ReleaseService
             Execution::require(! PreassemblyInventory::isBranchOrder($id), '预装批次已锁定支线版本，请另行下达新版本的预装批次。');
             Execution::require($o->execution_release_id && in_array($o->status, ['ACCEPTED', 'IN_PROGRESS'], true)
                 && DB::table('execution_cards')->where('work_order_id', $id)->count() < $o->planned_qty, '没有尚未上线的设备可换版。');
-            $release = $this->release($o, $revision, $actor, $reason);
             $snapshot = app(WorkOrderService::class)->rebuildProcessSnapshot($o->product_type_id, [$revision->process_template_id], $revision->id);
-            $snapshot['bom'] = $this->nativeBom(Execution::plan($release)['bom']);
+            $o->process_snapshot = $snapshot;
+            $release = $this->release($o, $revision, $actor, $reason);
             foreach ($o->batches as $batch) {
                 $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
                 if ($batch->target_qty > $issued) {
@@ -221,7 +269,7 @@ class ReleaseService
                 }
             }
             $o->forceFill(['execution_release_id' => $release, 'product_revision_id' => $revision->id,
-                'snapshot_version' => Execution::plan($release)['version'], 'process_snapshot' => $snapshot])->saveQuietly();
+                'snapshot_version' => Execution::plan($release)['version']])->saveQuietly();
         });
     }
 }

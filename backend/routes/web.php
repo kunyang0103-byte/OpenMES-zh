@@ -1191,3 +1191,5 @@ Route::get('/engineering/viewer/{engineeringDocument}/{path}', [\App\Http\Contro
         \App\Http\Middleware\HandleInertiaRequests::class,
     ])
     ->name('engineering.viewer');
+
+require __DIR__.'/execution-routing.php';
