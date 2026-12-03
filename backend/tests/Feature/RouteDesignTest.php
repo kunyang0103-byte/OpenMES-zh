@@ -78,12 +78,12 @@ class RouteDesignTest extends TestCase
         $this->assertSame(['mode' => $mode, 'target_step_id' => $target === 80 ? 'assembly' : 'inspection', 'target_step' => $target],
             Execution::step($plan, 20)['quality_disposition']);
 
-        $this->postJson($root.'test-reports/tasks', $open)->assertUnprocessable();
+        $this->asActor($role['tester'])->postJson($root.'test-reports/tasks', $open)->assertUnprocessable();
         $this->postJson('/api/v1/test-reports', $this->configuredTestReport($task, 'UNAUTHORIZED-RETEST', 'pass', 1.1))
             ->assertAccepted()->assertJsonPath('status', 'pending');
         $action = ['serial' => $unit->serial_no, 'number' => 20, 'report_id' => $original->id, 'reason' => '确认本轮测试未通过'];
         $url = $root.'authorize-retest';
-        $this->postJson($url.'/signature', $action)->assertForbidden();
+        $this->asActor($role['tester'])->postJson($url.'/signature', $action)->assertForbidden();
         $this->asActor($role['quality'])->postJson($root.'rework', ['serial' => $unit->serial_no, 'number' => 20,
             'test_step' => 20, 'reason' => '绕过锁定处置'])->assertUnprocessable();
         $this->postJson($url, $action)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
