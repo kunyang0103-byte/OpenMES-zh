@@ -73,7 +73,8 @@ class PreassemblyInventory
         $routes = DB::table('execution_route_versions as route')->whereIn('route.product_revision_id', $revisions)->where('route.version', '>', 0)
             ->whereNotExists(fn ($q) => $q->from('execution_route_versions as later')->whereColumn('later.product_revision_id', 'route.product_revision_id')
                 ->whereColumn('later.version', '>', 'route.version'));
-        $published = (clone $routes)->whereNotNull('route.quality_by')->get(['route.frozen'])->map(fn ($route) => RouteDesignService::applicable($route)['steps']);
+        // Publication has already applied the main route's quality policy.
+        $published = $routes->get(['route.frozen'])->map(fn ($route) => RouteDesignService::applicable($route)['steps']);
         $legacy = DB::table('execution_recipes')->whereIn('product_revision_id', $revisions)->whereNotNull('quality_by')
             ->whereNotIn('product_revision_id', (clone $routes)->select('route.product_revision_id'))->pluck('rules')
             ->map(fn ($rules) => json_decode($rules, true, 512, JSON_THROW_ON_ERROR));
