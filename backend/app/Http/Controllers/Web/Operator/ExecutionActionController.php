@@ -121,12 +121,12 @@ class ExecutionActionController extends Controller
             'finish' => [...$unit, ...$station, ...$checks, ...$entries, 'unit_id' => 'sometimes|integer|min:1',
                 'stock_feeders' => 'sometimes|array|max:16', 'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
             'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty, 'substitute_approval_id' => 'nullable|integer|min:1'],
-            'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
+            'remove' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'station_id' => 'sometimes|integer|min:1', 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
             'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'scanned_unit' => 'sometimes|string|max:100'],
             'repair' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'reason' => $reason],
-            'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
+            'supplement' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
             'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
             'resolution' => ['receipt_id' => $id, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
@@ -138,7 +138,7 @@ class ExecutionActionController extends Controller
             'shipment' => ['shipment_no' => $text, 'sales_order' => $text, 'rows' => 'required|array|min:1|max:500', 'rows.*.line' => $text, 'rows.*.serial' => $text],
             default => abort(404),
         };
-        $d = $request->validate($rules);
+        $d = $request->validate([...$rules, 'operation_release' => 'sometimes|integer|min:1', 'operation_cycle' => 'sometimes|integer|min:1']);
         $unitCode = $d['serial'] ?? null;
         $resultOrder = null;
         $createdShipment = null;
@@ -159,14 +159,20 @@ class ExecutionActionController extends Controller
                     Execution::require(Execution::lookup($d['serial'], $actor)?->work_order_id === $order->id, '整机与所选工单不匹配。');
                 }
                 $unit = isset($d['serial']) ? Execution::unit($d['serial'], $actor, shiftSupport: $shiftSupport) : null;
+                if ($unit && isset($d['operation_release'], $d['operation_cycle'], $d['number'])) {
+                    $card = Execution::card($unit);
+                    Execution::require((int) $card->release_id === (int) $d['operation_release']
+                        && Execution::stepCycle($card, (int) $d['number']) === (int) $d['operation_cycle'], '本台工序或版本已变化，请刷新流转卡。');
+                }
                 if ($shiftSupport) {
                     app(ShiftSupport::class)->guardStation($actor, (int) ($order?->line_id ?? $unit->workOrder->line_id), (int) $d['station_id']);
                 }
                 $handoff = app(OperatorHandoff::class);
                 $pending = $handoff->context($request);
                 if ($pending && $unit && $pending['unit_id'] === $unit->id
-                    && in_array($action, ['start', 'finish', 'bind', 'remove', 'route-task', 'station-actions', 'install-preassembly'], true)) {
-                    $work = $handoff->step($unit, $pending['station_id']);
+                    && in_array($action, ['start', 'finish', 'bind', 'remove', 'route-task', 'station-actions', 'install-preassembly'], true)
+                    && (! isset($d['number']) || (int) $d['number'] === $pending['step'])) {
+                    $work = $handoff->step($unit, $pending['station_id'], $pending['step']);
                     Execution::require(! $work || $work[1]['number'] !== $pending['step'], '请先在流转卡扫描当前整机码接手。');
                 }
                 if ($order) {
@@ -279,8 +285,14 @@ class ExecutionActionController extends Controller
                             'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity'],
                             'substitute_approval_id' => $d['substitute_approval_id'] ?? null], shiftSupport: true);
                         break;
-                    case 'remove': Execution::card($unit);
-                        $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id'], shiftSupport: true);
+                    case 'remove':
+                        $card = Execution::card($unit);
+                        $component = $unit->components()->findOrFail($d['component_id']);
+                        if (isset($d['number']) && Execution::hasGraph(Execution::plan($card->release_id))) {
+                            $boundStep = \App\Models\BatchStep::whereKey($component->batch_step_id)->value('step_number');
+                            Execution::require((int) $boundStep === (int) $d['number'], '该部件不属于选中的工序。');
+                        }
+                        $trace->unbindComponent($component, $actor, $d['reason'], (int) $d['station_id'], shiftSupport: true);
                         break;
                     case 'ipqc': $quality->ipqc($unit, (int) $d['number'], (bool) $d['passed'], $d['scope'] === 'batch', $d['reason'], $actor, $request->integer('station_id') ?: null);
                         break;
@@ -297,7 +309,10 @@ class ExecutionActionController extends Controller
                         Execution::require((bool) $filePath, '原始测试记录保存失败。');
                         $proof = ['path' => $filePath, 'sha256' => hash_file('sha256', $file->getRealPath()), 'reason' => $d['reason']];
                         $run = new TestRun($unit->display_id, $unit->psn, $d['run_id'], $d['verdict'], null, CarbonImmutable::parse($d['ended_at']), $station->code, null, $actor->username);
-                        $result = app(TestLogImporter::class)->import($run, ['operator' => $actor, 'workstation' => $station, 'source' => 'quality_supplement', 'manual_evidence' => $proof]);
+                        $result = app(TestLogImporter::class)->import($run, [
+                            'operator' => $actor, 'workstation' => $station, 'source' => 'quality_supplement', 'manual_evidence' => $proof,
+                            'operation_number' => isset($d['number']) ? (int) $d['number'] : null,
+                        ]);
                         if ($result['status'] === TestLogImporter::DUPLICATE) {
                             Storage::disk('local')->delete($filePath);
                         }
@@ -346,7 +361,8 @@ class ExecutionActionController extends Controller
                 ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
             return redirect()->route($name,['workOrder'=>$performed->work_order_id,'unit'=>$performed->id,
                 'node'=>$action === 'finish' ? null : $request->string('traveler_node')->limit(70)->toString(),
-                'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
+                'tab'=>$request->string('traveler_tab')->limit(20)->toString(),
+                'workstation'=>$request->integer('traveler_workstation') ?: null])
                 ->with('success','作业记录已保存。');
         }
         $area = in_array($action, ['create-order', 'adjust-plan', 'register-scrap', 'authorize-replacement', 'create-craft', 'qualification-crafts'], true)

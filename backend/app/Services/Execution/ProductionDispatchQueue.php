@@ -10,12 +10,12 @@ class ProductionDispatchQueue
 {
     public function __construct(private UnitWorklist $worklist) {}
 
-    public function forOrders(Collection $orders, User $actor): array
+    public function forOrders(Collection $orders, User $actor, ?int $station = null): array
     {
         $rows = $orders->whereNotNull('execution_release_id')->where('tenant_id', $actor->tenant_id)->values();
         $result = ['ready' => [], 'waiting' => []];
         foreach ($rows as $order) {
-            $desk = $this->worklist->forOrder($order, $actor);
+            $desk = $this->worklist->forOrder($order, $actor, $station);
             $task = $desk['tasks'][0] ?? null;
             $shortages = array_column($desk['shortages'], 'code');
             $materialWait = $desk['material_waits'][0] ?? null;

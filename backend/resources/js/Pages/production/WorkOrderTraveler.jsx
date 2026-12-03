@@ -67,7 +67,9 @@ function Submit({
     children,
     cautious = false,
 }) {
-    const { order, unit } = usePage().props;
+    const context = usePage().props;
+    const { order, unit, selectedOperationStation } = context;
+    const cycle = fixed?.number ? cycleFor({ number: fixed.number }, context) : unit?.cycle;
     const [expanded, setExpanded] = useState(false);
     const [signature, setSignature] = useState(null);
     const initial = {
@@ -81,7 +83,8 @@ function Submit({
     const inertia = useForm(initial);
     const station = useStationOperation({
         group: recoverable ? `traveler:${order.id}` : null,
-        context: [action, unit?.id, unit?.cycle, node, fixed?.station_id, fixed?.kind, fixed?.key, fixed?.component_id,
+        context: [action, unit?.id, cycle, node, fixed?.station_id, fixed?.kind, fixed?.key, fixed?.component_id,
+            ...(context.plan.graph ? [unit?.release_id] : []),
             ...(operationKey ? [operationKey] : [])],
         title,
         initial,
@@ -103,6 +106,8 @@ function Submit({
                 traveler_tab: tab,
                 return_traveler: 1,
                 traveler_node: node,
+                traveler_workstation: selectedOperationStation,
+                ...(context.plan.graph && fixed?.number && unit ? { operation_release: unit.release_id, operation_cycle: cycle } : {}),
             };
         };
         const url = '/operator/execution/' + action;
@@ -363,6 +368,14 @@ function TestList({ rows }) {
     );
 }
 
+function cycleFor(step, context) {
+    return context.operationCycles?.[step.number] ?? context.operationCycles?.initial ?? context.unit?.cycle;
+}
+
+function prerequisitesFor(step, plan) {
+    return plan.steps.filter((candidate) => step.depends_on?.includes(candidate.id));
+}
+
 function nodeStatus(step, feeder, context) {
     const { unit, passes, tasks, current } = context;
     const preparation = (context.routePreparations || []).filter((task) => task.step.number === step.number);
@@ -379,11 +392,17 @@ function nodeStatus(step, feeder, context) {
                 t.step_no === step.number &&
                 t.kind === 'feeder' &&
                 t.task_key === feeder.key &&
-                t.cycle === (valid?.cycle ?? unit.cycle),
+                t.cycle === (valid?.cycle ?? cycleFor(step, context)),
         );
         return run ? ['已预装', 'done'] : ['待预装', 'pending'];
     }
     if (passes.some((p) => p.step_no === step.number && !p.invalidated_at && p.finished_at)) return ['已完成', 'done'];
+    if (context.plan.graph) {
+        if (!context.readyOperations.includes(step.number)) return ['等待前置工序', 'pending'];
+        if (context.orderBlocker || unit.serial_status === 'blocked') return ['已暂停', 'hold'];
+        if (passes.some((p) => p.step_no === step.number && !p.invalidated_at && p.started_at)) return ['作业中', 'current'];
+        return ['可作业', 'current'];
+    }
     return current?.number === step.number ? ['当前工序', 'current'] : ['待加工', 'pending'];
 }
 
@@ -392,9 +411,11 @@ function Detail({ step, feeder, node }) {
     const { unit, order, plan, current, tasks, tests, passes, stock, canOperate, canSignFinal, stationPermits, shiftSupportOnly } = p;
     const meta = step.traveler ?? {};
     const [status, tone] = nodeStatus(step, feeder, p);
+    const dependencies = prerequisitesFor(step, plan);
     const permit = (id, critical) =>
+        (!p.selectedOperationStation || Number(p.selectedOperationStation) === Number(id)) &&
         stationPermits.some((q) => Number(q.workstation_id) === Number(id) && (!critical || q.approved_by));
-    const cycle = unit?.cycle;
+    const cycle = cycleFor(step, p);
     const pass = passes.find((v) => v.step_no === step.number && !v.invalidated_at);
     const relevant = tasks.filter((t) => t.step_no === step.number && t.cycle === (pass?.cycle ?? cycle));
     const rework = p.reworks.find((r) => !r.closed_at);
@@ -410,6 +431,7 @@ function Detail({ step, feeder, node }) {
     const assignment = p.stationAssignments?.[step.number];
     const mapped = Array.isArray(step.stations);
     const station = mapped ? assignment?.actual : step.station;
+    const canWork = canOperate && (assignment?.operable ?? true) && permit(station, step.critical);
     const timing = p.productionTime?.step === step.number ? p.productionTime : null;
     const common = {
         node,
@@ -437,7 +459,7 @@ function Detail({ step, feeder, node }) {
                 />
                 {unit &&
                     !row &&
-                    current?.number <= step.number &&
+                    (plan.graph ? !pass?.finished_at : current?.number <= step.number) &&
                     active &&
                     canOperate &&
                     permit(feeder.station, step.critical || ['key', 'special'].includes(feeder.class)) && (
@@ -475,7 +497,8 @@ function Detail({ step, feeder, node }) {
     const substitutes = acting ? p.substitutes ?? [] : [];
     const fqcLast = meta.pack_to_stock;
     const last = plan.steps[plan.steps.length - 1];
-    const inspection = last.traveler?.pack_to_stock ? plan.steps[plan.steps.length - 2] : last;
+    const inspection = plan.steps.find((s) => s.number === p.inspectionOperation) ??
+        (last.traveler?.pack_to_stock ? plan.steps[plan.steps.length - 2] : last);
     const lastStation = last.stations ? p.stationAssignments?.[last.number]?.actual : last.station;
     const inspectionStation = inspection.stations ? p.stationAssignments?.[inspection.number]?.actual : inspection.station;
     const feedersReady = (meta.feeders || []).every((f) =>
@@ -527,8 +550,7 @@ function Detail({ step, feeder, node }) {
         fqcLast &&
         active &&
         unit.fqc_at &&
-        canOperate &&
-        permit(station, step.critical) &&
+        canWork &&
         (actionReady('pack_to_stock') || p.package?.state === 'open') &&
         p.package?.state !== 'sealed';
     const checkList = ordered ? manualChecks : [...step.checks, ...(step.sop ? ['已阅读作业指导'] : [])];
@@ -541,6 +563,10 @@ function Detail({ step, feeder, node }) {
             </div>
             <h2>{step.name}</h2>
             <span className={'tr-state ' + tone}>{status}</span>
+            {dependencies.length > 0 && (
+                <Definition items={[[tone === 'pending' ? '等待完成' : '前置工序',
+                    dependencies.filter((s) => tone !== 'pending' || nodeStatus(s, null, p)[1] !== 'done').map((s) => s.name).join('、')]]} />
+            )}
             <Definition
                 items={[
                     ...(mapped ? [['实际工位', p.stationOptions?.[station]?.name || '待认领']] : []),
@@ -657,7 +683,7 @@ function Detail({ step, feeder, node }) {
                 p.canSimulateTest &&
                 permit(station, true) &&
                 (ordered ? actionReady('device_test') : (!step.timed || pass?.started_at)) &&
-                !tests.some((t) => t.step_no === step.number && t.cycle === unit.cycle) && (
+                !tests.some((t) => t.step_no === step.number && t.cycle === cycle) && (
                     <div className="tr-item">
                         <h3>本机演练测试台</h3>
                         <p>此处生成的结果会标记为模拟数据。</p>
@@ -700,12 +726,12 @@ function Detail({ step, feeder, node }) {
                     />
                 ) : <p className="tr-note">请在本产线配置有效工位和人员资质。</p>
             )}
-            {acting && mapped && station && p.stationReturn && (
+            {acting && mapped && station && (!p.selectedOperationStation || Number(p.selectedOperationStation) === Number(station)) && p.stationReturn && (
                 p.stationReturn.blocker ? <p className="tr-note">{p.stationReturn.blocker}</p> : (
                     <Submit {...common} action="return-station" title="退回待领" cautious inputs={[{ key: 'reason', label: '退回原因', max: 1500 }]} />
                 )
             )}
-            {unit && canOperate && station && (acting || timing) && (!ordered || step.timed) && permit(station, step.critical) && (
+            {unit && station && (!ordered || step.timed) && (timing?.participating || canWork && (acting || timing)) && (
                 <ProductionTimeControls
                     key={unit.serial_unit_id + '-' + step.number}
                     unit={unit}
@@ -713,11 +739,11 @@ function Detail({ step, feeder, node }) {
                     node={node}
                     stationId={station}
                     timing={timing}
-                    enabled={acting && !p.handoffTakeover && feedersReady && (timing || (actionReady('timed_operation') && !materialShortages.length))
+                    enabled={canWork && acting && !p.handoffTakeover && feedersReady && (timing || (actionReady('timed_operation') && !materialShortages.length))
                         && (!fqcLast || Boolean(unit.fqc_at))}
                 />
             )}
-            {acting && canOperate && permit(station, step.critical) && manual.length > 0 && (
+            {acting && canWork && manual.length > 0 && (
                 <>
                     {manual.filter((action) => action.kind === 'instruction').map((action) => (
                         <p key={action.id} className="tr-note">{action.parameters.text}</p>
@@ -735,7 +761,7 @@ function Detail({ step, feeder, node }) {
                     )}
                 </>
             )}
-            {acting && feedersReady && canOperate && permit(station, step.critical) && !fqcLast && (
+            {acting && feedersReady && canWork && !fqcLast && (
                 <>
                     {actionReady('material_bind') && configuredMaterial && meta.stock_feeders?.length > 0
                         && !p.progress.preassembly_installed && (
@@ -785,6 +811,7 @@ function Detail({ step, feeder, node }) {
                             fixed={{
                                 serial: unit.serial_no || unit.psn,
                                 station_id: station,
+                                ...(plan.graph ? { number: step.number } : {}),
                                 return_traveler: 1,
                                 traveler_node: node,
                             }}
@@ -822,7 +849,7 @@ function Detail({ step, feeder, node }) {
             )}
             {acting && fqcLast && (
                 <>
-                    {!unit.serial_no && canOperate && !shiftSupportOnly && permit(station, step.critical) && (
+                    {!unit.serial_no && canWork && !shiftSupportOnly && (
                         <Submit
                             node={node}
                             action="label"
@@ -840,8 +867,7 @@ function Detail({ step, feeder, node }) {
                         finishReady &&
                         signersReady &&
                         p.package?.state === 'sealed' &&
-                        canOperate &&
-                        permit(station, step.critical) && (
+                        canWork && (
                             <Submit
                                 node={node}
                                 action="store-product"
@@ -878,11 +904,11 @@ function Detail({ step, feeder, node }) {
             {active &&
                 !p.preassemblyBranch &&
                 !last.traveler?.pack_to_stock &&
-                !current &&
+                (plan.graph ? p.readyOperations.length === 0 : !current) &&
                 unit.completed_at &&
                 step.number === last.number && (
                     <>
-                        {!unit.serial_no && canOperate && !shiftSupportOnly && permit(lastStation, last.critical) && (
+                        {!unit.serial_no && canOperate && !shiftSupportOnly && (p.stationAssignments?.[last.number]?.operable ?? true) && permit(lastStation, last.critical) && (
                             <Submit
                                 node={node}
                                 action="label"
@@ -940,7 +966,12 @@ export default function WorkOrderTraveler() {
             else params.delete(key);
         }
         const query = params.toString();
-        router.replace({ url: base + (query ? '?' + query : ''), preserveScroll: true, preserveState: true });
+        const url = base + (query ? '?' + query : '');
+        if (plan.graph && Object.hasOwn(changes, 'node')) {
+            router.get(url, {}, { replace: true, preserveScroll: true, preserveState: true });
+        } else {
+            router.replace({ url, preserveScroll: true, preserveState: true });
+        }
     }
     const initial = plan.steps.find((s) => s.number === p.current?.number) || plan.steps[0];
     const nodes = plan.steps.flatMap((s) => [
@@ -967,7 +998,7 @@ export default function WorkOrderTraveler() {
                             ? '待封装'
                             : '待包装'
                       : unit
-                        ? p.current
+                        ? (plan.graph ? p.readyOperations.length > 0 : p.current)
                             ? '生产中'
                             : '待成品入库'
                         : '待上线';
@@ -1133,7 +1164,7 @@ export default function WorkOrderTraveler() {
                         <select
                             aria-label="选择整机"
                             value={unit?.serial_unit_id ?? ''}
-                            onChange={(e) => router.get(base, { unit: e.target.value })}
+                            onChange={(e) => router.get(base, { unit: e.target.value, ...(p.selectedOperationStation ? { workstation: p.selectedOperationStation } : {}) })}
                         >
                             {units.map((u) => (
                                 <option value={u.id} key={u.id}>
@@ -1330,7 +1361,7 @@ export default function WorkOrderTraveler() {
                                 const [status, tone] = nodeStatus(s, null, p);
                                 return (
                                     <div
-                                        className={'tr-grid tr-row ' + (index === plan.steps.length - 1 ? 'last' : '')}
+                                        className={'tr-grid tr-row ' + (plan.graph || index === plan.steps.length - 1 ? 'last' : '')}
                                         key={s.number}
                                     >
                                         <div className="tr-branches">
@@ -1368,6 +1399,9 @@ export default function WorkOrderTraveler() {
                                                 </span>
                                                 <small className={'tr-state ' + tone}>{status}</small>
                                             </button>
+                                            {plan.graph && prerequisitesFor(s, plan).length > 0 && (
+                                                <small className="tr-note">前置工序 {prerequisitesFor(s, plan).map((dependency) => dependency.name).join('、')}</small>
+                                            )}
                                         </div>
                                         <span className="tr-role">{meta.responsible || '—'}</span>
                                     </div>
@@ -1381,7 +1415,7 @@ export default function WorkOrderTraveler() {
                                     '/' +
                                     (unit?.id || '') +
                                     '/' +
-                                    (unit?.cycle || 0)
+                                    (cycleFor(active.step, p) || 0)
                                 }
                                 {...active}
                                 node={recordKey(active.step, active.feeder)}

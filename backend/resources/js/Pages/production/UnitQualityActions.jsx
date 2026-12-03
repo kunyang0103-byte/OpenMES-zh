@@ -1,12 +1,16 @@
 import { usePage } from '@inertiajs/react';
 import Action, { choice, field, option, reason } from '../operator/execution/ActionForm';
 import PreassemblyRework from './PreassemblyRework';
+import QualityDispositionActions from './testing/QualityDispositionActions';
 
 export default function UnitQualityActions() {
     const {
         unit,
         plan,
         current,
+        readyOperations = [],
+        operationCycles,
+        selectedOperationStation,
         reworks,
         holds,
         components,
@@ -15,6 +19,7 @@ export default function UnitQualityActions() {
         stock,
         passes,
         canQuality,
+        qualityDispositionOffers = [],
         canOperate,
         auth,
         progress,
@@ -27,6 +32,7 @@ export default function UnitQualityActions() {
     const station = (step) => step?.stations ? stationAssignments[step.number]?.actual : step?.station;
     const permits = (step, critical) =>
         step &&
+        (!selectedOperationStation || Number(selectedOperationStation) === Number(station(step))) &&
         stationPermits.some((p) => Number(p.workstation_id) === Number(station(step)) && (!critical || p.approved_by));
     const steps = plan.steps.filter((step) => !step.actions?.length ||
         routePreparations.filter((task) => task.step.number === step.number).length !== step.actions.length);
@@ -35,21 +41,28 @@ export default function UnitQualityActions() {
     const held = holds.filter((h) => !h.cleared_at && h.kind === 'ipqc');
     const target = steps.find((s) => s.number === open?.target_step);
     const repairChoices = target?.stations && open?.status === 'open' ? stationAssignments[target.number]?.choices ?? [] : [];
-    const canRepair = canOperate && !orderBlocker && (repairChoices.length > 0 || permits(target, target?.critical));
+    const canRepair = canOperate && !orderBlocker && (repairChoices.length > 0 ||
+        permits(target, target?.critical) && (stationAssignments[target.number]?.operable ?? true));
     const isOwner = open?.status === 'claimed' && Number(open.claimed_by) === Number(auth.user.id);
     const eligible = !['shipped', 'scrapped'].includes(unit.serial_status);
     const tests = steps.filter((s) => s.test);
-    const testStations = (unit.completed_at ? tests : current?.test ? [current] : []).filter(
+    const arrived = plan.graph ? steps.filter((s) => readyOperations.includes(s.number) ||
+        passes.some((p) => p.step_no === s.number && p.finished_at && !p.invalidated_at))
+        : steps.filter((s) => !current || s.number <= current.number);
+    const activeTests = plan.graph ? tests.filter((s) => readyOperations.includes(s.number)) : current?.test ? [current] : [];
+    const testStations = (unit.completed_at ? tests : activeTests).filter(
         (s) =>
             !s.test_report &&
             permits(s, true) &&
             (!s.timed ||
                 passes.some(
-                    (p) => p.step_no === s.number && p.cycle === unit.cycle && p.started_at && !p.invalidated_at,
+                    (p) => p.step_no === s.number && p.cycle === (operationCycles?.[s.number] ?? operationCycles?.initial ?? unit.cycle) &&
+                        p.started_at && !p.invalidated_at,
                 )),
     );
-    const inspected = steps.filter((s) => permits(s, true) && (!current || s.number <= current.number));
-    const missing = progress.materials.filter((part) => part.required !== part.installed);
+    const inspected = arrived.filter((s) => permits(s, true));
+    const missing = (plan.graph ? progress.rework_materials ?? [] : progress.materials)
+        .filter((part) => part.required !== part.installed);
     const pendingPreassembly = preassemblyBindings.some((row) => row.rework_id === open?.id && row.detached_at && !row.recovery?.decision);
     const singlePiece = missing.length > 0 && missing.every((part) => part.required - part.installed === 1);
     const fitted = components.filter(
@@ -60,7 +73,7 @@ export default function UnitQualityActions() {
     );
     const form = (title, action, fields, fixed = {}, collapsible = false) => (
         <Action
-            key={action}
+            key={action + (fixed.number ?? '')}
             title={title}
             action={action}
             fields={fields}
@@ -76,6 +89,7 @@ export default function UnitQualityActions() {
     );
     return (
         <div className="grid gap-4 md:grid-cols-2">
+            <QualityDispositionActions offers={qualityDispositionOffers} unit={unit} steps={plan.steps} />
             {open && (
                 <section className="tr-panel">
                     <h3>返工单 #{open.id}</h3>
@@ -120,6 +134,7 @@ export default function UnitQualityActions() {
             {eligible &&
                 canQuality &&
                 !open &&
+                qualityDispositionOffers.length === 0 &&
                 !stock &&
                 !unit.packed_at &&
                 tests.length > 0 &&
@@ -127,7 +142,7 @@ export default function UnitQualityActions() {
                     choice(
                         'number',
                         '返工工序',
-                        toOptions(steps.filter((s) => !current || s.number <= current.number)),
+                        toOptions(arrived),
                     ),
                     choice('test_step', '复测工序', toOptions(tests)),
                     reason,
@@ -164,7 +179,7 @@ export default function UnitQualityActions() {
                                       }),
                                   ]),
                         ],
-                        { station_id: station(target), ...(singlePiece ? { quantity: 1 } : {}) },
+                        { station_id: station(target), ...(plan.graph ? { number: target.number } : {}), ...(singlePiece ? { quantity: 1 } : {}) },
                     )}
                 </div>
             )}
@@ -182,20 +197,21 @@ export default function UnitQualityActions() {
                         ),
                         reason,
                     ],
-                    { station_id: station(target) },
+                    { station_id: station(target), ...(plan.graph ? { number: target.number } : {}) },
                     true,
                 )}
             {eligible &&
                 canQuality &&
                 testStations.length > 0 &&
                 (!open || open.status === 'awaiting_retest') &&
-                form('质量补录测试结果', 'supplement', [
-                    choice(
+                (plan.graph ? testStations : [null]).map((step) => form(
+                    step ? '质量补录测试结果 · ' + step.name : '质量补录测试结果', 'supplement', [
+                    ...(!step ? [choice(
                         'station_id',
                         '测试工位',
                         testStations.map((s) => option(station(s), s.name)),
                         testStations.length === 1 ? station(testStations[0]) : '',
-                    ),
+                    )] : []),
                     field('run_id', '测试运行号'),
                     choice('verdict', '测试判定', [option('pass', '合格'), option('fail', '不合格')]),
                     field('ended_at', '实际测试结束时间', {
@@ -204,7 +220,7 @@ export default function UnitQualityActions() {
                     }),
                     field('original', '原始测试记录', { type: 'file' }),
                     reason,
-                ])}
+                ], step ? { number: step.number, station_id: station(step), traveler_node: 'm-' + step.number } : {}))}
         </div>
     );
 }

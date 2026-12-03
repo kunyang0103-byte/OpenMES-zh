@@ -7,11 +7,16 @@ use App\Models\BatchStep;
 use App\Models\Line;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\StationAssignments;
+use App\Services\Execution\UnitLabelService;
+use App\Services\Execution\WorkOrderPreparation;
 use App\Support\ProductionFlow;
 use App\Support\ProductionRules;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * The workstation an operator is working at, shared by the Queue and
@@ -23,6 +28,8 @@ use Illuminate\Http\Request;
  */
 class OperatorWorkstationSelection
 {
+    private array $graphStations = [];
+
     /**
      * The line an operator screen works on: `?line=` in the address wins and is
      * kept in the session (only a line the user may work on - an operator's
@@ -255,6 +262,9 @@ class OperatorWorkstationSelection
 
     private function hasBatchAt(WorkOrder $wo, Workstation $workstation): bool
     {
+        if (($stations = $this->serializedStations($wo)) !== null) {
+            return in_array($workstation->id, $stations['active'], true);
+        }
         $transfer = ProductionFlow::isTransfer();
 
         foreach ($this->liveBatches($wo) as $batch) {
@@ -282,9 +292,52 @@ class OperatorWorkstationSelection
 
     private function isNotStartedAt(WorkOrder $wo, Workstation $workstation): bool
     {
+        if (($stations = $this->serializedStations($wo)) !== null) {
+            return in_array($workstation->id, $stations['launch'], true);
+        }
+
         return $this->liveBatches($wo)->isEmpty()
             && in_array($wo->status, WorkOrder::ACTIVE_STATUSES, true)
             && $this->routingStartsAt($wo, $workstation);
+    }
+
+    private function serializedStations(WorkOrder $order): ?array
+    {
+        if (! $order->execution_release_id) {
+            return null;
+        }
+        if (array_key_exists($order->id, $this->graphStations)) {
+            return $this->graphStations[$order->id];
+        }
+        $plan = Execution::plan($order->execution_release_id);
+        if (! Execution::hasGraph($plan)) {
+            return $this->graphStations[$order->id] = null;
+        }
+        $active = [];
+        $launch = [];
+        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.work_order_id', $order->id)->whereNotIn('u.status', ['shipped', 'scrapped', 'consumed'])
+            ->get(['c.*']);
+        $releases = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
+            ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
+        $finished = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->get(['card_id', 'step_no'])->groupBy('card_id');
+        $claims = DB::table('execution_station_claims')->whereIn('card_id', $cards->pluck('id'))->whereNull('released_at')
+            ->get(['card_id', 'step_no', 'cycle', 'workstation_id'])->groupBy('card_id');
+        foreach ($cards as $card) {
+            $locked = $releases[$card->release_id];
+            foreach (Execution::readyAfter($locked, $finished->get($card->id, collect())->pluck('step_no')->all()) as $step) {
+                $claim = $claims->get($card->id, collect())->first(fn ($row) => $row->step_no === $step['number']
+                    && $row->cycle === Execution::stepCycle($card, $step['number']));
+                array_push($active, ...($claim ? [(int) $claim->workstation_id] : StationAssignments::stationIds($step)));
+            }
+        }
+        if ($cards->isEmpty() && $this->liveBatches($order)->isEmpty() && in_array($order->status, WorkOrder::ACTIVE_STATUSES, true)) {
+            $preparation = collect(app(WorkOrderPreparation::class)->forTraveler($order->execution_release_id, $plan))->firstWhere('current', true);
+            $launch = StationAssignments::stationIds($preparation['step'] ?? UnitLabelService::labelStep($plan) ?? $plan['steps'][0]);
+        }
+
+        return $this->graphStations[$order->id] = ['active' => array_values(array_unique($active)), 'launch' => $launch];
     }
 
     /**

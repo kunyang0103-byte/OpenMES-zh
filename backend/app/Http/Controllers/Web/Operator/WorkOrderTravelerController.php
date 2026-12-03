@@ -14,14 +14,18 @@ use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\QualityDispositionService;
+use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationCrafts;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitWorklist;
 use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Http\Request;
@@ -46,8 +50,12 @@ class WorkOrderTravelerController extends Controller
             $this->authorize('view', $order);
         }
         abort_unless($order->execution_release_id, 404);
-        $desk = app(\App\Services\Execution\UnitWorklist::class)->forOrder($order, $actor);
-        $selectedStation = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+        $stations = Workstation::where('line_id', $order->line_id)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->get(['id', 'name', 'code', 'is_active'])->keyBy('id');
+        $requestedStation = $request->has('workstation') ? $request->integer('workstation')
+            : app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+        $selectedStation = $isOperatorPage && $stations->get($requestedStation)?->is_active ? $requestedStation : null;
+        $desk = app(UnitWorklist::class)->forOrder($order, $actor, $selectedStation);
         if ($desk['requires_unit_label'] && $selectedStation !== null) {
             $desk['first_stations'] = array_values(array_intersect($desk['first_stations'], [$selectedStation]));
             $desk['preparation_stations'] = array_values(array_intersect($desk['preparation_stations'], [$selectedStation]));
@@ -63,28 +71,38 @@ class WorkOrderTravelerController extends Controller
         $card = $preferredUnit !== null ? $cards->firstWhere('serial_unit_id', $preferredUnit) : $cards->first();
         abort_if($request->filled('unit') && ! $card, 404);
         $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
+        $graph = Execution::hasGraph($plan);
         $routePreparations = $card && $card->release_id !== $order->execution_release_id
             ? app(WorkOrderPreparation::class)->forTraveler($card->release_id, $plan)
             : $desk['preparations'];
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
         $stock = null;
-        $current = $card ? Execution::nextStep($card, $plan) : null;
+        $readySteps = $card ? Execution::readySteps($card, $plan) : [];
+        $current = $readySteps[0] ?? null;
         $progress = ['materials' => [], 'material_shortages' => [], 'blockers' => []];
         $package = null;
         $unitLabel = null;
         $assignments = app(StationAssignments::class);
-        $stations = Workstation::where('line_id', $order->line_id)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-            ->get(['id', 'name', 'code', 'is_active'])->keyBy('id');
         $permits = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())
             ->get(['workstation_id', 'approved_by'])->keyBy('workstation_id');
-        $stationAssignments = collect($plan['steps'])->mapWithKeys(function ($step) use ($card, $assignments, $stations, $permits) {
+        $crafts = StationCrafts::forUser($actor);
+        $stationAssignments = collect($plan['steps'])->mapWithKeys(function ($step) use ($card, $assignments, $stations, $permits, $graph, $selectedStation, $crafts) {
             $ids = StationAssignments::stationIds($step);
             $choices = array_values(array_filter($ids, fn ($id) => $stations->get($id)?->is_active
-                && ($permit = $permits->get($id)) && (! $step['critical'] || $permit->approved_by)));
+                && (! $graph || $selectedStation === null || $selectedStation === $id)
+                && ($permit = $permits->get($id)) && (! $step['critical'] || $permit->approved_by)
+                && StationCrafts::allows($crafts, $step, $id)));
             $actual = $card ? $assignments->actual($card, $step) : null;
 
-            return [$step['number'] => ['actual' => $actual, 'choices' => $choices]];
+            return [$step['number'] => ['actual' => $actual, 'choices' => $choices, 'operable' => $actual !== null
+                && StationCrafts::allows($crafts, $step, $actual)]];
         })->all();
+        $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
+        if ($graph && $card) {
+            $target = $request->query('node', $firstTask['node'] ?? '');
+            $selectedStep = is_string($target) && preg_match('/^m-(\d+)$/D', $target, $match) ? (int) $match[1] : null;
+            $current = $this->currentOperation($readySteps, $stationAssignments, $selectedStation, $selectedStep);
+        }
         $stationReturn = null;
         if ($card) {
             $passes = DB::table('execution_passes as p')->leftJoin('users as a', 'a.id', '=', 'p.started_by')
@@ -142,6 +160,9 @@ class WorkOrderTravelerController extends Controller
                     $stationReturn = ['blocker' => $assignments->returnBlocker($unit, $card, $current, $claim)];
                 }
             }
+            if ($graph && ($repair = $reworks->firstWhere('closed_at', null))) {
+                $progress['rework_materials'] = app(UnitProductionService::class)->materialProgress($unit, $plan, $repair->target_step);
+            }
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
             $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
                 ->leftJoin('batch_steps as bs', 'bs.id', '=', 'serial_unit_components.batch_step_id')
@@ -175,7 +196,6 @@ class WorkOrderTravelerController extends Controller
         $actualStation = $card && $current ? app(StationAssignments::class)->actual($card, $current) : null;
         $handoffStation = $isOperatorPage ? $handoff->station($actor, $request->integer('workstation') ?: $selectedStation ?: $actualStation ?: 0) : null;
 
-        $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
         $destinations = $card && $package['state'] === 'sealed' && ! $stock
             ? ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->with('warehouse')->get()
                 ->filter(fn ($location) => $location->warehouse?->is_active && $location->warehouse->acceptsProducts()) : collect();
@@ -188,6 +208,7 @@ class WorkOrderTravelerController extends Controller
             'destination' => $destinations->count() === 1 ? $destinations->first()->code : null,
             'desk' => $desk, 'firstTask' => $firstTask,
             'canQuality' => ! $borrowed && Execution::can($actor, Execution::QUALITY),
+            'qualityDispositionOffers' => ! $borrowed && $card && $graph ? QualityDispositionService::offers($card, $plan, $actor) : [],
             'canReceive' => ! $borrowed && Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
             'shipment' => $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
                 ->where('d.card_id', $card->id)->first(['s.shipment_no', 's.erp_reference', 's.status']) : null,
@@ -203,8 +224,13 @@ class WorkOrderTravelerController extends Controller
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
+            'readyOperations' => array_column($readySteps, 'number'),
+            'operationCycles' => $card && $graph ? Execution::operationCycles($card) : [],
+            'selectedOperationStation' => $graph ? $selectedStation : null,
+            'inspectionOperation' => $graph ? (RouteRequirements::inspectionStep($plan)['number'] ?? null) : null,
             'routePreparations' => $routePreparations,
-            'testReports' => ! $borrowed && $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
+            'testReports' => ! $borrowed && $card && $current && (! $graph || $selectedStation === null || $selectedStation === $actualStation)
+                ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
             'substitutes' => $card && $current && Execution::can($actor, Execution::OPERATE)
                 ? app(SubstituteApprovals::class)->list($order, $card->release_id)->where('step_no', $current['number'])->values() : [],
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
@@ -218,6 +244,22 @@ class WorkOrderTravelerController extends Controller
             'canTestEvidence' => Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL),
             'stationPermits' => $permits->values(),
         ]);
+    }
+
+    private function currentOperation(array $ready, array $assignments, ?int $station, ?int $selected): ?array
+    {
+        $steps = collect($ready);
+        if ($selected !== null && ($step = $steps->firstWhere('number', $selected))) {
+            return $step;
+        }
+
+        return $steps->first(function ($step) use ($assignments, $station) {
+            $assignment = $assignments[$step['number']];
+
+            return $station === null || ($assignment['actual'] !== null
+                ? $assignment['actual'] === $station
+                : in_array($station, $assignment['choices'], true));
+        });
     }
 
     public function reference(Request $request, WorkOrder $workOrder)

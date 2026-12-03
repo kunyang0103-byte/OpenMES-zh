@@ -10,12 +10,14 @@ use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TraceabilityService;
 use App\Support\UnitSerialisation;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 /**
@@ -225,6 +227,10 @@ class TraceabilityController extends Controller
         $history = $u->history->sortBy('processed_at')->values();
         $first = $history->first()?->processed_at;
         $last = $u->shipped_at ?? $history->last()?->processed_at;
+        $release = DB::table('execution_cards')->where('serial_unit_id', $u->id)->value('release_id');
+        $plan = $release ? Execution::plan($release) : [];
+        $graph = Execution::hasGraph($plan);
+        $operationNames = $graph ? array_column($plan['steps'], 'name', 'number') : [];
 
         return [
             'lead_time_seconds' => $first && $last && ! Carbon::parse($last)->lt(Carbon::parse($first)) ? (int) Carbon::parse($first)->diffInSeconds(Carbon::parse($last)) : null,
@@ -238,10 +244,12 @@ class TraceabilityController extends Controller
             'pallet_no' => $u->pallet?->pallet_no,
             'packed_at' => $u->packed_at?->format('Y-m-d H:i'),
             'shipped_at' => $u->shipped_at?->format('Y-m-d H:i'),
+            'traveler' => $graph && $u->workOrder ? route('admin.work-orders.traveler', ['workOrder' => $u->workOrder->id,
+                'unit' => $u->id, 'tab' => '生产记录'], absolute: false) : null,
             'history' => $history->map(fn ($h, $i) => [
                 'workstation' => $h->workstation?->name,
                 'line' => $h->workstation?->line?->name,
-                'step' => $h->batchStep?->name,
+                'step' => $h->batchStep?->name ?? (is_numeric($h->parameters['step'] ?? null) ? ($operationNames[(int) $h->parameters['step']] ?? null) : null),
                 'operator' => $h->operator?->name,
                 'processed_at' => $h->processed_at ? Carbon::parse($h->processed_at)->format('Y-m-d H:i:s') : null,
                 'since_previous_seconds' => $i > 0 && $h->processed_at && $history[$i - 1]->processed_at

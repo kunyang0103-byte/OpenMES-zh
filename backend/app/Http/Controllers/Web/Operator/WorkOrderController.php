@@ -160,10 +160,13 @@ class WorkOrderController extends Controller
         $canOperateSerial = \App\Services\Execution\Execution::can($actor, \App\Services\Execution\Execution::OPERATE);
         $canReadProductionTime = $canOperateSerial || \App\Services\Execution\Execution::can($actor, \App\Services\Execution\Execution::SUPERVISE);
         $dispatchQueue = null;
-        if ($canOperateSerial && $activeWorkOrders->contains(fn (WorkOrder $order) => $order->execution_release_id)) {
+        $canReadSerialQueue = $canOperateSerial || collect([
+            \App\Services\Execution\Execution::DEVICE, \App\Services\Execution\Execution::QUALITY, \App\Services\Execution\Execution::FINAL,
+        ])->contains(fn ($permission) => \App\Services\Execution\Execution::can($actor, $permission));
+        if ($canReadSerialQueue && $activeWorkOrders->contains(fn (WorkOrder $order) => $order->execution_release_id)) {
             $ranked = WorkOrder::whereIn('id', $activeWorkOrders->modelKeys())->whereNotNull('execution_release_id')
                 ->where('tenant_id', $actor->tenant_id)->forUser($actor)->byPriority()->get();
-            $dispatchQueue = app(\App\Services\Execution\ProductionDispatchQueue::class)->forOrders($ranked, $actor);
+            $dispatchQueue = app(\App\Services\Execution\ProductionDispatchQueue::class)->forOrders($ranked, $actor, $selectedWorkstation?->id);
         }
 
         return Inertia::render('operator/Queue', compact(
@@ -445,7 +448,7 @@ class WorkOrderController extends Controller
         if ($workOrder->execution_release_id) {
             $this->authorize('view',$workOrder);
             return response()->json(['work_order'=>$workOrder->only('id','order_no','status','planned_qty','produced_qty','execution_release_id'),
-                'serial_work'=>app(\App\Services\Execution\UnitWorklist::class)->forOrder($workOrder,$request->user()), 'steps'=>[]]);
+                'serial_work'=>app(\App\Services\Execution\UnitWorklist::class)->forOrder($workOrder,$request->user(), $selection->storedWorkstationId($request)), 'steps'=>[]]);
         }
         $workOrder->load([
             'productType',

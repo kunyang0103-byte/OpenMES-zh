@@ -1,4 +1,4 @@
-import { useForm } from '@inertiajs/react';
+import { useForm, usePage } from '@inertiajs/react';
 import { useState } from 'react';
 
 const states = {
@@ -9,6 +9,7 @@ const states = {
 };
 
 export default function ProductionTimeControls({ unit, step, node, stationId, timing, enabled }) {
+    const { plan, operationCycles, selectedOperationStation } = usePage().props;
     const serial = unit?.serial_no || unit?.psn;
     const current = timing?.step === step.number ? timing : null;
     const [scanOpen, setScanOpen] = useState(false);
@@ -31,6 +32,9 @@ export default function ProductionTimeControls({ unit, step, node, stationId, ti
             time_mode: mode,
             return_traveler: 1,
             traveler_node: node,
+            traveler_workstation: selectedOperationStation,
+            ...(plan.graph ? { operation_release: unit.release_id,
+                operation_cycle: operationCycles?.[step.number] ?? operationCycles?.initial ?? unit.cycle } : {}),
         }));
         start.post('/operator/execution/start', {
             preserveScroll: true,
