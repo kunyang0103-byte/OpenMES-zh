@@ -131,8 +131,14 @@ class StationActionSequence
             $dates->push(self::timedActionAt($record, self::pass($card, $step)->value('started_at')));
         }
         if ($kinds->contains('material_bind')) {
-            $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
-            $dates->push($unit->components()->where('batch_step_id', $batchStep)->whereNull('unbound_at')->max('bound_at'));
+            $components = $unit->components()->installed();
+            if (Execution::hasGraph($plan)) {
+                // A compatible engineering change preserves the installed part's original batch step.
+                $components->whereIn('batch_step_id', DB::table('batch_steps')->where('step_number', $step['number'])->select('id'));
+            } else {
+                $components->where('batch_step_id', $unit->batch->steps()->where('step_number', $step['number'])->value('id'));
+            }
+            $dates->push($components->max('bound_at'));
             if (! empty($record['stock_feeders'])) {
                 $dates->push(DB::table(PreassemblyInventory::BINDINGS)->where('card_id', $card->id)->where('step_no', $step['number'])->max('bound_at'));
             }

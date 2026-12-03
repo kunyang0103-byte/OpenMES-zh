@@ -171,6 +171,7 @@ class RouteGraph
         $route['steps'] = array_values($active);
         $route['graph'] = [
             'version' => $graph['version'], 'edges' => $edges, 'selection' => $selection,
+            'conditions' => array_values(array_intersect_key($conditions, $active)),
             'positions' => array_intersect_key($graph['positions'], $active),
         ];
 
