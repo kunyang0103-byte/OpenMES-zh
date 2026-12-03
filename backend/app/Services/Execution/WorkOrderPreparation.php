@@ -13,11 +13,11 @@ class WorkOrderPreparation
 {
     public const KIND = 'order_preparation';
 
-    public function complete(WorkOrder $order, int $releaseId, string $action, int $station, User $actor): void
+    public function complete(WorkOrder $order, int $releaseId, string $action, int $station, User $actor, bool $shiftSupport = false): void
     {
         Execution::authorize($actor, Execution::OPERATE);
-        DB::transaction(function () use ($order, $releaseId, $action, $station, $actor) {
-            $order = Execution::order($order->id, $actor);
+        DB::transaction(function () use ($order, $releaseId, $action, $station, $actor, $shiftSupport) {
+            $order = Execution::order($order->id, $actor, shiftSupport: $shiftSupport);
             Execution::require($order->execution_release_id === $releaseId, '工单锁定版本已更新，请重新打开流转卡。');
             $plan = Execution::plan($releaseId);
             $actions = $this->actions($plan);
@@ -27,7 +27,7 @@ class WorkOrderPreparation
             Execution::require(Workstation::active()->where('line_id', $order->line_id)
                 ->whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id)->where('is_active', true))
                 ->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
-            app(StationAssignments::class)->qualify($order, $step, $station, $actor);
+            app(StationAssignments::class)->qualify($order, $step, $station, $actor, shiftSupport: $shiftSupport);
             $records = $this->records($releaseId);
             if ($prior = $records->get($action)) {
                 Execution::require((int) $prior->performed_by === $actor->id && (int) $prior->workstation_id === $station,

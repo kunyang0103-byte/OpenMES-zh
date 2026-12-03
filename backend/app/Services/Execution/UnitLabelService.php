@@ -93,7 +93,7 @@ class UnitLabelService
     }
 
     // The web mutation holds the order and serial locks before these operations.
-    public function confirm(SerialUnit $unit, int $station, string $scanned, User $actor): void
+    public function confirm(SerialUnit $unit, int $station, string $scanned, User $actor, bool $shiftSupport = false): void
     {
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
@@ -101,7 +101,7 @@ class UnitLabelService
         $label = $this->label($unit, $card);
         $step = self::labelStep($plan);
         Execution::require($step && (int) $label->workstation_id === $station, '请在登记本台 SN 的贴标工位回扫。');
-        $this->qualifyLabelStation($unit->workOrder, $step, $station, $actor);
+        $this->qualifyLabelStation($unit->workOrder, $step, $station, $actor, $shiftSupport);
         Execution::require($this->serials->normalize($scanned) === $label->serial_no, '实物回扫的 SN 与本台标签不一致。');
         if ($label->confirmed_at !== null) {
             return;
@@ -110,7 +110,7 @@ class UnitLabelService
         Execution::require(Execution::readyStep($card, $plan, $step['number']) !== null, '本台当前不在锁定路线的贴标工序。');
         app(WorkOrderPreparation::class)->assertComplete($card->release_id, $plan);
         app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
-        app(StationAssignments::class)->claim($unit, $card, $step, $station, $actor);
+        app(StationAssignments::class)->claim($unit, $card, $step, $station, $actor, $shiftSupport);
         DB::table('execution_unit_labels')->where('card_id', $card->id)->update(['confirmed_at' => now(), 'confirmed_by' => $actor->id]);
         Execution::event($unit, $actor, 'unit_label_confirmed', [
             'sn' => $label->serial_no, 'step' => $step['number'], 'action_id' => self::action($step)['id'],
@@ -161,14 +161,14 @@ class UnitLabelService
     }
 
     /** Guard the existing serial-label download endpoints for labels prepared in execution. */
-    public function authorizePrint(SerialUnit $unit, User $actor, ?int $receipt, ?int $selectedStation): bool
+    public function authorizePrint(SerialUnit $unit, User $actor, ?int $receipt, ?int $selectedStation, bool $shiftSupport = false): bool
     {
         $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
         if (! $card || ! ($label = $this->record($card))) {
             return false;
         }
         abort_unless($unit->tenant_id === $actor->tenant_id, 404);
-        Execution::order($unit->work_order_id, $actor, false);
+        Execution::order($unit->work_order_id, $actor, false, $shiftSupport);
         $this->label($unit, $card);
         abort_if(in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), 403);
         if ($receipt !== null) {
@@ -190,14 +190,14 @@ class UnitLabelService
         $plan = Execution::plan($card->release_id);
         $step = self::labelStep($plan);
         abort_unless($step, 403);
-        $this->qualifyLabelStation($unit->workOrder, $step, (int) $label->workstation_id, $actor);
+        $this->qualifyLabelStation($unit->workOrder, $step, (int) $label->workstation_id, $actor, $shiftSupport);
 
         return true;
     }
 
-    public function qualifyLabelStation(WorkOrder $order, array $step, int $station, User $actor): void
+    public function qualifyLabelStation(WorkOrder $order, array $step, int $station, User $actor, bool $shiftSupport = false): void
     {
-        $this->authorizeAtStation($order, $step, $station, $actor, true);
+        $this->authorizeAtStation($order, $step, $station, $actor, true, $shiftSupport);
     }
 
     public function forTraveler(SerialUnit $unit, object $card, array $plan, ?array $current, User $actor, ?int $selected): ?array
@@ -239,12 +239,12 @@ class UnitLabelService
         ];
     }
 
-    private function authorizeAtStation(WorkOrder $order, array $step, int $station, User $actor, bool $qualified): void
+    private function authorizeAtStation(WorkOrder $order, array $step, int $station, User $actor, bool $qualified, bool $shiftSupport = false): void
     {
         Execution::require(in_array($station, StationAssignments::stationIds($step), true)
             && Workstation::whereKey($station)->where('line_id', $order->line_id)->where('is_active', true)->exists(), '工位与本台锁定的工艺不符。');
         if ($qualified) {
-            app(StationAssignments::class)->qualify($order, $step, $station, $actor);
+            app(StationAssignments::class)->qualify($order, $step, $station, $actor, shiftSupport: $shiftSupport);
         }
     }
 

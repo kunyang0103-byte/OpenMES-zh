@@ -2,6 +2,8 @@
 
 namespace App\Services\Execution;
 
+use App\Models\MaterialLot;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\Workstation;
@@ -26,30 +28,44 @@ class StationTerminalExecution
         private UnitQualityService $quality,
     ) {}
 
-    public function scan(Workstation $station, User $actor, array $data): array
+    public function codeMayBeWork(string $code, User $actor): bool
+    {
+        $normalized = app(UnitSerialisation::class)->normalize($code);
+        if (! $normalized) {
+            return false;
+        }
+
+        return Execution::lookup($normalized, $actor) !== null
+            || PreassemblyInventory::isStockCode($normalized)
+            || MaterialLot::where('tenant_id', $actor->tenant_id)
+                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $normalized))])->exists()
+            || ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('code', $normalized)->exists();
+    }
+
+    public function scan(Workstation $station, User $actor, array $data, string $session): array
     {
         $scan = $data['code'];
         $found = Execution::lookup($scan, $actor);
         if (! $found || ! $found->workOrder?->execution_release_id) {
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), '未找到匹配的设备。请扫描本工位实物编号。');
             $unit = $this->lockUnit($data['unit'], $station, $actor);
-            $job = $this->requireStep($unit, $station, $actor, $data);
+            $job = $this->requireStep($unit, $station, $actor, $data, $session);
             Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true),
                 '未找到匹配的设备，当前也没有等待批次或库位扫描的作业。');
             if ($job['next']['kind'] === 'store') {
                 return $this->store($unit, $job, $station, $actor, $scan);
             }
 
-            return $this->material($unit, $job, $station, $actor, $scan, 1);
+            return $this->material($unit, $job, $station, $actor, $scan, 1, $session);
         }
-        $desk = $this->work->desk($station, $actor);
+        $desk = $this->work->desk($station, $actor, session: $session);
         if (($desk['job']['mine'] ?? false) && $desk['job']['unit'] !== $found->id) {
             Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $found->material_id !== null,
                 '当前工位人员已有在制设备，请扫描当前设备实物编号。');
             $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
-            $job = $this->requireStep($target, $station, $actor, $desk['job']);
+            $job = $this->requireStep($target, $station, $actor, $desk['job'], $session);
 
-            return $this->material($target, $job, $station, $actor, $scan, 1);
+            return $this->material($target, $job, $station, $actor, $scan, 1, $session);
         }
         $unit = $this->lockUnit($found->id, $station, $actor);
         $physical = app(UnitSerialisation::class)->normalize($scan);
@@ -60,58 +76,60 @@ class StationTerminalExecution
         if ($previousScan && Carbon::parse($previousScan)->addMilliseconds(self::SCAN_REPEAT_MS)->gt(now())) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit);
         }
-        $current = $this->work->forUnit($unit, $station, $actor);
+        $current = $this->work->forUnit($unit, $station, $actor, session: $session);
         Execution::require($current !== null, '该设备当前没有可在本工位办理的作业。');
         if (isset($current['choices'])) {
             $selection = collect($current['choices'])->first(fn (array $choice) => (int) ($data['selected_step'] ?? 0) === $choice['step']
-                && (int) ($data['selected_cycle'] ?? 0) === $choice['cycle']);
+                && (int) ($data['selected_cycle'] ?? 0) === $choice['cycle']
+                && (int) ($data['selected_release'] ?? 0) === $current['release']);
             if (! $selection) {
                 return $this->result('choose', '此设备在本工位有多个可执行工序，请选择本次要办理的工序。', $unit)
-                    + ['choices' => $current['choices']];
+                    + ['choices' => $current['choices'], 'release' => $current['release']];
             }
-            $current = $this->work->forUnit($unit, $station, $actor, $selection['step']);
+            $current = $this->work->forUnit($unit, $station, $actor, $selection['step'], $session);
         }
         Execution::require($current['waiting'] === null, $current['waiting'] ?? '');
         $step = Execution::step(Execution::plan($card->release_id), $current['step']);
         if ($current['mode'] === 'fqc') {
-            $this->saveState($station, $card, $step, ['presented_by' => $actor->id]);
+            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
             return $this->result('quality', '设备已核对，请逐项确认成品检验。', $unit);
         }
         if ($current['mode'] === 'confirm_label') {
-            $this->labels->confirm($unit, $station->id, $scan, $actor);
+            $this->labels->confirm($unit, $station->id, $scan, $actor, shiftSupport: true);
         }
         if (! $current['mine']) {
-            if (($current['next']['kind'] ?? null) === 'sign') {
-                $this->saveState($station, $card, $step, ['presented_by' => $actor->id]);
+            if (in_array($current['next']['kind'] ?? null, ['sign', 'ipqc'], true)
+                || ($current['next']['test']['can_review'] ?? false)) {
+                $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
                 return $this->result('signer', '设备已核对，请核对并签认当前责任项。', $unit);
             }
-            $this->production->startTerminal($unit, $step['number'], $station->id, $actor);
-            $this->saveState($station, $card, $step, ['finish_requested_by' => null, 'presented_by' => $actor->id]);
+            $this->production->startTerminal($unit, $step['number'], $station->id, $actor, shiftSupport: true);
+            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
             return $this->result('started', $current['mode'] === 'confirm_label' ? '实物 SN 已确认，工序已开工。' : '已登记本台工序开工。', $unit);
         }
 
-        $this->saveState($station, $card, $step, ['finish_requested_by' => $actor->id, 'presented_by' => $actor->id]);
+        $this->saveState($station, $card, $step, ['finish_requested_by' => $actor->id, 'finish_session' => $session,
+            'presented_by' => $actor->id, 'presented_session' => $session]);
 
-        return $this->completeIfReady($unit, $station, $actor, $step['number'])
+        return $this->completeIfReady($unit, $station, $actor, $step['number'], $session)
             ?? $this->result('pending', '已登记完工回扫。请完成下方作业要求。', $unit);
     }
 
-    public function action(Workstation $station, User $actor, Request $request, array $data): array
+    public function action(Workstation $station, User $actor, Request $request, array $data, string $session): array
     {
         if (in_array($data['kind'], ['preparation', 'issue_label', 'launch_process'], true)) {
             return $this->orderAction($station, $actor, $data);
         }
         $unit = $this->lockUnit($data['unit'], $station, $actor);
-        $job = $this->requireStep($unit, $station, $actor, $data);
+        $job = $this->requireStep($unit, $station, $actor, $data, $session);
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
         if (in_array($data['kind'], ['fqc_prepare', 'fqc'], true)) {
             Execution::require($job['mode'] === 'fqc', '该设备当前不能在本工位签放行。');
-            Execution::require(StationTerminalWork::stepState($station, $card, $step)->value('presented_by') === $actor->id,
-                '请先扫描本台实物编号，核对成品检验对象。');
+            Execution::require($job['presented'], '请先扫描本台实物编号，核对成品检验对象。');
             $signature = $this->quality->finishSignature($request, 'fqc', $unit,
                 ['checks' => $data['checks'], 'station_id' => $station->id], $actor, $data['kind'] === 'fqc_prepare');
 
@@ -131,11 +149,11 @@ class StationTerminalExecution
         }
         switch ($data['kind']) {
             case 'material':
-                return $this->material($unit, $job, $station, $actor, $data['code'], (float) $data['quantity']);
+                return $this->material($unit, $job, $station, $actor, $data['code'], (float) $data['quantity'], $session);
             case 'store':
                 return $this->store($unit, $job, $station, $actor, $data['code']);
             case 'manual':
-                $this->production->recordStationActions($unit, $job['step'], $station->id, $data['checks'], $data['records'] ?? [], $actor);
+                $this->production->recordStationActions($unit, $job['step'], $station->id, $data['checks'], $data['records'] ?? [], $actor, shiftSupport: true);
                 break;
             case 'legacy_manual':
                 $this->legacyManual($data, $job, $station, $card, $step);
@@ -144,19 +162,21 @@ class StationTerminalExecution
                 $this->legacyFeeders($data, $job, $station, $card, $step);
                 break;
             case 'stock_feeders':
-                $this->production->installPreassembly($unit, $job['step'], $station->id, $data['stock_feeders'], $actor);
+                $this->production->installPreassembly($unit, $job['step'], $station->id, $data['stock_feeders'], $actor, shiftSupport: true);
                 break;
             case 'timed':
-                $this->production->start($unit, $job['step'], $station->id, $actor, 'scan');
+                $this->production->start($unit, $job['step'], $station->id, $actor, 'scan', shiftSupport: true);
                 break;
             case 'sign':
                 Execution::require($job['presented'], '请先在本工位回扫对应的设备。');
-                app(RouteRequirements::class)->record($unit, $job['step'], 'signer', $next['key'], $station->id, null, null, $actor);
+                app(RouteRequirements::class)->record($unit, $job['step'], 'signer', $next['key'], $station->id, null, null, $actor, shiftSupport: true);
                 break;
             case 'ipqc':
+                Execution::require($job['presented'], '请先扫描本台实物编号，核对巡检对象。');
                 $this->quality->ipqc($unit, $job['step'], $data['passed'], false, $data['reason'], $actor, $station->id);
                 break;
             case 'test_open':
+                Execution::require($next['test']['can_test'] ?? false, '当前人员没有本工位测试报告权限。');
                 $this->tests->open($unit->serial_no ?? '', $unit->id, $job['step'], $station->id, $actor);
                 break;
             case 'test_start':
@@ -168,6 +188,7 @@ class StationTerminalExecution
                 $this->tests->matchRun($next['test']['task'], $data['run_key'], $actor);
                 break;
             case 'test_review':
+                Execution::require($job['presented'] && ($next['test']['can_review'] ?? false), '请由具备本工位权限的质量人员回扫设备后复核。');
                 $report = collect($next['test']['reports'] ?? [])->firstWhere('id', $data['report']);
                 Execution::require($report && $report->status === 'review' && $report->task_id === $next['test']['task'],
                     '报告与当前设备或测试任务不符。');
@@ -178,7 +199,7 @@ class StationTerminalExecution
                 break;
         }
 
-        return $this->completeIfReady($unit, $station, $actor, $job['step'])
+        return $this->completeIfReady($unit, $station, $actor, $job['step'], $session)
             ?? $this->result('recorded', '作业记录已保存。', $unit);
     }
 
@@ -187,34 +208,36 @@ class StationTerminalExecution
         $order = $this->work->orders($station, $actor)->whereKey($data['order_id'])->lockForUpdate()->firstOrFail();
         $desk = $this->work->desk($station, $actor);
         $job = $desk['job'];
-        Execution::require($job && $job['order_id'] === $order->id && $job['mode'] === $data['kind'] && ! $job['waiting'],
+        Execution::require($job && $job['order_id'] === $order->id && $job['mode'] === $data['kind'] && ! $job['waiting']
+            && $job['release'] === (int) $data['release'],
             '当前工位应执行的作业已变化，请按最新提示操作。');
         if ($job['mode'] === 'preparation') {
             $plan = Execution::plan($order->execution_release_id);
             $preparation = collect(app(WorkOrderPreparation::class)->forTraveler($order->execution_release_id, $plan))->firstWhere('current', true);
-            app(WorkOrderPreparation::class)->complete($order, $order->execution_release_id, $preparation['id'], $station->id, $actor);
+            Execution::require($preparation && $preparation['id'] === $data['preparation'], '工单准备动作已变化，请刷新工位。');
+            app(WorkOrderPreparation::class)->complete($order, $order->execution_release_id, $preparation['id'], $station->id, $actor, shiftSupport: true);
 
             return $this->result('recorded', '工单准备已确认。');
         }
         $issue = $job['mode'] === 'issue_label';
         $unit = $this->production->launch($order, $issue ? '' : ($data['code'] ?? ''), $actor, $station->id,
-            $issue ? ($data['code'] ?? null) : null, $issue ? $data['operation'] : null);
+            $issue ? ($data['code'] ?? null) : null, $issue ? $data['operation'] : null, shiftSupport: true);
 
         return $this->result('issued', $issue ? 'SN 已登记。打印并粘贴标签后回扫实物。' : '过程码已登记。扫码开始本工序。', $unit);
     }
 
-    private function material(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity): array
+    private function material(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity, string $session): array
     {
         Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
         try {
             $this->trace->bindComponent($unit, $code, $actor, [
                 'workstation_id' => $station->id, 'step_number' => $job['step'], 'quantity' => $quantity,
-            ]);
+            ], shiftSupport: true);
         } catch (BindingException $exception) {
             Execution::require(false, $exception->getMessage());
         }
 
-        return $this->completeIfReady($unit, $station, $actor, $job['step'])
+        return $this->completeIfReady($unit, $station, $actor, $job['step'], $session)
             ?? $this->result('material_saved', '物料已绑定到当前设备和工序。', $unit);
     }
 
@@ -228,17 +251,17 @@ class StationTerminalExecution
         return $this->result('completed', '包装完工并已登记成品入库。', $unit);
     }
 
-    private function completeIfReady(SerialUnit $unit, Workstation $station, User $actor, int $number): ?array
+    private function completeIfReady(SerialUnit $unit, Workstation $station, User $actor, int $number, string $session): ?array
     {
-        $job = $this->work->forUnit($unit->fresh(), $station, $actor, $number);
+        $job = $this->work->forUnit($unit->fresh(), $station, $actor, $number, $session);
         if (! ($job['finish_requested'] ?? false) || ($job['next']['kind'] ?? null) !== 'finish') {
             return null;
         }
         $inputs = $job['inputs'];
         $this->production->finish($unit, $number, $station->id, $inputs['checks'] ?? [], $actor,
-            $inputs['feeders'] ?? [], $inputs['records'] ?? []);
+            $inputs['feeders'] ?? [], $inputs['records'] ?? [], shiftSupport: true);
         StationTerminalWork::stepState($station, Execution::card($unit), ['number' => $number])
-            ->update(['finish_requested_by' => null]);
+            ->update(['finish_requested_by' => null, 'finish_session' => null]);
 
         return $this->result('completed', '本台工序已完工。', $unit);
     }
@@ -285,10 +308,11 @@ class StationTerminalExecution
         ]], ['workstation_id', 'card_id', 'step_no', 'cycle'], ['scanned_at', ...array_keys($values)]);
     }
 
-    private function requireStep(SerialUnit $unit, Workstation $station, User $actor, array $data): array
+    private function requireStep(SerialUnit $unit, Workstation $station, User $actor, array $data, string $session): array
     {
-        $job = $this->work->forUnit($unit, $station, $actor, (int) $data['step']);
-        Execution::require($job && $job['step'] === (int) $data['step'] && $job['cycle'] === (int) $data['cycle'],
+        $job = $this->work->forUnit($unit, $station, $actor, (int) $data['step'], $session);
+        Execution::require($job && $job['step'] === (int) $data['step'] && $job['cycle'] === (int) $data['cycle']
+            && $job['release'] === (int) $data['release'],
             '当前设备或工序批次已变化，请重新扫描本台实物。');
 
         return $job;
@@ -299,7 +323,7 @@ class StationTerminalExecution
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
             ->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))->find($id);
         Execution::require($unit !== null, '扫描的设备不属于本工位可执行的工单。');
-        Execution::order($unit->work_order_id, $actor);
+        Execution::order($unit->work_order_id, $actor, shiftSupport: true);
 
         return SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id);
     }

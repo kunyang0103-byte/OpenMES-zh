@@ -31,7 +31,7 @@ class UnitProductionService
         if ($requiresLabel) {
             Execution::require($station && $requestKey && $psn === '', '请在锁定路线的贴标工序登记最终 SN。');
             $requestKey = strtolower($requestKey);
-            $labels->qualifyLabelStation($order, $first, $station, $actor);
+            $labels->qualifyLabelStation($order, $first, $station, $actor, $shiftSupport);
             if ($prior = $labels->existingPreparation($order, $requestKey, $sn, $station, $actor)) {
                 return $prior;
             }
