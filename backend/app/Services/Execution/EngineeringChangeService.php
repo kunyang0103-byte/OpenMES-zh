@@ -276,8 +276,9 @@ class EngineeringChangeService
         $bindings = DB::table('serial_unit_components as c')->leftJoin('batch_steps as s', 's.id', '=', 'c.batch_step_id')
             ->whereIn('serial_unit_id', $cards->pluck('serial_unit_id'))->selectRaw('serial_unit_id, max(coalesce(s.step_number, 2147483647)) as last_step')
             ->groupBy('serial_unit_id')->pluck('last_step', 'serial_unit_id');
+        $labels = DB::table('execution_unit_labels')->whereIn('card_id', $cards->pluck('id'))->pluck('card_id')->flip();
 
-        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings) {
+        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels) {
             $prior = $plans[$card->release_id];
             $boundary = $this->boundary($prior, $target);
             $stages = array_column(Execution::readySteps($card, $prior), 'number');
@@ -290,7 +291,7 @@ class EngineeringChangeService
             $signed = $card->fqc_at || ($boundary !== null && max($facts['execution_ipqc'][$card->id] ?? 0,
                 $facts['execution_tests'][$card->id] ?? 0, $facts->get('execution_test_tasks')?->get($card->id) ?? 0) >= $threshold);
             $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card);
-            $affected = $boundary !== null && ($last >= $threshold || $restricted || $signed);
+            $affected = $boundary !== null && ($last >= $threshold || ($graph && $labels->has($card->id)) || $restricted || $signed);
             $canMigrate = ! $disposed && ! $restricted && ! $signed && ! $affected;
 
             return ['card' => $card->id, 'unit' => $card->serial_unit_id, 'serial' => $card->serial_no ?? $card->psn,
@@ -320,7 +321,11 @@ class EngineeringChangeService
             ->map(fn ($step) => [$step['number'], $step['test'], $step['ipqc_every'], $step['station'], $step['checks'],
                 $step['test'] && $step['timed'], $step['test_report'] ?? null, $step['traveler']['pack_to_stock'] ?? false]);
 
-        return [$checks->values()->all(), $plan['fqc'], $plan['inspection_profile'] ?? null];
+        $graph = Execution::hasGraph($plan)
+            ? array_map(fn (array $step) => [$step['id'], $step['depends_on'], $step['quality_disposition'] ?? null], $plan['steps'])
+            : null;
+
+        return [$checks->values()->all(), $plan['fqc'], $plan['inspection_profile'] ?? null, $graph];
     }
 
     private function impactToken(array $impact): string
