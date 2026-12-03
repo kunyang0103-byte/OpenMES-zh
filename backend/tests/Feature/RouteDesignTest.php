@@ -15,6 +15,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\RouteDesignService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -87,12 +88,7 @@ class RouteDesignTest extends TestCase
         $this->asActor($role['quality'])->postJson($root.'rework', ['serial' => $unit->serial_no, 'number' => 20,
             'test_step' => 20, 'reason' => '绕过锁定处置'])->assertUnprocessable();
         $this->postJson($url, $action)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
-        $challenge = $this->postJson($url.'/signature', $action)->assertOk()->json('challenge');
-        $this->withCookie(config('session.cookie'), session()->getId());
-        $signed = [...$action, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD];
-        $this->postJson($url, [...$signed, 'reason' => '不同的签字理由'])->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
-        $this->post($url, $signed)->assertRedirect()->assertSessionHasNoErrors();
-        unset($this->defaultCookies[config('session.cookie')]);
+        $this->signConfiguredRetest($action, verifyChangedReason: true);
         $rework = DB::table('execution_reworks')->sole();
         $this->assertSame($target, (int) $rework->target_step);
         $this->assertSame($target === 80 ? 'open' : 'awaiting_retest', $rework->status);
@@ -126,6 +122,41 @@ class RouteDesignTest extends TestCase
         $this->assertNull(Execution::nextStep(Execution::card($unit), $plan));
     }
 
+    public function test_parallel_failure_remains_disposable_after_ancestor_rework_changes_its_cycle(): void
+    {
+        [$unit, $plan] = $this->launchConfiguredInspection('rework_retest', parallel: true);
+        $role = $this->fixture['users'];
+        $station = $this->fixture['stations'][1]->id;
+        $root = '/operator/execution/';
+        $task = ['sn' => $unit->serial_no, 'unit_id' => $unit->id, 'station_id' => $station];
+        $primary = $this->openConfiguredTest([...$task, 'number' => 20]);
+        $parallel = $this->openConfiguredTest([...$task, 'number' => 21]);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($primary, 'PRIMARY-NG', 'fail', 0.4))->assertCreated();
+        $this->asActor($role['tester'])->postJson('/api/v1/test-reports', $this->configuredTestReport($parallel, 'PARALLEL-NG', 'fail', 0.5))->assertCreated();
+        $reports = DB::table('execution_test_reports')->pluck('id', 'run_key');
+        $action = ['serial' => $unit->serial_no, 'reason' => '核对独立工位的实测失败'];
+        $this->signConfiguredRetest([...$action, 'number' => 20, 'report_id' => $reports['PRIMARY-NG']]);
+
+        $card = Execution::card($unit);
+        $this->assertSame(2, Execution::stepCycle($card, 21));
+        $offers = QualityDispositionService::offers($card, $plan, $role['quality']);
+        $this->assertSame([$reports['PARALLEL-NG']], array_column($offers, 'report_id'));
+        $this->assertFalse($offers[0]['can_sign']);
+
+        $this->asActor($role['operator'])->post($root.'claim', ['serial' => $unit->serial_no])->assertSessionHasNoErrors();
+        $this->post($root.'repair', ['serial' => $unit->serial_no, 'reason' => '重新固定接头'])->assertSessionHasNoErrors();
+        $this->post($root.'finish', ['serial' => $unit->serial_no, 'station_id' => $station, 'checks' => [], 'number' => 80])->assertSessionHasNoErrors();
+        $this->travel(2)->seconds();
+        $retry = $this->openConfiguredTest([...$task, 'number' => 20]);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($retry, 'PRIMARY-PASS-1', 'pass', 1.1))->assertCreated();
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($retry, 'PRIMARY-PASS-2', 'pass', 1.1))->assertCreated();
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+        $this->signConfiguredRetest([...$action, 'number' => 21, 'report_id' => $reports['PARALLEL-NG']]);
+        $this->assertDatabaseHas('execution_signatures', ['subject_id' => $reports['PARALLEL-NG'], 'cycle' => 1]);
+        $this->assertDatabaseHas('execution_reworks', ['failed_report_id' => $reports['PRIMARY-NG'], 'status' => 'closed']);
+        $this->assertDatabaseHas('execution_reworks', ['failed_report_id' => $reports['PARALLEL-NG'], 'status' => 'open']);
+    }
+
     public function test_report_conflict_uses_independent_quality_review_instead_of_frozen_retest_rule(): void
     {
         [$unit] = $this->launchConfiguredInspection('direct_retest');
@@ -148,7 +179,20 @@ class RouteDesignTest extends TestCase
         $this->assertDatabaseCount('execution_signatures', 0);
     }
 
-    private function launchConfiguredInspection(string $mode): array
+    private function signConfiguredRetest(array $action, bool $verifyChangedReason = false): void
+    {
+        $url = '/operator/execution/authorize-retest';
+        $challenge = $this->asActor($this->fixture['users']['quality'])->postJson($url.'/signature', $action)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
+        $signed = [...$action, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD];
+        if ($verifyChangedReason) {
+            $this->postJson($url, [...$signed, 'reason' => '不同的签字理由'])->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        }
+        $this->post($url, $signed)->assertRedirect()->assertSessionHasNoErrors();
+        unset($this->defaultCookies[config('session.cookie')]);
+    }
+
+    private function launchConfiguredInspection(string $mode, bool $parallel = false): array
     {
         $this->travelTo(now()->startOfSecond());
         $role = $this->fixture['users'];
@@ -169,6 +213,13 @@ class RouteDesignTest extends TestCase
         $design['graph'] = ['version' => 1, 'edges' => [
             ['from' => 'label', 'to' => 'assembly'], ['from' => 'assembly', 'to' => 'inspection'], ['from' => 'inspection', 'to' => 'downstream'],
         ]];
+        if ($parallel) {
+            $extraTest = [...$design['steps'][2], 'id' => 'inspection_parallel', 'name' => '并行压力检验', 'number' => 21];
+            $extraTest['actions'][0]['id'] = 'pressure_parallel';
+            $design['steps'][] = $extraTest;
+            $design['graph']['edges'][] = ['from' => 'assembly', 'to' => 'inspection_parallel'];
+            $design['graph']['edges'][] = ['from' => 'inspection_parallel', 'to' => 'downstream'];
+        }
         $this->save($design);
         $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
         $this->asActor($role['quality'])->post($this->url.'/approve', $approval)->assertSessionHasNoErrors();

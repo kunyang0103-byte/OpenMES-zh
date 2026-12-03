@@ -16,7 +16,7 @@ function Disposition({ offer, unit, steps }) {
             <h3>{test?.name ?? offer.test_step} · 测试不合格</h3>
             <p>原测试运行号 {offer.run_key}</p>
             <p>{process}</p>
-            {offer.pending_review && <p role="status">本轮还有报告待质量复核。</p>}
+            {offer.pending_review && <p role="status">本次返工范围内仍有报告待质量复核。</p>}
             {offer.can_sign && (
                 <form className="tr-action" onSubmit={(event) => {
                     event.preventDefault();
