@@ -29,6 +29,39 @@ function OrderButtons({ list, index, update, type }) {
 
 const actionDragType = 'application/openmes-action';
 
+function RouteActionOrder({ list, display, update }) {
+    if (list.length < 2) return null;
+    return (
+        <div className="route-detail-block">
+            <h4 className="font-semibold text-sm">动作顺序</h4>
+            <ol className="space-y-1" aria-label="动作顺序">
+                {list.map((action, index) => (
+                    <li key={action.id} onDragOver={(event) => {
+                        if (!event.dataTransfer.types.includes(actionDragType)) return;
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = 'move';
+                    }} onDrop={(event) => {
+                        if (!event.dataTransfer.types.includes(actionDragType)) return;
+                        event.preventDefault();
+                        const from = list.findIndex((entry) => entry.id === event.dataTransfer.getData(actionDragType));
+                        if (from < 0 || from === index) return;
+                        const next = list.filter((entry) => entry.id !== list[from].id);
+                        next.splice(index, 0, list[from]);
+                        update(next);
+                    }}>
+                        <button type="button" className="route-action-grip" draggable data-testid={'route-action-order-' + action.id}
+                            title="拖动调整顺序，点击查看动作属性" onClick={() => document.getElementById('route-action-' + action.id)?.scrollIntoView({ block: 'nearest' })}
+                            onDragStart={(event) => {
+                                event.dataTransfer.setData(actionDragType, action.id);
+                                event.dataTransfer.effectAllowed = 'move';
+                            }}><Icon name="grip-vertical" size={16} /><span>{index + 1}. {display(action)}</span></button>
+                    </li>
+                ))}
+            </ol>
+        </div>
+    );
+}
+
 function Dependencies({ label, entries, value, onChange }) {
     if (entries.length === 0 && !value?.length) return null;
     return (
@@ -90,29 +123,9 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
     const update = (data) => setList(replace(list, index, { ...action, ...data }));
     const signers = action.dual_sign ?? [];
     const feeders = action.parallel_preassembly ?? [];
-    const reorder = (event) => {
-        if (!event.dataTransfer.types.includes(actionDragType)) return;
-        event.preventDefault();
-        const from = list.findIndex((entry) => entry.id === event.dataTransfer.getData(actionDragType));
-        if (from < 0 || from === index) return;
-        const next = list.filter((entry) => entry.id !== list[from].id);
-        next.splice(index, 0, list[from]);
-        setList(next);
-    };
-
     return (
-        <fieldset className="route-detail-block" onDragOver={(event) => {
-            if (event.dataTransfer.types.includes(actionDragType)) {
-                event.preventDefault();
-                event.dataTransfer.dropEffect = 'move';
-            }
-        }} onDrop={reorder}>
+        <fieldset className="route-detail-block" id={'route-action-' + action.id}>
             <legend className="px-1 font-medium">动作 {index + 1}{executor && ' · ' + executor.label}</legend>
-            <button type="button" className="route-action-grip" title="拖到另一个动作以排序，也可使用上移、下移按钮" draggable
-                onDragStart={(event) => {
-                    event.dataTransfer.setData(actionDragType, action.id);
-                    event.dataTransfer.effectAllowed = 'move';
-                }}><Icon name="grip-vertical" size={16} /> 拖动排序</button>
             <Select label={'动作版本 ' + (index + 1)} value={action.action_version_id} options={actionChoices}
                 onChange={(value) => {
                     const version = versions.find((candidate) => candidate.id === nullableNumber(value));
@@ -201,6 +214,7 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
             {connections}
             <QualityDispositionProperty step={linkedSteps[index]} steps={linkedSteps} actionVersions={props.actions}
                 graph conditions={graph.conditions} onChange={(value) => update({ quality_disposition: value })} />
+            <RouteActionOrder list={list} display={display} update={(actions) => update({ actions })} />
             {list.map((action, i) => (
                 <RouteAction key={action.id} action={action} index={i} list={list}
                     setList={(actions) => update({ actions })} versions={props.actions} actionChoices={actionChoices}
