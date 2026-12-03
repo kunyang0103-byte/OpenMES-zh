@@ -142,7 +142,8 @@ class UnitLabelService
         if ($label->confirmed_at === null) {
             Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的贴标工位补打。');
         } else {
-            Execution::require(app(StationAssignments::class)->actual($card, $step) === $station, '请在本台本工序实际认领的工位补打。');
+            $actual = app(StationAssignments::class)->actual($card, $step);
+            Execution::require($actual === null || $actual === $station, '请在本台本工序实际认领的工位补打。');
         }
         $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable');
 
@@ -168,6 +169,7 @@ class UnitLabelService
                 ->where('parameters->event', self::REPRINT_EVENT)->firstOrFail();
             $this->authorizeReprintMode($approval->parameters['mode'], $actor);
             abort_if($selectedStation !== null && (int) $approval->workstation_id !== $selectedStation, 403);
+            abort_unless(Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereKey($approval->workstation_id)->exists(), 403);
             if ($approval->parameters['mode'] === 'readable') {
                 Execution::qualify($actor, $approval->workstation_id, (bool) ($approval->parameters['critical'] ?? false));
             }
@@ -198,25 +200,34 @@ class UnitLabelService
         }
         $step = $current ?? collect($plan['steps'])->last();
         $station = $label->confirmed_at ? app(StationAssignments::class)->actual($card, $step) : (int) $label->workstation_id;
-        $atStation = $station !== null && ($selected === null || $selected === $station)
-            && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true);
-        $permit = DB::table('execution_qualifications')->where('user_id', $actor->id)->where('workstation_id', $station)
-            ->whereDate('valid_until', '>=', today())->first();
-        $operator = $atStation && $permit && (! $step['critical'] || $permit->approved_by) && Execution::can($actor, Execution::OPERATE);
-        $supervisor = $atStation && Execution::can($actor, Execution::SUPERVISE);
-        $receipt = ($operator || $supervisor)
-            ? $unit->history()->where('operator_id', $actor->id)->where('workstation_id', $station)
-                ->where('parameters->event', self::REPRINT_EVENT)->latest('id')->value('id')
+        $candidates = $station !== null ? [$station] : StationAssignments::stationIds($step);
+        $stations = in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) ? collect()
+            : Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereIn('id', $candidates)
+                ->when($selected !== null, fn ($query) => $query->whereKey($selected))->orderBy('id')->get(['id', 'name']);
+        $permitted = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereIn('workstation_id', $stations->pluck('id'))
+            ->whereDate('valid_until', '>=', today())->when($step['critical'], fn ($query) => $query->whereNotNull('approved_by'))
+            ->pluck('workstation_id');
+        $readable = Execution::can($actor, Execution::OPERATE) ? $stations->whereIn('id', $permitted)->values() : collect();
+        $unreadable = Execution::can($actor, Execution::SUPERVISE) ? $stations : collect();
+        $canPrint = ! $label->confirmed_at && $readable->isNotEmpty();
+        $receipt = ($readable->isNotEmpty() || $unreadable->isNotEmpty())
+            ? $unit->history()->where('operator_id', $actor->id)
+                ->where('parameters->event', self::REPRINT_EVENT)
+                ->where(function ($query) use ($readable, $unreadable) {
+                    $query->where(fn ($mode) => $mode->where('parameters->mode', 'readable')->whereIn('workstation_id', $readable->pluck('id')))
+                        ->orWhere(fn ($mode) => $mode->where('parameters->mode', 'unreadable')->whereIn('workstation_id', $unreadable->pluck('id')));
+                })->latest('id')->value('id')
             : null;
 
         return [
             'sn' => $label->serial_no, 'station_id' => $station,
             'confirmed_at' => $label->confirmed_at ? Carbon::parse($label->confirmed_at)->toIso8601String() : null,
-            'can_confirm' => $operator && ! $label->confirmed_at && $unit->status !== SerialUnit::STATUS_BLOCKED
+            'can_confirm' => $canPrint && $unit->status !== SerialUnit::STATUS_BLOCKED
                 && ! Execution::holds($card)->exists() && ! Execution::openRework($card) && ! Execution::orderBlocker($unit->workOrder),
-            'can_print' => $operator && ! $label->confirmed_at,
-            'can_reprint' => $operator,
-            'can_verify' => $supervisor,
+            'can_print' => $canPrint,
+            'can_reprint' => $readable->isNotEmpty(),
+            'can_verify' => $unreadable->isNotEmpty(),
+            'reprint_stations' => ['readable' => $readable, 'unreadable' => $unreadable],
             'reprint_receipt' => $receipt,
         ];
     }

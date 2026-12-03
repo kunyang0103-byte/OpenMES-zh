@@ -231,6 +231,14 @@ class RouteDesignTest extends TestCase
             ['id' => 'prepare_label_bench', 'action_version_id' => $preparationVersion, 'depends_on' => ['prepare_tools']],
             $label, $install,
         ];
+        $this->post('/operator/standard-actions', [
+            'code' => 'EXIT-01', 'name' => '成品确认', 'kind' => 'finish_step',
+        ])->assertSessionHasNoErrors();
+        $design['steps'][] = [
+            'id' => 'final_station', 'number' => 3, 'name' => '成品确认', 'responsible' => '成品岗',
+            'capability_id' => $capability->id, 'depends_on' => ['assembly'],
+            'actions' => [['id' => 'finish_unit', 'action_version_id' => DB::table('execution_action_versions')->latest('id')->value('id')]],
+        ];
         $earlyInspection = $design;
         $earlyInspection['steps'][0]['ipqc_every'] = 1;
         $this->save($earlyInspection);
@@ -243,8 +251,8 @@ class RouteDesignTest extends TestCase
         $this->openOrder('ROUTE-SECOND-LABEL');
         $order = WorkOrder::where('order_no', 'ROUTE-SECOND-LABEL')->sole();
         $plan = Execution::plan($order->execution_release_id);
-        $this->assertSame([1, 2], array_column($plan['steps'], 'number'));
-        $this->assertSame([2], array_column(Execution::unitSteps($plan), 'number'));
+        $this->assertSame([1, 2, 3], array_column($plan['steps'], 'number'));
+        $this->assertSame([2, 3], array_column(Execution::unitSteps($plan), 'number'));
         $this->assertSame(['order_preparation', 'unit_label_confirm', 'material_bind'], array_column($plan['steps'][1]['actions'], 'kind'));
         $material = $this->fixture['material'];
         $material->update(['stock_quantity' => 2]);
@@ -312,6 +320,25 @@ class RouteDesignTest extends TestCase
         $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'step_no' => 2, 'finished_by' => $roles['operator']->id]);
         $this->assertDatabaseHas('batch_steps', ['batch_id' => $card->batch_id, 'step_number' => 1, 'status' => 'DONE', 'passed_qty' => 0]);
+        $this->assertSame(3, Execution::nextStep($card, $plan)['number']);
+        $unreadable = ['mode' => 'unreadable', 'station_id' => $defaultLabelStation->id, 'evidence' => '核对产线移交卡与框架号',
+            'reason' => '标签磨损无法扫入后序', 'request_key' => (string) Str::uuid()];
+        $this->postJson($labelUrl.'/reprint', $unreadable)->assertForbidden();
+        $this->asActor($roles['supervisor'])->get($traveler.'?unit='.$unit->id)
+            ->assertInertia(fn (AssertableInertia $page) => $page->where('unitLabel.can_verify', true)
+                ->where('unitLabel.reprint_stations.unreadable.0.id', $defaultLabelStation->id));
+        $this->postJson($labelUrl.'/reprint', [...$unreadable, 'station_id' => $first->id])->assertUnprocessable();
+        $reprinted = $this->postJson($labelUrl.'/reprint', $unreadable)->assertOk()->json();
+        $this->assertSame($reprinted, $this->postJson($labelUrl.'/reprint', $unreadable)->assertOk()->json());
+        $this->assertStringContainsString($launch['sn'], $this->get($reprinted['zpl'])->assertOk()->getContent());
+        $this->assertDatabaseMissing('execution_station_claims', ['card_id' => $card->id, 'step_no' => 3]);
+        $this->assertSame($launch['sn'], $unit->fresh()->serial_no);
+        $this->asActor($roles['operator'])->post('/operator/execution/start', [
+            'serial' => $launch['sn'], 'number' => 3, 'station_id' => $defaultLabelStation->id, 'unit_id' => $unit->id, 'time_mode' => 'scan',
+        ])->assertSessionHasNoErrors();
+        $this->post('/operator/execution/finish', [
+            'serial' => $launch['sn'], 'number' => 3, 'station_id' => $defaultLabelStation->id, 'checks' => [],
+        ])->assertSessionHasNoErrors();
         $this->assertNull(Execution::nextStep($card, $plan));
     }
 

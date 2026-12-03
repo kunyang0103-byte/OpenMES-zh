@@ -131,6 +131,7 @@ function Reprint({ endpoint, label, printUrl }) {
     const canScan = label.can_reprint;
     const initialMode = canScan ? 'readable' : 'unreadable';
     const [mode, setMode] = useState(initialMode);
+    const [selected, setSelected] = useState('');
     const [scan, setScan] = useState('');
     const [reason, setReason] = useState('');
     const [evidence, setEvidence] = useState('');
@@ -141,6 +142,8 @@ function Reprint({ endpoint, label, printUrl }) {
         pdf: printUrl + '/pdf?receipt=' + label.reprint_receipt,
         zpl: printUrl + '/zpl?receipt=' + label.reprint_receipt,
     } : null);
+    const stations = label.reprint_stations?.[mode] ?? [];
+    const station = stations.length === 1 ? stations[0].id : selected;
 
     async function reprint(event) {
         event.preventDefault();
@@ -148,7 +151,7 @@ function Reprint({ endpoint, label, printUrl }) {
         setError('');
         try {
             const { data } = await axios.post(endpoint, {
-                station_id: label.station_id,
+                station_id: station,
                 mode,
                 scan: mode === 'readable' ? scan : null,
                 reason,
@@ -172,6 +175,7 @@ function Reprint({ endpoint, label, printUrl }) {
                     setLinks(null);
                     setKey(requestKey());
                     setMode(initialMode);
+                    setSelected('');
                     setScan('');
                     setReason('');
                     setEvidence('');
@@ -187,9 +191,21 @@ function Reprint({ endpoint, label, printUrl }) {
                 {canScan && label.can_verify && (
                     <label className="tr-input">
                         <span>原标签状态</span>
-                        <select value={mode} onChange={(event) => setMode(event.target.value)}>
+                        <select value={mode} onChange={(event) => {
+                            setMode(event.target.value);
+                            setSelected('');
+                        }}>
                             <option value="readable">条码仍可识读</option>
                             <option value="unreadable">不可识读，主管核实</option>
+                        </select>
+                    </label>
+                )}
+                {stations.length > 1 && (
+                    <label className="tr-input">
+                        <span>实际补打工位</span>
+                        <select value={selected} onChange={(event) => setSelected(event.target.value)} required>
+                            <option value="">请选择工位</option>
+                            {stations.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
                         </select>
                     </label>
                 )}
@@ -211,7 +227,7 @@ function Reprint({ endpoint, label, printUrl }) {
                     <span>补打原因</span>
                     <input value={reason} onChange={(event) => setReason(event.target.value)} required maxLength={500} autoComplete="off" />
                 </label>
-                <button type="submit" className="tr-button" disabled={busy}>登记原 SN 补打</button>
+                <button type="submit" className="tr-button" disabled={busy || !station}>登记原 SN 补打</button>
                 {error && <p role="alert">{error}</p>}
             </form>
         </details>
