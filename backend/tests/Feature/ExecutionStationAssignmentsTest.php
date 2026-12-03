@@ -95,8 +95,10 @@ class ExecutionStationAssignmentsTest extends TestCase
         $this->rejected(fn () => $production->finish($first, 1, $this->right->id, [], $otherActor), '实际认领');
         $this->rejected(fn () => $production->returnStation($first, 1, $this->left->id, $otherActor, '换工位'), '原认领人');
         $this->rejected(fn () => $production->returnStation($first, 1, $this->left->id, $actor, ' '), '填写原因');
+        $this->left->update(['is_active' => false]);
         $production->returnStation($first, 1, $this->left->id, $actor, '设备校准');
         $this->assertSame('设备校准', $first->history()->where('parameters->event', 'station_returned')->sole()->parameters['reason']);
+        $this->left->update(['is_active' => true]);
         $this->assertSame([$this->left->id, $this->right->id], $worklist->forOrder($first->workOrder, $otherActor)['tasks'][0]['stations']);
         $production->start($first, 1, $this->right->id, $otherActor, 'scan');
         $production->start($second, 1, $this->left->id, $actor, 'scan');

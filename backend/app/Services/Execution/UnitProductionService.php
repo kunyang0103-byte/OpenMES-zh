@@ -167,9 +167,7 @@ class UnitProductionService
             $step = Execution::nextStep($card, Execution::plan($card->release_id));
             Execution::require($step && $step['number'] === $number && ! Execution::openRework($card)
                 && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '仅当前工序的未执行认领可退回。');
-            $assignments = app(StationAssignments::class);
-            $assignments->at($unit, $card, $step, $actor, $station);
-            $assignments->returnUnused($unit, $card, $step, $station, $actor, $reason);
+            app(StationAssignments::class)->returnUnused($unit, $card, $step, $station, $actor, $reason);
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])->first();
             if ($pass) {
                 app(ProductionTimeService::class)->returnUnused($pass, $actor);

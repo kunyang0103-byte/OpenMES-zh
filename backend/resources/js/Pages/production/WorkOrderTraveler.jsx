@@ -613,7 +613,7 @@ function Detail({ step, feeder, node }) {
                     />
                 ) : <p className="tr-note">请在本产线配置有效工位和人员资质。</p>
             )}
-            {acting && mapped && station && p.stationReturn && permit(station, step.critical) && (
+            {acting && mapped && station && p.stationReturn && (
                 p.stationReturn.blocker ? <p className="tr-note">{p.stationReturn.blocker}</p> : (
                     <Submit {...common} action="return-station" title="退回待领" cautious inputs={[{ key: 'reason', label: '退回原因', max: 1500 }]} />
                 )
