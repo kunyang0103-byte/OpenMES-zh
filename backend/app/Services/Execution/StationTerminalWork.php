@@ -1,0 +1,357 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Execution\Testing\TestReportService;
+use App\Services\Quality\MaterialLotStopService;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as Query;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class StationTerminalWork
+{
+    public function __construct(
+        private StationAssignments $assignments,
+        private StationActionSequence $sequence,
+        private UnitProductionService $production,
+        private ProductionTimeService $time,
+        private UnitLabelService $labels,
+    ) {}
+
+    public function orders(Workstation $station, User $actor): Builder
+    {
+        return WorkOrder::where('tenant_id', $actor->tenant_id)->where('line_id', $station->line_id)
+            ->forUser($actor)->whereNotNull('execution_release_id');
+    }
+
+    public function desk(Workstation $station, User $actor, ?int $focus = null): array
+    {
+        $permit = DB::table('execution_qualifications')->where('workstation_id', $station->id)
+            ->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->exists();
+        if (! $permit) {
+            return ['job' => null, 'waiting' => '当前人员缺少本工位有效资质。'];
+        }
+
+        $orders = $this->orders($station, $actor);
+        if ($focus && ($unit = SerialUnit::whereIn('work_order_id', (clone $orders)->select('id'))->find($focus))) {
+            if ($focused = $this->forUnit($unit, $station, $actor)) {
+                return ['job' => $focused, 'waiting' => null];
+            }
+        }
+
+        $active = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->where('r.workstation_id', $station->id)->whereIn('r.state', ['active', 'paused', 'handoff'])
+            ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
+            ->whereIn('c.work_order_id', (clone $orders)->select('id'))
+            ->orderByDesc(DB::table('execution_time_segments as s')->selectRaw('count(*)')
+                ->whereColumn('s.run_id', 'r.id')->where('s.user_id', $actor->id)->whereNull('s.ended_at')
+                ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now()))
+            ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no']);
+        foreach ($active as $run) {
+            $unit = SerialUnit::find($run->serial_unit_id);
+            if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no))) {
+                return ['job' => $job, 'waiting' => null];
+            }
+        }
+
+        $waiting = null;
+        foreach ($orders->whereIn('status', [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE])
+            ->byPriority()->orderBy('id')->with('productType')->lazy() as $order) {
+            if (Execution::orderBlocker($order)) {
+                continue;
+            }
+            foreach (SerialUnit::where('work_order_id', $order->id)
+                ->whereExists(fn ($query) => $query->from('execution_cards')->whereColumn('serial_unit_id', 'serial_units.id'))
+                ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])->orderBy('id')->lazy() as $unit) {
+                $unit->setRelation('workOrder', $order);
+                $job = $this->forUnit($unit, $station, $actor);
+                if ($job && ! $job['waiting']) {
+                    return ['job' => $job, 'waiting' => $waiting];
+                }
+                $waiting ??= $job['waiting'] ?? null;
+            }
+            $job = $this->orderJob($order, $station, $actor);
+            if ($job && ! $job['waiting']) {
+                return ['job' => $job, 'waiting' => $waiting];
+            }
+            $waiting ??= $job['waiting'] ?? null;
+        }
+
+        return ['job' => null, 'waiting' => $waiting ?? '当前没有分配到本工位的可执行作业。'];
+    }
+
+    public function orderJob(WorkOrder $order, Workstation $station, User $actor): ?array
+    {
+        if (! Execution::can($actor, Execution::OPERATE) || ! in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true)
+            || Execution::orderBlocker($order)) {
+            return null;
+        }
+        $plan = Execution::plan($order->execution_release_id);
+        $preparation = collect(app(WorkOrderPreparation::class)->forTraveler($order->execution_release_id, $plan))->firstWhere('current', true);
+        if ($preparation) {
+            if (! $this->qualified($order, $preparation['step'], $station, $actor)) {
+                return null;
+            }
+
+            return $this->job($order, $preparation['step']) + ['mode' => 'preparation', 'text' => $preparation['text'], 'name' => $preparation['name']];
+        }
+        if (app(WorkOrderPlanService::class)->launchCapacity($order) <= 0) {
+            return null;
+        }
+
+        $first = UnitLabelService::labelStep($plan) ?? Execution::unitSteps($plan)[0];
+        if (! $this->qualified($order, $first, $station, $actor)) {
+            return null;
+        }
+        $job = $this->job($order, $first);
+        $shortages = $this->production->launchShortages($order, $plan);
+        $job['waiting'] = $shortages === [] ? $this->capacityBlocker($first, $station) : $this->shortageMessage($order, $shortages);
+
+        return $job + ['mode' => UnitLabelService::required($plan) ? 'issue_label' : 'launch_process'];
+    }
+
+    public function forUnit(SerialUnit $unit, Workstation $station, User $actor, ?int $preferred = null): ?array
+    {
+        $order = $unit->workOrder;
+        if (! $order?->execution_release_id || (int) $order->line_id !== (int) $station->line_id || $order->tenant_id !== $actor->tenant_id
+            || Execution::orderBlocker($order) || in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
+            || MaterialLotStopService::holds($unit)) {
+            return null;
+        }
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        if (! $card || Execution::holds($card)->exists() || Execution::openRework($card)) {
+            return null;
+        }
+        $plan = Execution::plan($card->release_id);
+        if (UnitLabelService::required($plan) && ! $this->labels->record($card)?->confirmed_at) {
+            $label = $this->labels->record($card);
+            $step = UnitLabelService::labelStep($plan);
+            if (! $label || (int) $label->workstation_id !== $station->id || ! Execution::can($actor, Execution::OPERATE)
+                || ! $this->qualified($order, $step, $station, $actor)) {
+                return null;
+            }
+            $job = $this->job($order, $step, $unit, $card);
+            $job['waiting'] = $this->initialBlocker($unit, $card, $plan, $step, $station);
+
+            return $job + ['mode' => 'confirm_label'];
+        }
+
+        $steps = $this->assignments->eligibleSteps($unit, $card, $plan, $actor, $station->id);
+        $final = $this->finalQuality($unit, $card, $plan, $station, $actor);
+        if ($final && (! $preferred || $preferred === $final['step'])) {
+            return $final;
+        }
+        if ($preferred !== null) {
+            $steps = array_values(array_filter($steps, fn (array $step) => $step['number'] === $preferred));
+        }
+        $available = [];
+        $waiting = null;
+        foreach ($steps as $step) {
+            if (! Execution::can($actor, Execution::OPERATE)) {
+                continue;
+            }
+            $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor);
+            if ($job['mine']) {
+                return $job;
+            }
+            if ($job['active'] || ! $job['waiting']) {
+                $available[] = $job;
+            }
+            $waiting ??= $job;
+        }
+        if (count($available) > 1) {
+            return $available[0] + ['choices' => array_map(fn ($job) => [
+                'step' => $job['step'], 'cycle' => $job['cycle'], 'name' => $job['step_name'],
+            ], $available)];
+        }
+
+        return $available[0] ?? $waiting;
+    }
+
+    private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor): ?array
+    {
+        if (! $unit->serial_no || $card->fqc_at || ! Execution::can($actor, Execution::FINAL)) {
+            return null;
+        }
+        $inspection = Execution::unitSteps($plan);
+        if (RouteRequirements::packStep($plan)) {
+            array_pop($inspection);
+        }
+        $last = end($inspection);
+        $finished = DB::table('execution_passes')->where('card_id', $card->id)->whereNull('invalidated_at')
+            ->whereNotNull('finished_at')->pluck('step_no')->all();
+        if (! $last || array_diff(array_column($inspection, 'number'), $finished)
+            || $this->assignments->actual($card, $last) !== $station->id || ! $this->qualified($unit->workOrder, $last, $station, $actor, true)) {
+            return null;
+        }
+
+        return $this->job($unit->workOrder, $last, $unit, $card) + ['mode' => 'fqc', 'checks' => $plan['fqc']];
+    }
+
+    private function stepJob(SerialUnit $unit, object $card, array $plan, array $step, Workstation $station, User $actor): array
+    {
+        $job = $this->job($unit->workOrder, $step, $unit, $card);
+        $clock = $this->time->status($card, $step['number'], $actor);
+        $actual = $this->assignments->actual($card, $step);
+        $job['active'] = $clock !== null || ($actual === $station->id && isset($step['stations']));
+        $job['mine'] = ($clock['participating'] ?? false) && $clock['state'] === 'active';
+        $job['waiting'] = $job['active'] ? null : $this->initialBlocker($unit, $card, $plan, $step, $station);
+        $state = self::stepState($station, $card, $step)->first();
+        $job['finish_requested'] = $job['mine'] && $state?->finish_requested_by === $actor->id;
+        $job['presented'] = $job['mine'] || $state?->presented_by === $actor->id;
+        $job['inputs'] = $state ? json_decode($state->inputs ?? '{}', true, 512, JSON_THROW_ON_ERROR) : [];
+
+        if (! $job['active']) {
+            return $job + ['mode' => 'start'];
+        }
+        $materials = $this->production->materialProgress($unit, $plan, $step['number']);
+        $rows = $this->sequence->progress($unit, $card, $step, $materials);
+        $routeTasks = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
+            'cycle' => Execution::stepCycle($card, $step['number'])])->get();
+        $job['actions'] = $rows;
+        $job['next'] = $this->nextAction($unit, $card, $step, $job, $rows, $materials, $routeTasks, $station, $actor);
+        if (($job['next']['kind'] ?? null) === 'finish') {
+            $blockers = $this->production->completionBlockers($unit, $card, $plan, $step);
+            if ($blockers !== []) {
+                $job['next'] = ['kind' => 'wait', 'name' => $blockers[0]];
+            }
+        }
+
+        return $job + ['mode' => 'work'];
+    }
+
+    private function nextAction(SerialUnit $unit, object $card, array $step, array $job, array $rows, array $materials, $tasks, Workstation $station, User $actor): array
+    {
+        $row = collect($rows)->firstWhere('state', 'ready');
+        if ($rows !== [] && ($manual = $this->sequence->manualGroup($rows)) !== []) {
+            return ['kind' => 'manual', 'name' => '确认当前作业记录', 'fields' => $manual];
+        }
+        $pending = $row['pending_signers'] ?? [];
+        if ($pending !== [] && ($row['recorded'] || $row['kind'] === 'finish_step')) {
+            return $this->signer($step, $pending, $tasks, $station, $actor);
+        }
+        if (($row['kind'] ?? null) === 'timed_operation') {
+            return ['kind' => 'timed', 'name' => $row['name']];
+        }
+        if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($missing = array_values(array_filter($materials,
+            fn (array $material) => $material['installed'] !== $material['required'] || $material['invalid'])))) {
+            return ['kind' => 'material', 'name' => '扫描物料批次', 'materials' => $missing];
+        }
+        if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($feeders = array_values(array_filter(
+            $step['traveler']['stock_feeders'] ?? [], fn ($item) => ! isset($this->sequence->record($card, $step)['stock_feeders'][$item['key']]))))) {
+            return ['kind' => 'stock_feeders', 'name' => '扫描预装件', 'feeders' => $feeders];
+        }
+        if ($step['test'] && ($rows === [] || ($row['kind'] ?? null) === 'device_test') && ! TestReportService::requirementsMet($card, $step)) {
+            return ['kind' => 'test', 'name' => '等待本台的合格设备报告', 'test' => app(TestReportService::class)->traveler($card, $step, $actor)];
+        }
+        if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
+            && ! DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'],
+                'cycle' => Execution::stepCycle($card, $step['number'])])->latest('id')->value('passed')) {
+            return ['kind' => Execution::can($actor, Execution::QUALITY) ? 'ipqc' : 'wait', 'name' => '等待质量员完成本台必检巡检'];
+        }
+        if ($rows === []) {
+            $pending = array_diff(array_column($step['traveler']['signers'] ?? [], 'key'), $tasks->where('kind', 'signer')->pluck('task_key')->all());
+            if ($pending !== []) {
+                return $this->signer($step, $pending, $tasks, $station, $actor);
+            }
+        }
+        $feeders = array_values(array_filter($step['traveler']['feeders'] ?? [], fn ($item) => ! isset($job['inputs']['feeders'][$item['key']])));
+        if ($feeders !== []) {
+            return ['kind' => 'legacy_feeders', 'name' => '回扫本台预装件', 'feeders' => $feeders];
+        }
+        if ($rows === [] && ! isset($job['inputs']['checks']) && ($step['checks'] || $step['sop'] || ! empty($step['traveler']['fields']))) {
+            return ['kind' => 'legacy_manual', 'name' => '确认本工序作业记录',
+                'checks' => [...$step['checks'], ...($step['sop'] ? ['已阅读作业指导'] : [])], 'fields' => $step['traveler']['fields'] ?? []];
+        }
+        if ($step['traveler']['pack_to_stock'] ?? false) {
+            $packed = app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed';
+
+            return $packed && $card->fqc_at
+                ? ['kind' => 'store', 'name' => '扫描成品库位']
+                : ['kind' => 'wait', 'name' => $card->fqc_at ? '等待本台完成包装封装' : '等待本台 FQC 放行'];
+        }
+
+        return ['kind' => 'finish', 'name' => $job['mine'] ? '回扫本台 SN 完工' : '扫描实物 SN 接手'];
+    }
+
+    private function signer(array $step, array $keys, $tasks, Workstation $station, User $actor): array
+    {
+        foreach ($step['traveler']['signers'] ?? [] as $signer) {
+            if (! in_array($signer['key'], $keys, true)) {
+                continue;
+            }
+            $pair = StationActionSequence::signerPair($step, $signer['key']);
+            $signed = $tasks->where('kind', 'signer')->where('performed_by', $actor->id)
+                ->filter(fn ($row) => $pair === [] || in_array($row->task_key, $pair, true))->isNotEmpty();
+            $place = (int) $signer['station'];
+            $atStation = $place === $station->id || (isset($step['stations']) && in_array($place, StationAssignments::stationIds($step), true));
+            $qualified = DB::table('execution_qualifications')->where('user_id', $actor->id)->where('workstation_id', $station->id)
+                ->whereDate('valid_until', '>=', today())
+                ->whereNotNull('approved_by')->exists();
+            $critical = $step['critical'] || in_array($signer['class'] ?? '', ['key', 'special'], true);
+            if (! $signed && $atStation && (! $critical || $qualified)) {
+                return ['kind' => 'sign', 'name' => $signer['label'], 'key' => $signer['key'], 'role' => $signer['responsible']];
+            }
+        }
+
+        return ['kind' => 'wait', 'name' => '等待另一位具备工位资质的责任人员签认'];
+    }
+
+    public static function stepState(Workstation $station, object $card, array $step): Query
+    {
+        return DB::table('station_terminal_step_state')->where(['workstation_id' => $station->id, 'card_id' => $card->id,
+            'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])]);
+    }
+
+    private function qualified(WorkOrder $order, array $step, Workstation $station, User $actor, ?bool $critical = null): bool
+    {
+        try {
+            $this->assignments->qualify($order, $step, $station->id, $actor, $critical);
+
+            return true;
+        } catch (ValidationException) {
+            return false;
+        }
+    }
+
+    private function initialBlocker(SerialUnit $unit, object $card, array $plan, array $step, Workstation $station): ?string
+    {
+        try {
+            app(RouteRequirements::class)->assertFeedersReady($card, $step);
+        } catch (ValidationException $exception) {
+            return $exception->errors()['execution'][0];
+        }
+
+        $inventory = app(StepMaterials::class);
+        $shortages = $inventory->shortages($plan, $step['number'], $inventory->forOrder($unit->workOrder), $card->id);
+
+        return $shortages === []
+            ? $this->capacityBlocker($step, $station)
+            : $this->shortageMessage($unit->workOrder, $shortages);
+    }
+
+    private function capacityBlocker(array $step, Workstation $station): ?string
+    {
+        return isset($step['stations']) && $this->assignments->occupied($station->id) >= $station->execution_capacity
+            ? '本工位正在执行的设备已达到并行容量。' : null;
+    }
+
+    private function shortageMessage(WorkOrder $order, array $shortages): string
+    {
+        return '工单 '.$order->order_no.' 缺少已签收物料 '.implode('、', array_column($shortages, 'code')).'。';
+    }
+
+    private function job(WorkOrder $order, array $step, ?SerialUnit $unit = null, ?object $card = null): array
+    {
+        return ['order_id' => $order->id, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
+            'step' => $step['number'], 'step_name' => $step['name'], 'sop' => $step['instruction'] ?? null,
+            'unit' => $unit?->id, 'serial' => $unit?->display_id, 'cycle' => $card ? Execution::stepCycle($card, $step['number']) : null,
+            'waiting' => null, 'active' => false, 'mine' => false, 'finish_requested' => false];
+    }
+}
