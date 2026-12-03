@@ -6,6 +6,7 @@ use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
@@ -29,27 +30,29 @@ class StationTerminalWorkController
 
     public function work(Request $request): JsonResponse
     {
-        return $this->json($this->work->desk($this->station($request), $request->user(), $request->integer('unit') ?: null));
+        return $this->json($this->work->desk($this->station($request), $request->user(), $request->integer('unit') ?: null, $this->session($request)));
     }
 
     public function scan(Request $request): JsonResponse
     {
         $data = $request->validate(['code' => 'required|string|max:100', 'operation' => 'required|uuid',
             'unit' => 'sometimes|integer|min:1', 'step' => 'required_with:unit|integer|min:1', 'cycle' => 'required_with:unit|integer|min:1',
-            'selected_step' => 'sometimes|integer|min:1', 'selected_cycle' => 'required_with:selected_step|integer|min:1']);
+            'release' => 'required_with:unit|integer|min:1', 'selected_step' => 'sometimes|integer|min:1',
+            'selected_cycle' => 'required_with:selected_step|integer|min:1', 'selected_release' => 'required_with:selected_step|integer|min:1']);
 
-        return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data));
+        return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
     }
 
     public function action(Request $request): JsonResponse
     {
         $kind = $request->input('kind');
         $id = 'required|integer|min:1';
-        $context = ['unit' => $id, 'step' => $id, 'cycle' => $id];
+        $context = ['unit' => $id, 'step' => $id, 'cycle' => $id, 'release' => $id];
         $checks = ['checks' => 'present|array|list|max:100', 'checks.*' => 'required|string|max:200|distinct:strict'];
         $reason = 'required|string|max:1500';
         $rules = match ($kind) {
-            'preparation', 'issue_label', 'launch_process' => ['order_id' => $id, 'code' => 'sometimes|nullable|string|max:100'],
+            'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
+            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id, 'code' => 'sometimes|nullable|string|max:100'],
             'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,3|gt:0|max:999999999'],
             'store' => [...$context, 'code' => 'required|string|max:100'],
             'manual', 'legacy_manual' => [...$context, ...$checks, 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
@@ -64,7 +67,7 @@ class StationTerminalWorkController
             default => abort(404),
         };
         $data = $request->validate(['operation' => 'required|uuid', ...$rules]) + ['kind' => $kind];
-        $perform = fn () => $this->execution->action($this->station($request), $request->user(), $request, $data);
+        $perform = fn () => $this->execution->action($this->station($request), $request->user(), $request, $data, $this->session($request));
 
         return $kind === 'fqc_prepare' ? $this->json($perform()) : $this->mutate($request, $data, $perform);
     }
@@ -75,7 +78,7 @@ class StationTerminalWorkController
         $actor = $request->user();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))
             ->findOrFail($unit);
-        abort_unless($labels->authorizePrint($unit, $actor, null, $station->id), 403);
+        abort_unless($labels->authorizePrint($unit, $actor, null, $station->id, shiftSupport: true), 403);
         $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
         abort_unless($template && ($template->hasField('barcode') || $template->hasField('qr')), 422, '请配置包含条码或二维码的整机标签模板。');
 
@@ -88,12 +91,15 @@ class StationTerminalWorkController
 
     private function station(Request $request): Workstation
     {
-        return $request->attributes->get('stationTerminal')->workstation;
+        $station = $request->attributes->get('stationTerminal')->workstation;
+        app(ShiftSupport::class)->guardStation($request->user(), (int) $station->line_id, $station->id);
+
+        return $station;
     }
 
     private function mutate(Request $request, array $data, Closure $perform): JsonResponse
     {
-        $identity = ['worker_session' => $request->header('X-Station-Session'), 'operation_id' => strtolower($data['operation'])];
+        $identity = ['worker_session' => $this->session($request), 'operation_id' => strtolower($data['operation'])];
         $digest = hash_hmac('sha256', Execution::json([
             'path' => $request->path(), 'body' => $data,
         ]), (string) config('app.key'));
@@ -112,7 +118,14 @@ class StationTerminalWorkController
         });
 
         return $this->json($result + ['replayed' => $replayed, ...$this->work->desk(
-            $this->station($request), $request->user(), $result['unit'] ?? null)]);
+            $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request))]);
+    }
+
+    private function session(Request $request): ?string
+    {
+        $id = $request->header('X-Station-Session');
+
+        return $id === null ? null : hash('sha256', $id);
     }
 
     private function json(array $data): JsonResponse

@@ -74,7 +74,7 @@ class RouteRequirements
     }
 
     /** The controller holds the order and serial row locks for this entire action. */
-    public function record(SerialUnit $unit, int $number, string $kind, string $key, int $station, ?string $reference, ?string $notes, User $actor): void
+    public function record(SerialUnit $unit, int $number, string $kind, string $key, int $station, ?string $reference, ?string $notes, User $actor, bool $shiftSupport = false): void
     {
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
@@ -89,9 +89,9 @@ class RouteRequirements
             $actual = $assignments->actual($card, $step);
             Execution::require($actual !== null, '请先在合格工位扫描整机开工。');
             if (in_array((int) $task['station'], StationAssignments::stationIds($step), true)) {
-                $assignments->at($unit, $card, $step, $actor, $station, $critical, requireCraft: false);
+                $assignments->at($unit, $card, $step, $actor, $station, $critical, $shiftSupport, requireCraft: false);
             } else {
-                $assignments->qualify($unit->workOrder, ['station' => $task['station'], 'stations' => [$task['station']]], $station, $actor, $critical);
+                $assignments->qualify($unit->workOrder, ['station' => $task['station'], 'stations' => [$task['station']]], $station, $actor, $critical, $shiftSupport);
             }
         } else {
             Execution::require((int) $task['station'] === $station, '任务责任工位与已下达的工艺不符。');
