@@ -6,6 +6,7 @@ use App\Models\Line;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
+use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
@@ -268,7 +269,8 @@ class UserManagementRightsTest extends TestCase
 
         $this->assertEqualsCanonicalizing(['Operator', 'Supervisor'], collect($roles($this->editor, $operator))->all());
         $this->assertSame(['Supervisor'], collect($roles($this->editor, $this->editor))->all());
-        $this->assertEqualsCanonicalizing(['Admin', 'Operator', 'Planner', 'Supervisor'], collect($roles($this->admin, $operator))->all());
+        $this->assertEqualsCanonicalizing(['Admin', 'Operator', 'Planner', 'Supervisor', ShippedUnitTrace::ROLE],
+            collect($roles($this->admin, $operator))->all());
     }
 
     public function test_an_admin_can_still_do_everything(): void
