@@ -82,12 +82,18 @@ class SerialUnitController extends Controller
     public function unblock(UnblockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
     {
         try {
-            $unit = $this->serials->unblockUnit($serialUnit, $request->user(), $request->validated('note'));
+            $unit = $this->serials->unblockUnit($serialUnit, $request->user(), $request->validated('note'), request: $request);
         } catch (BindingException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
         return response()->json(['data' => $unit]);
+    }
+
+    public function prepareUnblockSignature(UnblockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
+    {
+        return response()->json($this->serials->prepareUnblockSignature($request, $serialUnit, $request->user(), $request->validated('note')))
+            ->header('Cache-Control', 'no-store');
     }
 
     public function recordStep(RecordSerialUnitStepRequest $request, SerialUnit $serialUnit): JsonResponse

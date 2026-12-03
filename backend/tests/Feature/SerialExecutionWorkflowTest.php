@@ -6,6 +6,7 @@ use App\Models\MaterialLot;
 use App\Models\Pallet;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
+use App\Models\ScrapReason;
 use App\Models\SerialUnit;
 use App\Models\Shipment;
 use App\Models\StockDocument;
@@ -801,6 +802,56 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertSame('manual', $test->source);
         $this->assertSame(hash('sha256', 'observed 1.2 MPa'), $test->evidence_sha256);
         $this->act('operator', 'finish', ['serial' => $unit->serial_no, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []]);
+    }
+
+    public function test_controlled_manual_unit_hold_uses_the_same_signer_for_web_and_api(): void
+    {
+        $this->setupOrder(1);
+        $receipt = $this->receive(1, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(1, 'ISSUE');
+        $this->launch(1);
+        $unit = SerialUnit::findByIdentifier('E-PSN-1');
+        $reason = ScrapReason::factory()->create(['is_active' => true]);
+        $supervisor = $this->fixture['users']['supervisor'];
+        $supervisor->assignRole('Supervisor');
+        $line = '?line='.$this->fixture['line']->id;
+        $web = '/operator/unit-labels/'.$unit->id;
+        $api = '/api/v1/serial-units/'.$unit->id;
+        $review = ['note' => '已复核本台外观'];
+        $this->asRole('operator')->postJson($web.'/block'.$line, ['scrap_reason_id' => $reason->id])
+            ->assertOk()->assertJsonPath('unit.requires_release_signature', true);
+        $this->postJson($web.'/unblock/signature'.$line, $review)->assertForbidden();
+        $this->asRole('supervisor')->postJson($web.'/unblock'.$line, $review)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $challenge = $this->postJson($web.'/unblock/signature'.$line, $review)->assertOk()->json('challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
+        $signed = [...$review, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => self::TEST_PASSWORD];
+        $this->postJson($web.'/unblock', $signed)->assertOk()->assertJsonPath('unit.hold', null);
+        $this->postJson($web.'/unblock', $signed)->assertOk();
+        $this->assertDatabaseCount('execution_signatures', 1);
+
+        $this->postJson($web.'/block', ['scrap_reason_id' => $reason->id])->assertOk();
+        $this->postJson($web.'/unblock', $signed)
+            ->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $token = $supervisor->createToken('fixture-supervisor')->plainTextToken;
+        $postApi = function (string $path, array $data) use ($token) {
+            $this->app['auth']->forgetGuards();
+            $this->app['auth']->shouldUse('web');
+
+            return $this->postJson($path, $data, ['Authorization' => 'Bearer '.$token]);
+        };
+        $postApi($api.'/unblock', $review)->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+        $signed['quality_challenge'] = $postApi($api.'/unblock/signature', $review)->assertOk()->json('challenge');
+        $postApi($api.'/unblock', $signed)->assertOk()->assertJsonPath('data.status', SerialUnit::STATUS_IN_PRODUCTION);
+        $postApi($api.'/unblock', $signed)->assertOk();
+        $this->assertDatabaseCount('execution_signatures', 2);
+        foreach ($unit->history()->where('parameters->event', 'unblocked')->get() as $event) {
+            $this->assertDatabaseHas('execution_signatures', ['id' => $event->parameters['signature_id'],
+                'action' => 'unblock-unit', 'user_id' => $supervisor->id, 'serial_unit_id' => $unit->id]);
+        }
+        $this->assertSame(2, $unit->history()->where('parameters->event', 'unblocked')->count());
     }
 
     public function test_return_to_supplier_restores_only_the_physically_returned_balance_once(): void

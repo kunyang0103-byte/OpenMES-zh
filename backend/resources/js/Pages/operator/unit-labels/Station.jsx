@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Head, usePage } from '@inertiajs/react';
 import { Button, Dropdown, Icon, Modal, SegmentedControl, StatusBadge, useToast } from '@openmes/ui';
 import LabelPreviewModal from '../../../components/LabelPreviewModal';
+import QualitySignatureDialog from '../../../components/QualitySignatureDialog';
 import { BigButton, Chip, ResultSlot, ScanInput } from '../../../components/station/ScanKit';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import { __, formatDateTime } from '../../../lib/i18n';
@@ -249,6 +250,7 @@ export default function Station() {
     // The dialogs that take a reason (release, scrap, re-bind, remove a component).
     // `run(reason)` resolves to an error message, or null once it went through.
     const [ask, setAsk] = useState(null); // { title, subtitle?, label, placeholder, confirmLabel, danger?, required, run, reason, error }
+    const [signature, setSignature] = useState(null);
     const askFor = (opts) => setAsk({ required: true, label: __('Reason'), reason: '', error: null, ...opts });
     const confirmAsk = async () => {
         const reason = ask.reason.trim();
@@ -263,10 +265,13 @@ export default function Station() {
     const unitAction = async (url, body, severity) => {
         const { res, data } = await post(url, body);
         if (!res.ok) return refusal(data, __('Error'));
+        applyUnitAction(data, severity);
+        return null;
+    };
+    const applyUnitAction = (data, severity) => {
         toast({ severity, title: data.message || __('Saved') });
         if (data.unit && components.unit?.id === data.unit.id) setComponents((c) => ({ ...c, unit: data.unit }));
         fetchUnits();
-        return null;
     };
     const scrapUnit = (unit) => askFor({
         title: __('Scrap unit :sn', { sn: unitName(unit) }), placeholder: __('Why is it scrapped?'), confirmLabel: __('Scrap it'), danger: true,
@@ -274,7 +279,15 @@ export default function Station() {
     });
     const unblockUnit = (unit) => askFor({
         title: __('Release unit :sn', { sn: unitName(unit) }), placeholder: __('Why is it released?'), confirmLabel: __('Release unit'),
-        run: (note) => unitAction(`/operator/unit-labels/${unit.id}/unblock`, { note }, 'success'),
+        run: (note) => {
+            const actionUrl = `/operator/unit-labels/${unit.id}/unblock`;
+            if (!unit.requires_release_signature) return unitAction(actionUrl, { note }, 'success');
+            setSignature({
+                unit,
+                request: { actionUrl, challengeUrl: `${actionUrl}/signature`, data: { note }, transport: 'json' },
+            });
+            return null;
+        },
     });
     // A component comes out (repair, wrong scan): the reason stays on the unit's history.
     const unbindComponent = (c) => askFor({
@@ -685,6 +698,16 @@ export default function Station() {
                     {ask?.error && <ModalError>{ask.error}</ModalError>}
                 </div>
             </Modal>
+
+            {signature && (
+                <QualitySignatureDialog
+                    request={signature.request}
+                    title={__('Release unit :sn', { sn: unitName(signature.unit) })}
+                    description={signature.request.data.note}
+                    onClose={() => setSignature(null)}
+                    onSuccess={(data) => { applyUnitAction(data, 'success'); setSignature(null); }}
+                />
+            )}
 
             {/* How many numbers to issue ahead of the line. */}
             <Modal

@@ -47,7 +47,7 @@ export default function QualitySignatureDialog({ request, title, description, on
         };
     }, [request, attempt]);
 
-    function submit(event) {
+    async function submit(event) {
         event.preventDefault();
         event.stopPropagation();
         if (submitting || !challenge) return;
@@ -61,14 +61,28 @@ export default function QualitySignatureDialog({ request, title, description, on
         field.value = '';
         setSubmitting(true);
         setError('');
+        const showErrors = (errors, message) => {
+            if (errors?.quality_challenge) setChallenge(null);
+            setError(errorText(errors) || message || '提交未完成，请重新尝试。');
+        };
+        if (request.transport === 'json') {
+            try {
+                const response = await apiCall(request.actionUrl, 'POST', data);
+                const result = await response.json();
+                if (response.ok) onSuccess(result);
+                else showErrors(result.errors, result.message);
+            } catch {
+                showErrors({});
+            } finally {
+                setSubmitting(false);
+            }
+            return;
+        }
         router.post(request.actionUrl, data, {
             preserveScroll: true,
             preserveState: true,
             onSuccess,
-            onError: (errors) => {
-                if (errors.quality_challenge) setChallenge(null);
-                setError(errorText(errors) || '提交未完成，请重新尝试。');
-            },
+            onError: showErrors,
             onFinish: () => setSubmitting(false),
         });
     }

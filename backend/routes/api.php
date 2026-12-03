@@ -333,6 +333,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::post('/serial-units/{serialUnit}/components', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'bindComponent']);
     Route::post('/serial-units/{serialUnit}/block', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'block']);
     Route::post('/serial-units/{serialUnit}/unblock', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'unblock']);
+    Route::post('/serial-units/{serialUnit}/unblock/signature', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'prepareUnblockSignature'])
+        ->middleware('throttle:30,1');
     // A tester posts the run it just finished (its own JSONL, or the native JSON shape).
     Route::post('/test-runs', [\App\Http\Controllers\Api\V1\TestRunController::class, 'store'])->middleware('throttle:120,1');
     Route::post('/test-reports', [\App\Http\Controllers\Api\V1\TestRunController::class, 'storeReport'])->middleware('throttle:120,1');

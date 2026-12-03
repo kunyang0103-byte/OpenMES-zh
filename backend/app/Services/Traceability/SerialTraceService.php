@@ -13,8 +13,12 @@ use App\Models\UnitCarton;
 use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\UnitQualitySignature;
 use App\Support\UnitSerialisation;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Per-unit (serial) genealogy. Registers serialised units and records a
@@ -708,32 +712,86 @@ class SerialTraceService
      *
      * @throws BindingException
      */
-    public function unblockUnit(SerialUnit $unit, User $operator, string $note, ?int $workstationId = null): SerialUnit
+    public function unblockUnit(SerialUnit $unit, User $operator, string $note, ?int $workstationId = null, ?Request $request = null): SerialUnit
     {
-        return DB::transaction(function () use ($unit, $operator, $note, $workstationId) {
+        return DB::transaction(function () use ($unit, $operator, $note, $workstationId, $request) {
             $unit = SerialUnit::whereKey($unit->id)->lockForUpdate()->firstOrFail();
-            if ($unit->status !== SerialUnit::STATUS_BLOCKED) {
+            $hold = $unit->extra_data['hold'] ?? [];
+            $blocked = $unit->status === SerialUnit::STATUS_BLOCKED;
+            $submittedChallenge = $request?->has('quality_challenge');
+            $card = $unit->workOrder?->execution_release_id && ($blocked || $submittedChallenge) ? Execution::card($unit) : null;
+            if ($card && $blocked) {
+                $this->assertManualReleaseOpen($card);
+            }
+            $signatureId = null;
+            $requiresSignature = $this->requiresReleaseSignature($unit);
+            if ($card && ($requiresSignature || $submittedChallenge)) {
+                if (! $request) {
+                    throw ValidationException::withMessages(['quality_challenge' => '请发起本人签字核验。']);
+                }
+                Execution::require(! $blocked || $requiresSignature, '该台冻结记录已变动，请重新核对。');
+                [$operator, $subject, $payload] = $this->releaseSignatureTarget($unit, $card, $operator, $note, $workstationId);
+                $signatureId = app(UnitQualitySignature::class)->record($request, $operator, $subject, $payload, allowNew: $requiresSignature);
+                if ($signatureId === null) {
+                    return $unit;
+                }
+            }
+            if (! $blocked) {
                 throw new BindingException(__('Unit :sn is not blocked.', ['sn' => $unit->display_id]));
             }
-            if ($unit->workOrder?->execution_release_id) {
-                $card=\App\Services\Execution\Execution::card($unit);
-                \App\Services\Execution\Execution::require(! \App\Services\Execution\Execution::holds($card)->exists()
-                    && ! \App\Services\Execution\Execution::openRework($card), '该台有未关闭的巡检冻结或返工，不能手动解锁。');
-            }
-            $hold = $unit->extra_data['hold'] ?? [];
             $unit->update([
                 'status' => $unit->packed_at ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION,
                 'extra_data' => array_diff_key($unit->extra_data ?? [], ['hold' => true]) ?: null,
             ]);
             $this->recordStep($unit, $operator, null, [
                 'workstation_id' => $workstationId ?? $operator->workstation_id,
-                'parameters' => array_filter(['event' => 'unblocked', 'reason_code' => $hold['reason_code'] ?? null, 'hold_source' => $hold['source'] ?? 'test']),
+                'parameters' => array_filter(['event' => 'unblocked', 'reason_code' => $hold['reason_code'] ?? null,
+                    'hold_source' => $hold['source'] ?? 'test', 'signature_id' => $signatureId]),
                 'notes' => $note,
             ]);
             $this->recomputePallet($unit);
 
             return $unit->fresh();
         });
+    }
+
+    public function requiresReleaseSignature(SerialUnit $unit): bool
+    {
+        $hold = $unit->extra_data['hold'] ?? null;
+
+        return $unit->status === SerialUnit::STATUS_BLOCKED && $unit->workOrder?->execution_release_id
+            && is_array($hold) && $hold !== [] && ($hold['source'] ?? null) !== 'test';
+    }
+
+    public function prepareUnblockSignature(Request $request, SerialUnit $unit, User $operator, string $note, ?int $workstationId = null): array
+    {
+        return DB::transaction(function () use ($request, $unit, $operator, $note, $workstationId) {
+            $unit = SerialUnit::whereKey($unit->id)->lockForUpdate()->firstOrFail();
+            Execution::require($this->requiresReleaseSignature($unit), '该台当前无待签字解除的人工冻结。');
+            $card = Execution::card($unit);
+            $this->assertManualReleaseOpen($card);
+            [$operator, $subject, $payload] = $this->releaseSignatureTarget($unit, $card, $operator, $note, $workstationId);
+
+            return app(UnitQualitySignature::class)->prepare($request, $operator, $subject, $payload);
+        });
+    }
+
+    private function releaseSignatureTarget(SerialUnit $unit, object $card, User $operator, string $note, ?int $workstationId): array
+    {
+        $actor = User::findOrFail($operator->id);
+        abort_unless($actor->isUserAccount() && $actor->hasAnyRole(['Supervisor', 'Admin']) && ! $actor->force_password_change, 403);
+        Execution::order((int) $unit->work_order_id, $actor, lock: false);
+        return [$actor, ['action' => 'unblock-unit', 'serial_unit_id' => $unit->id, 'card_id' => $card->id, 'cycle' => (int) $card->cycle], [
+            'note' => $note,
+            'workstation' => $workstationId ?? $actor->workstation_id,
+            'release' => $card->release_id,
+            'blocked_event' => $unit->history()->where('parameters->event', 'blocked')->reorderDesc('id')->value('id'),
+        ]];
+    }
+
+    private function assertManualReleaseOpen(object $card): void
+    {
+        Execution::require(! Execution::holds($card)->exists() && ! Execution::openRework($card), '该台有未关闭的巡检冻结或返工，不能手动解锁。');
     }
 
     /** A unit's hold changes what the pallet it sits on may do. */

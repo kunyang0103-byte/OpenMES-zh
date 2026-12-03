@@ -299,12 +299,28 @@ class UnitLabelStationController extends Controller
                 $request->user(),
                 $request->validated('note'),
                 $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id,
+                $request,
             );
         } catch (BindingException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
         return response()->json(['unit' => $this->payload($unit), 'message' => __('Unit :sn released.', ['sn' => $unit->display_id])]);
+    }
+
+    public function prepareUnblockSignature(UnblockUnitRequest $request, SerialUnit $serialUnit): JsonResponse
+    {
+        if ($denied = $this->unlessOnLine($request, $serialUnit->workOrder)) {
+            return $denied;
+        }
+
+        return response()->json($this->serials->prepareUnblockSignature(
+            $request,
+            $serialUnit,
+            $request->user(),
+            $request->validated('note'),
+            $request->session()->get('selected_workstation_id') ?: $request->user()->workstation_id,
+        ))->header('Cache-Control', 'no-store');
     }
 
     /** Scrap a unit from the station - with a reason, recorded in its history. */
@@ -530,6 +546,7 @@ class UnitLabelStationController extends Controller
             'display_id' => $unit->display_id,
             // Why the unit is held, when it is: the error code or the failed tests.
             'hold' => $unit->status === SerialUnit::STATUS_BLOCKED ? ($unit->extra_data['hold'] ?? ['source' => 'test']) : null,
+            'requires_release_signature' => $this->serials->requiresReleaseSignature($unit),
             'status' => $unit->status,
             'work_order' => $unit->workOrder?->order_no,
             'applied_at' => $unit->extra_data['label_applied_at'] ?? null,

@@ -42,7 +42,7 @@ class UnitQualitySignature
     }
 
     /** Record a signature in the same transaction as the corresponding quality event. */
-    public function record(Request $request, User $actor, array $subject, array $payload): ?string
+    public function record(Request $request, User $actor, array $subject, array $payload, bool $allowNew = true): ?string
     {
         $input = Validator::make($request->isJson() ? $request->json()->all() : $request->request->all(), [
             'quality_challenge' => 'required|string|max:4096',
@@ -68,6 +68,7 @@ class UnitQualitySignature
         if (DB::table('execution_signatures')->where('id', $id)->exists()) {
             return null;
         }
+        Execution::require($allowNew, '业务状态已变动，请重新核对。');
 
         // Count against the actor across sessions and actions. Atomic increment also limits concurrent requests.
         $key = 'quality-signature:'.$actor->id;
