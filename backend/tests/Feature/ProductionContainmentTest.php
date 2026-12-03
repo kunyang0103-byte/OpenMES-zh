@@ -2,10 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Models\Batch;
 use App\Models\Issue;
 use App\Models\IssueType;
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\ProductRevision;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
@@ -19,6 +21,7 @@ use App\Services\Quality\MaterialLotStopService;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Permission;
@@ -150,6 +153,43 @@ class ProductionContainmentTest extends TestCase
         app(MaterialLotStopService::class)->stop($source, 'new supplier finding', $actor);
         $this->assertTrue(MaterialLotStopService::holds($next));
         $this->assertFalse($lot->fresh()->isAvailable());
+    }
+
+    public function test_signed_production_value_correction_keeps_the_original_and_rejects_stale_values(): void
+    {
+        $actor = $this->user();
+        $this->actingAs($actor)->withoutVite();
+        $order = WorkOrder::factory()->create();
+        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'status' => SerialUnit::STATUS_COMPLETED]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $revision = ProductRevision::factory()->create(['product_type_id' => $order->product_type_id]);
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1, 'plan' => '{}', 'created_at' => now(),
+        ]);
+        $card = DB::table('execution_cards')->insertGetId([
+            'work_order_id' => $order->id, 'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'release_id' => $release, 'ordinal' => 1,
+        ]);
+        $record = DB::table('execution_passes')->insertGetId([
+            'card_id' => $card, 'step_no' => 3, 'cycle' => 1, 'finished_at' => now(), 'finished_by' => $actor->id,
+            'production_record' => Execution::json(['fields' => ['pressure' => '10']]),
+        ]);
+        $data = ['field' => 'pressure', 'previous' => '10', 'value' => '11', 'reason' => 'transcription check'];
+        $url = '/production-containment/record-correct/'.$record;
+        $challenge = $this->postJson($url.'/challenge', $data)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
+        $signed = [...$data, 'quality_challenge' => $challenge, 'quality_method' => 'password', 'quality_credential' => 'local-test-password'];
+        $this->post($url.'/sign', $signed)->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_record_corrections', ['pass_id' => $record,
+            'original_value' => '10', 'corrected_value' => '11', 'corrected_by' => $actor->id]);
+        $this->assertSame('10', json_decode(DB::table('execution_passes')->where('id', $record)->value('production_record'), true)['fields']['pressure']);
+        $this->assertSame('completed_record_corrected', $unit->history()->sole()->parameters['event']);
+
+        $second = [...$data, 'value' => '12'];
+        $challenge = $this->postJson($url.'/challenge', $second)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
+        $this->post($url.'/sign', [...$signed, ...$second, 'quality_challenge' => $challenge])->assertSessionHasErrors('execution');
+        $this->assertDatabaseCount('execution_record_corrections', 1);
+        $this->assertDatabaseCount('execution_signatures', 1);
     }
 
     public function test_owned_issue_is_reused_and_only_line_or_delivery_escalates_to_planning(): void

@@ -176,14 +176,15 @@ class ProductionContainmentController extends Controller
                 Execution::require(isset($fields[$data['field']]), '只能更正该完工记录中的原有生产值。');
                 $previous = DB::table('execution_record_corrections')->where('pass_id', $subject)->where('field_key', $data['field'])
                     ->latest('id')->value('corrected_value') ?? $fields[$data['field']];
-                $apply = function () use ($unit, $subject, $data, $actor, $previous) {
+                $apply = function () use ($unit, $subject, $data, $actor, $previous, $record) {
                     Execution::require($data['previous'] === $previous, '该值已被更正，请刷新后重试。');
                     Execution::require($data['previous'] !== $data['value'], '更正值与当前记录相同。');
                     DB::table('execution_record_corrections')->insert([
                         'pass_id' => $subject, 'field_key' => $data['field'], 'original_value' => $data['previous'],
                         'corrected_value' => $data['value'], 'reason' => $data['reason'], 'corrected_by' => $actor->id, 'corrected_at' => now(),
                     ]);
-                    Execution::event($unit, $actor, 'completed_record_corrected', ['pass' => $subject, ...$data]);
+                    Execution::event($unit, $actor, 'completed_record_corrected', ['pass' => $subject,
+                        'step' => $record->step_no, 'cycle' => $record->cycle, ...$data]);
                 };
             }
 

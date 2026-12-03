@@ -912,11 +912,12 @@ export default function WorkOrderTraveler() {
                     'production_time_resume',
                     'production_time_handoff',
                     'production_time_takeover',
+                    'completed_record_corrected',
                 ].includes(h.parameters?.event),
             )
             .map((h) => [
                 h.processed_at,
-                h.workstation?.name || '整机',
+                h.workstation?.name || (h.parameters?.step ? stepName(plan, h.parameters.step) : '整机'),
                 {
                     fqc_signed: 'FQC 放行',
                     ipqc_hold_cleared: '解除巡检冻结',
@@ -938,6 +939,7 @@ export default function WorkOrderTraveler() {
                     production_time_resume: '恢复工位作业',
                     production_time_handoff: '交接下一班',
                     production_time_takeover: '扫码接续作业',
+                    completed_record_corrected: '完工记录更正',
                 }[h.parameters.event],
                 h.operator?.name,
                 [
@@ -954,6 +956,8 @@ export default function WorkOrderTraveler() {
                     h.parameters?.hold && '冻结记录 #' + h.parameters.hold,
                     h.parameters?.signature_id && '已本人核验',
                     h.parameters?.note,
+                    h.parameters?.event === 'completed_record_corrected' &&
+                        (h.parameters.field + ' · ' + h.parameters.previous + ' → ' + h.parameters.value + ' · ' + h.parameters.reason),
                 ]
                     .filter(Boolean)
                     .join(' · '),
