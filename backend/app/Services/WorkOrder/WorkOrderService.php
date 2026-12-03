@@ -99,6 +99,7 @@ class WorkOrderService
         $rule = self::transition($action);
 
         return $rule !== null && in_array($workOrder->status, $rule['from'], true)
+            && ($action !== 'cancel' || ! $workOrder->execution_release_id)
             && (! in_array($rule['to'], [WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE], true) || ! $workOrder->plannedStartBlocker());
     }
 
@@ -120,6 +121,10 @@ class WorkOrderService
         $rule = self::transition($action);
         if ($rule === null) {
             return ['ok' => false, 'message' => 'Unknown action.'];
+        }
+
+        if ($action === 'cancel' && $workOrder->execution_release_id) {
+            return ['ok' => false, 'message' => '逐台工单须在计划与授权中取消未上线范围。'];
         }
 
         if (in_array($rule['to'], [WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE], true) && ($message = $workOrder->plannedStartBlocker())) {

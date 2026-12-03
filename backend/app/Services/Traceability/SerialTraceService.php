@@ -133,7 +133,8 @@ class SerialTraceService
             }
             // `skip_fail_policy`: a verdict kept as history only (an import of old
             // tester logs), which must not block or scrap units long since shipped.
-            if (($data['result'] ?? null) === 'fail' && ($data['parameters']['event'] ?? null) !== 'scrapped' && empty($data['skip_fail_policy'])) {
+            if (! $unit->workOrder?->execution_release_id && ($data['result'] ?? null) === 'fail'
+                && ($data['parameters']['event'] ?? null) !== 'scrapped' && empty($data['skip_fail_policy'])) {
                 $this->applyFailPolicy($unit, $entry, $operator);
             }
             // A hold from failed tests waits for a retest: a pass lifts it (policy
@@ -641,6 +642,13 @@ class SerialTraceService
     public function scrapUnit(SerialUnit $unit, User $operator, string $reason, ?int $workstationId = null): SerialUnit
     {
         return DB::transaction(function () use ($unit, $operator, $reason, $workstationId) {
+            if ($unit->workOrder?->execution_release_id) {
+                $recorded = DB::table('execution_scrap_decisions as d')->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
+                    ->where('c.serial_unit_id', $unit->id)->exists();
+                if (! $recorded) {
+                    throw new BindingException('逐台整机须先登记已生效的企业报废批准依据。');
+                }
+            }
             if ($unit->status === SerialUnit::STATUS_SHIPPED) {
                 throw new BindingException(__('Unit :sn is :status and can no longer be bound.', ['sn' => $unit->display_id, 'status' => $unit->status_label]));
             }

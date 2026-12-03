@@ -202,7 +202,7 @@ class UnitWorklist
         }
         $first = $plan['steps'][0];
         $open = in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true) && ! $orderBlocker;
-        $remaining = max(0, (int) $order->planned_qty - $cards->count());
+        $remaining = app(WorkOrderPlanService::class)->launchCapacity($order);
 
         return ['url' => $url, 'tasks' => $tasks, 'units' => $units, 'remaining' => $remaining, 'launched' => $cards->count(),
             'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $candidates($first) !== [],

@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Models\Concerns\HasCustomFields;
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Services\Execution\WorkOrderPlanService;
 use App\Support\CurrencyRegistry;
 use App\Traits\Auditable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -17,6 +18,18 @@ class WorkOrder extends Model
 {
     use Auditable, HasCustomFields, HasFactory, HasTenant;
     use SoftDeletesWithAudit;
+
+    private bool $adjustingExecutionPlan = false;
+
+    public function applyExecutionPlanTarget(int $quantity, string $status): void
+    {
+        $this->adjustingExecutionPlan = true;
+        try {
+            $this->update(['planned_qty' => $quantity, 'status' => $status]);
+        } finally {
+            $this->adjustingExecutionPlan = false;
+        }
+    }
 
     /**
      * Recompute the automatic priority score from the configured rules whenever
@@ -36,8 +49,10 @@ class WorkOrder extends Model
                 && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
                 \App\Services\Execution\Execution::require(false,'受控工单需从待接单状态完成锁版，才能投入生产。');
             }
-            if ($workOrder->exists && $workOrder->getOriginal('execution_release_id') && $workOrder->isDirty(['product_type_id','product_revision_id','line_id','process_snapshot','planned_qty'])) {
-                \App\Services\Execution\Execution::require(false, '工单已锁版，请从逐台生产的工程变更入口修改未上线范围。');
+            if ($workOrder->exists && $workOrder->getOriginal('execution_release_id')) {
+                \App\Services\Execution\Execution::require(! $workOrder->isDirty(['product_type_id', 'product_revision_id', 'line_id', 'process_snapshot']), '工单已锁版，请从逐台生产的工程变更入口修改未上线范围。');
+                $changesPlan = $workOrder->isDirty('planned_qty') || ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_CANCELLED);
+                \App\Services\Execution\Execution::require(! $changesPlan || $workOrder->adjustingExecutionPlan, '逐台工单须在计划与授权中减量或取消未上线范围。');
             }
             if ($workOrder->exists && $workOrder->isDirty('status') && $workOrder->status === self::STATUS_ACCEPTED
                 && ! $workOrder->execution_release_id && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
@@ -45,7 +60,7 @@ class WorkOrder extends Model
                 $workOrder->execution_release_id = app(\App\Services\Execution\ReleaseService::class)->release($workOrder, $workOrder->productRevision, auth()->user());
             }
             if ($workOrder->exists && $workOrder->execution_release_id && ($workOrder->isDirty('produced_qty') || ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_DONE))) {
-                $done = \Illuminate\Support\Facades\DB::table('execution_cards')->where('work_order_id', $workOrder->id)->whereNotNull('completed_at')->count();
+                $done = WorkOrderPlanService::completedCards($workOrder)->count();
                 \App\Services\Execution\Execution::require((float) $workOrder->produced_qty <= $done
                     && ($workOrder->status !== self::STATUS_DONE || $done >= $workOrder->planned_qty), '逐台工序尚未完成，不能按批次直接报完工。');
             }

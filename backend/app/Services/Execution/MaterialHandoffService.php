@@ -89,7 +89,7 @@ class MaterialHandoffService
         Execution::require($lot->status === MaterialLot::STATUS_RELEASED && $lot->warehouse_id, '批次未放行、未上架或实物版本与 BOM 不符。');
         $approved = DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $lot->material_id)
             ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity');
-        $capacity = $perUnit * ($order->planned_qty - DB::table('execution_cards')->where('work_order_id', $order->id)->count());
+        $capacity = $perUnit * app(WorkOrderPlanService::class)->launchCapacity($order);
         $started = DB::table('execution_cards')->where('work_order_id', $order->id)->selectRaw('release_id, count(*) as n')->groupBy('release_id')->get();
         foreach ($started as $group) {
             $entry = collect(Execution::directBom(Execution::plan($group->release_id)))->where('id', $lot->material_id)

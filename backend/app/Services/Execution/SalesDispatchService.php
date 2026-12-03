@@ -49,7 +49,8 @@ class SalesDispatchService
             $plan = Execution::plan($card->release_id);
             Execution::require($unit->serial_no === $row['serial'] && $unit->workOrder->product_type_id === $line->product_type_id
                 && $plan['revision'] === $line->revision && ($customer === null || $customer === $line->customer_code)
-                && (! $unit->workOrder->customer_order_no || $unit->workOrder->customer_order_no === $salesOrder),
+                && (! $unit->workOrder->customer_order_no || $unit->workOrder->customer_order_no === $salesOrder)
+                && (! $unit->workOrder->execution_sales_line_id || (int) $unit->workOrder->execution_sales_line_id === (int) $line->id),
                 '整机成品编号、产品版本、工单销售单号或客户与销售行不符。');
             $customer = $line->customer_code;
             Execution::require(! isset($entries[$card->id]) && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '同一 SN 已列入发运计划。');
@@ -68,7 +69,7 @@ class SalesDispatchService
         $expected = collect($containerUnits)->flatten()->unique()->sort()->values()->all();
         $selected = collect(array_column($entries, 'serial_unit_id'))->sort()->values()->all();
         Execution::require($expected === $selected, '请扫描实际发运的整箱或整托，清单须包含容器内的全部整机。');
-        foreach ($lines->whereIn('line_no', array_keys($counts)) as $line) {
+        foreach ($lines->whereIn('id', array_keys($counts)) as $line) {
             $reserved = DB::table('execution_dispatch_units')->where('sales_line_id', $line->id)->count();
             Execution::require($reserved + ($counts[$line->id] ?? 0) <= $line->quantity, '发运数量超过销售行可发数量。');
         }
@@ -112,6 +113,7 @@ class SalesDispatchService
             $matches = DB::table('execution_sales_lines as s')->where('s.tenant_key', $actor->tenant_id ?? 0)
                 ->where('s.active', true)->where('s.product_type_id', $order->product_type_id)->where('s.revision', $plan['revision'])
                 ->when($order->customer_order_no, fn ($q) => $q->where('s.order_no', $order->customer_order_no))
+                ->when($order->execution_sales_line_id, fn ($q) => $q->where('s.id', $order->execution_sales_line_id))
                 ->when($salesOrder, fn ($q) => $q->where('s.order_no', $salesOrder))
                 ->whereRaw('s.quantity > (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)')
                 ->orderBy('s.order_no')->orderBy('s.line_no')->get(['s.order_no', 's.line_no', 's.customer_code']);

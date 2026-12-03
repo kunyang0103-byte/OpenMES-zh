@@ -285,6 +285,85 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertEquals(1, $lot->fresh()->quantity_available);
     }
 
+    public function test_sales_plan_warning_is_non_blocking_and_identical_requests_are_idempotent(): void
+    {
+        $this->setupOrder(2);
+        $salesId = DB::table('execution_sales_lines')->where(['order_no' => 'CDU-SO', 'line_no' => '10'])->value('id');
+        $revisionId = $this->fixture['revisions']['A']->id;
+        $this->asRole('pmc')->getJson('/operator/execution/sales-lines?'.http_build_query(['order_no' => 'CDU-SO', 'revision_id' => $revisionId]))
+            ->assertOk()->assertJsonPath('0.remaining', 98);
+
+        $params = ['order_no' => 'MORE', 'sales_line_id' => $salesId, 'revision_id' => $revisionId,
+            'splits' => [['line_id' => $this->fixture['line']->id, 'quantity' => 100]]];
+        $warning = '销售行 CDU-SO/10 计划余量 98 台，本次下达 100 台，超出 2 台。工单已下达。';
+        $this->act('pmc', 'create-order', $params)->assertSessionHas('warning', $warning);
+        $this->act('pmc', 'create-order', $params)->assertSessionHas('warning', $warning);
+        $this->assertSame(1, WorkOrder::where('order_no', 'MORE')->count());
+        $params['splits'][0]['quantity'] = 101;
+        $this->act('pmc', 'create-order', $params, false);
+
+        unset($params['sales_line_id']);
+        $params['order_no'] = 'UNLINKED';
+        $this->act('pmc', 'create-order', $params)->assertSessionMissing('warning');
+        $this->assertNull(WorkOrder::where('order_no', 'UNLINKED')->sole()->execution_sales_line_id);
+    }
+
+    public function test_split_to_an_incompatible_line_leaves_no_partial_plan(): void
+    {
+        $this->setupOrder(2);
+        $otherLine = \App\Models\Line::factory()->create(['is_active' => true]);
+        $this->fixture['users']['pmc']->lines()->attach($otherLine->id);
+        $this->act('pmc', 'create-order', ['order_no' => 'SPLIT', 'revision_id' => $this->fixture['revisions']['A']->id,
+            'splits' => [['line_id' => $this->fixture['line']->id, 'quantity' => 2], ['line_id' => $otherLine->id, 'quantity' => 3]]], false);
+        $this->assertDatabaseMissing('execution_order_groups', ['reference' => 'SPLIT']);
+        $this->assertDatabaseMissing('work_orders', ['order_no' => 'SPLIT-01']);
+        $this->assertDatabaseMissing('work_orders', ['order_no' => 'SPLIT-02']);
+    }
+
+    public function test_cancelling_the_unlaunched_remainder_preserves_genealogy_and_approved_scrap_gets_one_new_unit(): void
+    {
+        $this->setupOrder(2);
+        $receipt = $this->receive(2, 10.0, 'plan');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(2, 'ISSUE-PLAN');
+        $this->launch(1);
+        $this->act('operator', 'bind', ['serial' => 'E-PSN-1', 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1]);
+        $unit = SerialUnit::where('psn', 'E-PSN-1')->sole();
+        $fixed = ['order_id' => $this->order->id];
+        $this->act('pmc', 'adjust-plan', [...$fixed, 'request_key' => 'too-low', 'new_target' => 0, 'reason' => '计划减少'], false);
+        $cancel = [...$fixed, 'request_key' => 'cancel-unlaunched', 'cancel_remaining' => 1, 'reason' => '客户减量'];
+        $this->act('pmc', 'adjust-plan', $cancel);
+        $this->act('pmc', 'adjust-plan', $cancel);
+        $this->assertDatabaseCount('execution_plan_adjustments', 1);
+        $this->assertEquals(1, $this->order->fresh()->planned_qty);
+        $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $this->order->fresh()->status);
+        $this->assertEquals(1, $unit->batch->target_qty);
+        $this->launch(2, false);
+
+        $serial = [...$fixed, 'serial' => $unit->psn];
+        $this->act('pmc', 'authorize-replacement', $serial, false);
+        $this->assertSame(SerialUnit::STATUS_IN_PRODUCTION, $unit->fresh()->status);
+        $proof = [...$serial, 'approval_reference' => 'QA-DECISION-42', 'approved_by_name' => '企业批准人',
+            'approved_on' => today()->toDateString(), 'reason' => '登记企业终审凭据'];
+        $this->act('quality', 'register-scrap', $proof);
+        $this->act('quality', 'register-scrap', $proof);
+        $this->assertSame(SerialUnit::STATUS_SCRAPPED, $unit->fresh()->status);
+        $this->assertCount(1, $unit->components()->whereNull('unbound_at')->get());
+        $this->launch(2, false);
+
+        $this->act('pmc', 'authorize-replacement', $serial);
+        $this->act('pmc', 'authorize-replacement', $serial);
+        $this->launch(2);
+        $this->launch(2);
+        $this->launch(3, false);
+        $new = SerialUnit::where('psn', 'E-PSN-2')->sole();
+        $this->assertSame($this->order->id, $new->work_order_id);
+        $this->assertDatabaseHas('execution_scrap_decisions', ['original_card_id' => \App\Services\Execution\Execution::card($unit)->id,
+            'replacement_card_id' => \App\Services\Execution\Execution::card($new)->id, 'approval_reference' => 'QA-DECISION-42']);
+        $this->assertDatabaseCount('execution_scrap_decisions', 1);
+    }
+
     public function test_personal_workspace_and_legacy_unit_links_open_the_correct_role_and_traveler(): void
     {
         $this->setupOrder(2);

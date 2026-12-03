@@ -56,11 +56,14 @@ class UnitProductionService
             }
         }
         $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
-        Execution::require($count < $order->planned_qty, '上线台数已达到工单计划。');
+        $planning = app(WorkOrderPlanService::class);
+        $capacity = $planning->launchCapacity($order);
+        Execution::require($capacity > 0, '上线台数已达到工单计划，请核对补投授权。');
         $this->assertNoMaterialShortages($this->launchShortages($order, $plan));
-        $batches = $order->batches()->where('snapshot_version', $plan['version'])->orderBy('id')->get();
+        $batches = $order->batches()->where('snapshot_version', $plan['version'])
+            ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])->orderBy('id')->get();
         $batch = $batches->first(fn ($b) => DB::table('execution_cards')->where('batch_id', $b->id)->count() < $b->target_qty);
-        $batch ??= app(WorkOrderService::class)->createBatch($order, $order->planned_qty - $count, $station);
+        $batch ??= app(WorkOrderService::class)->createBatch($order, $capacity, $station);
         Execution::require(! DB::table('execution_holds')->where('batch_id', $batch->id)->whereNull('card_id')->whereNull('cleared_at')->exists(), '该生产批次正处于巡检冻结。');
         // Keep the internal process identifier aligned with SN for existing scanner and device entry points.
         $sn = $requiresLabel ? $labels->reserveSerial($order, $actor, $sn) : null;
@@ -73,7 +76,7 @@ class UnitProductionService
             throw $e;
         }
         Execution::claim($unit, $psn);
-        DB::table('execution_cards')->insert(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
+        $cardId = DB::table('execution_cards')->insertGetId(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
             'serial_unit_id' => $unit->id, 'ordinal' => $count + 1, 'created_at' => now(), 'updated_at' => now()]);
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
@@ -82,6 +85,7 @@ class UnitProductionService
         } else {
             Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $station);
         }
+        $planning->linkReplacement($order, $unit, $cardId, $actor);
 
         return $unit;
     }
@@ -287,9 +291,10 @@ class UnitProductionService
                 ->where('step_no', $step->step_number)->whereNull('invalidated_at')->whereNotNull('finished_at')->count();
             $step->update(['passed_qty' => $count, 'status' => $count >= $batch->target_qty ? 'DONE' : ($count > 0 ? 'IN_PROGRESS' : 'READY')]);
         }
-        $produced = (clone $cards)->whereNotNull('completed_at')->count();
-        $batch->update(['produced_qty' => $produced, 'status' => $produced >= $batch->target_qty ? 'DONE' : 'IN_PROGRESS']);
-        $total = DB::table('execution_cards')->where('work_order_id', $order->id)->whereNotNull('completed_at')->count();
+        $produced = WorkOrderPlanService::completedCards($order)->where('c.batch_id', $batch->id)->count();
+        $settled = app(WorkOrderPlanService::class)->settledBatchCards($batch);
+        $batch->update(['produced_qty' => $produced, 'status' => $settled >= $batch->target_qty ? 'DONE' : 'IN_PROGRESS']);
+        $total = WorkOrderPlanService::completedCards($order)->count();
         $order->update(['produced_qty' => $total, 'status' => $total >= $order->planned_qty ? 'DONE' : 'IN_PROGRESS']);
     }
 

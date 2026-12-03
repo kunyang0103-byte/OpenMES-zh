@@ -20,6 +20,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\OperatorWorkspace;
 use App\Support\InspectionPermissions;
@@ -58,6 +59,10 @@ class ExecutionController extends Controller
             }
         } elseif ($orderNo = $request->query('order')) {
             $order = (clone $orders)->where('order_no', $orderNo)->first();
+            if (! $order && $request->query('area') === 'setup') {
+                $groups = DB::table('execution_order_groups')->where('tenant_key', $actor->tenant_id ?? 0)->where('reference', $orderNo);
+                $order = (clone $orders)->whereIn('execution_order_group_id', $groups->select('id'))->orderBy('id')->first();
+            }
         }
         $workspace = app(OperatorWorkspace::class);
         $profile = $workspace->profile($request, $actor);
@@ -98,9 +103,11 @@ class ExecutionController extends Controller
                 : redirect()->route('operator.execution.index', ['area' => 'trace']);
         }
         $orderData = null;
+        $planning = app(WorkOrderPlanService::class);
+        $canPlan = $area === 'setup' && WorkOrderPlanService::canPlan($actor);
         if ($order) {
             $orderData = [...$order->only('id', 'order_no', 'status', 'planned_qty', 'produced_qty', 'customer_order_no'),
-                'has_unlaunched' => DB::table('execution_cards')->where('work_order_id', $order->id)->count() < $order->planned_qty,
+                'has_unlaunched' => $planning->launchCapacity($order) > 0,
                 'revision_id' => $order->product_revision_id, 'product_type_id' => $order->product_type_id,
                 'plan' => Execution::plan($order->execution_release_id),
                 'available_materials' => $area === 'materials' ? app(MaterialReadiness::class)->forOrder($order, $actor) : null,
@@ -160,6 +167,8 @@ class ExecutionController extends Controller
             'availableAreas' => $availableAreas, 'requestedOrder' => $request->query('order'),
             'areaLabel' => collect($profile['tabs'] ?? [])->firstWhere('area', $area)['label'] ?? $areas[$area],
             'orders' => (clone $orders)->latest('id')->limit(120)->get(['id', 'order_no', 'status']),
+            'canPlan' => $canPlan,
+            'planning' => $order && $area === 'setup' ? $this->planning($order, $orders, $planning) : null,
             'revisions' => $revisionRows, 'stations' => $stations,
             'lines' => $area === 'setup' ? Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
                 ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('id', $actor->lines()->pluck('lines.id')))
@@ -183,6 +192,43 @@ class ExecutionController extends Controller
                     ->whereIn('dc.work_order_id', (clone $orders)->select('id'))->select('ds.shipment_id'))
                 ->latest('id')->limit(50)->get(['id', 'shipment_no', 'status', 'erp_reference']) : [],
         ]);
+    }
+
+    private function planning(WorkOrder $order, $orders, WorkOrderPlanService $planning): array
+    {
+        $group = $order->execution_order_group_id
+            ? DB::table('execution_order_groups')->find($order->execution_order_group_id, ['reference', 'warning']) : null;
+        $siblings = $group ? (clone $orders)->where('execution_order_group_id', $order->execution_order_group_id)
+            ->with('line:id,name')->orderBy('id')->get(['id', 'order_no', 'line_id', 'status', 'planned_qty', 'produced_qty']) : collect([$order]);
+
+        return [
+            'reference' => $group?->reference,
+            'warning' => $group?->warning,
+            'orders' => $siblings->map(fn ($sibling) => [...$sibling->only('id', 'order_no', 'status', 'planned_qty', 'produced_qty'), 'line' => $sibling->line?->name]),
+            'target' => $siblings->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED])->sum('planned_qty'),
+            'produced' => $siblings->sum('produced_qty'),
+            'launched' => $planning->launchedSlots($order),
+            'requestKey' => (string) Str::ulid(),
+            'adjustments' => DB::table('execution_plan_adjustments')->where('work_order_id', $order->id)->latest('id')
+                ->get(['prior_target', 'new_target', 'launched_slots', 'cancel_remaining', 'reason', 'created_at']),
+            'decisions' => $planning->decisions($order)->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+                ->leftJoin('execution_cards as n', 'n.id', '=', 'd.replacement_card_id')->leftJoin('serial_units as v', 'v.id', '=', 'n.serial_unit_id')
+                ->orderBy('d.id')->get(['d.id', 'd.approval_reference', 'd.approved_by_name', 'd.approved_on', 'd.replacement_requested_at',
+                    'u.serial_no', 'u.psn', 'v.serial_no as replacement_sn', 'v.psn as replacement_psn']),
+        ];
+    }
+
+    public function salesLines(Request $request, WorkOrderPlanService $planning): JsonResponse
+    {
+        $actor = $request->user();
+        abort_unless(WorkOrderPlanService::canPlan($actor), 403);
+        $data = $request->validate(['order_no' => 'required|string|max:80', 'revision_id' => 'required|integer|min:1']);
+        $revision = ProductRevision::whereHas('productType', fn ($query) => $query->where('tenant_id', $actor->tenant_id))->findOrFail($data['revision_id']);
+        $sales = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $data['order_no'])
+            ->where('active', true)->where('product_type_id', $revision->product_type_id)->where('revision', $revision->revision_code)->orderBy('line_no')->get();
+
+        return response()->json($sales->map(fn ($line) => ['id' => $line->id, 'order_no' => $line->order_no,
+            'line_no' => $line->line_no, 'remaining' => $planning->salesRemaining($line)]));
     }
 
     private function transfers(WorkOrder $order, bool $warehouse)

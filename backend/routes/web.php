@@ -304,6 +304,7 @@ Route::middleware('auth')->group(function () {
             Route::post('/{report}/review', 'review')->whereNumber('report');
             Route::get('/{report}/original', 'original')->whereNumber('report');
         });
+        Route::get('/execution/sales-lines', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'salesLines'])->name('execution.sales-lines');
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
             Route::get('/', 'index')->name('index');

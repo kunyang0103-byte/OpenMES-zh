@@ -10,6 +10,7 @@ import RecipeEditor from './RecipeEditor';
 import Manifest from './Manifest';
 import FinishedStock from './FinishedStock';
 import MaterialSign from './MaterialSign';
+import { CreateWorkOrderPlan, ManageWorkOrderPlan } from './WorkOrderPlanning';
 const sectionNames = {
     production: '逐台作业',
     materials: '领退料',
@@ -47,7 +48,7 @@ export default function Workbench() {
     const traveler = (id) => (admin ? '/admin/work-orders/' : '/operator/work-order/') + id + '/traveler';
     const sections = Object.entries(page.availableAreas);
     const listedOrders = orders.filter((o) => area !== 'materials' || !['DONE', 'CANCELLED'].includes(o.status));
-    const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && engineer);
+    const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && (engineer || quality || page.canPlan));
     const showSerial = ['production', 'quality', 'trace'].includes(area);
     const [scan, setScan] = useState(page.searched || '');
     const [traceTerm, setTraceTerm] = useState(page.traceTerm || '');
@@ -543,25 +544,12 @@ export default function Workbench() {
                 )}
                 {area === 'setup' && (
                     <>
-                        {allowed('create work orders') &&
-                            revs.length > 0 &&
-                            lineOpts.length > 0 &&
-                            actions('下达并接收工单', 'create-order', {}, [
-                                field('order_no', '新工单号'),
-                                field('sales_order', '关联销售单号', {
-                                    optional: true,
-                                }),
-                                choice('revision_id', '已发布产品版本', revs, revs.length === 1 ? revs[0].value : ''),
-                                choice('line_id', '生产线', lineOpts, lineOpts.length === 1 ? lineOpts[0].value : ''),
-                                field('quantity', '计划台数', {
-                                    type: 'number',
-                                    min: 1,
-                                    step: 1,
-                                }),
-                            ])}
-                        {allowed('create work orders') && (!revs.length || !lineOpts.length) && (
+                        {page.canPlan && revs.length > 0 && lineOpts.length > 0 && <CreateWorkOrderPlan revisions={revs} lines={lineOpts} />}
+                        {page.canPlan && (!revs.length || !lineOpts.length) && (
                             <p className={panel}>下达前需要已确认的产品版本和启用的生产线。</p>
                         )}
+                        {order && page.planning && <ManageWorkOrderPlan order={order} planning={page.planning}
+                            canPlan={page.canPlan} canRecordScrap={quality} today={page.today} />}
                         {quality && page.samplingPlans.length > 0 && <SamplingRules options={page.samplingPlans} />}
                         {(engineer || quality) && (
                             <div className={panel + ' flex flex-wrap gap-4 text-om-accent'}>

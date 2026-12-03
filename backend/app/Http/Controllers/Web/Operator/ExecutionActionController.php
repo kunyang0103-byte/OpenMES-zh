@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\User;
-use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
@@ -19,17 +18,18 @@ use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
-use App\Services\WorkOrder\WorkOrderService;
 use App\Support\InspectionPermissions;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 
 class ExecutionActionController extends Controller
 {
@@ -45,6 +45,7 @@ class ExecutionActionController extends Controller
         $text = 'required|string|max:100';
         $qty = 'required|numeric|decimal:0,3|gt:0|max:999999999';
         $reason = 'required|string|max:1500';
+        $planQty = 'integer|min:1|max:999999';
         $checks = ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict'];
         $order = ['order_id' => $id];
         $unit = ['serial' => $text];
@@ -56,7 +57,15 @@ class ExecutionActionController extends Controller
                 'rules.*.checks' => 'present|array', 'rules.*.checks.*' => 'string|max:200', 'fqc' => 'required|array|min:1', 'fqc.*' => 'string|max:200|distinct:strict',
                 ...TestReportPolicy::rules('rules.*.test_report')],
             'approve-recipe' => ['revision_id' => $id, 'recipe' => 'nullable|string|size:64'],
-            'create-order' => ['order_no' => $text, 'sales_order' => 'nullable|string|max:80', 'revision_id' => $id, 'line_id' => $id, 'quantity' => 'required|integer|min:1|max:999999'],
+            'create-order' => ['order_no' => $text, 'sales_order' => 'nullable|string|max:80', 'sales_line_id' => 'nullable|integer|min:1',
+                'revision_id' => $id, 'line_id' => 'required_without:splits|integer|min:1',
+                'quantity' => 'required_without:splits|'.$planQty, 'splits' => 'sometimes|required|array|min:1|prohibits:line_id,quantity',
+                'splits.*.line_id' => $id.'|distinct', 'splits.*.quantity' => 'required|'.$planQty],
+            'adjust-plan' => [...$order, 'request_key' => 'required|string|max:64', 'new_target' => [Rule::requiredIf(! $request->boolean('cancel_remaining')), 'integer', 'min:0', 'max:999999'],
+                'cancel_remaining' => 'sometimes|boolean', 'reason' => $reason],
+            'register-scrap' => [...$order, ...$unit, 'approval_reference' => 'required|string|max:150',
+                'approved_by_name' => $text, 'approved_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'reason' => $reason],
+            'authorize-replacement' => [...$order, ...$unit],
             'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],
             'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
             'certify' => ['qualification_id' => $id],
@@ -93,9 +102,10 @@ class ExecutionActionController extends Controller
         $unitCode = $d['serial'] ?? null;
         $resultOrder = null;
         $createdShipment = null;
+        $warning = null;
         $filePath = null;
         try {
-            DB::transaction(function () use ($action, $d, $actor, $request, &$unitCode, &$resultOrder, &$createdShipment, &$filePath) {
+            DB::transaction(function () use ($action, $d, $actor, $request, &$unitCode, &$resultOrder, &$createdShipment, &$filePath, &$warning) {
                 $release = app(ReleaseService::class);
                 $material = app(MaterialHandoffService::class);
                 $production = app(UnitProductionService::class);
@@ -103,6 +113,9 @@ class ExecutionActionController extends Controller
                 $lotQuality = app(ReceivingResolutionService::class);
                 $trace = app(SerialTraceService::class);
                 $order = isset($d['order_id']) ? Execution::order($d['order_id'], $actor) : null;
+                if ($order && in_array($action, ['register-scrap', 'authorize-replacement'], true)) {
+                    Execution::require(Execution::lookup($d['serial'], $actor)?->work_order_id === $order->id, '整机与所选工单不匹配。');
+                }
                 $unit = isset($d['serial']) ? Execution::unit($d['serial'], $actor) : null;
                 if ($order) {
                     Execution::require((bool) $order->execution_release_id, '请选择已锁版的逐台工单。');
@@ -115,16 +128,20 @@ class ExecutionActionController extends Controller
                     case 'approve-recipe': $release->approve($revision, $actor, $d['recipe'] ?? null);
                         break;
                     case 'create-order':
-                        Execution::authorize($actor, 'create work orders');
-                        abort_unless($actor->can('create', WorkOrder::class), 403);
-                        $line = \App\Models\Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->findOrFail($d['line_id']);
-                        Execution::require($actor->hasAnyRole(['Admin', 'Supervisor']) || $actor->lines()->where('lines.id', $line->id)->exists(), '未获此产线授权。');
-                        Execution::require(! WorkOrder::where('order_no', $d['order_no'])->exists(), '工单号已存在。');
-                        $o = app(WorkOrderService::class)->createWorkOrder(['order_no' => $d['order_no'], 'customer_order_no' => $d['sales_order'] ?? null,
-                            'product_type_id' => $revision->product_type_id, 'product_revision_id' => $revision->id, 'line_id' => $line->id, 'planned_qty' => $d['quantity']]);
-                        $result = WorkOrderService::applyTransition($o, 'accept');
-                        Execution::require($result['ok'] && $o->fresh()->execution_release_id, '接单失败，请检查版本及权限。');
-                        $resultOrder = $o->order_no;
+                        $result = app(WorkOrderPlanService::class)->create($d, $revision, $actor);
+                        $resultOrder = $result['order']->order_no;
+                        $warning = $result['warning'];
+                        break;
+                    case 'adjust-plan':
+                        app(WorkOrderPlanService::class)->adjust($order, $d, $actor);
+                        break;
+                    case 'register-scrap':
+                        app(WorkOrderPlanService::class)->recordScrap($order, $unit, $d, $actor);
+                        $unitCode = null;
+                        break;
+                    case 'authorize-replacement':
+                        app(WorkOrderPlanService::class)->requestReplacement($order, $unit, $actor);
+                        $unitCode = null;
                         break;
                     case 'change-revision': $release->changeRemaining($order->id, $revision, $d['reason'], $actor);
                         break;
@@ -230,10 +247,10 @@ class ExecutionActionController extends Controller
             return redirect('/logistics/loading/'.$createdShipment->id);
         }
 
-        return $this->redirectAfterAction($request, $action, $unitCode, $resultOrder);
+        return $this->redirectAfterAction($request, $action, $unitCode, $resultOrder, $warning);
     }
 
-    private function redirectAfterAction(Request $request, string $action, ?string $unitCode, ?string $resultOrder = null): RedirectResponse
+    private function redirectAfterAction(Request $request, string $action, ?string $unitCode, ?string $resultOrder = null, ?string $warning = null): RedirectResponse
     {
         $actor = $request->user();
         if ($request->boolean('return_traveler') && $unitCode && ($performed = Execution::lookup($unitCode,$actor))) {
@@ -244,7 +261,9 @@ class ExecutionActionController extends Controller
                 'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
                 ->with('success','作业记录已保存。');
         }
-        return redirect()->route('operator.execution.index',array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $request->input('area','production')]))
-            ->with('success','操作已登记。');
+        $area = in_array($action, ['create-order', 'adjust-plan', 'register-scrap', 'authorize-replacement'], true)
+            ? 'setup' : $request->input('area', 'production');
+        return redirect()->route('operator.execution.index', array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $area]))
+            ->with($warning ? 'warning' : 'success', $warning ?? '操作已登记。');
     }
 }

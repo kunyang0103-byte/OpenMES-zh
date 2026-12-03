@@ -149,12 +149,12 @@ class WorkOrderController extends Controller
     public function cancel(WorkOrder $workOrder): JsonResponse
     {
         $this->authorize('update', $workOrder);
-        if (in_array($workOrder->status, WorkOrder::TERMINAL_STATUSES, true)) {
+        $result = WorkOrderService::applyTransition($workOrder, 'cancel');
+        if (! $result['ok']) {
             return response()->json([
-                'message' => 'Cannot cancel a work order that is already in a terminal state.',
+                'message' => $result['message'],
             ], 422);
         }
-        $workOrder->update(['status' => WorkOrder::STATUS_CANCELLED]);
 
         return response()->json([
             'message' => 'Work order cancelled',

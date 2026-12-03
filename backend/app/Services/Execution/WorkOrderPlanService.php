@@ -1,0 +1,250 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\Batch;
+use App\Models\Line;
+use App\Models\ProductRevision;
+use App\Models\SerialUnit;
+use App\Models\StockDocument;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Traceability\SerialTraceService;
+use App\Services\WorkOrder\WorkOrderService;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+
+class WorkOrderPlanService
+{
+    public static function canPlan(User $actor): bool
+    {
+        return Execution::can($actor, 'create work orders') && $actor->can('create', WorkOrder::class);
+    }
+
+    public function create(array $input, ProductRevision $revision, User $actor): array
+    {
+        abort_unless(self::canPlan($actor), 403);
+
+        $splits = collect($input['splits'] ?? [['line_id' => $input['line_id'], 'quantity' => $input['quantity']]])
+            ->map(fn ($row) => ['line_id' => (int) $row['line_id'], 'quantity' => (int) $row['quantity']])
+            ->sortBy('line_id')->values();
+        $reference = trim($input['order_no']);
+        $salesId = isset($input['sales_line_id']) ? (int) $input['sales_line_id'] : null;
+        $legacySalesOrder = $input['sales_order'] ?? null;
+        $key = ['tenant_key' => $actor->tenant_id ?? 0, 'reference' => $reference];
+        $fingerprint = hash('sha256', Execution::json([$revision->id, $salesId, $legacySalesOrder, $splits->all()]));
+
+        return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $key, $fingerprint) {
+            $lineIds = Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+                ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($query) => $query->whereIn('id', $actor->lines()->pluck('lines.id')))
+                ->whereIn('id', $splits->pluck('line_id'))->pluck('id');
+            Execution::require($lineIds->count() === $splits->count(), '请选择不同的、已启用且有权限的生产线。');
+
+            $inserted = DB::table('execution_order_groups')->insertOrIgnore([...$key, 'fingerprint' => $fingerprint,
+                'created_by' => $actor->id, 'created_at' => now()]);
+            $group = DB::table('execution_order_groups')->where($key)->lockForUpdate()->firstOrFail();
+            Execution::require(hash_equals($group->fingerprint, $fingerprint), '计划编号已用于另一份工单计划。');
+            if (! $inserted) {
+                $order = WorkOrder::where('execution_order_group_id', $group->id)->forUser($actor)->orderBy('id')->firstOrFail();
+
+                return ['order' => $order, 'warning' => $group->warning];
+            }
+
+            $sales = null;
+            $warning = null;
+            if ($salesId || $legacySalesOrder) {
+                $matches = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)
+                    ->where('active', true)->where('product_type_id', $revision->product_type_id)
+                    ->where('revision', $revision->revision_code)->when($salesId, fn ($query) => $query->where('id', $salesId))
+                    ->when($legacySalesOrder, fn ($query) => $query->where('order_no', $legacySalesOrder))->orderBy('id')->limit(2)->lockForUpdate()->get();
+                Execution::require($matches->count() <= 1 && (! $salesId || $matches->isNotEmpty()), '请选择与产品和版本匹配的有效销售行。');
+                $sales = $matches->first();
+            }
+            if ($sales) {
+                $remaining = $this->salesRemaining($sales);
+                $requested = $splits->sum('quantity');
+                if ($requested > $remaining) {
+                    $warning = "销售行 {$sales->order_no}/{$sales->line_no} 计划余量 {$remaining} 台，本次下达 {$requested} 台，超出 ".($requested - $remaining).' 台。工单已下达。';
+                    DB::table('execution_order_groups')->where('id', $group->id)->update(['warning' => $warning]);
+                }
+            }
+
+            $firstOrder = null;
+            $suffixWidth = max(2, strlen((string) $splits->count()));
+            foreach ($splits as $index => $split) {
+                $number = $splits->count() === 1 ? $reference : $reference.'-'.str_pad((string) ($index + 1), $suffixWidth, '0', STR_PAD_LEFT);
+                Execution::require(mb_strlen($number) <= 100, '计划编号加分线序号后最多 100 个字符。');
+                Execution::require(! WorkOrder::withTrashed()->withoutGlobalScopes()->where('order_no', $number)->exists(), '工单号已存在。');
+                try {
+                    $order = app(WorkOrderService::class)->createWorkOrder(['order_no' => $number,
+                        'customer_order_no' => $sales?->order_no ?? $legacySalesOrder, 'product_type_id' => $revision->product_type_id,
+                        'product_revision_id' => $revision->id, 'line_id' => $split['line_id'], 'planned_qty' => $split['quantity']]);
+                } catch (UniqueConstraintViolationException) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['order_no' => '工单号已存在。']);
+                }
+                $order->forceFill(['execution_order_group_id' => $group->id, 'execution_sales_line_id' => $sales?->id])->save();
+                $result = WorkOrderService::applyTransition($order, 'accept');
+                Execution::require($result['ok'] && $order->refresh()->execution_release_id, '接单失败，请检查版本及权限。');
+                $firstOrder ??= $order;
+            }
+
+            return ['order' => $firstOrder, 'warning' => $warning];
+        });
+    }
+
+    public function salesRemaining(object $sales): int
+    {
+        $allocated = WorkOrder::where('execution_sales_line_id', $sales->id)
+            ->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED]);
+        $reserved = DB::table('execution_dispatch_units as d')->where('d.sales_line_id', $sales->id);
+        $countedInPlan = (clone $reserved)->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+            ->whereIn('c.work_order_id', (clone $allocated)->select('id'))->count();
+
+        return max(0, (int) $sales->quantity - (int) $allocated->sum('planned_qty') - $reserved->count() + $countedInPlan);
+    }
+
+    public function adjust(WorkOrder $order, array $input, User $actor): void
+    {
+        abort_unless(self::canPlan($actor), 403);
+        DB::transaction(function () use ($order, $input, $actor) {
+            $order = Execution::order($order->id, $actor);
+            $cancel = (bool) ($input['cancel_remaining'] ?? false);
+            $key = ['work_order_id' => $order->id, 'request_key' => $input['request_key']];
+            $existing = DB::table('execution_plan_adjustments')->where($key)->first();
+            if ($existing) {
+                Execution::require((bool) $existing->cancel_remaining === $cancel && $existing->reason === $input['reason']
+                    && ($cancel || (int) $existing->new_target === (int) $input['new_target']), '请求编号已用于另一项计划变更。');
+
+                return;
+            }
+
+            Execution::require($order->execution_release_id && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单当前无法减量。');
+            $launched = $this->launchedSlots($order);
+            $target = $cancel ? $launched : (int) $input['new_target'];
+            Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");
+            Execution::require($target < $order->planned_qty, '新计划台数须少于当前计划。');
+
+            $remaining = (int) $order->planned_qty - $target;
+            foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {
+                $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
+                $cut = min($remaining, max(0, (int) $batch->target_qty - $issued));
+                if ($cut === 0) {
+                    continue;
+                }
+                $batchTarget = (int) $batch->target_qty - $cut;
+                $batch->update(['target_qty' => $batchTarget, 'status' => match (true) {
+                    $batchTarget === 0 => Batch::STATUS_CANCELLED,
+                    $batchTarget === $issued && $this->settledBatchCards($batch) >= $batchTarget => Batch::STATUS_DONE,
+                    default => $batch->status,
+                }]);
+                $remaining -= $cut;
+            }
+            DB::table('execution_plan_adjustments')->insert([...$key, 'prior_target' => $order->planned_qty,
+                'new_target' => $target, 'launched_slots' => $launched, 'cancel_remaining' => $cancel, 'reason' => $input['reason'],
+                'changed_by' => $actor->id, 'created_at' => now()]);
+            $order->applyExecutionPlanTarget($target, match (true) {
+                $target === 0 => WorkOrder::STATUS_CANCELLED,
+                self::completedCards($order)->count() >= $target => WorkOrder::STATUS_DONE,
+                default => $order->status,
+            });
+        });
+    }
+
+    public function recordScrap(WorkOrder $order, SerialUnit $unit, array $input, User $actor): void
+    {
+        Execution::authorize($actor, Execution::QUALITY);
+        Execution::require($unit->work_order_id === $order->id, '整机与所选工单不匹配。');
+        $card = Execution::card($unit);
+        $data = ['approval_reference' => $input['approval_reference'], 'approved_by_name' => $input['approved_by_name'],
+            'approved_on' => $input['approved_on'], 'reason' => $input['reason']];
+
+        DB::transaction(function () use ($order, $unit, $card, $data, $actor) {
+            $order = Execution::order($order->id, $actor);
+            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            $existing = DB::table('execution_scrap_decisions')->where('original_card_id', $card->id)->first();
+            if ($existing) {
+                Execution::require(array_intersect_key((array) $existing, $data) == $data, '该整机已登记另一份批准依据。');
+
+                return;
+            }
+            Execution::require($data['approved_on'] >= Carbon::parse($card->created_at)->toDateString(), '报废批准日期早于该台上线日期。');
+            $activeReceipt = DB::table('execution_stock_units as s')->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')
+                ->where('s.card_id', $card->id)->where('d.status', '!=', StockDocument::STATUS_CANCELLED)->exists();
+            Execution::require(! $unit->packed_at && $unit->status !== SerialUnit::STATUS_SHIPPED
+                && ! $activeReceipt
+                && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '整机已有包装、入库或发运记录，须先按企业流程完成撤回。');
+            DB::table('execution_scrap_decisions')->insert(['original_card_id' => $card->id, ...$data,
+                'recorded_by' => $actor->id, 'created_at' => now()]);
+            app(SerialTraceService::class)->scrapUnit($unit, $actor, $data['reason']);
+            Execution::event($unit, $actor, 'enterprise_scrap_decision_recorded', ['reference' => $data['approval_reference']]);
+
+            $batch = $unit->batch;
+            $produced = self::completedCards($order)->count();
+            $batch->update(['produced_qty' => self::completedCards($order)->where('c.batch_id', $batch->id)->count(),
+                'status' => $this->settledBatchCards($batch) >= $batch->target_qty ? Batch::STATUS_DONE : $batch->status]);
+            $order->update(['produced_qty' => $produced, 'status' => $order->status === WorkOrder::STATUS_DONE && $produced < $order->planned_qty
+                ? WorkOrder::STATUS_IN_PROGRESS : $order->status]);
+        });
+    }
+
+    public function requestReplacement(WorkOrder $order, SerialUnit $unit, User $actor): void
+    {
+        abort_unless(self::canPlan($actor), 403);
+        DB::transaction(function () use ($order, $unit, $actor) {
+            $order = Execution::order($order->id, $actor);
+            Execution::require($unit->work_order_id === $order->id && $unit->fresh()->status === SerialUnit::STATUS_SCRAPPED, '仅可对本工单已报废整机补投。');
+            $decision = DB::table('execution_scrap_decisions')->where('original_card_id', Execution::card($unit)->id)->first();
+            Execution::require($decision !== null, '请先关联已生效的企业报废批准凭据。');
+            if ($decision->replacement_requested_at) {
+                return;
+            }
+            Execution::require(! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单已结束，不能补投。');
+            DB::table('execution_scrap_decisions')->where('id', $decision->id)->update(['replacement_requested_by' => $actor->id,
+                'replacement_requested_at' => now()]);
+            Execution::event($unit, $actor, 'replacement_authorized', ['reference' => $decision->approval_reference]);
+        });
+    }
+
+    public function decisions(WorkOrder $order): Builder
+    {
+        return DB::table('execution_scrap_decisions as d')->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
+            ->where('c.work_order_id', $order->id);
+    }
+
+    public function launchedSlots(WorkOrder $order): int
+    {
+        return DB::table('execution_cards')->where('work_order_id', $order->id)->count()
+            - $this->decisions($order)->whereNotNull('d.replacement_card_id')->count();
+    }
+
+    public function launchCapacity(WorkOrder $order): int
+    {
+        return max(0, (int) $order->planned_qty - $this->launchedSlots($order))
+            + $this->decisions($order)->whereNotNull('d.replacement_requested_at')->whereNull('d.replacement_card_id')->count();
+    }
+
+    public function linkReplacement(WorkOrder $order, SerialUnit $unit, int $cardId, User $actor): void
+    {
+        $decision = $this->decisions($order)->whereNotNull('d.replacement_requested_at')->whereNull('d.replacement_card_id')
+            ->orderBy('d.id')->first(['d.id', 'd.approval_reference', 'c.serial_unit_id']);
+        if ($decision) {
+            DB::table('execution_scrap_decisions')->where('id', $decision->id)->update(['replacement_card_id' => $cardId]);
+            Execution::event($unit, $actor, 'replacement_launched', ['original_unit_id' => $decision->serial_unit_id,
+                'reference' => $decision->approval_reference]);
+        }
+    }
+
+    public static function completedCards(WorkOrder $order): Builder
+    {
+        return DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.work_order_id', $order->id)->whereNotNull('c.completed_at')->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED);
+    }
+
+    public function settledBatchCards(Batch $batch): int
+    {
+        return DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('c.batch_id', $batch->id)
+            ->where(fn ($query) => $query->whereNotNull('c.completed_at')->orWhere('u.status', SerialUnit::STATUS_SCRAPPED))->count();
+    }
+}
