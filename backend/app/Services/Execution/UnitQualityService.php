@@ -33,14 +33,14 @@ class UnitQualityService
         }
     }
 
-    public function ipqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station = null): void
+    public function ipqc(SerialUnit $unit, int $number, bool $passed, bool $batchScope, string $notes, User $actor, ?int $station = null, bool $shiftSupport = false): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
-        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
+        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, $shiftSupport);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
         $completed = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number])
             ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle');
@@ -67,7 +67,7 @@ class UnitQualityService
             ->update(['status' => SerialUnit::STATUS_BLOCKED]);
     }
 
-    public function finishSignature(Request $request, string $action, SerialUnit $unit, array $data, User $actor, bool $prepare): ?array
+    public function finishSignature(Request $request, string $action, SerialUnit $unit, array $data, User $actor, bool $prepare, bool $shiftSupport = false): ?array
     {
         abort_unless(in_array($action, UnitQualitySignature::ACTIONS, true) && $actor->isUserAccount() && ! $actor->force_password_change, 403);
         Execution::authorize($actor, $action === 'fqc' ? Execution::FINAL : Execution::QUALITY);
@@ -81,7 +81,7 @@ class UnitQualityService
             $inspectionSteps = RouteRequirements::inspectionSteps($plan);
             $packing = RouteRequirements::packStep($plan);
             $station = app(StationAssignments::class)->at($unit, $card, RouteRequirements::inspectionStep($plan), $actor,
-                isset($data['station_id']) ? (int) $data['station_id'] : null, true);
+                isset($data['station_id']) ? (int) $data['station_id'] : null, true, $shiftSupport);
             $checks = array_values($data['checks']);
             sort($checks, SORT_STRING);
             $payload = ['checks' => $checks, 'release' => $card->release_id, 'latest_hold' => $holds->max('id'), 'station' => $station];
@@ -134,7 +134,7 @@ class UnitQualityService
         $unit->update(['status' => $unit->packed_at ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION]);
     }
 
-    public function openRework(SerialUnit $unit, int $target, int $retest, string $reason, User $actor): void
+    public function openRework(SerialUnit $unit, int $target, int $retest, string $reason, User $actor, ?array $disposition = null): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
@@ -142,6 +142,9 @@ class UnitQualityService
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $repairStep = Execution::unitStep($plan, $target);
         $test = Execution::unitStep($plan, $retest);
+        if ($disposition === null && collect($plan['steps'])->contains(fn (array $step) => ! empty($step['quality_disposition']))) {
+            QualityDispositionService::assertManualReworkAllowed($card, $plan);
+        }
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && ! $unit->packed_at
             && ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists(), '返工前须撤销成品入库并移出包装。');
         Execution::require($test['test'] && in_array($retest, Execution::downstreamNumbers($plan, $target), true)
@@ -150,12 +153,31 @@ class UnitQualityService
             ->whereNull('invalidated_at')->whereNotNull('finished_at')->exists();
         Execution::require($completed || Execution::readyStep($card, $plan, $target) !== null, '返工不能跳到尚未到达的工序。');
         $station = app(StationAssignments::class)->actual($card, $repairStep);
-        DB::table('execution_reworks')->insert(['card_id' => $card->id, 'target_step' => $target, 'test_step' => $retest, 'reason' => $reason, 'status' => 'open',
-            'opened_by' => $actor->id, 'created_at' => now(), 'updated_at' => now()]);
+        $policy = [];
+        $status = 'open';
+        if ($disposition !== null) {
+            $mode = $disposition['mode'];
+            Execution::require(($test['quality_disposition']['mode'] ?? null) === $mode
+                && $test['quality_disposition']['target_step'] === $target, '复测授权须与本台已锁定的工艺一致。');
+            $policy = ['disposition_mode' => $mode, 'failed_report_id' => $disposition['report_id'], 'signature_id' => $disposition['signature_id']];
+            if ($mode === QualityDispositionRule::DIRECT) {
+                $status = 'awaiting_retest';
+                $policy['repaired_at'] = now();
+            }
+        }
+        DB::table('execution_reworks')->insert(['card_id' => $card->id, 'target_step' => $target, 'test_step' => $retest, 'reason' => $reason, 'status' => $status,
+            'opened_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(), ...$policy]);
         $this->invalidateRework($unit, $card, $plan, $target, $actor);
         $this->hold($card, $retest, false, 'test', $reason, $actor);
         app(UnitProductionService::class)->refreshProgress($unit->workOrder, $unit->batch);
         Execution::event($unit, $actor, 'serial_rework_open', ['target' => $target, 'retest' => $retest, 'reason' => $reason], $station);
+    }
+
+    public function closeConfiguredRetest(object $card, int $number): bool
+    {
+        return DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')
+            ->where('status', 'awaiting_retest')->where('test_step', $number)->whereNotNull('disposition_mode')
+            ->update(['status' => 'retest_failed', 'closed_at' => now(), 'updated_at' => now()]) > 0;
     }
 
     private function invalidateRework(SerialUnit $unit, object $card, array $plan, int $target, User $actor): void
@@ -272,6 +294,10 @@ class UnitQualityService
         }
         $simulated=($entry->parameters['source'] ?? '') === 'local_training_simulator';
         Execution::require(! $simulated || LocalTrainingTester::enabledFor($unit),'该现场接口未启用本机演练测试。');
+        Execution::require(! $simulated || empty($rw->disposition_mode), '受控复测须记录实际测试报告。');
+        if (! empty($step['quality_disposition']) && ! ($report['reviewed'] ?? false)) {
+            QualityDispositionService::assertReportIntakeAllowed($card, $step);
+        }
         Execution::require(! TestReportPolicy::configured($step) || $report || $simulated, '请通过本台测试任务接收设备报告或按工艺获准手录。');
         $verdict = $report['effective_verdict'] ?? $entry->result;
         $source = $report['source'] ?? ($proof ? 'manual' : ($simulated ? 'simulation' : 'device'));
@@ -284,7 +310,7 @@ class UnitQualityService
         }
         if ($verdict !== 'pass') {
             $this->hold($card, $step['number'], false, 'test', '测试未通过：'.$entry->parameters['run_id'], $actor);
-            if ($rw) {
+            if ($rw && (empty($rw->disposition_mode) || ! $this->closeConfiguredRetest($card, $step['number']))) {
                 $this->invalidateRework($unit, $card, $plan, $rw->target_step, $actor);
                 DB::table('execution_reworks')->where('id', $rw->id)->update(['status' => 'open', 'claimed_by' => null, 'claimed_at' => null, 'repaired_at' => null, 'updated_at' => now()]);
                 app(UnitProductionService::class)->refreshProgress($unit->workOrder, $unit->batch);
