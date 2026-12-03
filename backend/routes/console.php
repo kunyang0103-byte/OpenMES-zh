@@ -38,6 +38,8 @@ Schedule::command('machine-counters:prune-readings')->dailyAt('03:40')->withoutO
 // Operator-panel rows on Admin -> Workstation devices left inactive for weeks
 // (cleared browser data, retired tablets) go to the trash.
 Schedule::command('workstation-devices:prune-panels')->dailyAt('03:50')->withoutOverlapping();
+Schedule::call(fn () => app(\App\Services\Execution\StationBadgeAccess::class)->expire())
+    ->name('station-badge-expiry')->everyMinute()->withoutOverlapping();
 // Hourly, but the command sends at most once a day and only in the hour its own
 // installation id maps to — a fixed time would have every OpenMES in the world
 // arrive at getopenmes.com within the same minute.

@@ -1,4 +1,4 @@
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { useEffect, useMemo, useState } from 'react';
 import { Button, Modal, TextField } from '@openmes/ui';
 import AppLayout from '../../../layouts/AppLayout';
@@ -96,6 +96,10 @@ export default function WorkstationDevicesIndex() {
     return (
         <>
             <Head title={__('Workstation Devices')} />
+            <div className="flex justify-end px-4 pt-3">
+                <Link className="rounded-om-sm border border-om-line px-3 py-2 text-sm font-medium hover:bg-om-chip"
+                    href="/admin/station-terminals">{__('Station terminals and badges')}</Link>
+            </div>
             <ResourceTable
                 rows={devices}
                 shape="workstation_devices"
