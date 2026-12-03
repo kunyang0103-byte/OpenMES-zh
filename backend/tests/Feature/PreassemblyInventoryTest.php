@@ -16,6 +16,8 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory as Inventory;
 use App\Services\Execution\PreassemblyRequirements;
+use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\StandardActions;
 use Database\Seeders\IssueTypesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -228,6 +230,51 @@ class PreassemblyInventoryTest extends TestCase
         $this->assertTrue($this->module->is($branch));
         $this->assertTrue($this->branch->is($workstation));
         $this->assertSame('CDU-PUMP', $materials[0]['code']);
+    }
+
+    public function test_catalog_can_plan_stock_from_a_graph_published_without_quality_controls(): void
+    {
+        $main = $this->fixture['revisions']['A'];
+        DB::table('execution_boms')->where('product_revision_id', $main->id)->delete();
+        DB::table('execution_recipes')->where('product_revision_id', $main->id)->delete();
+        $this->as('engineer');
+        $engineer = $this->fixture['users']['engineer'];
+        $actions = app(StandardActions::class);
+        $label = $actions->add($engineer, ['code' => 'PA-LABEL', 'name' => '首次贴码', 'kind' => 'unit_label_confirm']);
+        $install = $actions->add($engineer, ['code' => 'PA-INSTALL', 'name' => '模组扫码', 'kind' => 'material_bind']);
+        $url = '/operator/product-routes/'.$main->id;
+        $this->post($url.'/draft')->assertRedirect()->assertSessionHasNoErrors();
+        $draft = RouteDesignService::versions($main->id)->where('version', 0);
+        $this->put($url.'/draft', ['token' => $draft->value('edit_token'), 'design' => [
+            'title' => '试制模组整机',
+            'source' => 'trial',
+            'line_id' => $this->fixture['line']->id,
+            'graph' => ['version' => 1, 'edges' => [['from' => 'label', 'to' => 'merge']]],
+            'steps' => [
+                ['id' => 'label', 'number' => 1, 'name' => '贴码', 'responsible' => '上线',
+                    'station_id' => $this->fixture['stations'][0]->id, 'actions' => [
+                        ['id' => 'confirm_label', 'action_version_id' => $label],
+                    ]],
+                ['id' => 'merge', 'number' => 2, 'name' => '模组并入', 'responsible' => '装配',
+                    'station_id' => $this->fixture['stations'][1]->id, 'actions' => [
+                        ['id' => 'merge_module', 'action_version_id' => $install, 'parallel_preassembly' => [
+                            [...array_diff_key($this->feeder, ['key' => true]), 'label' => '试制泵阀备库', 'requires_quality' => false],
+                        ]],
+                    ]],
+            ],
+            'bom' => [['id' => $this->fixture['material']->id, 'revision' => 'A', 'qty' => 1, 'step_id' => 'merge']],
+        ]])->assertRedirect()->assertSessionHasNoErrors();
+        $this->post($url.'/publish', ['token' => $draft->value('edit_token')])
+            ->assertRedirect($url.'?version=1')->assertSessionHasNoErrors();
+        $this->assertNull(RouteDesignService::latest($main->id)->quality_by);
+
+        $this->as('pmc')->get('/preassembly')->assertOk()->assertInertia(fn ($page) => $page
+            ->has('catalog', 1)->where('catalog.0.label', '试制泵阀备库')->where('catalog.0.requires_quality', false));
+        $option = app(Inventory::class)->catalog($this->fixture['users']['pmc'])->sole()['option'];
+        $this->post('/preassembly/batches', ['request_id' => (string) Str::uuid(), 'quantity' => 1,
+            'location' => ReceivingLocation::where('code', 'CDU-R01')->sole()->id, 'option' => $option,
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertNull(DB::table(Inventory::BATCHES)->sole()->requested_release_id);
     }
 
     private function storeRoute(ProductRevision $revision, int $version, array $steps): void
