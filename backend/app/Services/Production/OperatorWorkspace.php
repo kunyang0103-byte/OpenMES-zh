@@ -62,9 +62,10 @@ class OperatorWorkspace
             $design = RouteDesignService::frozen($route);
             foreach ($lines->isEmpty() ? [$route->line_id] : $lines as $targetLine) {
                 foreach ($design['steps'] as $step) {
-                    $candidates = $step['capability_id']
-                        ? app(StationAssignments::class)->stations($targetLine, $user->tenant_id, $step['capability_id'])->modelKeys()
-                        : ($targetLine == $route->line_id ? [$step['station']] : []);
+                    $capability = $step['capability_id'] ?? null;
+                    $candidates = $capability
+                        ? app(StationAssignments::class)->stations($targetLine, $user->tenant_id, $capability)->modelKeys()
+                        : ($targetLine == $route->line_id && isset($step['station']) ? [$step['station']] : []);
                     foreach ($candidates as $station) {
                         $steps->push((object) ['process_template_id' => 'route-'.$route->id.'-'.$targetLine,
                             'workstation_id' => $station, 'line_id' => $targetLine]);
