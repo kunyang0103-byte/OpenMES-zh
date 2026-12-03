@@ -62,6 +62,7 @@ function Submit({
     feeders = [],
     stockFeeders = [],
     node,
+    operationKey,
     tab = '工艺流程',
     children,
     cautious = false,
@@ -80,7 +81,8 @@ function Submit({
     const inertia = useForm(initial);
     const station = useStationOperation({
         group: recoverable ? `traveler:${order.id}` : null,
-        context: [action, unit?.id, unit?.cycle, node, fixed?.station_id, fixed?.kind, fixed?.key, fixed?.component_id],
+        context: [action, unit?.id, unit?.cycle, node, fixed?.station_id, fixed?.kind, fixed?.key, fixed?.component_id,
+            ...(operationKey ? [operationKey] : [])],
         title,
         initial,
         recover: (stationDraftFields[action] || []).filter((field) => Object.hasOwn(initial, field)),
@@ -685,7 +687,8 @@ function Detail({ step, feeder, node }) {
                 />
             )}
             {acting && mapped && !station && canOperate &&
-                (ordered || (feedersReady && !materialShortages.length && (!fqcLast || unit.fqc_at || !unit.serial_no))) && (
+                ((ordered && !actionReady('timed_operation')) ||
+                    (feedersReady && !materialShortages.length && (!fqcLast || unit.fqc_at || !unit.serial_no))) && (
                 assignment?.choices?.length ? (
                     <Submit
                         key={unit.serial_unit_id + '-' + step.number}
@@ -723,6 +726,7 @@ function Detail({ step, feeder, node }) {
                         <Submit
                             {...common}
                             key={manual[0].id}
+                            operationKey={manual[0].id}
                             action="station-actions"
                             title="保存作业记录"
                             checks={manualChecks}

@@ -43,26 +43,35 @@ class StationActionSequence
         $record ??= json_decode($pass->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR);
         $signatures = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => $card->cycle, 'kind' => 'signer'])->pluck('task_key')->all();
-        $signers = array_column($step['traveler']['signers'] ?? [], 'key');
-        $blocked = false;
-        $rows = [];
-        foreach ($actions as $action) {
-            $id = $action['id'];
-            $kind = $action['kind'];
-            if ($kind === 'material_bind' && $materials === null) {
-                $materials = app(UnitProductionService::class)->materialProgress($unit, Execution::plan($card->release_id), $step['number']);
-            }
-            $recorded = match ($kind) {
+        return $this->rows($step, $record, $signatures, function (string $kind) use ($unit, $card, $step, $record, $pass, $materials) {
+            return match ($kind) {
                 'unit_label_confirm' => (bool) app(UnitLabelService::class)->record($card)?->confirmed_at,
                 'timed_operation' => (bool) $pass?->started_at,
                 'device_test' => TestReportService::requirementsMet($card, $step),
-                'material_bind' => collect($materials)->every(fn ($m) => $m['installed'] === $m['required'] && ! $m['invalid'])
-                    && ! array_diff(array_column($step['traveler']['stock_feeders'] ?? [], 'key'), array_keys($record['stock_feeders'] ?? [])),
-                'pack_to_stock' => (bool) ($card->fqc_at && $unit->packed_at)
-                    && app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed',
+                'material_bind' => self::materialComplete($step, $record, $materials ??
+                    app(UnitProductionService::class)->materialProgress($unit, Execution::plan($card->release_id), $step['number'])),
+                'pack_to_stock' => (bool) $card->fqc_at && app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed',
                 'finish_step' => (bool) $pass?->finished_at,
-                default => isset($record['action_records'][$id]),
+                default => false,
             };
+        });
+    }
+
+    public static function materialComplete(array $step, array $record, array $materials): bool
+    {
+        return collect($materials)->every(fn ($material) => $material['installed'] === $material['required'] && ! $material['invalid'])
+            && ! array_diff(array_column($step['traveler']['stock_feeders'] ?? [], 'key'), array_keys($record['stock_feeders'] ?? []));
+    }
+
+    public function rows(array $step, array $record, array $signatures, callable $evidence): array
+    {
+        $signers = array_column($step['traveler']['signers'] ?? [], 'key');
+        $blocked = false;
+        $rows = [];
+        foreach (self::actions($step) as $action) {
+            $id = $action['id'];
+            $kind = $action['kind'];
+            $recorded = in_array($kind, self::MANUAL, true) ? isset($record['action_records'][$id]) : $evidence($kind);
             $pendingSigns = array_values(array_filter($signers, fn ($key) =>
                 in_array($key, [$id.'_1', $id.'_2'], true) && ! in_array($key, $signatures, true)));
             $state = $blocked ? 'waiting' : ($recorded && $pendingSigns === [] ? 'done' : 'ready');

@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Testing\TestReportService;
 use Illuminate\Support\Facades\DB;
 
 class UnitWorklist
@@ -27,7 +28,8 @@ class UnitWorklist
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
         $labels = DB::table('execution_unit_labels')->whereIn('card_id', $ids)->get(['card_id', 'workstation_id', 'confirmed_at'])->keyBy('card_id');
-        $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
+        $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')
+            ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at', 'production_record'])->groupBy('card_id');
         $claims = DB::table('execution_station_claims')->whereIn('card_id', $ids)
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))
             ->get()->groupBy('card_id')->map(fn ($rows) => $rows->keyBy(fn ($row) => $row->step_no.':'.$row->cycle));
@@ -55,6 +57,7 @@ class UnitWorklist
         $tasks = [];
         $units = [];
         $materialWaits = [];
+        $sequence = app(StationActionSequence::class);
         foreach ($cards as $card) {
             $frozenPlan = $plans[$card->release_id];
             $steps = Execution::unitSteps($frozenPlan);
@@ -121,19 +124,40 @@ class UnitWorklist
             $last = $steps[array_key_last($steps)];
             $packing = $last['traveler']['pack_to_stock'] ?? false;
             $beforePacking = $packing && $step && $step['number'] === $last['number'];
+            $palletState = $card->direct_state ?? $card->stacked_state;
+            $sealed = $card->packed_at && ($card->box_state || $palletState)
+                && $card->box_state !== 'open' && $palletState !== 'open';
+            $completed = $signed->get($card->id, collect())->where('cycle', $card->cycle);
+            $ordered = $step && StationActionSequence::actions($step) !== [];
+            $upNext = null;
+            if ($ordered) {
+                $number = $step['number'];
+                $pass = $records->get($number);
+                $record = json_decode($pass->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR);
+                $passSigners = $completed->where('step_no', $number)->where('kind', 'signer')->pluck('task_key')->all();
+                $rows = $sequence->rows($step, $record, $passSigners, fn (string $kind) => match ($kind) {
+                    'unit_label_confirm' => (bool) $label?->confirmed_at,
+                    'timed_operation' => (bool) $pass?->started_at,
+                    'device_test' => TestReportService::requirementsMet($card, $step),
+                    'material_bind' => StationActionSequence::materialComplete($step, $record,
+                        $materials->progress($frozenPlan, $number, $card->serial_unit_id, $inventory)),
+                    'pack_to_stock' => (bool) $card->fqc_at && $sealed,
+                    default => false,
+                });
+                $upNext = collect($rows)->firstWhere('state', 'ready');
+            }
             if ($beforePacking || ! $step) {
                 $inspection = $packing ? $steps[count($steps) - 2] : $last;
-                if ($beforePacking && isset($last['stations']) && $actual($last) === null && ($card->fqc_at || ! $card->serial_no)
+                if ($beforePacking && isset($last['stations']) && $actual($last) === null && ($ordered || $card->fqc_at || ! $card->serial_no)
                     && $operator && ($stations = $candidates($last))) {
                     $add('扫描认领包装工位', $last['name'], 'm-'.$last['number'], '工艺流程', $stations);
                 } elseif (! $card->serial_no && $operator && $qualifiedAt($last)) {
                     $add('绑定成品 SN', $last['name'], 'm-'.$last['number']);
                 } elseif ($card->serial_no && ! $card->fqc_at && $final && $qualifiedAt($inspection, true)) {
                     $add('签署 FQC 放行', $inspection['name'], 'm-'.$last['number']);
-                } elseif ($card->fqc_at && $packing && $operator && $qualifiedAt($last)) {
-                    $palletState = $card->direct_state ?? $card->stacked_state;
-                    $sealed = $card->packed_at && ($card->box_state || $palletState)
-                        && $card->box_state !== 'open' && $palletState !== 'open';
+                } elseif ($card->fqc_at && $packing && (! $ordered || (in_array($upNext['kind'] ?? null, [null, 'pack_to_stock', 'finish_step'], true)
+                        && (! $sealed || ($upNext['pending_signers'] ?? []) === [])))
+                    && $operator && $qualifiedAt($last)) {
                     if (! $sealed || ! $stored->has($card->id)) {
                         $add($sealed ? '确认包装入库' : ($stored->has($card->id) ? '补齐封装' : '包装整机'), $last['name'], 'm-'.$last['number']);
                     }
@@ -141,7 +165,9 @@ class UnitWorklist
                     $add('确认入库', $last['name'], 'm-'.$last['number']);
                 }
 
-                continue;
+                if (! $ordered || ! $step) {
+                    continue;
+                }
             }
             $number = $step['number'];
             $node = 'm-'.$number;
@@ -165,16 +191,21 @@ class UnitWorklist
                 && $qualifiedAt($step, true)) {
                 $add('登记必检 IPQC', $step['name'], $node, '质量与返工');
             }
-            $completed = $signed->get($card->id, collect())->where('cycle', $card->cycle);
             $prerequisites = true;
             $feedersReady = true;
             foreach ($step['traveler']['signers'] ?? [] as $signer) {
                 if (! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer' && $t->task_key === $signer['key'])) {
                     $prerequisites = false;
+                    if ($ordered && (! in_array($signer['key'], $upNext['pending_signers'] ?? [], true)
+                            || (! $upNext['recorded'] && $upNext['kind'] !== 'finish_step'))) {
+                        continue;
+                    }
+                    $pair = StationActionSequence::signerPair($step, $signer['key']);
                     $signingStation = isset($step['stations']) && in_array((int) $signer['station'], StationAssignments::stationIds($step), true)
                         ? $actual($step) : (int) $signer['station'];
                     if ($operator && $actual($step) && $qualified($signingStation, $step['critical'])
-                        && ! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer' && $t->performed_by === $actor->id)) {
+                        && ! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer'
+                            && $t->performed_by === $actor->id && ($pair === [] || in_array($t->task_key, $pair, true)))) {
                         $add($signer['label'], $step['name'], $node);
                     }
                 }
@@ -195,6 +226,20 @@ class UnitWorklist
                         $add('登记预装', $feeder['label'], 'f-'.$stage['number'].'-'.$feeder['key']);
                     }
                 }
+            }
+            if ($ordered) {
+                $kind = $upNext['kind'] ?? 'finish_step';
+                $supplyReady = $feedersReady && $shortages === [];
+                $needsSignature = ($upNext['pending_signers'] ?? []) !== [] && ($upNext['recorded'] || $kind === 'finish_step');
+                if ($operator && $candidateStations !== [] && ! $beforePacking && ($kind !== 'timed_operation' || $supplyReady)) {
+                    $add($kind === 'timed_operation' ? '扫描认领并开工' : '扫描认领工位', $step['name'], $node, '工艺流程', $candidateStations);
+                } elseif (($operator || ($device && $kind === 'device_test')) && $qualifiedAt($step, $kind === 'device_test' ? true : null)
+                    && ! $needsSignature && ! ($beforePacking && in_array($kind, ['pack_to_stock', 'finish_step'], true))
+                    && (! in_array($kind, ['material_bind', 'timed_operation'], true) || $supplyReady)) {
+                    $add($upNext['name'] ?? '确认本工序完工', $step['name'], $node);
+                }
+
+                continue;
             }
             if ($shortages === [] && $feedersReady && $operator && $candidateStations !== []) {
                 $add('扫描认领并开工', $step['name'], $node, '工艺流程', $candidateStations);

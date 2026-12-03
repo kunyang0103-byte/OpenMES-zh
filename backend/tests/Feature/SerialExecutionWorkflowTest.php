@@ -1458,6 +1458,10 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->launch(1);
 
         $assembly = ['serial' => 'E-PSN-1', 'number' => 1, 'station_id' => $this->stations[0]];
+        $worklist = fn (string $role) => collect(app(\App\Services\Execution\UnitWorklist::class)
+            ->forOrder($this->order->fresh(), $this->fixture['users'][$role])['tasks'])->pluck('action')->all();
+        $this->assertContains('核对装配指导', $worklist('operator'));
+        $this->assertNotContains('扫描安装', $worklist('operator'));
         $scan = [...$assembly, 'lot' => $this->lot, 'quantity' => 1];
         $this->act('operator', 'bind', $scan, false)->assertSessionHasErrors('execution');
         $this->act('operator', 'finish', [...$assembly, 'checks' => ['read', 'direction']], false);
@@ -1465,18 +1469,22 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'station-actions', [...$assembly, 'checks' => ['direction']], false);
         $manual = [...$assembly, 'checks' => ['read', 'direction']];
         $this->act('operator', 'station-actions', $manual);
+        $this->assertContains('扫描安装', $worklist('operator'));
         $this->act('operator', 'station-actions', $manual);
         $this->act('operator', 'bind', $scan);
         $this->act('quality', 'ipqc', [...$assembly, 'scope' => 'unit', 'passed' => true, 'reason' => '合成巡检']);
         $this->act('operator', 'finish', [...$assembly, 'checks' => []]);
 
         $test = [...$assembly, 'number' => 2, 'station_id' => $this->stations[1]];
+        $this->assertContains('录入夹具设定', $worklist('operator'));
+        $this->assertSame([], $worklist('tester'));
         $this->act('operator', 'start', $test, false);
         $this->runTest(1, 'SYN-ACTIONS-PREMATURE', 'pass')->assertUnprocessable();
         $this->assertDatabaseCount('execution_tests', 0);
         $premature = now()->utc()->toIso8601String();
         $this->travel(2)->seconds();
         $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'SYN-GAUGE']]);
+        $this->assertSame(['气密测试'], $worklist('tester'));
         $this->act('operator', 'station-actions', [...$test, 'checks' => [], 'records' => ['setting' => 'CHANGED']], false);
         $this->runTest(1, 'SYN-ACTIONS-BACKDATED', 'pass', $premature)->assertUnprocessable();
         $this->runTest(1, 'SYN-ACTIONS-VALID', 'pass')->assertSuccessful();
