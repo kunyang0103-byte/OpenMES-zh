@@ -62,15 +62,16 @@ class StationAssignments
         return array_map('intval', $step['stations'] ?? [$step['station']]);
     }
 
-    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false): void
+    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true): void
     {
         Execution::require(in_array($station, self::stationIds($step), true), '扫描工位不属于本台锁定的工序。');
-        if (isset($step['stations'])) {
+        if (isset($step['stations']) || isset($step['craft_id'])) {
             Execution::require($order->tenant_id === $actor->tenant_id
                 && $this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
             Execution::order($order->id, $actor, false, shiftSupport: $shiftSupport);
         }
         Execution::qualify($actor, $station, $critical ?? $step['critical']);
+        Execution::require(! $requireCraft || StationCrafts::permitted($actor, $step, $station), '操作人缺少该工位当前工序所需的作业工种授权。');
     }
 
     private function key(object $card, array $step): array
@@ -125,11 +126,11 @@ class StationAssignments
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
     }
 
-    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null, bool $shiftSupport = false): int
+    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true): int
     {
         $actual = $this->actual($card, $step);
         Execution::require($actual !== null && ($station === null || $station === $actual), '请在本台本工序实际认领的工位办理。');
-        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical, $shiftSupport);
+        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical, $shiftSupport, $requireCraft);
 
         return $actual;
     }

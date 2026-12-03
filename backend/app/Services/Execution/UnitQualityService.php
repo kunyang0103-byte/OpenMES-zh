@@ -40,7 +40,7 @@ class UnitQualityService
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
-        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
+        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
         $completed = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number])
             ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle');
@@ -81,7 +81,7 @@ class UnitQualityService
             $inspectionSteps = RouteRequirements::inspectionSteps($plan);
             $packing = RouteRequirements::packStep($plan);
             $station = app(StationAssignments::class)->at($unit, $card, RouteRequirements::inspectionStep($plan), $actor,
-                isset($data['station_id']) ? (int) $data['station_id'] : null, true);
+                isset($data['station_id']) ? (int) $data['station_id'] : null, true, requireCraft: false);
             $checks = array_values($data['checks']);
             sort($checks, SORT_STRING);
             $payload = ['checks' => $checks, 'release' => $card->release_id, 'latest_hold' => $holds->max('id'), 'station' => $station];
@@ -235,7 +235,7 @@ class UnitQualityService
         }
         Execution::require($steps->count() === 1, '设备工位须对应本台唯一待测工序，或通过本次测试任务指定工序。');
         $step = $steps->first();
-        $assignments->at($unit, $card, $step, $actor, $station, true);
+        $assignments->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         if ($pending !== []) {
             app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
             if (StationActionSequence::actions($step) === []) {

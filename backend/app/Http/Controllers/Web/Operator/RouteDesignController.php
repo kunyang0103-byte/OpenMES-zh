@@ -13,6 +13,7 @@ use App\Services\Execution\RouteCompiler;
 use App\Services\Execution\RouteDesignInput;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StandardActions;
+use App\Services\Execution\StationCrafts;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -98,6 +99,7 @@ class RouteDesignController extends Controller
             'stations' => Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
                 ->orderBy('code')->get(['id', 'line_id', 'code', 'name']),
             'capabilities' => WorkstationType::active()->orderBy('name')->get(['id', 'name']),
+            'crafts' => StationCrafts::options($actor),
             'materials' => $erpRef === null ? Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->get(['id', 'code', 'name']) : [],
             'erpRef' => $erpRef, 'erpRows' => $erpRows,
             'operationTemplates' => $operationTemplates,
@@ -156,6 +158,9 @@ class RouteDesignController extends Controller
         RouteDesignService::revision($revision, $actor);
         $data = RouteDesignInput::operation($request->all());
         $step = $data['step'];
+        if (isset($step['craft_id'])) {
+            StationCrafts::definition($actor, (int) $step['craft_id']);
+        }
         $used = array_column($step['actions'] ?? [], 'action_version_id');
         $available = $this->standardActions->versions($actor)->pluck('id')->all();
         Execution::require($used !== [] && ! array_diff($used, $available), '请先为工序模板选择本组织的有效动作版本。');

@@ -301,7 +301,8 @@ class RouteDesignService
             'instruction' => $step['instruction'], 'requires_confirmation' => $step['sop'],
             'workstation_id' => $step['station'], 'workstation_name' => $names->get($step['station']),
             'workstation_type_id' => $step['capability_id'],
-            'config' => ['traveler' => $step['traveler'], 'actions' => $step['actions']],
+            'config' => ['traveler' => $step['traveler'], 'actions' => $step['actions'],
+                ...(! isset($step['craft_id']) ? [] : ['craft_id' => $step['craft_id'], 'craft_name' => $step['craft_name']])],
             'variant_group' => null, 'is_optional' => false, 'is_default_variant' => false,
         ], $steps);
 

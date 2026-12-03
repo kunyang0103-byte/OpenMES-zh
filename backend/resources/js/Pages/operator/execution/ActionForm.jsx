@@ -110,24 +110,25 @@ export default function Action({
                     f.type === 'checks' ? (
                         <fieldset key={f.key} className="space-y-2 sm:col-span-2">
                             <legend className="text-sm font-semibold">{f.label}</legend>
-                            {f.options.map((label) => (
-                                <label key={label} className="mr-4 inline-flex items-center gap-2">
+                            {f.options.map((item) => {
+                                const { value, label } = typeof item === 'string' ? option(item, item) : item;
+                                return <label key={value} className="mr-4 inline-flex items-center gap-2">
                                     <input
                                         type="checkbox"
-                                        checked={form.data[f.key]?.includes(label) ?? false}
+                                        checked={form.data[f.key]?.includes(value) ?? false}
                                         onChange={(e) => {
                                             const selected = form.data[f.key] || [];
                                             form.setData(
                                                 f.key,
                                                 e.target.checked
-                                                    ? [...selected, label]
-                                                    : selected.filter((v) => v !== label),
+                                                    ? [...selected, value]
+                                                    : selected.filter((v) => v !== value),
                                             );
                                         }}
                                     />
                                     {label}
-                                </label>
-                            ))}
+                                </label>;
+                            })}
                         </fieldset>
                     ) : (
                         <label key={f.key} className="block">

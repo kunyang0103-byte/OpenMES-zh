@@ -16,6 +16,7 @@ use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationCrafts;
 use App\Services\Execution\StationOperation;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportPolicy;
@@ -91,6 +92,8 @@ class ExecutionActionController extends Controller
             'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],
             'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
             'certify' => ['qualification_id' => $id],
+            'create-craft' => ['name' => $text],
+            'qualification-crafts' => ['qualification_id' => $id, 'craft_ids' => 'present|array|max:50', 'craft_ids.*' => $id.'|distinct'],
             'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text,
                 'substitute_approval_id' => 'nullable|integer|min:1', 'substitute_selection' => 'nullable|string|json|max:120'],
             'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => 'required|numeric|decimal:0,3|min:0|max:999999999'],
@@ -197,6 +200,10 @@ class ExecutionActionController extends Controller
                     case 'qualify': $quality->assign(User::findOrFail($d['person_id']), Workstation::findOrFail($d['station_id']), $d['expiry'], $actor);
                         break;
                     case 'certify': $quality->certify($d['qualification_id'], $actor);
+                        break;
+                    case 'create-craft': StationCrafts::create($actor, $d['name']);
+                        break;
+                    case 'qualification-crafts': StationCrafts::replace($actor, (int) $d['qualification_id'], $d['craft_ids']);
                         break;
                     case 'dispatch-material':
                         $selection = isset($d['substitute_selection'])
@@ -342,7 +349,7 @@ class ExecutionActionController extends Controller
                 'tab'=>$request->string('traveler_tab')->limit(20)->toString()])
                 ->with('success','作业记录已保存。');
         }
-        $area = in_array($action, ['create-order', 'adjust-plan', 'register-scrap', 'authorize-replacement'], true)
+        $area = in_array($action, ['create-order', 'adjust-plan', 'register-scrap', 'authorize-replacement', 'create-craft', 'qualification-crafts'], true)
             ? 'setup' : $request->input('area', 'production');
         return redirect()->route('operator.execution.index', array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $area]))
             ->with($warning ? 'warning' : 'success', $warning ?? '操作已登记。');

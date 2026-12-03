@@ -214,7 +214,9 @@ class UnitLabelService
         $permitted = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereIn('workstation_id', $stations->pluck('id'))
             ->whereDate('valid_until', '>=', today())->when($step['critical'], fn ($query) => $query->whereNotNull('approved_by'))
             ->pluck('workstation_id');
-        $readable = Execution::can($actor, Execution::OPERATE) ? $stations->whereIn('id', $permitted)->values() : collect();
+        $craftGrants = isset($step['craft_id']) ? StationCrafts::forUser($actor) : collect();
+        $readable = Execution::can($actor, Execution::OPERATE) ? $stations->whereIn('id', $permitted)
+            ->filter(fn ($bench) => StationCrafts::allows($craftGrants, $step, $bench->id))->values() : collect();
         $unreadable = Execution::can($actor, Execution::SUPERVISE) ? $stations : collect();
         $canPrint = ! $label->confirmed_at && $readable->isNotEmpty();
         $receipt = ($readable->isNotEmpty() || $unreadable->isNotEmpty())
