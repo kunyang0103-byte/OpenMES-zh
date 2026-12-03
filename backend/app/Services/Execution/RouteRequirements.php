@@ -58,6 +58,7 @@ class RouteRequirements
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::step($plan, $number);
         $task = collect($step['traveler'][$kind === 'feeder' ? 'feeders' : 'signers'] ?? [])->firstWhere('key', $key);
         Execution::require($task && (int) $task['station'] === $station, '任务或责任工位与已下达的工艺不符。');

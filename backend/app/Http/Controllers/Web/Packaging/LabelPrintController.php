@@ -12,9 +12,12 @@ use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\UnitCarton;
 use App\Models\WorkOrder;
+use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
+use App\Services\Production\OperatorWorkstationSelection;
 use App\Support\DownloadName;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class LabelPrintController extends Controller
 {
@@ -108,7 +111,7 @@ class LabelPrintController extends Controller
 
     public function serialUnitPdf(Request $request, SerialUnit $serialUnit)
     {
-        $template = $this->resolveTemplate($request, LabelTemplate::TYPE_SERIAL_UNIT);
+        $template = $this->serialUnitTemplate($request, $serialUnit);
         $pdf = $this->generator->pdfForSerialUnits(collect([$serialUnit]), $template);
 
         return $pdf->stream('label-unit-'.$this->unitFileName($serialUnit).'.pdf');
@@ -139,13 +142,14 @@ class LabelPrintController extends Controller
             ->map(fn ($v) => (int) trim((string) $v))->filter(fn ($v) => $v > 0)->unique()->take(500)->values();
         abort_if($ids->isEmpty(), 422, __('No units given.'));
         $units = SerialUnit::whereIn('id', $ids)->get()->keyBy('id');
+        $this->guardSerialUnitBatch($units->keys()->all());
 
         return $ids->map(fn ($id) => $units->get($id))->filter()->values();
     }
 
     public function serialUnitZpl(Request $request, SerialUnit $serialUnit)
     {
-        $template = $this->resolveTemplate($request, LabelTemplate::TYPE_SERIAL_UNIT);
+        $template = $this->serialUnitTemplate($request, $serialUnit);
         $zpl = $this->generator->zplForSerialUnits(collect([$serialUnit]), $template);
 
         return response($zpl, 200, [
@@ -229,6 +233,7 @@ class LabelPrintController extends Controller
     private function multiSerialUnits(array $ids, LabelTemplate $template, string $format)
     {
         $units = SerialUnit::whereIn('id', $ids)->get();
+        $this->guardSerialUnitBatch($units->modelKeys());
         $filename = 'labels-serial-units-'.date('Ymd-His');
 
         if ($format === 'zpl') {
@@ -284,6 +289,23 @@ class LabelPrintController extends Controller
         }
 
         return $this->generator->pdfForBatchSteps($steps, $template)->stream("{$filename}.pdf");
+    }
+
+    private function guardSerialUnitBatch(array $ids): void
+    {
+        $controlled = DB::table('execution_unit_labels as l')
+            ->join('execution_cards as c', 'c.id', '=', 'l.card_id')->whereIn('c.serial_unit_id', $ids)->exists();
+        abort_if($controlled, 403, '请在整机工位逐台打印或补打标签。');
+    }
+
+    private function serialUnitTemplate(Request $request, SerialUnit $unit): LabelTemplate
+    {
+        $selected = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+        $managed = app(UnitLabelService::class)->authorizePrint($unit, $request->user(), $request->integer('receipt') ?: null, $selected);
+        $template = $this->resolveTemplate($request, LabelTemplate::TYPE_SERIAL_UNIT);
+        abort_if($managed && ! $template->hasField('barcode') && ! $template->hasField('qr'), 422, '请配置包含条码或二维码的整机标签模板。');
+
+        return $template;
     }
 
     private function unitFileName(SerialUnit $unit): string

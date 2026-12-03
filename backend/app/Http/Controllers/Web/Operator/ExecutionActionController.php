@@ -17,6 +17,7 @@ use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
+use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
@@ -61,7 +62,7 @@ class ExecutionActionController extends Controller
             'return-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'extra' => [...$order, 'material_id' => $id, 'material_revision' => 'nullable|string|max:80', 'quantity' => $qty, 'reason' => $reason],
             'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
-            'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id],
+            'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id, 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
             'label' => [...$unit, 'sn' => $text, 'station_id' => $id],
             'start' => [...$unit, ...$station],
             'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
@@ -134,7 +135,10 @@ class ExecutionActionController extends Controller
                         break;
                     case 'approve-extra': $material->approve($order, $d['request_id'], $d['side'], $actor);
                         break;
-                    case 'launch': $unitCode = $production->launch($order, $d['psn'] ?? '', $actor, (int) $d['station_id'])->psn;
+                    case 'launch':
+                        $selected = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+                        Execution::require(! isset($d['request_key']) || $selected === null || $selected === (int) $d['station_id'], '请在当前登录的工位登记标签。');
+                        $unitCode = $production->launch($order, $d['psn'] ?? '', $actor, (int) $d['station_id'], $d['sn'] ?? null, $d['request_key'] ?? null)->display_id;
                         break;
                     case 'label':
                         Execution::authorize($actor, Execution::OPERATE);

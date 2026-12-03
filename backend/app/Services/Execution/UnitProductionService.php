@@ -11,34 +11,49 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Lot\LotService;
 use App\Services\WorkOrder\WorkOrderService;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
 class UnitProductionService
 {
     public function __construct(private MaterialHandoffService $materials) {}
 
-    public function launch(WorkOrder $order, string $psn, User $actor, ?int $station = null): SerialUnit
+    public function launch(WorkOrder $order, string $psn, User $actor, ?int $station = null, ?string $sn = null, ?string $requestKey = null): SerialUnit
     {
         Execution::authorize($actor, Execution::OPERATE);
         $order = Execution::order($order->id, $actor);
-        Execution::require($order->execution_release_id && in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true), '请先下达并接收有效的逐台工单。');
-        $order->assertProductionAvailable();
+        Execution::require((bool) $order->execution_release_id, '请先下达并接收有效的逐台工单。');
         $plan = Execution::plan($order->execution_release_id);
         $first = $plan['steps'][0];
-        Execution::require(! $station || $station === $first['station'], '设备只能在首道工序上线。');
-        Execution::qualify($actor, $first['station'], $first['critical']);
-        if ($psn === '') {
-            Execution::require(app(LotService::class)->previewNext($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL) !== null, '请配置过程码发号规则，或扫描已有的过程码。');
+        $requiresLabel = UnitLabelService::required($plan);
+        $labels = app(UnitLabelService::class);
+        if ($requiresLabel) {
+            Execution::require($station && $requestKey && $psn === '', '请从首站工位登记本台最终 SN。');
+            $requestKey = strtolower($requestKey);
+            $labels->qualifyFirst($order, $first, $station, $actor);
+            if ($prior = $labels->existingPreparation($order, $requestKey, $sn, $station, $actor)) {
+                return $prior;
+            }
+        } else {
+            Execution::require($sn === null, '本工单请先登记过程码，按锁定工艺绑定成品 SN。');
+            Execution::require(! $station || $station === $first['station'], '设备只能在首道工序上线。');
+            Execution::qualify($actor, $first['station'], $first['critical']);
         }
-        $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL)
-            : app(\App\Support\UnitSerialisation::class)->normalize($psn);
-        Execution::require(filled($psn), '请扫描过程码或配置产品过程码发号规则。');
-        $existing = Execution::lookup($psn, $actor);
-        if ($existing) {
-            Execution::require($existing->work_order_id === $order->id && $existing->psn === $psn, '该编号已用于其他整机。');
-            Execution::card($existing);
+        Execution::require(in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true), '请先下达并接收有效的逐台工单。');
+        $order->assertProductionAvailable();
+        if (! $requiresLabel) {
+            if ($psn === '') {
+                Execution::require(app(LotService::class)->previewNext($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL) !== null, '请配置过程码发号规则，或扫描已有的过程码。');
+            }
+            $psn = $psn === '' ? app(LotService::class)->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL)
+                : app(\App\Support\UnitSerialisation::class)->normalize($psn);
+            Execution::require(filled($psn), '请扫描过程码或配置产品过程码发号规则。');
+            if ($existing = Execution::lookup($psn, $actor)) {
+                Execution::require($existing->work_order_id === $order->id && $existing->psn === $psn, '该编号已用于其他整机。');
+                Execution::card($existing);
 
-            return $existing;
+                return $existing;
+            }
         }
         $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
         Execution::require($count < $order->planned_qty, '上线台数已达到工单计划。');
@@ -48,13 +63,26 @@ class UnitProductionService
         $batch = $batches->first(fn ($b) => DB::table('execution_cards')->where('batch_id', $b->id)->count() < $b->target_qty);
         $batch ??= app(WorkOrderService::class)->createBatch($order, $order->planned_qty - $count, $first['station']);
         Execution::require(! DB::table('execution_holds')->where('batch_id', $batch->id)->whereNull('card_id')->whereNull('cleared_at')->exists(), '该生产批次正处于巡检冻结。');
-        $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn, 'status' => SerialUnit::STATUS_IN_PRODUCTION, 'tenant_id' => $order->tenant_id]);
+        // Keep the internal process identifier aligned with SN for existing scanner and device entry points.
+        $sn = $requiresLabel ? $labels->reserveSerial($order, $actor, $sn) : null;
+        $psn = $sn ?? $psn;
+        try {
+            $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
+                'serial_no' => $sn, 'status' => SerialUnit::STATUS_IN_PRODUCTION, 'tenant_id' => $order->tenant_id]);
+        } catch (UniqueConstraintViolationException $e) {
+            Execution::require(! $requiresLabel, '该 SN 已被另一台设备占用，请核对现有记录。');
+            throw $e;
+        }
         Execution::claim($unit, $psn);
         DB::table('execution_cards')->insert(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
             'serial_unit_id' => $unit->id, 'ordinal' => $count + 1, 'created_at' => now(), 'updated_at' => now()]);
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
-        Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $first['station']);
+        if ($requiresLabel) {
+            $labels->recordPreparation($unit, Execution::card($unit), $requestKey, $station, $actor);
+        } else {
+            Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $first['station']);
+        }
 
         return $unit;
     }
@@ -107,6 +135,7 @@ class UnitProductionService
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::step($plan, $number);
         $next = Execution::nextStep($card, $plan);
         Execution::require($next && $next['number'] === $number && $station === $step['station'], '前序未完成或扫描工位与工艺路线不符。');
@@ -197,6 +226,9 @@ class UnitProductionService
     {
         $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
         $blockers = [];
+        if (UnitLabelService::required($plan) && ! app(UnitLabelService::class)->record($card)?->confirmed_at) {
+            $blockers[] = UnitLabelService::BLOCKER;
+        }
         if ($step['timed'] && ! DB::table('execution_passes')->where($key)->whereNull('invalidated_at')->whereNotNull('started_at')->exists()) {
             $blockers[] = '等待登记本工位开工。';
         }

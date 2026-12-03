@@ -7,6 +7,7 @@ import './traveler.css';
 import MaterialReadyList from '../../components/MaterialReadyList';
 import QualitySignatureDialog from '../../components/QualitySignatureDialog';
 import UnitQualityActions from './UnitQualityActions';
+import UnitLabelPanel, { PrepareUnitLabel } from './UnitLabelPanel';
 import Action, { choice, option, reason } from '../operator/execution/ActionForm';
 
 const classes = {
@@ -310,6 +311,7 @@ function Detail({ step, feeder, node }) {
     const retesting = rework?.status === 'awaiting_retest' && openHolds.every((h) => h.kind === 'test');
     const active =
         unit &&
+        (!p.unitLabel || p.unitLabel.confirmed_at) &&
         !p.orderBlocker &&
         !['shipped', 'scrapped'].includes(unit.serial_status) &&
         ((!openHolds.length && !rework && unit.serial_status !== 'blocked') || retesting);
@@ -764,6 +766,9 @@ export default function WorkOrderTraveler() {
                     'label_applied',
                     'component_bound',
                     'unit_started',
+                    'unit_label_prepared',
+                    'unit_label_confirmed',
+                    'unit_label_reprint_authorized',
                 ].includes(h.parameters?.event),
             )
             .map((h) => [
@@ -777,11 +782,17 @@ export default function WorkOrderTraveler() {
                     label_applied: '成品贴标',
                     component_bound: '部件绑定',
                     unit_started: '首站上线',
+                    unit_label_prepared: '确定最终 SN',
+                    unit_label_confirmed: '实物回扫确认',
+                    unit_label_reprint_authorized: '原 SN 补打登记',
                 }[h.parameters.event],
                 h.operator?.name,
                 [
                     h.parameters?.identifier,
                     h.parameters?.sn,
+                    h.parameters?.mode === 'unreadable' && '主管核实',
+                    h.parameters?.reason,
+                    h.parameters?.evidence,
                     h.parameters?.pallet_no,
                     h.parameters?.location,
                     h.parameters?.document,
@@ -870,9 +881,9 @@ export default function WorkOrderTraveler() {
                     </button>
                     {showLaunch && (
                         <>
-                            <h2>首站上线 · {p.desk.first.name}</h2>
+                            <h2>{p.desk.requires_unit_label ? '首站贴标准备' : '首站上线'} · {p.desk.first.name}</h2>
                             <p>
-                                已上线 {p.desk.launched} 台，还可上线 {p.desk.remaining} 台。
+                                {p.desk.requires_unit_label ? '已登记' : '已上线'} {p.desk.launched} 台，还可登记 {p.desk.remaining} 台。
                             </p>
                             {p.desk.shortages.length ? (
                                 <>
@@ -894,6 +905,8 @@ export default function WorkOrderTraveler() {
                                         查看领料签收
                                     </Link>
                                 </>
+                            ) : p.desk.requires_unit_label ? (
+                                <PrepareUnitLabel order={order.id} station={p.desk.first.station} node={recordKey(p.desk.first)} />
                             ) : (
                                 <Submit
                                     action="launch"
@@ -915,6 +928,10 @@ export default function WorkOrderTraveler() {
                         </>
                     )}
                 </section>
+            )}
+            {p.unitLabel && (
+                <UnitLabelPanel key={unit.serial_unit_id + '-' + p.unitLabel.station_id}
+                    unit={unit.serial_unit_id} label={p.unitLabel} formatTime={time} />
             )}
             <nav aria-label="工单记录" className="tr-tabs">
                 {tabs.map((t) => (
@@ -1169,7 +1186,7 @@ export default function WorkOrderTraveler() {
                             c.unbound_at ? '已拆下' : '在装',
                         ])}
                     />
-                    {unit && (
+                    {unit && !p.unitLabel && (
                         <a
                             className="tr-button tr-secondary"
                             target="_blank"

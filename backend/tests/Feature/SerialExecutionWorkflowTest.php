@@ -665,6 +665,80 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertDatabaseCount('execution_ipqc', 0);
     }
 
+    public function test_first_station_requires_the_physical_final_label_and_reprints_the_original_number(): void
+    {
+        $this->setupOrder(2);
+        $this->seed(\Database\Seeders\LabelTemplatesSeeder::class);
+        // Exercise execution against the frozen first-station action contract.
+        $releaseId = $this->order->execution_release_id;
+        $plan = \App\Services\Execution\Execution::plan($releaseId);
+        $plan['steps'][0]['actions'] = [['id' => 'first-label', 'kind' => 'unit_label_confirm']];
+        DB::table('execution_releases')->where('id', $releaseId)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
+        $receipt = $this->receive(2, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(2, 'LABEL-ISSUE');
+
+        $atFirst = ['station_id' => $this->stations[0]];
+        $prepare = [...$atFirst, 'order_id' => $this->order->id, 'request_key' => (string) \Illuminate\Support\Str::uuid()];
+        $this->launch(1, false);
+        $this->act('operator', 'launch', [...$prepare, 'station_id' => $this->stations[1]], false);
+        $this->act('operator', 'launch', $prepare);
+        $this->act('operator', 'launch', $prepare);
+        $unit = SerialUnit::where('work_order_id', $this->order->id)->sole();
+        $this->assertSame('CS-00001', $unit->serial_no);
+        $this->assertSame($unit->serial_no, $unit->psn);
+        $this->assertDatabaseCount('execution_unit_labels', 1);
+        $this->act('operator', 'launch', [...$prepare, 'request_key' => (string) \Illuminate\Support\Str::uuid(), 'sn' => $unit->serial_no], false);
+        $this->act('operator', 'launch', [...$prepare, 'sn' => 'WRONG-SN'], false);
+
+        $address = '/operator/execution/unit-label/'.$unit->id;
+        $print = '/packaging/labels/serial-unit/'.$unit->id.'/zpl';
+        $this->assertStringContainsString($unit->serial_no, $this->asRole('operator')->get($print)->assertOk()->getContent());
+        $this->asRole('operator')->get($print)->assertOk();
+        $this->assertDatabaseHas('execution_unit_labels', ['serial_no' => $unit->serial_no, 'confirmed_at' => null]);
+        $step = [...$atFirst, 'serial' => $unit->serial_no, 'number' => 1];
+        $this->act('operator', 'bind', [...$step, 'lot' => $this->lot, 'quantity' => 1], false);
+        $this->act('operator', 'finish', [...$step, 'checks' => []], false);
+        $this->assertDatabaseCount('execution_passes', 0);
+        $this->act('quality', 'ipqc', [...$step, 'scope' => 'unit', 'passed' => true, 'reason' => '核对'], false);
+        $this->asRole('operator')->postJson($address.'/confirm', [...$atFirst, 'scan' => 'WRONG-SN'])->assertUnprocessable();
+        $this->asRole('operator')->postJson($address.'/confirm', ['station_id' => $this->stations[1], 'scan' => $unit->serial_no])->assertUnprocessable();
+        $this->asRole('operator')->withSession(['selected_workstation_id' => $this->stations[1]])
+            ->postJson($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertUnprocessable();
+        $outsider = \App\Models\User::factory()->create(['tenant_id' => \App\Models\Tenant::factory()->create()->id]);
+        $outsider->assignRole('Operator')->givePermissionTo(\App\Services\Execution\Execution::OPERATE);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($outsider, 'web')->postJson($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertNotFound();
+        $this->asRole('operator')->post($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertSessionHasNoErrors();
+        $this->asRole('operator')->post($address.'/confirm', [...$atFirst, 'scan' => $unit->serial_no])->assertSessionHasNoErrors();
+        $this->assertSame(1, $unit->history()->where('parameters->event', 'unit_label_confirmed')->count());
+        $this->asRole('operator')->get($print)->assertForbidden();
+        $this->asRole('operator')->get('/packaging/labels/serial-units/zpl?ids='.$unit->id)->assertForbidden();
+        $this->asRole('operator')->postJson('/operator/unit-labels/apply', ['serial_no' => 'OTHER-SN', 'psn' => $unit->serial_no])->assertUnprocessable();
+
+        $replacement = [...$atFirst, 'mode' => 'unreadable', 'reason' => '标签受损', 'evidence' => '核对本台装配卡及框架编号',
+            'request_key' => (string) \Illuminate\Support\Str::uuid()];
+        $this->asRole('operator')->postJson($address.'/reprint', $replacement)->assertForbidden();
+        $this->asRole('supervisor')->postJson($address.'/reprint', [...$replacement, 'evidence' => ''])->assertUnprocessable();
+        $reprint = $this->asRole('supervisor')->postJson($address.'/reprint', $replacement)->assertOk()->json();
+        $this->assertSame($reprint, $this->asRole('supervisor')->postJson($address.'/reprint', $replacement)->assertOk()->json());
+        $this->asRole('operator')->get($reprint['zpl'])->assertNotFound();
+        $this->assertStringContainsString($unit->serial_no, $this->asRole('supervisor')->get($reprint['zpl'])->assertOk()->getContent());
+        $this->asRole('supervisor')->get($reprint['pdf'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $audit = $unit->history()->where('parameters->event', 'unit_label_reprint_authorized')->sole();
+        $this->assertSame($this->fixture['users']['supervisor']->id, $audit->operator_id);
+        $this->assertSame($replacement['evidence'], $audit->parameters['evidence']);
+        $this->assertSame($unit->serial_no, $unit->fresh()->serial_no);
+        $this->assertDatabaseCount('execution_unit_labels', 1);
+
+        $this->act('operator', 'bind', [...$step, 'lot' => $this->lot, 'quantity' => 1]);
+        $this->act('quality', 'ipqc', [...$step, 'scope' => 'unit', 'passed' => true, 'reason' => '逐件核对']);
+        $this->act('operator', 'finish', [...$step, 'checks' => ['装配方向正确', '已阅读作业指导']]);
+        $this->assertDatabaseHas('execution_passes', ['step_no' => 1, 'finished_by' => $this->fixture['users']['operator']->id]);
+    }
+
     public function test_deviation_needs_three_distinct_people_and_posts_only_accepted_quantity(): void
     {
         $r = $this->receive(5, 10.6, '1');

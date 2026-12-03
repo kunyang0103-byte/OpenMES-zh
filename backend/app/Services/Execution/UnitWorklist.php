@@ -24,6 +24,7 @@ class UnitWorklist
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($raw) => json_decode($raw, true, 512, JSON_THROW_ON_ERROR));
         $passes = DB::table('execution_passes')->whereIn('card_id', $ids)->whereNull('invalidated_at')->get(['card_id', 'step_no', 'started_at', 'finished_at'])->groupBy('card_id');
+        $labels = DB::table('execution_unit_labels')->whereIn('card_id', $ids)->get(['card_id', 'workstation_id', 'confirmed_at'])->keyBy('card_id');
         $signed = DB::table('execution_route_tasks')->whereIn('card_id', $ids)->get(['card_id', 'cycle', 'step_no', 'kind', 'task_key', 'performed_by'])->groupBy('card_id');
         $holds = DB::table('execution_holds')->whereIn('batch_id', $cards->pluck('batch_id')->unique())->whereNull('cleared_at')->get(['card_id', 'batch_id', 'kind'])->groupBy('batch_id');
         $repairs = DB::table('execution_reworks')->whereIn('card_id', $ids)->whereNull('closed_at')->get()->keyBy('card_id');
@@ -44,9 +45,11 @@ class UnitWorklist
             $steps = $plans[$card->release_id]['steps'];
             $records = $passes->get($card->id, collect())->keyBy('step_no');
             $step = collect($steps)->first(fn ($s) => ! $records->get($s['number'])?->finished_at);
+            $label = $labels->get($card->id);
+            $needsLabel = UnitLabelService::required($plans[$card->release_id]) && ! $label?->confirmed_at;
             $href = $url.'?unit='.$card->serial_unit_id;
             $identifier = $card->serial_no ?? $card->psn;
-            $units[] = ['id' => $card->serial_unit_id, 'label' => $identifier, 'psn' => $card->psn, 'href' => $href, 'current' => $step['name'] ?? '工序已完成',
+            $units[] = ['id' => $card->serial_unit_id, 'label' => $identifier, 'psn' => $card->psn, 'href' => $href, 'current' => $needsLabel ? '待实物回扫' : ($step['name'] ?? '工序已完成'),
                 'status' => $card->status, 'stored' => $stored->has($card->id)];
             $add = function (string $action, string $place, string $node, string $tab = '工艺流程') use (&$tasks, $card, $identifier, $href) {
                 $tasks[] = ['unit' => $card->serial_unit_id, 'identifier' => $identifier, 'action' => $action, 'place' => $place, 'node' => $node, 'tab' => $tab,
@@ -68,6 +71,14 @@ class UnitWorklist
             if (($blocked->isNotEmpty() || $card->status === 'blocked') && (! $rw || $blocked->where('kind', '!=', 'test')->isNotEmpty())) {
                 if ($quality) {
                     $add('处置异常', $step['name'] ?? '质量', 'm-'.($step['number'] ?? $steps[0]['number']), '质量与返工');
+                }
+
+                continue;
+            }
+            if ($needsLabel) {
+                $first = $steps[0];
+                if ($label && $operator && $qualified($label->workstation_id, $first['critical'])) {
+                    $add('回扫实物 SN', $first['name'], 'm-'.$first['number']);
                 }
 
                 continue;
@@ -145,7 +156,8 @@ class UnitWorklist
             'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $qualified($first['station'], $first['critical']),
             'materials_link' => $warehouse || $operator && $qualified($first['station'], false) || $quality || Execution::can($actor, Execution::ENGINEER),
             'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order,$plan) : [],
-            'first' => $first, 'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
+            'first' => $first, 'requires_unit_label' => UnitLabelService::required($plan),
+            'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
             'planned' => (int) $order->planned_qty, 'done' => (int) $order->produced_qty];
     }
 }

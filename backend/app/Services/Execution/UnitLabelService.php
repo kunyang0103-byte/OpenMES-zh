@@ -1,0 +1,230 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\LotSequence;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Lot\LotService;
+use App\Support\UnitSerialisation;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+
+class UnitLabelService
+{
+    public const KIND = 'unit_label_confirm';
+
+    public const BLOCKER = '请先将最终 SN 标签贴在本台实物上并回扫确认。';
+
+    private const REPRINT_EVENT = 'unit_label_reprint_authorized';
+
+    public function __construct(private UnitSerialisation $serials, private LotService $lots) {}
+
+    public static function required(array $plan): bool
+    {
+        return self::action($plan) !== null;
+    }
+
+    private static function action(array $plan): ?array
+    {
+        return collect($plan['steps'][0]['actions'] ?? [])->firstWhere('kind', self::KIND);
+    }
+
+    public function existingPreparation(WorkOrder $order, string $key, ?string $entered, int $station, User $actor): ?SerialUnit
+    {
+        $prior = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
+            ->where('l.work_order_id', $order->id)->where('l.request_key', $key)
+            ->first(['l.*', 'c.serial_unit_id']);
+        if (! $prior) {
+            return null;
+        }
+        Execution::require((int) $prior->prepared_by === $actor->id && (int) $prior->workstation_id === $station
+            && ($entered === null || $this->serials->normalize($entered) === $prior->serial_no), '此发号请求已用于另一项首站准备。');
+
+        return SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($prior->serial_unit_id);
+    }
+
+    public function reserveSerial(WorkOrder $order, User $actor, ?string $entered): string
+    {
+        if ($entered === null) {
+            $purpose = LotSequence::PURPOSE_UNIT_SERIAL;
+            Execution::require($this->lots->previewNext($order->productType, $purpose) !== null, '请配置成品 SN 发号规则，或登记已分配的最终 SN。');
+            $entered = $this->lots->generate($order->productType, $purpose);
+        }
+        $serial = $this->serials->normalize($entered);
+        Validator::make(['sn' => $serial], ['sn' => $this->serials->serialRules()])->validate();
+        Execution::require(! Execution::lookup($serial, $actor), '该 SN 已登记。请打开原设备记录，使用原号打印或补打。');
+
+        return $serial;
+    }
+
+    public function recordPreparation(SerialUnit $unit, object $card, string $key, int $station, User $actor): void
+    {
+        DB::table('execution_unit_labels')->insert([
+            'card_id' => $card->id, 'work_order_id' => $unit->work_order_id, 'request_key' => $key,
+            'serial_no' => $unit->serial_no, 'workstation_id' => $station, 'prepared_by' => $actor->id, 'prepared_at' => now(),
+        ]);
+        Execution::event($unit, $actor, 'unit_label_prepared', ['sn' => $unit->serial_no], $station);
+    }
+
+    public function assertConfirmed(object $card, array $plan): void
+    {
+        if (self::required($plan)) {
+            $valid = DB::table('execution_unit_labels as l')->where('l.card_id', $card->id)->whereNotNull('l.confirmed_at')
+                ->whereExists(fn ($q) => $q->from('serial_units as u')->where('u.id', $card->serial_unit_id)
+                    ->whereColumn('l.serial_no', 'u.serial_no')->whereColumn('u.serial_no', 'u.psn'))->exists();
+            Execution::require($valid, self::BLOCKER);
+        }
+    }
+
+    public function record(object $card): ?object
+    {
+        return DB::table('execution_unit_labels')->where('card_id', $card->id)->first();
+    }
+
+    // The web mutation holds the order and serial locks before these operations.
+    public function confirm(SerialUnit $unit, int $station, string $scanned, User $actor): void
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $label = $this->label($unit, $card);
+        $first = $plan['steps'][0];
+        Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的首站工位回扫。');
+        $this->qualifyFirst($unit->workOrder, $first, $station, $actor);
+        Execution::require($this->serials->normalize($scanned) === $label->serial_no, '实物回扫的 SN 与本台标签不一致。');
+        if ($label->confirmed_at !== null) {
+            return;
+        }
+        Execution::eligible($unit, $card);
+        Execution::require((Execution::nextStep($card, $plan)['number'] ?? null) === $first['number'], '本台当前不在首站。');
+        DB::table('execution_unit_labels')->where('card_id', $card->id)->update(['confirmed_at' => now(), 'confirmed_by' => $actor->id]);
+        Execution::event($unit, $actor, 'unit_label_confirmed', [
+            'sn' => $label->serial_no, 'step' => $first['number'], 'action_id' => self::action($plan)['id'],
+        ], $station);
+    }
+
+    public function authorizeReprint(SerialUnit $unit, int $station, string $mode, ?string $scanned, string $reason, ?string $evidence, string $key, User $actor): int
+    {
+        $this->authorizeReprintMode($mode, $actor);
+        $card = Execution::card($unit);
+        $label = $this->label($unit, $card);
+        $reason = trim($reason);
+        $evidence = trim((string) $evidence);
+        Execution::require($reason !== '', '请填写补打原因。');
+        Execution::require($mode === 'unreadable' ? $evidence !== '' : $this->serials->normalize($scanned) === $label->serial_no,
+            $mode === 'unreadable' ? '请记录用于核实本台原 SN 的依据。' : '请扫描损坏标签上仍可识读的原 SN。');
+        $key = strtolower($key);
+        $details = ['sn' => $label->serial_no, 'mode' => $mode, 'reason' => $reason, 'evidence' => $evidence, 'request_key' => $key];
+        $prior = $unit->history()->where('parameters->event', self::REPRINT_EVENT)->where('parameters->request_key', $key)->first();
+        if ($prior) {
+            Execution::require($prior->operator_id === $actor->id && $prior->workstation_id === $station
+                && collect($prior->parameters)->only(array_keys($details))->all() == $details, '此补打请求已登记为其他作业。');
+
+            return $prior->id;
+        }
+        Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '已报废或发运的设备不能从工位补打。');
+        $plan = Execution::plan($card->release_id);
+        $step = Execution::nextStep($card, $plan) ?? collect($plan['steps'])->last();
+        if ($label->confirmed_at === null) {
+            Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的首站工位补打。');
+        }
+        $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable');
+
+        return $unit->history()->create([
+            'operator_id' => $actor->id, 'workstation_id' => $station, 'processed_at' => now(),
+            'parameters' => ['event' => self::REPRINT_EVENT, ...$details, 'critical' => $step['critical']],
+        ])->id;
+    }
+
+    /** Guard the existing serial-label download endpoints for labels prepared in execution. */
+    public function authorizePrint(SerialUnit $unit, User $actor, ?int $receipt, ?int $selectedStation): bool
+    {
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        if (! $card || ! ($label = $this->record($card))) {
+            return false;
+        }
+        abort_unless($unit->tenant_id === $actor->tenant_id, 404);
+        Execution::order($unit->work_order_id, $actor, false);
+        $this->label($unit, $card);
+        abort_if(in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), 403);
+        if ($receipt !== null) {
+            $approval = $unit->history()->whereKey($receipt)->where('operator_id', $actor->id)
+                ->where('parameters->event', self::REPRINT_EVENT)->firstOrFail();
+            $this->authorizeReprintMode($approval->parameters['mode'], $actor);
+            abort_if($selectedStation !== null && (int) $approval->workstation_id !== $selectedStation, 403);
+            if ($approval->parameters['mode'] === 'readable') {
+                Execution::qualify($actor, $approval->workstation_id, (bool) ($approval->parameters['critical'] ?? false));
+            }
+
+            return true;
+        }
+
+        Execution::authorize($actor, Execution::OPERATE);
+        abort_if($label->confirmed_at !== null, 403, '已确认的实物标签请从工位办理补打。');
+        abort_if($selectedStation !== null && (int) $label->workstation_id !== $selectedStation, 403);
+        $plan = Execution::plan($card->release_id);
+        $this->qualifyFirst($unit->workOrder, $plan['steps'][0], (int) $label->workstation_id, $actor);
+
+        return true;
+    }
+
+    public function qualifyFirst(WorkOrder $order, array $step, int $station, User $actor): void
+    {
+        $this->authorizeAtStation($order, $step, $station, $actor, true);
+    }
+
+    public function forTraveler(SerialUnit $unit, object $card, array $plan, ?array $current, User $actor, ?int $selected): ?array
+    {
+        if (! self::required($plan) || ! ($label = $this->record($card))) {
+            return null;
+        }
+        $step = $current ?? collect($plan['steps'])->last();
+        $station = $label->confirmed_at ? (int) $step['station'] : (int) $label->workstation_id;
+        $atStation = ($selected === null || $selected === $station) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true);
+        $permit = DB::table('execution_qualifications')->where('user_id', $actor->id)->where('workstation_id', $station)
+            ->whereDate('valid_until', '>=', today())->first();
+        $operator = $atStation && $permit && (! $step['critical'] || $permit->approved_by) && Execution::can($actor, Execution::OPERATE);
+        $supervisor = $atStation && Execution::can($actor, Execution::SUPERVISE);
+        $receipt = ($operator || $supervisor)
+            ? $unit->history()->where('operator_id', $actor->id)->where('workstation_id', $station)
+                ->where('parameters->event', self::REPRINT_EVENT)->latest('id')->value('id')
+            : null;
+
+        return [
+            'sn' => $label->serial_no, 'station_id' => $station,
+            'confirmed_at' => $label->confirmed_at ? Carbon::parse($label->confirmed_at)->toIso8601String() : null,
+            'can_confirm' => $operator && ! $label->confirmed_at && $unit->status !== SerialUnit::STATUS_BLOCKED
+                && ! Execution::holds($card)->exists() && ! Execution::openRework($card) && ! Execution::orderBlocker($unit->workOrder),
+            'can_print' => $operator && ! $label->confirmed_at,
+            'can_reprint' => $operator,
+            'can_verify' => $supervisor,
+            'reprint_receipt' => $receipt,
+        ];
+    }
+
+    private function authorizeAtStation(WorkOrder $order, array $step, int $station, User $actor, bool $qualified): void
+    {
+        Execution::require((int) $step['station'] === $station
+            && Workstation::whereKey($station)->where('line_id', $order->line_id)->where('is_active', true)->exists(), '工位与本台锁定的工艺不符。');
+        if ($qualified) {
+            Execution::qualify($actor, $station, $step['critical']);
+        }
+    }
+
+    private function label(SerialUnit $unit, object $card): object
+    {
+        $label = $this->record($card);
+        Execution::require($label && $label->serial_no === $unit->serial_no && $unit->psn === $unit->serial_no, '本台缺少一致的最终 SN 记录，请由主管核查。');
+
+        return $label;
+    }
+
+    private function authorizeReprintMode(string $mode, User $actor): void
+    {
+        Execution::authorize($actor, $mode === 'unreadable' ? Execution::SUPERVISE : Execution::OPERATE);
+    }
+}

@@ -242,7 +242,7 @@ class LabelGenerator
         return [
             'fields' => [
                 'serial_no' => $barcodeValue,
-                'psn' => $unit->serial_no !== null ? $unit->psn : null,
+                'psn' => $unit->serial_no !== null && $unit->psn !== $unit->serial_no ? $unit->psn : null,
                 'wo_number' => $wo?->order_no,
                 'product' => $wo?->productType?->name,
                 'quantity' => null,

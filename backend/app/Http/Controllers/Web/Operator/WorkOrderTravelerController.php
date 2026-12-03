@@ -9,7 +9,9 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -38,6 +40,7 @@ class WorkOrderTravelerController extends Controller
         $current = $card ? Execution::nextStep($card, $plan) : null;
         $progress = ['materials' => [], 'blockers' => []];
         $package = null;
+        $unitLabel = null;
         if ($card) {
             $passes = DB::table('execution_passes as p')->leftJoin('users as a', 'a.id', '=', 'p.started_by')
                 ->leftJoin('users as f', 'f.id', '=', 'p.finished_by')->where('p.card_id', $card->id)->orderBy('p.id')
@@ -70,6 +73,9 @@ class WorkOrderTravelerController extends Controller
                 ->orderBy('id')->get()->map(fn ($row) => $this->dates($row, ['created_at', 'cleared_at']));
             $unit = SerialUnit::findOrFail($card->serial_unit_id);
             $package = app(FinishedGoodsService::class)->packageStatus($unit);
+            $unitLabel = app(UnitLabelService::class)->forTraveler(
+                $unit, $card, $plan, $current, $actor, app(OperatorWorkstationSelection::class)->storedWorkstationId($request),
+            );
             if ($current) {
                 $production = app(UnitProductionService::class);
                 $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number']),
@@ -119,7 +125,7 @@ class WorkOrderTravelerController extends Controller
                 'released_at' => Carbon::parse($release->created_at)->toIso8601String(),
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
-            'unit' => $card, 'current' => $current, 'progress' => $progress, 'package' => $package,
+            'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
             'holds' => $holds, 'reworks' => $reworks, 'history' => $history, 'components' => $components, 'stock' => $stock, 'materials' => $materials,
             'canSimulateTest' => $card && Execution::can($actor, Execution::DEVICE) && \App\Services\Execution\LocalTrainingTester::enabledFor($unit),

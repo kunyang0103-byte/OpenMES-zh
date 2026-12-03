@@ -37,6 +37,7 @@ class UnitQualityService
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::step($plan, $number);
         Execution::qualify($actor, $step['station'], true);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
@@ -74,6 +75,7 @@ class UnitQualityService
         $hold = null;
         if ($action === 'fqc') {
             $plan = Execution::plan($card->release_id);
+            app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $inspectionSteps = $plan['steps'];
             $packing = RouteRequirements::packStep($plan);
             if ($packing) {
@@ -184,6 +186,7 @@ class UnitQualityService
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '该整机已经结束生产或已发运。');
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $station = (int) $entry->workstation_id;
         $next = Execution::nextStep($card, $plan);
         $step = $next && $next['station'] === $station && $next['test'] ? $next : null;

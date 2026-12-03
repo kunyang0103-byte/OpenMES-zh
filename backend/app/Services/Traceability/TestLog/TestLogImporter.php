@@ -59,6 +59,10 @@ class TestLogImporter
                 \App\Models\WorkOrder::whereKey($known->work_order_id)->lockForUpdate()->firstOrFail();
                 \App\Services\Execution\Execution::require(! isset($options['work_order']) || $options['work_order']->id === $known->work_order_id, '测试结果关联的工单不符。');
                 \App\Services\Execution\Execution::require(! $psn || $psn === $known->psn, '测试过程码与整机不符。');
+                $card = \App\Services\Execution\Execution::card($known);
+                if (\App\Services\Execution\UnitLabelService::required(\App\Services\Execution\Execution::plan($card->release_id))) {
+                    \App\Services\Execution\Execution::require($serialNo === $known->serial_no, '设备上报的 SN 与本台锁定的最终 SN 不符。');
+                }
             } elseif (($options['work_order'] ?? null)?->execution_release_id) {
                 \App\Services\Execution\Execution::require(false,'受控工单需要先登记整机过程码。');
             }
