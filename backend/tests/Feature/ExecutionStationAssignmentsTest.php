@@ -165,6 +165,89 @@ class ExecutionStationAssignmentsTest extends TestCase
         $this->assertFalse(StationCrafts::permitted($operator, $step, $this->left->id));
     }
 
+    public function test_same_station_craft_worklist_matches_parallel_claim_and_join_guards(): void
+    {
+        $workerA = $this->fixture['users']['operator'];
+        $workerB = $this->fixture['users']['tester'];
+        $workerB->givePermissionTo(Execution::OPERATE);
+        $this->right->update(['execution_capacity' => 2]);
+        $station = $this->right->id;
+        $unit = $this->unit('GRAPH-CRAFT-SN');
+        $unit->forceFill(['serial_no' => $unit->psn])->save();
+        $order = $unit->workOrder;
+
+        $crafts = [];
+        $grantor = $this->fixture['users']['engineer']->id;
+        foreach (['Fixture craft A' => $workerA, 'Fixture craft B' => $workerB] as $name => $worker) {
+            $this->permit($worker, $this->right);
+            $craft = DB::table('execution_crafts')->insertGetId([
+                'tenant_key' => 0, 'name' => $name, 'created_by' => $grantor, 'created_at' => now(),
+            ]);
+            $qualification = DB::table('execution_qualifications')->where('user_id', $worker->id)->where('workstation_id', $station)->value('id');
+            DB::table('execution_qualification_crafts')->insert([
+                'qualification_id' => $qualification, 'craft_id' => $craft, 'assigned_by' => $grantor, 'created_at' => now(),
+            ]);
+            $crafts[] = $craft;
+        }
+
+        $common = ['station' => $station, 'stations' => [$station], 'critical' => true,
+            'timed' => true, 'test' => false, 'sop' => false, 'ipqc_every' => 0, 'checks' => []];
+        $steps = [
+            [...$common, 'id' => 'branch_a', 'number' => 10, 'name' => 'Branch A', 'depends_on' => [], 'craft_id' => $crafts[0]],
+            [...$common, 'id' => 'branch_b', 'number' => 20, 'name' => 'Branch B', 'depends_on' => [], 'craft_id' => $crafts[1]],
+            [...$common, 'id' => 'merge', 'number' => 30, 'name' => 'Merge', 'depends_on' => ['branch_a', 'branch_b'], 'craft_id' => $crafts[0]],
+        ];
+        DB::table('execution_releases')->where('id', $order->execution_release_id)->update(['plan' => Execution::json([
+            'version' => 1, 'bom' => [], 'fqc' => [], 'steps' => $steps,
+            'graph' => ['version' => 1, 'edges' => [['from' => 'branch_a', 'to' => 'merge'], ['from' => 'branch_b', 'to' => 'merge']]],
+        ])]);
+
+        $panel = route('operator.work-order.panel', $order);
+        $act = function (User $user) use ($order, $station): self {
+            unset($this->defaultCookies[config('session.cookie')]);
+            $this->app['session']->flush();
+            $this->app['auth']->forgetGuards();
+
+            return $this->actingAs($user, 'web')->withSession([
+                'password_hash_web' => $user->getAuthPassword(),
+                'selected_line_id' => $order->line_id, 'selected_workstation_id' => $station,
+            ]);
+        };
+        $listed = function (User $user) use ($act, $panel): array {
+            $tasks = $act($user)->getJson($panel)->assertOk()->json('serial_work.tasks');
+
+            return array_values(array_unique(array_column($tasks, 'node')));
+        };
+        $start = fn (User $user, int $step) => $act($user)->postJson('/operator/execution/start', [
+            'number' => $step, 'unit_id' => $unit->id, 'serial' => $unit->serial_no, 'station_id' => $station, 'time_mode' => 'scan',
+        ]);
+        $finish = fn (User $user, int $step) => $act($user)->postJson('/operator/execution/finish', [
+            'number' => $step, 'unit_id' => $unit->id, 'serial' => $unit->serial_no, 'station_id' => $station, 'checks' => [],
+        ]);
+
+        $this->assertSame(['m-10'], $listed($workerA));
+        $this->assertSame(['m-20'], $listed($workerB));
+        $start($workerA, 20)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $start($workerB, 10)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $start($workerA, 10)->assertRedirect();
+        $start($workerB, 20)->assertRedirect();
+        $this->assertSame(2, DB::table('execution_time_runs')->where('state', 'active')->count());
+        $this->assertSame(2, app(StationAssignments::class)->occupied($station));
+
+        $finish($workerB, 10)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $finish($workerA, 10)->assertRedirect();
+        $this->assertSame([], $listed($workerA));
+        $this->assertSame(['m-20'], $listed($workerB));
+        $start($workerA, 30)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertSame(1, DB::table('execution_time_runs')->where('state', 'active')->count());
+        $this->assertNull($unit->fresh()->produced_at);
+
+        $finish($workerB, 20)->assertRedirect();
+        $this->assertSame(['m-30'], $listed($workerA));
+        $this->assertSame([], $listed($workerB));
+        $start($workerA, 30)->assertRedirect();
+    }
+
     public function test_testing_and_distinct_signatures_require_the_actual_claim_and_block_return(): void
     {
         $this->travelTo(now()->startOfSecond());
