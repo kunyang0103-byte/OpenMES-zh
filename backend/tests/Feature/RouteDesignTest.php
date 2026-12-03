@@ -122,7 +122,7 @@ class RouteDesignTest extends TestCase
         $this->assertNull(Execution::nextStep(Execution::card($unit), $plan));
     }
 
-    public function test_parallel_failure_remains_disposable_after_ancestor_rework_changes_its_cycle(): void
+    public function test_parallel_failure_keeps_original_report_after_ancestor_rework_changes_its_cycle(): void
     {
         [$unit, $plan] = $this->launchConfiguredInspection('rework_retest', parallel: true);
         $role = $this->fixture['users'];
@@ -155,6 +155,32 @@ class RouteDesignTest extends TestCase
         $this->assertDatabaseHas('execution_signatures', ['subject_id' => $reports['PARALLEL-NG'], 'cycle' => 1]);
         $this->assertDatabaseHas('execution_reworks', ['failed_report_id' => $reports['PRIMARY-NG'], 'status' => 'closed']);
         $this->assertDatabaseHas('execution_reworks', ['failed_report_id' => $reports['PARALLEL-NG'], 'status' => 'open']);
+    }
+
+    public function test_repeated_ng_keeps_first_signed_disposition_and_requires_a_new_one(): void
+    {
+        [$unit] = $this->launchConfiguredInspection('direct_retest');
+        $open = ['sn' => $unit->serial_no, 'unit_id' => $unit->id, 'number' => 20, 'station_id' => $this->fixture['stations'][1]->id];
+        $task = $this->openConfiguredTest($open);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($task, 'FIRST-NG', 'fail', 0.4))->assertCreated();
+        $firstReport = DB::table('execution_test_reports')->sole();
+        $action = ['serial' => $unit->serial_no, 'number' => 20, 'reason' => '核对初测结果'];
+        $this->signConfiguredRetest([...$action, 'report_id' => $firstReport->id]);
+        $first = DB::table('execution_reworks')->sole();
+
+        $this->travel(2)->seconds();
+        $retry = $this->openConfiguredTest($open);
+        $this->postJson('/api/v1/test-reports', $this->configuredTestReport($retry, 'REPEATED-NG', 'fail', 0.5))->assertCreated();
+        $secondReport = DB::table('execution_test_reports')->where('run_key', 'REPEATED-NG')->sole();
+        $this->assertDatabaseHas('execution_reworks', ['id' => $first->id, 'signature_id' => $first->signature_id,
+            'failed_report_id' => $firstReport->id, 'reason' => $first->reason, 'status' => 'retest_failed']);
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+        $this->asActor($this->fixture['users']['tester'])->postJson('/operator/execution/test-reports/tasks', $open)->assertUnprocessable();
+        $this->signConfiguredRetest([...$action, 'reason' => '核对复测结果', 'report_id' => $secondReport->id]);
+        $this->assertDatabaseCount('execution_signatures', 2);
+        $this->assertDatabaseHas('execution_reworks', ['failed_report_id' => $secondReport->id, 'status' => 'awaiting_retest']);
+        $this->assertDatabaseHas('execution_test_reports', ['id' => $firstReport->id, 'sha256' => $firstReport->sha256,
+            'original_base64' => $firstReport->original_base64]);
     }
 
     public function test_report_conflict_uses_independent_quality_review_instead_of_frozen_retest_rule(): void
