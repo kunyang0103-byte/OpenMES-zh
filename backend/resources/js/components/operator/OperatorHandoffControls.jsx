@@ -3,7 +3,7 @@ import { useForm, usePage } from '@inertiajs/react';
 import { Button } from '@openmes/ui';
 
 export default function OperatorHandoffControls() {
-    const { csrf_token, handoffStation, selectedWorkstation, order, workOrder, unit } = usePage().props;
+    const { csrf_token, handoffStation, selectedWorkstation, order, workOrder, unit, current, plan } = usePage().props;
     const station = handoffStation ?? selectedWorkstation;
     if (!station?.id) return null;
 
@@ -13,6 +13,7 @@ export default function OperatorHandoffControls() {
             <input type="hidden" name="station_id" value={station.id} />
             <input type="hidden" name="order_id" value={(order ?? workOrder)?.id ?? ''} />
             <input type="hidden" name="unit_id" value={unit?.serial_unit_id ?? ''} />
+            {plan?.graph && current && <input type="hidden" name="number" value={current.number} />}
             <button type="submit" className="shrink-0 rounded-om-sm border border-om-line px-2 py-1.5 text-xs text-om-ink" title={station.name}>
                 工位换人
             </button>

@@ -45,7 +45,8 @@ export default function Action({
     collapsible = false,
     requiresSignature = false,
 }) {
-    const { order, unit } = usePage().props;
+    const { order, unit, plan, operationCycles, selectedOperationStation } = usePage().props;
+    const cycle = operationCycles?.[fixed.number] ?? operationCycles?.initial ?? unit?.cycle;
     const [open, setOpen] = useState(false);
     const [signature, setSignature] = useState(null);
     const implied = Object.fromEntries(
@@ -58,7 +59,8 @@ export default function Action({
     const inertia = useForm(initial);
     const station = useStationOperation({
         group: enabled ? (area ? `workbench:${area}` : `traveler:${order?.id}`) : null,
-        context: [action, fixed.order_id, unit?.id, unit?.cycle, fixed.station_id, fixed.traveler_node, fixed.side],
+        context: [action, fixed.order_id, unit?.id, cycle, fixed.station_id, fixed.traveler_node, fixed.side,
+            ...(plan?.graph ? [unit?.release_id, fixed.number] : [])],
         title,
         initial,
         recover: enabled ? recoverable[action].filter((key) => Object.hasOwn(initial, key)) : [],
@@ -66,20 +68,29 @@ export default function Action({
     const form = enabled ? station : inertia;
     function send(e) {
         e.preventDefault();
-        const data = { ...form.data, ...implied, ...fixed, area };
+        const context = fixed.return_traveler ? { traveler_workstation: selectedOperationStation } : {};
+        const payload = (values) => {
+            const data = { ...values, ...implied, ...fixed, area, ...context };
+            if (plan?.graph && unit && data.number) {
+                data.operation_release = unit.release_id;
+                data.operation_cycle = operationCycles?.[data.number] ?? operationCycles?.initial ?? unit.cycle;
+            }
+            return data;
+        };
+        const data = payload(form.data);
         if (requiresSignature) {
             setSignature({ actionUrl: url + '/' + action, challengeUrl: url + '/' + action + '/signature', data });
             return;
         }
         if (enabled) {
             station.submit(url + '/' + action, (values, operation) => ({
-                ...values, ...implied, ...fixed, area,
+                ...payload(values),
                 ...(action === 'dispatch-material' ? { reference: 'FL-' + operation } : {}),
                 ...(action === 'return-material' ? { reference: 'TL-' + operation } : {}),
             }), () => setOpen(false));
             return;
         }
-        inertia.transform((values) => ({ ...values, ...implied, ...fixed, area }));
+        inertia.transform(payload);
         inertia.post(url + '/' + action, {
             preserveScroll: true,
             preserveState: true,

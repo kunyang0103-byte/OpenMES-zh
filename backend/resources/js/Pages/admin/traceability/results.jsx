@@ -642,6 +642,7 @@ export function SerialResult({ unit, recall, components, installed = [], install
                 ]}
             />
             <div className="flex flex-col gap-4">
+                {unit.traveler && <Link className="self-start text-sm font-semibold text-om-accent" href={unit.traveler}>{__('Work order traveler')} ›</Link>}
                 <Card title={`${__('Process history')} (${history.length})`}>
                     {history.length === 0 ? <Empty>{__('No processing steps recorded for this unit yet.')}</Empty> : (
                         <Stepper
