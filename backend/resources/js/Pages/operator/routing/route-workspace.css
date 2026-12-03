@@ -10,6 +10,7 @@
     border-radius: 18px;
     background: var(--om-card);
     overflow: hidden;
+    container-type: inline-size;
 }
 
 .dark .route-workspace {
@@ -160,12 +161,12 @@
 .route-node[data-invalid="true"]:not([data-selected="true"]) { border-color: var(--om-downtime); }
 .route-node-head { display: flex; align-items: center; gap: 8px; }
 .route-node-head strong, .route-node-subtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.route-node-head strong { flex: 1; font-size: .92rem; }
-.route-node-number { background: var(--route-soft); color: var(--route-accent); padding: 3px 6px; border-radius: 6px; font-size: .73rem; font-weight: 700; }
+.route-node-head strong { flex: 1; font-size: 1.12rem; line-height: 1.25; }
+.route-node-number { background: var(--route-soft); color: var(--route-accent); padding: 3px 6px; border-radius: 6px; font-size: .85rem; font-weight: 700; }
 .route-node-warning { color: var(--om-downtime); }
-.route-node-subtitle, .route-node-class { color: var(--om-muted); font-size: .72rem; }
+.route-node-subtitle, .route-node-class { color: var(--om-muted); font-size: .86rem; }
 .route-node-flags { display: flex; gap: 4px; align-items: center; overflow: hidden; }
-.route-flag, .route-status { border-radius: 5px; flex: none; padding: 2px 5px; color: var(--route-blue); background: var(--om-chip); font-size: .68rem; font-weight: 650; }
+.route-flag, .route-status { border-radius: 5px; flex: none; padding: 2px 5px; color: var(--route-blue); background: var(--om-chip); font-size: .75rem; font-weight: 650; }
 .route-rule { flex: 0 1 auto; min-width: 0; color: var(--route-accent); background: var(--route-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .route-status[data-state="ready"] { color: var(--route-accent); background: var(--route-soft); }
 .route-status[data-state="done"] { color: var(--om-done); background: var(--om-done-bg); }
@@ -181,6 +182,7 @@
 
 .route-node .react-flow__handle:hover, .route-node .react-flow__handle.valid { background: var(--route-accent); box-shadow: 0 0 0 2px var(--route-accent); }
 .route-canvas-stage .react-flow__edgeupdater { cursor: crosshair; }
+.route-canvas-stage .react-flow__edge.selected .react-flow__edgeupdater { fill: var(--route-accent); fill-opacity: .24; }
 
 .route-inspector {
     border-left: 1px solid var(--om-line);
@@ -226,7 +228,7 @@
 .route-issues { list-style: disc; padding-inline-start: 24px; }
 .route-notice { margin: 9px 12px; }
 
-@media (max-width: 1050px) {
+@container (max-width: 1040px) {
     .route-workspace-body { grid-template-columns: minmax(0, 2fr) minmax(245px, 1fr); }
     .route-palette { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--om-line); }
     .route-palette p, .route-templates, .route-palette-item { margin: 0; }
@@ -235,10 +237,9 @@
     .route-templates h4 { margin: 0 3px; }
 }
 
-@media (max-width: 660px) {
+@container (max-width: 660px) {
     .route-workspace-body, .route-workspace-body[data-preview="true"] { grid-template-columns: minmax(0, 1fr); }
     .route-inspector { max-height: none; overflow: visible; border-left: 0; border-top: 1px solid var(--om-line); }
     .route-inspector-tabs { position: static; }
-    .route-workspace-toolbar { padding: 10px; }
     .route-canvas-stage { height: 360px; }
 }

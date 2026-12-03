@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Icon } from '@openmes/ui';
 import TestReportConfig from '../../production/testing/TestReportConfig';
 import { Field, Select, field, options, uniqueId } from './RoutingShell';
-import RouteCanvas, { layoutRoute, nodeWidth, RoutePalette, RouteTool } from './RouteCanvas';
+import RouteCanvas, { layoutRoute, nodeHeight, nodeWidth, RoutePalette, RouteTool } from './RouteCanvas';
 import { EdgeProperties, PreviewPanel, RouteOptions, StepLinks } from './RoutePanels';
 import QualityDispositionProperty from './QualityDispositionProperty';
 import { ancestorIds, connectionProblem, edgeKey, relations, routeGraph, simulateRoute, stepProblems } from './routeGraph';
@@ -172,11 +172,11 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
             <header><h3>{step.name || '未命名工序'}</h3><p>工序 {step.number ?? '—'} · {list.length} 个动作</p></header>
             {problems.length > 0 && <ul className="route-issues" aria-label="工序检查问题">{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul>}
             <div className="grid gap-3 sm:grid-cols-2">
-                <Field label={'工序编号 ' + (index + 1)}>
+                <Field label="工序编号">
                     <input className={field} type="number" min="1" max="9999" value={step.number ?? ''}
                         onChange={(event) => update({ number: nullableNumber(event.target.value) })} />
                 </Field>
-                <Field label={'工序名称 ' + (index + 1)}>
+                <Field label="工序名称">
                     <input className={field} value={step.name ?? ''} maxLength={120} onChange={(event) => update({ name: event.target.value })} />
                 </Field>
                 <Field label="责任岗位">
@@ -320,6 +320,7 @@ const tabs = [['step', '工序'], ['route', '路线'], ['bom', 'BOM'], ['configu
 const bound = (value) => Math.max(-99000, Math.min(99000, Math.round(value / 20) * 20));
 const snap = ({ x, y }) => ({ x: bound(x), y: bound(y) });
 const clamped = ({ x, y }) => ({ x: Math.max(-99000, Math.min(99000, x)), y: Math.max(-99000, Math.min(99000, y)) });
+const edgeCenter = (edge, positions) => ({ x: (positions[edge.from].x + positions[edge.to].x) / 2, y: (positions[edge.from].y + positions[edge.to].y) / 2 });
 const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) === edgeKey(edge)
     ? [{ from: item.from, to: id }, { from: id, to: item.to }]
     : [item]);
@@ -336,6 +337,7 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
     const [choices, setChoices] = useState({});
     const [completed, setCompleted] = useState(() => new Set());
     const api = useRef(null);
+    const inspector = useRef(null);
     const design = history.current;
     const steps = design.steps ?? [];
     const graph = useMemo(() => routeGraph(design), [design]);
@@ -353,11 +355,12 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
     }
 
     useEffect(() => onDirty(dirty), [dirty, onDirty]);
+    useEffect(() => { inspector.current?.scrollTo({ top: 0 }); }, [preview, tab, selectedStep?.id, selection?.edge]);
 
     const focusStep = (id, position) => {
         const point = position ?? positions[id];
         const canvas = api.current;
-        if (point && canvas) canvas.setCenter(point.x + nodeWidth / 2, point.y + 52, { zoom: Math.max(0.85, canvas.getZoom()), duration: 220 });
+        if (point && canvas) canvas.setCenter(point.x + nodeWidth / 2, point.y + nodeHeight / 2, { zoom: Math.max(0.85, canvas.getZoom()), duration: 220 });
     };
     const select = (next) => { setSelection(next); setTab('step'); setNotice(''); };
     const commit = (next) => {
@@ -392,7 +395,7 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
         };
         const locations = Object.values(positions);
         const laneEnd = Math.max(-nodeWidth - 76, ...locations.map(({ x }) => x));
-        const middle = edge && { x: (positions[edge.from].x + positions[edge.to].x) / 2, y: (positions[edge.from].y + positions[edge.to].y) / 2 };
+        const middle = edge && edgeCenter(edge, positions);
         const position = snap(point ?? middle ?? { x: laneEnd + nodeWidth + 90, y: Math.min(40, ...locations.map(({ y }) => y)) });
         commit({ ...design, steps: [...steps, step].sort((a, b) => (a.number ?? 10000) - (b.number ?? 10000)), graph: {
             ...graph, positions: { ...positions, [step.id]: position },
@@ -495,7 +498,7 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
                     editable={!preview && !processing} problems={problems} simulation={simulation}
                     showRole={preview && role ? (step) => step.responsible?.trim() === role : undefined}
                     onAdd={add} onPlace={place} onWire={wire} onNotice={setNotice} api={api} />
-                <aside className="route-inspector" aria-label="属性面板" data-testid="route-inspector">
+                <aside ref={inspector} className="route-inspector" aria-label="属性面板" data-testid="route-inspector">
                     {preview ? <PreviewPanel steps={steps} step={selectedStep} graph={graph} choices={choices} simulation={simulation}
                         onChoice={(option, value) => { setChoices({ ...choices, [option]: value }); setCompleted(new Set()); }}
                         onReset={() => { setCompleted(new Set()); setChoices({}); }} onComplete={(id) => setCompleted(new Set([...completed, id]))}
@@ -513,7 +516,13 @@ export default function RouteEditor({ props, url, draft, onDirty }) {
                                     <Select label="选择工序" value={selectedStep?.id} options={options(steps, (step) => `${step.number ?? '—'} · ${step.name || '未命名工序'}`)}
                                         onChange={(id) => { select(id ? { step: id } : null); if (id) focusStep(id); }} />
                                 </div>
-                                {selectedEdge && <EdgeProperties edge={selectedEdge} steps={steps} onWire={wire} onRemove={removeEdge} onInsert={(id) => add('operation', null, id)} />}
+                                {selectedEdge && <EdgeProperties edge={selectedEdge} steps={steps} graph={graph} onWire={wire} onRemove={removeEdge}
+                                    onInsert={(id) => add('operation', null, id)} onInsertExisting={(edge, id) => {
+                                        const location = snap(edgeCenter(edge, positions));
+                                        updateGraph({ positions: { ...positions, [id]: location }, edges: withInserted(graph.edges, edge, id) });
+                                        select({ step: id });
+                                        focusStep(id, location);
+                                    }} />}
                                 {selectedStep && <>
                                     <Operation key={selectedStep.id} step={selectedStep} index={steps.indexOf(selectedStep)} steps={steps} graph={graph}
                                         setStep={updateStep} props={props} actionChoices={actionChoices} stationChoices={stationChoices}
