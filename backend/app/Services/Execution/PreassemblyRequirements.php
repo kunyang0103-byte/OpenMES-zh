@@ -16,16 +16,24 @@ class PreassemblyRequirements
         $station = Workstation::whereKey($feeder['station'])->where('is_active', true)
             ->whereHas('line', fn ($q) => $q->where('is_active', true)->where('tenant_id', $tenant))->first();
         $bom = $revision ? DB::table('execution_boms')->where('product_revision_id', $revision->id)->first() : null;
-        $recipe = $revision ? DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first() : null;
-        $first = $revision?->processTemplate?->steps->sortBy('step_number')->first();
         Execution::require($revision && $revision->productType->code === $feeder['item_code'] && $revision->revision_code === $feeder['revision']
             && ($revision->productType->isCountedInPieces() || in_array($revision->productType->unit_of_measure, ['件', '套', '个', '台'], true))
-            && $station && $bom && $recipe
-            && $first && ! $first->variant_group && (int) $first->workstation_id === (int) $station->id,
-            '预装件 '.$feeder['item_code'].' '.$feeder['revision'].' 须有按件生产的已发布 ERP BOM、质量已批准工艺及匹配的支线首工位。');
-        $rules = json_decode($recipe->rules, true, 512, JSON_THROW_ON_ERROR);
-        Execution::require(! collect($rules)->contains(fn ($rule) => ! empty($rule['traveler']['stock_feeders'])), '预装件支线不能再配置通用预装需求。');
-        Execution::require(! collect($rules)->contains(fn ($rule) => $rule['traveler']['pack_to_stock'] ?? false), '预装支线应在交接位报交接，不走成品包装入库。');
+            && $station && $bom, '预装件 '.$feeder['item_code'].' '.$feeder['revision'].' 须有按件生产的已发布 ERP BOM。');
+        if ($route = RouteDesignService::latest($revision->id)) {
+            $frozen = RouteDesignService::frozen($route);
+            $steps = $frozen['steps'];
+            Execution::require($route->quality_by && $frozen['source'] === 'erp' && $frozen['source_ref'] === $bom->source_ref
+                && (int) $frozen['line_id'] === (int) $station->line_id && (int) $steps[0]['station'] === (int) $station->id,
+                '预装支线须使用匹配已批准 ERP 工艺的首工位。');
+        } else {
+            $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
+            $first = $revision->processTemplate?->steps->sortBy('step_number')->first();
+            Execution::require($recipe && $first && ! $first->variant_group && (int) $first->workstation_id === (int) $station->id,
+                '预装支线须使用匹配已批准 ERP 工艺的首工位。');
+            $steps = json_decode($recipe->rules, true, 512, JSON_THROW_ON_ERROR);
+        }
+        Execution::require(! collect($steps)->contains(fn ($step) => ! empty($step['traveler']['stock_feeders'])), '预装件支线不能再配置通用预装需求。');
+        Execution::require(! collect($steps)->contains(fn ($step) => $step['traveler']['pack_to_stock'] ?? false), '预装支线应在交接位报交接，不走成品包装入库。');
 
         return [$revision, $station, json_decode($bom->materials, true, 512, JSON_THROW_ON_ERROR)];
     }

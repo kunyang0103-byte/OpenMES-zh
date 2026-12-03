@@ -7,6 +7,7 @@ use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Quality\ComponentRecoveryService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\WorkOrder\WorkOrderService;
@@ -65,14 +66,19 @@ class PreassemblyInventory
     public function catalog(User $actor): Collection
     {
         $lines = $actor->lines()->pluck('lines.id');
-        $stations = \App\Models\Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+        $stations = Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
             ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('line_id', $lines))->get()->keyBy('id');
+        $revisions = ProductRevision::selectable()->whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->select('id');
+        $routes = DB::table('execution_route_versions as route')->whereIn('route.product_revision_id', $revisions)->where('route.version', '>', 0)
+            ->whereNotExists(fn ($q) => $q->from('execution_route_versions as later')->whereColumn('later.product_revision_id', 'route.product_revision_id')
+                ->whereColumn('later.version', '>', 'route.version'));
+        $published = (clone $routes)->whereNotNull('route.quality_by')->get(['route.frozen'])->map(fn ($route) => RouteDesignService::frozen($route)['steps']);
+        $legacy = DB::table('execution_recipes')->whereIn('product_revision_id', $revisions)->whereNotNull('quality_by')
+            ->whereNotIn('product_revision_id', (clone $routes)->select('route.product_revision_id'))->pluck('rules')
+            ->map(fn ($rules) => json_decode($rules, true, 512, JSON_THROW_ON_ERROR));
 
-        return DB::table('execution_recipes as recipes')->join('product_revisions as revisions', 'revisions.id', '=', 'recipes.product_revision_id')
-            ->join('product_types as products', 'products.id', '=', 'revisions.product_type_id')->where('products.tenant_id', $actor->tenant_id)
-            ->whereNull('products.deleted_at')->where('products.is_active', true)->whereNull('revisions.deleted_at')
-            ->where('revisions.lifecycle_status', \App\Enums\RevisionLifecycle::Released->value)->whereNotNull('recipes.quality_by')->pluck('recipes.rules')
-            ->flatMap(fn ($rules) => collect(json_decode($rules, true, 512, JSON_THROW_ON_ERROR))->flatMap(fn ($rule) => $rule['traveler']['stock_feeders'] ?? []))
+        return $published->concat($legacy)->flatMap(fn ($steps) => collect($steps)->flatMap(fn ($step) => $step['traveler']['stock_feeders'] ?? []))
             ->filter(fn ($feeder) => $stations->has($feeder['station']))
             ->groupBy(fn ($feeder) => hash('sha256', Execution::json([$feeder['item_code'], $feeder['revision'], (int) $feeder['station']])))
             ->map(function ($matches, $key) use ($stations) {

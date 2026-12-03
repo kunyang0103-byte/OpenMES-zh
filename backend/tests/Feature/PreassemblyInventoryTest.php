@@ -212,6 +212,36 @@ class PreassemblyInventoryTest extends TestCase
         app(PreassemblyRequirements::class)->split([[...$rows[0], 'qty' => 0.5]], $steps, $main);
     }
 
+    public function test_catalog_includes_current_published_route_with_no_main_order_and_branch_needs_no_legacy_recipe(): void
+    {
+        $main = $this->fixture['revisions']['A'];
+        $this->storeRoute($this->module, 1, [['station' => $this->branch->id, 'traveler' => []]]);
+        DB::table('execution_recipes')->where('product_revision_id', $this->module->id)->delete();
+        $oldStep = ['station' => $this->fixture['stations'][1]->id, 'traveler' => ['stock_feeders' => [[...$this->feeder, 'label' => '上一版本']]]];
+        $this->storeRoute($main, 1, [$oldStep]);
+        $this->storeRoute($main, 2, [[...$oldStep, 'traveler' => ['stock_feeders' => [[...$this->feeder, 'label' => '新发布版本']]]]]);
+        $this->storeRoute($main, 0, [[...$oldStep, 'traveler' => ['stock_feeders' => [[...$this->feeder, 'label' => '草案']]]]]);
+
+        $this->as('pmc')->get('/preassembly')->assertOk()->assertInertia(fn ($page) => $page->has('catalog', 1)->where('catalog.0.label', '新发布版本'));
+        $this->assertDatabaseCount('work_orders', 0);
+        [$branch, $workstation, $materials] = app(PreassemblyRequirements::class)->branch($this->feeder, $this->fixture['users']['pmc']->tenant_id);
+        $this->assertTrue($this->module->is($branch));
+        $this->assertTrue($this->branch->is($workstation));
+        $this->assertSame('CDU-PUMP', $materials[0]['code']);
+    }
+
+    private function storeRoute(ProductRevision $revision, int $version, array $steps): void
+    {
+        $line = $this->fixture['line']->id;
+        $ref = DB::table('execution_boms')->where('product_revision_id', $revision->id)->value('source_ref');
+        $engineer = $this->fixture['users']['engineer']->id;
+        DB::table('execution_route_versions')->insert(['product_revision_id' => $revision->id, 'version' => $version,
+            'line_id' => $line, 'source' => 'erp', 'definition' => '{}', 'edit_token' => (string) Str::ulid(),
+            'frozen' => Execution::json(['steps' => $steps, 'line_id' => $line, 'source' => 'erp', 'source_ref' => $ref]),
+            'edited_by' => $engineer, 'quality_by' => $this->fixture['users']['quality']->id, 'published_by' => $engineer,
+            'published_at' => $version > 0 ? now() : null, 'created_at' => now(), 'updated_at' => now()]);
+    }
+
     private function as(string $actor): self
     {
         unset($this->defaultCookies[config('session.cookie')]);
