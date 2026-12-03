@@ -156,7 +156,7 @@ class ReleaseService
             && $order->line_id, '逐台工单需要整数计划量和生产线。');
         $route = RouteDesignService::latest($revision->id);
         if ($route) {
-            $frozen = RouteDesignService::frozen($route);
+            $frozen = RouteDesignService::applicable($route);
             $steps = RouteDesignService::assign($order, $frozen['steps']);
             $snapshot = $order->process_snapshot ?? $revision->processTemplate->toSnapshot();
             $order->process_snapshot = RouteDesignService::nativeSnapshot($snapshot, $frozen, $route, $steps);
@@ -166,6 +166,7 @@ class ReleaseService
                 'bom_source' => $frozen['source'], 'bom_ref' => $frozen['source_ref'],
                 'erp_ref' => $frozen['source'] === 'erp' ? $frozen['source_ref'] : null,
                 'bom' => $frozen['bom'], 'steps' => $steps, 'fqc' => $frozen['fqc'],
+                ...(isset($frozen['graph']) ? ['graph' => $frozen['graph']] : []),
                 ...(isset($frozen['direct_bom']) ? ['direct_bom' => $frozen['direct_bom']] : []),
             ]);
         }
@@ -230,7 +231,7 @@ class ReleaseService
         if (! $route) {
             return $snapshot;
         }
-        $design = RouteDesignService::frozen($route);
+        $design = RouteDesignService::applicable($route);
         $steps = $order ? RouteDesignService::assign($order, $design['steps']) : $design['steps'];
         $projected = RouteDesignService::nativeSnapshot($snapshot ?? [], $design, $route, $steps);
         $projected['bom'] = $this->nativeBom($design['bom']);

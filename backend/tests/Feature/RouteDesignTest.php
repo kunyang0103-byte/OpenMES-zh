@@ -438,6 +438,163 @@ class RouteDesignTest extends TestCase
         return $this->actingAs($user, 'web');
     }
 
+    public function test_graph_publication_projects_variant_bom_and_preserves_signed_and_frozen_releases(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $quality = $this->fixture['users']['quality'];
+        $this->asActor($engineer);
+        $design = $this->graphDesign();
+        $this->save($design);
+        $inspection = $this->inspection();
+        $this->assertTrue($inspection['requires_quality']);
+        $this->assertFalse($inspection['may_publish']);
+        $this->asActor($quality)->post($this->url.'/approve', [
+            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
+        $this->openOrder('GRAPH-V1');
+        $first = WorkOrder::where('order_no', 'GRAPH-V1')->sole();
+        $baseline = Execution::plan($first->execution_release_id);
+        $steps = array_column($baseline['steps'], null, 'id');
+        $this->assertSame(1, $baseline['graph']['version']);
+        $this->assertSame('basic', $baseline['graph']['selection']['package']);
+        $this->assertSame(30, $baseline['steps'][0]['number']);
+        $this->assertSame(['assembly', 'side'], $steps['join']['depends_on']);
+        $this->assertArrayNotHasKey('heat', $steps);
+        $this->assertSame([20], array_column($baseline['bom'], 'step'));
+        $this->assertSame($baseline['graph'], $first->process_snapshot['graph']);
+        $this->assertSame([20], array_column($first->process_snapshot['bom'], 'step_number'));
+
+        $this->asActor($engineer)->post($this->url.'/draft', ['version' => 1])->assertRedirect()->assertSessionHasNoErrors();
+        $design['graph']['positions']['join'] = ['x' => 700, 'y' => -120];
+        $design['graph']['edges'] = array_reverse($design['graph']['edges']);
+        $design['steps'] = array_reverse($design['steps']);
+        $this->save($design);
+        $this->assertTrue($this->inspection()['from_previous']);
+        $this->assertSame($inspection['fingerprint'], $this->inspection()['fingerprint']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=2')->assertSessionHasNoErrors();
+
+        $this->post($this->url.'/draft', ['version' => 2])->assertRedirect()->assertSessionHasNoErrors();
+        $design['graph']['options'][0]['selected'] = 'heated';
+        $this->save($design);
+        $inspection = $this->inspection();
+        $this->assertFalse($inspection['reviewed']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+        $this->asActor($quality)->post($this->url.'/approve', [
+            'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=3')->assertSessionHasNoErrors();
+        $this->openOrder('GRAPH-V3');
+        $third = WorkOrder::where('order_no', 'GRAPH-V3')->sole();
+        $current = Execution::plan($third->execution_release_id);
+        $this->assertSame('heated', $current['graph']['selection']['package']);
+        $this->assertSame(['assembly', 'heat'], array_column($current['steps'], null, 'id')['join']['depends_on']);
+        $this->assertSame([8, 20], array_column($current['bom'], 'step'));
+        $this->assertSame($baseline, Execution::plan($first->execution_release_id));
+    }
+
+    public function test_graph_rejects_cycles_dangling_edges_identity_bypasses_and_missing_choices(): void
+    {
+        $this->asActor($this->fixture['users']['engineer']);
+        $design = $this->graphDesign();
+
+        $invalid = $design;
+        $invalid['graph']['edges'][] = ['from' => 'join', 'to' => 'label'];
+        $this->save($invalid);
+        $this->assertStringContainsString('循环连线', $this->inspection()['errors'][0]);
+
+        $invalid = $design;
+        $invalid['graph']['edges'][] = ['from' => 'removed', 'to' => 'join'];
+        $this->save($invalid);
+        $this->assertStringContainsString('removed → join', $this->inspection()['errors'][0]);
+
+        $invalid = $design;
+        $invalid['graph']['edges'] = array_values(array_filter($invalid['graph']['edges'], fn ($edge) => $edge['to'] !== 'side'));
+        $this->save($invalid);
+        $this->assertStringContainsString('每条进入路径都须先完成首次贴码回扫', $this->inspection()['errors'][0]);
+
+        $invalid = $design;
+        $invalid['graph']['conditions'][] = ['step_id' => 'label', 'option' => 'package', 'equals' => 'basic'];
+        $this->save($invalid);
+        $this->assertStringContainsString('首次贴码回扫必须对全部产品选配生效', $this->inspection()['errors'][0]);
+
+        $invalid = $design;
+        $invalid['graph']['options'][0]['selected'] = 'missing';
+        $this->save($invalid);
+        $this->assertStringContainsString('选择本版本使用的有效值', $this->inspection()['errors'][0]);
+
+        $invalid = $design;
+        $invalid['steps'][0]['actions'][0]['depends_on'] = ['side_check'];
+        $this->save($invalid);
+        $this->assertStringContainsString('沿连线可达的前置工序', $this->inspection()['errors'][0]);
+    }
+
+    public function test_erp_graph_cannot_omit_a_published_material_from_an_inactive_step(): void
+    {
+        $this->asActor($this->fixture['users']['engineer']);
+        $design = $this->graphDesign();
+        $material = $this->fixture['material'];
+        DB::table('execution_boms')->insert([
+            'product_revision_id' => $this->revision->id, 'source_ref' => 'SYNTHETIC-ERP-1',
+            'snapshot_at' => now(),
+            'materials' => Execution::json([
+                ['id' => $material->id, 'code' => $material->code, 'qty' => 2, 'revision' => 'A', 'step' => 20],
+                ['id' => $material->id, 'code' => $material->code, 'qty' => 1, 'revision' => 'A', 'step' => 8],
+            ]),
+        ]);
+        $design['source'] = 'erp';
+        $design['bom'] = [
+            ['key' => 'm'.$material->id.'_s20', 'step_id' => 'assembly'],
+            ['key' => 'm'.$material->id.'_s8', 'step_id' => 'heat'],
+        ];
+        $this->save($design);
+        $this->assertStringContainsString('工序 8 的必用 ERP 物料 '.$material->code, $this->inspection()['errors'][0]);
+
+        $design['graph']['options'][0]['selected'] = 'heated';
+        $this->save($design);
+        $this->assertCount(2, $this->inspection()['frozen']['bom']);
+    }
+
+    private function graphDesign(): array
+    {
+        $design = $this->design();
+        $actions = app(\App\Services\Execution\StandardActions::class);
+        $engineer = $this->fixture['users']['engineer'];
+        $check = $actions->add($engineer, [
+            'code' => 'GRAPH-CHECK', 'name' => '工序检查', 'kind' => 'check_item', 'parameters' => ['label' => '完成检查'],
+        ]);
+        [$label, $assembly] = $design['steps'];
+        $label['number'] = 30;
+        $assembly['number'] = 20;
+        $side = [...$assembly, 'id' => 'side', 'number' => 10, 'name' => '独立检查', 'actions' => [
+            ['id' => 'side_check', 'action_version_id' => $check],
+        ]];
+        $heat = [...$assembly, 'id' => 'heat', 'number' => 8, 'name' => '加热选配', 'actions' => [
+            ['id' => 'heat_install', 'action_version_id' => $assembly['actions'][0]['action_version_id']],
+        ]];
+        $join = [...$side, 'id' => 'join', 'number' => 1, 'name' => '汇合检查', 'actions' => [
+            ['id' => 'join_check', 'action_version_id' => $check],
+        ]];
+        $design['steps'] = [$assembly, $heat, $join, $side, $label];
+        $design['bom'][] = [...$design['bom'][0], 'key' => 'bom_heat', 'step_id' => 'heat', 'qty' => 1];
+        $design['graph'] = [
+            'version' => 1,
+            'edges' => [
+                ['from' => 'label', 'to' => 'assembly'], ['from' => 'label', 'to' => 'side'],
+                ['from' => 'assembly', 'to' => 'join'], ['from' => 'side', 'to' => 'heat'], ['from' => 'heat', 'to' => 'join'],
+            ],
+            'positions' => ['join' => ['x' => 500, 'y' => 20]],
+            'options' => [['id' => 'package', 'label' => '选配包', 'selected' => 'basic', 'values' => [
+                ['id' => 'basic', 'label' => '基础版'], ['id' => 'heated', 'label' => '加热版'],
+            ]]],
+            'conditions' => [['step_id' => 'heat', 'option' => 'package', 'equals' => 'heated']],
+        ];
+
+        return $design;
+    }
 
     private function design(): array
     {

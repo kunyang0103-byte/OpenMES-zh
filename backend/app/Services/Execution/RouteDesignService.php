@@ -30,6 +30,11 @@ class RouteDesignService
         return json_decode($route->frozen, true, 512, JSON_THROW_ON_ERROR);
     }
 
+    public static function applicable(object $route): array
+    {
+        return RouteGraph::applicable(self::frozen($route));
+    }
+
     public static function definition(object $route): array
     {
         return json_decode($route->definition, true, 512, JSON_THROW_ON_ERROR);
@@ -94,13 +99,16 @@ class RouteDesignService
         DB::transaction(function () use ($revision, $design, $token, $actor) {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
-            if (self::definition($draft) === $design) {
+            $original = self::definition($draft);
+            if ($original === $design) {
                 return;
             }
+            $semantic = $design;
+            unset($original['graph']['positions'], $semantic['graph']['positions']);
             $line = isset($design['line_id']) ? \App\Models\Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
-                'edit_token' => Str::ulid(), 'edited_by' => $actor->id, 'updated_at' => now(),
+                'edit_token' => Str::ulid(), 'edited_by' => $semantic === $original ? $draft->edited_by : $actor->id, 'updated_at' => now(),
             ]);
         });
     }
@@ -284,6 +292,10 @@ class RouteDesignService
         $snapshot['template_name'] = $design['title'];
         $snapshot['route_version'] = (int) $route->version;
         $snapshot['route_version_id'] = (int) $route->id;
+        unset($snapshot['graph']);
+        if (isset($design['graph'])) {
+            $snapshot['graph'] = $design['graph'];
+        }
         $snapshot['steps'] = array_map(fn (array $step) => [
             'step_number' => $step['number'], 'name' => $step['name'],
             'instruction' => $step['instruction'], 'requires_confirmation' => $step['sop'],

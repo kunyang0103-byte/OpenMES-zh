@@ -59,7 +59,7 @@ class OperatorWorkspace
             ->when($lines->isNotEmpty(), fn ($q) => $q->whereIn('w.line_id', $lines))
             ->orderBy('s.step_number')->get(['s.process_template_id', 's.workstation_id', 'w.line_id']);
         foreach ($publishedRoutes as $route) {
-            $design = RouteDesignService::frozen($route);
+            $design = RouteDesignService::applicable($route);
             foreach ($lines->isEmpty() ? [$route->line_id] : $lines as $targetLine) {
                 foreach ($design['steps'] as $step) {
                     $capability = $step['capability_id'] ?? null;
