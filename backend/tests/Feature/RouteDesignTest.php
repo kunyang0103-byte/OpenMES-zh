@@ -558,6 +558,32 @@ class RouteDesignTest extends TestCase
         $this->assertCount(2, $this->inspection()['frozen']['bom']);
     }
 
+    public function test_packaging_must_follow_all_graph_branches_and_apply_to_every_configuration(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $this->asActor($engineer);
+        $design = $this->graphDesign();
+        $pack = app(\App\Services\Execution\StandardActions::class)->add($engineer, [
+            'code' => 'GRAPH-PACK', 'name' => '包装', 'kind' => 'pack_to_stock',
+        ]);
+        $design['steps'][] = [...$design['steps'][2], 'id' => 'pack', 'number' => 5, 'name' => '包装', 'actions' => [
+            ['id' => 'pack_finished', 'action_version_id' => $pack],
+        ]];
+        $design['graph']['edges'][] = ['from' => 'join', 'to' => 'pack'];
+        $this->save($design);
+        $publishedSteps = $this->inspection()['frozen']['steps'];
+        $this->assertSame('pack', array_column($publishedSteps, 'id')[count($publishedSteps) - 1]);
+
+        $parallel = $design;
+        $parallel['graph']['edges'] = array_values(array_filter($parallel['graph']['edges'], fn ($edge) => $edge['from'] !== 'assembly'));
+        $this->save($parallel);
+        $this->assertStringContainsString('全部路线汇合后的独立必作末站', $this->inspection()['errors'][0]);
+
+        $design['graph']['conditions'][] = ['step_id' => 'pack', 'option' => 'package', 'equals' => 'basic'];
+        $this->save($design);
+        $this->assertStringContainsString('全部路线汇合后的独立必作末站', $this->inspection()['errors'][0]);
+    }
+
     private function graphDesign(): array
     {
         $design = $this->design();
