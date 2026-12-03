@@ -62,6 +62,7 @@ class EngineeringChangeService
             $order->refresh();
             $targetPlan = Execution::plan($target);
             $previousPlan = Execution::plan($previous);
+            $this->assertGraphChangeAllowed($order, $previousPlan, $targetPlan);
             $impact = $this->impact($order, $targetPlan);
             Execution::require($this->boundary($previousPlan, $targetPlan) !== null || $previousPlan['revision'] !== $targetPlan['revision'], '没有需要发布到该工单的工程变更。');
 
@@ -108,6 +109,7 @@ class EngineeringChangeService
         Execution::require((bool) ($data['confirm_units'] ?? false), '请确认逐台影响及处置后再应用。');
         $release = DB::table('execution_releases')->where('id', $change->target_release_id)->firstOrFail();
         $plan = Execution::plan($release->id);
+        $this->assertGraphChangeAllowed($order, Execution::plan($change->previous_release_id), $plan);
         $impact = $this->impact($order, $plan);
         $migrating = collect($data['migrate_cards'] ?? [])->map(fn ($id) => (int) $id)->unique();
         Execution::require($migrating->diff(collect($impact)->where('can_migrate', true)->pluck('card'))->isEmpty(), '部分选定设备已有工程变更点或后续工序的作业证据，请重新核对。');
@@ -237,6 +239,13 @@ class EngineeringChangeService
     private function change(WorkOrderChangeRequest $request): object
     {
         return DB::table('execution_engineering_changes')->where('change_request_id', $request->id)->firstOrFail();
+    }
+
+    private function assertGraphChangeAllowed(WorkOrder $order, array $prior, array $target): void
+    {
+        if (Execution::hasGraph($prior) || Execution::hasGraph($target)) {
+            Execution::require(! PreassemblyInventory::isBranchOrder($order->id), '预装批次已锁定支线版本，请另行下达新版本的预装批次。');
+        }
     }
 
     private function leaveHold(WorkOrderChangeRequest $request, WorkOrder $order, object $change, User $actor, bool $applied): void

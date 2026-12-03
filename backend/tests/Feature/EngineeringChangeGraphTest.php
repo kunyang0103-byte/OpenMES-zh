@@ -3,12 +3,14 @@
 namespace Tests\Feature;
 
 use App\Models\MaterialLot;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\EngineeringChangeService;
 use App\Services\Execution\Execution;
+use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\UnitQualityService;
@@ -18,6 +20,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -25,7 +28,9 @@ class EngineeringChangeGraphTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_approved_change_migrates_a_selected_labelled_unit_and_holds_the_unit_that_started_the_changed_branch(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_approved_graph_change_uses_unit_evidence_and_respects_a_fixed_preassembly_release(bool $fixedBranch): void
     {
         $this->withoutVite();
         $this->seed([RolesAndPermissionsSeeder::class, IssueTypesSeeder::class]);
@@ -136,9 +141,20 @@ class EngineeringChangeGraphTest extends TestCase
         $activePass = DB::table('execution_passes')->where('card_id', $movableCard->id)->where('step_no', 90)->sole();
 
         $data = ['order_id' => $order->id];
-        $this->asActor($engineer)->post('/operator/execution/engineering-change/propose', [
-            ...$data, 'revision_id' => $target->id, 'reason' => '更新右支线安装要求',
-        ])->assertRedirect()->assertSessionHasNoErrors();
+        $proposal = [...$data, 'revision_id' => $target->id, 'reason' => '更新右支线安装要求'];
+        if ($fixedBranch) {
+            $location = ReceivingLocation::create(['warehouse_id' => $warehouse, 'code' => 'GRAPH-WIP-PA', 'name' => '预装入库', 'is_active' => true]);
+            $branch = ['tenant_key' => 0, 'request_id' => (string) Str::uuid(), 'request_hash' => str_repeat('a', 64),
+                'code' => 'GRAPH-WIP-PA', 'work_order_id' => $order->id, 'release_id' => $priorRelease, 'product_revision_id' => $source->id,
+                'workstation_id' => $left, 'location_id' => $location->id, 'planned_qty' => 2, 'requires_quality' => false, 'created_by' => $planner->id];
+            DB::table(PreassemblyInventory::BATCHES)->insert($branch);
+            $this->asActor($engineer)->post('/operator/execution/engineering-change/propose', $proposal)->assertRedirect()
+                ->assertSessionHasErrors(['execution' => '预装批次已锁定支线版本，请另行下达新版本的预装批次。']);
+            $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $order->fresh()->status);
+            $this->assertDatabaseCount('execution_engineering_changes', 0);
+            DB::table(PreassemblyInventory::BATCHES)->where('work_order_id', $order->id)->delete();
+        }
+        $this->asActor($engineer)->post('/operator/execution/engineering-change/propose', $proposal)->assertRedirect()->assertSessionHasNoErrors();
         $this->assertEquals($priorRelease, Execution::card($movable)->release_id);
         $change = app(EngineeringChangeService::class)->workbench($order->fresh());
         $this->assertFalse($change['quality_required']);
@@ -151,6 +167,17 @@ class EngineeringChangeGraphTest extends TestCase
         $apply = [...$data, 'confirm_units' => true, 'impact_token' => $change['impact_token']];
         $this->asActor($supervisor)->post('/operator/execution/engineering-change/approve', $data)->assertRedirect()->assertSessionHasNoErrors();
         $this->assertEquals($priorRelease, Execution::card($movable)->release_id);
+        if ($fixedBranch) {
+            // A request created before the branch release was pinned must still respect that fixed release.
+            DB::table(PreassemblyInventory::BATCHES)->insert($branch);
+            $this->post('/operator/execution/engineering-change/apply', [...$apply, 'migrate_cards' => [$movableCard->id]])->assertRedirect()
+                ->assertSessionHasErrors(['execution' => '预装批次已锁定支线版本，请另行下达新版本的预装批次。']);
+            $this->assertEquals($priorRelease, $order->fresh()->execution_release_id);
+            $this->assertEquals($priorRelease, Execution::card($movable)->release_id);
+            $this->assertDatabaseCount('execution_engineering_unit_dispositions', 0);
+
+            return;
+        }
         $this->post('/operator/execution/engineering-change/apply', [...$apply, 'migrate_cards' => [$affectedCard->id]])
             ->assertRedirect()->assertSessionHasErrors('execution');
         $this->asActor($supervisor)->post('/operator/execution/engineering-change/apply', [...$apply, 'migrate_cards' => [$movableCard->id]])
