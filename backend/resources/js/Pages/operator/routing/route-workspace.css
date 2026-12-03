@@ -138,8 +138,6 @@
 .route-empty-canvas strong { color: var(--om-ink); }
 
 .route-node {
-    width: 224px;
-    height: 108px;
     display: grid;
     align-content: start;
     gap: 7px;
