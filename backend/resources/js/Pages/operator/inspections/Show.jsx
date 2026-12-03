@@ -64,8 +64,18 @@ export default function InspectionShow() {
             {inspection.purchase_receipt && (
                 <InlineAlert severity="info" title={__('Purchase delivery inspection')}>
                     {__('Delivery :delivery, row :row.', { delivery: inspection.purchase_receipt.delivery_no, row: inspection.purchase_receipt.delivery_line_no })}
-                    {' '}{__('A passing result unlocks the separate put-away scan.')}
+                    {' '}{inspection.purchase_receipt.intake_code
+                        ? '检验合格并由质量签放后，仓库可扫码上架。'
+                        : __('A passing result unlocks the separate put-away scan.')}
                 </InlineAlert>
+            )}
+
+            {!!inspection.purchase_receipt?.supplier_lots?.length && (
+                <ul className="text-sm text-om-muted">
+                    {inspection.purchase_receipt.supplier_lots.map((batch) => <li key={batch.reference}>
+                        供应商批号 {batch.reference} · {Number(batch.quantity)}
+                    </li>)}
+                </ul>
             )}
 
             <section className="bg-om-card rounded-om-sm shadow-sm">
@@ -110,13 +120,6 @@ export default function InspectionShow() {
                 </section>
             )}
 
-            {!!inspection.purchase_receipt?.supplier_lots?.length && (
-                <ul className="text-sm text-om-muted">
-                    {inspection.purchase_receipt.supplier_lots.map((batch) => <li key={batch.reference}>
-                        供应商批号 {batch.reference} · {Number(batch.quantity)}
-                    </li>)}
-                </ul>
-            )}
             {!pending && !decided && !can.disposition && (!inspection.purchase_receipt || inspection.purchase_receipt.intake_code || inspection.status !== 'pass') && (
                 <InlineAlert severity="info" title={__('Awaiting disposition.')}>
                     {__('A person with the quality disposition permission decides whether this lot is released.')}

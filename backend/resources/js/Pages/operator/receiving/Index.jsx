@@ -322,7 +322,7 @@ function ReviewControls({ receipt, can, purchaseLines, filter }) {
                 </label>
             )}
             {receipt.intake_hold === 'unmatched' && candidates.length === 0 && (
-                <Link className="text-om-accent" href={route} data={{ ...filter, order_no: source.order_no, material_code: source.material_code }}>
+                <Link className="text-om-accent" href={route} data={{ ...filter, supplier_code: receipt.supplier_code, delivery_no: receipt.delivery_no, order_no: source.order_no, material_code: source.material_code }}>
                     查找候选采购行
                 </Link>
             )}
@@ -346,7 +346,7 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
         : receipt.intake_hold ? holdLabels[receipt.intake_hold]
         : receipt.can_put_away ? 'Ready for put-away'
         : inspection?.status === 'pending' ? 'Awaiting inspection'
-        : inspection?.status === 'pass' && !inspection.disposition ? '待质量签放'
+        : inspection?.status === 'pass' && (!inspection.disposition || inspection.disposition === 'pending') ? '待质量签放'
         : 'Held for quality decision';
     return (
         <li className="py-3 space-y-2">
