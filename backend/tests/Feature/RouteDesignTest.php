@@ -4,10 +4,13 @@ namespace Tests\Feature;
 
 use App\Enums\RevisionLifecycle;
 use App\Models\Line;
+use App\Models\MaterialLot;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Models\SerialUnit;
 use App\Models\User;
+use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
@@ -16,6 +19,7 @@ use App\Services\Execution\RouteDesignService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -191,6 +195,124 @@ class RouteDesignTest extends TestCase
         $this->assertEqualsCanonicalizing(array_map(fn ($station) => $station->id, $this->fixture['stations']),
             Execution::plan($original->execution_release_id)['steps'][0]['stations']);
         $this->assertSame([$target->id], Execution::plan($secondary->execution_release_id)['steps'][0]['stations']);
+    }
+
+    public function test_published_second_station_label_waits_for_order_preparation_and_gates_material_binding(): void
+    {
+        $this->seed(\Database\Seeders\LabelTemplatesSeeder::class);
+        $roles = $this->fixture['users'];
+        [$first, $defaultLabelStation] = $this->fixture['stations'];
+        $capability = WorkstationType::factory()->create(['is_active' => true]);
+        $defaultLabelStation->update(['workstation_type_id' => $capability->id]);
+        $labelStation = Workstation::factory()->create([
+            'line_id' => $first->line_id, 'workstation_type_id' => $capability->id, 'is_active' => true,
+        ]);
+        foreach ([$first, $defaultLabelStation, $labelStation] as $station) {
+            foreach ([$roles['operator'], $roles['fqc']] as $person) {
+                DB::table('execution_qualifications')->insert([
+                    'user_id' => $person->id, 'workstation_id' => $station->id, 'assigned_by' => $roles['supervisor']->id,
+                    'approved_by' => $roles['engineer']->id, 'valid_until' => today()->addMonth(),
+                ]);
+            }
+        }
+
+        $this->asActor($roles['engineer']);
+        $design = $this->design();
+        $this->post('/operator/standard-actions', [
+            'code' => 'PREP-01', 'name' => '核对工单准备', 'kind' => 'order_preparation', 'parameters' => ['text' => '核对工装和文件'],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $preparationVersion = DB::table('execution_action_versions')->latest('id')->value('id');
+        $label = $design['steps'][0]['actions'][0] + ['depends_on' => ['prepare_label_bench']];
+        $install = $design['steps'][1]['actions'][0];
+        $design['steps'][0]['name'] = '工装与文件准备';
+        $design['steps'][0]['actions'] = [['id' => 'prepare_tools', 'action_version_id' => $preparationVersion]];
+        $design['steps'][1]['capability_id'] = $capability->id;
+        $design['steps'][1]['actions'] = [
+            ['id' => 'prepare_label_bench', 'action_version_id' => $preparationVersion, 'depends_on' => ['prepare_tools']],
+            $label, $install,
+        ];
+        $earlyInspection = $design;
+        $earlyInspection['steps'][0]['ipqc_every'] = 1;
+        $this->save($earlyInspection);
+        $this->assertStringContainsString('逐台巡检', $this->inspection()['errors'][0]);
+        $this->save($design);
+        $approval = ['token' => $this->draft()->edit_token, 'fingerprint' => $this->inspection()['fingerprint']];
+        $this->asActor($roles['quality'])->post($this->url.'/approve', $approval)->assertSessionHasNoErrors();
+        $this->asActor($roles['engineer'])->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasNoErrors();
+
+        $this->openOrder('ROUTE-SECOND-LABEL');
+        $order = WorkOrder::where('order_no', 'ROUTE-SECOND-LABEL')->sole();
+        $plan = Execution::plan($order->execution_release_id);
+        $this->assertSame([1, 2], array_column($plan['steps'], 'number'));
+        $this->assertSame([2], array_column(Execution::unitSteps($plan), 'number'));
+        $this->assertSame(['order_preparation', 'unit_label_confirm', 'material_bind'], array_column($plan['steps'][1]['actions'], 'kind'));
+        $material = $this->fixture['material'];
+        $material->update(['stock_quantity' => 2]);
+        $lot = MaterialLot::factory()->create([
+            'material_id' => $material->id, 'warehouse_id' => $this->fixture['line']->warehouse_id,
+            'quantity_received' => 2, 'unit_of_measure' => $material->unit_of_measure, 'extra_data' => ['revision' => 'A'],
+        ]);
+        WarehouseStock::factory()->create([
+            'warehouse_id' => $lot->warehouse_id, 'material_id' => $material->id, 'material_lot_id' => $lot->id,
+            'quantity' => 2, 'unit_of_measure' => $lot->unit_of_measure,
+        ]);
+        $this->asActor($roles['receiving'])->post('/operator/execution/dispatch-material', [
+            'order_id' => $order->id, 'lot' => $lot->lot_number, 'quantity' => 2, 'reference' => 'SECOND-STATION-ISSUE',
+        ])->assertSessionHasNoErrors();
+        $this->asActor($roles['operator'])->post('/operator/execution/sign-material', [
+            'order_id' => $order->id, 'lot' => $lot->lot_number, 'quantity' => 2,
+            'transfer_id' => DB::table('execution_transfers')->where('work_order_id', $order->id)->value('id'),
+        ])->assertSessionHasNoErrors();
+
+        $traveler = '/operator/work-order/'.$order->id.'/traveler';
+        $prepareUrl = '/operator/execution/work-orders/'.$order->id.'/preparation';
+        $operation = ['release_id' => $order->execution_release_id];
+        $launch = ['order_id' => $order->id, 'station_id' => $labelStation->id, 'sn' => 'SECOND-STATION-SN',
+            'request_key' => (string) Str::uuid()];
+        $this->get($traveler)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('desk.can_launch', false)->where('desk.first.number', 2)
+            ->where('desk.pending_preparation.id', 'prepare_tools')->where('desk.preparation_stations', [$first->id]));
+        $this->postJson('/operator/execution/launch', $launch)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $secondPrep = [...$operation, 'action_id' => 'prepare_label_bench', 'station_id' => $labelStation->id];
+        $this->postJson($prepareUrl, $secondPrep)->assertUnprocessable();
+        $firstPrep = [...$operation, 'action_id' => 'prepare_tools', 'station_id' => $first->id];
+        $this->postJson($prepareUrl, [...$firstPrep, 'station_id' => $labelStation->id])->assertUnprocessable();
+        $this->postJson($prepareUrl, [...$firstPrep, 'release_id' => $order->execution_release_id + 100])->assertUnprocessable();
+        $this->from($traveler)->post($prepareUrl, $firstPrep)->assertRedirect($traveler)->assertSessionHasNoErrors();
+        $this->from($traveler)->post($prepareUrl, $firstPrep)->assertSessionHasNoErrors();
+        $this->postJson('/operator/execution/launch', $launch)->assertUnprocessable();
+        $this->from($traveler)->post($prepareUrl, $secondPrep)->assertSessionHasNoErrors();
+        $this->assertDatabaseCount('execution_order_preparations', 2);
+        $this->assertDatabaseCount('serial_units', 0);
+        $this->assertDatabaseCount('execution_cards', 0);
+        $this->assertDatabaseCount('execution_station_claims', 0);
+        $this->get($traveler)->assertInertia(fn (AssertableInertia $page) => $page->where('desk.can_launch', true)
+            ->where('desk.first_stations', [$defaultLabelStation->id, $labelStation->id])->where('desk.pending_preparation', null));
+        $this->postJson('/operator/execution/launch', [...$launch, 'station_id' => $first->id])->assertUnprocessable();
+        $this->post('/operator/execution/launch', $launch)->assertSessionHasNoErrors();
+        $this->post('/operator/execution/launch', $launch)->assertSessionHasNoErrors();
+        $unit = SerialUnit::where('work_order_id', $order->id)->sole();
+        $card = Execution::card($unit);
+        $this->assertSame(2, Execution::nextStep($card, $plan)['number']);
+        $this->assertDatabaseCount('execution_station_claims', 0);
+        $this->assertDatabaseCount('execution_passes', 0);
+        $labelUrl = '/operator/execution/unit-label/'.$unit->id;
+        $bind = ['serial' => $launch['sn'], 'station_id' => $labelStation->id, 'lot' => $lot->lot_number, 'quantity' => 2];
+        $this->get('/packaging/labels/serial-unit/'.$unit->id.'/pdf')->assertOk();
+        $this->postJson('/operator/execution/bind', $bind)->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->postJson($labelUrl.'/confirm', ['station_id' => $defaultLabelStation->id, 'scan' => $launch['sn']])->assertUnprocessable();
+        $this->postJson($labelUrl.'/confirm', ['station_id' => $labelStation->id, 'scan' => 'ANOTHER-SN'])->assertUnprocessable();
+        $this->from($traveler)->post($labelUrl.'/confirm', ['station_id' => $labelStation->id, 'scan' => $launch['sn']])->assertSessionHasNoErrors();
+        $this->from($traveler)->post($labelUrl.'/confirm', ['station_id' => $labelStation->id, 'scan' => $launch['sn']])->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_station_claims', ['card_id' => $card->id, 'step_no' => 2, 'workstation_id' => $labelStation->id]);
+        $this->assertSame(1, $unit->history()->where('parameters->event', 'unit_label_confirmed')->count());
+        $this->post('/operator/execution/bind', $bind)->assertSessionHasNoErrors();
+        $this->post('/operator/execution/finish', ['serial' => $launch['sn'], 'station_id' => $labelStation->id, 'number' => 2, 'checks' => []])
+            ->assertSessionHasNoErrors();
+        $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'step_no' => 2, 'finished_by' => $roles['operator']->id]);
+        $this->assertDatabaseHas('batch_steps', ['batch_id' => $card->batch_id, 'step_number' => 1, 'status' => 'DONE', 'passed_qty' => 0]);
+        $this->assertNull(Execution::nextStep($card, $plan));
     }
 
     public function test_formal_route_uses_all_erp_bom_rows_and_can_reuse_an_operation_template(): void

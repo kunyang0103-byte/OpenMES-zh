@@ -79,15 +79,16 @@ class StepMaterials
             ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
         foreach ($cards->whereNotIn('status', SerialUnit::TERMINAL_STATUSES) as $card) {
             $plan = $plans[$card->release_id];
+            $unitSteps = Execution::unitSteps($plan);
             $records = $passes->get($card->id, collect());
             $done = $records->whereNotNull('finished_at')->pluck('step_no');
-            $step = collect($plan['steps'])->first(fn ($candidate) => ! $done->contains($candidate['number']));
+            $step = collect($unitSteps)->first(fn ($candidate) => ! $done->contains($candidate['number']));
             if (! $step) {
                 continue;
             }
             $number = $step['number'];
             $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
-            $started = $number === $plan['steps'][0]['number'] || $records->where('cycle', $card->cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
+            $started = $number === $unitSteps[0]['number'] || $records->where('cycle', $card->cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
                 || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
             if (! $started) {
                 continue;

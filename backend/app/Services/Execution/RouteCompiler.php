@@ -40,7 +40,7 @@ class RouteCompiler
             $seenSteps[$step['id']] = $number;
             $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($design['steps']));
         }
-        Execution::require($hasLabel, '首道工序的第一项动作必须是首次贴码并回扫。');
+        Execution::require($hasLabel, '请在路线中指定一次首次贴码并回扫。');
         $fqc = array_values($design['fqc'] ?? []);
         Execution::require(($design['source'] === 'trial' && ! $hasPack) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
@@ -82,7 +82,8 @@ class RouteCompiler
         $instructions = [];
         $single = ['material_bind', 'timed_operation', 'device_test', 'finish_step'];
         $used = [];
-        foreach ($step['actions'] as $offset => $entry) {
+        $labelInEarlierStep = $hasLabel;
+        foreach ($step['actions'] as $entry) {
             $version = $versions->get($entry['action_version_id'] ?? 0);
             Execution::require($version && ! isset($seenActions[$entry['id']]), '请为每条动作选择本组织的动作版本，动作编号不得重复。');
             Execution::require(! array_diff($entry['depends_on'] ?? [], array_keys($seenActions)), '动作依赖须指向本路线中已排列的前置动作。');
@@ -95,12 +96,14 @@ class RouteCompiler
             $feeders = array_values($entry['parallel_preassembly'] ?? []);
             $signers = array_values($entry['dual_sign'] ?? []);
             Execution::require($signers === [] || count($signers) === 2, '双签需要两个责任岗位。');
-            Execution::require($index > 0 || $feeders === [], '预装支线须安排在首次贴码回扫之后的工序。');
-            if ($kind === 'unit_label_confirm') {
-                Execution::require(! $hasLabel && $index === 0 && $offset === 0 && ! $feeders && ! $signers, '首次贴码并回扫只可设置一次，须为首道工序的第一项动作。');
+            if ($kind === UnitLabelService::KIND) {
+                Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
                 $hasLabel = true;
+            } elseif ($kind === WorkOrderPreparation::KIND) {
+                Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
+            } else {
+                Execution::require($hasLabel, '首次贴码回扫须先于逐台追溯动作。');
             }
-            Execution::require($hasLabel || ! $version['requires_unit_trace'], '首次贴码回扫须先于逐台追溯动作。');
             $frozen['actions'][] = [
                 'id' => $entry['id'], 'action_version_id' => $version['id'], 'version' => $version['version'],
                 'code' => $version['code'], 'name' => $version['name'], 'kind' => $kind, 'parameters' => $parameters,
@@ -130,7 +133,7 @@ class RouteCompiler
                     $traveler['fields'][] = ['key' => $entry['id'], 'label' => $parameters['label']];
                     break;
                 case 'pack_to_stock':
-                    Execution::require(! $hasPack && $index > 0 && $index === $total - 1, '包装入库只能安排在最后一道工序。');
+                    Execution::require(! $hasPack && $labelInEarlierStep && $index === $total - 1, '包装入库须安排在贴标之后独立的最后一道工序。');
                     $hasPack = true;
                     $traveler['pack_to_stock'] = true;
                     break;
@@ -151,6 +154,7 @@ class RouteCompiler
                 $traveler['signers'][] = ['key' => $entry['id'].'_'.($i + 1), ...$task, 'station' => $station];
             }
         }
+        Execution::require($hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
         if ($traveler['pack_to_stock'] ?? false) {
             Execution::require(! $frozen['timed'] && ! $frozen['test'] && ! isset($used['material_bind']), '包装入库工序不能要求计时、设备测试或装料。');
         }

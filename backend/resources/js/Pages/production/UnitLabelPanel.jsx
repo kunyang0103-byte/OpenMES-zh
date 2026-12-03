@@ -12,6 +12,41 @@ function requestKey() {
 
 const errorText = (errors) => Object.values(errors ?? {}).flat().join(' ');
 
+function StationField({ stations, form }) {
+    if (stations.length <= 1) return null;
+
+    return (
+        <label className="tr-input">
+            <span>实际工位</span>
+            <select value={form.data.station_id} onChange={(event) => form.setData('station_id', event.target.value)} required>
+                <option value="">请选择工位</option>
+                {stations.map((station) => <option key={station.id} value={station.id}>{station.name}</option>)}
+            </select>
+        </label>
+    );
+}
+
+export function PrepareWorkOrder({ order, release, action, stations }) {
+    const form = useForm({
+        release_id: release,
+        action_id: action.id,
+        station_id: stations.length === 1 ? stations[0].id : '',
+    });
+
+    function complete(event) {
+        event.preventDefault();
+        form.post('/operator/execution/work-orders/' + order + '/preparation', { preserveScroll: true });
+    }
+
+    return (
+        <form className="tr-action" onSubmit={complete}>
+            <StationField stations={stations} form={form} />
+            <button className="tr-button" disabled={form.processing || !form.data.station_id}>确认本项工单准备</button>
+            {form.hasErrors && <p role="alert">{errorText(form.errors)}</p>}
+        </form>
+    );
+}
+
 export function PrepareUnitLabel({ order, stations, node }) {
     const [key, setKey] = useState(requestKey);
     const form = useForm({ sn: '', station_id: stations.length === 1 ? stations[0].id : '' });
@@ -36,15 +71,7 @@ export function PrepareUnitLabel({ order, stations, node }) {
 
     return (
         <form className="tr-action" onSubmit={prepare}>
-            {stations.length > 1 && (
-                <label className="tr-input">
-                    <span>实际工位</span>
-                    <select value={form.data.station_id} onChange={(event) => form.setData('station_id', event.target.value)} required>
-                        <option value="">请选择工位</option>
-                        {stations.map((station) => <option key={station.id} value={station.id}>{station.name}</option>)}
-                    </select>
-                </label>
-            )}
+            <StationField stations={stations} form={form} />
             <label className="tr-input">
                 <span>已分配的最终 SN（留空按规则发号）</span>
                 <input value={form.data.sn} onChange={(e) => form.setData('sn', e.target.value)} maxLength={100} autoComplete="off" />

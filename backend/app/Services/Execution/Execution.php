@@ -145,7 +145,24 @@ class Execution
         $done = DB::table('execution_passes')->where('card_id', $card->id)
             ->whereNotNull('finished_at')->whereNull('invalidated_at')->pluck('step_no')->all();
 
-        return collect($plan['steps'])->first(fn ($step) => ! in_array($step['number'], $done));
+        return collect(self::unitSteps($plan))->first(fn ($step) => ! in_array($step['number'], $done));
+    }
+
+    public static function unitSteps(array $plan): array
+    {
+        $label = UnitLabelService::labelStep($plan);
+
+        return $label === null ? $plan['steps'] : array_values(array_filter(
+            $plan['steps'], fn (array $step) => $step['number'] >= $label['number'],
+        ));
+    }
+
+    public static function unitStep(array $plan, int $number): array
+    {
+        $step = collect(self::unitSteps($plan))->firstWhere('number', $number);
+        self::require((bool) $step, '该工序不属于本台锁定的逐台作业。');
+
+        return $step;
     }
 
     /** One serial namespace per tenant, including standalone installations with no tenant row. */

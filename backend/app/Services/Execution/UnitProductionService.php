@@ -24,16 +24,18 @@ class UnitProductionService
         $order = Execution::order($order->id, $actor, shiftSupport: $shiftSupport);
         Execution::require((bool) $order->execution_release_id, '请先下达并接收有效的逐台工单。');
         $plan = Execution::plan($order->execution_release_id);
-        $first = $plan['steps'][0];
-        $requiresLabel = UnitLabelService::required($plan);
+        $labelStep = UnitLabelService::labelStep($plan);
+        $first = $labelStep ?? $plan['steps'][0];
+        $requiresLabel = $labelStep !== null;
         $labels = app(UnitLabelService::class);
         if ($requiresLabel) {
-            Execution::require($station && $requestKey && $psn === '', '请从首站工位登记本台最终 SN。');
+            Execution::require($station && $requestKey && $psn === '', '请在锁定路线的贴标工序登记最终 SN。');
             $requestKey = strtolower($requestKey);
-            $labels->qualifyFirst($order, $first, $station, $actor);
+            $labels->qualifyLabelStation($order, $first, $station, $actor);
             if ($prior = $labels->existingPreparation($order, $requestKey, $sn, $station, $actor)) {
                 return $prior;
             }
+            app(WorkOrderPreparation::class)->assertComplete($order->execution_release_id, $plan);
         } else {
             Execution::require($sn === null, '本工单请先登记过程码，按锁定工艺绑定成品 SN。');
             $station ??= $first['station'];
@@ -81,7 +83,12 @@ class UnitProductionService
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
         if ($requiresLabel) {
-            $labels->recordPreparation($unit, Execution::card($unit), $requestKey, $station, $actor);
+            $prepared = $batch->steps()->where('step_number', '<', $labelStep['number'])->where('status', '!=', 'DONE')
+                ->update(['status' => 'DONE']);
+            if ($prepared > 0) {
+                $batch->promoteReadySteps();
+            }
+            $labels->recordPreparation($unit, Execution::card($unit), $labelStep, $requestKey, $station, $actor);
         } else {
             Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $station);
         }
@@ -92,7 +99,7 @@ class UnitProductionService
 
     public function launchShortages(WorkOrder $order, array $plan, ?array $inventory = null): array
     {
-        return $this->stepMaterials->shortages($plan, $plan['steps'][0]['number'], $inventory ?? $this->stepMaterials->forOrder($order));
+        return $this->stepMaterials->shortages($plan, Execution::unitSteps($plan)[0]['number'], $inventory ?? $this->stepMaterials->forOrder($order));
     }
 
     public function assertMaterialReady(SerialUnit $unit, array $plan, array $step): void
@@ -283,8 +290,10 @@ class UnitProductionService
     public function refreshBatchProgress(WorkOrder $order, Batch $batch): void
     {
         $cards = DB::table('execution_cards')->where('batch_id', $batch->id);
+        $release = (clone $cards)->value('release_id');
+        $labelStep = $release ? UnitLabelService::labelStep(Execution::plan($release)) : null;
         foreach ($batch->steps as $step) {
-            if ($step->status === 'SKIPPED') {
+            if ($step->status === 'SKIPPED' || ($labelStep && $step->step_number < $labelStep['number'])) {
                 continue;
             }
             $count = DB::table('execution_passes')->whereIn('card_id', (clone $cards)->select('id'))

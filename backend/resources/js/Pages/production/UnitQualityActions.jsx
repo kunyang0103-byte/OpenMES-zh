@@ -19,6 +19,7 @@ export default function UnitQualityActions() {
         auth,
         progress,
         orderBlocker,
+        routePreparations = [],
         stationAssignments = {},
         stationOptions = {},
     } = usePage().props;
@@ -27,7 +28,8 @@ export default function UnitQualityActions() {
     const permits = (step, critical) =>
         step &&
         stationPermits.some((p) => Number(p.workstation_id) === Number(station(step)) && (!critical || p.approved_by));
-    const steps = plan.steps;
+    const steps = plan.steps.filter((step) => !step.actions?.length ||
+        routePreparations.filter((task) => task.step.number === step.number).length !== step.actions.length);
     const toOptions = (rows) => rows.map((s) => option(s.number, s.number + '. ' + s.name));
     const open = reworks.find((r) => !r.closed_at);
     const held = holds.filter((h) => !h.cleared_at && h.kind === 'ipqc');

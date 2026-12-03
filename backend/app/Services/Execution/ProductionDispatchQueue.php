@@ -20,13 +20,20 @@ class ProductionDispatchQueue
             $shortages = array_column($desk['shortages'], 'code');
             $materialWait = $desk['material_waits'][0] ?? null;
             $launch = $desk['can_launch'] && $shortages === [];
-            $row = ['id' => $order->id, 'order_no' => $order->order_no, 'href' => $task['href'] ?? $desk['url']];
-            if ($task || $launch) {
-                $result['ready'][] = $row + ['reason' => $task ? $task['identifier'].' · '.$task['action'] : '待上线'];
+            $preparation = $desk['pending_preparation'];
+            $row = ['id' => $order->id, 'order_no' => $order->order_no,
+                'href' => $task['href'] ?? ($preparation ? $desk['url'].'#order-preparation' : $desk['url'])];
+            if ($task || $launch || $desk['preparation_stations'] !== []) {
+                $result['ready'][] = $row + ['reason' => match (true) {
+                    $task !== null => $task['identifier'].' · '.$task['action'],
+                    $preparation !== null => '待工单准备 · '.$preparation['name'],
+                    default => $desk['requires_unit_label'] ? '待贴标' : '待上线',
+                }];
             } else {
                 $unitShortages = implode('、', array_column($materialWait['shortages'] ?? [], 'code'));
                 $reason = $desk['blocker'] ?? match (true) {
                     $order->status === WorkOrder::STATUS_PENDING => '等待工单接收',
+                    $preparation !== null => '等待贴码前工单准备 · '.$preparation['name'],
                     $shortages !== [] => '产线缺少已签收物料 · '.implode('、', $shortages),
                     $materialWait !== null => $materialWait['identifier'].' · '.$materialWait['place'].' 缺料 '.$unitShortages,
                     collect($desk['units'])->contains(fn ($unit) => $unit['status'] === 'blocked') => '整机有待处理的质量冻结',

@@ -59,7 +59,12 @@ export default function SerialQueuePanel({ desk, loading }) {
                     className="rounded bg-om-ink text-om-on-ink py-2 px-3 text-center font-semibold text-sm"
                     href={desk.url + '?launch=1'}
                 >
-                    {desk.shortages.length ? '查看上线条件' : '首站上线'}
+                    {desk.shortages.length ? '查看上线条件' : desk.requires_unit_label ? '登记最终 SN' : '首站上线'}
+                </Link>
+            )}
+            {desk.pending_preparation && (
+                <Link className="text-sm font-semibold text-om-accent" href={desk.url + '#order-preparation'}>
+                    {desk.pending_preparation.step.name} · {desk.pending_preparation.name} ›
                 </Link>
             )}
             {desk.materials_link && (
@@ -68,8 +73,8 @@ export default function SerialQueuePanel({ desk, loading }) {
                 </Link>
             )}
             {desk.blocker && <p className="text-sm text-om-muted">{desk.blocker}</p>}
-            {!desk.blocker && !desk.launched && !desk.can_launch && desk.remaining > 0 && (
-                <p className="text-sm text-om-muted">等待首站操作员上线。</p>
+            {!desk.blocker && !desk.launched && !desk.can_launch && !desk.pending_preparation && desk.remaining > 0 && (
+                <p className="text-sm text-om-muted">等待合格工位办理{desk.requires_unit_label ? '贴标' : '上线'}。</p>
             )}
             {desk.units.length > 0 && !desk.tasks.length && !desk.material_waits?.length && (
                 <p className="text-sm text-om-muted">

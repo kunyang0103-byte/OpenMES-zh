@@ -4,8 +4,10 @@ namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
 use App\Models\SerialUnit;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\UnitLabelService;
+use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -15,6 +17,18 @@ use Illuminate\Support\Facades\DB;
 class ExecutionUnitLabelController extends Controller
 {
     public function __construct(private UnitLabelService $labels) {}
+
+    public function prepareOrder(Request $request, WorkOrder $workOrder, WorkOrderPreparation $preparation): RedirectResponse
+    {
+        $data = $request->validate([
+            'release_id' => 'required|integer|min:1', 'action_id' => 'required|string|max:48',
+            'station_id' => 'required|integer|min:1',
+        ]);
+        $preparation->complete($workOrder, (int) $data['release_id'], $data['action_id'],
+            $this->station($request, (int) $data['station_id']), $request->user());
+
+        return back()->with('success', '工单准备已记录。');
+    }
 
     public function confirm(Request $request, SerialUnit $serialUnit): RedirectResponse
     {
@@ -28,7 +42,7 @@ class ExecutionUnitLabelController extends Controller
             $this->labels->confirm($unit, $station, $data['scan'], $actor);
         });
 
-        return back()->with('success', '实物 SN 已确认，可以继续首站作业。');
+        return back()->with('success', '实物 SN 已确认，可以继续本工序作业。');
     }
 
     public function reprint(Request $request, SerialUnit $serialUnit): JsonResponse

@@ -57,7 +57,7 @@ class UnitWorklist
         $materialWaits = [];
         foreach ($cards as $card) {
             $frozenPlan = $plans[$card->release_id];
-            $steps = $frozenPlan['steps'];
+            $steps = Execution::unitSteps($frozenPlan);
             $records = $passes->get($card->id, collect())->keyBy('step_no');
             $unitClaims = $claims->get($card->id, collect());
             $actual = function (array $step) use ($unitClaims, $card, $records): ?int {
@@ -210,16 +210,24 @@ class UnitWorklist
                 $add($action, $step['name'], $node);
             }
         }
-        $first = $plan['steps'][0];
+        $labelStep = UnitLabelService::labelStep($plan);
+        $first = $labelStep ?? $plan['steps'][0];
         $open = in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true) && ! $orderBlocker;
         $remaining = app(WorkOrderPlanService::class)->launchCapacity($order);
+        $preparations = app(WorkOrderPreparation::class)->forTraveler($order->execution_release_id, $plan);
+        $pendingPreparation = collect($preparations)->firstWhere('current', true);
+        $preparationStations = $open && $operator && $pendingPreparation
+            ? array_values(array_filter($candidates($pendingPreparation['step']), fn ($id) => $activeStations->has($id)))
+            : [];
 
         return ['url' => $url, 'tasks' => $tasks, 'units' => $units, 'remaining' => $remaining, 'launched' => $cards->count(),
-            'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $candidates($first) !== [],
+            'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && ! $pendingPreparation && $candidates($first) !== [],
             'materials_link' => $warehouse || $operator || $quality || Execution::can($actor, Execution::ENGINEER),
-            'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order, $plan, $inventory) : [],
+            'shortages' => $open && $remaining > 0 && ! $pendingPreparation ? app(UnitProductionService::class)->launchShortages($order, $plan, $inventory) : [],
             'material_waits' => $materialWaits,
-            'first' => $first, 'first_stations' => $candidates($first), 'requires_unit_label' => UnitLabelService::required($plan),
+            'first' => $first, 'first_stations' => $candidates($first), 'requires_unit_label' => $labelStep !== null,
+            'preparations' => $preparations, 'pending_preparation' => $pendingPreparation, 'preparation_stations' => $preparationStations,
+            'preparation_release_id' => $order->execution_release_id,
             'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
             'planned' => (int) $order->planned_qty, 'done' => (int) $order->produced_qty];
     }

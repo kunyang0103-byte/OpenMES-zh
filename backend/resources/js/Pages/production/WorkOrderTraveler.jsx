@@ -9,7 +9,7 @@ import QualitySignatureDialog from '../../components/QualitySignatureDialog';
 import StationRecovery, { StationDraftStatus } from '../../components/operator/StationRecovery';
 import { useStationOperation } from '../../lib/stationOperation';
 import UnitQualityActions from './UnitQualityActions';
-import UnitLabelPanel, { PrepareUnitLabel } from './UnitLabelPanel';
+import UnitLabelPanel, { PrepareUnitLabel, PrepareWorkOrder } from './UnitLabelPanel';
 import TestReportPanel from './testing/TestReportPanel';
 import ProductionTimeControls from './ProductionTimeControls';
 import Action, { choice, option, reason } from '../operator/execution/ActionForm';
@@ -359,6 +359,12 @@ function TestList({ rows }) {
 
 function nodeStatus(step, feeder, context) {
     const { unit, passes, tasks, current } = context;
+    const preparation = (context.routePreparations || []).filter((task) => task.step.number === step.number);
+    if (!feeder && preparation.length > 0 && preparation.length === step.actions?.length) {
+        if (preparation.every((task) => task.performed_at)) return ['工单准备已完成', 'done'];
+        if (preparation.some((task) => task.current)) return ['待工单准备', 'current'];
+        return ['等待前序准备', 'pending'];
+    }
     if (!unit) return ['未开工', 'pending'];
     if (feeder) {
         const valid = passes.find((p) => p.step_no === step.number && !p.invalidated_at && p.finished_at);
@@ -899,13 +905,16 @@ export default function WorkOrderTraveler() {
                         : '待上线';
     const stateTone =
         unit?.serial_status === 'shipped' || (stock && p.package?.state === 'sealed') ? 'done' : 'current';
-    const done = passes.filter((s) => s.finished_at && !s.invalidated_at).length;
+    const done = plan.steps.filter((step) => nodeStatus(step, null, p)[1] === 'done').length;
     function selectNode(s, f) {
         const key = recordKey(s, f);
         updateView({ node: selected === key ? 'closed' : key });
     }
     const completedFeeders = nodes.filter((n) => n.feeder && nodeStatus(n.step, n.feeder, p)[1] === 'done').length;
     const productionRows = [
+        ...(p.routePreparations || []).filter((task) => task.performed_at).map((task) => [
+            task.performed_at, task.step.name, '工单准备', task.person, task.name + ' · ' + task.workstation,
+        ]),
         ...passes
             .filter((v) => v.finished_at && v.started_at && plan.steps.find((s) => s.number === v.step_no)?.timed)
             .map((v) => [v.started_at, stepName(plan, v.step_no), '工位开工', v.starter, '轮次 ' + v.cycle]),
@@ -1082,8 +1091,28 @@ export default function WorkOrderTraveler() {
                 </span>
                 <span className={'tr-state ' + stateTone}>{state}</span>
             </div>
+            {p.desk.preparations?.length > 0 && (
+                <section className="tr-panel" id="order-preparation" aria-label="贴码前工单准备">
+                    <h2>贴码前工单准备</h2>
+                    {p.desk.preparations.map((action) => (
+                        <article key={action.id} className="tr-item">
+                            <h3>{action.step.name} · {action.name}</h3>
+                            <p>{action.text}</p>
+                            {action.performed_at ? (
+                                <p>{action.person} · {action.workstation} · {time(action.performed_at)}</p>
+                            ) : action.current ? (
+                                p.desk.preparation_stations.length > 0 ? (
+                                    <PrepareWorkOrder key={p.desk.preparation_release_id + '-' + action.id}
+                                        order={order.id} release={p.desk.preparation_release_id} action={action}
+                                        stations={p.desk.preparation_stations.map((id) => p.stationOptions[id]).filter(Boolean)} />
+                                ) : <p>等待合格工位的操作员确认。</p>
+                            ) : <p>等待上一项准备完成。</p>}
+                        </article>
+                    ))}
+                </section>
+            )}
             {p.desk.can_launch && (
-                <section className="tr-panel" aria-label="首站上线">
+                <section className="tr-panel" aria-label={p.desk.requires_unit_label ? '登记最终 SN' : '首站上线'}>
                     <button
                         type="button"
                         className="tr-button tr-secondary"
@@ -1092,17 +1121,17 @@ export default function WorkOrderTraveler() {
                             updateView({ launch: showLaunch ? null : '1', hideLaunch: showLaunch ? '1' : null })
                         }
                     >
-                        {showLaunch ? '收起上线信息' : unit ? '再上线一台' : '首站上线'}
+                        {showLaunch ? '收起登记信息' : p.desk.requires_unit_label ? '登记最终 SN' : unit ? '再上线一台' : '首站上线'}
                     </button>
                     {showLaunch && (
                         <>
-                            <h2>{p.desk.requires_unit_label ? '首站贴标准备' : '首站上线'} · {p.desk.first.name}</h2>
+                            <h2>{p.desk.requires_unit_label ? '贴标工序' : '首站上线'} · {p.desk.first.name}</h2>
                             <p>
                                 {p.desk.requires_unit_label ? '已登记' : '已上线'} {p.desk.launched} 台，还可登记 {p.desk.remaining} 台。
                             </p>
                             {p.desk.shortages.length ? (
                                 <>
-                                    <p>下一台首站作业缺少以下已签收物料。</p>
+                                    <p>下一台在 {p.desk.first.name} 作业缺少以下已签收物料。</p>
                                     <ul>
                                         {p.desk.shortages.map((m) => (
                                             <li key={m.code + '-' + m.revision}>

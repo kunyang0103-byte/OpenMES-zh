@@ -12,6 +12,7 @@ use Illuminate\Validation\Rule;
 class StandardActions
 {
     public const EXECUTORS = [
+        WorkOrderPreparation::KIND => ['label' => '工单级准备（贴码前）', 'trace' => false, 'parameters' => ['text' => '准备内容']],
         'unit_label_confirm' => ['label' => '首次贴码并回扫', 'trace' => false, 'parameters' => []],
         'material_bind' => ['label' => '物料扫码安装', 'trace' => true, 'parameters' => []],
         'instruction' => ['label' => '确认作业指导', 'trace' => true, 'parameters' => ['text' => '作业内容']],

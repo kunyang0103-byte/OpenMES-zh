@@ -21,6 +21,7 @@ use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Production\OperatorWorkstationSelection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -48,6 +49,7 @@ class WorkOrderTravelerController extends Controller
         $selectedStation = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
         if ($desk['requires_unit_label'] && $selectedStation !== null) {
             $desk['first_stations'] = array_values(array_intersect($desk['first_stations'], [$selectedStation]));
+            $desk['preparation_stations'] = array_values(array_intersect($desk['preparation_stations'], [$selectedStation]));
             $desk['can_launch'] = $desk['can_launch'] && $desk['first_stations'] !== [];
         }
         if ($borrowed && $desk['requires_unit_label']) {
@@ -60,6 +62,9 @@ class WorkOrderTravelerController extends Controller
         $card = $preferredUnit !== null ? $cards->firstWhere('serial_unit_id', $preferredUnit) : $cards->first();
         abort_if($request->filled('unit') && ! $card, 404);
         $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
+        $routePreparations = $card && $card->release_id !== $order->execution_release_id
+            ? app(WorkOrderPreparation::class)->forTraveler($card->release_id, $plan)
+            : $desk['preparations'];
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
         $stock = null;
         $current = $card ? Execution::nextStep($card, $plan) : null;
@@ -192,6 +197,7 @@ class WorkOrderTravelerController extends Controller
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
+            'routePreparations' => $routePreparations,
             'testReports' => ! $borrowed && $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
             'substitutes' => $card && $current && Execution::can($actor, Execution::OPERATE)
                 ? app(SubstituteApprovals::class)->list($order, $card->release_id)->where('step_no', $current['number'])->values() : [],

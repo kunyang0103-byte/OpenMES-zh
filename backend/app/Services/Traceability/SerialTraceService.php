@@ -351,7 +351,7 @@ class SerialTraceService
             $lockedLabel = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
                 ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('u.tenant_id', $operator->tenant_id)
                 ->whereIn('l.serial_no', array_filter([$serialNo, $psn]))->exists();
-            \App\Services\Execution\Execution::require(! $lockedLabel, '最终 SN 已在首站锁定，请到工位回扫或办理原号补打。');
+            \App\Services\Execution\Execution::require(! $lockedLabel, '最终 SN 已在贴标工序锁定，请到工位回扫或办理原号补打。');
             $unit = SerialUnit::where('serial_no', $serialNo)->lockForUpdate()->first();
             // A unit started on its PSN earlier gets its SN now: the product label.
             $waiting = $psn !== null
@@ -366,7 +366,7 @@ class SerialTraceService
                     && (! $unit || $unit->id===$managedUnit->id), '成品编号必须与本台已上线过程码一对一绑定。');
                 $card=\App\Services\Execution\Execution::card($managedUnit);
                 $plan=\App\Services\Execution\Execution::plan($card->release_id);
-                \App\Services\Execution\Execution::require(! \App\Services\Execution\UnitLabelService::required($plan), '本台最终 SN 已在首站锁定，请到工位回扫或办理原号补打。');
+                \App\Services\Execution\Execution::require(! \App\Services\Execution\UnitLabelService::required($plan), '本台最终 SN 已在贴标工序锁定，请到工位回扫或办理原号补打。');
                 $last=collect($plan['steps'])->last();
                 $next=\App\Services\Execution\Execution::nextStep($card,$plan);
                 \App\Services\Execution\Execution::eligible($managedUnit,$card);

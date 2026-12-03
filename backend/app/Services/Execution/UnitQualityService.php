@@ -39,7 +39,7 @@ class UnitQualityService
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
-        $step = Execution::step($plan, $number);
+        $step = Execution::unitStep($plan, $number);
         $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
         $next = Execution::nextStep($card, $plan);
@@ -78,7 +78,7 @@ class UnitQualityService
         if ($action === 'fqc') {
             $plan = Execution::plan($card->release_id);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
-            $inspectionSteps = $plan['steps'];
+            $inspectionSteps = Execution::unitSteps($plan);
             $packing = RouteRequirements::packStep($plan);
             if ($packing) {
                 array_pop($inspectionSteps);
@@ -142,8 +142,9 @@ class UnitQualityService
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
-        $repairStep = Execution::step($plan, $target);
-        $test = Execution::step($plan, $retest);
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
+        $repairStep = Execution::unitStep($plan, $target);
+        $test = Execution::unitStep($plan, $retest);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && ! $unit->packed_at
             && ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists(), '返工前须撤销成品入库并移出包装。');
         Execution::require($test['test'] && $target <= $retest && ! Execution::openRework($card), '返工或复测工序无效，或该台已有返工单。');

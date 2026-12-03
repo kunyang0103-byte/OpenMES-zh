@@ -320,6 +320,7 @@ Route::middleware('auth')->group(function () {
         Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
         Route::post('/execution/{action}/signature', [\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class, 'prepare'])
             ->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1')->name('execution.signature');
+        Route::post('/execution/work-orders/{workOrder}/preparation', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'prepareOrder'])->whereNumber('workOrder')->name('execution.order-preparation');
         Route::post('/execution/unit-label/{serialUnit}/confirm', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'confirm'])->whereNumber('serialUnit')->name('execution.unit-label.confirm');
         Route::post('/execution/unit-label/{serialUnit}/reprint', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'reprint'])->whereNumber('serialUnit')->name('execution.unit-label.reprint');
         Route::prefix('execution/test-reports')->controller(\App\Http\Controllers\Web\Operator\TestReportController::class)->group(function () {

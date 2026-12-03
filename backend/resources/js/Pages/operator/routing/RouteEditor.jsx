@@ -89,7 +89,14 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
         <fieldset className="space-y-3 rounded border border-om-line p-3">
             <legend className="px-1 font-medium">动作 {index + 1}{executor && ' · ' + executor.label}</legend>
             <Select label={'动作版本 ' + (index + 1)} value={action.action_version_id} options={actionChoices}
-                onChange={(value) => update({ action_version_id: nullableNumber(value), parameters: {} })} />
+                onChange={(value) => {
+                    const version = versions.find((candidate) => candidate.id === nullableNumber(value));
+                    update({
+                        action_version_id: nullableNumber(value), parameters: {},
+                        ...(version && !executors[version.kind]?.trace ? { parallel_preassembly: [], dual_sign: [] } : {}),
+                        ...(version?.kind !== 'device_test' ? { test_report: null } : {}),
+                    });
+                }} />
             {Object.entries(executor?.parameters ?? {}).map(([key, label]) => (
                 <Field key={key} label={label}>
                     <textarea className={field} placeholder={standard.parameters[key] ?? ''} value={action.parameters?.[key] ?? ''}
@@ -101,7 +108,7 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
             )}
             <Dependencies label="前置动作" value={action.depends_on} entries={earlier}
                 onChange={(value) => update({ depends_on: value })} />
-            {standard?.kind !== 'unit_label_confirm' && (
+            {executor?.trace && (
                 <details className="space-y-3">
                     <summary>并行预装与双签</summary>
                     <Field label="并行预装">
