@@ -105,6 +105,9 @@ export default function Workbench() {
         <div className="mx-auto max-w-6xl px-3 pb-8 space-y-4">
             <Head title={title} />
             <h1 className="text-2xl font-semibold">{title}</h1>
+            {(operator || quality || allowed('create work orders') || allowed('execution.supervise') || page.auth?.user?.can?.editWorkOrders) && (
+                <Link href="/preassembly" className="text-sm font-semibold text-om-accent hover:underline">通用预装与追溯</Link>
+            )}
             {!focused && (
                 <nav className="flex flex-wrap gap-2" aria-label="业务环节">
                     {sections.map(([key, label]) => (

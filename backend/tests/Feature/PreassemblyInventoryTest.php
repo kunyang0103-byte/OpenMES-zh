@@ -1,0 +1,207 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enums\RevisionLifecycle;
+use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
+use App\Models\ProductType;
+use App\Models\PurchaseOrderLine;
+use App\Models\PurchaseReceipt;
+use App\Models\ReceivingLocation;
+use App\Models\SerialUnit;
+use App\Models\TemplateStep;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\PreassemblyInventory as Inventory;
+use App\Services\Execution\PreassemblyRequirements;
+use Database\Seeders\IssueTypesSeeder;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use Tests\Support\SerialExecutionFixture;
+use Tests\TestCase;
+
+class PreassemblyInventoryTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $fixture;
+
+    private ProductRevision $module;
+
+    private Workstation $branch;
+
+    private array $feeder;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+        $this->seed([RolesAndPermissionsSeeder::class, IssueTypesSeeder::class]);
+        $this->fixture = SerialExecutionFixture::install('synthetic-test-password');
+        $this->branch = Workstation::create(['line_id' => $this->fixture['line']->id, 'code' => 'PA-BENCH', 'name' => '预装独立支线', 'is_active' => true]);
+        $product = ProductType::create(['code' => 'PA-MODULE', 'name' => '通用泵阀模组', 'unit_of_measure' => '套', 'is_active' => true]);
+        $template = ProcessTemplate::create(['product_type_id' => $product->id, 'name' => '通用模组预装', 'version' => 1, 'is_active' => true]);
+        TemplateStep::create(['process_template_id' => $template->id, 'step_number' => 1, 'name' => '泵阀预装', 'workstation_id' => $this->branch->id]);
+        $this->module = ProductRevision::create(['product_type_id' => $product->id, 'revision_code' => '01', 'process_template_id' => $template->id,
+            'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now()]);
+        $main = $this->fixture['revisions']['A'];
+        $this->feeder = ['key' => 'pump_module', 'label' => '泵阀模组', 'responsible' => '支线装配', 'station' => $this->branch->id,
+            'item_code' => 'PA-MODULE', 'revision' => '01', 'quantity' => 1, 'requires_quality' => true, 'bom_mode' => 'expanded'];
+        $main->processTemplate->steps()->where('step_number', 2)->sole()->update(['config' => ['traveler' => [
+            'class' => 'general', 'responsible' => '整机操作', 'stock_feeders' => [$this->feeder],
+        ]]]);
+        $snapshot = SerialExecutionFixture::snapshot();
+        $snapshot['boms'][0]['materials'][0]['step'] = 2;
+        $snapshot['boms'][] = ['product' => 'PA-MODULE', 'revision' => '01', 'source_ref' => 'ERP-FIXTURE-MODULE',
+            'materials' => [['code' => 'CDU-PUMP', 'revision' => 'A', 'qty' => 1, 'step' => 1]]];
+        config(['execution.erp_snapshot_url' => 'https://erp.example.test/snapshot']);
+        Http::preventStrayRequests();
+        Http::fake(['erp.example.test/*' => Http::response($snapshot)]);
+        $this->artisan('execution:sync-erp')->assertSuccessful();
+        $rule = ['number' => 1, 'timed' => false, 'critical' => false, 'test' => false, 'ipqc_every' => 0, 'checks' => []];
+        foreach ([[$this->module, [$rule]], [$main, [$rule, [...$rule, 'number' => 2]]]] as [$revision, $rules]) {
+            $this->act('engineer', 'configure', ['revision_id' => $revision->id, 'rules' => $rules, 'fqc' => ['外观']]);
+            $this->act('quality', 'approve-recipe', ['revision_id' => $revision->id]);
+        }
+        foreach ([...$this->fixture['stations'], $this->branch] as $station) {
+            $this->act('supervisor', 'qualify', ['person_id' => $this->fixture['users']['operator']->id, 'station_id' => $station->id,
+                'expiry' => today()->addYear()->toDateString()]);
+        }
+    }
+
+    public function test_stock_before_main_order_release_and_explicit_reallocation_have_one_physical_destination(): void
+    {
+        $location = ReceivingLocation::where('code', 'CDU-R01')->sole();
+        $pmc = $this->fixture['users']['pmc'];
+        $this->as('pmc')->get('/preassembly')->assertOk()->assertInertia(fn ($page) => $page->component('production/Preassembly')->has('catalog', 1));
+        $option = app(Inventory::class)->catalog($pmc)->sole()['option'];
+        $request = ['request_id' => (string) Str::uuid(), 'quantity' => 1, 'location' => $location->id, 'option' => $option];
+        $this->post('/preassembly/batches', $request)->assertRedirect()->assertSessionHasNoErrors();
+        $this->post('/preassembly/batches', $request)->assertRedirect()->assertSessionHasNoErrors();
+        $batch = DB::table(Inventory::BATCHES)->sole();
+        $this->assertNull($batch->requested_release_id);
+        $this->assertDatabaseCount('work_orders', 1);
+
+        $mainA = $this->main('ASSEMBLY-A', 2);
+        $mainB = $this->main('ASSEMBLY-B', 2);
+        $plan = Execution::plan($mainA->execution_release_id);
+        $original = $plan['bom'];
+        $this->assertSame('CDU-PUMP', $original[0]['code']);
+        $this->assertSame([], $plan['direct_bom']);
+        $this->assertSame($this->module->id, $plan['steps'][1]['traveler']['stock_feeders'][0]['product_revision_id']);
+        $this->as('pmc')->get('/preassembly?work_order='.$mainA->id)->assertOk()->assertInertia(fn ($page) => $page->where('demands.0.shortage', 2));
+        $targetA = ['target_order' => $mainA->id, 'release' => $mainA->execution_release_id, 'step' => 2, 'feeder' => $this->feeder['key']];
+        $targetB = [...$targetA, 'target_order' => $mainB->id, 'release' => $mainB->execution_release_id];
+        $this->post('/preassembly/batches', [...$targetB, ...array_diff_key($request, ['option' => true]), 'request_id' => (string) Str::uuid()])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $targeted = DB::table(Inventory::BATCHES)->where('requested_release_id', $mainB->execution_release_id)->sole();
+        $this->assertSame(1, (int) $targeted->planned_qty);
+
+        // Only the branch work order signs for and binds the ERP internal material.
+        $lot = $this->receivePump();
+        $this->act('receiving', 'dispatch-material', ['order_id' => $batch->work_order_id, 'lot' => $lot, 'quantity' => 1, 'reference' => 'PA-ISSUE']);
+        $transfer = DB::table('execution_transfers')->where('reference', 'PA-ISSUE')->sole();
+        $this->act('operator', 'sign-material', ['order_id' => $batch->work_order_id, 'transfer_id' => $transfer->id, 'lot' => $lot, 'quantity' => 1]);
+        $this->act('operator', 'launch', ['order_id' => $batch->work_order_id, 'psn' => 'MODULE-1', 'station_id' => $this->branch->id]);
+        $this->as('operator')->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertSessionHasErrors('execution');
+        $this->act('operator', 'bind', ['serial' => 'MODULE-1', 'station_id' => $this->branch->id, 'lot' => $lot, 'quantity' => 1]);
+        $this->act('operator', 'finish', ['serial' => 'MODULE-1', 'station_id' => $this->branch->id, 'number' => 1, 'checks' => []]);
+        $this->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->post('/preassembly/batches/'.$batch->id.'/receive', ['serial' => 'MODULE-1'])->assertRedirect()->assertSessionHasNoErrors();
+        $part = DB::table(Inventory::PARTS)->sole();
+        $this->assertDatabaseHas(Inventory::BATCHES, ['id' => $batch->id, 'status' => 'inspection']);
+        $allocation = ['batch' => $batch->id, 'request_id' => (string) Str::uuid(), 'quantity' => 1, 'reason' => '计划预留'];
+        $this->as('pmc')->post('/preassembly/allocations', [...$targetA, ...$allocation])->assertSessionHasErrors('execution');
+        $this->as('operator')->post('/preassembly/batches/'.$batch->id.'/inspect', ['passed' => true, 'note' => '尺寸与功能合格'])->assertForbidden();
+        $this->as('quality')->post('/preassembly/batches/'.$batch->id.'/inspect', ['passed' => true, 'note' => '尺寸与功能合格'])->assertSessionHasNoErrors();
+        $this->as('pmc')->post('/preassembly/allocations', [...$targetA, ...$allocation])->assertSessionHasNoErrors();
+        $this->post('/preassembly/allocations', [...$targetA, ...$allocation])->assertSessionHasNoErrors();
+        $source = DB::table(Inventory::RESERVATIONS)->sole();
+        $this->post('/preassembly/allocations', [...$targetB, ...$allocation, 'request_id' => (string) Str::uuid()])->assertSessionHasErrors('execution');
+        $this->get('/preassembly?'.http_build_query(['work_order' => $mainB->id, ...$targetB]))->assertOk()
+            ->assertInertia(fn ($page) => $page->has('demands.0.batches.0.reservations', 1));
+        $move = [...$targetB, ...$allocation, 'from' => $source->id, 'reason' => '调整优先级后转给订单 B', 'request_id' => (string) Str::uuid()];
+        $this->post('/preassembly/allocations', $move)->assertSessionHasNoErrors();
+        $this->post('/preassembly/allocations', $move)->assertSessionHasNoErrors();
+        $this->assertDatabaseCount(Inventory::EVENTS, 2);
+        $this->assertDatabaseHas(Inventory::RESERVATIONS, ['id' => $source->id, 'remaining_qty' => 0]);
+
+        foreach ([$mainA, $mainB] as $main) {
+            $serial = 'MAIN-'.$main->id;
+            $first = ['serial' => $serial, 'number' => 1, 'station_id' => $this->fixture['stations'][0]->id, 'checks' => ['已阅读作业指导']];
+            $this->act('operator', 'launch', ['order_id' => $main->id, 'psn' => $serial, 'station_id' => $first['station_id']]);
+            $this->act('operator', 'finish', $first);
+            $merge = ['serial' => $serial, 'number' => 2, 'station_id' => $this->fixture['stations'][1]->id, 'checks' => []];
+            $this->act('operator', 'finish', $merge, false);
+            $this->act('operator', 'finish', [...$merge, 'stock_feeders' => [$this->feeder['key'] => [$part->code]]], $main->is($mainB));
+        }
+        $destination = SerialUnit::where('psn', 'MAIN-'.$mainB->id)->sole();
+        $this->act('operator', 'finish', [...$merge, 'stock_feeders' => [$this->feeder['key'] => [$part->code]]]);
+        $this->assertDatabaseCount(Inventory::BINDINGS, 1);
+        $this->assertDatabaseCount('execution_transfers', 1);
+        $this->assertSame(0, app(Inventory::class)->available(DB::table(Inventory::BATCHES)->find($batch->id)));
+        $this->get('/preassembly?batch='.$batch->id)->assertOk()->assertInertia(fn ($page) => $page->where('batch.parts.data.0.code', $part->code)->has('batch.events.data', 2));
+        $this->get('/preassembly?code='.$part->code)->assertOk()->assertInertia(fn ($page) => $page
+            ->where('trace.source.psn', 'MODULE-1')->where('trace.destination.order_id', $mainB->id)->where('trace.destination.id', $destination->id));
+        $this->get('/preassembly/labels/'.$part->code)->assertOk()->assertHeader('Content-Type', 'image/svg+xml');
+        $this->get('/operator/work-order/'.$mainB->id.'/traveler?unit='.$destination->id)->assertOk()
+            ->assertInertia(fn ($page) => $page->where('passes.1.production_record.stock_feeders.pump_module.0', $part->code));
+    }
+
+    public function test_expanded_bom_must_cover_exact_branch_internal_quantities(): void
+    {
+        $main = $this->fixture['revisions']['A'];
+        $rows = json_decode(DB::table('execution_boms')->where('product_revision_id', $main->id)->value('materials'), true);
+        $steps = [['number' => 2, 'station' => $this->fixture['stations'][1]->id, 'traveler' => ['stock_feeders' => [$this->feeder]]]];
+        [, $direct] = app(PreassemblyRequirements::class)->split([[...$rows[0], 'qty' => 2.5]], $steps, $main);
+        $this->assertSame(1.5, $direct[0]['qty']);
+
+        $this->expectException(ValidationException::class);
+        app(PreassemblyRequirements::class)->split([[...$rows[0], 'qty' => 0.5]], $steps, $main);
+    }
+
+    private function as(string $actor): self
+    {
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+
+        return $this->actingAs($this->fixture['users'][$actor], 'web');
+    }
+
+    private function act(string $role, string $verb, array $data, bool $ok = true): void
+    {
+        $request = $this->as($role)->post('/operator/execution/'.$verb, $data);
+        $ok ? $request->assertRedirect()->assertSessionHasNoErrors() : $request->assertSessionHasErrors('execution');
+    }
+
+    private function main(string $number, int $quantity): WorkOrder
+    {
+        $this->act('pmc', 'create-order', ['order_no' => $number, 'revision_id' => $this->fixture['revisions']['A']->id,
+            'line_id' => $this->fixture['line']->id, 'quantity' => $quantity]);
+
+        return WorkOrder::where('order_no', $number)->sole();
+    }
+
+    private function receivePump(): string
+    {
+        $purchase = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        $this->as('receiving')->post('/operator/receiving', ['purchase_line_id' => $purchase->id, 'order_no' => $purchase->order_no,
+            'material_code' => 'CDU-PUMP', 'supplier_code' => 'CDU-SUP', 'delivery_no' => 'PA-DELIVERY', 'delivery_line_no' => '1',
+            'received_qty' => 1, 'material_revision' => 'A'])->assertSessionHasNoErrors();
+        $receipt = PurchaseReceipt::where('delivery_no', 'PA-DELIVERY')->sole();
+        $inspection = $receipt->inspection;
+        $base = '/operator/inspections/'.$inspection->id;
+        $this->patch($base.'/results/'.$inspection->results()->sole()->id, ['value_numeric' => 10])->assertSessionHasNoErrors();
+        $this->post($base.'/complete')->assertSessionHasNoErrors();
+        $lot = $inspection->fresh()->lot_number;
+        $this->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+
+        return $lot;
+    }
+}

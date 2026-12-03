@@ -191,13 +191,18 @@ class UnitProductionService
         return $q->firstOrFail();
     }
 
-    public function finish(SerialUnit $unit, int $number, int $station, array $checks, User $actor, array $scanned = [], array $values = [], bool $puttingAway = false): void
+    public function finish(SerialUnit $unit, int $number, int $station, array $checks, User $actor, array $scanned = [], array $values = [], bool $puttingAway = false, array $stockScans = []): void
     {
         $card = Execution::card($unit);
         $done = DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $number)->whereNull('invalidated_at')->whereNotNull('finished_at')->first();
         if ($done) {
             Execution::authorize($actor, Execution::OPERATE);
             app(StationAssignments::class)->at($unit, $card, Execution::step(Execution::plan($card->release_id), $number), $actor, $station);
+            if ($stockScans !== []) {
+                $bound = json_decode($done->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR)['stock_feeders'] ?? [];
+                Execution::require(PreassemblyInventory::normalizeScans($stockScans) === PreassemblyInventory::normalizeScans($bound),
+                    '这道工序已完工，扫描的预装件与已绑定记录不一致。');
+            }
 
             return;
         }
@@ -213,6 +218,9 @@ class UnitProductionService
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
         $blockers = $this->completionBlockers($unit, $card, $plan, $step);
         Execution::require($blockers === [], $blockers[0] ?? '');
+        if (! empty($step['traveler']['stock_feeders']) || $stockScans !== []) {
+            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $stockScans, $actor);
+        }
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();
         if (class_exists(ProductionTimeService::class)) {

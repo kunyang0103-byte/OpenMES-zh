@@ -21,6 +21,7 @@ class FinishedGoodsService
         } else {
             Execution::authorize($actor, InspectionPermissions::RECEIVE);
         }
+        Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件须通过预装交接办理入库。');
         Execution::eligible($unit, $card);
         Execution::require($unit->serial_no && $card->fqc_at && ($packing || $card->completed_at), '请先完成逐台 FQC 签放行。');
         $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $binCode)->where('is_active', true)->first();
@@ -70,6 +71,7 @@ class FinishedGoodsService
             return;
         }
         Execution::require($order && $order->execution_release_id, '受控成品入库必须绑定生产工单和逐台签放行记录。');
+        Execution::require(! PreassemblyInventory::isBranchOrder($order->id), '支线预装件须通过预装交接办理入库。');
         $order->newQuery()->whereKey($order->id)->lockForUpdate()->firstOrFail();
         $units = DB::table('execution_stock_units as u')->join('execution_cards as c', 'c.id', '=', 'u.card_id')
             ->where('u.stock_document_id', $document->id)->select('c.*', 'u.location_id')->get();
@@ -132,6 +134,7 @@ class FinishedGoodsService
     public function assertStored(SerialUnit $unit): void
     {
         $card = Execution::card($unit);
+        Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件通过通用预装流程并入主线。');
         Execution::eligible($unit, $card);
         app(UnitProductionService::class)->verifyFinalAssembly($unit, Execution::plan($card->release_id));
         Execution::require($card->fqc_at && DB::table('execution_stock_units as u')->join('stock_documents as d', 'd.id', '=', 'u.stock_document_id')

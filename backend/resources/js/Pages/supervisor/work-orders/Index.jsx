@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { InlineAlert, Modal } from '@openmes/ui';
 import AppLayout from '../../../layouts/AppLayout';
 import ResourceTable from '../../../components/ResourceTable';
@@ -173,6 +173,7 @@ export default function SupervisorWorkOrdersIndex() {
     return (
         <>
             <Head title={__('Work Orders')} />
+            {canEdit && <Link href="/preassembly" className="text-sm font-semibold text-om-accent hover:underline">通用预装排产与库存</Link>}
             {!canCreate && (
                 // Says why there is no "New Work Order" button, instead of
                 // leaving the user to guess. The backend refuses it anyway (403).

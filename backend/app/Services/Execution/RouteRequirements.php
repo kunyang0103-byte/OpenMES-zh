@@ -24,8 +24,14 @@ class RouteRequirements
             'fields.*.key' => ['required', 'regex:/^[a-z][a-z0-9_]{0,47}$/', 'distinct:strict'],
             'fields.*.label' => 'required|string|max:100',
             'feeders' => 'sometimes|array|max:16',
+            'stock_feeders' => 'sometimes|array|max:16',
             'signers' => 'sometimes|array|max:10',
-            ...$this->taskRules('feeders'), ...$this->taskRules('signers'),
+            ...$this->taskRules('feeders'), ...$this->taskRules('stock_feeders'), ...$this->taskRules('signers'),
+            'stock_feeders.*.item_code' => 'required|string|max:100',
+            'stock_feeders.*.revision' => 'required|string|max:80',
+            'stock_feeders.*.quantity' => 'required|integer|min:1|max:20',
+            'stock_feeders.*.requires_quality' => 'required|boolean',
+            'stock_feeders.*.bom_mode' => 'sometimes|in:module,expanded',
         ])->validate();
         foreach (array_merge($data['feeders'] ?? [], $data['signers'] ?? []) as $task) {
             Execution::require(Workstation::whereKey($task['station'])->where('line_id', $lineId)->where('is_active', true)->exists(), '预装或签认工位与产线不符。');
@@ -79,6 +85,7 @@ class RouteRequirements
         $identity = ['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
         $reference = $kind === 'feeder' ? trim((string) $reference) : null;
         Execution::require($kind !== 'feeder' || $reference !== '', '请扫描本次预装件的唯一标识。');
+        Execution::require(! $reference || ! PreassemblyInventory::isStockCode($reference), '通用预装码须在主线完工时按工单预留扫码并入。');
         $prior = DB::table('execution_route_tasks')->where($identity)->first();
         if ($prior) {
             Execution::require($prior->performed_by === $actor->id && $prior->reference === $reference, '这项作业已有其他人员或其他预装件记录。');

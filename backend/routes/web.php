@@ -172,6 +172,8 @@ Route::post('/2fa/challenge', [\App\Http\Controllers\Web\TwoFactorChallengeContr
 
 // Authenticated routes
 Route::middleware('auth')->group(function () {
+    require __DIR__.'/preassembly.php';
+
     // Logout
     Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
 

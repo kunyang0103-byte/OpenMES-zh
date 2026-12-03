@@ -308,6 +308,7 @@ export default function SupervisorWorkOrderShow() {
                     </div>
 
                     <div className="flex flex-wrap gap-2">
+                        {workOrder.execution_release_id && <Link className={LINK_GHOST} href={`/preassembly?work_order=${workOrder.id}`}>通用预装需求</Link>}
                         {status === 'PENDING' && (
                             <>
                                 <Button variant="primary" onClick={() => post('accept')}>

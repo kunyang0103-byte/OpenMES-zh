@@ -10,6 +10,7 @@ use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\WorkOrder;
+use App\Services\Execution\PreassemblyInventory;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TraceabilityService;
 use App\Support\UnitSerialisation;
@@ -33,6 +34,9 @@ class TraceabilityController extends Controller
     public function index(Request $request)
     {
         $term = trim((string) $request->query('q', ''));
+        if (PreassemblyInventory::isStockCode($term)) {
+            return to_route('preassembly.index', ['code' => $term]);
+        }
         // Serials, process serials and component identifiers are stored the way
         // the plant normalises them (case, spacing); look them up the same way.
         $identifier = app(UnitSerialisation::class)->normalize($term) ?? $term;

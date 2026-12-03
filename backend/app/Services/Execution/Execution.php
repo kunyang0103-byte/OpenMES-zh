@@ -148,6 +148,7 @@ class Execution
     /** One serial namespace per tenant, including standalone installations with no tenant row. */
     public static function claim(SerialUnit $unit, string $code): void
     {
+        self::require(! PreassemblyInventory::isStockCode($code), '这是通用预装件码，请在主线并入工序扫描。');
         $key = ['tenant_key' => $unit->tenant_id ?? 0, 'identifier' => $code];
         DB::table('execution_identifiers')->insertOrIgnore([...$key, 'serial_unit_id' => $unit->id]);
         self::require((int) DB::table('execution_identifiers')->where($key)->value('serial_unit_id') === $unit->id, '该号码已用于另一台设备或另一件零件。');

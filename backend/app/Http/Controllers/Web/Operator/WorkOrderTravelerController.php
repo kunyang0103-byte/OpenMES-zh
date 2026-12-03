@@ -11,6 +11,7 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
@@ -138,6 +139,8 @@ class WorkOrderTravelerController extends Controller
         $release = DB::table('execution_releases')->where('id', $card?->release_id ?? $order->execution_release_id)->first();
         $shell = $request->routeIs('admin.*') ? 'admin' : 'operator';
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';
+        $isPreassemblyBranch = PreassemblyInventory::isBranchOrder($order->id);
+        $hasPreassembly = $isPreassemblyBranch || collect($plan['steps'])->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']));
 
         $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
         $destinations = $card && $package['state'] === 'sealed' && ! $stock
@@ -153,6 +156,8 @@ class WorkOrderTravelerController extends Controller
                 ->where('d.card_id', $card->id)->first(['s.shipment_no', 's.erp_reference', 's.status']) : null,
             'availableMaterials' => app(\App\Services\Execution\MaterialReadiness::class)->forPlan($plan, $actor),
             'shell' => $shell, 'base' => $base, 'line' => $order->line?->only('id', 'name', 'code'),
+            'preassemblyUrl' => $hasPreassembly ? route('preassembly.index', ['work_order' => $order->id], false) : null,
+            'preassemblyBranch' => $isPreassemblyBranch,
             'order' => [...$order->only('id', 'order_no', 'planned_qty', 'produced_qty', 'status', 'customer_order_no'), 'product' => $order->productType?->name,
                 'rehearsal' => (bool) ($order->extra_data['rehearsal'] ?? false), 'title' => $plan['route_title'] ?? ($order->process_snapshot['template_name'] ?? '工艺流转卡'),
                 'released_by' => $release->released_by ? User::whereKey($release->released_by)->value('name') : null,

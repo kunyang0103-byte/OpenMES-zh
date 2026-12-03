@@ -1,0 +1,351 @@
+<?php
+
+namespace App\Services\Execution;
+
+use App\Models\ProductRevision;
+use App\Models\ReceivingLocation;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\WorkOrder\WorkOrderService;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class PreassemblyInventory
+{
+    public const BATCHES = 'execution_preassembly_batches';
+
+    public const PARTS = 'execution_preassembly_parts';
+
+    public const RESERVATIONS = 'execution_preassembly_reservations';
+
+    public const BINDINGS = 'execution_preassembly_bindings';
+
+    public const EVENTS = 'execution_preassembly_allocation_events';
+
+    public function __construct(private PreassemblyRequirements $requirements) {}
+
+    public static function isStockCode(string $code): bool
+    {
+        return preg_match('/^PA-U-[0-9A-HJKMNP-TV-Z]{26}$/i', $code) === 1;
+    }
+
+    public static function isBranchOrder(int $order): bool
+    {
+        return DB::table(self::BATCHES)->where('work_order_id', $order)->exists();
+    }
+
+    public static function normalizeScans(array $scanned): array
+    {
+        ksort($scanned);
+        foreach ($scanned as &$codes) {
+            $codes = array_map(fn ($code) => strtoupper(trim($code)), $codes);
+            sort($codes);
+        }
+
+        return $scanned;
+    }
+
+    public static function canPlan(User $actor): bool
+    {
+        return Execution::can($actor, 'view work orders') && (Execution::can($actor, 'create work orders')
+            || Execution::can($actor, 'edit work orders') || Execution::can($actor, Execution::SUPERVISE));
+    }
+
+    public function batches(User $actor)
+    {
+        return DB::table(self::BATCHES)->where('tenant_key', $actor->tenant_id ?? 0)
+            ->whereIn('work_order_id', WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id'));
+    }
+
+    public function catalog(User $actor): Collection
+    {
+        $lines = $actor->lines()->pluck('lines.id');
+        $stations = \App\Models\Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('line_id', $lines))->get()->keyBy('id');
+
+        return DB::table('execution_recipes as recipes')->join('product_revisions as revisions', 'revisions.id', '=', 'recipes.product_revision_id')
+            ->join('product_types as products', 'products.id', '=', 'revisions.product_type_id')->where('products.tenant_id', $actor->tenant_id)
+            ->whereNull('products.deleted_at')->where('products.is_active', true)->whereNull('revisions.deleted_at')
+            ->where('revisions.lifecycle_status', \App\Enums\RevisionLifecycle::Released->value)->whereNotNull('recipes.quality_by')->pluck('recipes.rules')
+            ->flatMap(fn ($rules) => collect(json_decode($rules, true, 512, JSON_THROW_ON_ERROR))->flatMap(fn ($rule) => $rule['traveler']['stock_feeders'] ?? []))
+            ->filter(fn ($feeder) => $stations->has($feeder['station']))
+            ->groupBy(fn ($feeder) => hash('sha256', Execution::json([$feeder['item_code'], $feeder['revision'], (int) $feeder['station']])))
+            ->map(function ($matches, $key) use ($stations) {
+                $feeder = $matches->first();
+
+                return [...$feeder, 'option' => $key, 'station_name' => $stations->get($feeder['station'])->name,
+                    'requires_quality' => $matches->contains(fn ($match) => (bool) $match['requires_quality'])];
+            })->values();
+    }
+
+    public function create(array $data, User $actor): object
+    {
+        abort_unless(self::canPlan($actor) && $actor->can('create', WorkOrder::class), 403);
+        $data['request_id'] = strtolower($data['request_id']);
+        $requestHash = hash('sha256', Execution::json([(int) $data['location'], (int) $data['quantity'], (int) ($data['target_order'] ?? 0),
+            (int) ($data['release'] ?? 0), (int) ($data['step'] ?? 0), $data['feeder'] ?? null, $data['option'] ?? null]));
+        try {
+            return DB::transaction(fn () => $this->createLocked($data, $requestHash, $actor), 3);
+        } catch (UniqueConstraintViolationException $exception) {
+            return $this->existingRequest($data['request_id'], $requestHash, $actor) ?? throw $exception;
+        }
+    }
+
+    private function existingRequest(string $request, string $hash, User $actor): ?object
+    {
+        $existing = $this->batches($actor)->where('request_id', $request)->first();
+        Execution::require(! $existing || hash_equals($existing->request_hash, $hash), '同一下达请求的支线、交接位或数量不一致。');
+
+        return $existing;
+    }
+
+    private function createLocked(array $data, string $requestHash, User $actor): object
+    {
+        $tenant = $actor->tenant_id ?? 0;
+        if ($existing = $this->existingRequest($data['request_id'], $requestHash, $actor)) {
+            return $existing;
+        }
+        $target = isset($data['target_order']) ? Execution::order($data['target_order'], $actor) : null;
+        if ($target) {
+            if ($existing = $this->existingRequest($data['request_id'], $requestHash, $actor)) {
+                return $existing;
+            }
+            $slot = $this->target($target, $data['release'], $data['step'], $data['feeder']);
+            $feeder = $slot['feeder'];
+            Execution::require($data['quantity'] <= $slot['shortage'] - $slot['scheduled'], '新排产量超过此需求的未预留、未排产数量。');
+        } else {
+            $feeder = $this->catalog($actor)->firstWhere('option', $data['option'] ?? '');
+            Execution::require((bool) $feeder, '请选择质量确认过的通用预装工艺。');
+        }
+        [$revision, $station] = $this->requirements->branch($feeder, $actor->tenant_id);
+        abort_unless($actor->hasAnyRole(['Admin', 'Supervisor']) || $actor->lines()->whereKey($station->line_id)->exists(), 403);
+        ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+        if ($existing = $this->existingRequest($data['request_id'], $requestHash, $actor)) {
+            return $existing;
+        }
+        Execution::require(! $target || $revision->id === (int) $feeder['product_revision_id'], '预装件版本与工单锁定版本不一致。');
+        $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+            ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->findOrFail($data['location']);
+        // Deriving the order number from the request identity prevents duplicate physical jobs.
+        $code = 'PA-B-'.strtoupper(substr(hash('sha256', $tenant.':'.$data['request_id']), 0, 32));
+        $order = app(WorkOrderService::class)->createWorkOrder([
+            'order_no' => $code, 'line_id' => $station->line_id, 'product_type_id' => $revision->product_type_id,
+            'product_revision_id' => $revision->id, 'planned_qty' => $data['quantity'],
+            'description' => $target ? '通用预装 · 需求来源 '.$target->order_no : '通用预装 · 备库',
+        ]);
+        $transition = WorkOrderService::applyTransition($order, 'accept');
+        $order->refresh();
+        Execution::require($transition['ok'] && (bool) $order->execution_release_id, '预装工单下达失败，请检查工艺及版本。');
+        $id = DB::table(self::BATCHES)->insertGetId([
+            'tenant_key' => $tenant, 'request_id' => $data['request_id'], 'request_hash' => $requestHash, 'code' => $code, 'work_order_id' => $order->id,
+            'release_id' => $order->execution_release_id, 'product_revision_id' => $revision->id, 'workstation_id' => $station->id,
+            'location_id' => $location->id, 'planned_qty' => $data['quantity'], 'requires_quality' => (bool) $feeder['requires_quality'],
+            'requested_release_id' => $target ? $data['release'] : null, 'requested_step' => $target ? $data['step'] : null,
+            'requested_feeder' => $target ? $data['feeder'] : null,
+            'created_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        return DB::table(self::BATCHES)->where('id', $id)->firstOrFail();
+    }
+
+    public function receive(int $batchId, string $serial, User $actor): void
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+        DB::transaction(function () use ($batchId, $serial, $actor) {
+            $batch = $this->batches($actor)->where('id', $batchId)->firstOrFail();
+            $unit = Execution::unit($serial, $actor);
+            $batch = $this->batches($actor)->where('id', $batch->id)->lockForUpdate()->firstOrFail();
+            $card = Execution::card($unit);
+            $plan = Execution::plan($card->release_id);
+            $last = collect($plan['steps'])->last();
+            Execution::qualify($actor, $last['station'], $last['critical']);
+            Execution::require((int) $card->release_id === (int) $batch->release_id && (int) $card->work_order_id === (int) $batch->work_order_id,
+                '过程码不属于这个预装批次的下达版本。');
+            if (DB::table(self::PARTS)->where('source_card_id', $card->id)->exists()) {
+                return;
+            }
+            Execution::require($batch->status === 'open' && $this->sourceIsGood($card, $unit) && ! Execution::nextStep($card, $plan),
+                '预装件须在支线工单完成受控生产且无冻结后才能交接。');
+            Execution::require(ReceivingLocation::whereKey($batch->location_id)->where('is_active', true)
+                ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->exists(), '交接位已停用。');
+            $code = 'PA-U-'.(string) Str::ulid();
+            DB::table(self::PARTS)->insert(['preassembly_batch_id' => $batch->id, 'source_card_id' => $card->id,
+                'code' => $code, 'recorded_by' => $actor->id, 'recorded_at' => now()]);
+            Execution::event($unit, $actor, 'stock_preassembly_received', ['reference' => $code, 'batch' => $batch->code], $last['station']);
+            if ($this->physical($batch->id) === (int) $batch->planned_qty) {
+                DB::table(self::BATCHES)->where('id', $batch->id)->update(['status' => $batch->requires_quality ? 'inspection' : 'released', 'updated_at' => now()]);
+            }
+        }, 3);
+    }
+
+    public function inspect(int $batchId, bool $passed, string $note, User $actor): void
+    {
+        Execution::authorize($actor, Execution::QUALITY);
+        DB::transaction(function () use ($batchId, $passed, $note, $actor) {
+            $batch = $this->batches($actor)->where('id', $batchId)->lockForUpdate()->firstOrFail();
+            $status = $passed ? 'released' : 'rejected';
+            if ($batch->status === $status && (int) $batch->inspected_by === $actor->id && $batch->inspection_note === $note) {
+                return;
+            }
+            Execution::require($batch->status === 'inspection' && $this->physical($batch->id) === (int) $batch->planned_qty,
+                '预装批次还未交接齐套或已经检验。');
+            Execution::require(! DB::table(self::PARTS)->where('preassembly_batch_id', $batch->id)->where('recorded_by', $actor->id)->exists(),
+                '交接记录人员与检验签放人员须分别登记。');
+            DB::table(self::BATCHES)->where('id', $batch->id)->update(['status' => $status, 'inspected_by' => $actor->id,
+                'inspection_note' => $note, 'inspected_at' => now(), 'updated_at' => now()]);
+        }, 3);
+    }
+
+    /** Reserve from stock, return a reservation, or explicitly move the unconsumed quantity between demands. */
+    public function allocate(int $batchId, array $data, User $actor): void
+    {
+        abort_unless(self::canPlan($actor), 403);
+        DB::transaction(function () use ($batchId, $data, $actor) {
+            $batch = $this->batches($actor)->where('id', $batchId)->firstOrFail();
+            $from = isset($data['from']) ? $this->reservations($batch->id)->where('id', $data['from'])->firstOrFail() : null;
+            $targetOrder = $data['target_order'] ?? null;
+            $sourceOrder = $from ? DB::table('execution_releases')->where('id', $from->release_id)->value('work_order_id') : null;
+            $orderIds = collect([$sourceOrder, $targetOrder])->filter()->map(fn ($id) => (int) $id)->unique()->sort()->values();
+            $orders = $orderIds->mapWithKeys(fn ($id) => [$id => Execution::order($id, $actor)]);
+            $batch = $this->batches($actor)->where('id', $batch->id)->lockForUpdate()->firstOrFail();
+            $from = $from ? $this->reservations($batch->id)->where('id', $from->id)->firstOrFail() : null;
+            $key = $targetOrder ? ['release_id' => $data['release'], 'step_no' => $data['step'], 'feeder_key' => $data['feeder']] : null;
+            $to = $key ? $this->reservations($batch->id)->where($key)->first() : null;
+            $quantity = (int) $data['quantity'];
+            $request = strtolower($data['request_id']);
+            $event = DB::table(self::EVENTS)->where('preassembly_batch_id', $batch->id)->where('request_id', $request)->first();
+            if ($event) {
+                Execution::require($event->from_reservation_id === $from?->id && $event->to_reservation_id === $to?->id
+                    && (int) $event->quantity === $quantity && $event->reason === $data['reason'], '同一调配单请求内容不一致。');
+
+                return;
+            }
+            Execution::require(($from || $key) && (! $to || $from?->id !== $to->id), '请选择不同的调出和调入需求。');
+            Execution::require($quantity <= ($from ? $from->remaining_qty : $this->available($batch)), '可调配库存不足。');
+            if ($targetOrder) {
+                $slot = $this->target($orders->get($targetOrder), $data['release'], $data['step'], $data['feeder']);
+                $this->assertCompatible($batch, $slot['feeder']);
+                Execution::require($quantity <= $slot['shortage'], '预留数量超过工单剩余未预留需求。');
+                if ($to) {
+                    $this->reservations($batch->id)->where('id', $to->id)->increment('remaining_qty', $quantity, ['updated_at' => now()]);
+                    $toId = $to->id;
+                } else {
+                    $toId = DB::table(self::RESERVATIONS)->insertGetId([...$key, 'preassembly_batch_id' => $batch->id,
+                        'remaining_qty' => $quantity, 'created_at' => now(), 'updated_at' => now()]);
+                }
+            }
+            if ($from) {
+                $this->reservations($batch->id)->where('id', $from->id)->decrement('remaining_qty', $quantity, ['updated_at' => now()]);
+            }
+            DB::table(self::EVENTS)->insert(['preassembly_batch_id' => $batch->id, 'request_id' => $request,
+                'from_reservation_id' => $from?->id, 'to_reservation_id' => $toId ?? null, 'quantity' => $quantity,
+                'reason' => $data['reason'], 'actor_id' => $actor->id, 'created_at' => now()]);
+        }, 3);
+    }
+
+    private function assertCompatible(object $batch, array $feeder): void
+    {
+        Execution::require((int) $batch->product_revision_id === (int) $feeder['product_revision_id']
+            && (int) $batch->workstation_id === (int) $feeder['station'], '实际预装件的编码、版本或支线与需求不符。');
+        Execution::require($batch->status === 'released' && (! $feeder['requires_quality'] || $batch->inspected_by), '预装批次尚未合格放行。');
+    }
+
+    /** Called in the locked main-line completion transaction, after all other pass checks. */
+    public function bind(SerialUnit $unit, object $card, array $step, array $scanned, User $actor): array
+    {
+        $feeders = collect($step['traveler']['stock_feeders'] ?? [])->keyBy('key');
+        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor);
+        Execution::require(array_diff(array_keys($scanned), $feeders->keys()->all()) === [], '扫描项与本台锁定的通用预装需求不符。');
+        if ($feeders->isEmpty()) {
+            return [];
+        }
+        $codes = self::normalizeScans($scanned);
+        foreach ($feeders as $key => $feeder) {
+            $list = $codes[$key] ?? [];
+            Execution::require(count($list) === (int) $feeder['quantity'], '请逐件扫描预装件 '.$feeder['label'].'，应扫 '.$feeder['quantity'].' 件。');
+        }
+        $all = array_merge(...array_values($codes));
+        Execution::require(count($all) === count(array_unique($all)) && collect($all)->every(self::isStockCode(...)), '请扫描不同的通用预装唯一件码。');
+        $parts = DB::table(self::PARTS.' as p')->join(self::BATCHES.' as b', 'b.id', '=', 'p.preassembly_batch_id')
+            ->where('b.tenant_key', $unit->tenant_id ?? 0)->whereIn('p.code', $all)->get(['p.*'])->keyBy('code');
+        Execution::require($parts->count() === count($all), '存在未登记的通用预装码。');
+        $batches = DB::table(self::BATCHES)->whereIn('id', $parts->pluck('preassembly_batch_id')->unique())->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        foreach ($codes as $key => $list) {
+            $prior = DB::table(self::BINDINGS.' as t')->join(self::PARTS.' as p', 'p.id', '=', 't.preassembly_part_id')
+                ->where('t.card_id', $card->id)->where('t.step_no', $step['number'])->where('t.feeder_key', $key)->pluck('p.code')->all();
+            Execution::require($prior === [] || (count($prior) === count($list) && ! array_diff($prior, $list)),
+                '返工复扫须核对原已绑定预装件，请处理实物差异后再放行。');
+            foreach ($list as $code) {
+                $piece = $parts->get($code);
+                $batch = $batches->get($piece->preassembly_batch_id);
+                $this->assertCompatible($batch, $feeders->get($key));
+                $source = DB::table('execution_cards')->where('id', $piece->source_card_id)->lockForUpdate()->firstOrFail();
+                Execution::require($this->sourceIsGood($source, SerialUnit::findOrFail($source->serial_unit_id)), '预装件来源当前未完工或已冻结。');
+                if ($prior !== []) {
+                    continue;
+                }
+                Execution::require(! DB::table(self::BINDINGS)->where('preassembly_part_id', $piece->id)->exists(), '预装件已绑定到设备。');
+                $reservation = $this->reservations($batch->id)->where(['release_id' => $card->release_id, 'step_no' => $step['number'], 'feeder_key' => $key])->first();
+                Execution::require($reservation && $reservation->remaining_qty > 0, '此预装批次没有给本工单及工序预留足量库存，请由计划人员调配。');
+                DB::table(self::BINDINGS)->insert(['preassembly_part_id' => $piece->id, 'reservation_id' => $reservation->id,
+                    'card_id' => $card->id, 'step_no' => $step['number'], 'feeder_key' => $key, 'bound_by' => $actor->id,
+                    'workstation_id' => $station, 'bound_at' => now()]);
+                $this->reservations($batch->id)->where('id', $reservation->id)->decrement('remaining_qty', 1, ['updated_at' => now()]);
+                Execution::event($unit, $actor, 'stock_preassembly_bound', ['reference' => $code, 'batch' => $batch->code,
+                    'step' => $step['number'], 'feeder' => $key], $station);
+            }
+        }
+
+        return $codes;
+    }
+
+    public function target(WorkOrder $order, int $release, int $step, string $key): array
+    {
+        $matches = DB::table('execution_releases')->where('id', $release)->where('work_order_id', $order->id)->exists();
+        Execution::require($matches, '工单与锁定版本不匹配。');
+        $feeder = $this->requirements->slot($release, $step, $key);
+        $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.release_id', $release)->whereNull('c.completed_at')->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->select('c.id');
+        $unissued = (int) $order->execution_release_id === $release
+            ? max(0, (int) $order->planned_qty - DB::table('execution_cards')->where('work_order_id', $order->id)->count()) : 0;
+        $demand = $feeder['quantity'] * ($unissued + (clone $cards)->count())
+            - DB::table(self::BINDINGS)->where('step_no', $step)->where('feeder_key', $key)->whereIn('card_id', $cards)->count();
+        if (in_array($order->status, [WorkOrder::STATUS_DONE, WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED], true)) {
+            $demand = 0;
+        }
+        $reserved = (int) $this->reservations()->where('release_id', $release)->where('step_no', $step)->where('feeder_key', $key)->sum('remaining_qty');
+        $scheduled = (int) DB::table(self::BATCHES.' as b')->join('work_orders as w', 'w.id', '=', 'b.work_order_id')
+            ->where('b.requested_release_id', $release)->where('b.requested_step', $step)->where('b.requested_feeder', $key)
+            ->whereIn('b.status', ['open', 'inspection'])->whereNotIn('w.status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED])->sum('b.planned_qty');
+
+        return ['feeder' => $feeder, 'demand' => max(0, $demand), 'reserved' => $reserved, 'shortage' => max(0, $demand - $reserved), 'scheduled' => $scheduled];
+    }
+
+    public function physical(int $batch): int
+    {
+        return DB::table(self::PARTS)->where('preassembly_batch_id', $batch)->count();
+    }
+
+    public function reservations(?int $batch = null)
+    {
+        return DB::table(self::RESERVATIONS)->when($batch, fn ($q) => $q->where('preassembly_batch_id', $batch));
+    }
+
+    public function available(object $batch): int
+    {
+        return $batch->status === 'released'
+            ? $this->physical($batch->id) - $this->reservations($batch->id)->sum('remaining_qty')
+                - DB::table(self::BINDINGS)->whereIn('reservation_id', $this->reservations($batch->id)->select('id'))->count()
+            : 0;
+    }
+
+    private function sourceIsGood(object $card, SerialUnit $unit): bool
+    {
+        return $card->completed_at && $unit->produced_at && $unit->status !== SerialUnit::STATUS_BLOCKED
+            && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
+            && empty($unit->extra_data['hold']) && ! Execution::holds($card)->exists() && ! Execution::openRework($card);
+    }
+}

@@ -50,6 +50,7 @@ function Submit({
     checks = [],
     records = [],
     feeders = [],
+    stockFeeders = [],
     node,
     tab = '工艺流程',
     children,
@@ -63,6 +64,7 @@ function Submit({
         checks: [],
         records: {},
         feeders: {},
+        stock_feeders: {},
     });
     function send(e) {
         e.preventDefault();
@@ -133,6 +135,27 @@ function Submit({
                     }
                 />
             ))}
+            {stockFeeders.flatMap((f) => Array.from({ length: f.quantity }, (_, index) => (
+                <Input
+                    key={`${f.key}-${index}`}
+                    required
+                    maxLength={32}
+                    data-preassembly-scan
+                    label={`扫描 · ${f.label}（${index + 1}/${f.quantity}）`}
+                    value={form.data.stock_feeders[f.key]?.[index] || ''}
+                    onChange={(e) => {
+                        const items = [...(form.data.stock_feeders[f.key] || [])];
+                        items[index] = e.target.value;
+                        form.setData('stock_feeders', { ...form.data.stock_feeders, [f.key]: items });
+                    }}
+                    onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return;
+                        e.preventDefault();
+                        const scans = Array.from(e.currentTarget.form.querySelectorAll('[data-preassembly-scan]'));
+                        scans[scans.indexOf(e.currentTarget) + 1]?.focus();
+                    }}
+                />
+            )))}
             {records.map((f) => (
                 <Input
                     key={f.key}
@@ -479,6 +502,17 @@ function Detail({ step, feeder, node }) {
                     </p>
                 );
             })}
+            {(meta.stock_feeders || []).map((feeder) => {
+                const codes = pass?.production_record?.stock_feeders?.[feeder.key] || [];
+                return (
+                    <div className="tr-item" key={feeder.key}>
+                        <div>{feeder.label} · {feeder.item_code} {feeder.revision}版 · 每台 {feeder.quantity} 件</div>
+                        {codes.map((code) => (
+                            <div key={code}><Link href={`/preassembly?code=${encodeURIComponent(code)}`}>{code}</Link></div>
+                        ))}
+                    </div>
+                );
+            })}
             {(meta.signers || []).map((s) => {
                 const x = relevant.find((t) => t.kind === 'signer' && t.task_key === s.key);
                 const signingStation = mapped && step.stations.includes(s.station) ? station : s.station;
@@ -625,6 +659,7 @@ function Detail({ step, feeder, node }) {
                             checks={checkList}
                             records={meta.fields || []}
                             feeders={meta.feeders || []}
+                            stockFeeders={meta.stock_feeders || []}
                         />
                     )}
                     {pendingFinish.length > 0 && (
@@ -689,6 +724,7 @@ function Detail({ step, feeder, node }) {
                 </div>
             )}
             {active &&
+                !p.preassemblyBranch &&
                 !last.traveler?.pack_to_stock &&
                 !current &&
                 unit.completed_at &&
@@ -828,6 +864,8 @@ export default function WorkOrderTraveler() {
                     'finished_stock_received',
                     'label_applied',
                     'component_bound',
+                    'stock_preassembly_bound',
+                    'stock_preassembly_received',
                     'unit_started',
                     'unit_label_prepared',
                     'unit_label_confirmed',
@@ -846,6 +884,8 @@ export default function WorkOrderTraveler() {
                     finished_stock_received: '成品过账',
                     label_applied: '成品贴标',
                     component_bound: '部件绑定',
+                    stock_preassembly_bound: '通用预装并入',
+                    stock_preassembly_received: '预装交接',
                     unit_started: '首站上线',
                     unit_label_prepared: '确定最终 SN',
                     unit_label_confirmed: '实物回扫确认',
@@ -856,6 +896,8 @@ export default function WorkOrderTraveler() {
                 h.operator?.name,
                 [
                     h.parameters?.identifier,
+                    h.parameters?.reference,
+                    h.parameters?.batch,
                     h.parameters?.sn,
                     h.parameters?.mode === 'unreadable' && '主管核实',
                     h.parameters?.reason,
@@ -895,15 +937,18 @@ export default function WorkOrderTraveler() {
                         {order.rehearsal && '　·　本机演练'}
                     </p>
                 </div>
-                {order.reference_available && (
-                    <a href={base + '/reference'} target="_blank" rel="noreferrer" className="tr-button tr-secondary">
-                        查看来源工艺图
-                    </a>
-                )}
+                <div className="flex flex-wrap gap-2">
+                    {p.preassemblyUrl && <Link href={p.preassemblyUrl} className="tr-button tr-secondary">{p.preassemblyBranch ? '交接预装件' : '通用预装'}</Link>}
+                    {order.reference_available && (
+                        <a href={base + '/reference'} target="_blank" rel="noreferrer" className="tr-button tr-secondary">
+                            查看来源工艺图
+                        </a>
+                    )}
+                </div>
             </header>
             <div className="tr-bar">
                 <label>
-                    整机
+                    {p.preassemblyBranch ? '预装件' : '整机'}
                     {units.length > 1 ? (
                         <select
                             aria-label="选择整机"

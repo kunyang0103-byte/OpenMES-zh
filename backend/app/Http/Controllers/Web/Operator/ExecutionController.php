@@ -16,6 +16,7 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
+use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -42,6 +43,10 @@ class ExecutionController extends Controller
         $order = null;
         $unit = null;
         $searched = trim((string) $request->query('serial', ''));
+        if (PreassemblyInventory::isStockCode($searched) && (PreassemblyInventory::canPlan($actor)
+            || $perms->contains(Execution::OPERATE) || $perms->contains(Execution::QUALITY))) {
+            return to_route('preassembly.index', ['code' => $searched]);
+        }
         if ($searched !== '') {
             $unit = Execution::lookup($searched, $actor);
             if ($unit && $unit->tenant_id === $actor->tenant_id) {

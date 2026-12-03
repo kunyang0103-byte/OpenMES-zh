@@ -165,6 +165,7 @@ class ReleaseService
         foreach ($materials as $m) {
             Execution::require(in_array($m['step'], array_column($steps, 'number'), true), 'ERP 物料没有对应的有效安装工序。');
         }
+        [$steps, $directMaterials] = app(PreassemblyRequirements::class)->split($materials, $steps, $revision);
         // The native work-order screens must show the very same ERP quantities
         // and component versions as the unit station.
         $process = $order->process_snapshot ?? $snapshot;
@@ -173,6 +174,9 @@ class ReleaseService
         $version = (int) DB::table('execution_releases')->where('work_order_id', $order->id)->max('version') + 1;
         $plan = ['route_title'=>$snapshot['template_name'], 'version' => $version, 'revision' => $revision->revision_code, 'erp_ref' => $erp->source_ref,
             'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR)];
+        if ($directMaterials !== $materials) {
+            $plan['direct_bom'] = $directMaterials;
+        }
 
         return DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,
             'version' => $version, 'plan' => Execution::json($plan), 'released_by' => $actor?->id, 'reason' => $reason, 'created_at' => now()]);
@@ -196,6 +200,7 @@ class ReleaseService
         Execution::authorize($actor, Execution::ENGINEER);
         DB::transaction(function () use ($id, $revision, $reason, $actor) {
             $o = Execution::order($id, $actor);
+            Execution::require(! PreassemblyInventory::isBranchOrder($id), '预装批次已锁定支线版本，请另行下达新版本的预装批次。');
             Execution::require($o->execution_release_id && in_array($o->status, ['ACCEPTED', 'IN_PROGRESS'], true)
                 && DB::table('execution_cards')->where('work_order_id', $id)->count() < $o->planned_qty, '没有尚未上线的设备可换版。');
             $release = $this->release($o, $revision, $actor, $reason);
