@@ -56,6 +56,7 @@ export default function StationTerminal() {
     const job = desk?.job;
     const worker = session?.worker;
     const station = session?.station;
+    const stationReady = Boolean(station && !session?.personal_login);
 
     function updateDesk(value) {
         deskRef.current = value;
@@ -89,7 +90,10 @@ export default function StationTerminal() {
     }
 
     useEffect(() => {
-        focusScanner();
+        if (stationReady) focusScanner();
+    }, [stationReady, station?.id, worker?.session_id]);
+
+    useEffect(() => {
         async function refresh() {
             if (busyRef.current || refreshRef.current) return;
             refreshRef.current = true;
@@ -169,7 +173,11 @@ export default function StationTerminal() {
         const input = event.currentTarget.elements.namedItem('scan');
         const code = input.value;
         input.value = '';
-        if (!code || !station || busyRef.current) return;
+        if (!code || !station) return;
+        if (busyRef.current) {
+            setNotice({ text: '上一条扫码正在处理，请在状态更新后重新扫描。', error: false });
+            return;
+        }
         setChoice(null);
         await run(async () => {
             if (await badgeRequest(code, badgeMode || 'auto')) return;
@@ -234,7 +242,7 @@ export default function StationTerminal() {
                                 : '扫描工牌可直接离岗或交接。键盘输入后按回车。'}</p>
                             <form onSubmit={onScan} className="terminal-scan-form">
                                 <label className="terminal-sr-only" htmlFor="terminal-scan">{scanLabel}</label>
-                                <input ref={scanInput} id="terminal-scan" name="scan" type={awaitingBadge ? 'password' : 'text'}
+                                <input ref={scanInput} id="terminal-scan" name="scan" type="password"
                                     autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={100} placeholder={awaitingBadge ? '工作证扫码区' : '实物扫码区'} />
                                 <button className="terminal-button" type="submit" disabled={busy} aria-label="提交扫码"><ArrowRight size={22} aria-hidden="true" /></button>
                             </form>
