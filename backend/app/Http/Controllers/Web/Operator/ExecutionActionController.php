@@ -16,6 +16,7 @@ use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
@@ -71,12 +72,21 @@ class ExecutionActionController extends Controller
             'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],
             'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
             'certify' => ['qualification_id' => $id],
-            'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text],
+            'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text,
+                'substitute_approval_id' => 'nullable|integer|min:1', 'substitute_selection' => 'nullable|string|json|max:120'],
             'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => 'required|numeric|decimal:0,3|min:0|max:999999999'],
             'supplement-material', 'write-off-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'return-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'extra' => [...$order, 'material_id' => $id, 'material_revision' => 'nullable|string|max:80', 'quantity' => $qty, 'reason' => $reason],
             'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
+            'register-substitute' => [...$order, 'bom_line' => 'required|string|json|max:250', 'scope' => 'required|in:long,order',
+                'actual_material_code' => $text, 'actual_revision' => 'nullable|string|max:80',
+                'primary_quantity' => 'required|numeric|decimal:0,3|gt:0|max:99999',
+                'actual_quantity' => 'required|numeric|decimal:0,3|gt:0|max:99999',
+                'valid_from' => 'required|date_format:Y-m-d', 'valid_until' => 'nullable|date_format:Y-m-d|after_or_equal:valid_from',
+                'engineering_reference' => 'required|string|max:150', 'requires_quality' => 'required|boolean', 'reason' => $reason],
+            'confirm-substitute-quality' => [...$order, 'substitute_approval_id' => $id, 'quality_reference' => 'required|string|max:150'],
+            'revoke-substitute' => [...$order, 'substitute_approval_id' => $id, 'reason' => $reason],
             'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id, 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
             'label' => [...$unit, 'sn' => $text, 'station_id' => $id],
             'start' => [...$unit, ...$station, 'unit_id' => 'required_if:time_mode,scan|integer|min:1', 'time_mode' => 'sometimes|in:scan,manual'],
@@ -85,7 +95,7 @@ class ExecutionActionController extends Controller
             'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
             'finish' => [...$unit, ...$station, ...$checks, ...$entries, 'unit_id' => 'sometimes|integer|min:1',
                 'stock_feeders' => 'sometimes|array|max:16', 'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
-            'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty],
+            'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty, 'substitute_approval_id' => 'nullable|integer|min:1'],
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'station_id' => 'sometimes|integer|min:1', 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
@@ -163,7 +173,15 @@ class ExecutionActionController extends Controller
                         break;
                     case 'certify': $quality->certify($d['qualification_id'], $actor);
                         break;
-                    case 'dispatch-material': $material->dispatch($order, $d['lot'], (float) $d['quantity'], $d['reference'], $actor);
+                    case 'dispatch-material':
+                        $selection = isset($d['substitute_selection'])
+                            ? validator((array) json_decode($d['substitute_selection'], true), [
+                                'approval_id' => 'required|integer|min:1', 'release_id' => 'required|integer|min:1',
+                            ])->validate() : [];
+                        $approvalId = $selection['approval_id'] ?? $d['substitute_approval_id'] ?? null;
+                        $material->dispatch($order, $d['lot'], (float) $d['quantity'], $d['reference'], $actor,
+                            $approvalId === null ? null : (int) $approvalId,
+                            isset($selection['release_id']) ? (int) $selection['release_id'] : null);
                         break;
                     case 'sign-material': $material->sign($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $actor);
                         break;
@@ -175,6 +193,19 @@ class ExecutionActionController extends Controller
                     case 'extra': $material->extra($order, $d['material_id'], (float) $d['quantity'], $d['reason'], $actor, $d['material_revision'] ?? null);
                         break;
                     case 'approve-extra': $material->approve($order, $d['request_id'], $d['side'], $actor);
+                        break;
+                    case 'register-substitute':
+                        $primary = validator((array) json_decode($d['bom_line'], true), [
+                            'step_no' => 'required|integer|min:1', 'primary_material_id' => 'required|integer|min:1',
+                            'primary_revision' => 'present|nullable|string|max:80',
+                        ])->validate();
+                        app(SubstituteApprovals::class)->register($order, [...$d, ...$primary], $actor);
+                        break;
+                    case 'confirm-substitute-quality':
+                        app(SubstituteApprovals::class)->confirmQuality($order, (int) $d['substitute_approval_id'], $d['quality_reference'], $actor);
+                        break;
+                    case 'revoke-substitute':
+                        app(SubstituteApprovals::class)->revoke($order, (int) $d['substitute_approval_id'], $d['reason'], $actor);
                         break;
                     case 'launch':
                         $selected = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
@@ -207,7 +238,8 @@ class ExecutionActionController extends Controller
                         break;
                     case 'bind': Execution::card($unit);
                         $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'],
-                            'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity']], shiftSupport: true);
+                            'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity'],
+                            'substitute_approval_id' => $d['substitute_approval_id'] ?? null], shiftSupport: true);
                         break;
                     case 'remove': Execution::card($unit);
                         $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id'], shiftSupport: true);

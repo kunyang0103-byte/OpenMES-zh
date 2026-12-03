@@ -16,7 +16,7 @@ use Illuminate\Support\Facades\DB;
 
 class UnitProductionService
 {
-    public function __construct(private MaterialHandoffService $materials, private StepMaterials $stepMaterials) {}
+    public function __construct(private MaterialHandoffService $materials, private StepMaterials $stepMaterials, private SubstituteApprovals $substitutes) {}
 
     public function launch(WorkOrder $order, string $psn, User $actor, ?int $station = null, ?string $sn = null, ?string $requestKey = null, bool $shiftSupport = false): SerialUnit
     {
@@ -291,7 +291,7 @@ class UnitProductionService
         $order->update(['produced_qty' => $total, 'status' => $total >= $order->planned_qty ? 'DONE' : 'IN_PROGRESS']);
     }
 
-    public function verifyBinding(SerialUnit $unit, ?MaterialLot $lot, ?SerialUnit $component, array $context, User $actor, bool $already, bool $shiftSupport = false): void
+    public function verifyBinding(SerialUnit $unit, ?MaterialLot $lot, ?SerialUnit $component, array $context, User $actor, bool $already, bool $shiftSupport = false): ?string
     {
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
@@ -299,7 +299,15 @@ class UnitProductionService
         Execution::require($actual && (! isset($context['material_id']) || (int) $context['material_id'] === (int) $actual), '部件未登记或所选物料与实际条码不符。');
         $next = Execution::nextStep($card, $plan);
         Execution::require((bool) $next, '整机已经完工，不能再绑定零部件。');
-        $item = $this->materials->item($plan, (int) $actual, $next['number']);
+        $revision = $lot ? $this->materials->revision($lot) : ($component?->extra_data['revision'] ?? null);
+        $approvalId = isset($context['substitute_approval_id']) ? (int) $context['substitute_approval_id'] : null;
+        $approval = $approvalId === null ? null : $this->substitutes->match(
+            $unit->workOrder, $card->release_id, $approvalId, (int) $actual, $revision, $next['number']
+        );
+        $item = $approval
+            ? $this->substitutes->line($plan, $next['number'], $approval->primary_material_id, $approval->primary_revision)
+            : $this->substitutes->line($plan, $next['number'], (int) $actual, $revision);
+        Execution::require((bool) $item, '实物料号或版本与当前锁定工序不符。存在差异时请注明原因，交工艺按原渠道办理。');
         app(RouteRequirements::class)->assertFeedersReady($card,$next);
         $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true, shiftSupport: $shiftSupport);
         if (! empty($context['batch_step_id'])) {
@@ -308,22 +316,25 @@ class UnitProductionService
         $qty = (float) ($context['quantity'] ?? 1);
         Execution::require($qty > 0 && is_finite($qty) && round($qty, 3) === $qty, '绑定数量无效。');
         $inventory = $this->stepMaterials->forOrder($unit->workOrder);
-        $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->firstWhere('id', (int) $actual);
+        $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->first(fn ($row) => (int) $row['id'] === (int) $item['id'] && $row['revision'] === $item['revision']);
         if ($lot) {
             Execution::require($lot->material->tracking_type !== 'serial' || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
-            Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
-                && $this->materials->revision($lot) === $item['revision'], '批次被隔离或部件版本与工单不符。');
-            Execution::require($this->materials->netSigned($unit->work_order_id, $lot->id) >=
-                round($this->materials->used($unit->work_order_id, $lot->id) + ($already ? 0 : $qty), 3), '该批次未签收或签收量不足。');
+            Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件来源批次已被隔离或拒收。');
+            Execution::require($this->materials->netSigned($unit->work_order_id, $lot->id, $approvalId, $card->release_id) >=
+                round($this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id) + ($already ? 0 : $qty), 3), '该批次未按此用途签收或签收量不足。');
         } else {
             Execution::require(($component->extra_data['revision'] ?? null) === $item['revision']
                 && $component->status === SerialUnit::STATUS_COMPLETED, '子件版本或完工状态不符。');
             Execution::require($already, '本工序零件须先办理对应批次的发料和实收签收。');
         }
-        Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $qty), 3) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
+        $equivalent = $approval ? $this->substitutes->equivalent($approval, $qty) : $qty;
+        Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $equivalent), 3) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
         if (! $already) {
             $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $next['number'], $inventory, $card->id));
+            $this->stepMaterials->assertDraw($item, $card, $inventory, $approval, $equivalent);
         }
+
+        return $revision;
     }
 
     public function verifyFinalAssembly(SerialUnit $unit, array $plan): void
@@ -347,7 +358,10 @@ class UnitProductionService
         $unit = $component->unit;
         $card = Execution::card($unit);
         $stepNo = $component->batch_step_id ? \App\Models\BatchStep::findOrFail($component->batch_step_id)->step_number : null;
-        $item = $this->materials->item(Execution::plan($card->release_id), $component->material_id, $stepNo);
+        $approval = $component->substitute_approval_id
+            ? DB::table('execution_substitute_approvals')->find($component->substitute_approval_id)
+            : null;
+        $item = $this->materials->item(Execution::plan($card->release_id), $approval->primary_material_id ?? $component->material_id, $stepNo);
         $this->station($unit, $item['step'], (int) $station, $actor, true, shiftSupport: $shiftSupport);
         Execution::require(trim($reason) !== '', '拆件必须登记原因。');
     }

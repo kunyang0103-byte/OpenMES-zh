@@ -22,6 +22,8 @@ class SerialUnitComponent extends Model
         'component_serial_unit_id',
         'material_lot_id',
         'material_id',
+        'actual_revision',
+        'substitute_approval_id',
         'quantity',
         'batch_step_id',
         'workstation_id',

@@ -110,9 +110,9 @@ function Submit({
             {inputs.map((f) => f.options ? (
                 <label className="tr-input" key={f.key}>
                     <span>{f.label}</span>
-                    <select aria-label={f.label} value={form.data[f.key]} required onChange={(e) => form.setData(f.key, e.target.value)}>
-                        <option value="">请选择</option>
-                        {f.options.map((o) => <option key={o.id} value={o.id}>{o.code} · {o.name}</option>)}
+                    <select aria-label={f.label} value={form.data[f.key]} required={!f.optional} onChange={(e) => form.setData(f.key, e.target.value)}>
+                        <option value="">{f.emptyLabel || '请选择'}</option>
+                        {f.options.map((row) => <option key={row.id} value={row.id}>{row.label || `${row.code} · ${row.name}`}</option>)}
                     </select>
                 </label>
             ) : (
@@ -426,6 +426,7 @@ function Detail({ step, feeder, node }) {
             (c.bound_step === step.number ||
                 (c.bound_step == null && plan.bom.some((m) => m.id === c.material_id && m.step === step.number))),
     );
+    const substitutes = acting ? p.substitutes ?? [] : [];
     const fqcLast = meta.pack_to_stock;
     const last = plan.steps[plan.steps.length - 1];
     const inspection = last.traveler?.pack_to_stock ? plan.steps[plan.steps.length - 2] : last;
@@ -446,6 +447,7 @@ function Detail({ step, feeder, node }) {
     const parts = acting ? p.progress.materials : [];
     const materialShortages = acting ? p.progress.material_shortages ?? [] : [];
     const missingParts = parts.filter((part) => part.installed < part.required);
+    const fixedComponentQuantity = !substitutes.length && missingParts.every((part) => part.required - part.installed === 1);
     const packAddress =
         p.line &&
         unit &&
@@ -640,13 +642,13 @@ function Detail({ step, feeder, node }) {
                             fixed={{
                                 station_id: station,
                                 number: step.number,
-                                ...(missingParts.every((part) => part.required - part.installed === 1)
+                                ...(fixedComponentQuantity
                                     ? { quantity: 1 }
                                     : {}),
                             }}
                             inputs={[
                                 { key: 'lot', label: '物料批次或部件 SN' },
-                                ...(missingParts.every((part) => part.required - part.installed === 1)
+                                ...(fixedComponentQuantity
                                     ? []
                                     : [
                                           {
@@ -658,6 +660,13 @@ function Detail({ step, feeder, node }) {
                                               initial: '1',
                                           },
                                       ]),
+                                ...(substitutes.length ? [{
+                                    key: 'substitute_approval_id',
+                                    label: '替代批准（使用替代件时选择）',
+                                    options: substitutes,
+                                    optional: true,
+                                    emptyLabel: '使用 BOM 原件',
+                                }] : []),
                             ]}
                         />
                     )}
@@ -1355,7 +1364,8 @@ export default function WorkOrderTraveler() {
                     <Table
                         headers={['物料', '标识', '人员', '绑定时间', '状态']}
                         rows={components.map((c) => [
-                            c.material?.name,
+                            [c.material?.code, c.material?.name, c.actual_revision,
+                                c.substitute_approval_id ? '替代批准 #' + c.substitute_approval_id : null].filter(Boolean).join(' · '),
                             c.identifier,
                             c.bound_by?.name,
                             time(c.bound_at),

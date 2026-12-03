@@ -168,6 +168,98 @@ class SerialExecutionWorkflowTest extends TestCase
         ])->assertSessionHasNoErrors();
     }
 
+    private function substituteRegistration(string $scope): array
+    {
+        return [
+            'order_id' => $this->order->id, 'area' => 'materials', 'scope' => $scope,
+            'bom_line' => json_encode(['step_no' => 1, 'primary_material_id' => $this->fixture['material']->id, 'primary_revision' => 'A']),
+            'actual_material_code' => 'CDU-WRONG', 'actual_revision' => 'R2', 'primary_quantity' => 1, 'actual_quantity' => 2,
+            'valid_from' => today()->toDateString(), 'valid_until' => today()->addDay()->toDateString(),
+            'engineering_reference' => 'ENG-ALT-01', 'requires_quality' => false, 'reason' => '经验证的采购替代',
+        ];
+    }
+
+    public function test_substitute_is_issued_and_fitted_as_the_actual_lot_against_the_same_bom_quantity(): void
+    {
+        $this->setupOrder(1);
+        $this->act('engineer', 'register-substitute', $this->substituteRegistration('order'));
+        $approval = DB::table('execution_substitute_approvals')->sole();
+        $this->assertTrue((bool) $approval->requires_quality);
+        $confirm = ['order_id' => $this->order->id, 'substitute_approval_id' => $approval->id, 'quality_reference' => 'QA-ALT-01'];
+        $this->fixture['users']['engineer']->givePermissionTo(\App\Services\Execution\Execution::QUALITY);
+        $this->act('engineer', 'confirm-substitute-quality', $confirm, false);
+
+        $alt = \App\Models\Material::where('code', 'CDU-WRONG')->sole();
+        $alt->update(['stock_quantity' => 8]);
+        $warehouseId = $this->fixture['line']->warehouse_id;
+        foreach (['R1', 'R2'] as $revision) {
+            $lot = MaterialLot::factory()->create(['material_id' => $alt->id, 'lot_number' => 'ALT-'.$revision, 'warehouse_id' => $warehouseId,
+                'quantity_received' => 4, 'extra_data' => ['revision' => $revision]]);
+            app(\App\Services\Warehouse\WarehouseStockService::class)->adjust([
+                'warehouse_id' => $warehouseId, 'material_id' => $alt->id, 'material_lot_id' => $lot->id,
+            ], 4);
+        }
+        $issue = ['order_id' => $this->order->id, 'lot' => 'ALT-R2', 'quantity' => 2, 'reference' => 'ALT-ISSUE', 'substitute_approval_id' => $approval->id];
+        $this->act('receiving', 'dispatch-material', $issue, false);
+        $this->act('quality', 'confirm-substitute-quality', $confirm);
+        $this->act('receiving', 'dispatch-material', [...$issue, 'lot' => 'ALT-R1'], false);
+        $this->act('receiving', 'dispatch-material', [...$issue, 'substitute_approval_id' => null], false);
+        $this->act('receiving', 'dispatch-material', $issue);
+        $this->act('receiving', 'dispatch-material', $issue);
+        $transfer = DB::table('execution_transfers')->sole();
+        $this->assertSame('R2', $transfer->actual_revision);
+        $this->assertSame($approval->id, $transfer->substitute_approval_id);
+        $this->act('receiving', 'dispatch-material', [...$issue, 'reference' => 'ALT-DUPLICATE-CAP'], false);
+        $primary = $this->receive(2, 10, 'ALT-PRIMARY');
+        $this->asRole('receiving')->post("/operator/receiving/{$primary->id}/put-away", ['lot_code' => $primary->putAwayLotNumber(), 'location_code' => 'CDU-R01'])
+            ->assertSessionHasNoErrors();
+        $this->act('receiving', 'dispatch-material', [...$issue, 'lot' => $primary->putAwayLotNumber(), 'quantity' => 1,
+            'reference' => 'PRIMARY-CAP', 'substitute_approval_id' => null], false);
+        $this->launch(1, false);
+        $this->act('operator', 'sign-material', ['order_id' => $this->order->id, 'transfer_id' => $transfer->id, 'lot' => 'ALT-R2', 'quantity' => 2]);
+        $this->launch(1);
+        $return = ['order_id' => $this->order->id, 'transfer_id' => $transfer->id, 'lot' => 'ALT-R2', 'quantity' => 1, 'reference' => 'ALT-RETURN', 'reason' => '尝试退料'];
+        $this->act('receiving', 'return-material', $return, false);
+        $binding = ['serial' => 'E-PSN-1', 'station_id' => $this->stations[0], 'lot' => 'ALT-R2', 'quantity' => 2, 'substitute_approval_id' => $approval->id];
+        $this->act('operator', 'bind', [...$binding, 'station_id' => $this->stations[1]], false);
+        $this->act('operator', 'bind', [...$binding, 'substitute_approval_id' => null], false);
+        $this->act('operator', 'bind', $binding);
+        $this->act('operator', 'bind', $binding);
+        $unit = SerialUnit::where('psn', 'E-PSN-1')->sole();
+        $component = $unit->components()->sole();
+        $this->assertSame($alt->id, $component->material_id);
+        $this->assertSame('R2', $component->actual_revision);
+        $this->assertSame($approval->id, $component->substitute_approval_id);
+        $this->assertSame(2.0, (float) $component->quantity);
+        $plan = \App\Services\Execution\Execution::plan($this->order->execution_release_id);
+        app(\App\Services\Execution\UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
+        $this->act('receiving', 'return-material', $return, false);
+    }
+
+    public function test_temporary_substitute_cannot_escape_its_release_and_long_approval_requires_the_same_frozen_bom(): void
+    {
+        $this->setupOrder(2);
+        $orderData = ['line_id' => $this->fixture['line']->id, 'revision_id' => $this->fixture['revisions']['A']->id, 'quantity' => 2];
+        $this->act('pmc', 'create-order', [...$orderData, 'order_no' => 'SAME-SCOPE']);
+        $same = WorkOrder::where('order_no', 'SAME-SCOPE')->sole();
+        $service = app(\App\Services\Execution\SubstituteApprovals::class);
+        $this->act('engineer', 'register-substitute', $this->substituteRegistration('order'));
+        $this->act('engineer', 'register-substitute', $this->substituteRegistration('long'));
+        $ids = DB::table('execution_substitute_approvals')->orderBy('id')->pluck('id');
+        foreach ($ids as $id) {
+            $this->act('quality', 'confirm-substitute-quality', ['order_id' => $this->order->id, 'substitute_approval_id' => $id, 'quality_reference' => 'ALT-QA']);
+        }
+        $this->assertSame($ids->reverse()->values()->all(), $service->list($this->order, $this->order->execution_release_id)->pluck('id')->all());
+        $this->assertSame([$ids[1]], $service->list($same, $same->execution_release_id)->pluck('id')->all());
+
+        DB::table('execution_boms')->where('product_revision_id', $orderData['revision_id'])->update(['source_ref' => 'CHANGED-BOM']);
+        $this->act('pmc', 'create-order', [...$orderData, 'order_no' => 'NEW-SCOPE']);
+        $different = WorkOrder::where('order_no', 'NEW-SCOPE')->sole();
+        $this->assertEmpty($service->list($different, $different->execution_release_id));
+        $this->travel(2)->days();
+        $this->assertEmpty($service->list($same, $same->execution_release_id));
+    }
+
     public function test_frozen_step_materials_are_reserved_only_for_work_that_has_reached_the_step(): void
     {
         $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id);

@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\MaterialLot;
+use App\Models\Material;
 use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
 use App\Models\WorkOrder;
@@ -11,19 +12,21 @@ use Illuminate\Support\Facades\DB;
 
 class StepMaterials
 {
-    public function __construct(private MaterialHandoffService $handoff) {}
+    public function __construct(private MaterialHandoffService $handoff, private SubstituteApprovals $substitutes) {}
 
     public function forOrder(WorkOrder $order): array
     {
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->get(['c.id', 'c.release_id', 'c.cycle', 'u.id as unit_id', 'u.status']);
+            ->where('c.work_order_id', $order->id)->orderBy('c.id')->get(['c.id', 'c.release_id', 'c.cycle', 'u.id as unit_id', 'u.status']);
         // Removed parts stay in the consumption ledger. A later scan needs a
         // fresh signed unit of material even if the part was already removed.
         $components = DB::table('serial_unit_components as b')->join('serial_units as u', 'u.id', '=', 'b.serial_unit_id')
             ->leftJoin('batch_steps as s', 's.id', '=', 'b.batch_step_id')->where('u.work_order_id', $order->id)
-            ->get(['b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id', 'b.quantity', 'b.unbound_at', 's.step_number']);
+            ->get(['b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id', 'b.quantity', 'b.unbound_at',
+                'b.substitute_approval_id', 'b.actual_revision', 's.step_number']);
         $signed = $this->handoff->signedLots($order->id);
-        $lots = MaterialLot::whereIn('id', $signed->keys()->merge($components->pluck('material_lot_id')->filter())->unique())
+        $substituteReceipts = $this->handoff->signedSubstitutes($order->id);
+        $lots = MaterialLot::whereIn('id', $signed->keys()->merge($substituteReceipts->pluck('material_lot_id'))->merge($components->pluck('material_lot_id')->filter())->unique())
             ->get(['id', 'material_id', 'status', 'inspection_id', 'extra_data'])->keyBy('id');
         $revisions = PurchaseReceipt::whereIn('inspection_id', $lots->pluck('inspection_id')->filter()->unique())->pluck('material_revision', 'inspection_id');
         $stoppedLots = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->keys())->pluck('l.material_lot_id')->flip();
@@ -33,7 +36,7 @@ class StepMaterials
         ]);
         $serials = SerialUnit::whereIn('id', $components->whereNull('material_lot_id')->pluck('component_serial_unit_id')->filter()->unique())
             ->get(['id', 'extra_data'])->keyBy('id');
-        $used = $components->whereNotNull('material_lot_id')->groupBy('material_lot_id')->map->sum('quantity');
+        $used = $components->whereNull('substitute_approval_id')->whereNotNull('material_lot_id')->groupBy('material_lot_id')->map->sum('quantity');
         $available = [];
         foreach ($signed as $lotId => $quantity) {
             $info = $lotInfo->get($lotId);
@@ -42,9 +45,32 @@ class StepMaterials
                 $available[$key] = ($available[$key] ?? 0) + max(0, $this->units($quantity - $used->get($lotId, 0)));
             }
         }
+        $approvals = DB::table('execution_substitute_approvals')->where('tenant_id', $order->tenant_id)
+            ->whereIn('id', $substituteReceipts->pluck('substitute_approval_id')->merge($components->pluck('substitute_approval_id'))->filter()->unique())
+            ->get()->keyBy('id');
+        $activeMaterials = Material::where('tenant_id', $order->tenant_id)->where('is_active', true)
+            ->whereIn('id', $approvals->pluck('actual_material_id'))->pluck('id')->flip();
+        $releaseByUnit = $cards->pluck('release_id', 'unit_id');
+        $alternateUsed = $components->whereNotNull('substitute_approval_id')->groupBy(fn ($row) => Execution::json([
+            $releaseByUnit->get($row->serial_unit_id), $row->substitute_approval_id, $row->material_lot_id,
+        ]))->map->sum('quantity');
+        foreach ($substituteReceipts as $receipt) {
+            $approval = $approvals->get($receipt->substitute_approval_id);
+            $lot = $lotInfo->get($receipt->material_lot_id);
+            if (! $approval || ! $this->substitutes->active($approval) || ! $activeMaterials->has($approval->actual_material_id)
+                || ! $lot || ! $lot['qualified'] || $lot['key'] !== $this->key($approval->actual_material_id, $approval->actual_revision)) {
+                continue;
+            }
+            $lotKey = Execution::json([$receipt->release_id, $receipt->substitute_approval_id, $receipt->material_lot_id]);
+            $pool = $this->pool($approval->primary_material_id, $approval->primary_revision, $receipt->release_id, $approval->step_no);
+            $net = max(0, (float) $receipt->qty - (float) $alternateUsed->get($lotKey, 0));
+            $available[$pool] = ($available[$pool] ?? 0) + $this->floorUnits($this->substitutes->project($approval, $net));
+        }
         $installed = $components->whereNull('unbound_at')->groupBy('serial_unit_id');
-        $inventory = compact('available', 'installed', 'lotInfo', 'serials');
+        $inventory = compact('available', 'installed', 'lotInfo', 'serials', 'approvals');
         $inventory['units'] = $cards->pluck('unit_id', 'id');
+        $inventory['releases'] = $cards->pluck('release_id', 'id');
+        $inventory['current_release'] = $order->execution_release_id;
         $inventory['reservations'] = [];
         $inventory['reserved'] = [];
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
@@ -68,9 +94,11 @@ class StepMaterials
             }
             foreach ($progress as $item) {
                 $remaining = max(0, $this->units($item['required'] - $item['installed']));
-                $key = $this->key($item['id'], $item['revision']);
-                $inventory['reservations'][$card->id][$key] = $remaining;
-                $inventory['reserved'][$key] = ($inventory['reserved'][$key] ?? 0) + $remaining;
+                $direct = $this->key($item['id'], $item['revision']);
+                $pool = $this->pool($item['id'], $item['revision'], $card->release_id, $number);
+                $substitute = min($remaining, $this->free($inventory, $pool, null));
+                $this->reserve($inventory, $card->id, $pool, $substitute);
+                $this->reserve($inventory, $card->id, $direct, $remaining - $substitute);
             }
         }
 
@@ -83,8 +111,9 @@ class StepMaterials
         $unitId = $cardId === null ? null : $inventory['units']->get($cardId);
         foreach ($this->progress($plan, $number, $unitId, $inventory) as $item) {
             $key = $this->key($item['id'], $item['revision']);
-            $alreadyReserved = $inventory['reservations'][$cardId][$key] ?? 0;
-            $free = max(0, ($inventory['available'][$key] ?? 0) - ($inventory['reserved'][$key] ?? 0) + $alreadyReserved);
+            $release = $inventory['releases']->get($cardId) ?? $inventory['current_release'];
+            $pool = $this->pool($item['id'], $item['revision'], $release, $number);
+            $free = $this->free($inventory, $key, $cardId) + $this->free($inventory, $pool, $cardId);
             $short = $this->units($item['required'] - $item['installed']) - $free;
             if ($short > 0) {
                 $missing[] = ['code' => $item['code'], 'revision' => $item['revision'], 'short' => $short / 1000];
@@ -102,6 +131,31 @@ class StepMaterials
         return max(0, ($inventory['available'][$key] ?? 0) - ($inventory['reserved'][$key] ?? 0)) / 1000;
     }
 
+    public function unreservedSubstitute(WorkOrder $order, object $transfer, float $lotBalance, ?array $inventory): float
+    {
+        $inventory ??= $this->forOrder($order);
+        $approval = $inventory['approvals']->get($transfer->substitute_approval_id);
+        if (! $approval) {
+            return 0;
+        }
+        $pool = $this->pool($approval->primary_material_id, $approval->primary_revision, $transfer->release_id, $approval->step_no);
+        if (! $this->substitutes->active($approval) || empty($inventory['reserved'][$pool])) {
+            return $lotBalance;
+        }
+        $primaryFree = $this->free($inventory, $pool, null) / 1000;
+
+        return $this->floorUnits($primaryFree * (float) $approval->actual_quantity / (float) $approval->primary_quantity) / 1000;
+    }
+
+    public function assertDraw(array $item, object $card, array $inventory, ?object $approval, float $equivalent): void
+    {
+        $pool = $approval
+            ? $this->pool($item['id'], $item['revision'], $card->release_id, $item['step'])
+            : $this->key($item['id'], $item['revision']);
+        Execution::require($this->units($equivalent) <= $this->free($inventory, $pool, $card->id),
+            '这批余量已占用于其他在制件，请核对本台使用的发料或替代记录。');
+    }
+
     public function progress(array $plan, int $number, ?int $unitId, array $inventory): array
     {
         $bom = Execution::directBom($plan);
@@ -109,11 +163,24 @@ class StepMaterials
         $occurrences = array_count_values(array_column($bom, 'id'));
         $items = [];
         foreach (collect($bom)->where('step', $number) as $item) {
-            $matches = $installed->where('material_id', $item['id'])->filter(fn ($part) => (int) $part->step_number === $number
-                || ($part->step_number === null && $occurrences[$item['id']] === 1));
+            $matches = $installed->filter(function ($part) use ($inventory, $item, $number, $occurrences) {
+                $approval = $inventory['approvals']->get($part->substitute_approval_id);
+                if ($approval) {
+                    return (int) $approval->primary_material_id === (int) $item['id'] && $approval->primary_revision === $item['revision']
+                        && (int) $approval->step_no === $number;
+                }
+
+                return (int) $part->material_id === (int) $item['id']
+                    && ((int) $part->step_number === $number || ($part->step_number === null && $occurrences[$item['id']] === 1));
+            });
             $valid = $matches->filter(fn ($part) => $this->matches($part, $item, $inventory));
+            $quantity = $valid->sum(function ($part) use ($inventory) {
+                $approval = $inventory['approvals']->get($part->substitute_approval_id);
+
+                return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
+            });
             $items[] = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 3),
-                'installed' => round((float) $valid->sum('quantity'), 3), 'invalid' => $matches->count() - $valid->count()];
+                'installed' => round($quantity, 3), 'invalid' => $matches->count() - $valid->count()];
         }
 
         return $items;
@@ -123,6 +190,11 @@ class StepMaterials
     {
         if ($part->material_lot_id) {
             $info = $inventory['lotInfo']->get($part->material_lot_id);
+            $approval = $inventory['approvals']->get($part->substitute_approval_id);
+            if ($approval) {
+                return $info && $info['qualified'] && $part->actual_revision === $approval->actual_revision
+                    && $info['key'] === $this->key($approval->actual_material_id, $approval->actual_revision);
+            }
 
             return $info && $info['qualified'] && $info['key'] === $this->key($item['id'], $item['revision']);
         }
@@ -139,6 +211,28 @@ class StepMaterials
     private function key(int $materialId, ?string $revision): string
     {
         return json_encode([$materialId, $revision], JSON_THROW_ON_ERROR);
+    }
+
+    private function pool(int $materialId, ?string $revision, int $release, int $step): string
+    {
+        return Execution::json([$materialId, $revision, $release, $step]);
+    }
+
+    private function free(array $inventory, string $key, ?int $cardId): int
+    {
+        return max(0, ($inventory['available'][$key] ?? 0) - ($inventory['reserved'][$key] ?? 0)
+            + ($inventory['reservations'][$cardId][$key] ?? 0));
+    }
+
+    private function reserve(array &$inventory, int $cardId, string $key, int $quantity): void
+    {
+        $inventory['reservations'][$cardId][$key] = ($inventory['reservations'][$cardId][$key] ?? 0) + $quantity;
+        $inventory['reserved'][$key] = ($inventory['reserved'][$key] ?? 0) + $quantity;
+    }
+
+    private function floorUnits(float $quantity): int
+    {
+        return (int) floor($quantity * 1000 + 0.0000001);
     }
 
     private function units(float $quantity): int

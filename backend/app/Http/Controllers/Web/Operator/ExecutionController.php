@@ -21,6 +21,7 @@ use App\Services\Execution\ReleaseService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\OperatorWorkspace;
@@ -123,6 +124,10 @@ class ExecutionController extends Controller
                 'units' => DB::table('execution_cards as c')->join('serial_units as u', 'c.serial_unit_id', '=', 'u.id')->where('c.work_order_id', $order->id)
                     ->orderBy('c.ordinal')->get(['u.id', 'c.ordinal', 'u.psn', 'u.serial_no', 'u.status', 'c.fqc_at']),
                 'transfers' => $area === 'materials' ? $this->transfers($order, $perms->contains(InspectionPermissions::RECEIVE)) : [],
+                'substitutes' => $area === 'materials' ? app(SubstituteApprovals::class)->list($order, $order->execution_release_id,
+                    $perms->intersect([Execution::ENGINEER, Execution::QUALITY])->isNotEmpty()) : [],
+                'substitute_dispatch_options' => $area === 'materials' && $perms->contains(InspectionPermissions::RECEIVE)
+                    ? app(SubstituteApprovals::class)->dispatchOptions($order) : [],
                 'extra' => DB::table('execution_extra_requests')->where('work_order_id', $order->id)->orderByDesc('id')->get()];
         }
         $manage = $area === 'setup' && $perms->intersect([Execution::ENGINEER, Execution::QUALITY, Execution::SUPERVISE])->isNotEmpty();
@@ -246,7 +251,7 @@ class ExecutionController extends Controller
         $rows = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
             ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
             ->where('t.work_order_id', $order->id)->latest('t.id')
-            ->get(['t.id', 't.material_lot_id', 't.issued_by', 't.reference', 'l.lot_number', 'l.status as lot_state', 'd.status as document_state',
+            ->get(['t.id', 't.release_id', 't.substitute_approval_id', 't.actual_revision', 't.material_lot_id', 't.issued_by', 't.reference', 'l.lot_number', 'l.status as lot_state', 'd.status as document_state',
                 't.quantity', 't.received_qty', 't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 't.signed_at']);
         $adjustments = DB::table('execution_transfer_adjustments as a')->join('users as u', 'u.id', '=', 'a.recorded_by')
             ->whereIn('transfer_id', $rows->pluck('id'))->orderBy('a.id')->get(['a.transfer_id', 'a.kind', 'a.quantity', 'a.reference', 'a.reason', 'a.created_at', 'u.name as person'])

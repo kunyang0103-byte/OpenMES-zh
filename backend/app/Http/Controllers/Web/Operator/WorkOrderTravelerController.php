@@ -17,6 +17,7 @@ use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
+use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
@@ -188,6 +189,8 @@ class WorkOrderTravelerController extends Controller
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
             'testReports' => $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
+            'substitutes' => $card && $current && Execution::can($actor, Execution::OPERATE)
+                ? app(SubstituteApprovals::class)->list($order, $card->release_id)->where('step_no', $current['number'])->values() : [],
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
             'stationAssignments' => $stationAssignments, 'stationOptions' => $stations, 'stationReturn' => $stationReturn,
             'productionTime' => $card && $current

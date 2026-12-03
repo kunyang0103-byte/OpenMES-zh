@@ -552,6 +552,8 @@ class SerialTraceService
                     ->where('material_id', $componentUnit->material_id)->lockForUpdate()->firstOrFail();
             }
             if ($controlled) {
+                \App\Services\Execution\Execution::require(! $componentUnit || $componentUnit->tenant_id === $unit->tenant_id,
+                    '部件不属于当前工单租户。');
                 $card = \App\Services\Execution\Execution::card($unit);
                 $plan = \App\Services\Execution\Execution::plan($card->release_id);
                 $current = \App\Services\Execution\Execution::nextStep($card, $plan);
@@ -561,8 +563,10 @@ class SerialTraceService
                 $singleStep = collect(\App\Services\Execution\Execution::directBom($plan))->where('id', $lot?->material_id ?? $componentUnit?->material_id)->count() === 1;
                 $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
                     ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
-                \App\Services\Execution\Execution::require(! $existing || (float)$existing->quantity === (float)($context['quantity'] ?? 1), '同一部件重复扫码时数量不一致。');
-                app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
+                $approvalId = isset($context['substitute_approval_id']) ? (int) $context['substitute_approval_id'] : null;
+                \App\Services\Execution\Execution::require(! $existing || ((float) $existing->quantity === (float) ($context['quantity'] ?? 1)
+                    && $existing->substitute_approval_id === $approvalId), '同一部件重复扫码时数量或替代批准不一致。');
+                $actualRevision = app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
                 if ($existing) {
                     return $existing;
                 }
@@ -599,6 +603,8 @@ class SerialTraceService
                 'component_serial_unit_id' => $componentUnit?->id,
                 'material_lot_id' => $lot?->id,
                 'material_id' => $context['material_id'] ?? $lot?->material_id ?? $componentUnit?->material_id,
+                'actual_revision' => $actualRevision ?? null,
+                'substitute_approval_id' => $approvalId ?? null,
                 'quantity' => $context['quantity'] ?? 1,
                 'batch_step_id' => $context['batch_step_id'] ?? null,
                 'workstation_id' => $context['workstation_id'] ?? null,
@@ -612,6 +618,8 @@ class SerialTraceService
                     'event' => 'component_bound',
                     'identifier' => $identifier,
                     'material' => $component->material?->code,
+                    'material_revision' => $component->actual_revision,
+                    'substitute_approval_id' => $component->substitute_approval_id,
                     'kind' => $componentUnit ? 'serial_unit' : ($lot ? 'material_lot' : 'identifier'),
                 ]),
             ]);

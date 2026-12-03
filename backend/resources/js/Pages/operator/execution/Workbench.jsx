@@ -11,6 +11,7 @@ import Manifest from './Manifest';
 import FinishedStock from './FinishedStock';
 import MaterialSign from './MaterialSign';
 import { CreateWorkOrderPlan, ManageWorkOrderPlan } from './WorkOrderPlanning';
+import SubstituteApprovals from './SubstituteApprovals';
 const sectionNames = {
     production: '逐台作业',
     materials: '领退料',
@@ -79,6 +80,7 @@ export default function Workbench() {
             .filter((row) => !row[side] && row[other] !== roleId && row.requested_by !== roleId)
             .map((row) => option(row.id, row.quantity + ' · ' + row.reason));
     const engineeringExtra = extraChoices('engineering_by', 'quality_by');
+    const substitutes = order?.substitute_dispatch_options ?? [];
     const qualityExtra = extraChoices('quality_by', 'engineering_by');
     const pendingTransfers = (order?.transfers ?? []).filter(
         (row) => row.document_state === 'posted' && !row.signed_at && row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state),
@@ -265,15 +267,21 @@ export default function Workbench() {
                         {order &&
                             warehouse &&
                             !['DONE', 'CANCELLED'].includes(order.status) &&
-                            order.available_materials?.items.some((item) => item.available > 0) &&
+                            (substitutes.length > 0 || order.available_materials?.items.some((item) => item.available > 0)) &&
                             actions(
                                 '仓库扫码发料',
                                 'dispatch-material',
                                 { ...selectedOrder, reference: page.operations.issue },
-                                [lot, amount],
+                                [lot, amount, ...(substitutes.length ? [{
+                                    ...choice('substitute_selection', '替代批准（使用替代料时选择）', substitutes),
+                                    optional: true,
+                                }] : [])],
                             )}
                         {order && operator && pendingTransfers.length > 0 && (
                             <MaterialSign pending={pendingTransfers} orderId={order.id} />
+                        )}
+                        {order && (engineer || quality) && (
+                            <SubstituteApprovals order={order} engineer={engineer} quality={quality} person={roleId} today={page.today} />
                         )}
                         {order && operator && !pendingTransfers.length && (
                             <p className="text-sm text-om-muted">
@@ -350,6 +358,7 @@ export default function Workbench() {
                                         <p>
                                             {t.reference} · {t.lot_number} · 仓发 {Number(t.quantity)} ·{' '}
                                             {t.signed_at ? `初收 ${t.initial_received_qty} / 实收合计 ${t.total_received_qty}` : '待签收'}
+                                            {t.substitute_approval_id && ' · 实际版本 ' + (t.actual_revision ?? '无版号') + ' · 替代批准 #' + t.substitute_approval_id}
                                             {t.document_state !== 'posted' && ' · 凭据未过账'}
                                         </p>
                                         {t.signed_at && <p>退 {Number(t.returned_qty)} · 核销 {Number(t.written_off_qty)} · 待核 {t.pending_qty} · 净签收 {t.net_qty}</p>}

@@ -58,6 +58,7 @@ export default function MaterialSign({ pending, orderId }) {
                         {matches.map((row) => (
                             <option value={row.id} key={row.id}>
                                 {row.reference} · {Number(row.quantity)}
+                                {row.substitute_approval_id && ' · 替代批准 #' + row.substitute_approval_id}
                             </option>
                         ))}
                     </select>
@@ -65,7 +66,10 @@ export default function MaterialSign({ pending, orderId }) {
             )}
             {matched && (
                 <>
-                    <p>{matched.reference} · 仓发 {Number(matched.quantity)}</p>
+                    <p>
+                        {matched.reference} · 仓发 {Number(matched.quantity)}
+                        {matched.substitute_approval_id && ' · 实际版本 ' + (matched.actual_revision ?? '无版号') + ' · 替代批准 #' + matched.substitute_approval_id}
+                    </p>
                     <label>
                         实点签收数量
                         <input
