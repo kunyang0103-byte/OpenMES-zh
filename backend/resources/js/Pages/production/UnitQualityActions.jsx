@@ -129,7 +129,7 @@ export default function UnitQualityActions() {
             {open?.status === 'open' && canRepair && form('签收返工单', 'claim', target.stations ? [choice(
                 'station_id', '实际返工工位', repairChoices.map((id) => option(id, stationOptions[id]?.name || id)),
                 repairChoices.length === 1 ? repairChoices[0] : '',
-            )] : [])}
+            ), field('scanned_unit', '扫描本台整机条码')] : [])}
             {canRepair && isOwner && missing.length === 0 && form('登记返工完成', 'repair', [reason])}
             {canRepair && isOwner && missing.length > 0 && (
                 <div className="tr-panel space-y-2">

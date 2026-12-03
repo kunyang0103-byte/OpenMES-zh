@@ -165,7 +165,7 @@ class UnitQualityService
         Execution::event($unit, $actor, 'serial_rework_open', ['target' => $target, 'retest' => $retest, 'reason' => $reason], $station);
     }
 
-    public function repair(SerialUnit $unit, string $phase, string $notes, User $actor, ?int $station = null): void
+    public function repair(SerialUnit $unit, string $phase, string $notes, User $actor, ?int $station = null, ?string $scannedUnit = null): void
     {
         Execution::authorize($actor, Execution::OPERATE);
         $card = Execution::card($unit);
@@ -177,7 +177,11 @@ class UnitQualityService
         $production = app(UnitProductionService::class);
         if ($phase === 'claim') {
             Execution::require($rw->status === 'open', '该返工单已签收。');
-            Execution::require(! isset($target['stations']) || $station !== null, '请选择返工的实际工位。');
+            if (isset($target['stations'])) {
+                Execution::require($station !== null, '请选择返工的实际工位。');
+                $scanned = app(\App\Support\UnitSerialisation::class)->normalize($scannedUnit);
+                Execution::require(filled($scanned) && in_array($scanned, [$unit->psn, $unit->serial_no], true), '请扫描本台整机条码再签收返工。');
+            }
             $station ??= $target['station'];
             $assignments->qualify($unit->workOrder, $target, $station, $actor);
             $assignments->claim($unit, $card, $target, $station, $actor);

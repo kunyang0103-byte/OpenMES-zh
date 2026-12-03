@@ -135,6 +135,22 @@ class ExecutionStationAssignmentsTest extends TestCase
         $this->assertDatabaseCount('execution_route_tasks', 2);
     }
 
+    public function test_rework_sign_in_requires_this_unit_to_be_scanned_at_the_selected_bench(): void
+    {
+        $actor = $this->fixture['users']['operator'];
+        $this->permit($actor, $this->right);
+        $unit = $this->unit('repair', ['test' => true]);
+        app(UnitQualityService::class)->openRework($unit, 1, 1, '重新装配并复测', $this->fixture['users']['quality']);
+        $data = ['serial' => $unit->psn, 'station_id' => $this->right->id];
+        $this->actingAs($actor, 'web')->postJson('/operator/execution/claim', [...$data, 'scanned_unit' => 'OTHER'])
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertDatabaseCount('execution_station_claims', 0);
+        $this->actingAs($actor, 'web')->post('/operator/execution/claim', [...$data, 'scanned_unit' => $unit->psn])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($unit)->id, 'cycle' => 2,
+            'workstation_id' => $this->right->id]);
+    }
+
     private function permit(User $user, Workstation $station): void
     {
         DB::table('execution_qualifications')->insert(['user_id' => $user->id, 'workstation_id' => $station->id,

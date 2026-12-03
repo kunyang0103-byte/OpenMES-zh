@@ -142,8 +142,11 @@ class UnitProductionService
             $mapped = isset($step['stations']);
             Execution::require($mapped || $step['timed'] || class_exists(ProductionTimeService::class), '该工序只需扫码完工。');
             $assignments = app(StationAssignments::class);
-            Execution::require(! $mapped || $mode === 'scan' || $assignments->actual($card, $step) === $station, '请扫描本台整机条码登记工位开工。');
-            $this->assertMaterialReady($unit, $plan, $step);
+            $actual = $mapped ? $assignments->actual($card, $step) : null;
+            Execution::require(! $mapped || $mode === 'scan' || $actual === $station, '请扫描本台整机条码登记工位开工。');
+            if ($actual === null) {
+                $this->assertMaterialReady($unit, $plan, $step);
+            }
             $assignments->claim($unit, $card, $step, $station, $actor);
             $pass = $this->passRecord($card, $number, $actor);
             if (class_exists(ProductionTimeService::class)) {
@@ -220,8 +223,8 @@ class UnitProductionService
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
         Execution::event($unit, $actor, 'unit_step_completed', ['step' => $number, 'cycle' => $card->cycle, 'checks' => $checks], $station, $batchStep);
         if (! Execution::nextStep($card, $plan)) {
-            DB::table('execution_cards')->where('id', $card->id)->update(['completed_at' => now(), 'updated_at' => now()]);
-            $unit->update(['produced_at' => now()]);
+            DB::table('execution_cards')->where('id', $card->id)->update(['completed_at' => $finishedAt, 'updated_at' => $finishedAt]);
+            $unit->update(['produced_at' => $finishedAt]);
         }
         $this->refreshProgress($unit->workOrder, $unit->batch);
     }

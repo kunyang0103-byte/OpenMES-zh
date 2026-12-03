@@ -75,7 +75,8 @@ class ExecutionActionController extends Controller
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'station_id' => 'sometimes|integer|min:1', 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
-            'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1'], 'repair' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'reason' => $reason],
+            'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'scanned_unit' => 'sometimes|string|max:100'],
+            'repair' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'reason' => $reason],
             'supplement' => [...$unit, 'station_id' => $id, 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
             'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
@@ -177,7 +178,8 @@ class ExecutionActionController extends Controller
                         break;
                     case 'rework': $quality->openRework($unit, (int) $d['number'], (int) $d['test_step'], $d['reason'], $actor);
                         break;
-                    case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor, $request->integer('station_id') ?: null);
+                    case 'claim': case 'repair': $quality->repair($unit, $action, $d['reason'] ?? '', $actor,
+                        $request->integer('station_id') ?: null, $d['scanned_unit'] ?? null);
                         break;
                     case 'supplement':
                         Execution::authorize($actor, Execution::QUALITY);

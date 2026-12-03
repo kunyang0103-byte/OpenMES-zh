@@ -66,6 +66,7 @@ class StationAssignments
         if (isset($step['stations'])) {
             Execution::require($order->tenant_id === $actor->tenant_id
                 && $this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
+            Execution::order($order->id, $actor, false);
         }
         Execution::qualify($actor, $station, $critical ?? $step['critical']);
     }
