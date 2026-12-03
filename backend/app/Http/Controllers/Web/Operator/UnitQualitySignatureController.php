@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Operator;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Services\Execution\Execution;
+use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\UnitQualityService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -39,6 +40,7 @@ class UnitQualitySignatureController
         $rules = match ($action) {
             'fqc' => ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict', 'station_id' => 'sometimes|integer|min:1'],
             'clear-hold' => ['hold_id' => 'required|integer|min:1', 'reason' => 'required|string|max:1500'],
+            QualityDispositionService::ACTION => ['number' => 'required|integer|min:1', 'report_id' => 'required|integer|min:1', 'reason' => 'required|string|max:1500'],
             default => abort(404),
         };
         $data = Validator::make($request->isJson() ? $request->json()->all() : $request->request->all(), [
@@ -51,7 +53,11 @@ class UnitQualitySignatureController
             abort_unless($actor->isUserAccount() && $actor->hasAnyRole(['Operator', 'Supervisor', 'Admin']), 403);
             $unit = Execution::unit($data['serial'], $actor);
 
-            return [$unit, app(UnitQualityService::class)->finishSignature($request, $action, $unit, $data, $actor, $prepare)];
+            $result = $action === QualityDispositionService::ACTION
+                ? app(QualityDispositionService::class)->finishSignature($request, $unit, $data, $actor, $prepare)
+                : app(UnitQualityService::class)->finishSignature($request, $action, $unit, $data, $actor, $prepare);
+
+            return [$unit, $result];
         });
     }
 }
