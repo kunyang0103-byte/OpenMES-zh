@@ -310,6 +310,9 @@ class UnitQualityService
         }
         if ($verdict !== 'pass') {
             $this->hold($card, $step['number'], false, 'test', '测试未通过：'.$entry->parameters['run_id'], $actor);
+            if (! empty($step['quality_disposition']) && isset($report['id']) && ! ($report['reviewed'] ?? false)) {
+                QualityDispositionService::linkFailure($card, $step, (int) $report['id']);
+            }
             if ($rw && (empty($rw->disposition_mode) || ! $this->closeConfiguredRetest($card, $step['number']))) {
                 $this->invalidateRework($unit, $card, $plan, $rw->target_step, $actor);
                 DB::table('execution_reworks')->where('id', $rw->id)->update(['status' => 'open', 'claimed_by' => null, 'claimed_at' => null, 'repaired_at' => null, 'updated_at' => now()]);
