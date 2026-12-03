@@ -61,9 +61,7 @@ class UnitQualityService
             DB::table('execution_holds')->insert([...$key, 'reason' => $reason, 'raised_by' => $actor->id, 'created_at' => now()]);
         }
         $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when(! $batchScope, fn ($q) => $q->where('id', $card->id));
-        if (class_exists(ProductionTimeService::class)) {
-            app(ProductionTimeService::class)->interruptCards(clone $cards, $actor);
-        }
+        app(ProductionTimeService::class)->interruptCards(clone $cards, $actor);
         (clone $cards)->update(['fqc_at' => null, 'fqc_by' => null, 'fqc_results' => null, 'updated_at' => now()]);
         SerialUnit::whereIn('id', (clone $cards)->select('serial_unit_id'))->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)
             ->update(['status' => SerialUnit::STATUS_BLOCKED]);
@@ -154,9 +152,7 @@ class UnitQualityService
         $assignments = app(StationAssignments::class);
         $station = $assignments->actual($card, $repairStep);
         $assignments->interrupt($card);
-        if (class_exists(ProductionTimeService::class)) {
-            app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
-        }
+        app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
         DB::table('execution_reworks')->insert(['card_id' => $card->id, 'target_step' => $target, 'test_step' => $retest, 'reason' => $reason, 'status' => 'open',
             'opened_by' => $actor->id, 'created_at' => now(), 'updated_at' => now()]);
         DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', '>=', $target)->whereNull('invalidated_at')->update(['invalidated_at' => now()]);
@@ -256,9 +252,7 @@ class UnitQualityService
             $this->hold($card, $step['number'], false, 'test', '测试未通过：'.$entry->parameters['run_id'], $actor);
             if ($rw) {
                 $assignments->interrupt($card);
-                if (class_exists(ProductionTimeService::class)) {
-                    app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
-                }
+                app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
                 DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', '>=', $rw->target_step)
                     ->whereNull('invalidated_at')->update(['invalidated_at' => now()]);
                 DB::table('execution_cards')->where('id', $card->id)->increment('cycle');

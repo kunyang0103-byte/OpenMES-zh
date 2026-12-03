@@ -181,9 +181,7 @@ class StationAssignments
             && ((int) $a->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE)), '仅原认领人或具备权限的主管可在实际工位退回。');
         $blocker = $this->returnBlocker($unit, $card, $step, $a);
         Execution::require($blocker === null, $blocker ?? '');
-        if (class_exists(TestReportService::class)) {
-            app(TestReportService::class)->cancelUnused($unit, $card, $step, $actor);
-        }
+        app(TestReportService::class)->cancelUnused($unit, $card, $step, $actor);
         DB::table('execution_station_claims')->where('id', $a->id)->delete();
         Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $card->cycle,
             'claimed_by' => $a->claimed_by, 'reason' => trim($reason)], $station);
