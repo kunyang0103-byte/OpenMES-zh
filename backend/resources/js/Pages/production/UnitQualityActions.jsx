@@ -1,5 +1,6 @@
 import { usePage } from '@inertiajs/react';
 import Action, { choice, field, option, reason } from '../operator/execution/ActionForm';
+import PreassemblyRework from './PreassemblyRework';
 
 export default function UnitQualityActions() {
     const {
@@ -9,6 +10,7 @@ export default function UnitQualityActions() {
         reworks,
         holds,
         components,
+        preassemblyBindings = [],
         stationPermits,
         stock,
         passes,
@@ -46,6 +48,7 @@ export default function UnitQualityActions() {
     );
     const inspected = steps.filter((s) => permits(s, true) && (!current || s.number <= current.number));
     const missing = progress.materials.filter((part) => part.required !== part.installed);
+    const pendingPreassembly = preassemblyBindings.some((row) => row.rework_id === open?.id && row.detached_at && !row.recovery?.decision);
     const singlePiece = missing.length > 0 && missing.every((part) => part.required - part.installed === 1);
     const fitted = components.filter(
         (c) =>
@@ -131,7 +134,8 @@ export default function UnitQualityActions() {
                 'station_id', '实际返工工位', repairChoices.map((id) => option(id, stationOptions[id]?.name || id)),
                 repairChoices.length === 1 ? repairChoices[0] : '',
             ), field('scanned_unit', '扫描本台整机条码')] : [])}
-            {canRepair && isOwner && missing.length === 0 && form('登记返工完成', 'repair', [reason])}
+            <PreassemblyRework canDetach={canRepair && isOwner} step={target} rework={open} />
+            {canRepair && isOwner && missing.length === 0 && !pendingPreassembly && form('登记返工完成', 'repair', [reason])}
             {canRepair && isOwner && missing.length > 0 && (
                 <div className="tr-panel space-y-2">
                     <p className="font-semibold">先补齐换件</p>

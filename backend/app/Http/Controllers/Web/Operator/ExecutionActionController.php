@@ -305,7 +305,7 @@ class ExecutionActionController extends Controller
                     case 'shipment': $createdShipment = app(SalesDispatchService::class)->create($d['shipment_no'], $d['sales_order'], $d['rows'], $actor);
                         break;
                 }
-            });
+            }, $action === 'finish' ? 3 : 1);
         } catch (\Throwable $error) {
             if ($filePath && Storage::disk('local')->exists($filePath)) {
                 Storage::disk('local')->delete($filePath);

@@ -88,6 +88,20 @@ class PreassemblyController extends Controller
         return back()->with('success', '已登记预装库存调配。');
     }
 
+    public function detach(Request $request, int $binding): RedirectResponse
+    {
+        $data = $request->validate(['serial' => 'required|string|max:100', 'code' => 'required|string|max:32',
+            'station' => 'required|integer|min:1', 'reason' => 'required|string|max:1000']);
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::OPERATE);
+        DB::transaction(function () use ($actor, $binding, $data) {
+            $unit = Execution::unit($data['serial'], $actor);
+            $this->inventory->detach($unit, $binding, $data['code'], $data['station'], $data['reason'], $actor);
+        }, 3);
+
+        return back()->with('success', '已登记拆下预装件，待质量判定。');
+    }
+
     public function label(Request $request, string $code): \Illuminate\Http\Response
     {
         abort_unless(self::canView($request), 403);
@@ -120,7 +134,7 @@ class PreassemblyController extends Controller
         $summary = $this->summary($batch);
         $summary['parts'] = DB::table(Inventory::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->leftJoin(Inventory::BINDINGS.' as d', 'd.preassembly_part_id', '=', 'p.id')
-            ->where('p.preassembly_batch_id', $batch->id)->orderBy('p.id')->paginate(50, ['p.code', 'u.psn', 'u.serial_no', 'p.recorded_at', 'd.bound_at'], 'parts_page')
+            ->where('p.preassembly_batch_id', $batch->id)->orderBy('p.id')->paginate(50, ['p.code', 'u.psn', 'u.serial_no', 'p.recorded_at', 'd.bound_at', 'd.detached_at'], 'parts_page')
             ->withQueryString();
         $summary['reservations'] = $this->inventory->reservations($batch->id)->join('execution_releases as r', 'r.id', '=', Inventory::RESERVATIONS.'.release_id')
             ->join('work_orders as o', 'o.id', '=', 'r.work_order_id')->whereIn('o.id', $this->visibleOrders($request)->select('id'))
@@ -171,7 +185,8 @@ class PreassemblyController extends Controller
         $piece = DB::table(Inventory::PARTS.' as p')->join(Inventory::BATCHES.' as b', 'b.id', '=', 'p.preassembly_batch_id')
             ->leftJoin(Inventory::BINDINGS.' as d', 'd.preassembly_part_id', '=', 'p.id')
             ->where('p.code', Str::upper($code))->where('b.tenant_key', $request->user()->tenant_id ?? 0)
-            ->first(['p.code', 'b.code as batch_code', 'b.id as batch_id', 'p.source_card_id', 'd.card_id', 'd.bound_at', 'd.step_no', 'd.feeder_key']);
+            ->first(['p.code', 'b.code as batch_code', 'b.id as batch_id', 'p.source_card_id', 'd.id as binding_id', 'd.card_id',
+                'd.bound_at', 'd.step_no', 'd.feeder_key', 'd.detached_at', 'd.detach_reason']);
         if (! $piece) {
             return null;
         }
@@ -180,10 +195,11 @@ class PreassemblyController extends Controller
         if (! $source && ! $destination) {
             return null;
         }
+        $decision = $piece->detached_at ? DB::table('execution_component_recoveries')->where('preassembly_binding_id', $piece->binding_id)->value('decision') : null;
 
         return ['code' => $piece->code, 'batch' => $piece->batch_code, 'batch_id' => $source ? $piece->batch_id : null,
             'source' => $source, 'destination' => $destination, 'bound' => (bool) $piece->card_id, 'bound_at' => $piece->bound_at,
-            'step' => $piece->step_no, 'feeder' => $piece->feeder_key];
+            'step' => $piece->step_no, 'feeder' => $piece->feeder_key, 'detached_at' => $piece->detached_at, 'decision' => $decision];
     }
 
     private function traceCard(int $card, Request $request): ?array

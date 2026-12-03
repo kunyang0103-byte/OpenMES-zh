@@ -191,6 +191,8 @@ class UnitQualityService
             Execution::require($rw->status === 'claimed' && $rw->claimed_by === $actor->id && trim($notes) !== '', '请由签收人登记实际返工和换件情况。');
             $station = $assignments->at($unit, $card, $target, $actor, $station);
             $production->station($unit, $target['number'], $station, $actor, true);
+            $preassembly = app(PreassemblyInventory::class);
+            $preassembly->assertNoPendingReplacement($preassembly->unitBindings($card->id)->where('step_no', $target['number']));
             foreach ($production->materialProgress($unit, $plan, $target['number']) as $material) {
                 Execution::require($material['required'] === $material['installed'], '请先完成换件并核对在装数量：'.$material['code']);
             }

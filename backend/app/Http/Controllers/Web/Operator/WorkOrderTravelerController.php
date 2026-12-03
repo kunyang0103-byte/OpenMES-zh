@@ -181,6 +181,7 @@ class WorkOrderTravelerController extends Controller
             'shell' => $shell, 'base' => $base, 'line' => $order->line?->only('id', 'name', 'code'),
             'preassemblyUrl' => $hasPreassembly ? route('preassembly.index', ['work_order' => $order->id], false) : null,
             'preassemblyBranch' => $isPreassemblyBranch,
+            'preassemblyBindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
             'order' => [...$order->only('id', 'order_no', 'planned_qty', 'produced_qty', 'status', 'customer_order_no'), 'product' => $order->productType?->name,
                 'rehearsal' => (bool) ($order->extra_data['rehearsal'] ?? false), 'title' => $plan['route_title'] ?? ($order->process_snapshot['template_name'] ?? '工艺流转卡'),
                 'released_by' => $release->released_by ? User::whereKey($release->released_by)->value('name') : null,

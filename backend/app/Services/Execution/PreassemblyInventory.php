@@ -7,6 +7,8 @@ use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Quality\ComponentRecoveryService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
@@ -253,6 +255,46 @@ class PreassemblyInventory
         Execution::require($batch->status === 'released' && (! $feeder['requires_quality'] || $batch->inspected_by), '预装批次尚未合格放行。');
     }
 
+    public function detach(SerialUnit $unit, int $bindingId, string $code, int $station, string $reason, User $actor): void
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+        $card = Execution::card($unit);
+        $row = DB::table(self::BINDINGS.' as b')->join(self::PARTS.' as p', 'p.id', '=', 'b.preassembly_part_id')
+            ->where('b.id', $bindingId)->where('b.card_id', $card->id)->firstOrFail(['b.*', 'p.code']);
+        Execution::require(strtoupper(trim($code)) === $row->code, '扫描的实际预装件码与拆下记录不匹配。');
+        if ($row->detached_at) {
+            Execution::require((int) $row->detached_by === $actor->id && $row->detach_reason === $reason, '这件预装件已有拆下记录。');
+
+            return;
+        }
+        $rework = Execution::openRework($card);
+        Execution::require($rework && $rework->status === 'claimed' && (int) $rework->claimed_by === $actor->id
+            && (int) $rework->target_step === (int) $row->step_no, '请由签收返工单的人员在预装原并入工序拆件。');
+        app(UnitProductionService::class)->station($unit, $row->step_no, $station, $actor, true);
+        DB::table(self::BINDINGS)->where('id', $row->id)->update(['rework_id' => $rework->id,
+            'detached_by' => $actor->id, 'detached_at' => now(), 'detach_reason' => $reason]);
+        app(ComponentRecoveryService::class)->recordStockRemoval($row->id, $actor);
+        Execution::event($unit, $actor, 'stock_preassembly_removed', ['reference' => $row->code, 'step' => $row->step_no,
+            'feeder' => $row->feeder_key, 'ticket' => $rework->id, 'reason' => $reason], $station);
+    }
+
+    public function unitBindings(int $card): Collection
+    {
+        $bindings = DB::table(self::BINDINGS.' as b')->join(self::PARTS.' as p', 'p.id', '=', 'b.preassembly_part_id')
+            ->where('b.card_id', $card)->orderBy('b.id')->get(['b.*', 'p.code']);
+        $detached = $bindings->filter(fn ($row) => $row->detached_at)->pluck('id');
+        $decisions = $detached->isEmpty() ? collect() : DB::table('execution_component_recoveries')->whereIn('preassembly_binding_id', $detached)
+            ->get(['preassembly_binding_id', 'decision', 'decision_reason', 'decided_at'])->keyBy('preassembly_binding_id');
+
+        return $bindings->map(fn ($row) => (object) [...(array) $row, 'recovery' => $decisions->get($row->id)]);
+    }
+
+    public function assertNoPendingReplacement(Collection $bindings): void
+    {
+        Execution::require(! $bindings->contains(fn ($row) => $row->detached_at && ($row->recovery?->decision ?? null) !== 'rejected'),
+            '拆下的预装件须经质量本人签署判定后，才可扫码更换。');
+    }
+
     /** Called in the locked main-line completion transaction, after all other pass checks. */
     public function bind(SerialUnit $unit, object $card, array $step, array $scanned, User $actor): array
     {
@@ -273,18 +315,20 @@ class PreassemblyInventory
             ->where('b.tenant_key', $unit->tenant_id ?? 0)->whereIn('p.code', $all)->get(['p.*'])->keyBy('code');
         Execution::require($parts->count() === count($all), '存在未登记的通用预装码。');
         $batches = DB::table(self::BATCHES)->whereIn('id', $parts->pluck('preassembly_batch_id')->unique())->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $bindings = $this->unitBindings($card->id)->where('step_no', $step['number']);
+        $this->assertNoPendingReplacement($bindings);
         foreach ($codes as $key => $list) {
-            $prior = DB::table(self::BINDINGS.' as t')->join(self::PARTS.' as p', 'p.id', '=', 't.preassembly_part_id')
-                ->where('t.card_id', $card->id)->where('t.step_no', $step['number'])->where('t.feeder_key', $key)->pluck('p.code')->all();
-            Execution::require($prior === [] || (count($prior) === count($list) && ! array_diff($prior, $list)),
-                '返工复扫须核对原已绑定预装件，请处理实物差异后再放行。');
+            $prior = $bindings->where('feeder_key', $key)->whereNull('detached_at')->pluck('code')->all();
+            Execution::require(! array_diff($prior, $list), '仍在装的预装件须复扫原件码。需要换件时先扫码拆下。');
             foreach ($list as $code) {
                 $piece = $parts->get($code);
                 $batch = $batches->get($piece->preassembly_batch_id);
                 $this->assertCompatible($batch, $feeders->get($key));
-                $source = DB::table('execution_cards')->where('id', $piece->source_card_id)->lockForUpdate()->firstOrFail();
-                Execution::require($this->sourceIsGood($source, SerialUnit::findOrFail($source->serial_unit_id)), '预装件来源当前未完工或已冻结。');
-                if ($prior !== []) {
+                $sourceId = DB::table('execution_cards')->where('id', $piece->source_card_id)->value('serial_unit_id');
+                $sourceUnit = SerialUnit::lockForUpdate()->findOrFail($sourceId);
+                $source = Execution::card($sourceUnit);
+                Execution::require($this->sourceIsGood($source, $sourceUnit) && ! MaterialLotStopService::holds($sourceUnit), '预装件来源当前未完工或已冻结。');
+                if (in_array($code, $prior, true)) {
                     continue;
                 }
                 Execution::require(! DB::table(self::BINDINGS)->where('preassembly_part_id', $piece->id)->exists(), '预装件已绑定到设备。');
@@ -312,7 +356,7 @@ class PreassemblyInventory
         $unissued = (int) $order->execution_release_id === $release
             ? max(0, (int) $order->planned_qty - DB::table('execution_cards')->where('work_order_id', $order->id)->count()) : 0;
         $demand = $feeder['quantity'] * ($unissued + (clone $cards)->count())
-            - DB::table(self::BINDINGS)->where('step_no', $step)->where('feeder_key', $key)->whereIn('card_id', $cards)->count();
+            - DB::table(self::BINDINGS)->where('step_no', $step)->where('feeder_key', $key)->whereIn('card_id', $cards)->whereNull('detached_at')->count();
         if (in_array($order->status, [WorkOrder::STATUS_DONE, WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED], true)) {
             $demand = 0;
         }

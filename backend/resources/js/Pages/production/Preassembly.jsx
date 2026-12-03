@@ -137,7 +137,7 @@ function Batch({ batch, canReceive, canInspect, canPlan }) {
                 <ul className="space-y-2">
                     {batch.parts.data.map((part) => <li key={part.code} className="flex flex-wrap gap-3">
                         <Link className={link} href={`${root}?code=${encodeURIComponent(part.code)}`}>{part.code}</Link>
-                        <span>{part.serial_no || part.psn}</span><span>{part.bound_at ? '已并入' : '待并入'}</span>
+                        <span>{part.serial_no || part.psn}</span><span>{part.detached_at ? '已拆下' : part.bound_at ? '已并入' : '待并入'}</span>
                         <a className={link} href={`${root}/labels/${part.code}`} target="_blank" rel="noreferrer">打开条码</a>
                     </li>)}
                 </ul>
@@ -181,7 +181,8 @@ export default function Preassembly() {
                 <h2 className="font-semibold">{p.trace.code}</h2>
                 <p>批次 {p.trace.batch_id ? <Link className={link} href={`${root}?batch=${p.trace.batch_id}`}>{p.trace.batch}</Link> : p.trace.batch}</p>
                 {p.trace.source && <p>原料及支线作业记录 · <Link className={link} href={p.trace.source.url}>{p.trace.source.order_no} / {p.trace.source.serial_no || p.trace.source.psn}</Link></p>}
-                {p.trace.destination && <p>实际去向 · <Link className={link} href={p.trace.destination.url}>{p.trace.destination.order_no} / {p.trace.destination.serial_no || p.trace.destination.psn}</Link> · 工序 {p.trace.step} · {p.trace.bound_at}</p>}
+                {p.trace.destination && <p>{p.trace.detached_at ? '原并入设备' : '实际去向'} · <Link className={link} href={p.trace.destination.url}>{p.trace.destination.order_no} / {p.trace.destination.serial_no || p.trace.destination.psn}</Link> · 工序 {p.trace.step} · {p.trace.bound_at}</p>}
+                {p.trace.detached_at && <p>已拆下 · {p.trace.decision === 'rejected' ? '质量已判隔离' : '待质量判定'} · {p.trace.detached_at}</p>}
                 {!p.trace.destination && <p>{p.trace.bound ? '已并入 · 去向受工单权限限制' : '尚未并入主线'}</p>}
             </section> : <p>未找到可查阅的预装件码。</p>)}
             {p.batches && p.canCreate && <section className={card}>
