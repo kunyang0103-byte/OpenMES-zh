@@ -36,6 +36,7 @@ export default function Workbench() {
         people,
         lines,
         qualifications,
+        crafts = [],
         exceptions,
         shipments,
         errors,
@@ -70,6 +71,7 @@ export default function Workbench() {
             q.user_id !== page.auth.user.id &&
             q.valid_until >= page.today,
     );
+    const craftOptions = crafts.map((craft) => option(craft.id, craft.name));
     const alternatives = revisions
         .filter(
             (r) => r.product_id === order?.product_type_id && r.approved && r.released,
@@ -645,6 +647,10 @@ export default function Workbench() {
                                 station,
                                 field('expiry', '有效期至', { type: 'date' }),
                             ])}
+                        {allowed('execution.supervise') &&
+                            actions('新增作业工种', 'create-craft', {}, [field('name', '工种名称')], {
+                                collapsible: true,
+                            })}
                         {(engineer || quality) &&
                             pendingQualifications.length > 0 &&
                             actions('确认关键工位资质', 'certify', {}, [
@@ -660,10 +666,25 @@ export default function Workbench() {
                             <details className={panel}>
                                 <summary className="cursor-pointer font-semibold">查看已有岗位授权</summary>
                                 {qualifications.map((q) => (
-                                    <p key={q.id}>
-                                        {q.username} · {q.name} · {q.valid_until} ·{' '}
-                                        {q.approved_by ? '已核准' : '待核准'}
-                                    </p>
+                                    <div key={q.id} className="space-y-1 py-2">
+                                        <p>
+                                            {q.username} · {q.name} · {q.valid_until} ·{' '}
+                                            {q.approved_by ? '已核准' : '待核准'}
+                                        </p>
+                                        {!!q.crafts?.length && <p className="text-sm">{q.crafts.map((craft) => craft.name).join('、')}</p>}
+                                        {allowed('execution.supervise') && craftOptions.length > 0 &&
+                                            actions('编辑工种', 'qualification-crafts', { qualification_id: q.id }, [
+                                                field('craft_ids', '该人员在本工位可执行的工种', {
+                                                    type: 'checks',
+                                                    options: craftOptions,
+                                                    initial: (q.crafts ?? []).map((craft) => String(craft.id)),
+                                                }),
+                                            ], {
+                                                collapsible: true,
+                                                keySuffix: [q.id, ...(q.crafts ?? []).map((craft) => craft.id)].join('-'),
+                                                submit: '保存工种授权',
+                                            })}
+                                    </div>
                                 ))}
                             </details>
                         )}

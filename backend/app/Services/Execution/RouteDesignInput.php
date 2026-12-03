@@ -42,12 +42,13 @@ class RouteDesignInput
     private static function stepRules(string $path): array
     {
         return [
-            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions',
+            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions,craft_id',
             $path.'.id' => ['required', self::KEY],
             $path.'.name' => 'nullable|string|max:120',
             $path.'.number' => 'nullable|integer|min:1|max:9999',
             $path.'.station_id' => 'nullable|integer|min:1',
             $path.'.capability_id' => 'nullable|integer|min:1',
+            $path.'.craft_id' => 'nullable|integer|min:1',
             $path.'.depends_on' => 'nullable|array|max:60',
             $path.'.depends_on.*' => ['required', self::KEY],
             $path.'.responsible' => 'nullable|string|max:100',

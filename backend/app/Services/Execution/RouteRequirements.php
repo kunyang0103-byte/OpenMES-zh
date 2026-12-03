@@ -74,7 +74,7 @@ class RouteRequirements
             $actual = $assignments->actual($card, $step);
             Execution::require($actual !== null, '请先在合格工位扫描整机开工。');
             if (in_array((int) $task['station'], StationAssignments::stationIds($step), true)) {
-                $assignments->at($unit, $card, $step, $actor, $station, $critical);
+                $assignments->at($unit, $card, $step, $actor, $station, $critical, requireCraft: false);
             } else {
                 $assignments->qualify($unit->workOrder, ['station' => $task['station'], 'stations' => [$task['station']]], $station, $actor, $critical);
             }

@@ -79,6 +79,11 @@ class RouteCompiler
             'critical' => in_array($traveler['class'], ['key', 'special'], true),
             'ipqc_every' => (int) ($step['ipqc_every'] ?? 0), 'checks' => [], 'actions' => [],
         ];
+        if (isset($step['craft_id'])) {
+            $craft = StationCrafts::definition($actor, (int) $step['craft_id']);
+            $frozen['craft_id'] = (int) $craft->id;
+            $frozen['craft_name'] = $craft->name;
+        }
         $instructions = [];
         $single = ['material_bind', 'timed_operation', 'device_test', 'finish_step'];
         $used = [];
@@ -289,7 +294,7 @@ class RouteCompiler
         }
         unset($frozen['title'], $frozen['notes']);
         foreach ($frozen['steps'] as &$step) {
-            unset($step['name']);
+            unset($step['name'], $step['craft_name']);
             foreach ($step['actions'] as &$action) {
                 unset($action['action_version_id'], $action['version'], $action['name']);
                 $action['parameters'] = array_map(self::normalizeText(...), $action['parameters']);

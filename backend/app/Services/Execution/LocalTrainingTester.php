@@ -34,7 +34,7 @@ class LocalTrainingTester
         $card = Execution::card($unit);
         $next = Execution::nextStep($card, Execution::plan($card->release_id));
         Execution::require($next && $next['number'] === $number && $next['test'], '该台当前工序没有待上报的测试。');
-        $station = Workstation::findOrFail(app(StationAssignments::class)->at($unit, $card, $next, $actor, null, true));
+        $station = Workstation::findOrFail(app(StationAssignments::class)->at($unit, $card, $next, $actor, null, true, requireCraft: false));
         $run = new TestRun($unit->display_id, $unit->psn, 'TRAIN-'.$card->id.'-'.$card->cycle.'-'.$number, $verdict, null, CarbonImmutable::now(), $station->code,
             null, $actor->username, [['id' => 'SIM', 'name' => '本机演练判定', 'verdict' => $verdict, 'duration_ms' => null, 'measurements' => []]]);
         app(TestLogImporter::class)->import($run, ['operator' => $actor, 'workstation' => $station, 'source' => 'local_training_simulator']);

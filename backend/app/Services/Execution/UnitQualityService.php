@@ -40,7 +40,7 @@ class UnitQualityService
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
-        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
+        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
         $next = Execution::nextStep($card, $plan);
         Execution::require(! $next || $number <= $next['number'], '整机还未到达该工序。');
@@ -84,7 +84,7 @@ class UnitQualityService
                 array_pop($inspectionSteps);
             }
             $station = app(StationAssignments::class)->at($unit, $card, collect($inspectionSteps)->last(), $actor,
-                isset($data['station_id']) ? (int) $data['station_id'] : null, true);
+                isset($data['station_id']) ? (int) $data['station_id'] : null, true, requireCraft: false);
             $checks = array_values($data['checks']);
             sort($checks, SORT_STRING);
             $payload = ['checks' => $checks, 'release' => $card->release_id, 'latest_hold' => $holds->max('id'), 'station' => $station];
@@ -214,7 +214,7 @@ class UnitQualityService
             $step = collect($plan['steps'])->last(fn ($s) => $s['test'] && $assignments->actual($card, $s) === $station);
         }
         Execution::require((bool) $step, '设备工位与本台当前待测工序不符。');
-        $assignments->at($unit, $card, $step, $actor, $station, true);
+        $assignments->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         if ($next) {
             app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
             if (StationActionSequence::actions($step) === []) {

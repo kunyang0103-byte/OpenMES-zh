@@ -23,6 +23,7 @@ use App\Services\Execution\ReleaseService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\StationCrafts;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -149,6 +150,17 @@ class ExecutionController extends Controller
                         ? ReleaseService::approvalFingerprint($rule) : null];
             });
         $stations = ! $manage ? [] : Workstation::whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->orderBy('code')->get(['id', 'line_id', 'code', 'name']);
+        $qualifications = collect();
+        if ($manage) {
+            $qualifications = DB::table('execution_qualifications as q')->join('users as u', 'u.id', '=', 'q.user_id')
+                ->join('workstations as w', 'w.id', '=', 'q.workstation_id')->join('lines as l', 'l.id', '=', 'w.line_id')
+                ->where('u.tenant_id', $actor->tenant_id)->where('l.tenant_id', $actor->tenant_id)
+                ->latest('q.id')->limit(300)->get(['q.id', 'u.username', 'w.name', 'q.valid_until', 'q.approved_by', 'q.assigned_by', 'q.user_id']);
+            $craftGrants = StationCrafts::assigned($actor, $qualifications->pluck('id'));
+            $qualifications->each(fn ($row) => $row->crafts = $craftGrants->get($row->id, collect())->map(fn ($craft) => [
+                'id' => $craft->id, 'name' => $craft->name,
+            ]));
+        }
         $exceptionFilter = mb_substr(trim((string) $request->query('delivery', '')), 0, 100);
         $receipts = $area !== 'quality' ? collect() : PurchaseReceipt::where('tenant_id', $actor->tenant_id)->whereHas('inspection', fn ($q) => $q->whereIn('status', ['fail', 'conditional_pass']))
             ->with('inspection:id,lot_number,status,disposition')
@@ -199,9 +211,8 @@ class ExecutionController extends Controller
                 ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('id', $actor->lines()->pluck('lines.id')))
                 ->get(['id', 'name']) : [],
             'people' => $manage ? User::where('tenant_id', $actor->tenant_id)->where('account_type', '!=', 'workstation')->orderBy('name')->get(['id', 'username', 'name']) : [],
-            'qualifications' => $manage ? DB::table('execution_qualifications as q')->join('users as u', 'u.id', '=', 'q.user_id')
-                ->join('workstations as w', 'w.id', '=', 'q.workstation_id')->where('u.tenant_id', $actor->tenant_id)
-                ->latest('q.id')->limit(300)->get(['q.id', 'u.username', 'w.name', 'q.valid_until', 'q.approved_by', 'q.assigned_by', 'q.user_id']) : [],
+            'qualifications' => $qualifications,
+            'crafts' => $manage && $perms->contains(Execution::SUPERVISE) ? StationCrafts::options($actor) : [],
             'exceptions' => $area === 'quality' && $perms->intersect([Execution::ENGINEER, InspectionPermissions::DISPOSITION, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::RECEIVE])->isNotEmpty()
                 ? $receipts->map(fn ($r) => ['id' => $r->id, 'delivery' => $r->delivery_no.'/'.$r->delivery_line_no, 'lot' => $r->inspection->lot_number,
                     'qty' => $r->received_qty, 'supplier_lots' => $r->supplier_lots ?? [], 'resolution' => $r->resolution(), 'ready' => $r->canPutAway(), 'put_away' => (bool) $r->put_away_at,

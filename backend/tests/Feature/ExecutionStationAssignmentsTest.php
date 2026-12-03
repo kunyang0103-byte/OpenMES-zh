@@ -13,6 +13,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationCrafts;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitWorklist;
@@ -106,6 +107,62 @@ class ExecutionStationAssignmentsTest extends TestCase
         $this->assertSame(1, app(StationAssignments::class)->occupied($this->left->id));
         $this->assertSame(0, app(StationAssignments::class)->occupied($this->right->id));
         $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($first)->id, 'workstation_id' => $this->right->id]);
+    }
+
+    public function test_craft_grant_is_managed_through_workbench_and_required_by_station_posts(): void
+    {
+        $supervisor = $this->fixture['users']['supervisor'];
+        $operator = $this->fixture['users']['operator'];
+        $tester = $this->fixture['users']['tester'];
+        $this->permit($operator, $this->left);
+        $this->permit($tester, $this->left);
+        $qualification = DB::table('execution_qualifications')->where('user_id', $operator->id)->value('id');
+        $catalog = '/operator/execution/create-craft';
+        $grants = '/operator/execution/qualification-crafts';
+        $as = function (User $user): self {
+            $this->app['session']->flush();
+            $this->app['auth']->forgetGuards();
+
+            return $this->actingAs($user, 'web');
+        };
+        $as($operator)->postJson($catalog, ['name' => '管路装配'])->assertForbidden();
+        $as($supervisor)->post($catalog, ['name' => '管路装配'])->assertRedirect('/operator/execution?area=setup')->assertSessionHasNoErrors();
+        $this->postJson($catalog, ['name' => '管路装配'])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $craft = DB::table('execution_crafts')->value('id');
+        $foreignCraft = DB::table('execution_crafts')->insertGetId(['tenant_key' => 123456, 'name' => '外组织工种',
+            'created_by' => $supervisor->id, 'created_at' => now()]);
+        $this->postJson($grants, ['qualification_id' => $qualification, 'craft_ids' => [$foreignCraft]])
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+
+        $unit = $this->unit('craft-grant', ['craft_id' => $craft, 'craft_name' => '管路装配']);
+        $data = ['number' => 1, 'station_id' => $this->left->id, 'serial' => $unit->psn, 'time_mode' => 'scan', 'unit_id' => $unit->id];
+        $as($operator)->postJson('/operator/execution/start', $data)
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertDatabaseCount('execution_station_claims', 0);
+
+        $this->postJson($grants, ['qualification_id' => $qualification, 'craft_ids' => [$craft]])->assertForbidden();
+        $as($supervisor)->post($grants, ['qualification_id' => $qualification, 'craft_ids' => [$craft]])
+            ->assertSessionHasNoErrors();
+        $this->get('/operator/execution?area=setup')->assertInertia(fn (Assert $page) => $page
+            ->has('crafts', 1)->where('qualifications.1.crafts.0.name', '管路装配')->etc());
+
+        DB::table('execution_qualifications')->where('id', $qualification)->update(['approved_by' => null]);
+        $as($operator)->postJson('/operator/execution/start', $data)
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+        DB::table('execution_qualifications')->where('id', $qualification)->update(['approved_by' => $this->fixture['users']['engineer']->id]);
+        $this->post('/operator/execution/start', $data)->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($unit)->id, 'claimed_by' => $operator->id]);
+        $card = Execution::card($unit);
+        $step = Execution::plan($card->release_id)['steps'][0];
+        $this->assertFalse(StationCrafts::permitted($tester, $step, $this->left->id));
+        $this->assertSame($this->left->id, app(StationAssignments::class)->at($unit, $card, $step, $tester,
+            critical: true, requireCraft: false));
+        $as($supervisor)->post($grants, ['qualification_id' => $qualification, 'craft_ids' => []])
+            ->assertSessionHasNoErrors();
+        $as($operator)->postJson('/operator/execution/finish', [...$data, 'checks' => []])
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertDatabaseCount('execution_qualification_crafts', 0);
+        $this->assertFalse(StationCrafts::permitted($operator, $step, $this->left->id));
     }
 
     public function test_testing_and_distinct_signatures_require_the_actual_claim_and_block_return(): void

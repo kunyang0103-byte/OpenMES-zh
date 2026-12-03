@@ -430,6 +430,38 @@ class RouteDesignTest extends TestCase
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
     }
 
+    public function test_route_freezes_tenant_craft_by_id_and_keeps_unrestricted_steps_compatible(): void
+    {
+        $engineer = $this->fixture['users']['engineer'];
+        $supervisor = $this->fixture['users']['supervisor'];
+        $this->asActor($supervisor)->post('/operator/execution/create-craft', ['name' => '电气装配'])->assertSessionHasNoErrors();
+        $craft = DB::table('execution_crafts')->value('id');
+        $foreignCraft = DB::table('execution_crafts')->insertGetId(['tenant_key' => 123456, 'name' => '跨组织工种',
+            'created_by' => $supervisor->id, 'created_at' => now()]);
+
+        $this->asActor($engineer);
+        $design = $this->design();
+        unset($design['fqc']);
+        $design['steps'][1]['craft_id'] = $foreignCraft;
+        $this->save($design);
+        $this->assertSame(['请选择本组织内的作业工种。'], $this->inspection()['errors']);
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
+
+        $design['steps'][1]['craft_id'] = $craft;
+        $this->save($design);
+        $this->get($this->url)->assertInertia(fn (AssertableInertia $page) => $page->has('crafts', 1)
+            ->where('crafts.0.name', '电气装配')->where('draft.design.steps.1.craft_id', $craft)->etc());
+        $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
+        $this->openOrder('ROUTE-CRAFT');
+        $order = WorkOrder::where('order_no', 'ROUTE-CRAFT')->sole();
+        $steps = Execution::plan($order->execution_release_id)['steps'];
+        $this->assertArrayNotHasKey('craft_id', $steps[0]);
+        $this->assertSame($craft, $steps[1]['craft_id']);
+        $this->assertSame('电气装配', $steps[1]['craft_name']);
+        $this->assertSame('装配岗位', $steps[1]['traveler']['responsible']);
+    }
+
     private function asActor(User $user): self
     {
         $this->app['session']->flush();

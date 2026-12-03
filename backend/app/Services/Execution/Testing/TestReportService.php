@@ -367,7 +367,7 @@ class TestReportService
         Execution::require(! $card->fqc_at && ! $unit->packed_at && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
             && ! Execution::holds($card)->where('kind', '!=', 'test')->exists() && empty($unit->extra_data['hold']), '该台已放行或仍有其他质量冻结。');
         if (isset($step['stations'])) {
-            app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
+            app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         } else {
             Execution::require($station === $step['station'], '任务与测试工位不符。');
             Execution::qualify($actor, $station, true);
