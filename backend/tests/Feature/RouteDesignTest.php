@@ -175,6 +175,22 @@ class RouteDesignTest extends TestCase
         $plan = Execution::plan($order->execution_release_id);
         $this->assertSame([$target->id], $plan['steps'][0]['stations']);
         $this->assertSame($target->id, $order->process_snapshot['steps'][1]['workstation_id']);
+
+        $split = ['order_no' => 'ROUTE-TWO-LINES', 'revision_id' => $this->revision->id, 'splits' => [
+            ['line_id' => $this->fixture['line']->id, 'quantity' => 2], ['line_id' => $line->id, 'quantity' => 4],
+        ]];
+        $this->post('/operator/execution/create-order', $split)->assertRedirect()->assertSessionHasNoErrors();
+        $this->post('/operator/execution/create-order', $split)->assertRedirect()->assertSessionHasNoErrors();
+        $group = DB::table('execution_order_groups')->where('reference', 'ROUTE-TWO-LINES')->sole();
+        $orders = WorkOrder::where('execution_order_group_id', $group->id)->get()->keyBy('line_id');
+        $this->assertCount(2, $orders);
+        $original = $orders->get($this->fixture['line']->id);
+        $secondary = $orders->get($line->id);
+        $this->assertSame(2, (int) $original->planned_qty);
+        $this->assertSame(4, (int) $secondary->planned_qty);
+        $this->assertEqualsCanonicalizing(array_map(fn ($station) => $station->id, $this->fixture['stations']),
+            Execution::plan($original->execution_release_id)['steps'][0]['stations']);
+        $this->assertSame([$target->id], Execution::plan($secondary->execution_release_id)['steps'][0]['stations']);
     }
 
     public function test_formal_route_uses_all_erp_bom_rows_and_can_reuse_an_operation_template(): void
