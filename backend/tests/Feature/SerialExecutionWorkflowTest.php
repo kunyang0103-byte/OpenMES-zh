@@ -196,6 +196,50 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'bind', [...$second, 'lot' => $this->lot, 'quantity' => 1], false);
     }
 
+    public function test_final_label_claims_the_selected_first_station_without_waiting_for_later_materials(): void
+    {
+        $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id);
+        $rows = json_decode($bom->value('materials'), true, 512, JSON_THROW_ON_ERROR);
+        $bom->update(['materials' => json_encode([$rows[0], [...$rows[0], 'step' => 2]], JSON_THROW_ON_ERROR)]);
+        $this->setupOrder(1);
+        $release = $this->order->execution_release_id;
+        $plan = \App\Services\Execution\Execution::plan($release);
+        $plan['steps'][0]['actions'] = [['id' => 'first-label', 'kind' => 'unit_label_confirm']];
+        $plan['steps'][0]['stations'] = [$this->stations[0], $this->stations[1]];
+        DB::table('execution_releases')->where('id', $release)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
+
+        $receipt = $this->receive(1, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", [
+            'lot_code' => $this->lot, 'location_code' => 'CDU-R01',
+        ])->assertSessionHasNoErrors();
+        $this->transfer(1, 'FIRST-ONLY');
+        $chosen = $this->stations[1];
+        $traveler = '/operator/work-order/'.$this->order->id.'/traveler';
+        $this->asRole('operator')->withSession(['selected_workstation_id' => $chosen])->get($traveler)
+            ->assertInertia(fn ($page) => $page->where('desk.first_stations', [$chosen])->where('desk.shortages', []));
+        $this->act('operator', 'launch', ['order_id' => $this->order->id, 'station_id' => $chosen,
+            'request_key' => (string) \Illuminate\Support\Str::uuid()]);
+        $unit = SerialUnit::where('work_order_id', $this->order->id)->sole();
+        $confirm = '/operator/execution/unit-label/'.$unit->id.'/confirm';
+        $this->asRole('operator')->postJson($confirm, ['station_id' => $this->stations[0], 'scan' => $unit->serial_no])
+            ->assertUnprocessable();
+        $this->assertDatabaseCount('execution_station_claims', 0);
+        $this->asRole('operator')->post($confirm, ['station_id' => $chosen, 'scan' => $unit->serial_no])
+            ->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_unit_labels', ['serial_no' => $unit->serial_no, 'workstation_id' => $chosen]);
+        $this->assertDatabaseHas('execution_station_claims', ['step_no' => 1, 'workstation_id' => $chosen]);
+
+        $first = ['serial' => $unit->serial_no, 'station_id' => $chosen, 'number' => 1];
+        $this->act('operator', 'bind', [...$first, 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1], false);
+        $this->act('operator', 'bind', [...$first, 'lot' => $this->lot, 'quantity' => 1]);
+        $this->act('quality', 'ipqc', [...$first, 'scope' => 'unit', 'passed' => true, 'reason' => '核对']);
+        $this->act('operator', 'finish', [...$first, 'checks' => ['装配方向正确', '已阅读作业指导']]);
+        $this->asRole('operator')->get($traveler.'?unit='.$unit->id)
+            ->assertInertia(fn ($page) => $page->where('progress.material_shortages.0.code', 'CDU-PUMP'));
+        $this->act('operator', 'start', [...$first, 'number' => 2], false);
+    }
+
     public function test_short_material_receipts_keep_original_quantities_and_allow_audited_adjustments_once(): void
     {
         $this->setupOrder(20);
