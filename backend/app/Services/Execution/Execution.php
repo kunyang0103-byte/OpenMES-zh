@@ -142,14 +142,116 @@ class Execution
 
     public static function nextStep(object $card, array $plan): ?array
     {
-        $done = DB::table('execution_passes')->where('card_id', $card->id)
-            ->whereNotNull('finished_at')->whereNull('invalidated_at')->pluck('step_no')->all();
+        return self::readySteps($card, $plan)[0] ?? null;
+    }
 
-        return collect(self::unitSteps($plan))->first(fn ($step) => ! in_array($step['number'], $done));
+    public static function hasGraph(array $plan): bool
+    {
+        return ($plan['graph']['version'] ?? null) === 1;
+    }
+
+    public static function pendingSteps(object $card, array $plan): array
+    {
+        return self::pendingAfter($plan, self::completedNumbers($card));
+    }
+
+    private static function completedNumbers(object $card): array
+    {
+        return DB::table('execution_passes')->where('card_id', $card->id)
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->pluck('step_no')->all();
+    }
+
+    public static function pendingAfter(array $plan, array $done): array
+    {
+        return array_values(array_filter(self::unitSteps($plan), fn (array $step) => ! in_array($step['number'], $done)));
+    }
+
+    public static function readySteps(object $card, array $plan): array
+    {
+        return self::readyAfter($plan, self::completedNumbers($card));
+    }
+
+    public static function readyAfter(array $plan, array $done): array
+    {
+        $pending = self::pendingAfter($plan, $done);
+        if (! self::hasGraph($plan)) {
+            return array_slice($pending, 0, 1);
+        }
+
+        $pendingIds = array_column($pending, 'id');
+
+        return array_values(array_filter($pending, fn (array $step) => ! array_intersect($step['depends_on'], $pendingIds)));
+    }
+
+    public static function readyStep(object $card, array $plan, int $number): ?array
+    {
+        return collect(self::readySteps($card, $plan))->firstWhere('number', $number);
+    }
+
+    public static function preparationStep(array $step): bool
+    {
+        return array_unique(array_column($step['actions'] ?? [], 'kind')) === [WorkOrderPreparation::KIND];
+    }
+
+    /** Include the operation itself. The frozen graph is in topological order. */
+    public static function downstreamNumbers(array $plan, int $number): array
+    {
+        if (! self::hasGraph($plan)) {
+            return array_values(array_filter(array_column(self::unitSteps($plan), 'number'), fn (int $n) => $n >= $number));
+        }
+        $selected = [];
+        foreach (self::unitSteps($plan) as $step) {
+            if ($step['number'] === $number || array_intersect($step['depends_on'], array_keys($selected))) {
+                $selected[$step['id']] = $step['number'];
+            }
+        }
+
+        return array_values($selected);
+    }
+
+    public static function predecessorNumbers(array $plan, int $number): array
+    {
+        if (! self::hasGraph($plan)) {
+            return collect($plan['steps'])->takeUntil(fn (array $step) => $step['number'] === $number)->pluck('number')->all();
+        }
+        $ids = self::step($plan, $number)['depends_on'];
+        $numbers = [];
+        foreach (array_reverse(self::unitSteps($plan)) as $step) {
+            if (in_array($step['id'], $ids, true)) {
+                $numbers[] = $step['number'];
+                array_push($ids, ...$step['depends_on']);
+            }
+        }
+
+        return $numbers;
+    }
+
+    public static function allowsRetestStep(array $plan, object $rework, int $number): bool
+    {
+        if (! self::hasGraph($plan)) {
+            return $number >= $rework->target_step && $number <= $rework->test_step;
+        }
+
+        return $number === $rework->test_step || in_array($number, self::predecessorNumbers($plan, $rework->test_step), true);
+    }
+
+    public static function operationCycles(object $card): array
+    {
+        return json_decode($card->operation_cycles ?? '[]', true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    public static function stepCycle(object $card, int $number): int
+    {
+        $cycles = self::operationCycles($card);
+
+        return (int) ($cycles[$number] ?? $cycles['initial'] ?? $card->cycle);
     }
 
     public static function unitSteps(array $plan): array
     {
+        if (self::hasGraph($plan)) {
+            return array_values(array_filter($plan['steps'], fn (array $step) => ! self::preparationStep($step)));
+        }
         $label = UnitLabelService::labelStep($plan);
 
         return $label === null ? $plan['steps'] : array_values(array_filter(

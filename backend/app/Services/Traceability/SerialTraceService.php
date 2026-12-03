@@ -104,9 +104,9 @@ class SerialTraceService
      * Record a processing event for a unit at a workstation. The high-precision
      * timestamp guarantees ordering even for sub-second consecutive steps.
      */
-    public function recordStep(SerialUnit $unit, User $operator, ?BatchStep $step, array $data = [], bool $deviceReport = false, array $evidence = [], array $report = []): UnitStepHistory
+    public function recordStep(SerialUnit $unit, User $operator, ?BatchStep $step, array $data = [], bool $deviceReport = false, array $evidence = [], array $report = [], ?int $operationNumber = null): UnitStepHistory
     {
-        return DB::transaction(function () use ($unit, $operator, $step, $data, $deviceReport, $evidence, $report) {
+        return DB::transaction(function () use ($unit, $operator, $step, $data, $deviceReport, $evidence, $report, $operationNumber) {
             if ($step && ($unit->workOrder?->execution_release_id || $step->batch->workOrder?->execution_release_id)) {
                 \App\Services\Execution\Execution::require(false, '该工单必须通过逐台工序入口验证前序、资质和必检项。');
             }
@@ -131,7 +131,7 @@ class SerialTraceService
             if ($unit->workOrder?->execution_release_id && ($data['parameters']['event'] ?? '') === 'test') {
                 \App\Services\Execution\Execution::require($deviceReport, '受控工单的测试记录必须从设备或质量补录入口提交。');
                 if (empty($data['skip_fail_policy'])) {
-                    app(\App\Services\Execution\UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report);
+                    app(\App\Services\Execution\UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report, $operationNumber);
                 }
                 return $entry;
             }
@@ -368,9 +368,9 @@ class SerialTraceService
                 $plan=\App\Services\Execution\Execution::plan($card->release_id);
                 \App\Services\Execution\Execution::require(! \App\Services\Execution\UnitLabelService::required($plan), '本台最终 SN 已在贴标工序锁定，请到工位回扫或办理原号补打。');
                 $last=collect($plan['steps'])->last();
-                $next=\App\Services\Execution\Execution::nextStep($card,$plan);
+                $pending=\App\Services\Execution\Execution::pendingSteps($card,$plan);
                 \App\Services\Execution\Execution::eligible($managedUnit,$card);
-                \App\Services\Execution\Execution::require(! $next || $next['number'] === $last['number'], '请在到达末站后完成贴标。');
+                \App\Services\Execution\Execution::require($pending === [] || array_column($pending, 'number') === [$last['number']], '请在到达末站后完成贴标。');
                 app(\App\Services\Execution\StationAssignments::class)->at($managedUnit, $card, $last, $operator,
                     (int) ($context['workstation_id'] ?? $operator->workstation_id));
             }
@@ -556,9 +556,8 @@ class SerialTraceService
                     '部件不属于当前工单租户。');
                 $card = \App\Services\Execution\Execution::card($unit);
                 $plan = \App\Services\Execution\Execution::plan($card->release_id);
-                $current = \App\Services\Execution\Execution::nextStep($card, $plan);
-                \App\Services\Execution\Execution::require($current && (! isset($context['step_number']) || $current['number'] === (int) $context['step_number']),
-                    '本台当前工序已变更，请刷新工艺卡再扫码。');
+                $production = app(\App\Services\Execution\UnitProductionService::class);
+                $current = $production->bindingStep($unit, $card, $plan, $context, $operator);
                 $stepId = $unit->batch->steps()->where('step_number', $current['number'])->firstOrFail()->id;
                 $singleStep = collect(\App\Services\Execution\Execution::directBom($plan))->where('id', $lot?->material_id ?? $componentUnit?->material_id)->count() === 1;
                 $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
@@ -566,7 +565,8 @@ class SerialTraceService
                 $approvalId = isset($context['substitute_approval_id']) ? (int) $context['substitute_approval_id'] : null;
                 \App\Services\Execution\Execution::require(! $existing || ((float) $existing->quantity === (float) ($context['quantity'] ?? 1)
                     && $existing->substitute_approval_id === $approvalId), '同一部件重复扫码时数量或替代批准不一致。');
-                $actualRevision = app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
+                $context['step_number'] = $current['number'];
+                $actualRevision = $production->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
                 if ($existing) {
                     return $existing;
                 }

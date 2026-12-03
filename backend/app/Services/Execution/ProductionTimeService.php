@@ -114,7 +114,7 @@ class ProductionTimeService
         if ($shiftSupport) {
             app(ShiftSupport::class)->guardStation($actor, $unit->workOrder->line_id, $run->workstation_id);
         }
-        Execution::require(! $pass->finished_at && ! $pass->invalidated_at && (int) $pass->cycle === (int) $card->cycle
+        Execution::require(! $pass->finished_at && ! $pass->invalidated_at && (int) $pass->cycle === Execution::stepCycle($card, $pass->step_no)
             && (int) $this->latest($pass->id)?->id === $runId, '作业已结束或已更换认领，请刷新流转卡。');
         if ($run->state === $action) {
             return;
@@ -143,7 +143,7 @@ class ProductionTimeService
 
     public function status(object $card, int $number, User $actor): ?array
     {
-        $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle])
+        $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => Execution::stepCycle($card, $number)])
             ->whereNull('invalidated_at')->whereNull('finished_at')->first();
         $run = $pass ? $this->latest($pass->id) : null;
         if (! $run || ! in_array($run->state, ['active', 'paused', 'handoff'], true)) {

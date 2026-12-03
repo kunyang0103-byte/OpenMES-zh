@@ -32,9 +32,9 @@ class TestReportService
         return DB::transaction(function () use ($sn, $unitId, $number, $station, $actor) {
             $unit = Execution::unit($sn, $actor);
             Execution::require($unit->id === $unitId && $unit->serial_no !== null && $unit->serial_no === $this->identifiers->normalize($sn), '请回扫当前流转卡对应的出厂 SN。');
-            [$card, $step] = $this->current($unit, $station, $actor);
+            [$card, $step] = $this->current($unit, $number, $station, $actor);
             Execution::require($number === $step['number'], '测试任务与当前工序不符。');
-            $key = ['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle, 'active_slot' => 1];
+            $key = ['card_id' => $card->id, 'step_no' => $number, 'cycle' => Execution::stepCycle($card, $number), 'active_slot' => 1];
             $existing = DB::table('execution_test_tasks')->where($key)->first();
             if ($existing) {
                 Execution::require($existing->tester_id === $actor->id, '本次测试任务已由另一位测试员领取。');
@@ -44,7 +44,7 @@ class TestReportService
             $id = (string) Str::uuid();
             DB::table('execution_test_tasks')->insert([...$key, 'id' => $id, 'workstation_id' => $station,
                 'tester_id' => $actor->id, 'opened_at' => $this->nowStamp()]);
-            Execution::event($unit, $actor, 'test_task_opened', ['task_id' => $id, 'step' => $number, 'cycle' => $card->cycle], $station);
+            Execution::event($unit, $actor, 'test_task_opened', ['task_id' => $id, 'step' => $number, 'cycle' => $key['cycle']], $station);
 
             return DB::table('execution_test_tasks')->where('id', $id)->first();
         });
@@ -86,7 +86,7 @@ class TestReportService
     public function cancelUnused(SerialUnit $unit, object $card, array $step, User $actor): void
     {
         $task = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
-            'cycle' => $card->cycle, 'active_slot' => 1])->lockForUpdate()->first();
+            'cycle' => Execution::stepCycle($card, $step['number']), 'active_slot' => 1])->lockForUpdate()->first();
         if (! $task) {
             return;
         }
@@ -123,9 +123,14 @@ class TestReportService
         }
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
-        $current = Execution::nextStep($card, $plan);
+        $steps = collect(Execution::readySteps($card, $plan));
+        if (Execution::hasGraph($plan) && $run?->station) {
+            $station = Workstation::where('code', $run->station)->whereHas('line', fn ($line) => $line->where('tenant_id', $unit->tenant_id))->value('id');
+            $assignments = app(StationAssignments::class);
+            $steps = $steps->filter(fn (array $step) => $assignments->actual($card, $step) === $station);
+        }
 
-        return ($current && TestReportPolicy::configured($current))
+        return $steps->contains(fn (array $step) => TestReportPolicy::configured($step))
             || ($run?->runId !== null && $this->reportsForUnit($unit)->where('r.run_key', $run->runId)->exists());
     }
 
@@ -195,7 +200,7 @@ class TestReportService
 
         return DB::transaction(function () use ($task, $data, $raw, $filename, $actor) {
             $unit = Execution::unit($task->serial_no, $actor);
-            [, $step] = $this->current($unit, $task->workstation_id, $actor);
+            $step = $this->assertTask($task, $unit, $task->workstation_id, $actor);
             $policy = $step['test_report'];
             Execution::require($policy['mode'] === 'manual', '质量批准的工艺尚未允许在本站人工录入。');
             $items = $data['measurements'] ?? [];
@@ -276,12 +281,15 @@ class TestReportService
             return null;
         }
         $tasks = $query->where('u.serial_no', $sn)->where('t.active_slot', 1)
-            ->whereColumn('t.cycle', 'tc.cycle')->whereNotExists(fn ($pass) => $pass->from('execution_passes as p')
+            ->whereNotExists(fn ($pass) => $pass->from('execution_passes as p')
                 ->whereColumn('p.card_id', 't.card_id')->whereColumn('p.step_no', 't.step_no')
                 ->whereNotNull('p.finished_at')->whereNull('p.invalidated_at'))
             ->whereNotExists(fn ($voided) => $voided->from('execution_test_tasks as v')->whereColumn('v.card_id', 't.card_id')
                 ->whereColumn('v.step_no', 't.step_no')->whereColumn('v.cycle', 't.cycle')->whereColumn('v.workstation_id', 't.workstation_id')
-                ->whereNotNull('v.voided_at'))->limit(2)->get(['t.*', 'u.serial_no']);
+                ->whereNotNull('v.voided_at'))->get(['t.*', 'u.serial_no', 'tc.cycle as card_cycle', 'tc.operation_cycles']);
+        $tasks = $tasks->filter(fn (object $task) => $task->cycle === Execution::stepCycle(
+            (object) ['cycle' => $task->card_cycle, 'operation_cycles' => $task->operation_cycles], $task->step_no,
+        ));
 
         return $tasks->count() === 1 ? $tasks->first() : null;
     }
@@ -327,7 +335,9 @@ class TestReportService
         $station = Workstation::findOrFail($report->workstation_id);
         $run = new TestRun($unit->serial_no, $original->psn, $report->run_key, $original->verdict, $original->startedAt, $original->endedAt,
             $station->code, $original->line, $original->operator, $original->steps, $original->failedSteps, $original->extra, $original->verdictDeclared);
+        $number = DB::table('execution_test_tasks')->where('id', $report->task_id)->value('step_no');
         $result = $this->importer->import($run, ['operator' => $actor, 'workstation' => $station, 'report_unit' => $unit,
+            'operation_number' => $number,
             'source' => $report->source === 'manual' ? 'approved_manual_report' : 'device_report',
             'production_report' => ['id' => $report->id, 'source' => $report->source, 'sha256' => $report->sha256,
                 'reason' => $report->review_note ?? $report->reason ?? (json_decode($report->manual_record ?? '{}', true)['reason'] ?? null),
@@ -350,17 +360,18 @@ class TestReportService
     {
         Execution::require(DB::table('execution_test_tasks')->where('id', $task->id)->where('active_slot', 1)->exists(),
             '该测试任务已作废，原始报告保留待核。');
-        [$card, $step] = $this->current($unit, $station, $actor);
-        Execution::require($task->card_id === $card->id && $task->cycle === $card->cycle && $task->step_no === $step['number']
+        [$card, $step] = $this->current($unit, $task->step_no, $station, $actor);
+        Execution::require($task->card_id === $card->id && $task->cycle === Execution::stepCycle($card, $step['number']) && $task->step_no === $step['number']
             && $task->workstation_id === $station, '报告只能关联本台本轮未放行的测试任务。');
 
         return $step;
     }
 
-    private function current(SerialUnit $unit, int $station, User $actor): array
+    private function current(SerialUnit $unit, int $number, int $station, User $actor): array
     {
         $card = Execution::card($unit);
-        $step = Execution::nextStep($card, Execution::plan($card->release_id));
+        $plan = Execution::plan($card->release_id);
+        $step = Execution::readyStep($card, $plan, $number);
         Execution::require($step && $step['test'] && TestReportPolicy::configured($step), '该台当前没有已配置的测试任务。');
         $blocker = Execution::orderBlocker($unit->workOrder);
         Execution::require($blocker === null, $blocker ?? '');
@@ -373,12 +384,10 @@ class TestReportService
             Execution::qualify($actor, $station, true);
         }
         $rework = Execution::openRework($card);
-        Execution::require(! $rework || ($rework->status === 'awaiting_retest' && $step['number'] >= $rework->target_step
-            && $step['number'] <= $rework->test_step), '请先完成本台的返工作业，再办理复测。');
+        Execution::require(! $rework || ($rework->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $rework, $number)), '请先完成本台的返工作业，再办理复测。');
         app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
         if ($step['timed'] && StationActionSequence::actions($step) === []) {
-            Execution::require(DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])
-                ->whereNotNull('started_at')->whereNull('invalidated_at')->exists(), '请先登记本工位开工。');
+            Execution::require(StationActionSequence::pass($card, $step)->whereNotNull('started_at')->exists(), '请先登记本工位开工。');
         }
 
         return [$card, $step];
@@ -403,13 +412,13 @@ class TestReportService
 
     public static function requirementsMet(object $card, array $step): bool
     {
-        $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
+        $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])];
         $tests = DB::table('execution_tests')->where($key)->orderByDesc('tested_at')->orderByDesc('id');
         if (! TestReportPolicy::configured($step)) {
             return $tests->value('verdict') === TestRun::PASS;
         }
         if (DB::table('execution_test_reports as r')->join('execution_test_tasks as t', 't.id', '=', 'r.task_id')
-            ->where(['t.card_id' => $card->id, 't.step_no' => $step['number'], 't.cycle' => $card->cycle, 'r.status' => 'review'])->exists()) {
+            ->where(['t.card_id' => $card->id, 't.step_no' => $step['number'], 't.cycle' => $key['cycle'], 'r.status' => 'review'])->exists()) {
             return false;
         }
         $needed = $step['test_report']['min_reports'];
@@ -426,7 +435,7 @@ class TestReportService
             return null;
         }
         $station = isset($step['stations']) ? app(StationAssignments::class)->actual($card, $step) : $step['station'];
-        $tasks = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle]);
+        $tasks = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])]);
         $task = (clone $tasks)->where('active_slot', 1)->first();
         $canTest = $station && Execution::can($actor, Execution::DEVICE) && $this->isQualified($actor, $station);
         $canReview = $station && Execution::can($actor, Execution::QUALITY) && $this->isQualified($actor, $station);

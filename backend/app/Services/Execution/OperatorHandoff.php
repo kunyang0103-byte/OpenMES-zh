@@ -50,15 +50,17 @@ class OperatorHandoff
             ->when($lock, fn ($query) => $query->lockForUpdate())->find($id);
     }
 
-    public function step(SerialUnit $unit, int $station): ?array
+    public function step(SerialUnit $unit, int $station, ?int $number = null): ?array
     {
         $card = Execution::card($unit);
-        $step = Execution::nextStep($card, Execution::plan($card->release_id));
-        if (! $step || app(StationAssignments::class)->actual($card, $step) !== $station) {
+        $assignments = app(StationAssignments::class);
+        $steps = array_values(array_filter(Execution::readySteps($card, Execution::plan($card->release_id)),
+            fn (array $step) => ($number === null || $step['number'] === $number) && $assignments->actual($card, $step) === $station));
+        if (count($steps) !== 1) {
             return null;
         }
 
-        return [$card, $step];
+        return [$card, $steps[0]];
     }
 
     public function activeUnitAt(User $actor, int $station): ?object
@@ -69,8 +71,8 @@ class OperatorHandoff
             ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
             ->where('s.user_id', $actor->id)->where('r.workstation_id', $station)->where('r.state', 'active')
             ->whereNull('s.ended_at')->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now())
-            ->whereNull('p.finished_at')->whereNull('p.invalidated_at')->whereColumn('c.cycle', 'p.cycle')
-            ->latest('s.id')->first(['c.work_order_id', 'c.serial_unit_id']);
+            ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
+            ->latest('s.id')->first(['c.work_order_id', 'c.serial_unit_id', 'p.step_no']);
     }
 
     public function pending(Request $request): bool

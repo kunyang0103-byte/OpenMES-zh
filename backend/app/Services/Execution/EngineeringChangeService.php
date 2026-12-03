@@ -280,18 +280,22 @@ class EngineeringChangeService
         return $cards->map(function ($card) use ($plans, $target, $facts, $bindings) {
             $prior = $plans[$card->release_id];
             $boundary = $this->boundary($prior, $target);
-            $stage = Execution::nextStep($card, $prior)['number'] ?? null;
+            $stages = array_column(Execution::readySteps($card, $prior), 'number');
+            $stage = $stages[0] ?? null;
             $last = max((int) ($bindings[$card->serial_unit_id] ?? 0), $facts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)));
             $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
+            $graph = Execution::hasGraph($prior) || Execution::hasGraph($target);
+            // Step numbers are identifiers in graph routes. Keep existing evidence tied to its frozen plan.
+            $threshold = $graph ? 1 : $boundary;
             $signed = $card->fqc_at || ($boundary !== null && max($facts['execution_ipqc'][$card->id] ?? 0,
-                $facts['execution_tests'][$card->id] ?? 0, $facts->get('execution_test_tasks')?->get($card->id) ?? 0) >= $boundary);
+                $facts['execution_tests'][$card->id] ?? 0, $facts->get('execution_test_tasks')?->get($card->id) ?? 0) >= $threshold);
             $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card);
-            $affected = $boundary !== null && ($last >= $boundary || $restricted || $signed);
+            $affected = $boundary !== null && ($last >= $threshold || $restricted || $signed);
             $canMigrate = ! $disposed && ! $restricted && ! $signed && ! $affected;
 
             return ['card' => $card->id, 'unit' => $card->serial_unit_id, 'serial' => $card->serial_no ?? $card->psn,
                 'boundary' => $boundary, 'current_step' => $stage, 'last_evidence_step' => $last, 'inspected' => (bool) $signed,
-                'state' => match (true) { $disposed => 'closed', $affected => 'affected', $boundary !== null && $stage === $boundary => 'arrived', default => 'before' },
+                'state' => match (true) { $disposed => 'closed', $affected => 'affected', $boundary !== null && in_array($boundary, $stages, true) => 'arrived', default => 'before' },
                 'can_migrate' => $canMigrate, 'prior_version' => $prior['version']];
         })->all();
     }
