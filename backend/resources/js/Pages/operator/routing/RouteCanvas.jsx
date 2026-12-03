@@ -7,11 +7,11 @@ import { connectionProblem, edgeKey, relations } from './routeGraph';
 import './route-workspace.css';
 
 export const nodeWidth = 224;
-const nodeHeight = 108;
+export const nodeHeight = 108;
 const spacing = 20;
 const paletteType = 'application/openmes-operation';
 const graphBounds = [[-99000, -99000], [99000, 99000]];
-const fitOptions = { padding: 0.24, maxZoom: 1 };
+const fitOptions = { padding: 0.12, maxZoom: 1 };
 const fitNodes = { ...fitOptions, duration: 240 };
 const keyLabels = { general: '一般', important: '重要', key: '关键', special: '特殊' };
 export const statusLabels = { ready: '可执行', waiting: '等待前置', skipped: '按配置跳过', done: '模拟完成' };
@@ -19,7 +19,7 @@ export const statusLabels = { ready: '可执行', waiting: '等待前置', skipp
 export function layoutRoute(ids, edges) {
     const layout = new dagre.graphlib.Graph();
     layout.setDefaultEdgeLabel(() => ({}));
-    layout.setGraph({ rankdir: 'LR', nodesep: 54, ranksep: 128, marginx: 40, marginy: 40 });
+    layout.setGraph({ rankdir: 'LR', nodesep: 50, ranksep: 104, marginx: 36, marginy: 36 });
     ids.forEach((id) => layout.setNode(id, { width: nodeWidth, height: nodeHeight }));
     for (const { from, to } of edges) {
         if (layout.hasNode(from) && layout.hasNode(to)) layout.setEdge(from, to);
@@ -147,7 +147,7 @@ export default function RouteCanvas({ steps, graph, positions, props, selection,
         const color = selected ? 'var(--route-accent)' : muted ? 'var(--om-faint)' : complete ? 'var(--om-done)' : 'var(--route-wire)';
         return {
             id: key, source: edge.from, target: edge.to, type: 'smoothstep', selected,
-            ariaLabel: named[edge.from] + ' → ' + named[edge.to], reconnectable: editable,
+            ariaLabel: named[edge.from] + ' → ' + named[edge.to], reconnectable: editable && selected,
             domAttributes: { 'data-testid': 'route-edge-' + key },
             markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
             style: { stroke: color, strokeWidth: selected ? 3 : 2, strokeDasharray: muted ? '5 5' : undefined },
@@ -172,7 +172,7 @@ export default function RouteCanvas({ steps, graph, positions, props, selection,
             </div>
             <div className="route-canvas-stage" aria-label="工艺路线画布">
                 <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} deleteKeyCode={null} nodeExtent={graphBounds}
-                    nodesDraggable={editable} nodesConnectable={editable} edgesReconnectable={editable} reconnectRadius={16}
+                    nodesDraggable={editable} nodesConnectable={editable} edgesReconnectable={editable} reconnectRadius={11} elevateEdgesOnSelect
                     onInit={(instance) => { api.current = { ...instance, frame: () => instance.fitView(fitNodes) }; }}
                     onNodesChange={applyPositions}
                     onEdgesChange={(changes) => {
@@ -197,7 +197,12 @@ export default function RouteCanvas({ steps, graph, positions, props, selection,
                     } : undefined}
                     onReconnectStart={(_, edge) => { reconnecting.current = edge.id; }}
                     onReconnect={editable ? (edge, { source, target }) => onWire({ from: source, to: target }, edge.id) : undefined}
-                    onReconnectEnd={() => { reconnecting.current = null; }}
+                    onReconnectEnd={(_, edge, fixedSide, state) => {
+                        reconnecting.current = null;
+                        if (!state?.toNode || state.isValid) return;
+                        const proposed = fixedSide === 'source' ? { from: edge.source, to: state.toNode.id } : { from: state.toNode.id, to: edge.target };
+                        onNotice(connectionProblem(steps, graph.edges, proposed, edge.id) || '请连接到工序的对应端口。');
+                    }}
                     isValidConnection={({ source, target }) => !connectionProblem(steps, graph.edges, { from: source, to: target }, reconnecting.current)}
                     onDragOver={(event) => {
                         if (!editable || !event.dataTransfer.types.includes(paletteType)) return;
@@ -208,10 +213,18 @@ export default function RouteCanvas({ steps, graph, positions, props, selection,
                         const item = event.dataTransfer.getData(paletteType);
                         if (!editable || !item || !api.current) return;
                         event.preventDefault();
-                        const { x, y } = api.current.screenToFlowPosition({ x: event.clientX, y: event.clientY });
-                        onAdd(item, { x: x - nodeWidth / 2, y: y - nodeHeight / 2 }, wireAt(event));
+                        const canvas = api.current;
+                        const bounds = event.currentTarget.getBoundingClientRect();
+                        const zoom = canvas.getZoom();
+                        const padX = Math.min(bounds.width / 2, nodeWidth * zoom / 2 + 14);
+                        const padY = Math.min(bounds.height / 2, nodeHeight * zoom / 2 + 14);
+                        const point = canvas.screenToFlowPosition({
+                            x: Math.max(bounds.left + padX, Math.min(bounds.right - padX, event.clientX)),
+                            y: Math.max(bounds.top + padY, Math.min(bounds.bottom - padY, event.clientY)),
+                        });
+                        onAdd(item, { x: point.x - nodeWidth / 2, y: point.y - nodeHeight / 2 }, wireAt(event));
                     }}
-                    fitView fitViewOptions={fitOptions} snapToGrid snapGrid={[spacing, spacing]} preventScrolling={false}
+                    fitView fitViewOptions={{ ...fitOptions, minZoom: 0.56 }} snapToGrid snapGrid={[spacing, spacing]} preventScrolling={false}
                     ariaLabelConfig={ariaLabels} zoomOnScroll={false} minZoom={0.2} maxZoom={1.8}>
                     <Background gap={spacing} size={1.2} color="var(--route-dot)" />
                     <Controls showInteractive={false} />

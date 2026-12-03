@@ -101,8 +101,10 @@ export function StepLinks({ step, steps, graph, onWire, onEdge, onRemove, onUpda
     );
 }
 
-export function EdgeProperties({ edge, steps, onWire, onRemove, onInsert }) {
+export function EdgeProperties({ edge, steps, graph, onWire, onRemove, onInsert, onInsertExisting }) {
     const id = edgeKey(edge);
+    const attached = new Set(graph.edges.flatMap(({ from, to }) => [from, to]));
+    const free = steps.filter((step) => !attached.has(step.id));
     return (
         <div className="route-properties space-y-4">
             <header><h3>连线属性</h3><p>目标工序等待所有适用的前置工序完成。</p></header>
@@ -111,9 +113,11 @@ export function EdgeProperties({ edge, steps, onWire, onRemove, onInsert }) {
             <Select label="目标工序" value={edge.to} options={stepChoices(steps.filter((step) => step.id !== edge.from))}
                 onChange={(to) => to && onWire({ from: edge.from, to }, id)} />
             <div className="flex flex-wrap gap-2">
-                <RouteTool icon="plus" disabled={steps.length >= 60} onClick={() => onInsert(id)}>在线上插入工序</RouteTool>
+                <RouteTool icon="plus" disabled={steps.length >= 60 || graph.edges.length >= 240} onClick={() => onInsert(id)}>在线上插入工序</RouteTool>
                 <RouteTool icon="trash-2" onClick={() => onRemove(id)}>移除连线</RouteTool>
             </div>
+            {free.length > 0 && <Select label="插入已放置工序" value="" options={stepChoices(free)} disabled={graph.edges.length >= 240}
+                onChange={(value) => value && onInsertExisting(edge, value)} />}
         </div>
     );
 }
