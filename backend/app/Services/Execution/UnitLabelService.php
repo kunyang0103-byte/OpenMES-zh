@@ -107,7 +107,7 @@ class UnitLabelService
             return;
         }
         Execution::eligible($unit, $card);
-        Execution::require((Execution::nextStep($card, $plan)['number'] ?? null) === $step['number'], '本台当前不在锁定路线的贴标工序。');
+        Execution::require(Execution::readyStep($card, $plan, $step['number']) !== null, '本台当前不在锁定路线的贴标工序。');
         app(WorkOrderPreparation::class)->assertComplete($card->release_id, $plan);
         app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
         app(StationAssignments::class)->claim($unit, $card, $step, $station, $actor);
@@ -138,11 +138,18 @@ class UnitLabelService
         }
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '已报废或发运的设备不能从工位补打。');
         $plan = Execution::plan($card->release_id);
-        $step = Execution::nextStep($card, $plan) ?? collect($plan['steps'])->last();
+        $steps = Execution::readySteps($card, $plan);
+        $step = $steps[0] ?? collect($plan['steps'])->last();
         if ($label->confirmed_at === null) {
             Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的贴标工位补打。');
         } else {
-            $actual = app(StationAssignments::class)->actual($card, $step);
+            $assignments = app(StationAssignments::class);
+            if (Execution::hasGraph($plan) && $steps !== []) {
+                $step = collect($steps)->first(fn (array $candidate) => ($assignments->actual($card, $candidate) ?? $station) === $station
+                    && in_array($station, StationAssignments::stationIds($candidate), true));
+                Execution::require($step !== null, '请在本台当前工序的合格工位补打。');
+            }
+            $actual = $assignments->actual($card, $step);
             Execution::require($actual === null || $actual === $station, '请在本台本工序实际认领的工位补打。');
         }
         $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable');

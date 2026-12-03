@@ -17,7 +17,7 @@ class StepMaterials
     public function forOrder(WorkOrder $order): array
     {
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->orderBy('c.id')->get(['c.id', 'c.release_id', 'c.cycle', 'u.id as unit_id', 'u.status']);
+            ->where('c.work_order_id', $order->id)->orderBy('c.id')->get(['c.id', 'c.release_id', 'c.cycle', 'c.operation_cycles', 'u.id as unit_id', 'u.status']);
         // Removed parts stay in the consumption ledger. A later scan needs a
         // fresh signed unit of material even if the part was already removed.
         $components = DB::table('serial_unit_components as b')->join('serial_units as u', 'u.id', '=', 'b.serial_unit_id')
@@ -79,27 +79,26 @@ class StepMaterials
             ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
         foreach ($cards->whereNotIn('status', SerialUnit::TERMINAL_STATUSES) as $card) {
             $plan = $plans[$card->release_id];
-            $unitSteps = Execution::unitSteps($plan);
             $records = $passes->get($card->id, collect());
-            $done = $records->whereNotNull('finished_at')->pluck('step_no');
-            $step = collect($unitSteps)->first(fn ($candidate) => ! $done->contains($candidate['number']));
-            if (! $step) {
-                continue;
-            }
-            $number = $step['number'];
-            $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
-            $started = $number === $unitSteps[0]['number'] || $records->where('cycle', $card->cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
-                || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
-            if (! $started) {
-                continue;
-            }
-            foreach ($progress as $item) {
-                $remaining = max(0, $this->units($item['required'] - $item['installed']));
-                $direct = $this->key($item['id'], $item['revision']);
-                $pool = $this->pool($item['id'], $item['revision'], $card->release_id, $number);
-                $substitute = min($remaining, $this->free($inventory, $pool, null));
-                $this->reserve($inventory, $card->id, $pool, $substitute);
-                $this->reserve($inventory, $card->id, $direct, $remaining - $substitute);
+            $done = $records->whereNotNull('finished_at')->pluck('step_no')->all();
+            $first = array_column(Execution::readyAfter($plan, []), 'number');
+            foreach (Execution::readyAfter($plan, $done) as $step) {
+                $number = $step['number'];
+                $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
+                $started = in_array($number, $first, true)
+                    || $records->where('cycle', Execution::stepCycle($card, $number))->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
+                    || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
+                if (! $started) {
+                    continue;
+                }
+                foreach ($progress as $item) {
+                    $remaining = max(0, $this->units($item['required'] - $item['installed']));
+                    $direct = $this->key($item['id'], $item['revision']);
+                    $pool = $this->pool($item['id'], $item['revision'], $card->release_id, $number);
+                    $substitute = min($remaining, $this->free($inventory, $pool, null));
+                    $this->reserve($inventory, $card->id, $pool, $substitute);
+                    $this->reserve($inventory, $card->id, $direct, $remaining - $substitute);
+                }
             }
         }
 

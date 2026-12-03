@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class StationAssignments
 {
@@ -74,7 +75,31 @@ class StationAssignments
 
     private function key(object $card, array $step): array
     {
-        return ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
+        return ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])];
+    }
+
+    public function eligibleSteps(SerialUnit $unit, object $card, array $plan, User $actor, int $station, bool $shiftSupport = false): array
+    {
+        if (! Execution::can($actor, Execution::OPERATE) || $unit->tenant_id !== $actor->tenant_id) {
+            return [];
+        }
+        Execution::order($unit->work_order_id, $actor, false, $shiftSupport);
+        $production = app(UnitProductionService::class);
+
+        return array_values(array_filter(Execution::readySteps($card, $plan), function (array $step) use ($unit, $card, $plan, $actor, $station, $shiftSupport, $production) {
+            $actual = $this->actual($card, $step);
+            if ($actual !== null && $actual !== $station) {
+                return false;
+            }
+            try {
+                $this->qualify($unit->workOrder, $step, $station, $actor, shiftSupport: $shiftSupport);
+                $production->assertAvailable($unit, $card, $plan, $step, $actor, true);
+            } catch (ValidationException) {
+                return false;
+            }
+
+            return true;
+        }));
     }
 
     public function actual(object $card, array $step): ?int
@@ -95,7 +120,7 @@ class StationAssignments
         $key = $this->key($card, $step);
         // A valid completed pass from a previous cycle stays on the bench that completed it.
         $key['cycle'] = DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $step['number'])
-            ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle') ?? $card->cycle;
+            ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle') ?? $key['cycle'];
         return DB::table('execution_station_claims')->where($key)
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
     }
@@ -129,7 +154,7 @@ class StationAssignments
         Execution::require($this->occupied($station, true) < $bench->execution_capacity, '所选工位已达到并行容量，请选择其他合格工位。');
         DB::table('execution_station_claims')->insert([...$key, 'workstation_id' => $station, 'claimed_by' => $actor->id,
             'claimed_at' => now()->format('Y-m-d H:i:s.u')]);
-        Execution::event($unit, $actor, 'station_claimed', ['step' => $step['number'], 'cycle' => $card->cycle], $station);
+        Execution::event($unit, $actor, 'station_claimed', ['step' => $step['number'], 'cycle' => $key['cycle']], $station);
     }
 
     public function occupied(int $station, bool $lock = false): int
@@ -150,9 +175,11 @@ class StationAssignments
         }
     }
 
-    public function interrupt(object $card): void
+    public function interrupt(object $card, ?array $numbers = null): void
     {
-        DB::table('execution_station_claims')->where('card_id', $card->id)->whereNull('released_at')->update(['released_at' => now()]);
+        DB::table('execution_station_claims')->where('card_id', $card->id)->whereNull('released_at')
+            ->when($numbers !== null, fn ($query) => $query->whereIn('step_no', $numbers))
+            ->update(['released_at' => now()]);
     }
 
     public function returnBlocker(SerialUnit $unit, object $card, array $step, object $claim): ?string
@@ -187,7 +214,7 @@ class StationAssignments
         Execution::require($blocker === null, $blocker ?? '');
         app(TestReportService::class)->cancelUnused($unit, $card, $step, $actor);
         DB::table('execution_station_claims')->where('id', $a->id)->delete();
-        Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $card->cycle,
+        Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $a->cycle,
             'claimed_by' => $a->claimed_by, 'reason' => trim($reason)], $station);
     }
 }

@@ -24,7 +24,7 @@ class StationActionSequence
 
     public static function pass(object $card, array $step): Builder
     {
-        return DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])
+        return DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])])
             ->whereNull('invalidated_at');
     }
 
@@ -42,11 +42,11 @@ class StationActionSequence
         $pass = self::pass($card, $step)->first();
         $record ??= json_decode($pass->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR);
         $signatures = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
-            'cycle' => $card->cycle, 'kind' => 'signer'])->pluck('task_key')->all();
+            'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'signer'])->pluck('task_key')->all();
         return $this->rows($step, $record, $signatures, function (string $kind) use ($unit, $card, $step, $record, $pass, $materials) {
             return match ($kind) {
                 'unit_label_confirm' => (bool) app(UnitLabelService::class)->record($card)?->confirmed_at,
-                'timed_operation' => (bool) $pass?->started_at,
+                'timed_operation' => (bool) self::timedActionAt($record, $pass?->started_at),
                 'device_test' => TestReportService::requirementsMet($card, $step),
                 'material_bind' => self::materialComplete($step, $record, $materials ??
                     app(UnitProductionService::class)->materialProgress($unit, Execution::plan($card->release_id), $step['number'])),
@@ -55,6 +55,11 @@ class StationActionSequence
                 default => false,
             };
         });
+    }
+
+    private static function timedActionAt(array $record, ?string $startedAt): ?string
+    {
+        return array_key_exists('timed_action_at', $record) ? $record['timed_action_at'] : $startedAt;
     }
 
     public static function materialComplete(array $step, array $record, array $materials): bool
@@ -108,14 +113,14 @@ class StationActionSequence
     public function assertTestTime(SerialUnit $unit, object $card, array $plan, array $step, Carbon $tested): void
     {
         $actions = self::actions($step);
-        if ($actions === []) {
+        if ($actions === [] && ! Execution::hasGraph($plan)) {
             return;
         }
         $prerequisites = collect($actions)->takeUntil(fn ($action) => $action['kind'] === 'device_test');
         $record = $this->record($card, $step);
         $dates = $prerequisites->map(fn ($action) => $record['action_records'][$action['id']]['performed_at'] ?? null)
             ->filter()->values();
-        $earlierSteps = collect($plan['steps'])->takeUntil(fn ($prior) => $prior['number'] === $step['number'])->pluck('number');
+        $earlierSteps = Execution::predecessorNumbers($plan, $step['number']);
         $dates->push(DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $earlierSteps)
             ->whereNull('invalidated_at')->max('finished_at'));
         $kinds = $prerequisites->pluck('kind');
@@ -123,7 +128,7 @@ class StationActionSequence
             $dates->push(app(UnitLabelService::class)->record($card)?->confirmed_at);
         }
         if ($kinds->contains('timed_operation')) {
-            $dates->push(self::pass($card, $step)->value('started_at'));
+            $dates->push(self::timedActionAt($record, self::pass($card, $step)->value('started_at')));
         }
         if ($kinds->contains('material_bind')) {
             $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
@@ -134,7 +139,7 @@ class StationActionSequence
         }
         $signers = $prerequisites->flatMap(fn ($action) => [$action['id'].'_1', $action['id'].'_2'])->all();
         $dates->push(DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
-            'cycle' => $card->cycle, 'kind' => 'signer'])->whereIn('task_key', $signers)->max('performed_at'));
+            'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'signer'])->whereIn('task_key', $signers)->max('performed_at'));
         Execution::require($dates->filter()->every(fn ($date) => $tested->gte(Carbon::parse($date)->startOfSecond())),
             '测试实际时间早于前序动作的完成时间。');
     }
@@ -197,7 +202,7 @@ class StationActionSequence
             $key = $action['id'];
             $record['action_records'][$key] = ['value' => $requested[$key], 'performed_by' => $actor->id, 'performed_at' => now()->toIso8601String()];
             Execution::event($unit, $actor, 'station_action_recorded', [
-                'step' => $step['number'], 'cycle' => $card->cycle, 'action' => $key,
+                'step' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number']), 'action' => $key,
                 'name' => $action['name'], 'value' => $requested[$key],
             ], $station);
         }
@@ -208,7 +213,7 @@ class StationActionSequence
 
     public function write(object $card, array $step, array $record): void
     {
-        DB::table('execution_passes')->updateOrInsert(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle],
+        DB::table('execution_passes')->updateOrInsert(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])],
             ['production_record' => Execution::json($record)]);
     }
 

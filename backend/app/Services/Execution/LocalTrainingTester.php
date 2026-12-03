@@ -32,11 +32,11 @@ class LocalTrainingTester
         Execution::authorize($actor, Execution::DEVICE);
         abort_unless(self::enabledFor($unit), 403);
         $card = Execution::card($unit);
-        $next = Execution::nextStep($card, Execution::plan($card->release_id));
-        Execution::require($next && $next['number'] === $number && $next['test'], '该台当前工序没有待上报的测试。');
+        $next = Execution::readyStep($card, Execution::plan($card->release_id), $number);
+        Execution::require($next && $next['test'], '该台当前工序没有待上报的测试。');
         $station = Workstation::findOrFail(app(StationAssignments::class)->at($unit, $card, $next, $actor, null, true));
-        $run = new TestRun($unit->display_id, $unit->psn, 'TRAIN-'.$card->id.'-'.$card->cycle.'-'.$number, $verdict, null, CarbonImmutable::now(), $station->code,
+        $run = new TestRun($unit->display_id, $unit->psn, 'TRAIN-'.$card->id.'-'.Execution::stepCycle($card, $number).'-'.$number, $verdict, null, CarbonImmutable::now(), $station->code,
             null, $actor->username, [['id' => 'SIM', 'name' => '本机演练判定', 'verdict' => $verdict, 'duration_ms' => null, 'measurements' => []]]);
-        app(TestLogImporter::class)->import($run, ['operator' => $actor, 'workstation' => $station, 'source' => 'local_training_simulator']);
+        app(TestLogImporter::class)->import($run, ['operator' => $actor, 'workstation' => $station, 'source' => 'local_training_simulator', 'operation_number' => $number]);
     }
 }

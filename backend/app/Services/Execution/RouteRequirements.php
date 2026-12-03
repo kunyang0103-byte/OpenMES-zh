@@ -53,9 +53,24 @@ class RouteRequirements
 
     public static function packStep(array $plan): ?array
     {
+        if (Execution::hasGraph($plan)) {
+            return collect($plan['steps'])->first(fn (array $step) => $step['traveler']['pack_to_stock'] ?? false);
+        }
         $last = collect($plan['steps'])->last();
 
         return ($last['traveler']['pack_to_stock'] ?? false) ? $last : null;
+    }
+
+    public static function inspectionSteps(array $plan): array
+    {
+        $packing = self::packStep($plan);
+
+        return array_values(array_filter(Execution::unitSteps($plan), fn (array $step) => $step['number'] !== ($packing['number'] ?? null)));
+    }
+
+    public static function inspectionStep(array $plan): ?array
+    {
+        return collect(self::inspectionSteps($plan))->last();
     }
 
     /** The controller holds the order and serial row locks for this entire action. */
@@ -65,7 +80,7 @@ class RouteRequirements
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
-        $step = Execution::step($plan, $number);
+        $step = Execution::unitStep($plan, $number);
         $task = collect($step['traveler'][$kind === 'feeder' ? 'feeders' : 'signers'] ?? [])->firstWhere('key', $key);
         Execution::require((bool) $task, '任务与已下达的工艺不符。');
         $assignments = app(StationAssignments::class);
@@ -82,7 +97,7 @@ class RouteRequirements
             Execution::require((int) $task['station'] === $station, '任务责任工位与已下达的工艺不符。');
             Execution::qualify($actor, $station, $critical);
         }
-        $identity = ['card_id' => $card->id, 'cycle' => $card->cycle, 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
+        $identity = ['card_id' => $card->id, 'cycle' => Execution::stepCycle($card, $number), 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
         $reference = $kind === 'feeder' ? trim((string) $reference) : null;
         Execution::require($kind !== 'feeder' || $reference !== '', '请扫描本次预装件的唯一标识。');
         Execution::require(! $reference || ! PreassemblyInventory::isStockCode($reference), '通用预装码须在主线完工时按工单预留扫码并入。');
@@ -92,10 +107,13 @@ class RouteRequirements
 
             return;
         }
-        $next = Execution::nextStep($card, $plan);
-        Execution::require($next && $next['number'] <= $number, '该台已越过这道工序。');
+        $pending = collect(Execution::pendingSteps($card, $plan))->contains('number', $number);
+        Execution::require($pending, '该台已越过这道工序。');
         if ($repair = Execution::openRework($card)) {
-            Execution::require(in_array($repair->status, ['claimed', 'awaiting_retest'], true) && $number >= $repair->target_step
+            $inRepair = Execution::hasGraph($plan)
+                ? ($repair->status === 'claimed' ? $number === $repair->target_step : Execution::allowsRetestStep($plan, $repair, $number))
+                : $number >= $repair->target_step;
+            Execution::require(in_array($repair->status, ['claimed', 'awaiting_retest'], true) && $inRepair
                 && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) && empty($unit->extra_data['hold'])
                 && ! Execution::holds($card)->where('kind', '!=', 'test')->exists(), '返工尚未签收或仍有其他冻结。');
             $blocker = Execution::orderBlocker($unit->workOrder);
@@ -104,10 +122,10 @@ class RouteRequirements
             Execution::eligible($unit, $card);
         }
         if ($kind === 'signer') {
-            Execution::require($next['number'] === $number, '请在本台到达共同作业工序后签认。');
+            Execution::require(Execution::readyStep($card, $plan, $number) !== null, '请在本台到达共同作业工序后签认。');
             app(StationActionSequence::class)->assertSignerReady($unit, $card, $step, $key);
             $pair = StationActionSequence::signerPair($step, $key);
-            Execution::require(! DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'cycle' => $card->cycle,
+            Execution::require(! DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'cycle' => $identity['cycle'],
                 'step_no' => $number, 'kind' => 'signer', 'performed_by' => $actor->id])
                 ->when($pair !== [], fn ($query) => $query->whereIn('task_key', $pair))->exists(), '两个责任岗位须由不同人员分别签认。');
         }
@@ -115,7 +133,7 @@ class RouteRequirements
             'workstation_id' => $station, 'performed_by' => $actor->id, 'notes' => $notes, 'performed_at' => now()]);
         Execution::require($written === 1, '预装件标识已被占用，或任务已登记。');
         Execution::event($unit, $actor, $kind === 'feeder' ? 'preassembly_completed' : 'station_cosigned',
-            ['step' => $number, 'task' => $task['label'], 'role' => $task['responsible'], 'reference' => $reference, 'notes' => $notes, 'cycle' => $card->cycle], $station);
+            ['step' => $number, 'task' => $task['label'], 'role' => $task['responsible'], 'reference' => $reference, 'notes' => $notes, 'cycle' => $identity['cycle']], $station);
     }
 
     public function assertFeedersReady(object $card, array $step): void
@@ -124,7 +142,7 @@ class RouteRequirements
         if (! $feeders) {
             return;
         }
-        $done = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle, 'kind' => 'feeder'])->pluck('task_key')->all();
+        $done = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'feeder'])->pluck('task_key')->all();
         Execution::require(! array_diff(array_column($feeders, 'key'), $done), '请先完成本工序需要的预装支线。');
     }
 
@@ -134,7 +152,7 @@ class RouteRequirements
         if (! $meta) {
             return ['feeders' => [], 'fields' => []];
         }
-        $rows = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])->get();
+        $rows = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])])->get();
         $links = [];
         foreach ($meta['feeders'] ?? [] as $feeder) {
             $row = $rows->first(fn ($r) => $r->kind === 'feeder' && $r->task_key === $feeder['key']);

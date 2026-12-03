@@ -131,7 +131,7 @@ class TestLogImporter
                 'skip_fail_policy' => ! empty($options['record_only']),
                 'notes' => $this->notes($run),
                 'processed_at' => $run->processedAt(),
-            ], true, $options['manual_evidence'] ?? [], $options['production_report'] ?? []);
+            ], true, $options['manual_evidence'] ?? [], $options['production_report'] ?? [], $options['operation_number'] ?? null);
 
             return ['status' => self::IMPORTED, 'unit' => $unit->fresh(), 'entry' => $entry];
         });

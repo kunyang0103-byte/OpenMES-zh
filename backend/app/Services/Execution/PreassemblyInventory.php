@@ -179,7 +179,7 @@ class PreassemblyInventory
             if (DB::table(self::PARTS)->where('source_card_id', $card->id)->exists()) {
                 return;
             }
-            Execution::require($batch->status === 'open' && $this->sourceIsGood($card, $unit) && ! Execution::nextStep($card, $plan),
+            Execution::require($batch->status === 'open' && $this->sourceIsGood($card, $unit) && Execution::pendingSteps($card, $plan) === [],
                 '预装件须在支线工单完成受控生产且无冻结后才能交接。');
             Execution::require(ReceivingLocation::whereKey($batch->location_id)->where('is_active', true)
                 ->whereHas('warehouse', fn ($q) => $q->where('is_active', true))->exists(), '交接位已停用。');
