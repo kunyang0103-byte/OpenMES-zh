@@ -29,13 +29,28 @@ export default function SerialQueuePanel({ desk, loading }) {
                     </ul>
                 </section>
             )}
+            {desk.material_waits?.length > 0 && (
+                <section aria-label="工序待料">
+                    <h3 className="mb-2 text-sm font-semibold">工序待料</h3>
+                    <ul className="divide-y divide-om-line text-sm">
+                        {desk.material_waits.map((row) => (
+                            <li key={row.href} className="py-2">
+                                <Link href={row.href} className="font-semibold text-om-accent">{row.identifier} · {row.place}</Link>
+                                <p className="text-om-muted">
+                                    {row.shortages.map((m) => `${m.code}${m.revision ? ` ${m.revision}` : ''} 缺 ${m.short}`).join('、')}
+                                </p>
+                            </li>
+                        ))}
+                    </ul>
+                </section>
+            )}
             {desk.remaining > 0 && (
                 <div className="text-sm">
                     <p>
                         已上线 {desk.launched} 台 · 剩余 {desk.remaining} 台
                     </p>
                     {desk.shortages.length > 0 && (
-                        <p className="mt-1 text-om-muted">下一台开工前还需签收 {desk.shortages.length} 种物料</p>
+                        <p className="mt-1 text-om-muted">下一台首站缺 {desk.shortages.length} 种物料</p>
                     )}
                 </div>
             )}
@@ -56,7 +71,7 @@ export default function SerialQueuePanel({ desk, loading }) {
             {!desk.blocker && !desk.launched && !desk.can_launch && desk.remaining > 0 && (
                 <p className="text-sm text-om-muted">等待首站操作员上线。</p>
             )}
-            {desk.units.length > 0 && !desk.tasks.length && (
+            {desk.units.length > 0 && !desk.tasks.length && !desk.material_waits?.length && (
                 <p className="text-sm text-om-muted">
                     {desk.status === 'DONE' ? '该工单已完工。' : '当前没有需要本岗位办理的工序。'}
                 </p>

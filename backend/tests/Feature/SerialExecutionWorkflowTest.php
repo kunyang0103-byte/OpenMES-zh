@@ -156,6 +156,91 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'start', [...$p, 'number' => 2, 'station_id' => $this->stations[1]]);
     }
 
+    public function test_frozen_step_materials_are_reserved_only_for_work_that_has_reached_the_step(): void
+    {
+        $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id);
+        $rows = json_decode($bom->value('materials'), true, 512, JSON_THROW_ON_ERROR);
+        $bom->update(['materials' => json_encode([$rows[0], [...$rows[0], 'step' => 2]], JSON_THROW_ON_ERROR)]);
+        $this->setupOrder(2);
+        $receipt = $this->receive(3, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $firstTransfer = $this->transfer(2, 'CURRENT-STEPS');
+        DB::table('execution_transfers')->where('id', $firstTransfer)->update(['received_qty' => null]);
+        $this->launch(1);
+        $this->launch(2);
+        foreach ([1, 2] as $number) {
+            $assembly = ['serial' => 'E-PSN-'.$number, 'number' => 1, 'station_id' => $this->stations[0]];
+            $this->act('operator', 'bind', [...$assembly, 'lot' => $this->lot, 'quantity' => 1]);
+            $this->act('quality', 'ipqc', [...$assembly, 'scope' => 'unit', 'passed' => true, 'reason' => '检验合格']);
+            $this->act('operator', 'finish', [...$assembly, 'checks' => ['装配方向正确', '已阅读作业指导']]);
+        }
+        $first = ['serial' => 'E-PSN-1', 'number' => 2, 'station_id' => $this->stations[1]];
+        $second = [...$first, 'serial' => 'E-PSN-2'];
+        $panel = '/operator/work-order/'.$this->order->id.'/panel?line='.$this->fixture['line']->id;
+        $this->asRole('operator')->getJson($panel)->assertJsonCount(2, 'serial_work.material_waits')
+            ->assertJsonPath('serial_work.material_waits.0.shortages.0.revision', 'A');
+        $unit = SerialUnit::findByIdentifier('E-PSN-1');
+        $this->get('/operator/work-order/'.$this->order->id.'/traveler?unit='.$unit->id)
+            ->assertInertia(fn ($page) => $page->where('progress.material_shortages.0.code', 'CDU-PUMP'));
+        $this->act('operator', 'start', $first, false);
+        $this->transfer(1, 'LATER-STEP');
+        $this->act('operator', 'start', $first);
+        $this->act('operator', 'start', $second, false);
+        $this->asRole('operator')->getJson($panel)->assertJsonCount(1, 'serial_work.material_waits')
+            ->assertJsonPath('serial_work.material_waits.0.identifier', 'E-PSN-2');
+        $this->act('operator', 'bind', [...$first, 'number' => 1, 'lot' => $this->lot, 'quantity' => 1], false);
+        $this->act('operator', 'bind', [...$first, 'lot' => $this->lot, 'quantity' => 1]);
+        $this->act('operator', 'bind', [...$first, 'lot' => $this->lot, 'quantity' => 1]);
+        $this->assertSame([1, 2], $unit->components()->orderBy('id')->get()->map(fn ($part) => $unit->batch->steps()->findOrFail($part->batch_step_id)->step_number)->all());
+        $this->act('operator', 'bind', [...$second, 'lot' => $this->lot, 'quantity' => 1], false);
+    }
+
+    public function test_short_material_receipts_keep_original_quantities_and_allow_audited_adjustments_once(): void
+    {
+        $this->setupOrder(20);
+        $receipt = $this->receive(20, 10, '1');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post("/operator/receiving/{$receipt->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $transfer = ['order_id' => $this->order->id, 'lot' => $this->lot, 'quantity' => 10];
+        $issue = fn ($ref) => $this->act('receiving', 'dispatch-material', [...$transfer, 'reference' => $ref]);
+        $issue('SUPPLEMENT-ORIGINAL');
+        $signed = [...$transfer, 'transfer_id' => DB::table('execution_transfers')->value('id'), 'quantity' => 9];
+        $this->act('operator', 'sign-material', $signed);
+        $this->act('operator', 'sign-material', $signed);
+        $this->act('operator', 'sign-material', [...$signed, 'quantity' => 10], false);
+        $this->asRole('receiving')->get('/operator/execution?area=materials&order=E2E')
+            ->assertInertia(fn ($page) => $page->where('order.transfers.0.quantity', 10)
+                ->where('order.transfers.0.initial_received_qty', 9)->where('order.transfers.0.pending_qty', 1));
+        for ($i = 1; $i <= 9; $i++) {
+            $this->launch($i);
+        }
+        $this->launch(10, false);
+        $extra = [...$signed, 'quantity' => 1, 'reference' => 'SUPPLEMENT-1', 'reason' => '核对补到一件'];
+        $this->act('operator', 'supplement-material', $extra);
+        $this->act('operator', 'supplement-material', $extra);
+        $this->act('operator', 'supplement-material', [...$extra, 'quantity' => 0.5], false);
+        $this->launch(10);
+
+        $issue('WRITE-OFF-ORIGINAL');
+        $writeOffId = DB::table('execution_transfers')->where('reference', 'WRITE-OFF-ORIGINAL')->value('id');
+        $this->act('operator', 'sign-material', [...$signed, 'transfer_id' => $writeOffId]);
+        $writeOff = [...$extra, 'transfer_id' => $writeOffId, 'reference' => 'WRITE-OFF-1', 'reason' => '仓库查明一件已丢失'];
+        $this->act('receiving', 'write-off-material', $writeOff);
+        $this->act('receiving', 'write-off-material', $writeOff);
+        $this->act('operator', 'supplement-material', [...$writeOff, 'reference' => 'LATE-RX'], false);
+        $this->assertDatabaseCount('execution_transfer_adjustments', 2);
+        $this->assertDatabaseHas('execution_transfers', ['id' => $writeOffId, 'quantity' => 10, 'received_qty' => 9, 'written_off_qty' => 1]);
+        $this->assertDatabaseHas('execution_transfers', ['id' => $signed['transfer_id'], 'quantity' => 10, 'received_qty' => 9, 'supplemented_qty' => 1]);
+        $lot = MaterialLot::where('lot_number', $this->lot)->sole();
+        $handoff = app(\App\Services\Execution\MaterialHandoffService::class);
+        $this->assertSame(19.0, $handoff->netSigned($this->order->id, $lot->id));
+        $this->assertEquals(0, $lot->quantity_available);
+        $this->act('receiving', 'return-material', [...$writeOff, 'reference' => 'RETURN-AFTER-WRITE-OFF', 'reason' => '退回一件实物']);
+        $this->assertSame(18.0, $handoff->netSigned($this->order->id, $lot->id));
+        $this->assertEquals(1, $lot->fresh()->quantity_available);
+    }
+
     public function test_personal_workspace_and_legacy_unit_links_open_the_correct_role_and_traveler(): void
     {
         $this->setupOrder(2);

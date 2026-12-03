@@ -5,12 +5,12 @@ export default function MaterialReadyList({ availability }) {
     if (!availability) return null;
     return (
         <section className="rounded-om border border-om-line bg-om-card p-4 my-3 space-y-2">
-            <h3 className="font-semibold">当前可领物料 · 可配 {availability.capacity} 台</h3>
+            <h3 className="font-semibold">仓库可发物料</h3>
             <div className="overflow-auto">
                 <table className="w-full text-sm text-left">
                     <thead>
                         <tr>
-                            {['物料编码 / 名称', '版本', '每台用量', '可领数量', '库位 / 批次'].map((h) => (
+                            {['物料编码 / 名称', '版本', '工序用量 / 台', '可领数量', '库位 / 批次'].map((h) => (
                                 <th className="px-2 py-2 border-b border-om-line" key={h}>
                                     {h}
                                 </th>
@@ -25,7 +25,9 @@ export default function MaterialReadyList({ availability }) {
                                 </td>
                                 <td className="px-2 py-2">{m.revision || '—'}</td>
                                 <td className="px-2 py-2">
-                                    {m.per_unit} {m.unit}
+                                    {m.steps.map((step) => (
+                                        <div key={step.number}>{step.name || `工序 ${step.number}`} · {step.qty} {m.unit}</div>
+                                    ))}
                                 </td>
                                 <td className="px-2 py-2">
                                     {m.available} {m.unit}

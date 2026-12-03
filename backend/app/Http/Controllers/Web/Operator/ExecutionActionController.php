@@ -58,7 +58,8 @@ class ExecutionActionController extends Controller
             'qualify' => ['person_id' => $id, 'station_id' => $id, 'expiry' => 'required|date_format:Y-m-d|after_or_equal:today'],
             'certify' => ['qualification_id' => $id],
             'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text],
-            'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty],
+            'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => 'required|numeric|decimal:0,3|min:0|max:999999999'],
+            'supplement-material', 'write-off-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'return-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'extra' => [...$order, 'material_id' => $id, 'material_revision' => 'nullable|string|max:80', 'quantity' => $qty, 'reason' => $reason],
             'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
@@ -68,7 +69,7 @@ class ExecutionActionController extends Controller
             'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
             'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
             'finish' => [...$unit, ...$station, ...$checks,...$entries],
-            'bind' => [...$unit, 'station_id' => $id, 'lot' => $text, 'quantity' => $qty],
+            'bind' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'lot' => $text, 'quantity' => $qty],
             'remove' => [...$unit, 'station_id' => $id, 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
@@ -129,6 +130,9 @@ class ExecutionActionController extends Controller
                         break;
                     case 'sign-material': $material->sign($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $actor);
                         break;
+                    case 'supplement-material': case 'write-off-material':
+                        $material->adjustDiscrepancy($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $d['reference'], $d['reason'], $actor, $action === 'write-off-material');
+                        break;
                     case 'return-material': $material->returnMaterial($order, $d['transfer_id'], $d['lot'], (float) $d['quantity'], $d['reference'], $d['reason'], $actor);
                         break;
                     case 'extra': $material->extra($order, $d['material_id'], (float) $d['quantity'], $d['reason'], $actor, $d['material_revision'] ?? null);
@@ -157,7 +161,8 @@ class ExecutionActionController extends Controller
                     case 'finish': $production->finish($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $actor,$d['feeders']??[], $d['records']??[]);
                         break;
                     case 'bind': Execution::card($unit);
-                        $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'], 'quantity' => (float) $d['quantity']]);
+                        $trace->bindComponent($unit, $d['lot'], $actor, ['workstation_id' => (int) $d['station_id'],
+                            'step_number' => $d['number'] ?? null, 'quantity' => (float) $d['quantity']]);
                         break;
                     case 'remove': Execution::card($unit);
                         $trace->unbindComponent($unit->components()->findOrFail($d['component_id']), $actor, $d['reason'], (int) $d['station_id']);

@@ -5,15 +5,34 @@ namespace App\Services\Execution;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Support\InspectionPermissions;
 use Illuminate\Support\Facades\DB;
 
 class MaterialReadiness
 {
+    public function forOrder(WorkOrder $order, User $actor): array
+    {
+        $plan = Execution::plan($order->execution_release_id);
+        $availability = $this->forPlan($plan, $actor);
+        $releases = DB::table('execution_cards')->where('work_order_id', $order->id)->where('release_id', '!=', $order->execution_release_id)
+            ->whereNull('completed_at')->distinct()->pluck('release_id');
+        foreach ($releases as $id) {
+            $previous = $this->forPlan(Execution::plan($id), $actor);
+            foreach ($previous['items'] as $item) {
+                if (! collect($availability['items'])->contains(fn ($active) => $active['code'] === $item['code'] && $active['revision'] === $item['revision'])) {
+                    $availability['items'][] = $item;
+                }
+            }
+        }
+
+        return $availability;
+    }
+
     /** Unissued warehouse stock, in the exact material revision frozen on the order. */
     public function forPlan(array $plan, User $actor): array
     {
-        $bom = collect($plan['bom']);
+        $bom = collect(Execution::directBom($plan));
         $master = Material::where('tenant_id', $actor->tenant_id)->whereIn('id', $bom->pluck('id'))->get()->keyBy('id');
         $stock = DB::table('warehouse_stocks as s')->join('material_lots as l', 's.material_lot_id', '=', 'l.id')
             ->join('warehouses as w', 'w.id', '=', 's.warehouse_id')->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')
@@ -26,6 +45,7 @@ class MaterialReadiness
                 'w.code as warehouse', 'loc.code as bin', 'r.id as receipt_id', 'r.material_revision']);
         $items = [];
         $capacity = null;
+        $steps = collect($plan['steps'] ?? [])->pluck('name', 'number');
         foreach ($bom->groupBy(fn ($m) => json_encode([$m['id'], $m['revision']])) as $entries) {
             $m = $entries->first();
             $lots = [];
@@ -42,7 +62,8 @@ class MaterialReadiness
             $canMake = $need > 0 ? (int) floor(round($available / $need, 8)) : 0;
             $capacity = $capacity === null ? $canMake : min($capacity, $canMake);
             $items[] = ['code' => $m['code'], 'name' => $master->get($m['id'])?->name, 'revision' => $m['revision'], 'per_unit' => $need,
-                'unit' => $master->get($m['id'])?->unit_of_measure, 'available' => $available, 'lots' => $lots];
+                'unit' => $master->get($m['id'])?->unit_of_measure, 'available' => $available, 'lots' => $lots,
+                'steps' => $entries->map(fn ($entry) => ['number' => $entry['step'], 'name' => $steps->get($entry['step']), 'qty' => $entry['qty']])->values()->all()];
         }
 
         return ['capacity' => $capacity ?? 0, 'items' => $items];

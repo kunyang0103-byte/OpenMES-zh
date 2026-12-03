@@ -388,6 +388,7 @@ function Detail({ step, feeder, node }) {
     );
     const pendingFinish = acting ? p.progress.blockers : [];
     const parts = acting ? p.progress.materials : [];
+    const materialShortages = acting ? p.progress.material_shortages ?? [] : [];
     const missingParts = parts.filter((part) => part.installed < part.required);
     const packAddress =
         p.line &&
@@ -424,6 +425,26 @@ function Detail({ step, feeder, node }) {
                 ]}
             />
             {step.instruction && <p className="tr-note">{step.instruction}</p>}
+            {parts.map((part) => (
+                <p className="tr-item" key={`${part.code}/${part.revision}`}>
+                    {part.code}{part.revision && ` · 版本 ${part.revision}`} · 应装 {part.required} / 已装 {part.installed}
+                </p>
+            ))}
+            {materialShortages.length > 0 && (
+                <div className="tr-item" role="status">
+                    <strong>本工序待料</strong>
+                    <ul>
+                        {materialShortages.map((m) => (
+                            <li key={`${m.code}/${m.revision}`}>{m.code}{m.revision && ` · 版本 ${m.revision}`} · 缺 {m.short}</li>
+                        ))}
+                    </ul>
+                    {p.desk.materials_link && (
+                        <Link className="tr-button tr-secondary" href={'/operator/execution?area=materials&order=' + encodeURIComponent(order.order_no)}>
+                            查看本工单领退料
+                        </Link>
+                    )}
+                </div>
+            )}
             {(pass?.checks ?? []).map((c) => (
                 <p className="tr-item" key={c}>
                     ✓ {c}
@@ -504,14 +525,15 @@ function Detail({ step, feeder, node }) {
             )}
             {acting && feedersReady && canOperate && permit(step.station, step.critical) && !fqcLast && (
                 <>
-                    {step.timed && !pass?.started_at && <Submit {...common} action="start" title="登记工位开工" />}
-                    {missingParts.length > 0 && (
+                    {step.timed && !pass?.started_at && !materialShortages.length && <Submit {...common} action="start" title="登记工位开工" />}
+                    {missingParts.length > 0 && !materialShortages.length && (
                         <Submit
                             node={node}
                             action="bind"
                             title="扫描并绑定部件"
                             fixed={{
                                 station_id: step.station,
+                                number: step.number,
                                 ...(missingParts.every((part) => part.required - part.installed === 1)
                                     ? { quantity: 1 }
                                     : {}),
@@ -887,7 +909,7 @@ export default function WorkOrderTraveler() {
                             </p>
                             {p.desk.shortages.length ? (
                                 <>
-                                    <p>下一台上线前需要产线签收以下物料。</p>
+                                    <p>下一台首站作业缺少以下已签收物料。</p>
                                     <ul>
                                         {p.desk.shortages.map((m) => (
                                             <li key={m.code + '-' + m.revision}>
@@ -1157,7 +1179,7 @@ export default function WorkOrderTraveler() {
                     <MaterialReadyList availability={p.availableMaterials} />
                     <h2>本工单原材与领用记录</h2>
                     <Table
-                        headers={['物料', '来料批号', '采购单 / 送货单', '来料检验', '发料 / 签收', '数量']}
+                        headers={['物料', '来料批号', '采购单 / 送货单', '来料检验', '发料 / 签收', '领料凭据', '数量']}
                         rows={materials.map((m) => [
                             m.code + ' · ' + m.name,
                             m.lot_number,
@@ -1172,7 +1194,13 @@ export default function WorkOrderTraveler() {
                                 )
                             ) : null,
                             [m.warehouse, m.receiver].filter(Boolean).join(' / '),
-                            Number(m.quantity),
+                            m.reference,
+                            <span>
+                                仓发 {Number(m.quantity)} · {m.signed_at
+                                    ? `实收 ${m.total_received_qty} · 退 ${Number(m.returned_qty)} · 核销 ${Number(m.written_off_qty)} · 待核 ${m.pending_qty} · 净签收 ${m.net_qty}`
+                                    : '待签收'}
+                                {m.document_state !== 'posted' && ' · 凭据未过账'}
+                            </span>,
                         ])}
                     />
                     <h3>本台装入部件</h3>

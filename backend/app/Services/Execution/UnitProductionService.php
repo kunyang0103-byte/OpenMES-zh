@@ -16,7 +16,7 @@ use Illuminate\Support\Facades\DB;
 
 class UnitProductionService
 {
-    public function __construct(private MaterialHandoffService $materials) {}
+    public function __construct(private MaterialHandoffService $materials, private StepMaterials $stepMaterials) {}
 
     public function launch(WorkOrder $order, string $psn, User $actor, ?int $station = null, ?string $sn = null, ?string $requestKey = null): SerialUnit
     {
@@ -57,8 +57,7 @@ class UnitProductionService
         }
         $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
         Execution::require($count < $order->planned_qty, '上线台数已达到工单计划。');
-        $shortages = $this->launchShortages($order,$plan);
-        Execution::require(!$shortages, '产线已签收的合格物料不足以开工：'.implode('、',array_column($shortages,'code')));
+        $this->assertNoMaterialShortages($this->launchShortages($order, $plan));
         $batches = $order->batches()->where('snapshot_version', $plan['version'])->orderBy('id')->get();
         $batch = $batches->first(fn ($b) => DB::table('execution_cards')->where('batch_id', $b->id)->count() < $b->target_qty);
         $batch ??= app(WorkOrderService::class)->createBatch($order, $order->planned_qty - $count, $first['station']);
@@ -87,47 +86,21 @@ class UnitProductionService
         return $unit;
     }
 
-    /** Compare the signed quantities to all previously launched units and one additional unit. */
-    public function launchShortages(WorkOrder $order, array $plan): array
+    public function launchShortages(WorkOrder $order, array $plan, ?array $inventory = null): array
     {
-        $keyFor = static fn ($material, $revision) => json_encode([(int) $material, $revision], JSON_THROW_ON_ERROR);
-        $needed = [];
-        foreach ($plan['bom'] as $item) {
-            $key = $keyFor($item['id'], $item['revision']);
-            $needed[$key] ??= ['code' => $item['code'], 'revision' => $item['revision'], 'qty' => 0.0];
-            $needed[$key]['qty'] += $item['qty'];
-        }
-        $launched = DB::table('execution_cards')->where('work_order_id', $order->id)
-            ->groupBy('release_id')->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
-        $releases = DB::table('execution_releases')->whereIn('id', $launched->keys())->pluck('plan', 'id');
-        foreach ($releases as $releaseId => $saved) {
-            foreach (json_decode($saved, true, 512, JSON_THROW_ON_ERROR)['bom'] as $item) {
-                $key = $keyFor($item['id'], $item['revision']);
-                if (isset($needed[$key])) {
-                    $needed[$key]['qty'] += $item['qty'] * $launched[$releaseId];
-                }
-            }
-        }
-        $signed = DB::table('execution_transfers')->where('work_order_id', $order->id)->whereNotNull('signed_at')
-            ->groupBy('material_lot_id')->selectRaw('material_lot_id, sum(quantity - returned_qty) as qty')->pluck('qty', 'material_lot_id');
-        $lots = MaterialLot::whereIn('id', $signed->keys())->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
-            ->get(['id', 'material_id', 'inspection_id', 'extra_data']);
-        $revisions = \App\Models\PurchaseReceipt::whereIn('inspection_id', $lots->pluck('inspection_id')->filter())
-            ->pluck('material_revision', 'inspection_id');
-        $available = [];
-        foreach ($lots as $lot) {
-            $revision = $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null);
-            $key = $keyFor($lot->material_id, $revision);
-            $available[$key] = ($available[$key] ?? 0) + $signed[$lot->id];
-        }
-        $shortages = [];
-        foreach ($needed as $key => $item) {
-            $missing = round($item['qty'], 3) - round($available[$key] ?? 0, 3);
-            if ($missing > 0) {
-                $shortages[] = ['code' => $item['code'], 'revision' => $item['revision'], 'short' => round($missing, 3)];
-            }
-        }
-        return $shortages;
+        return $this->stepMaterials->shortages($plan, $plan['steps'][0]['number'], $inventory ?? $this->stepMaterials->forOrder($order));
+    }
+
+    public function assertMaterialReady(SerialUnit $unit, array $plan, array $step): void
+    {
+        $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $step['number'],
+            $this->stepMaterials->forOrder($unit->workOrder), Execution::card($unit)->id));
+    }
+
+    private function assertNoMaterialShortages(array $shortages): void
+    {
+        Execution::require($shortages === [], '本工序已签收的合格物料不足：'.implode('、', array_map(
+            fn ($row) => $row['code'].($row['revision'] === null ? '' : ' 版本 '.$row['revision']).' 缺 '.$row['short'], $shortages)));
     }
 
     public function station(SerialUnit $unit, int $number, int $station, User $actor, bool $repair = false): array
@@ -157,8 +130,9 @@ class UnitProductionService
 
     public function start(SerialUnit $unit, int $number, int $station, User $actor): void
     {
-        [$card,, $step] = $this->station($unit, $number, $station, $actor, true);
+        [$card, $plan, $step] = $this->station($unit, $number, $station, $actor, true);
         app(RouteRequirements::class)->assertFeedersReady($card,$step);
+        $this->assertMaterialReady($unit, $plan, $step);
         Execution::require($step['timed'], '该工序只需扫码完工。');
         $this->passRecord($card, $number, $actor);
     }
@@ -207,22 +181,12 @@ class UnitProductionService
         $this->refreshProgress($unit->workOrder, $unit->batch);
     }
 
-    public function materialProgress(SerialUnit $unit, array $plan, int $number): array
+    public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null): array
     {
-        $components = $unit->components()->installed()->get(['material_id', 'batch_step_id', 'quantity']);
-        $stepId = $unit->batch->steps()->where('step_number', $number)->value('id');
-        $occurrences = array_count_values(array_column($plan['bom'], 'id'));
-        return collect($plan['bom'])->where('step', $number)->map(function ($item) use ($components, $stepId, $occurrences) {
-            $matches = $components->where('material_id', $item['id']);
-            if ($occurrences[$item['id']] > 1) {
-                $matches = $matches->where('batch_step_id', $stepId);
-            }
-            return ['code' => $item['code'], 'required' => round((float) $item['qty'], 3),
-                'installed' => round((float) $matches->sum('quantity'), 3)];
-        })->values()->all();
+        return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder));
     }
 
-    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step): array
+    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null): array
     {
         $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
         $blockers = [];
@@ -232,7 +196,10 @@ class UnitProductionService
         if ($step['timed'] && ! DB::table('execution_passes')->where($key)->whereNull('invalidated_at')->whereNotNull('started_at')->exists()) {
             $blockers[] = '等待登记本工位开工。';
         }
-        foreach ($this->materialProgress($unit, $plan, $step['number']) as $material) {
+        foreach ($this->materialProgress($unit, $plan, $step['number'], $inventory) as $material) {
+            if ($material['invalid']) {
+                $blockers[] = $material['code'].' 有版本不符或未放行的在装件，请核对。';
+            }
             if ($material['required'] !== $material['installed']) {
                 $blockers[] = $material['code'].' 应装 '.$material['required'].'，已装 '.$material['installed'].'。';
             }
@@ -283,7 +250,9 @@ class UnitProductionService
             Execution::require($unit->batch->steps()->whereKey($context['batch_step_id'])->where('step_number', $item['step'])->exists(), '部件工序与本台生产批次或工位不符。');
         }
         $qty = (float) ($context['quantity'] ?? 1);
-        Execution::require($qty > 0 && is_finite($qty), '绑定数量无效。');
+        Execution::require($qty > 0 && is_finite($qty) && round($qty, 3) === $qty, '绑定数量无效。');
+        $inventory = $this->stepMaterials->forOrder($unit->workOrder);
+        $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->firstWhere('id', (int) $actual);
         if ($lot) {
             Execution::require($lot->material->tracking_type !== 'serial' || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
@@ -293,31 +262,27 @@ class UnitProductionService
         } else {
             Execution::require(($component->extra_data['revision'] ?? null) === $item['revision']
                 && $component->status === SerialUnit::STATUS_COMPLETED, '子件版本或完工状态不符。');
+            Execution::require($already, '本工序零件须先办理对应批次的发料和实收签收。');
         }
-        $current = $this->installedQuantity($unit, $plan, $item);
-        Execution::require(round($current + ($already ? 0 : $qty), 3) <= round($item['qty'], 3), '超过单台 BOM 安装数量。');
+        Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $qty), 3) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
+        if (! $already) {
+            $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $next['number'], $inventory, $card->id));
+        }
     }
 
     public function verifyFinalAssembly(SerialUnit $unit, array $plan): void
     {
-        foreach ($plan['bom'] as $item) {
-            Execution::require(round($this->installedQuantity($unit, $plan, $item), 3) === round($item['qty'], 3), '实际在装数量与锁定 BOM 不一致。');
+        $inventory = $this->stepMaterials->forOrder($unit->workOrder);
+        foreach ($plan['steps'] as $step) {
+            foreach ($this->stepMaterials->progress($plan, $step['number'], $unit->id, $inventory) as $item) {
+                Execution::require($item['invalid'] === 0 && $item['installed'] === $item['required'], '实际在装数量、批次状态或版本与锁定 BOM 不一致。');
+            }
         }
         foreach ($unit->components()->installed()->with('materialLot')->get() as $bound) {
             if ($lot = $bound->materialLot) {
                 Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件的来源批次已被冻结或拒收。');
             }
         }
-    }
-
-    private function installedQuantity(SerialUnit $unit, array $plan, array $item): float
-    {
-        $bound = $unit->components()->installed()->where('material_id', $item['id']);
-        if (collect($plan['bom'])->where('id', $item['id'])->count() > 1) {
-            $bound->where('batch_step_id', $unit->batch->steps()->where('step_number', $item['step'])->value('id'));
-        }
-
-        return (float) $bound->sum('quantity');
     }
 
     public function verifyRemoval(SerialUnitComponent $component, User $actor, ?int $station, string $reason): void

@@ -9,6 +9,8 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -38,7 +40,7 @@ class WorkOrderTravelerController extends Controller
         $passes = $tasks = $tests = $quality = $reworks = $holds = $history = $components = collect();
         $stock = null;
         $current = $card ? Execution::nextStep($card, $plan) : null;
-        $progress = ['materials' => [], 'blockers' => []];
+        $progress = ['materials' => [], 'material_shortages' => [], 'blockers' => []];
         $package = null;
         $unitLabel = null;
         if ($card) {
@@ -78,8 +80,11 @@ class WorkOrderTravelerController extends Controller
             );
             if ($current) {
                 $production = app(UnitProductionService::class);
-                $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number']),
-                    'blockers' => $production->completionBlockers($unit, $card, $plan, $current)];
+                $stepMaterials = app(StepMaterials::class);
+                $inventory = $stepMaterials->forOrder($order);
+                $progress = ['materials' => $production->materialProgress($unit, $plan, $current['number'], $inventory),
+                    'material_shortages' => $stepMaterials->shortages($plan, $current['number'], $inventory, $card->id),
+                    'blockers' => $production->completionBlockers($unit, $card, $plan, $current, $inventory)];
             }
             $history = $unit->history()->with('operator:id,name', 'workstation:id,name')->get(['id', 'operator_id', 'workstation_id', 'parameters', 'processed_at', 'result', 'notes']);
             $components = $unit->components()->with('material:id,code,name', 'boundBy:id,name')
@@ -94,13 +99,16 @@ class WorkOrderTravelerController extends Controller
             $card->pallet = $package['pallet'];
             $this->dates($card, ['completed_at', 'fqc_at', 'packed_at']);
         }
+        $handoff = app(MaterialHandoffService::class);
         $materials = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
+            ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
             ->join('materials as m', 'm.id', '=', 'l.material_id')->join('users as w', 'w.id', '=', 't.issued_by')->leftJoin('users as p', 'p.id', '=', 't.signed_by')
             ->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')->leftJoin('purchase_order_lines as po', 'po.id', '=', 'r.purchase_order_line_id')
             ->leftJoin('inspections as i', 'i.id', '=', 'r.inspection_id')->where('t.work_order_id', $order->id)->orderBy('t.id')
-            ->get(['t.reference', 't.quantity', 't.returned_qty', 't.created_at', 't.signed_at', 'l.lot_number', 'm.code', 'm.name', 'w.name as warehouse',
+            ->get(['t.reference', 't.quantity', 't.received_qty', 't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 't.created_at', 't.signed_at',
+                'd.status as document_state', 'l.lot_number', 'm.code', 'm.name', 'w.name as warehouse',
                 'p.name as receiver', 'po.order_no', 'r.delivery_no', 'i.id as inspection_id', 'i.status as inspection_status'])
-            ->map(fn ($row) => $this->dates($row, ['created_at', 'signed_at']));
+            ->map(fn ($row) => [...(array) $this->dates($row, ['created_at', 'signed_at']), ...$handoff->transferQuantities($row)]);
         $release = DB::table('execution_releases')->where('id', $card?->release_id ?? $order->execution_release_id)->first();
         $shell = $request->routeIs('admin.*') ? 'admin' : 'operator';
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';

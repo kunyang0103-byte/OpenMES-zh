@@ -13,6 +13,8 @@ class UnitWorklist
     {
         $plan = Execution::plan($order->execution_release_id);
         $orderBlocker = Execution::orderBlocker($order);
+        $materials = app(StepMaterials::class);
+        $inventory = $materials->forOrder($order);
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->leftJoin('unit_cartons as box', 'box.id', '=', 'u.carton_id')
             ->leftJoin('pallets as direct', 'direct.id', '=', 'u.pallet_id')
@@ -41,8 +43,10 @@ class UnitWorklist
         $url = '/operator/work-order/'.$order->id.'/traveler';
         $tasks = [];
         $units = [];
+        $materialWaits = [];
         foreach ($cards as $card) {
-            $steps = $plans[$card->release_id]['steps'];
+            $frozenPlan = $plans[$card->release_id];
+            $steps = $frozenPlan['steps'];
             $records = $passes->get($card->id, collect())->keyBy('step_no');
             $step = collect($steps)->first(fn ($s) => ! $records->get($s['number'])?->finished_at);
             $label = $labels->get($card->id);
@@ -107,6 +111,14 @@ class UnitWorklist
             }
             $number = $step['number'];
             $node = 'm-'.$number;
+            $shortages = [];
+            if (($operator || $device && $step['test']) && $qualified($step['station'], $step['critical'])) {
+                $shortages = $materials->shortages($frozenPlan, $number, $inventory, $card->id);
+                if ($shortages !== []) {
+                    $materialWaits[] = ['identifier' => $identifier, 'place' => $step['name'], 'shortages' => $shortages,
+                        'href' => $href.'&node='.$node];
+                }
+            }
             if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
                 && ! $ipqc->get($card->id, collect())->first(fn ($q) => $q->step_no === $number && $q->cycle === $card->cycle)?->passed
                 && $qualified($step['station'], true)) {
@@ -139,7 +151,7 @@ class UnitWorklist
                     }
                 }
             }
-            if ($prerequisites && $qualified($step['station'], $step['critical']) && ($operator || ($device && $step['test']))) {
+            if ($shortages === [] && $prerequisites && $qualified($step['station'], $step['critical']) && ($operator || ($device && $step['test']))) {
                 $tested = $tests->get($card->id, collect())->first(fn ($r) => $r->step_no === $number && $r->cycle === $card->cycle)?->verdict === 'pass';
                 if (! $operator && ($tested || ($step['timed'] && ! $records->get($number)?->started_at))) {
                     continue;
@@ -154,8 +166,9 @@ class UnitWorklist
 
         return ['url' => $url, 'tasks' => $tasks, 'units' => $units, 'remaining' => $remaining, 'launched' => $cards->count(),
             'blocker' => $orderBlocker, 'can_launch' => $open && $remaining > 0 && $operator && $qualified($first['station'], $first['critical']),
-            'materials_link' => $warehouse || $operator && $qualified($first['station'], false) || $quality || Execution::can($actor, Execution::ENGINEER),
-            'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order,$plan) : [],
+            'materials_link' => $warehouse || $operator || $quality || Execution::can($actor, Execution::ENGINEER),
+            'shortages' => $open && $remaining > 0 ? app(UnitProductionService::class)->launchShortages($order, $plan, $inventory) : [],
+            'material_waits' => $materialWaits,
             'first' => $first, 'requires_unit_label' => UnitLabelService::required($plan),
             'status' => $order->status, 'order_no' => $order->order_no, 'product' => $order->productType?->name,
             'planned' => (int) $order->planned_qty, 'done' => (int) $order->produced_qty];

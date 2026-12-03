@@ -526,8 +526,8 @@ class SerialTraceService
                 \App\Services\Execution\Execution::order($unit->work_order_id, $operator);
                 $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
             }
-            $existing = $unit->components()->installed()->where('identifier', $identifier)->first();
-            if ($existing && ! $controlled) {
+            $installed = $unit->components()->installed()->where('identifier', $identifier);
+            if (! $controlled && ($existing = $installed->first())) {
                 return $existing;
             }
 
@@ -535,20 +535,28 @@ class SerialTraceService
             $componentUnit = SerialUnit::findByIdentifier($identifier);
             // Lot numbers are stored as typed; compare both sides folded (case,
             // spacing) so the match does not depend on the normalise setting.
-            $lot = $componentUnit ? null : MaterialLot::whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])->first();
+            $lot = $componentUnit ? null : MaterialLot::whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $identifier))])
+                ->when($controlled, fn ($q) => $q->where('tenant_id', $unit->tenant_id)->lockForUpdate())->first();
 
             if ($controlled) {
+                $card = \App\Services\Execution\Execution::card($unit);
+                $plan = \App\Services\Execution\Execution::plan($card->release_id);
+                $current = \App\Services\Execution\Execution::nextStep($card, $plan);
+                \App\Services\Execution\Execution::require($current && (! isset($context['step_number']) || $current['number'] === (int) $context['step_number']),
+                    '本台当前工序已变更，请刷新工艺卡再扫码。');
+                $stepId = $unit->batch->steps()->where('step_number', $current['number'])->firstOrFail()->id;
                 if ($componentUnit && ($sourceLot=$componentUnit->extra_data['received_lot_id']??null)) {
-                    $lot=MaterialLot::whereKey($sourceLot)->where('material_id',$componentUnit->material_id)->lockForUpdate()->firstOrFail();
+                    $lot=MaterialLot::whereKey($sourceLot)->where('tenant_id', $unit->tenant_id)->where('material_id',$componentUnit->material_id)->lockForUpdate()->firstOrFail();
                 }
+                $singleStep = collect(\App\Services\Execution\Execution::directBom($plan))->where('id', $lot?->material_id ?? $componentUnit?->material_id)->count() === 1;
+                $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
+                    ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
                 \App\Services\Execution\Execution::require(! $existing || (float)$existing->quantity === (float)($context['quantity'] ?? 1), '同一部件重复扫码时数量不一致。');
                 app(\App\Services\Execution\UnitProductionService::class)->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing);
                 if ($existing) {
                     return $existing;
                 }
-                $card=\App\Services\Execution\Execution::card($unit);
-                $current=\App\Services\Execution\Execution::nextStep($card,\App\Services\Execution\Execution::plan($card->release_id));
-                $context['batch_step_id']=$unit->batch->steps()->where('step_number',$current['number'])->value('id');
+                $context['batch_step_id'] = $stepId;
             }
             if ($componentUnit) {
                 // Locked: two benches scanning the same board into two products at

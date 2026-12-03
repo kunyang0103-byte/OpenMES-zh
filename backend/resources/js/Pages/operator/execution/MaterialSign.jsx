@@ -1,29 +1,27 @@
 import { useForm } from '@inertiajs/react';
 import { Button } from '@openmes/ui';
-import { useState } from 'react';
 import { input, panel, url } from './ActionForm';
 
 export default function MaterialSign({ pending, orderId }) {
-    const form = useForm({ lot: '', transfer_id: '' });
-    const [confirmed, setConfirmed] = useState(false);
+    const form = useForm({ lot: '', transfer_id: '', quantity: '' });
     const matches = pending.filter((row) => row.lot_number.toUpperCase() === form.data.lot.trim().toUpperCase());
     const matched = matches.length === 1 ? matches[0] : matches.find((row) => String(row.id) === form.data.transfer_id);
+    const difference = matched && form.data.quantity !== ''
+        ? Math.round((Number(matched.quantity) - Number(form.data.quantity)) * 1000) / 1000
+        : 0;
     function submit(event) {
         event.preventDefault();
-        if (!matched || !confirmed) return;
+        if (!matched || form.data.quantity === '') return;
         form.transform(() => ({
             area: 'materials',
             order_id: orderId,
             transfer_id: matched.id,
             lot: matched.lot_number,
-            quantity: matched.quantity,
+            quantity: form.data.quantity,
         }));
         form.post(url + '/sign-material', {
             preserveScroll: true,
-            onSuccess: () => {
-                form.reset();
-                setConfirmed(false);
-            },
+            onSuccess: () => form.reset(),
         });
     }
     return (
@@ -37,8 +35,7 @@ export default function MaterialSign({ pending, orderId }) {
                     autoComplete="off"
                     required
                     onChange={(event) => {
-                        form.setData({ lot: event.target.value, transfer_id: '' });
-                        setConfirmed(false);
+                        form.setData({ lot: event.target.value, transfer_id: '', quantity: '' });
                     }}
                 />
             </label>
@@ -54,8 +51,7 @@ export default function MaterialSign({ pending, orderId }) {
                         className={input}
                         value={form.data.transfer_id}
                         onChange={(event) => {
-                            form.setData('transfer_id', event.target.value);
-                            setConfirmed(false);
+                            form.setData({ ...form.data, transfer_id: event.target.value, quantity: '' });
                         }}
                     >
                         <option value="">请选择</option>
@@ -69,16 +65,23 @@ export default function MaterialSign({ pending, orderId }) {
             )}
             {matched && (
                 <>
-                    <label className="flex items-center gap-2">
+                    <p>{matched.reference} · 仓发 {Number(matched.quantity)}</p>
+                    <label>
+                        实点签收数量
                         <input
-                            type="checkbox"
-                            checked={confirmed}
-                            onChange={(event) => setConfirmed(event.target.checked)}
+                            className={input}
+                            type="number"
+                            min="0"
+                            max={matched.quantity}
+                            step="0.001"
+                            value={form.data.quantity}
+                            onChange={(event) => form.setData('quantity', event.target.value)}
+                            required
                         />
-                        实点数量为 {Number(matched.quantity)}，与发料记录相符
                     </label>
-                    <Button type="submit" disabled={!confirmed} loading={form.processing}>
-                        确认签收
+                    {difference > 0 && <p role="status" className="text-sm text-om-muted">本次少收 {difference}，差异将留待核对。</p>}
+                    <Button type="submit" disabled={form.data.quantity === ''} loading={form.processing}>
+                        按实收签收
                     </Button>
                 </>
             )}

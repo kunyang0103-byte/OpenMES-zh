@@ -80,8 +80,12 @@ export default function Workbench() {
     const engineeringExtra = extraChoices('engineering_by', 'quality_by');
     const qualityExtra = extraChoices('quality_by', 'engineering_by');
     const pendingTransfers = (order?.transfers ?? []).filter(
-        (row) => !row.signed_at && row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state),
+        (row) => row.document_state === 'posted' && !row.signed_at && row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state),
     );
+    const discrepancies = (order?.transfers ?? []).filter((row) => row.document_state === 'posted' && row.pending_qty > 0);
+    const discrepancyChoices = (rows) => rows.map((row) => option(row.id, `${row.reference} · ${row.lot_number} · 待核 ${row.pending_qty}`));
+    const supplemental = discrepancyChoices(discrepancies.filter((row) => row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state)));
+    const toWriteOff = discrepancyChoices(discrepancies);
     const returns = (order?.transfers ?? [])
         .filter((row) => row.returnable > 0)
         .map((row) => option(row.id, row.lot_number + ' · 最多可退 ' + Number(row.returnable) + ' · ' + row.reference));
@@ -258,6 +262,14 @@ export default function Workbench() {
                                 当前没有待签收的发料。仓库发料后，在这里扫描实收批次。
                             </p>
                         )}
+                        {operator && supplemental.length > 0 && actions(
+                            '补签待核数量', 'supplement-material', { ...selectedOrder, reference: page.operations.supplement },
+                            [choice('transfer_id', '原发料记录', supplemental), lot, amount, reason], { collapsible: true },
+                        )}
+                        {warehouse && toWriteOff.length > 0 && actions(
+                            '核销待核差异', 'write-off-material', { ...selectedOrder, reference: page.operations.write_off },
+                            [choice('transfer_id', '原发料记录', toWriteOff), lot, amount, reason], { collapsible: true },
+                        )}
                         {order &&
                             warehouse &&
                             returns.length > 0 &&
@@ -278,7 +290,7 @@ export default function Workbench() {
                                 [
                                     choice('material_id', 'BOM 物料', [
                                         ...new Map(
-                                            order.plan.bom.map((m) => [
+                                            (order.plan.direct_bom ?? order.plan.bom).map((m) => [
                                                 m.id,
                                                 option(m.id, m.code + ' · ' + (m.revision || '')),
                                             ]),
@@ -316,10 +328,17 @@ export default function Workbench() {
                                     领退料记录 · {order.transfers.length} 笔
                                 </summary>
                                 {order.transfers.map((t) => (
-                                    <p key={t.id}>
-                                        {t.reference} · {t.lot_number} · 发 {Number(t.quantity)} / 退{' '}
-                                        {Number(t.returned_qty)} · {t.signed_at ? '已签收' : '待签收'}
-                                    </p>
+                                    <div key={t.id} className="border-t border-om-line py-2 text-sm">
+                                        <p>
+                                            {t.reference} · {t.lot_number} · 仓发 {Number(t.quantity)} ·{' '}
+                                            {t.signed_at ? `初收 ${t.initial_received_qty} / 实收合计 ${t.total_received_qty}` : '待签收'}
+                                            {t.document_state !== 'posted' && ' · 凭据未过账'}
+                                        </p>
+                                        {t.signed_at && <p>退 {Number(t.returned_qty)} · 核销 {Number(t.written_off_qty)} · 待核 {t.pending_qty} · 净签收 {t.net_qty}</p>}
+                                        {t.adjustments.map((a) => (
+                                            <p key={a.reference}>{a.kind === 'supplement' ? '补签' : '核销'} {Number(a.quantity)} · {a.reference} · {a.person} · {a.reason}</p>
+                                        ))}
+                                    </div>
                                 ))}
                             </details>
                         )}

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
 use App\Models\Line;
+use App\Models\MaterialLot;
 use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
@@ -13,6 +14,8 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -93,8 +96,8 @@ class ExecutionController extends Controller
             $orderData = [...$order->only('id', 'order_no', 'status', 'planned_qty', 'produced_qty', 'customer_order_no'),
                 'has_unlaunched' => DB::table('execution_cards')->where('work_order_id', $order->id)->count() < $order->planned_qty,
                 'revision_id' => $order->product_revision_id, 'product_type_id' => $order->product_type_id,
-                'plan' => $orderPlan = Execution::plan($order->execution_release_id),
-                'available_materials'=>app(\App\Services\Execution\MaterialReadiness::class)->forPlan($orderPlan,$actor),
+                'plan' => Execution::plan($order->execution_release_id),
+                'available_materials' => $area === 'materials' ? app(MaterialReadiness::class)->forOrder($order, $actor) : null,
                 'units' => DB::table('execution_cards as c')->join('serial_units as u', 'c.serial_unit_id', '=', 'u.id')->where('c.work_order_id', $order->id)
                     ->orderBy('c.ordinal')->get(['u.id', 'c.ordinal', 'u.psn', 'u.serial_no', 'u.status', 'c.fqc_at']),
                 'transfers' => $area === 'materials' ? $this->transfers($order, $perms->contains(InspectionPermissions::RECEIVE)) : [],
@@ -164,7 +167,8 @@ class ExecutionController extends Controller
             'shipmentNumber' => $area === 'shipping' && $perms->contains(Execution::SHIP) ? SalesDispatchService::newShipmentNumber() : null,
             'canDispatch' => $area === 'shipping' && $perms->contains(Execution::SHIP)
                 && ($actor->hasAnyRole(['Admin', 'Supervisor']) || $actor->lines()->where('lines.is_active', true)->exists()),
-            'operations' => $order && $area === 'materials' ? ['issue' => 'FL-'.Str::ulid(), 'return' => 'TL-'.Str::ulid()] : [],
+            'operations' => $order && $area === 'materials' ? ['issue' => 'FL-'.Str::ulid(), 'return' => 'TL-'.Str::ulid(),
+                'supplement' => 'BQ-'.Str::ulid(), 'write_off' => 'HX-'.Str::ulid()] : [],
             'stockedUnits' => $area === 'inventory' ? $this->stockedUnits($orders, $request) : null,
             'shipments' => $area === 'shipping' && $perms->contains(Execution::SHIP) ? Shipment::where('tenant_id', $actor->tenant_id)
                 ->whereIn('id', DB::table('execution_dispatch_units as ds')->join('execution_cards as dc', 'dc.id', '=', 'ds.card_id')
@@ -176,16 +180,24 @@ class ExecutionController extends Controller
     private function transfers(WorkOrder $order, bool $warehouse)
     {
         $rows = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
+            ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
             ->where('t.work_order_id', $order->id)->latest('t.id')
-            ->get(['t.id', 't.material_lot_id', 't.issued_by', 't.reference', 'l.lot_number', 'l.status as lot_state', 't.quantity', 't.returned_qty', 't.signed_at']);
-        if ($warehouse) {
-            $materials = app(\App\Services\Execution\MaterialHandoffService::class);
-            $inProduction = [];
-            foreach ($rows->whereNotNull('signed_at') as $row) {
-                $net = $inProduction[$row->material_lot_id] ??= $materials->netSigned($order->id, $row->material_lot_id)
-                    - $materials->used($order->id, $row->material_lot_id);
-                $row->returnable = max(0, min($net, (float) $row->quantity - $row->returned_qty));
+            ->get(['t.id', 't.material_lot_id', 't.issued_by', 't.reference', 'l.lot_number', 'l.status as lot_state', 'd.status as document_state',
+                't.quantity', 't.received_qty', 't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 't.signed_at']);
+        $adjustments = DB::table('execution_transfer_adjustments as a')->join('users as u', 'u.id', '=', 'a.recorded_by')
+            ->whereIn('transfer_id', $rows->pluck('id'))->orderBy('a.id')->get(['a.transfer_id', 'a.kind', 'a.quantity', 'a.reference', 'a.reason', 'a.created_at', 'u.name as person'])
+            ->groupBy('transfer_id');
+        $materials = app(MaterialHandoffService::class);
+        $posted = $rows->where('document_state', StockDocument::STATUS_POSTED)->whereNotNull('signed_at');
+        $lots = $warehouse ? MaterialLot::whereIn('id', $posted->pluck('material_lot_id')->unique())->get()->keyBy('id') : collect();
+        $inventory = $lots->isNotEmpty() ? app(\App\Services\Execution\StepMaterials::class)->forOrder($order) : null;
+        foreach ($rows as $row) {
+            foreach ($materials->transferQuantities($row) as $key => $value) {
+                $row->$key = $value;
             }
+            $row->adjustments = $adjustments->get($row->id, collect());
+            $lot = $lots->get($row->material_lot_id);
+            $row->returnable = $row->document_state === StockDocument::STATUS_POSTED && $lot ? $materials->returnable($order, $lot, $row, $inventory) : 0;
         }
 
         return $rows;

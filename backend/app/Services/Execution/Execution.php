@@ -63,6 +63,11 @@ class Execution
         return json_decode($release->plan, true, 512, JSON_THROW_ON_ERROR);
     }
 
+    public static function directBom(array $plan): array
+    {
+        return $plan['direct_bom'] ?? $plan['bom'];
+    }
+
     public static function step(array $plan, int $number): array
     {
         $step = collect($plan['steps'])->firstWhere('number', $number);
