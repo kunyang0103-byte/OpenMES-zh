@@ -69,6 +69,22 @@ function Match({ task }) {
     );
 }
 
+function Start({ task }) {
+    const form = useForm({});
+    return <ReportForm action={'/tasks/' + task + '/start'} title="登记仪器已开测" form={form} />;
+}
+
+function Interrupt({ task }) {
+    const form = useForm({ reason: '', original: null });
+    return (
+        <ReportForm action={'/tasks/' + task + '/interrupt'} title="登记测试中断" form={form}>
+            <Field label="中断原因" required maxLength={1500} value={form.data.reason}
+                onChange={(event) => form.setData('reason', event.target.value)} />
+            <Field label="中断时的原始凭据（如有）" type="file" onChange={(event) => form.setData('original', event.target.files[0])} />
+        </ReportForm>
+    );
+}
+
 function Manual({ task, policy }) {
     const form = useForm({ run_key: '', verdict: '', ended_at: '', measurements: policy.measurements.map(() => ''), reason: '', original: null });
     form.transform((data) => ({ ...data, ended_at: data.ended_at ? new Date(data.ended_at).toISOString() : '' }));
@@ -124,17 +140,30 @@ export default function TestReportPanel({ step, report, unit, canOpen }) {
                 </p>
             ))}
             {report?.task && <p>测试任务号 <code>{report.task}</code></p>}
+            {report?.task && <p>{report.started ? '已登记仪器开测' : '等待仪器实际开测'}</p>}
             {report?.can_test && !report.task && unit?.serial_no && canOpen && (
                 <Claim key={unit.serial_unit_id} step={step} station={report.station} unit={unit} />
             )}
             {report?.can_test && report.mine && (
-                policy.mode === 'manual'
-                    ? <Manual key={report.task} task={report.task} policy={policy} />
-                    : <><Upload key={report.station} station={report.station} /><Match key={report.task} task={report.task} /></>
+                <>
+                    {!report.started && <Start key={report.task + '-start'} task={report.task} />}
+                    {policy.mode === 'manual'
+                        ? <Manual key={report.task} task={report.task} policy={policy} />
+                        : <><Upload key={report.station} station={report.station} /><Match key={report.task} task={report.task} /></>}
+                    {report.can_interrupt && <Interrupt key={report.task + '-interrupt'} task={report.task} />}
+                </>
             )}
             {report && (
                 <button className="tr-button tr-secondary" type="button" onClick={() => router.reload()}>刷新设备报告</button>
             )}
+            {(report?.can_test || report?.can_review) && report.ended.map((previous) => (
+                <p key={previous.id}>
+                    已作废任务 {previous.id} · {previous.void_reason}
+                    {previous.void_evidence_id && (
+                        <> · <a href={root + '/' + previous.void_evidence_id + '/original'}>获取中断凭据</a></>
+                    )}
+                </p>
+            ))}
             {(report?.reports ?? []).map((row) => (
                 <article className="tr-test" key={row.id}>
                     <strong>{row.run_key || row.filename} · {labels[row.status]}</strong>

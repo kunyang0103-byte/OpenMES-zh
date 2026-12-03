@@ -306,6 +306,8 @@ Route::middleware('auth')->group(function () {
         Route::prefix('execution/test-reports')->controller(\App\Http\Controllers\Web\Operator\TestReportController::class)->group(function () {
             Route::post('/tasks', 'open');
             Route::post('/upload', 'upload');
+            Route::post('/tasks/{task}/start', 'start')->whereUuid('task');
+            Route::post('/tasks/{task}/interrupt', 'interrupt')->whereUuid('task');
             Route::post('/tasks/{task}/match', 'match')->whereUuid('task');
             Route::post('/tasks/{task}/manual', 'manual')->whereUuid('task');
             Route::post('/{report}/review', 'review')->whereNumber('report');

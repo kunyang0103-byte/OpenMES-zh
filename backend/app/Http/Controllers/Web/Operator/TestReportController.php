@@ -33,6 +33,22 @@ class TestReportController extends Controller
         return back()->with('success', $this->message($report->status));
     }
 
+    public function start(Request $request, string $task): RedirectResponse
+    {
+        $this->reports->start($task, $request->user());
+
+        return back()->with('success', '仪器开测已登记。');
+    }
+
+    public function interrupt(Request $request, string $task): RedirectResponse
+    {
+        $data = $request->validate(['reason' => 'required|string|max:1500', 'original' => 'nullable|file|max:10240']);
+        $file = $request->file('original');
+        $this->reports->interrupt($task, $data['reason'], $request->user(), $file?->get(), $file?->getClientOriginalName());
+
+        return back()->with('success', '测试中断已留痕。需要复测时请重新领取任务。');
+    }
+
     public function match(Request $request, string $task): RedirectResponse
     {
         $data = $request->validate(['run_key' => 'required|string|max:120', 'confirmed' => 'accepted']);

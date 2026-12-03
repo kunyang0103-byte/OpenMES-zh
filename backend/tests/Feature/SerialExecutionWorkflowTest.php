@@ -709,7 +709,7 @@ class SerialExecutionWorkflowTest extends TestCase
         ])->assertRedirect()->assertSessionHasNoErrors();
 
         return DB::table('execution_test_tasks as t')->join('execution_cards as c', 'c.id', '=', 't.card_id')
-            ->where('c.serial_unit_id', $unit->id)->value('t.id');
+            ->where('c.serial_unit_id', $unit->id)->where('t.active_slot', 1)->value('t.id');
     }
 
     private function instrumentReport(string $run, float $value = 1.1): array
@@ -854,6 +854,49 @@ class SerialExecutionWorkflowTest extends TestCase
                 'action' => 'unblock-unit', 'user_id' => $supervisor->id, 'serial_unit_id' => $unit->id]);
         }
         $this->assertSame(2, $unit->history()->where('parameters->event', 'unblocked')->count());
+    }
+
+    public function test_unused_test_task_can_be_returned_but_started_instrument_task_needs_audited_interruption(): void
+    {
+        $unit = $this->setupReportTasks('device');
+        $first = $this->openReportTask($unit);
+        $card = \App\Services\Execution\Execution::card($unit);
+        $step = \App\Services\Execution\Execution::step(\App\Services\Execution\Execution::plan($card->release_id), 2);
+        $reports = app(\App\Services\Execution\Testing\TestReportService::class);
+        $return = fn () => DB::transaction(fn () => $reports->cancelUnused($unit, $card, $step, $this->fixture['users']['operator']));
+        $return();
+        $this->assertDatabaseHas('execution_test_tasks', ['id' => $first, 'active_slot' => null, 'void_reason' => '工位认领退回']);
+        $this->asRole('tester')->postJson('/api/v1/test-reports', [...$this->instrumentReport('LATE-RETURN'), 'task_id' => $first])
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+
+        $started = $this->openReportTask($unit);
+        $this->assertNotSame($first, $started);
+        $path = '/operator/execution/test-reports/tasks/'.$started;
+        $this->post($path.'/start')->assertSessionHasNoErrors();
+        $this->assertNotNull(DB::table('execution_test_tasks')->where('id', $started)->value('started_at'));
+        try {
+            $return();
+            $this->fail('A running instrument task must be interrupted before returning the station.');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('登记中断', $e->getMessage());
+        }
+        $this->post($path.'/interrupt')->assertSessionHasErrors('reason');
+        $this->post($path.'/interrupt', ['reason' => '停机未取得判定',
+            'original' => UploadedFile::fake()->createWithContent('stopped.txt', 'INSTRUMENT STOPPED')])->assertSessionHasNoErrors();
+        $stopped = DB::table('execution_test_tasks')->find($started);
+        $this->assertNull($stopped->active_slot);
+        $this->assertSame($this->fixture['users']['tester']->id, $stopped->voided_by);
+        $this->get('/operator/execution/test-reports/'.$stopped->void_evidence_id.'/original')->assertOk()->assertContent('INSTRUMENT STOPPED');
+
+        $next = $this->openReportTask($unit);
+        $this->assertNotContains($next, [$first, $started]);
+        $this->postJson('/api/v1/test-reports', [...$this->instrumentReport('LATE-INTERRUPT'), 'task_id' => $started])
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+        $this->postJson('/api/v1/test-reports', [...$this->instrumentReport('UNCERTAIN'), 'serial_no' => $unit->serial_no])
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+        $this->postJson('/api/v1/test-reports', [...$this->instrumentReport('FRESH-TEST'), 'task_id' => $next])
+            ->assertCreated()->assertJsonPath('status', 'recorded');
+        $this->assertDatabaseCount('execution_tests', 1);
     }
 
     public function test_return_to_supplier_restores_only_the_physically_returned_balance_once(): void
