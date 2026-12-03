@@ -214,6 +214,7 @@ class PreassemblyInventoryTest extends TestCase
 
     private function as(string $actor): self
     {
+        unset($this->defaultCookies[config('session.cookie')]);
         $this->app['session']->flush();
         $this->app['auth']->forgetGuards();
 
@@ -223,7 +224,12 @@ class PreassemblyInventoryTest extends TestCase
     private function act(string $role, string $verb, array $data, bool $ok = true): void
     {
         $request = $this->as($role)->post('/operator/execution/'.$verb, $data);
-        $ok ? $request->assertRedirect()->assertSessionHasNoErrors() : $request->assertSessionHasErrors('execution');
+        if ($ok) {
+            $request->assertRedirect()->assertSessionHasNoErrors();
+            $this->assertStringContainsString('/operator/execution', (string) $request->headers->get('Location'), $role.' '.$verb);
+        } else {
+            $request->assertSessionHasErrors('execution');
+        }
     }
 
     private function main(string $number, int $quantity): WorkOrder
