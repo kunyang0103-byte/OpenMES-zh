@@ -37,7 +37,7 @@ class CompactCycleFormat implements TestLogFormat
                 default => null,
             };
         }
-        if ($cycle === null || empty($cycle['sn'])) {
+        if ($cycle === null) {
             return null;
         }
 
@@ -48,11 +48,11 @@ class CompactCycleFormat implements TestLogFormat
         $failed = array_values(array_unique(array_filter([...$failedIds, ...$failedFromSteps], fn ($id) => $id !== '')));
 
         return new TestRun(
-            serialNo: (string) $cycle['sn'],
+            serialNo: (string) ($cycle['sn'] ?? ''),
             psn: isset($cycle['psn']) && $cycle['psn'] !== '' ? (string) $cycle['psn'] : null,
             // Without an id the run is still identified by unit and start time, so a
             // re-import of the same file does not record it twice.
-            runId: isset($cycle['id']) ? (string) $cycle['id'] : ($start ? $cycle['sn'].'@'.$start->toIso8601String() : null),
+            runId: isset($cycle['id']) ? (string) $cycle['id'] : ($start && ! empty($cycle['sn']) ? $cycle['sn'].'@'.$start->toIso8601String() : null),
             // The verdict line's letter decides; without one, the failed steps do.
             verdict: match ($verdict['r'] ?? null) {
                 'F' => TestRun::FAIL,
@@ -87,6 +87,8 @@ class CompactCycleFormat implements TestLogFormat
                 'fixture' => $cycle['sfr'] ?? null,
                 'dut' => $cycle['dut'] ?? null,
             ], fn ($v) => $v !== null),
+            verdictDeclared: in_array($verdict['r'] ?? null, ['P', 'F', 'R'], true) || $failed !== [],
+            runIdDeclared: isset($cycle['id']),
         );
     }
 

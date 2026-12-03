@@ -23,13 +23,14 @@ class NativeTestRunFormat implements TestLogFormat
 {
     public function supports(array $firstRecord): bool
     {
-        return isset($firstRecord['serial_no']) && ! isset($firstRecord['t']) && ! isset($firstRecord['evt']);
+        return (array_key_exists('serial_no', $firstRecord) || isset($firstRecord['run_id']) || isset($firstRecord['task_id']))
+            && ! isset($firstRecord['t']) && ! isset($firstRecord['evt']);
     }
 
     public function parse(array $records): ?TestRun
     {
         $row = $records[0] ?? null;
-        if (! is_array($row) || trim((string) ($row['serial_no'] ?? '')) === '') {
+        if (! is_array($row)) {
             return null;
         }
 
@@ -47,7 +48,7 @@ class NativeTestRunFormat implements TestLogFormat
         ))));
 
         return new TestRun(
-            serialNo: trim((string) $row['serial_no']),
+            serialNo: trim((string) ($row['serial_no'] ?? '')),
             psn: isset($row['psn']) && trim((string) $row['psn']) !== '' ? trim((string) $row['psn']) : null,
             runId: isset($row['run_id']) && (string) $row['run_id'] !== '' ? (string) $row['run_id'] : null,
             verdict: self::verdict($row['verdict'] ?? null) ?? ($failed === [] ? TestRun::PASS : TestRun::FAIL),

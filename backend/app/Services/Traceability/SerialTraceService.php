@@ -100,9 +100,9 @@ class SerialTraceService
      * Record a processing event for a unit at a workstation. The high-precision
      * timestamp guarantees ordering even for sub-second consecutive steps.
      */
-    public function recordStep(SerialUnit $unit, User $operator, ?BatchStep $step, array $data = [], bool $deviceReport = false, array $evidence = []): UnitStepHistory
+    public function recordStep(SerialUnit $unit, User $operator, ?BatchStep $step, array $data = [], bool $deviceReport = false, array $evidence = [], array $report = []): UnitStepHistory
     {
-        return DB::transaction(function () use ($unit, $operator, $step, $data, $deviceReport, $evidence) {
+        return DB::transaction(function () use ($unit, $operator, $step, $data, $deviceReport, $evidence, $report) {
             if ($step && ($unit->workOrder?->execution_release_id || $step->batch->workOrder?->execution_release_id)) {
                 \App\Services\Execution\Execution::require(false, '该工单必须通过逐台工序入口验证前序、资质和必检项。');
             }
@@ -127,7 +127,7 @@ class SerialTraceService
             if ($unit->workOrder?->execution_release_id && ($data['parameters']['event'] ?? '') === 'test') {
                 \App\Services\Execution\Execution::require($deviceReport, '受控工单的测试记录必须从设备或质量补录入口提交。');
                 if (empty($data['skip_fail_policy'])) {
-                    app(\App\Services\Execution\UnitQualityService::class)->capture($unit,$entry,$operator,$evidence);
+                    app(\App\Services\Execution\UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report);
                 }
                 return $entry;
             }

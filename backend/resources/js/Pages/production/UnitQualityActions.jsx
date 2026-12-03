@@ -37,6 +37,7 @@ export default function UnitQualityActions() {
     const tests = steps.filter((s) => s.test);
     const testStations = (unit.completed_at ? tests : current?.test ? [current] : []).filter(
         (s) =>
+            !s.test_report &&
             permits(s, true) &&
             (!s.timed ||
                 passes.some(

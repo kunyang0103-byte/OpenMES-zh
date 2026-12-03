@@ -62,7 +62,7 @@ class EventStreamFormat implements TestLogFormat
         }
 
         $serial = self::serialFrom($start ?? []) ?? self::serialFrom($end ?? []);
-        if ($start === null || $serial === null) {
+        if ($start === null) {
             return null;
         }
 
@@ -70,7 +70,7 @@ class EventStreamFormat implements TestLogFormat
         $verdict = strtolower((string) ($end['verdict'] ?? ''));
 
         return new TestRun(
-            serialNo: $serial,
+            serialNo: $serial ?? '',
             psn: isset($start['psn']) && $start['psn'] !== '' ? (string) $start['psn'] : null,
             runId: $start['run_id'] ?? $start['id'] ?? (isset($start['ts']) ? ($start['station'] ?? '').'@'.$start['ts'] : null),
             verdict: match ($verdict) {
@@ -94,6 +94,8 @@ class EventStreamFormat implements TestLogFormat
                 'shift' => $start['shift'] ?? null,
                 'first_fail_step' => $end['first_fail_step'] ?? null,
             ], fn ($v) => $v !== null),
+            verdictDeclared: in_array($verdict, ['pass', 'fail', 'rework'], true) || $failed !== [],
+            runIdDeclared: isset($start['run_id']) || isset($start['id']),
         );
     }
 

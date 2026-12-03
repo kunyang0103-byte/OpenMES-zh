@@ -8,6 +8,7 @@ use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
 use Illuminate\Support\Facades\DB;
@@ -48,13 +49,15 @@ class TestLogImporter
         }
 
         return DB::transaction(function () use ($run, $serialNo, $psn, $options) {
-            $known = SerialUnit::findByIdentifier($serialNo) ?? ($psn ? SerialUnit::findByIdentifier($psn) : null);
+            $known = $options['report_unit'] ?? SerialUnit::findByIdentifier($serialNo) ?? ($psn ? SerialUnit::findByIdentifier($psn) : null);
             if ($known?->workOrder?->execution_release_id) {
                 $actor = $options['operator'] ?? $options['actor'] ?? null;
+                $productionReport = $options['production_report'] ?? [];
                 abort_unless($actor,403);
-                \App\Services\Execution\Execution::authorize($actor,empty($options['manual_evidence'])
-                    ? \App\Services\Execution\Execution::DEVICE : \App\Services\Execution\Execution::QUALITY);
-                \App\Services\Execution\Execution::require($run->verdictDeclared && ! ($run->verdict === 'pass' && $run->failedSteps)
+                Execution::authorize($actor, ! empty($options['manual_evidence']) || ($productionReport['reviewed'] ?? false)
+                    ? Execution::QUALITY : Execution::DEVICE);
+                Execution::require($actor->tenant_id === $known->tenant_id, '设备结果所属组织与工单不符。');
+                Execution::require((($run->verdictDeclared && ! ($run->verdict === 'pass' && $run->failedSteps)) || ($productionReport['reviewed'] ?? false))
                     && (! isset($options['workstation']) || ! $run->station || $options['workstation']->code === $run->station), '设备结果缺少明确判定，或工位和子测试判定冲突。');
                 \App\Models\WorkOrder::whereKey($known->work_order_id)->lockForUpdate()->firstOrFail();
                 \App\Services\Execution\Execution::require(! isset($options['work_order']) || $options['work_order']->id === $known->work_order_id, '测试结果关联的工单不符。');
@@ -92,7 +95,7 @@ class TestLogImporter
                 $unit->update($fill);
             }
 
-            if ($run->runId !== null && ($prior = $unit->history()->where('parameters->run_id', $run->runId)->first())) {
+            if ($run->runId !== null && ($prior = $unit->history()->where('parameters->event', 'test')->where('parameters->run_id', $run->runId)->first())) {
                 if ($unit->workOrder?->execution_release_id) {
                     \App\Services\Execution\Execution::require($prior->result === $run->verdict && ($prior->parameters['station'] ?? null) === $run->station
                         && ($prior->parameters['steps'] ?? []) == $run->steps, '同一设备运行号已收到不同的判定或测量结果。');
@@ -120,13 +123,15 @@ class TestLogImporter
                     'ended_at' => $run->endedAt?->format('Y-m-d\TH:i:s.uP'),
                     'steps' => $run->steps,
                     'failed_steps' => $run->failedSteps,
-                    ...array_diff_key($run->extra, array_flip(['event','run_id','source','station','line','operator','started_at','ended_at','steps','failed_steps'])),
+                    'report_id' => $options['production_report']['id'] ?? null,
+                    'verdict_declared' => isset($options['production_report']) ? $run->verdictDeclared : null,
+                    ...array_diff_key($run->extra, array_flip(['event','run_id','source','station','line','operator','started_at','ended_at','steps','failed_steps','report_id','verdict_declared'])),
                 ], fn ($v) => $v !== null && $v !== []),
                 'result' => $run->verdict,
                 'skip_fail_policy' => ! empty($options['record_only']),
                 'notes' => $this->notes($run),
                 'processed_at' => $run->processedAt(),
-            ], true, $options['manual_evidence'] ?? []);
+            ], true, $options['manual_evidence'] ?? [], $options['production_report'] ?? []);
 
             return ['status' => self::IMPORTED, 'unit' => $unit->fresh(), 'entry' => $entry];
         });

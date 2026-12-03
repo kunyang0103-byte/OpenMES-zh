@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useForm } from '@inertiajs/react';
 import { Button } from '@openmes/ui';
 import { input, panel, url } from './ActionForm';
+import TestReportConfig from '../../production/testing/TestReportConfig';
 
 export default function RecipeEditor({ revisions, area }) {
     const [id, setId] = useState('');
@@ -41,7 +42,9 @@ function RecipeForm({ revision, area }) {
     const set = (key, n, value) =>
         form.setData(
             'rules',
-            form.data.rules.map((r, i) => (i === n ? { ...r, [key]: value } : r)),
+            form.data.rules.map((r, i) => (i === n
+                ? { ...r, ...(key === 'test' && value ? { test_report: r.test_report ?? { mode: 'device', min_reports: 1, measurements: [] } } : {}), [key]: value }
+                : r)),
         );
     const lines = (v) =>
         v
@@ -60,6 +63,7 @@ function RecipeForm({ revision, area }) {
                     fqc: lines(d.fqc),
                     rules: d.rules.map((r) => ({
                         ...r,
+                        test_report: r.test ? (r.test_report ?? null) : null,
                         checks: (r.checks ?? []).filter(Boolean),
                     })),
                 }));
@@ -85,6 +89,12 @@ function RecipeForm({ revision, area }) {
                             {label}
                         </label>
                     ))}
+                    {form.data.rules[i].test && (
+                        <TestReportConfig
+                            value={form.data.rules[i].test_report}
+                            onChange={(value) => set('test_report', i, value)}
+                        />
+                    )}
                     <label className="block">
                         每隔几台必做 IPQC（0 为普通巡检）
                         <input

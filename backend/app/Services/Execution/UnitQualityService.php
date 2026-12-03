@@ -6,6 +6,7 @@ use App\Models\SerialUnit;
 use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Services\Execution\Testing\TestReportPolicy;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -199,9 +200,9 @@ class UnitQualityService
         Execution::event($unit, $actor, 'rework_'.$phase, ['ticket' => $rw->id, 'notes' => $notes], $station);
     }
 
-    public function capture(SerialUnit $unit, UnitStepHistory $entry, User $actor, array $proof = []): void
+    public function capture(SerialUnit $unit, UnitStepHistory $entry, User $actor, array $proof = [], array $report = []): void
     {
-        Execution::authorize($actor, $proof ? Execution::QUALITY : Execution::DEVICE);
+        Execution::authorize($actor, $proof || ($report['reviewed'] ?? false) ? Execution::QUALITY : Execution::DEVICE);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '该整机已经结束生产或已发运。');
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
@@ -215,10 +216,10 @@ class UnitQualityService
         }
         Execution::require((bool) $step, '设备工位与本台当前待测工序不符。');
         $assignments->at($unit, $card, $step, $actor, $station, true);
-        if ($next && method_exists(UnitProductionService::class, 'assertMaterialReady')) {
+        if ($next) {
             app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
         }
-        Execution::require(! empty($entry->parameters['run_id']) && ! empty($entry->parameters['ended_at']), '测试结果须包含唯一运行号及结束时间。');
+        Execution::require(isset($entry->parameters['run_id']) && $entry->parameters['run_id'] !== '' && ! empty($entry->parameters['ended_at']), '测试结果须包含唯一运行号及结束时间。');
         $tested = Carbon::parse($entry->parameters['ended_at'])->utc();
         $claim = $assignments->record($card, $step);
         $cycle = $claim?->cycle ?? $card->cycle;
@@ -239,14 +240,17 @@ class UnitQualityService
         }
         $simulated=($entry->parameters['source'] ?? '') === 'local_training_simulator';
         Execution::require(! $simulated || LocalTrainingTester::enabledFor($unit),'该现场接口未启用本机演练测试。');
+        Execution::require(! TestReportPolicy::configured($step) || $report || $simulated, '请通过本台测试任务接收设备报告或按工艺获准手录。');
+        $verdict = $report['effective_verdict'] ?? $entry->result;
+        $source = $report['source'] ?? ($proof ? 'manual' : ($simulated ? 'simulation' : 'device'));
         $last = DB::table('execution_tests')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle])->orderByDesc('tested_at')->orderByDesc('id')->first();
         DB::table('execution_tests')->insert(['card_id' => $card->id, 'history_id' => $entry->id, 'step_no' => $step['number'], 'cycle' => $cycle,
-            'run_key' => $entry->parameters['run_id'], 'verdict' => $entry->result, 'tested_at' => $tested->format('Y-m-d H:i:s.u'), 'source' => $proof ? 'manual' : ($simulated ? 'simulation' : 'device'),
-            'evidence_path' => $proof['path'] ?? null, 'evidence_sha256' => $proof['sha256'] ?? null, 'reason' => $proof['reason'] ?? null]);
-        if ($last && $tested->lt(Carbon::parse($last->tested_at, 'UTC'))) {
+            'run_key' => $entry->parameters['run_id'], 'verdict' => $verdict, 'tested_at' => $tested->format('Y-m-d H:i:s.u'), 'source' => $source,
+            'evidence_path' => $proof['path'] ?? null, 'evidence_sha256' => $report['sha256'] ?? $proof['sha256'] ?? null, 'reason' => $report['reason'] ?? $proof['reason'] ?? null]);
+        if (! $report && $last && $tested->lt(Carbon::parse($last->tested_at, 'UTC'))) {
             return;
         }
-        if ($entry->result !== 'pass') {
+        if ($verdict !== 'pass') {
             $this->hold($card, $step['number'], false, 'test', '测试未通过：'.$entry->parameters['run_id'], $actor);
             if ($rw) {
                 $assignments->interrupt($card);
@@ -258,7 +262,7 @@ class UnitQualityService
                 DB::table('execution_cards')->where('id', $card->id)->increment('cycle');
                 DB::table('execution_reworks')->where('id', $rw->id)->update(['status' => 'open', 'claimed_by' => null, 'claimed_at' => null, 'repaired_at' => null, 'updated_at' => now()]);
             }
-        } elseif ($rw) {
+        } elseif ($rw && \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step)) {
             Execution::holds($card)->where('card_id', $card->id)->where('kind', 'test')->where('step_no', $step['number'])
                 ->update(['cleared_at' => now(), 'cleared_by' => $actor->id, 'clear_reason' => '返工复测 '.$entry->parameters['run_id']]);
             if ($rw->test_step === $step['number']) {

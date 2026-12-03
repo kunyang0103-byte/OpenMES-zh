@@ -6,6 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\IngestTestRunRequest;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\Testing\DeviceTestReport;
+use App\Services\Execution\Testing\TestReportService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestLogParser;
 use Illuminate\Http\JsonResponse;
@@ -24,10 +27,25 @@ class TestRunController extends Controller
     public function __construct(
         private readonly TestLogParser $parser,
         private readonly TestLogImporter $importer,
+        private readonly DeviceTestReport $deviceReport,
+        private readonly TestReportService $reports,
     ) {}
 
     public function store(IngestTestRunRequest $request): JsonResponse
     {
+        $actor = $request->user();
+        if (Execution::can($actor, Execution::DEVICE)) {
+            $raw = $request->getContent();
+            Execution::require(strlen($raw) <= 10 * 1024 * 1024, '原始报告不得超过 10 MB。');
+            [$deviceRun, $taskId] = $this->deviceReport->decode($raw);
+            $stationCode = $request->input('workstation') ?? $deviceRun?->station;
+            $exact = $deviceRun ? Execution::lookup($deviceRun->serialNo, $actor)
+                ?? ($deviceRun->psn ? Execution::lookup($deviceRun->psn, $actor) : null) : null;
+            if ($taskId || ($deviceRun && trim($deviceRun->serialNo) === '') || ($exact && $this->reports->usesReports($exact, $deviceRun))
+                || (! $deviceRun && $stationCode)) {
+                return $this->storeReport($request);
+            }
+        }
         $records = $request->records();
         if ($records === []) {
             return response()->json(['message' => __('The request holds no test-run records.')], 422);
@@ -49,7 +67,7 @@ class TestRunController extends Controller
                 // The run is booked on the token that sent it; the name in the log
                 // stays in the run's parameters, it does not pick the account.
                 'operator' => $request->user(),
-                'source' => $request->input('source', 'api'),
+                'source' => $request->input('source') === 'local_training_simulator' ? 'api' : $request->input('source', 'api'),
             ]));
         } catch (InvalidArgumentException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
@@ -68,5 +86,22 @@ class TestRunController extends Controller
                 'history_id' => $result['entry']?->id,
             ],
         ], $duplicate ? 200 : 201);
+    }
+
+    public function storeReport(IngestTestRunRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::DEVICE);
+        $raw = $request->getContent();
+        Execution::require(strlen($raw) <= 10 * 1024 * 1024, '原始报告不得超过 10 MB。');
+        [$run, $taskId] = $this->deviceReport->decode($raw);
+        $station = $this->reports->deviceStation($request->input('workstation') ?? $run?->station, $taskId, $actor);
+        [$report, $new] = $this->reports->ingest($raw, 'device-report.json', $station, $actor, 'api');
+
+        return response()->json([
+            'status' => $new ? $report->status : 'duplicate',
+            'data' => ['report_id' => $report->id, 'status' => $report->status, 'run_id' => $report->run_key,
+                'history_id' => $report->history_id, 'sha256' => $report->sha256],
+        ], ! $new ? 200 : ($report->status === 'recorded' ? 201 : 202));
     }
 }

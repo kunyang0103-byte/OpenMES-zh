@@ -8,6 +8,7 @@ import MaterialReadyList from '../../components/MaterialReadyList';
 import QualitySignatureDialog from '../../components/QualitySignatureDialog';
 import UnitQualityActions from './UnitQualityActions';
 import UnitLabelPanel, { PrepareUnitLabel } from './UnitLabelPanel';
+import TestReportPanel from './testing/TestReportPanel';
 import Action, { choice, option, reason } from '../operator/execution/ActionForm';
 
 const classes = {
@@ -279,12 +280,15 @@ function TestList({ rows }) {
                             [
                                 '来源',
                                 r.source === 'manual'
-                                    ? '质量补录'
+                                    ? (r.report_id ? '获准手录' : '质量补录')
                                     : r.source === 'simulation'
                                       ? '本机模拟测试台'
-                                      : '设备接口',
+                                      : (r.intake === 'upload' ? '设备原报告上传' : '设备接口'),
                             ],
                             ['上报账号', r.person],
+                            ['原始判定', r.original_verdict_declared === false ? '未声明' : (r.original_verdict ? resultName(r.original_verdict) : null)],
+                            ['关联人', r.attached_by],
+                            ['关联时间', r.attached_at ? time(r.attached_at) : null],
                             ['工位', r.station_name],
                             ['测试结束', time(r.ended_at)],
                             ['轮次', r.cycle],
@@ -303,7 +307,7 @@ function TestList({ rows }) {
                     ))}
                     {r.reason && <p>{r.reason}</p>}
                     {canTestEvidence && r.evidence_sha256 && (
-                        <a href={'/operator/execution/evidence/' + r.id}>获取原始记录</a>
+                        <a href={r.report_id ? '/operator/execution/test-reports/' + r.report_id + '/original' : '/operator/execution/evidence/' + r.id}>获取原始记录</a>
                     )}
                 </article>
             ))}
@@ -543,8 +547,17 @@ function Detail({ step, feeder, node }) {
                 );
             })}
             {step.test && <TestList rows={tests.filter((t) => t.step_no === step.number)} />}
+            {step.test && (
+                <TestReportPanel
+                    step={step}
+                    report={current?.number === step.number ? p.testReports : null}
+                    unit={unit}
+                    canOpen={acting && (!step.timed || !!pass?.started_at)}
+                />
+            )}
             {acting &&
                 step.test &&
+                (step.test_report?.min_reports ?? 1) === 1 &&
                 p.canSimulateTest &&
                 permit(station, true) &&
                 (!step.timed || pass?.started_at) &&

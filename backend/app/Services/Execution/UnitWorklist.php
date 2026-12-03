@@ -144,6 +144,12 @@ class UnitWorklist
                         'href' => $href.'&node='.$node];
                 }
             }
+            if ($quality && ! empty($step['test_report'])
+                && DB::table('execution_test_tasks as t')->join('execution_test_reports as r', 'r.task_id', '=', 't.id')
+                    ->where(['t.card_id' => $card->id, 't.step_no' => $number, 't.cycle' => $card->cycle, 'r.status' => 'review'])
+                    ->whereIn('t.workstation_id', $permissions->filter(fn ($permit) => $permit->approved_by)->keys())->exists()) {
+                $add('复核测试报告', $step['name'], $node);
+            }
             if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
                 && ! $ipqc->get($card->id, collect())->first(fn ($q) => $q->step_no === $number && $q->cycle === $card->cycle)?->passed
                 && $qualifiedAt($step, true)) {
@@ -184,6 +190,9 @@ class UnitWorklist
                 $add('扫描认领并开工', $step['name'], $node, '工艺流程', $candidateStations);
             } elseif ($shortages === [] && $prerequisites && $qualifiedAt($step) && ($operator || ($device && $step['test']))) {
                 $tested = $tests->get($card->id, collect())->first(fn ($r) => $r->step_no === $number && $r->cycle === $card->cycle)?->verdict === 'pass';
+                if ($step['test'] && ! empty($step['test_report'])) {
+                    $tested = \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step);
+                }
                 if (! $operator && ($tested || ($step['timed'] && ! $records->get($number)?->started_at))) {
                     continue;
                 }

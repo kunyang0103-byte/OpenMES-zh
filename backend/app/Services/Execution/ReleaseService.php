@@ -6,6 +6,7 @@ use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Support\Facades\DB;
 
@@ -27,6 +28,12 @@ class ReleaseService
             unset($rules[$index]['traveler']);
             $meta = app(RouteRequirements::class)->freeze($steps[$n]->config['traveler'] ?? [], (int)$steps[$n]->workstation->line_id);
             if ($meta) { $rules[$index]['traveler'] = $meta; }
+            $report = $rule['test_report'] ?? null;
+            unset($rules[$index]['test_report']);
+            if ($report !== null) {
+                Execution::require((bool) $rule['test'], '只能为测试工序配置报告与限值。');
+                $rules[$index]['test_report'] = TestReportPolicy::freeze($report);
+            }
         }
         Execution::require($checks !== [] && count($checks) === count(array_unique($checks)), '请填写不重复的 FQC 必检项。');
         DB::transaction(function () use ($revision, $rules, $checks, $actor) {
@@ -152,6 +159,7 @@ class ReleaseService
                 'instruction' => $s['instruction'], 'sop' => (bool) $s['requires_confirmation'], 'timed' => (bool) ($r['timed'] ?? false),
                 'traveler' => $r['traveler'] ?? [],
                 'test' => (bool) ($r['test'] ?? false), 'critical' => (bool) ($r['critical'] ?? false),
+                'test_report' => $r['test_report'] ?? null,
                 'ipqc_every' => (int) ($r['ipqc_every'] ?? 0), 'checks' => array_values($r['checks'] ?? [])];
         }
         usort($steps, fn ($a, $b) => $a['number'] <=> $b['number']);

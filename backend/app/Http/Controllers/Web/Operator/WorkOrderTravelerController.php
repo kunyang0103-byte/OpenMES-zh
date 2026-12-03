@@ -15,6 +15,7 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
+use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -79,16 +80,20 @@ class WorkOrderTravelerController extends Controller
                 ->join('workstations as w', 'w.id', '=', 't.workstation_id')->where('t.card_id', $card->id)->orderBy('t.id')
                 ->get(['t.*', 'u.name as person', 'w.name as station_name'])->map(fn ($t) => $this->dates($t, ['performed_at']));
             $tests = DB::table('execution_tests as t')->join('unit_step_history as h', 'h.id', '=', 't.history_id')
+                ->leftJoin('execution_test_reports as report', 'report.history_id', '=', 'h.id')
+                ->leftJoin('users as confirmed', 'confirmed.id', '=', 'report.attached_by')
                 ->join('users as u', 'u.id', '=', 'h.operator_id')->leftJoin('workstations as w', 'w.id', '=', 'h.workstation_id')
                 ->where('t.card_id', $card->id)->orderBy('t.id')->get(['t.id', 't.step_no', 't.cycle', 't.run_key', 't.source', 't.verdict',
-                    't.evidence_sha256', 't.reason', 'h.parameters', 'h.processed_at', 'u.name as person', 'w.name as station_name'])
+                    't.evidence_sha256', 't.reason', 'h.parameters', 'h.processed_at', 'h.result as original_verdict',
+                    'u.name as person', 'w.name as station_name', 'report.id as report_id', 'report.intake', 'report.attached_at', 'confirmed.name as attached_by'])
                 ->map(function ($t) {
                     $p = json_decode($t->parameters ?? '{}', true);
                     $t->measurements = $p['steps'] ?? [];
                     $t->ended_at = $p['ended_at'] ?? null;
+                    $t->original_verdict_declared = $p['verdict_declared'] ?? true;
                     unset($t->parameters);
 
-                    return $this->dates($t, ['processed_at']);
+                    return $this->dates($t, ['processed_at', 'attached_at']);
                 });
             $quality = DB::table('execution_ipqc as q')->join('users as u', 'u.id', '=', 'q.inspector_id')->where('q.card_id', $card->id)->orderBy('q.id')
                 ->get(['q.*', 'u.name as person'])->map(fn ($row) => $this->dates($row, ['created_at']));
@@ -165,6 +170,7 @@ class WorkOrderTravelerController extends Controller
                 'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
+            'testReports' => $card && $current ? app(TestReportService::class)->traveler($card, $current, $actor) : null,
             'orderBlocker' => Execution::orderBlocker($order), 'passes' => $passes, 'tasks' => $tasks, 'tests' => $tests, 'quality' => $quality,
             'stationAssignments' => $stationAssignments, 'stationOptions' => $stations, 'stationReturn' => $stationReturn,
             'productionTime' => $card && $current && class_exists(ProductionTimeService::class)

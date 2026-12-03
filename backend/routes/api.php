@@ -335,6 +335,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::post('/serial-units/{serialUnit}/unblock', [\App\Http\Controllers\Api\V1\SerialUnitController::class, 'unblock']);
     // A tester posts the run it just finished (its own JSONL, or the native JSON shape).
     Route::post('/test-runs', [\App\Http\Controllers\Api\V1\TestRunController::class, 'store'])->middleware('throttle:120,1');
+    Route::post('/test-reports', [\App\Http\Controllers\Api\V1\TestRunController::class, 'storeReport'])->middleware('throttle:120,1');
 
     // OEE & Downtimes — accessible by all authenticated users (operators need to report)
     Route::get('/downtime-reasons', [ApiOeeController::class, 'reasons']);

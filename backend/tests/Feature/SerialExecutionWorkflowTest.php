@@ -550,6 +550,128 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->finishStore(1);
     }
 
+    private function setupReportTasks(string $mode, int $reports = 1): SerialUnit
+    {
+        $rules = SerialExecutionFixture::rules();
+        $rules[1]['test_report'] = ['mode' => $mode, 'min_reports' => $reports,
+            'measurements' => [['id' => '压力', 'unit' => 'MPa', 'min' => 1, 'max' => 1.5]]];
+        $this->setupOrder(2, $rules);
+        $receipt = $this->receive(2, 10, 'REPORTS');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01']);
+        $this->transfer(2, 'REPORTS');
+        $this->launch(1);
+        $this->launch(2);
+        foreach ([1, 2] as $i) {
+            $this->assemble($i);
+            $this->act('operator', 'label', ['serial' => 'E-PSN-'.$i, 'sn' => 'REPORT-SN-'.$i, 'station_id' => $this->stations[1]]);
+        }
+
+        return SerialUnit::findByIdentifier('REPORT-SN-1');
+    }
+
+    private function openReportTask(SerialUnit $unit): string
+    {
+        $this->asRole('tester')->post('/operator/execution/test-reports/tasks', [
+            'sn' => $unit->serial_no, 'unit_id' => $unit->id, 'number' => 2, 'station_id' => $this->stations[1],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+
+        return DB::table('execution_test_tasks as t')->join('execution_cards as c', 'c.id', '=', 't.card_id')
+            ->where('c.serial_unit_id', $unit->id)->value('t.id');
+    }
+
+    private function instrumentReport(string $run, float $value = 1.1): array
+    {
+        return ['run_id' => $run, 'station' => 'CDU-S2', 'verdict' => 'pass', 'ended_at' => now()->utc()->toIso8601String(),
+            'steps' => [['id' => 'press', 'measurements' => [['name' => '压力', 'value' => $value, 'unit' => 'MPa']]]]];
+    }
+
+    public function test_unidentified_report_requires_exact_run_link_and_multiple_reports_gate_finish(): void
+    {
+        $unit = $this->setupReportTasks('device', 2);
+        $task = $this->openReportTask($unit);
+        $other = SerialUnit::findByIdentifier('REPORT-SN-2');
+        $this->asRole('tester')->post('/operator/execution/test-reports/tasks', [
+            'sn' => $other->serial_no, 'unit_id' => $unit->id, 'number' => 2, 'station_id' => $this->stations[1],
+        ])->assertSessionHasErrors('execution');
+        $otherTask = $this->openReportTask($other);
+        $first = $this->instrumentReport('RUN-1');
+        $this->asRole('tester')->postJson('/api/v1/test-reports', $first)->assertAccepted()->assertJsonPath('status', 'pending');
+        $report = DB::table('execution_test_reports')->sole();
+        $this->assertNull($report->task_id);
+        $this->assertDatabaseCount('execution_tests', 0);
+        $this->asRole('tester')->get('/operator/execution/test-reports/'.$report->id.'/original')->assertOk()
+            ->assertContent(json_encode($first, JSON_THROW_ON_ERROR));
+        $this->postJson('/api/v1/test-reports', $first)->assertOk()->assertJsonPath('status', 'duplicate');
+        $this->postJson('/api/v1/test-reports', $this->instrumentReport('RUN-1', 1.2))->assertUnprocessable();
+        $this->asRole('tester')->post('/operator/execution/test-reports/tasks/'.$task.'/match', ['run_key' => 'RUN-1'])->assertSessionHasErrors('confirmed');
+        $this->post('/operator/execution/test-reports/tasks/'.$task.'/match', ['run_key' => 'RUN-1', 'confirmed' => true])->assertSessionHasNoErrors();
+        $this->post('/operator/execution/test-reports/tasks/'.$otherTask.'/match', ['run_key' => 'RUN-1', 'confirmed' => true])
+            ->assertSessionHasErrors('execution');
+        $this->assertDatabaseHas('execution_test_reports', ['id' => $report->id, 'task_id' => $task,
+            'attached_by' => $this->fixture['users']['tester']->id, 'status' => 'recorded']);
+        $finish = ['serial' => $unit->serial_no, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []];
+        $this->act('operator', 'finish', $finish, false);
+        $this->asRole('tester')->postJson('/api/v1/test-reports', [...$this->instrumentReport('RUN-2'), 'task_id' => $task])
+            ->assertCreated()->assertJsonPath('status', 'recorded');
+        $this->act('operator', 'finish', $finish);
+        $this->asRole('tester')->postJson('/api/v1/test-reports', [...$this->instrumentReport('RUN-LATE'), 'task_id' => $task])
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+        $this->assertDatabaseCount('execution_tests', 2);
+        $this->asRole('tester')->post('/operator/execution/test-reports/tasks/'.$task.'/match', ['run_key' => 'RUN-LATE', 'confirmed' => true])
+            ->assertSessionHasErrors('execution');
+        $this->post('/operator/execution/test-reports/upload', ['station_id' => $this->stations[1],
+            'original' => UploadedFile::fake()->createWithContent('unreadable.txt', 'Original unparsed bytes')])
+            ->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('execution_test_reports', ['sha256' => hash('sha256', 'Original unparsed bytes'),
+            'status' => 'pending', 'run_key' => null, 'intake' => 'upload']);
+        $this->asRole('tester')->postJson('/api/v1/test-reports', [...$this->instrumentReport('RUN-EXACT-SN'), 'serial_no' => $other->serial_no])
+            ->assertCreated()->assertJsonPath('data.status', 'recorded');
+        $this->assertDatabaseHas('execution_test_reports', ['run_key' => 'RUN-EXACT-SN', 'task_id' => $otherTask, 'intake' => 'api']);
+    }
+
+    public function test_test_measurement_conflict_blocks_production_and_keeps_the_instrument_verdict(): void
+    {
+        $unit = $this->setupReportTasks('device');
+        $task = $this->openReportTask($unit);
+        $incoming = [...$this->instrumentReport('RUN-CONFLICT', 0.5), 'task_id' => $task];
+        $this->asRole('tester')->postJson('/api/v1/test-runs', $incoming)->assertAccepted()->assertJsonPath('status', 'review');
+        $report = DB::table('execution_test_reports')->sole();
+        $this->assertDatabaseCount('execution_tests', 0);
+        $this->asRole('tester')->post('/operator/execution/test-reports/'.$report->id.'/review', ['reason' => '复核原件'])->assertForbidden();
+        $this->asRole('quality')->get('/operator/work-order/'.$this->order->id.'/traveler?unit='.$unit->id)->assertOk()
+            ->assertInertia(fn ($page) => $page->where('testReports.reports.0.status', 'review')->where('testReports.satisfied', false));
+        $this->post('/operator/execution/test-reports/'.$report->id.'/review', ['reason' => '压差超限，要求复测'])->assertSessionHasNoErrors();
+        $test = DB::table('execution_tests')->sole();
+        $this->assertSame('fail', $test->verdict);
+        $this->assertSame('pass', $unit->history()->findOrFail($test->history_id)->result);
+        $this->assertSame($report->sha256, $test->evidence_sha256);
+        $this->assertDatabaseHas('execution_test_reports', ['id' => $report->id, 'reviewed_by' => $this->fixture['users']['quality']->id]);
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $unit->fresh()->status);
+    }
+
+    public function test_only_quality_approved_manual_mode_accepts_operator_measurements_and_original_evidence(): void
+    {
+        $unit = $this->setupReportTasks('manual');
+        $task = $this->openReportTask($unit);
+        $this->asRole('tester')->postJson('/api/v1/test-reports', [...$this->instrumentReport('AUTO-WRONG'), 'task_id' => $task])
+            ->assertAccepted()->assertJsonPath('status', 'pending');
+        $manual = ['run_key' => 'MANUAL-1', 'verdict' => 'pass', 'ended_at' => now()->toIso8601String(), 'reason' => '原始读数',
+            'measurements' => ['1.2']];
+        $url = '/operator/execution/test-reports/tasks/'.$task.'/manual';
+        $this->asRole('tester')->post($url, $manual)->assertSessionHasErrors('original');
+        $this->asRole('operator')->post($url, [
+            ...$manual, 'original' => UploadedFile::fake()->createWithContent('original.txt', 'observed 1.2 MPa'),
+        ])->assertForbidden();
+        $this->asRole('tester')->post($url, [
+            ...$manual, 'original' => UploadedFile::fake()->createWithContent('original.txt', 'observed 1.2 MPa'),
+        ])->assertSessionHasNoErrors();
+        $test = DB::table('execution_tests')->sole();
+        $this->assertSame('manual', $test->source);
+        $this->assertSame(hash('sha256', 'observed 1.2 MPa'), $test->evidence_sha256);
+        $this->act('operator', 'finish', ['serial' => $unit->serial_no, 'number' => 2, 'station_id' => $this->stations[1], 'checks' => []]);
+    }
+
     public function test_return_to_supplier_restores_only_the_physically_returned_balance_once(): void
     {
         $receipt = $this->receive(5, 11, '1');

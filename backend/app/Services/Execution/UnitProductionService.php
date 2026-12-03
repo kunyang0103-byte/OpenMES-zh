@@ -264,9 +264,8 @@ class UnitProductionService
             }
         }
         if ($step['test']) {
-            $verdict = DB::table('execution_tests')->where($key)->orderByDesc('tested_at')->orderByDesc('id')->value('verdict');
             $hold = Execution::holds($card)->where(fn ($q) => $q->where('kind', '!=', 'test')->orWhere('step_no', '<=', $step['number']))->exists();
-            if ($verdict !== 'pass' || $hold) {
+            if (! \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step) || $hold) {
                 $blockers[] = '等待本工位的合格测试结果。';
             }
         }

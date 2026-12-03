@@ -1,0 +1,420 @@
+<?php
+
+namespace App\Services\Execution\Testing;
+
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\StationAssignments;
+use App\Services\Traceability\TestLog\TestLogImporter;
+use App\Services\Traceability\TestLog\TestRun;
+use App\Support\UnitSerialisation;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class TestReportService
+{
+    public function __construct(
+        private readonly DeviceTestReport $decoder,
+        private readonly TestLogImporter $importer,
+        private readonly UnitSerialisation $identifiers,
+    ) {}
+
+    public function open(string $sn, int $unitId, int $number, int $station, User $actor): object
+    {
+        Execution::authorize($actor, Execution::DEVICE);
+
+        return DB::transaction(function () use ($sn, $unitId, $number, $station, $actor) {
+            $unit = Execution::unit($sn, $actor);
+            Execution::require($unit->id === $unitId && $unit->serial_no !== null && $unit->serial_no === $this->identifiers->normalize($sn), '请回扫当前流转卡对应的出厂 SN。');
+            [$card, $step] = $this->current($unit, $station, $actor);
+            Execution::require($number === $step['number'], '测试任务与当前工序不符。');
+            $key = ['card_id' => $card->id, 'step_no' => $number, 'cycle' => $card->cycle];
+            $existing = DB::table('execution_test_tasks')->where($key)->first();
+            if ($existing) {
+                Execution::require($existing->tester_id === $actor->id, '本次测试任务已由另一位测试员领取。');
+
+                return $existing;
+            }
+            $id = (string) Str::uuid();
+            DB::table('execution_test_tasks')->insert([...$key, 'id' => $id, 'workstation_id' => $station,
+                'tester_id' => $actor->id, 'opened_at' => $this->nowStamp()]);
+            Execution::event($unit, $actor, 'test_task_opened', ['task_id' => $id, 'step' => $number, 'cycle' => $card->cycle], $station);
+
+            return DB::table('execution_test_tasks')->where('id', $id)->first();
+        });
+    }
+
+    public function usesReports(SerialUnit $unit, ?TestRun $run): bool
+    {
+        if (! $unit->workOrder?->execution_release_id) {
+            return false;
+        }
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $current = Execution::nextStep($card, $plan);
+
+        return ($current && TestReportPolicy::configured($current))
+            || ($run?->runId !== null && $this->reportsForUnit($unit)->where('r.run_key', $run->runId)->exists());
+    }
+
+    /** Resolve instrument-supplied codes only inside the token's organization. */
+    public function deviceStation(?string $code, ?string $taskHint, User $actor): Workstation
+    {
+        Execution::authorize($actor, Execution::DEVICE);
+        $byTask = $taskHint ? $this->tasks($actor)->where('t.id', $taskHint)->value('t.workstation_id') : null;
+        $stations = Workstation::where('is_active', true)->whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id));
+        $station = $code !== null ? $stations->where('code', $code)->first() : $stations->find($byTask ?? $actor->workstation_id);
+        Execution::require($station && (! $byTask || $station->id === (int) $byTask), '设备工位与任务不符，或未提供可识别的报告工位。');
+        Execution::qualify($actor, $station->id, true);
+
+        return $station;
+    }
+
+    public function ingest(string $raw, string $filename, Workstation $station, User $actor, string $intake): array
+    {
+        Execution::authorize($actor, Execution::DEVICE);
+        Execution::qualify($actor, $station->id, true);
+        abort_unless($station->is_active && $station->line?->tenant_id === $actor->tenant_id, 404);
+        [$run, $hint] = $this->decoder->decode($raw);
+        $key = DeviceTestReport::hasRunKey($run) ? $run->runId : null;
+        $reason = match (true) {
+            ! $run => '报告格式暂无法识别，需核对原文件。',
+            $key === null => '报告缺少可识别的唯一运行号。',
+            default => '等待核对报告对应的测试任务。',
+        };
+        [$report, $new] = $this->archive($raw, $filename, $station->id, $actor, $key, $hint, 'device', $intake, $reason);
+        if (! $run || $key === null || $report->status !== 'pending') {
+            return [$report, $new];
+        }
+
+        try {
+            $task = $this->automaticTask($hint, $run, $station->id, $actor);
+            if ($task) {
+                $report = DB::transaction(fn () => $this->attach($task, $report->id, $run, $actor, $station->id));
+            }
+        } catch (ValidationException $e) {
+            DB::table('execution_test_reports')->where('id', $report->id)->where('status', 'pending')->update(['reason' => $e->getMessage()]);
+            $report = DB::table('execution_test_reports')->where('id', $report->id)->first();
+        }
+
+        return [$report, $new];
+    }
+
+    public function matchRun(string $taskId, string $runKey, User $actor): object
+    {
+        Execution::authorize($actor, Execution::DEVICE);
+        $task = $this->tasks($actor)->where('t.id', $taskId)->first(['t.*', 'u.serial_no']);
+        abort_unless($task, 404);
+        Execution::require($task->tester_id === $actor->id, '请由本次任务的测试员核对仪器屏幕和原件。');
+        $report = $this->stationReports($task->workstation_id, $actor)->where('run_key', $runKey)->firstOrFail();
+        Execution::require($report->source === 'device' && ($report->task_hint === null || $report->task_hint === $taskId), '报告任务号不符，或该记录来自人工录入。');
+        [$run] = $this->decoder->decode($this->original($report));
+        Execution::require(DeviceTestReport::hasRunKey($run) && $run->runId === $runKey, '报告原文与核对的唯一运行号不符。');
+
+        return DB::transaction(fn () => $this->attach($task, $report->id, $run, $actor, $task->workstation_id));
+    }
+
+    public function manual(string $taskId, array $data, string $raw, string $filename, User $actor): object
+    {
+        Execution::authorize($actor, Execution::DEVICE);
+        $task = $this->tasks($actor)->where('t.id', $taskId)->first(['t.*', 'u.serial_no']);
+        abort_unless($task, 404);
+        Execution::require($task->tester_id === $actor->id, '请由本次任务的测试员如实填写实测记录。');
+
+        return DB::transaction(function () use ($task, $data, $raw, $filename, $actor) {
+            $unit = Execution::unit($task->serial_no, $actor);
+            [, $step] = $this->current($unit, $task->workstation_id, $actor);
+            $policy = $step['test_report'];
+            Execution::require($policy['mode'] === 'manual', '质量批准的工艺尚未允许在本站人工录入。');
+            $items = $data['measurements'] ?? [];
+            Execution::require(count($items) === count($policy['measurements']), '须逐项填写已批准的测项。');
+            $measurements = [];
+            foreach ($policy['measurements'] as $index => $spec) {
+                $value = trim($items[$index] ?? '');
+                Execution::require($value !== '', '请填写实测值：'.$spec['id']);
+                Execution::require(($spec['min'] === null && $spec['max'] === null) || (is_numeric($value) && is_finite((float) $value)), '请填写有效的数值：'.$spec['id']);
+                $measurements[] = ['id' => $spec['id'], 'value' => $value, 'unit' => $spec['unit']];
+            }
+            $manual = [
+                'verdict' => $data['verdict'], 'ended_at' => CarbonImmutable::parse($data['ended_at'])->utc()->toIso8601String(),
+                'reason' => $data['reason'], 'measurements' => $measurements,
+            ];
+            [$report] = $this->archive($raw, $filename, $task->workstation_id, $actor, $data['run_key'], $task->id, 'manual', 'manual', null, $manual);
+
+            return $this->attach($task, $report->id, $this->manualRun($report), $actor, $task->workstation_id);
+        });
+    }
+
+    public function review(int $reportId, string $note, User $actor): object
+    {
+        Execution::authorize($actor, Execution::QUALITY);
+        $report = DB::table('execution_test_reports')->where('tenant_key', $actor->tenant_id ?? 0)->find($reportId);
+        abort_unless($report?->task_id, 404);
+        $task = $this->tasks($actor)->where('t.id', $report->task_id)->first(['t.*', 'u.serial_no']);
+        abort_unless($task, 404);
+
+        return DB::transaction(function () use ($task, $reportId, $note, $actor) {
+            $unit = Execution::unit($task->serial_no, $actor);
+            $report = $this->stationReports($task->workstation_id, $actor)->lockForUpdate()->find($reportId);
+            abort_unless($report, 404);
+            Execution::require($report->status === 'review' && $report->attached_by !== $actor->id, '该报告须由独立质量人员处置。');
+            $this->assertTask($task, $unit, $task->workstation_id, $actor);
+            $run = $report->source === 'manual' ? $this->manualRun($report) : $this->decoder->decode($this->original($report))[0];
+            Execution::require((bool) $run, '无法读取已封存报告。');
+            DB::table('execution_test_reports')->where('id', $report->id)->update([
+                'reviewed_by' => $actor->id, 'reviewed_at' => $this->nowStamp(), 'review_note' => $note,
+            ]);
+            $report->review_note = $note;
+            $result = $this->record($unit, $report, $run, $actor, TestRun::FAIL);
+            Execution::event($unit, $actor, 'test_report_reviewed', ['report' => $report->id, 'run_id' => $report->run_key,
+                'instrument_verdict' => $run->verdict, 'disposition' => TestRun::FAIL, 'reason' => $note], $task->workstation_id);
+
+            return $result;
+        });
+    }
+
+    private function archive(string $raw, string $filename, int $station, User $actor, ?string $key, ?string $hint, string $source, string $intake, ?string $reason, ?array $manual = null): array
+    {
+        Execution::require($raw !== '' && strlen($raw) <= 10 * 1024 * 1024, '原始报告须在 10 MB 以内且不能为空。');
+        $sha = hash('sha256', $raw);
+        $tenant = $actor->tenant_id ?? 0;
+        $encoded = $manual !== null ? Execution::json($manual) : null;
+        $written = DB::table('execution_test_reports')->insertOrIgnore([
+            'tenant_key' => $tenant, 'workstation_id' => $station, 'run_key' => $key, 'task_hint' => $hint, 'source' => $source, 'intake' => $intake,
+            'sha256' => $sha, 'filename' => mb_substr(preg_replace('/[[:cntrl:]]/', '', basename(str_replace('\\', '/', $filename))), 0, 200) ?: 'report',
+            'original_base64' => base64_encode($raw), 'manual_record' => $encoded, 'status' => 'pending',
+            'reason' => $reason, 'received_by' => $actor->id, 'received_at' => $this->nowStamp(),
+        ]);
+        $report = DB::table('execution_test_reports')->where(['tenant_key' => $tenant, 'sha256' => $sha])->first();
+        Execution::require($report && $report->workstation_id === $station && $report->run_key === $key
+            && $report->task_hint === $hint && $report->source === $source && $report->manual_record === $encoded,
+            '运行号或原文件已登记，且本次来源、工位或内容与留档不符。');
+
+        return [$report, $written === 1];
+    }
+
+    private function automaticTask(?string $hint, TestRun $run, int $station, User $actor): ?object
+    {
+        $query = $this->tasks($actor)->where('t.workstation_id', $station);
+        if ($hint) {
+            return $query->where('t.id', $hint)->first(['t.*', 'u.serial_no']);
+        }
+        $sn = $this->identifiers->normalize($run->serialNo);
+        if ($sn === null) {
+            return null;
+        }
+        $tasks = $query->where('u.serial_no', $sn)
+            ->whereColumn('t.cycle', 'tc.cycle')->whereNotExists(fn ($pass) => $pass->from('execution_passes as p')
+                ->whereColumn('p.card_id', 't.card_id')->whereColumn('p.step_no', 't.step_no')
+                ->whereNotNull('p.finished_at')->whereNull('p.invalidated_at'))->limit(2)->get(['t.*', 'u.serial_no']);
+
+        return $tasks->count() === 1 ? $tasks->first() : null;
+    }
+
+    private function attach(object $task, int $reportId, TestRun $run, User $actor, int $station): object
+    {
+        $unit = Execution::unit($task->serial_no, $actor);
+        $report = $this->stationReports($station, $actor)->lockForUpdate()->find($reportId);
+        abort_unless($report, 404);
+        if ($report->task_id) {
+            Execution::require($report->task_id === $task->id, '该报告已关联其他测试任务。');
+
+            return $report;
+        }
+        $step = $this->assertTask($task, $unit, $station, $actor);
+        $policy = $step['test_report'];
+        Execution::require($policy['mode'] === $report->source, '该工艺锁定的报告来源与本记录不符。');
+        $sn = $this->identifiers->normalize($run->serialNo);
+        $psn = $this->identifiers->normalize($run->psn);
+        $workstation = Workstation::findOrFail($station);
+        Execution::require(($sn === null || $sn === $unit->serial_no) && ($psn === null || $psn === $unit->psn)
+            && ($run->station === null || $run->station === $workstation->code), '报告原文的出厂 SN、过程码或工位与任务不符。');
+        Execution::require($run->endedAt && $run->endedAt->gte(CarbonImmutable::parse($task->opened_at)->startOfSecond())
+            && $run->endedAt->lte(now()->addMinutes(5)) && (! $run->startedAt || $run->startedAt->lte($run->endedAt)), '报告测试时间与本次任务不符或缺少结束时间。');
+        $comparison = TestReportPolicy::assess($run, $policy);
+        $review = $comparison['issues'] !== [];
+        DB::table('execution_test_reports')->where('id', $report->id)->update([
+            'task_id' => $task->id, 'attached_by' => $actor->id, 'attached_at' => $this->nowStamp(),
+            'status' => $review ? 'review' : 'attached', 'reason' => $review ? implode(' ', $comparison['issues']) : null,
+            'comparison' => Execution::json($comparison),
+        ]);
+        Execution::event($unit, $actor, 'test_report_attached', ['task_id' => $task->id, 'run_id' => $report->run_key,
+            'sha256' => $report->sha256, 'status' => $review ? 'review' : 'linked'], $station);
+        $report = DB::table('execution_test_reports')->find($report->id);
+
+        return $review ? $report : $this->record($unit, $report, $run, $actor, $run->verdict);
+    }
+
+    private function record(SerialUnit $unit, object $report, TestRun $original, User $actor, string $effective): object
+    {
+        $station = Workstation::findOrFail($report->workstation_id);
+        $run = new TestRun($unit->serial_no, $original->psn, $report->run_key, $original->verdict, $original->startedAt, $original->endedAt,
+            $station->code, $original->line, $original->operator, $original->steps, $original->failedSteps, $original->extra, $original->verdictDeclared);
+        $result = $this->importer->import($run, ['operator' => $actor, 'workstation' => $station, 'report_unit' => $unit,
+            'source' => $report->source === 'manual' ? 'approved_manual_report' : 'device_report',
+            'production_report' => ['id' => $report->id, 'source' => $report->source, 'sha256' => $report->sha256,
+                'reason' => $report->review_note ?? $report->reason ?? (json_decode($report->manual_record ?? '{}', true)['reason'] ?? null),
+                'reviewed' => $report->status === 'review', 'effective_verdict' => $effective]]);
+        Execution::require((bool) $result['entry'], '该运行号已记录在本台测试历史。');
+        DB::table('execution_test_reports')->where('id', $report->id)->update(['status' => 'recorded', 'history_id' => $result['entry']->id]);
+
+        return DB::table('execution_test_reports')->find($report->id);
+    }
+
+    private function manualRun(object $report): TestRun
+    {
+        $data = json_decode($report->manual_record, true, 512, JSON_THROW_ON_ERROR);
+
+        return new TestRun('', null, $report->run_key, $data['verdict'], null, CarbonImmutable::parse($data['ended_at']),
+            null, null, null, [['id' => 'manual', 'name' => '获准人工记录', 'verdict' => null, 'duration_ms' => null, 'measurements' => $data['measurements']]]);
+    }
+
+    private function assertTask(object $task, SerialUnit $unit, int $station, User $actor): array
+    {
+        [$card, $step] = $this->current($unit, $station, $actor);
+        Execution::require($task->card_id === $card->id && $task->cycle === $card->cycle && $task->step_no === $step['number']
+            && $task->workstation_id === $station, '报告只能关联本台本轮未放行的测试任务。');
+
+        return $step;
+    }
+
+    private function current(SerialUnit $unit, int $station, User $actor): array
+    {
+        $card = Execution::card($unit);
+        $step = Execution::nextStep($card, Execution::plan($card->release_id));
+        Execution::require($step && $step['test'] && TestReportPolicy::configured($step), '该台当前没有已配置的测试任务。');
+        $blocker = Execution::orderBlocker($unit->workOrder);
+        Execution::require($blocker === null, $blocker ?? '');
+        Execution::require(! $card->fqc_at && ! $unit->packed_at && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
+            && ! Execution::holds($card)->where('kind', '!=', 'test')->exists() && empty($unit->extra_data['hold']), '该台已放行或仍有其他质量冻结。');
+        if (isset($step['stations'])) {
+            app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true);
+        } else {
+            Execution::require($station === $step['station'], '任务与测试工位不符。');
+            Execution::qualify($actor, $station, true);
+        }
+        $rework = Execution::openRework($card);
+        Execution::require(! $rework || ($rework->status === 'awaiting_retest' && $step['number'] >= $rework->target_step
+            && $step['number'] <= $rework->test_step), '请先完成本台的返工作业，再办理复测。');
+        if ($step['timed']) {
+            Execution::require(DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])
+                ->whereNotNull('started_at')->whereNull('invalidated_at')->exists(), '请先登记本工位开工。');
+        }
+
+        return [$card, $step];
+    }
+
+    private function tasks(User $actor): Builder
+    {
+        return DB::table('execution_test_tasks as t')->join('execution_cards as tc', 'tc.id', '=', 't.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'tc.serial_unit_id')->where('u.tenant_id', $actor->tenant_id);
+    }
+
+    private function stationReports(int $station, User $actor): Builder
+    {
+        return DB::table('execution_test_reports')->where(['tenant_key' => $actor->tenant_id ?? 0, 'workstation_id' => $station]);
+    }
+
+    private function reportsForUnit(SerialUnit $unit): Builder
+    {
+        return DB::table('execution_test_reports as r')->join('execution_test_tasks as t', 't.id', '=', 'r.task_id')
+            ->join('execution_cards as c', 'c.id', '=', 't.card_id')->where('c.serial_unit_id', $unit->id);
+    }
+
+    public static function requirementsMet(object $card, array $step): bool
+    {
+        $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle];
+        $tests = DB::table('execution_tests')->where($key)->orderByDesc('tested_at')->orderByDesc('id');
+        if (! TestReportPolicy::configured($step)) {
+            return $tests->value('verdict') === TestRun::PASS;
+        }
+        if (DB::table('execution_test_reports as r')->join('execution_test_tasks as t', 't.id', '=', 'r.task_id')
+            ->where(['t.card_id' => $card->id, 't.step_no' => $step['number'], 't.cycle' => $card->cycle, 'r.status' => 'review'])->exists()) {
+            return false;
+        }
+        $needed = $step['test_report']['min_reports'];
+        $latest = $tests->limit($needed)->get(['verdict', 'source']);
+
+        return $latest->count() === $needed && $latest->every(fn ($test) => $test->verdict === TestRun::PASS
+            && in_array($test->source, [$step['test_report']['mode'], 'simulation'], true))
+            && $latest->pluck('source')->unique()->count() === 1;
+    }
+
+    public function traveler(object $card, array $step, User $actor): ?array
+    {
+        if (! TestReportPolicy::configured($step)) {
+            return null;
+        }
+        $station = isset($step['stations']) ? app(StationAssignments::class)->actual($card, $step) : $step['station'];
+        $task = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $card->cycle])->first();
+        $canTest = $station && Execution::can($actor, Execution::DEVICE) && $this->isQualified($actor, $station);
+        $canReview = $station && Execution::can($actor, Execution::QUALITY) && $this->isQualified($actor, $station);
+        $query = DB::table('execution_test_reports as r')->leftJoin('users as a', 'a.id', '=', 'r.attached_by')
+            ->where('r.tenant_key', $actor->tenant_id ?? 0)->where('r.workstation_id', $station)
+            ->where(function ($query) use ($task, $canTest, $canReview) {
+                if ($task) {
+                    $query->orWhere('r.task_id', $task->id);
+                }
+                if ($canTest || $canReview) {
+                    $query->orWhere(fn ($pending) => $pending->whereNull('r.task_id')->where('r.status', 'pending'));
+                }
+                if (! $task && ! $canTest && ! $canReview) {
+                    $query->whereRaw('1 = 0');
+                }
+            });
+        $rows = $query->orderByDesc('r.id')->limit(50)->get(['r.id', 'r.task_id', 'r.run_key', 'r.source', 'r.intake', 'r.status', 'r.filename',
+            'r.reason', 'r.comparison', 'r.attached_at', 'a.name as attached_by'])->map(function ($row) {
+            $row->comparison = json_decode($row->comparison ?? 'null', true);
+
+            return $row;
+        });
+
+        return ['station' => $station, 'task' => $task?->id, 'mine' => $task?->tester_id === $actor->id,
+            'can_test' => (bool) $canTest, 'can_review' => (bool) $canReview, 'reports' => $rows,
+            'satisfied' => self::requirementsMet($card, $step)];
+    }
+
+    public function evidence(int $id, User $actor): object
+    {
+        abort_unless(Execution::can($actor, Execution::DEVICE) || Execution::can($actor, Execution::QUALITY)
+            || Execution::can($actor, Execution::FINAL), 403);
+        $report = DB::table('execution_test_reports')->where('tenant_key', $actor->tenant_id ?? 0)->find($id);
+        abort_unless($report, 404);
+        if ($report->task_id) {
+            $task = $this->tasks($actor)->where('t.id', $report->task_id)->first(['t.*', 'tc.work_order_id']);
+            abort_unless($task, 404);
+            Execution::order($task->work_order_id, $actor, false);
+            abort_unless(Execution::can($actor, Execution::FINAL) || $task->tester_id === $actor->id
+                || (Execution::can($actor, Execution::QUALITY) && $this->isQualified($actor, $report->workstation_id)), 403);
+        } else {
+            abort_unless((Execution::can($actor, Execution::DEVICE) || Execution::can($actor, Execution::QUALITY))
+                && $this->isQualified($actor, $report->workstation_id), 403);
+        }
+
+        return $report;
+    }
+
+    private function isQualified(User $actor, int $station): bool
+    {
+        return DB::table('execution_qualifications')->where(['user_id' => $actor->id, 'workstation_id' => $station])
+            ->whereNotNull('approved_by')->whereDate('valid_until', '>=', today())->exists();
+    }
+
+    public function original(object $report): string
+    {
+        $raw = base64_decode($report->original_base64, true);
+        abort_unless($raw !== false && hash_equals($report->sha256, hash('sha256', $raw)), 500, '报告摘要核对失败。');
+
+        return $raw;
+    }
+
+    private function nowStamp(): string
+    {
+        return now()->format('Y-m-d H:i:s.u');
+    }
+}

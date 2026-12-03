@@ -15,6 +15,7 @@ use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
@@ -52,7 +53,8 @@ class ExecutionActionController extends Controller
         $rules = match ($action) {
             'configure' => ['revision_id' => $id, 'rules' => 'required|array|min:1', 'rules.*.number' => $id, 'rules.*.timed' => 'required|boolean',
                 'rules.*.critical' => 'required|boolean', 'rules.*.test' => 'required|boolean', 'rules.*.ipqc_every' => 'required|integer|min:0|max:999999',
-                'rules.*.checks' => 'present|array', 'rules.*.checks.*' => 'string|max:200', 'fqc' => 'required|array|min:1', 'fqc.*' => 'string|max:200|distinct:strict'],
+                'rules.*.checks' => 'present|array', 'rules.*.checks.*' => 'string|max:200', 'fqc' => 'required|array|min:1', 'fqc.*' => 'string|max:200|distinct:strict',
+                ...TestReportPolicy::rules('rules.*.test_report')],
             'approve-recipe' => ['revision_id' => $id, 'recipe' => 'nullable|string|size:64'],
             'create-order' => ['order_no' => $text, 'sales_order' => 'nullable|string|max:80', 'revision_id' => $id, 'line_id' => $id, 'quantity' => 'required|integer|min:1|max:999999'],
             'change-revision' => [...$order, 'revision_id' => $id, 'reason' => $reason],

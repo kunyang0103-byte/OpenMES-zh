@@ -296,6 +296,14 @@ Route::middleware('auth')->group(function () {
             ->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1')->name('execution.signature');
         Route::post('/execution/unit-label/{serialUnit}/confirm', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'confirm'])->whereNumber('serialUnit')->name('execution.unit-label.confirm');
         Route::post('/execution/unit-label/{serialUnit}/reprint', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'reprint'])->whereNumber('serialUnit')->name('execution.unit-label.reprint');
+        Route::prefix('execution/test-reports')->controller(\App\Http\Controllers\Web\Operator\TestReportController::class)->group(function () {
+            Route::post('/tasks', 'open');
+            Route::post('/upload', 'upload');
+            Route::post('/tasks/{task}/match', 'match')->whereUuid('task');
+            Route::post('/tasks/{task}/manual', 'manual')->whereUuid('task');
+            Route::post('/{report}/review', 'review')->whereNumber('report');
+            Route::get('/{report}/original', 'original')->whereNumber('report');
+        });
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
             Route::get('/', 'index')->name('index');
