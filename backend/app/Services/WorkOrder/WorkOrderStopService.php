@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
 use App\Models\WorkOrderStop;
+use App\Services\Execution\EngineeringChangeService;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -116,6 +117,11 @@ class WorkOrderStopService
                 throw new \DomainException('Only PAUSED, BLOCKED or CHANGE_HOLD work orders can be resumed.');
             }
 
+            $engineering = app(EngineeringChangeService::class);
+            if ($workOrder->execution_release_id && $engineering->hasPending($workOrder)) {
+                throw new \DomainException('请先实施或撤回本工单待处理的逐台工程变更。');
+            }
+
             // A blocking issue belongs to the issue workflow, not to this one: it
             // is cleared when that issue is resolved. Resuming past it here would
             // put the order back into production with the issue still open, and
@@ -134,7 +140,8 @@ class WorkOrderStopService
             // The gate the whole feature exists for: an order held for a configuration
             // change may not restart on the old configuration just because somebody
             // pressed resume.
-            if ($this->needsAppliedChange($workOrder, $stop) && $changeRequest === null) {
+            $withdrawn = $workOrder->execution_release_id && $stop && $engineering->wasWithdrawnForStop($workOrder, $stop->id);
+            if ($this->needsAppliedChange($workOrder, $stop) && $changeRequest === null && ! $withdrawn) {
                 throw new \DomainException(
                     'This work order is on change hold: an approved change request must be applied before resuming.'
                 );

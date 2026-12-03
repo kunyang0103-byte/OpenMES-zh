@@ -128,7 +128,7 @@ export function CreateWorkOrderPlan({ revisions, lines }) {
 
 export function ManageWorkOrderPlan({ order, planning, canPlan, canRecordScrap, today }) {
     const fixed = { order_id: order.id };
-    const active = !['DONE', 'REJECTED', 'CANCELLED'].includes(order.status);
+    const active = !['DONE', 'REJECTED', 'CANCELLED', 'CHANGE_HOLD'].includes(order.status);
     const unlaunched = Number(order.planned_qty) - planning.launched;
     const serial = (row) => row.serial_no || row.psn;
     const units = order.units.filter((unit) => serial(unit) && unit.status !== 'shipped');

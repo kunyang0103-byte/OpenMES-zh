@@ -424,6 +424,77 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->assertDatabaseMissing('work_orders', ['order_no' => 'SPLIT-02']);
     }
 
+    public function test_engineering_change_moves_selected_unexecuted_units_and_holds_affected_units_on_the_prior_release(): void
+    {
+        $this->setupOrder(3);
+        $this->fixture['users']['supervisor']->givePermissionTo('approve work order changes');
+        $target = $this->fixture['revisions']['B'];
+        $source = $this->fixture['revisions']['A'];
+        $oldRelease = $this->order->execution_release_id;
+        $bom = DB::table('execution_boms')->where('product_revision_id', $source->id)->value('materials');
+        DB::table('execution_boms')->where('product_revision_id', $target->id)->update(['materials' => $bom]);
+        $target->processTemplate->steps()->where('step_number', 2)->update(['instruction' => '修订第二工序操作指导']);
+        $receipt = $this->receive(3, 10.0, 'engineering');
+        $this->lot = $receipt->inspection->lot_number;
+        $this->asRole('receiving')->post('/operator/receiving/'.$receipt->id.'/put-away', ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
+        $this->transfer(3, 'ISSUE-ENGINEERING');
+        $this->launch(1);
+        $this->launch(2);
+        $this->assemble(1);
+        $step = ['serial' => 'E-PSN-2', 'number' => 1, 'station_id' => $this->stations[0]];
+        $this->act('operator', 'bind', [...$step, 'lot' => $this->lot, 'quantity' => 1]);
+        $this->act('quality', 'ipqc', [...$step, 'scope' => 'unit', 'passed' => true, 'reason' => '已执行第一道工序检验']);
+        $this->act('operator', 'finish', [...$step, 'checks' => ['装配方向正确', '已阅读作业指导']]);
+        $first = SerialUnit::where('psn', 'E-PSN-1')->sole();
+        $second = SerialUnit::where('psn', 'E-PSN-2')->sole();
+        $binding = $second->components()->sole();
+
+        $fixed = ['order_id' => $this->order->id];
+        $this->act('engineer', 'engineering-change/propose', [...$fixed, 'revision_id' => $target->id, 'reason' => '第二工序指导更新']);
+        $this->assertSame(WorkOrder::STATUS_CHANGE_HOLD, $this->order->fresh()->status);
+        $this->launch(3, false);
+        $service = app(\App\Services\Execution\EngineeringChangeService::class);
+        $change = $service->workbench($this->order->fresh());
+        $this->assertFalse($change['quality_required']);
+        $this->assertSame(['affected', 'arrived'], array_column($change['units'], 'state'));
+        $fixed['change_id'] = $change['id'];
+        $this->act('supervisor', 'engineering-change/approve', $fixed);
+        $apply = [...$fixed, 'impact_token' => $change['impact_token'], 'confirm_units' => true];
+        $this->act('supervisor', 'engineering-change/apply', [...$apply, 'migrate_cards' => [$change['units'][0]['card']]], false);
+        $this->act('supervisor', 'engineering-change/apply', [...$apply, 'migrate_cards' => [$change['units'][1]['card']]]);
+        $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $this->order->fresh()->status);
+        $this->assertSame($binding->batch_step_id, $binding->fresh()->batch_step_id);
+        $this->assertNotSame($second->batch_id, $second->fresh()->batch_id);
+        $firstCard = \App\Services\Execution\Execution::card($first);
+        $secondCard = \App\Services\Execution\Execution::card($second);
+        $this->assertSame($oldRelease, $firstCard->release_id);
+        $this->assertSame($this->order->fresh()->execution_release_id, $secondCard->release_id);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $secondCard->id, 'step_no' => 1, 'invalidated_at' => null]);
+        $this->assertTrue(\App\Services\Execution\Execution::holds($firstCard)->where('kind', 'engineering_change')->exists());
+        $this->act('supervisor', 'engineering-change/resolve', [...$fixed, 'card_id' => $firstCard->id, 'resolution' => 'retain', 'notes' => '保留已执行的原版第二工序']);
+        $this->assertFalse(\App\Services\Execution\Execution::holds($firstCard)->exists());
+    }
+
+    public function test_engineering_change_to_final_inspection_requires_independent_quality_signoff(): void
+    {
+        $this->setupOrder(2);
+        $this->fixture['users']['supervisor']->givePermissionTo('approve work order changes');
+        $revision = $this->fixture['revisions']['B'];
+        DB::table('execution_recipes')->where('product_revision_id', $revision->id)->update(['fqc_checks' => json_encode(['外观', '铭牌复核'])]);
+        $fixed = ['order_id' => $this->order->id];
+        $this->act('engineer', 'engineering-change/propose', [...$fixed, 'revision_id' => $revision->id, 'reason' => '修改终检条件']);
+        $change = app(\App\Services\Execution\EngineeringChangeService::class)->workbench($this->order->fresh());
+        $this->assertTrue($change['quality_required']);
+        $fixed['change_id'] = $change['id'];
+        $this->act('supervisor', 'engineering-change/approve', $fixed);
+        $apply = [...$fixed, 'impact_token' => $change['impact_token'], 'confirm_units' => true];
+        $this->act('supervisor', 'engineering-change/apply', $apply, false);
+        $this->act('quality', 'engineering-change/quality', $fixed);
+        $this->act('supervisor', 'engineering-change/apply', $apply);
+        $this->assertSame($revision->id, $this->order->fresh()->product_revision_id);
+        $this->assertSame(WorkOrder::STATUS_ACCEPTED, $this->order->fresh()->status);
+    }
+
     public function test_cancelling_the_unlaunched_remainder_preserves_genealogy_and_approved_scrap_gets_one_new_unit(): void
     {
         $this->setupOrder(2);

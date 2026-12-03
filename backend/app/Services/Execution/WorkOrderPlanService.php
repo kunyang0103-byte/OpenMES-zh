@@ -120,7 +120,8 @@ class WorkOrderPlanService
                 return;
             }
 
-            Execution::require($order->execution_release_id && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单当前无法减量。');
+            Execution::require($order->execution_release_id && ! $order->isOnChangeHold()
+                && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单当前无法减量。');
             $launched = $this->launchedSlots($order);
             $target = $cancel ? $launched : (int) $input['new_target'];
             Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");

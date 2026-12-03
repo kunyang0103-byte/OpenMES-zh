@@ -12,6 +12,7 @@ use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
+use App\Services\Execution\EngineeringChangeService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -287,6 +288,21 @@ class ChangeRequestService
 
     public function approve(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
     {
+        if (EngineeringChangeService::isSerialChange($changeRequest)) {
+            return DB::transaction(function () use ($changeRequest, $user) {
+                \App\Services\Execution\Execution::order($changeRequest->work_order_id, $user);
+                $changeRequest = WorkOrderChangeRequest::lockForUpdate()->findOrFail($changeRequest->id);
+                abort_unless($user->can('approve', $changeRequest), 403);
+
+                return $this->markApproved($changeRequest, $user);
+            });
+        }
+
+        return $this->markApproved($changeRequest, $user);
+    }
+
+    private function markApproved(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
+    {
         $this->assertTransition($changeRequest, ChangeRequestStatus::Approved);
 
         $changeRequest->update([
@@ -300,6 +316,9 @@ class ChangeRequestService
 
     public function reject(WorkOrderChangeRequest $changeRequest, User $user, string $reason): WorkOrderChangeRequest
     {
+        if (EngineeringChangeService::isSerialChange($changeRequest)) {
+            return app(EngineeringChangeService::class)->withdraw($changeRequest, $user, $reason);
+        }
         $this->assertTransition($changeRequest, ChangeRequestStatus::Rejected);
 
         $changeRequest->update([
@@ -314,6 +333,9 @@ class ChangeRequestService
 
     public function cancel(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
     {
+        if (EngineeringChangeService::isSerialChange($changeRequest)) {
+            return app(EngineeringChangeService::class)->withdraw($changeRequest, $user);
+        }
         $this->assertTransition($changeRequest, ChangeRequestStatus::Cancelled);
 
         $changeRequest->update(['status' => ChangeRequestStatus::Cancelled]);
@@ -367,6 +389,9 @@ class ChangeRequestService
 
             $workOrder->refresh();
 
+            if (EngineeringChangeService::isSerialChange($changeRequest)) {
+                return app(EngineeringChangeService::class)->applyLocked($changeRequest, $workOrder, $user, $data);
+            }
             if ($changeRequest->isCancellation()) {
                 return $this->applyCancellation($changeRequest, $workOrder, $user, $data);
             }

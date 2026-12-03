@@ -14,6 +14,7 @@ import FinishedStock from './FinishedStock';
 import MaterialSign from './MaterialSign';
 import { CreateWorkOrderPlan, ManageWorkOrderPlan } from './WorkOrderPlanning';
 import SubstituteApprovals from './SubstituteApprovals';
+import EngineeringChange from './EngineeringChange';
 const sectionNames = {
     production: '逐台作业',
     materials: '领退料',
@@ -42,6 +43,7 @@ export default function Workbench() {
     const operator = allowed('execution.operate'),
         engineer = allowed('execution.engineer'),
         quality = allowed('execution.quality');
+    const changeApprover = allowed('approve work order changes');
     const warehouse = allowed('receiving.receive'),
         purchasing = allowed('receiving.close');
     const area = page.area;
@@ -51,7 +53,7 @@ export default function Workbench() {
     const traveler = (id) => (admin ? '/admin/work-orders/' : '/operator/work-order/') + id + '/traveler';
     const sections = Object.entries(page.availableAreas);
     const listedOrders = orders.filter((o) => area !== 'materials' || !['DONE', 'CANCELLED'].includes(o.status));
-    const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && (engineer || quality || page.canPlan));
+    const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && (engineer || quality || page.canPlan || changeApprover));
     const showSerial = ['production', 'quality', 'trace'].includes(area);
     const [scan, setScan] = useState(page.searched || '');
     const [traceTerm, setTraceTerm] = useState(page.traceTerm || '');
@@ -69,7 +71,7 @@ export default function Workbench() {
     );
     const alternatives = revisions
         .filter(
-            (r) => r.id !== order?.revision_id && r.product_id === order?.product_type_id && r.approved && r.released,
+            (r) => r.product_id === order?.product_type_id && r.approved && r.released,
         )
         .map((r) => option(r.id, r.label));
     const lineOpts = lines.map((l) => option(l.id, l.name));
@@ -621,13 +623,8 @@ export default function Workbench() {
                                     },
                                 ),
                             )}
-                        {engineer &&
-                            order?.has_unlaunched &&
-                            alternatives.length > 0 &&
-                            actions('变更尚未上线范围', 'change-revision', selectedOrder, [
-                                choice('revision_id', '新版本', alternatives),
-                                reason,
-                            ])}
+                        {order && (engineer || quality || changeApprover) && <EngineeringChange order={order} change={page.engineeringChange}
+                            revisions={alternatives} engineer={engineer} quality={quality} approver={changeApprover} actorId={roleId} />}
                         {allowed('execution.supervise') &&
                             actions('主管分配工位', 'qualify', {}, [
                                 choice(

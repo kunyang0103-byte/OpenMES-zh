@@ -275,6 +275,13 @@ class UnitProductionService
 
     public function refreshProgress(WorkOrder $order, Batch $batch): void
     {
+        $this->refreshBatchProgress($order, $batch);
+        $total = WorkOrderPlanService::completedCards($order)->count();
+        $order->update(['produced_qty' => $total, 'status' => $total >= $order->planned_qty ? 'DONE' : 'IN_PROGRESS']);
+    }
+
+    public function refreshBatchProgress(WorkOrder $order, Batch $batch): void
+    {
         $cards = DB::table('execution_cards')->where('batch_id', $batch->id);
         foreach ($batch->steps as $step) {
             if ($step->status === 'SKIPPED') {
@@ -287,8 +294,6 @@ class UnitProductionService
         $produced = WorkOrderPlanService::completedCards($order)->where('c.batch_id', $batch->id)->count();
         $settled = app(WorkOrderPlanService::class)->settledBatchCards($batch);
         $batch->update(['produced_qty' => $produced, 'status' => $settled >= $batch->target_qty ? 'DONE' : 'IN_PROGRESS']);
-        $total = WorkOrderPlanService::completedCards($order)->count();
-        $order->update(['produced_qty' => $total, 'status' => $total >= $order->planned_qty ? 'DONE' : 'IN_PROGRESS']);
     }
 
     public function verifyBinding(SerialUnit $unit, ?MaterialLot $lot, ?SerialUnit $component, array $context, User $actor, bool $already, bool $shiftSupport = false): ?string

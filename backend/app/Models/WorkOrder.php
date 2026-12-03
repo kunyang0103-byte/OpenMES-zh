@@ -21,6 +21,19 @@ class WorkOrder extends Model
 
     private bool $adjustingExecutionPlan = false;
 
+    private bool $applyingExecutionRelease = false;
+
+    public function applyExecutionRelease(int $releaseId, int $revisionId, int $version, array $snapshot): void
+    {
+        $this->applyingExecutionRelease = true;
+        try {
+            $this->forceFill(['execution_release_id' => $releaseId, 'product_revision_id' => $revisionId,
+                'snapshot_version' => $version, 'process_snapshot' => $snapshot])->save();
+        } finally {
+            $this->applyingExecutionRelease = false;
+        }
+    }
+
     public function applyExecutionPlanTarget(int $quantity, string $status): void
     {
         $this->adjustingExecutionPlan = true;
@@ -50,7 +63,9 @@ class WorkOrder extends Model
                 \App\Services\Execution\Execution::require(false,'受控工单需从待接单状态完成锁版，才能投入生产。');
             }
             if ($workOrder->exists && $workOrder->getOriginal('execution_release_id')) {
-                \App\Services\Execution\Execution::require(! $workOrder->isDirty(['product_type_id', 'product_revision_id', 'line_id', 'process_snapshot']), '工单已锁版，请从逐台生产的工程变更入口修改未上线范围。');
+                $changesRelease = $workOrder->isDirty(['product_revision_id', 'process_snapshot']);
+                \App\Services\Execution\Execution::require(! $workOrder->isDirty(['product_type_id', 'line_id'])
+                    && (! $changesRelease || $workOrder->applyingExecutionRelease), '工单已锁版，请从逐台生产的工程变更入口修改未执行范围。');
                 $changesPlan = $workOrder->isDirty('planned_qty') || ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_CANCELLED);
                 \App\Services\Execution\Execution::require(! $changesPlan || $workOrder->adjustingExecutionPlan, '逐台工单须在计划与授权中减量或取消未上线范围。');
             }

@@ -334,6 +334,7 @@ Route::middleware('auth')->group(function () {
         });
         Route::get('/execution/sales-lines', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'salesLines'])->name('execution.sales-lines');
         Route::get('/execution/operations/{operation}', [\App\Services\Execution\StationOperation::class, 'show'])->whereUuid('operation')->name('execution.operation');
+        Route::post('/execution/engineering-change/{operation}', \App\Http\Controllers\Web\Operator\EngineeringChangeController::class)->name('execution.engineering-change');
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
         Route::prefix('receiving/opening-stock')->name('receiving.opening-stock.')
             ->controller(\App\Http\Controllers\Web\Operator\OpeningStockController::class)->group(function () {

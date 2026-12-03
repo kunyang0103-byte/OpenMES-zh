@@ -63,9 +63,10 @@ class WorkOrderSnapshotService
         ?WorkOrderChangeRequest $changeRequest = null,
         ?User $user = null,
         ?int $effectiveFromBatchId = null,
+        ?object $executionRelease = null,
     ): WorkOrderSnapshot {
         return DB::transaction(function () use (
-            $workOrder, $snapshot, $effectiveFrom, $changeRequest, $user, $effectiveFromBatchId
+            $workOrder, $snapshot, $effectiveFrom, $changeRequest, $user, $effectiveFromBatchId, $executionRelease
         ) {
             WorkOrder::whereKey($workOrder->getKey())->lockForUpdate()->first();
             $workOrder->refresh();
@@ -73,6 +74,9 @@ class WorkOrderSnapshotService
             $this->ensureBaseline($workOrder, $user);
 
             $version = (int) $workOrder->snapshots()->max('version') + 1;
+            if ($executionRelease !== null) {
+                $version = $executionRelease->version;
+            }
 
             $created = WorkOrderSnapshot::create([
                 'work_order_id' => $workOrder->id,
@@ -92,10 +96,11 @@ class WorkOrderSnapshotService
 
             // The active configuration moves with the new version; the previous one
             // stays readable as its own snapshot row.
-            $workOrder->update([
-                'process_snapshot' => $snapshot,
-                'snapshot_version' => $version,
-            ]);
+            if ($executionRelease !== null) {
+                $workOrder->applyExecutionRelease($executionRelease->id, $executionRelease->product_revision_id, $version, $snapshot);
+            } else {
+                $workOrder->update(['process_snapshot' => $snapshot, 'snapshot_version' => $version]);
+            }
 
             return $created;
         });

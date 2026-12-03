@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\ErpSnapshotStatus;
+use App\Services\Execution\EngineeringChangeService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
@@ -41,7 +42,8 @@ class ExecutionController extends Controller
     public function index(Request $request): Response|RedirectResponse
     {
         $actor = $request->user();
-        $perms = collect([...Execution::GRANTS, InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, 'create work orders'])
+        $perms = collect([...Execution::GRANTS, InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION,
+            'create work orders', 'approve work order changes'])
             ->filter(fn ($p) => Execution::can($actor, $p))->values();
         abort_if($perms->isEmpty(), 403);
         $production = $request->query('area', 'production') === 'production' && $perms->contains(Execution::OPERATE);
@@ -86,7 +88,7 @@ class ExecutionController extends Controller
             'quality' => [InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, Execution::ENGINEER, Execution::QUALITY],
             'shipping' => [Execution::SHIP],
             'inventory' => [InspectionPermissions::RECEIVE],
-            'setup' => ['create work orders', Execution::SUPERVISE, Execution::ENGINEER, Execution::QUALITY],
+            'setup' => ['create work orders', 'approve work order changes', Execution::SUPERVISE, Execution::ENGINEER, Execution::QUALITY],
         ];
         $availableAreas = array_filter($areas, fn ($key) => $key === 'trace' || $perms->intersect($grants[$key])->isNotEmpty(), ARRAY_FILTER_USE_KEY);
         $area = (string) $request->query('area', 'production');
@@ -189,6 +191,8 @@ class ExecutionController extends Controller
             'areaLabel' => collect($profile['tabs'] ?? [])->firstWhere('area', $area)['label'] ?? $areas[$area],
             'orders' => (clone $orders)->latest('id')->limit(120)->get(['id', 'order_no', 'status']),
             'canPlan' => $canPlan,
+            'engineeringChange' => $order && $area === 'setup' && $perms->intersect([Execution::ENGINEER, Execution::QUALITY, 'approve work order changes'])->isNotEmpty()
+                ? app(EngineeringChangeService::class)->workbench($order, $request->integer('engineering_change') ?: null) : null,
             'planning' => $order && $area === 'setup' ? $this->planning($order, $orders, $planning) : null,
             'revisions' => $revisionRows, 'stations' => $stations,
             'lines' => $area === 'setup' ? Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
