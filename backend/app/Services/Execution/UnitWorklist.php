@@ -161,7 +161,7 @@ class UnitWorklist
                     $passSigners = $completed->where('step_no', $number)->where('kind', 'signer')->pluck('task_key')->all();
                     $rows = $sequence->rows($step, $record, $passSigners, fn (string $kind) => match ($kind) {
                         'unit_label_confirm' => (bool) $label?->confirmed_at,
-                        'timed_operation' => (bool) $pass?->started_at,
+                        'timed_operation' => (bool) (array_key_exists('timed_action_at', $record) ? $record['timed_action_at'] : $pass?->started_at),
                         'device_test' => TestReportService::requirementsMet($card, $step),
                         'material_bind' => StationActionSequence::materialComplete($step, $record,
                             $materials->progress($frozenPlan, $number, $card->serial_unit_id, $inventory)),

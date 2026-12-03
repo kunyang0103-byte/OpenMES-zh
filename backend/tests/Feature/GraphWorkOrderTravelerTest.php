@@ -2,10 +2,12 @@
 
 namespace Tests\Feature;
 
+use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Models\WarehouseStock;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StandardActions;
@@ -31,12 +33,14 @@ class GraphWorkOrderTravelerTest extends TestCase
         [$stationA, $stationB] = $fixture['stations'];
         $joinStation = Workstation::factory()->create(['line_id' => $line->id, 'is_active' => true]);
         $users = $fixture['users'];
+        $material = $fixture['material'];
         $operatorA = $users['operator'];
         $operatorB = $users['tester'];
         $operatorB->givePermissionTo(Execution::OPERATE);
         $this->qualify($operatorA, $stationA, $operatorA);
         $this->qualify($operatorB, $stationB, $operatorA);
         $this->qualify($operatorA, $joinStation, $operatorA);
+        $this->qualify($users['quality'], $stationB, $operatorA);
 
         $revision = $fixture['revisions']['A'];
         $routeUrl = '/operator/product-routes/'.$revision->id;
@@ -45,20 +49,24 @@ class GraphWorkOrderTravelerTest extends TestCase
         $actions = app(StandardActions::class);
         $label = $actions->add($users['engineer'], ['code' => 'GRAPH-VIEWS-LABEL', 'name' => '贴标', 'kind' => 'unit_label_confirm']);
         $timed = $actions->add($users['engineer'], ['code' => 'GRAPH-VIEWS-TIME', 'name' => '计时作业', 'kind' => 'timed_operation']);
+        $bind = $actions->add($users['engineer'], ['code' => 'GRAPH-VIEWS-BIND', 'name' => '绑定物料', 'kind' => 'material_bind']);
         $field = $actions->add($users['engineer'], ['code' => 'GRAPH-VIEWS-FIELD', 'name' => '确认记录', 'kind' => 'record_field',
             'parameters' => ['label' => '分支记录']]);
         $finish = $actions->add($users['engineer'], ['code' => 'GRAPH-VIEWS-FINISH', 'name' => '汇合作业', 'kind' => 'finish_step']);
-        $operation = fn ($id, $number, $name, $station, $actions) => compact('id', 'number', 'name', 'actions') + ['station_id' => $station->id];
+        $operation = fn ($id, $number, $name, $station, $actions) => compact('id', 'number', 'name', 'actions')
+            + ['station_id' => $station->id, 'responsible' => '演练岗位'];
         $this->put($routeUrl.'/draft', ['token' => $draft->value('edit_token'), 'design' => [
             'title' => '独立工位并行演练', 'source' => 'trial', 'trial_ref' => 'GRAPH-VIEWS',
-            'line_id' => $line->id, 'bom' => [], 'fqc' => [],
+            'line_id' => $line->id, 'fqc' => [],
+            'bom' => [['key' => 'branch_material', 'id' => $material->id, 'step_id' => 'branch_a', 'qty' => 1, 'revision' => 'A']],
             'steps' => [
                 $operation('label', 50, '整机贴标', $stationA, [['id' => 'label_scan', 'action_version_id' => $label]]),
                 $operation('branch_a', 23, '并行工序 A', $stationA, [
                     ['id' => 'time_a', 'action_version_id' => $timed],
-                    ['id' => 'field_a', 'action_version_id' => $field, 'depends_on' => ['time_a']],
+                    ['id' => 'bind_a', 'action_version_id' => $bind, 'depends_on' => ['time_a']],
+                    ['id' => 'field_a', 'action_version_id' => $field, 'depends_on' => ['bind_a']],
                 ]),
-                $operation('branch_b', 15, '并行工序 B', $stationB, [['id' => 'time_b', 'action_version_id' => $timed]]),
+                $operation('branch_b', 15, '并行工序 B', $stationB, [['id' => 'time_b', 'action_version_id' => $timed]]) + ['ipqc_every' => 1],
                 $operation('join', 1, '合流工序', $joinStation, [['id' => 'join_finish', 'action_version_id' => $finish]]),
             ],
             'graph' => ['version' => 1, 'edges' => [
@@ -66,17 +74,39 @@ class GraphWorkOrderTravelerTest extends TestCase
                 ['from' => 'branch_a', 'to' => 'join'], ['from' => 'branch_b', 'to' => 'join'],
             ]],
         ]])->assertRedirect()->assertSessionHasNoErrors();
-        $this->post($routeUrl.'/publish', ['token' => $draft->value('edit_token')])->assertRedirect()->assertSessionHasNoErrors();
+        $approval = $this->get($routeUrl)->assertOk()->viewData('page')['props']['inspection'];
+        $this->asActor($users['quality'])->post($routeUrl.'/approve', [
+            'token' => $draft->value('edit_token'), 'fingerprint' => $approval['fingerprint'],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->asActor($users['engineer'])->post($routeUrl.'/publish', ['token' => $draft->value('edit_token')])
+            ->assertRedirect()->assertSessionHasNoErrors();
         $this->asActor($users['pmc'])->post('/operator/execution/create-order', [
             'order_no' => 'GRAPH-VIEWS-01', 'revision_id' => $revision->id, 'line_id' => $line->id, 'quantity' => 1,
         ])->assertRedirect()->assertSessionHasNoErrors();
         $order = WorkOrder::where('order_no', 'GRAPH-VIEWS-01')->sole();
+        $material->update(['stock_quantity' => 1]);
+        $lot = MaterialLot::factory()->create([
+            'material_id' => $material->id, 'warehouse_id' => $line->warehouse_id,
+            'quantity_received' => 1, 'unit_of_measure' => $material->unit_of_measure, 'extra_data' => ['revision' => 'A'],
+        ]);
+        WarehouseStock::factory()->create([
+            'warehouse_id' => $line->warehouse_id, 'material_id' => $material->id, 'material_lot_id' => $lot->id,
+            'quantity' => 1, 'unit_of_measure' => $material->unit_of_measure,
+        ]);
+        $handoff = ['order_id' => $order->id, 'lot' => $lot->lot_number, 'quantity' => 1];
+        $this->asActor($users['receiving'])->post('/operator/execution/dispatch-material', [
+            ...$handoff, 'reference' => 'GRAPH-VIEWS-ISSUE',
+        ])->assertSessionHasNoErrors();
+        $this->asActor($operatorA)->post('/operator/execution/sign-material', [
+            ...$handoff, 'transfer_id' => DB::table('execution_transfers')->where('work_order_id', $order->id)->value('id'),
+        ])->assertSessionHasNoErrors();
         $frozen = Execution::plan($order->execution_release_id);
         $sn = 'GRAPH-VIEWS-SN';
         $this->asActor($operatorA)->post('/operator/execution/launch', ['order_id' => $order->id, 'station_id' => $stationA->id,
             'sn' => $sn, 'request_key' => (string) Str::uuid()])->assertSessionHasNoErrors();
         $unit = SerialUnit::where('work_order_id', $order->id)->sole();
-        $this->postJson('/operator/execution/unit-label/'.$unit->id.'/confirm', ['station_id' => $stationA->id, 'scan' => $sn])->assertOk();
+        $this->post('/operator/execution/unit-label/'.$unit->id.'/confirm', ['station_id' => $stationA->id, 'scan' => $sn])
+            ->assertRedirect()->assertSessionHasNoErrors();
         $this->submit('finish', $unit, $stationA, 50);
 
         $path = '/operator/work-order/'.$order->id;
@@ -99,6 +129,7 @@ class GraphWorkOrderTravelerTest extends TestCase
 
         $this->travel(10)->seconds();
         $this->asActor($operatorA)->withSession(['selected_line_id' => $line->id]);
+        $this->submit('bind', $unit, $stationA, 23, ['lot' => $lot->lot_number, 'quantity' => 1]);
         $this->postJson('/operator/execution/finish', ['serial' => $sn, 'number' => 1, 'station_id' => $joinStation->id, 'checks' => []])
             ->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->postJson('/operator/execution/finish', ['serial' => $sn, 'number' => 23, 'station_id' => $stationA->id,
@@ -110,6 +141,9 @@ class GraphWorkOrderTravelerTest extends TestCase
         $this->postJson('/operator/execution/finish', ['serial' => $sn, 'number' => 1, 'station_id' => $joinStation->id, 'checks' => []])
             ->assertUnprocessable()->assertJsonValidationErrors('execution');
 
+        $this->asActor($users['quality'])->get($traveler.'&workstation='.$stationB->id)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('desk.tasks.0.node', 'm-15')->where('desk.tasks.0.action', '登记必检 IPQC')->has('desk.tasks', 1));
+        $this->submit('ipqc', $unit, $stationB, 15, ['scope' => 'unit', 'passed' => true, 'reason' => '合成巡检通过']);
         $this->asActor($operatorB);
         $this->submit('finish', $unit, $stationB, 15);
         $this->asActor($operatorA)->get($traveler.'&workstation='.$joinStation->id)->assertInertia(fn (AssertableInertia $page) => $page

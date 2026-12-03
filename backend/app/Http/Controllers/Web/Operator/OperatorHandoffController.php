@@ -46,6 +46,7 @@ class OperatorHandoffController extends Controller
 
             return ['tenant_id' => $actor->tenant_id, 'station_id' => $station->id, 'order_id' => $order?->id,
                 'unit_id' => $unit?->id, 'step' => $run && (int) $run['station_id'] === $station->id ? $step['number'] : null,
+                'graph' => $card && Execution::hasGraph(Execution::plan($card->release_id)),
                 'expires_at' => now()->addMinutes(15)->timestamp];
         });
 
@@ -79,7 +80,7 @@ class OperatorHandoffController extends Controller
             $route = $order->execution_release_id ? 'operator.work-order.traveler' : 'operator.work-order.detail';
 
             return redirect()->route($route, ['workOrder' => $order->id, 'unit' => $unit?->id, 'line' => $station->line_id,
-                'workstation' => $station->id, 'node' => $context['step'] ? 'm-'.$context['step'] : null])
+                'workstation' => $station->id, 'node' => ($context['graph'] ?? false) && $context['step'] ? 'm-'.$context['step'] : null])
                 ->with('info', '已恢复工位作业。需要计时时，请扫描当前整机码接手。');
         }
         $route = $borrowed ? 'operator.execution.index' : 'operator.workstation';
@@ -108,6 +109,7 @@ class OperatorHandoffController extends Controller
         $request->session()->forget(OperatorHandoff::CONTEXT);
 
         return redirect()->route('operator.work-order.traveler', ['workOrder' => $context['order_id'], 'unit' => $context['unit_id'],
-            'workstation' => $context['station_id'], 'node' => 'm-'.$context['step']])->with('success', '已扫码接手并登记个人作业时间。');
+            'workstation' => $context['station_id'], 'node' => ($context['graph'] ?? false) ? 'm-'.$context['step'] : null])
+            ->with('success', '已扫码接手并登记个人作业时间。');
     }
 }

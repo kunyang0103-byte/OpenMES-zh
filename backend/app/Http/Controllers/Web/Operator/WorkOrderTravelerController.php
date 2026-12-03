@@ -208,7 +208,7 @@ class WorkOrderTravelerController extends Controller
             'destination' => $destinations->count() === 1 ? $destinations->first()->code : null,
             'desk' => $desk, 'firstTask' => $firstTask,
             'canQuality' => ! $borrowed && Execution::can($actor, Execution::QUALITY),
-            'qualityDispositionOffers' => ! $borrowed && $card && $graph ? QualityDispositionService::offers($card, $plan, $actor) : [],
+            'qualityDispositionOffers' => ! $borrowed && $card ? QualityDispositionService::offers($card, $plan, $actor) : [],
             'canReceive' => ! $borrowed && Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE),
             'shipment' => $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
                 ->where('d.card_id', $card->id)->first(['s.shipment_no', 's.erp_reference', 's.status']) : null,

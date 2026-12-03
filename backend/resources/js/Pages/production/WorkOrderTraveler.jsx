@@ -517,6 +517,7 @@ function Detail({ step, feeder, node }) {
     const sequence = acting ? p.progress.actions ?? [] : [];
     const nextAction = sequence.find((action) => action.state === 'ready');
     const actionReady = (kind) => !ordered || nextAction?.kind === kind;
+    const recordedTiming = sequence.some((action) => action.kind === 'timed_operation' && action.state === 'done');
     const manual = acting ? p.progress.manual_actions ?? [] : [];
     const lastManual = manual[manual.length - 1];
     const afterManual = lastManual && sequence[sequence.findIndex((action) => action.id === lastManual.id) + 1];
@@ -739,7 +740,9 @@ function Detail({ step, feeder, node }) {
                     node={node}
                     stationId={station}
                     timing={timing}
-                    enabled={canWork && acting && !p.handoffTakeover && feedersReady && (timing || (actionReady('timed_operation') && !materialShortages.length))
+                    actionPending={ordered && actionReady('timed_operation')}
+                    enabled={canWork && acting && !p.handoffTakeover && feedersReady &&
+                        (recordedTiming || (!plan.graph && timing) || (actionReady('timed_operation') && !materialShortages.length))
                         && (!fqcLast || Boolean(unit.fqc_at))}
                 />
             )}
