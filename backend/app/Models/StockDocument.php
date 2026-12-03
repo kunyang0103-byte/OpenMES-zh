@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 /**
  * Warehouse document (#212): material released to production, finished product
@@ -162,6 +163,11 @@ class StockDocument extends Model
     public function scopeNotSynced(Builder $query): Builder
     {
         return $query->whereNull('erp_synced_at');
+    }
+
+    public function openingStockCount(): HasOne
+    {
+        return $this->hasOne(OpeningStockCount::class);
     }
 
     /** The warehouse kind a document of this type must be posted against. */

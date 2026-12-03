@@ -31,6 +31,7 @@ class StockDocumentExportController extends Controller
     public function index(StockExportRequest $request): JsonResponse
     {
         $query = StockDocument::query()
+            ->whereDoesntHave('openingStockCount')
             ->with(StockDocumentPresenter::RELATIONS)
             ->orderBy('id');
 
@@ -73,7 +74,7 @@ class StockDocumentExportController extends Controller
         int $stockDocument,
         StockDocumentService $service,
     ): JsonResponse {
-        $document = StockDocument::findOrFail($stockDocument);
+        $document = StockDocument::whereDoesntHave('openingStockCount')->findOrFail($stockDocument);
 
         $service->acknowledge($document, $request->input('erp_reference'));
 

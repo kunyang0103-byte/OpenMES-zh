@@ -63,7 +63,10 @@ export default function Receiving() {
     return (
         <div className="mx-auto max-w-6xl space-y-5 px-3 pb-6">
             <Head title={__('Scan receiving')} />
-            <h1 className="text-2xl font-semibold">{__('Scan receiving')}</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="text-2xl font-semibold">{__('Scan receiving')}</h1>
+                {can.receive && <Link href={`${route}/opening-stock`} className="text-om-accent">期初物料库存</Link>}
+            </div>
 
             {can.receive && <DeliveryIntake filter={filter} />}
 

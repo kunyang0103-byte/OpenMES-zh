@@ -105,7 +105,12 @@ export default function Workbench() {
     return (
         <div className="mx-auto max-w-6xl px-3 pb-8 space-y-4">
             <Head title={title} />
-            <h1 className="text-2xl font-semibold">{title}</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <h1 className="text-2xl font-semibold">{title}</h1>
+                {['materials', 'quality'].includes(area) && (warehouse || allowed('inspections.disposition')) && (
+                    <Link href="/operator/receiving/opening-stock" className="text-om-accent">期初物料库存</Link>
+                )}
+            </div>
             {(operator || quality || allowed('create work orders') || allowed('execution.supervise') || page.auth?.user?.can?.editWorkOrders) && (
                 <Link href="/preassembly" className="text-sm font-semibold text-om-accent hover:underline">通用预装与追溯</Link>
             )}

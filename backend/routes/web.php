@@ -313,6 +313,12 @@ Route::middleware('auth')->group(function () {
         });
         Route::get('/execution/sales-lines', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'salesLines'])->name('execution.sales-lines');
         Route::post('/execution/{action}', \App\Http\Controllers\Web\Operator\ExecutionActionController::class)->name('execution.action');
+        Route::prefix('receiving/opening-stock')->name('receiving.opening-stock.')
+            ->controller(\App\Http\Controllers\Web\Operator\OpeningStockController::class)->group(function () {
+                Route::get('/', 'index')->name('index');
+                Route::post('/preview', 'preview')->name('preview');
+                Route::post('/confirm', 'confirm')->name('confirm');
+            });
         Route::prefix('receiving')->name('receiving.')->controller(\App\Http\Controllers\Web\Operator\PurchaseReceivingController::class)->group(function () {
             Route::get('/', 'index')->name('index');
             Route::post('/', 'store')->name('store');
