@@ -112,6 +112,10 @@ function WorkerBadges({ workers }) {
         persistBadge(generate);
     }
 
+    function reloadWorkers() {
+        router.reload({ only: ['workers'], onFinish: () => setAction(null) });
+    }
+
     async function persistBadge(generate) {
         setAction(generate ? 'generate' : 'assign');
         setStatus('');
@@ -124,19 +128,22 @@ function WorkerBadges({ workers }) {
                 headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf_token },
                 body: JSON.stringify(generate ? { generate: true } : { badge_code: code }),
             });
-            const result = await response.json();
+            const result = await response.json().catch(() => null);
+            if (response.status >= 500) throw new Error('Badge receipt is unavailable');
             if (!response.ok) {
-                setProblem(Object.values(result.errors ?? {}).flat()[0] ?? result.message ?? __('Could not save the badge.'));
+                setProblem(Object.values(result?.errors ?? {}).flat()[0] ?? result?.message ?? __('Could not save the badge.'));
                 setAction(null);
                 return;
             }
+            if (!result || !Object.hasOwn(result, 'issued_code')) throw new Error('Badge receipt is unavailable');
             setCode('');
             setIssued(result.issued_code ?? '');
             setStatus(__('Badge saved.'));
-            router.reload({ only: ['workers'], onFinish: () => setAction(null) });
+            reloadWorkers();
         } catch {
-            setProblem(__('Could not save the badge.'));
-            setAction(null);
+            setIssued('');
+            setProblem(__('No badge receipt was received. The badge may have changed. Check the operator’s badge before trying again.'));
+            reloadWorkers();
         }
     }
 

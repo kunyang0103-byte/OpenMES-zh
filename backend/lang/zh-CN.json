@@ -8443,6 +8443,7 @@
   "Disable the badge for :name?": "停用 :name 的工牌？",
   "Badge saved.": "工牌已保存。",
   "Could not save the badge.": "工牌保存失败。",
+  "No badge receipt was received. The badge may have changed. Check the operator’s badge before trying again.": "未收到工牌保存回执，工牌可能已变更。请先核对该员工的工牌，再决定是否重试。",
   "Copy this code to make a badge. This code is shown once.": "请复制此工牌码用于制卡。此码仅显示一次。",
   "Hide code": "隐藏工牌码"
 }
