@@ -62,6 +62,7 @@ export default function DeliveryIntake({ filter }) {
         supplier_code: filter.supplier_code ?? '', delivery_no: filter.delivery_no ?? '', delivery_date: '', rows: [],
     });
     const [draft, setDraft] = useRemember(rowFields, 'receiving:delivery-row');
+    const [source, setSource] = useRemember(null, 'receiving:delivery-row-source');
     const [editing, setEditing] = useRemember(null, 'receiving:editing-row');
     const [removed, setRemoved] = useState(null);
     const [code, setCode] = useState('');
@@ -72,6 +73,8 @@ export default function DeliveryIntake({ filter }) {
     const { rows } = form.data;
     const supplier = valueOf(form.data.supplier_code);
     const delivery = valueOf(form.data.delivery_no);
+    const date = form.data.delivery_date;
+    const lockedHeader = Boolean(source || rows.length);
     const currentResults = completed.filter((row) => row.supplier_code === supplier && row.delivery_no === delivery);
     const order = valueOf(draft.order_no);
     const material = valueOf(draft.material_code);
@@ -96,10 +99,11 @@ export default function DeliveryIntake({ filter }) {
     const alert = (message) => setFeedback({ message, error: true });
     const clearDraft = () => {
         setDraft(rowFields);
+        setSource(null);
         setEditing(null);
     };
 
-    function loadDraft(row) {
+    function loadDraft(row, header) {
         if (hasDraft(draft) || editing !== null) {
             alert('请先暂存或取消当前行，再读取另一行。');
             return false;
@@ -107,6 +111,8 @@ export default function DeliveryIntake({ filter }) {
         const fields = Object.fromEntries(Object.keys(rowFields).filter((key) => key !== 'supplier_lots')
             .map((key) => [key, valueOf(row[key])]));
         setDraft({ ...rowFields, ...fields });
+        setSource(header);
+        form.setData({ ...form.data, ...header });
         inform(`已带入送货行 ${fields.delivery_line_no}。请核点实到量和供应商批号。`);
         receiptQuantity.current?.focus();
         return true;
@@ -136,9 +142,10 @@ export default function DeliveryIntake({ filter }) {
                 alert(`送货行 ${scanned.delivery_line_no} 已暂存或已登记，请核对当前单据。`);
                 return;
             }
-            if (loadDraft(scanned)) {
-                form.setData({ ...form.data, supplier_code: scanned.supplier_code, delivery_no: scanned.delivery_no,
-                    delivery_date: scanned.delivery_date || (sameDelivery ? form.data.delivery_date : '') });
+            if (loadDraft(scanned, {
+                supplier_code: scanned.supplier_code, delivery_no: scanned.delivery_no,
+                delivery_date: scanned.delivery_date || (sameDelivery ? date : ''),
+            })) {
                 setCode('');
             }
         } catch {
@@ -148,6 +155,11 @@ export default function DeliveryIntake({ filter }) {
 
     function stage(event) {
         event.preventDefault();
+        if (source && (source.supplier_code !== supplier || source.delivery_no !== delivery
+            || (source.delivery_date && source.delivery_date !== date))) {
+            alert('当前抬头与本行来源不同。请取消本行后重新读取。');
+            return;
+        }
         const row = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, key === 'supplier_lots' ? value : valueOf(value)]));
         if (recorded.has(row.delivery_line_no) || rows.some((item) => item.delivery_line_no !== editing && item.delivery_line_no === row.delivery_line_no)) {
             alert(`送货行 ${row.delivery_line_no} 已暂存或已登记，请核对行号。`);
@@ -202,7 +214,7 @@ export default function DeliveryIntake({ filter }) {
 
     function remove(index) {
         const row = rows[index];
-        setRemoved({ row, index, supplier, delivery });
+        setRemoved({ row, index, supplier, delivery, date });
         form.setData('rows', rows.filter((_, position) => position !== index));
         form.clearErrors();
         if (editing === row.delivery_line_no) clearDraft();
@@ -225,8 +237,27 @@ export default function DeliveryIntake({ filter }) {
         setDraft({ ...draft, supplier_lots: draft.supplier_lots.map((lot, i) => i === index ? { ...lot, ...patch } : lot) });
     }
 
+    function updateHeader(key, value) {
+        if (key === 'delivery_date') {
+            if (!source?.delivery_date) form.setData(key, value);
+        } else if (!lockedHeader) {
+            const changingDelivery = supplier && delivery && valueOf(form.data[key]) !== valueOf(value);
+            form.setData({ ...form.data, [key]: value, delivery_date: changingDelivery ? '' : date });
+            if (changingDelivery) setRemoved(null);
+        }
+    }
+
+    function switchDelivery() {
+        if (rows.length) return;
+        clearDraft();
+        form.clearErrors();
+        form.setData({ supplier_code: '', delivery_no: '', delivery_date: '', rows: [] });
+        setRemoved(null);
+        inform('已清空当前送货单，请重新扫码或录入。');
+    }
+
     const header = (key, label, props) => (
-        <Field label={label} value={form.data[key]} onChange={(event) => form.setData(key, event.target.value)} {...props} />
+        <Field label={label} value={form.data[key]} onChange={(event) => updateHeader(key, event.target.value)} {...props} />
     );
     const field = (key, label, props) => (
         <Field label={label} value={draft[key]} onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} {...props} />
@@ -243,10 +274,12 @@ export default function DeliveryIntake({ filter }) {
                 </form>
                 <form onSubmit={stage} className="space-y-3">
                     <div className="grid gap-3 sm:grid-cols-3">
-                        {header('supplier_code', '供应商编号', { required: true, maxLength: 80, readOnly: rows.length > 0 })}
-                        {header('delivery_no', '送货单号', { required: true, maxLength: 80, readOnly: rows.length > 0 })}
-                        {header('delivery_date', '送货日期', { type: 'date' })}
+                        {header('supplier_code', '供应商编号', { required: true, maxLength: 80, readOnly: lockedHeader })}
+                        {header('delivery_no', '送货单号', { required: true, maxLength: 80, readOnly: lockedHeader })}
+                        {header('delivery_date', '送货日期', { type: 'date', readOnly: Boolean(source?.delivery_date) })}
                     </div>
+                    {source && <p className="text-sm text-om-muted">当前行已关联 {source.supplier_code} / {source.delivery_no}。{rows.length
+                        ? '要换单，请先提交或撤回已暂存行。' : '要换单，请取消本行并换单。'}</p>}
                     {supplier && delivery && (
                         <Link className="text-sm text-om-accent" href={route} preserveState preserveScroll
                             data={{ supplier_code: supplier, delivery_no: delivery }}>查看此送货单收货记录</Link>
@@ -259,7 +292,9 @@ export default function DeliveryIntake({ filter }) {
                                     <span>电子明细 {row.delivery_line_no} · {row.order_no}{row.purchase_line_no && ` / ${row.purchase_line_no}`} · {row.material_code} · 应到 {Number(row.expected_qty)}</span>
                                     {recorded.has(row.delivery_line_no) ? <span>已登记</span>
                                         : rows.some((item) => item.delivery_line_no === row.delivery_line_no) ? <span>已暂存</span>
-                                            : <Button type="button" variant="secondary" onClick={() => loadDraft(row)}>带入本行</Button>}
+                                            : <Button type="button" variant="secondary" onClick={() => loadDraft(row, {
+                                                supplier_code: supplier, delivery_no: delivery, delivery_date: date,
+                                            })}>带入本行</Button>}
                                 </li>
                             ))}
                         </ul>
@@ -306,7 +341,11 @@ export default function DeliveryIntake({ filter }) {
                         <Button type="submit" variant="secondary" disabled={Boolean(purchaseQuery && !purchase)}>
                             {editing === null ? '暂存本行' : '保存本行修改'}
                         </Button>
-                        {(editing !== null || hasDraft(draft)) && <Button type="button" variant="ghost" onClick={clearDraft}>取消本行录入</Button>}
+                        {(editing !== null || hasDraft(draft)) && <Button type="button" variant="ghost" onClick={() => {
+                            clearDraft();
+                            inform('已取消本行录入。');
+                        }}>取消本行录入</Button>}
+                        {source && !rows.length && <Button type="button" variant="ghost" onClick={switchDelivery}>取消本行并换单</Button>}
                     </div>
                 </form>
 
@@ -333,7 +372,7 @@ export default function DeliveryIntake({ filter }) {
                 ))}
                 <div className="flex flex-wrap items-center gap-3">
                     {rows.length > 0 && <Button type="button" onClick={submitDelivery} loading={form.processing}>登记整单实收（{rows.length} 行）</Button>}
-                    {removed && removed.supplier === supplier && removed.delivery === delivery && (
+                    {removed && removed.supplier === supplier && removed.delivery === delivery && removed.date === date && (
                         <Button type="button" variant="secondary" onClick={undo}>恢复撤回的行 {removed.row.delivery_line_no}</Button>
                     )}
                     {feedback && <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-sm text-om-blocked' : 'text-sm text-om-muted'}>{feedback.message}</p>}
