@@ -1,6 +1,7 @@
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
 import { useState } from 'react';
-import { Button, InlineAlert } from '@openmes/ui';
+import { Button } from '@openmes/ui';
+import useConfirm from '../../../components/useConfirm';
 import AppLayout from '../../../layouts/AppLayout';
 import { __ } from '../../../lib/i18n';
 
@@ -9,19 +10,28 @@ const selectClass = 'min-h-10 w-full rounded-om-sm border border-om-line bg-om-c
 
 function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
     const form = useForm({ station: '', replace: false });
+    const { confirm, dialog } = useConfirm();
+    const [unbinding, setUnbinding] = useState(null);
     const selected = stations.find((station) => String(station.id) === form.data.station);
     const current = stations.find((station) => station.id === thisBrowserStation);
     const otherBinding = thisBrowserStation && thisBrowserStation !== selected?.id;
     const boundStations = stations.filter((station) => station.bound_at);
-    const unlink = (id, name) => {
-        if (window.confirm(__('Unbind the terminal at :station?', { station: name }))) {
-            router.delete(`${route}/${id}/binding`, { preserveScroll: true });
-        }
-    };
+
+    function unlink(id, name) {
+        confirm({
+            title: __('Unbind the terminal at :station?', { station: name }),
+            body: __('The current worker will be signed out. An administrator must bind a browser before scanning can resume.'),
+            confirmLabel: __('Unbind'),
+        }, () => {
+            setUnbinding(id);
+            router.delete(`${route}/${id}/binding`, { preserveScroll: true, onFinish: () => setUnbinding(null) });
+        });
+    }
 
     function bind(event) {
         event.preventDefault();
-        form.post(`${route}/${form.data.station}/bind`);
+        if (!selected || otherBinding || form.processing || unbinding !== null || (selected.bound_at && !form.data.replace)) return;
+        form.post(`${route}/${selected.id}/bind`, { preserveScroll: true });
     }
 
     return (
@@ -32,7 +42,7 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
             <p className="text-sm text-om-muted">{__('Use a separate browser profile for each workstation on a shared computer. Tabs in one profile share a binding.')}</p>
             <form onSubmit={bind} className="max-w-xl space-y-3">
                 <label htmlFor="station-binding" className="block text-sm font-medium">{__('Workstation')}</label>
-                <select id="station-binding" className={selectClass} value={form.data.station}
+                <select id="station-binding" className={selectClass} value={form.data.station} disabled={form.processing || unbinding !== null}
                     onChange={(event) => form.setData({ station: event.target.value, replace: false })}>
                     <option value="">{__('Select workstation')}</option>
                     {stations.map((station) => (
@@ -41,12 +51,14 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
                 </select>
                 {selected?.bound_at && !otherBinding && (
                     <label className="flex items-center gap-2 text-sm">
-                        <input type="checkbox" checked={form.data.replace} onChange={(event) => form.setData('replace', event.target.checked)} />
+                        <input type="checkbox" checked={form.data.replace} disabled={form.processing || unbinding !== null}
+                            onChange={(event) => form.setData('replace', event.target.checked)} />
                         {__('Replace the previous terminal and sign out its worker')}
                     </label>
                 )}
                 {selected && otherBinding && <p className="text-sm text-om-muted">{__('Unbind the current workstation before moving this browser to another one.')}</p>}
-                <Button type="submit" loading={form.processing} disabled={!selected || otherBinding || (selected.bound_at && !form.data.replace)}>
+                <Button type="submit" loading={form.processing} aria-busy={form.processing}
+                    disabled={!selected || otherBinding || unbinding !== null || (selected.bound_at && !form.data.replace)}>
                     {__('Bind this browser')}
                 </Button>
                 {Object.values(form.errors).map((error) => <p key={error} role="alert" className="text-sm text-om-blocked">{error}</p>)}
@@ -56,36 +68,53 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
                     {boundStations.map((station) => (
                         <li key={station.id} className="flex items-center justify-between gap-3 py-2">
                             <span className="text-sm">{station.code} · {station.name}</span>
-                            <Button size="sm" variant="outline" onClick={() => unlink(station.id, station.code)}>{__('Unbind')}</Button>
+                            <Button size="sm" variant="outline" loading={unbinding === station.id} aria-busy={unbinding === station.id}
+                                disabled={form.processing || unbinding !== null} onClick={() => unlink(station.id, station.code)}>{__('Unbind')}</Button>
                         </li>
                     ))}
                     {orphanedBindings.map((id) => (
                         <li key={id} className="flex items-center justify-between gap-3 py-2">
                             <span className="text-sm">{__('Inactive workstation')} #{id}</span>
-                            <Button size="sm" variant="outline" onClick={() => unlink(id, `#${id}`)}>{__('Unbind')}</Button>
+                            <Button size="sm" variant="outline" loading={unbinding === id} aria-busy={unbinding === id}
+                                disabled={form.processing || unbinding !== null} onClick={() => unlink(id, `#${id}`)}>{__('Unbind')}</Button>
                         </li>
                     ))}
                 </ul>
             )}
+            {dialog}
         </section>
     );
 }
 
 function WorkerBadges({ workers }) {
     const { csrf_token } = usePage().props;
+    const { confirm, dialog } = useConfirm();
     const [workerId, setWorkerId] = useState('');
     const [code, setCode] = useState('');
     const [issued, setIssued] = useState('');
     const [problem, setProblem] = useState('');
     const [status, setStatus] = useState('');
-    const [saving, setSaving] = useState(false);
-    const selected = workers.find((worker) => String(worker.id) === workerId);
+    const [action, setAction] = useState(null);
+    const available = workers.filter((worker) => worker.eligible || worker.assigned);
+    const selected = available.find((worker) => String(worker.id) === workerId);
+    const busy = action !== null;
 
-    async function save(generate) {
-        if (!selected?.eligible || saving || (selected.assigned && !window.confirm(__('Replace this worker’s badge and sign them out of their workstation?')))) return;
-        setSaving(true);
+    function save(generate) {
+        if (!selected?.eligible || busy || (!generate && !code.trim())) return;
+        if (selected.assigned) {
+            confirm({
+                title: __('Replace the badge for :name?', { name: selected.name }),
+                body: __('The previous code stops working and the worker is signed out of their workstation.'),
+                confirmLabel: __(generate ? 'Issue replacement code' : 'Replace with existing code'),
+            }, () => persistBadge(generate));
+            return;
+        }
+        persistBadge(generate);
+    }
+
+    async function persistBadge(generate) {
+        setAction(generate ? 'generate' : 'assign');
         setStatus('');
-        setIssued('');
         setProblem('');
 
         try {
@@ -98,35 +127,45 @@ function WorkerBadges({ workers }) {
             const result = await response.json();
             if (!response.ok) {
                 setProblem(Object.values(result.errors ?? {}).flat()[0] ?? result.message ?? __('Could not save the badge.'));
+                setAction(null);
                 return;
             }
             setCode('');
             setIssued(result.issued_code ?? '');
             setStatus(__('Badge saved.'));
-            router.reload({ only: ['workers'] });
+            router.reload({ only: ['workers'], onFinish: () => setAction(null) });
         } catch {
             setProblem(__('Could not save the badge.'));
-        } finally {
-            setSaving(false);
+            setAction(null);
         }
     }
 
     function revoke() {
-        if (!selected?.assigned || !window.confirm(__('Disable this badge and sign the worker out of their workstation?'))) return;
-        setIssued('');
-        setCode('');
-        setProblem('');
-        setStatus('');
-        router.delete(`${route}/badges/${selected.id}`, { preserveScroll: true });
+        confirm({
+            title: __('Disable the badge for :name?', { name: selected.name }),
+            body: __('The previous code stops working and the worker is signed out of their workstation.'),
+            confirmLabel: __('Disable badge'),
+        }, () => {
+            setAction('revoke');
+            setProblem('');
+            router.delete(`${route}/badges/${selected.id}`, {
+                preserveScroll: true,
+                onSuccess: () => {
+                    setIssued('');
+                    setCode('');
+                    setStatus('');
+                },
+                onFinish: () => setAction(null),
+            });
+        });
     }
 
     return (
         <section className="space-y-4 rounded-om-md border border-om-line bg-om-card p-5">
             <h2 className="text-lg font-semibold">{__('Worker badges')}</h2>
-            <p className="text-sm text-om-muted">{__('To enable badge use, link an active personnel record to an operator account with individual production access.')}</p>
             <div className="max-w-xl space-y-3">
                 <label htmlFor="badge-worker" className="block text-sm font-medium">{__('Operator')}</label>
-                <select id="badge-worker" className={selectClass} value={workerId} disabled={saving}
+                <select id="badge-worker" className={selectClass} value={selected ? workerId : ''} disabled={busy || !available.length}
                     onChange={(event) => {
                         setWorkerId(event.target.value);
                         setCode('');
@@ -135,25 +174,27 @@ function WorkerBadges({ workers }) {
                         setProblem('');
                     }}>
                     <option value="">{__('Select operator')}</option>
-                    {workers.map((worker) => (
+                    {available.map((worker) => (
                         <option key={worker.id} value={worker.id}>
                             {worker.name} · {worker.personnel_code ?? worker.username} · {__(worker.assigned ? 'Badge assigned' : 'No badge')}
                         </option>
                     ))}
                 </select>
-                {selected && (
+                {(!available.length || (selected && !selected.eligible)) && (
+                    <p className="text-sm text-om-muted">{__('To enable badge use, link an active personnel record to an operator account with individual production access.')}</p>
+                )}
+                {selected?.eligible && (
                     <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); save(false); }} autoComplete="off">
                         <label htmlFor="existing-badge" className="block text-sm font-medium">{__('Existing company badge code')}</label>
-                        <input id="existing-badge" type="password" className={selectClass} value={code} disabled={saving || !selected.eligible}
+                        <input id="existing-badge" type="password" className={selectClass} value={code} disabled={busy}
                             onChange={(event) => setCode(event.target.value)} maxLength={128} autoComplete="new-password" />
                         <div className="flex flex-wrap gap-2">
-                            <Button type="submit" loading={saving} disabled={!selected.eligible || !code}>
+                            <Button type="submit" loading={action === 'assign'} aria-busy={action === 'assign'} disabled={busy || !code.trim()}>
                                 {__(selected.assigned ? 'Replace with existing code' : 'Assign existing code')}
                             </Button>
-                            <Button variant="outline" disabled={saving || !selected.eligible} onClick={() => save(true)}>
+                            <Button variant="outline" loading={action === 'generate'} aria-busy={action === 'generate'} disabled={busy} onClick={() => save(true)}>
                                 {__(selected.assigned ? 'Issue replacement code' : 'Issue new code')}
                             </Button>
-                            {selected.assigned && <Button variant="danger" disabled={saving} onClick={revoke}>{__('Disable badge')}</Button>}
                         </div>
                     </form>
                 )}
@@ -166,13 +207,20 @@ function WorkerBadges({ workers }) {
                     </div>
                 )}
                 {problem && <p role="alert" className="text-sm text-om-blocked">{problem}</p>}
+                {selected?.assigned && (
+                    <div className="border-t border-om-line pt-3">
+                        <Button variant="danger" loading={action === 'revoke'} aria-busy={action === 'revoke'} disabled={busy} onClick={revoke}>
+                            {__('Disable badge')}
+                        </Button>
+                    </div>
+                )}
             </div>
+            {dialog}
         </section>
     );
 }
 
 export default function StationTerminalAdmin({ stations, workers, thisBrowserStation, orphanedBindings }) {
-    const { flash } = usePage().props;
     return (
         <div className="mx-auto max-w-5xl space-y-5 p-4 md:p-6">
             <Head title={__('Station terminals and badges')} />
@@ -180,7 +228,6 @@ export default function StationTerminalAdmin({ stations, workers, thisBrowserSta
                 <Link href="/admin/workstation-devices" className="text-sm text-om-muted hover:underline">{__('Workstation Devices')}</Link>
                 <h1 className="text-2xl font-semibold">{__('Station terminals and badges')}</h1>
             </header>
-            {flash?.success && <InlineAlert severity="success" title={flash.success} />}
             <TerminalBinding stations={stations} thisBrowserStation={thisBrowserStation} orphanedBindings={orphanedBindings} />
             <WorkerBadges workers={workers} />
         </div>
