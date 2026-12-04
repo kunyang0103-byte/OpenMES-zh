@@ -52,7 +52,7 @@ class NativeEngineeringWorkspaceTest extends TestCase
         [$product, $template, $revision] = $this->routeContext($tenant);
         $line = Line::factory()->create(['tenant_id' => $tenant->id]);
         $station = Workstation::factory()->create(['line_id' => $line->id]);
-        Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
+        $inactiveLine = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
         $other = Tenant::create(['name' => 'Separate company']);
         ProductType::factory()->create(['tenant_id' => $other->id]);
         Line::factory()->create(['tenant_id' => $other->id]);
@@ -90,7 +90,8 @@ class NativeEngineeringWorkspaceTest extends TestCase
             $this->getJson('/api/collections/lines_all')->assertForbidden();
         } else {
             $this->getJson('/api/collections/product_types')->assertOk()->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.id', $product->id);
-            $this->getJson('/api/collections/lines_all')->assertOk()->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.id', $line->id);
+            $this->getJson('/api/collections/lines_all')->assertOk()->assertJsonCount(2, 'rows')
+                ->assertJsonFragment(['id' => $line->id])->assertJsonFragment(['id' => $inactiveLine->id]);
         }
         $this->post(route('admin.lines.assign-operator', $line), ['user_id' => $engineer->id])->assertForbidden();
         $this->delete(route('admin.lines.workstations.destroy', [$line, $station]))->assertForbidden();
