@@ -240,7 +240,7 @@ export default function Workbench() {
                     {!listedOrders.length && <p>当前没有可选的受控工单。</p>}
                 </RecentOrders>
             )}
-            {order && (
+            {order && area !== 'setup' && (
                 <section className={panel}>
                     <div className="flex flex-wrap gap-4 items-baseline">
                         <h2 className="text-lg font-semibold">{order.order_no}</h2>
@@ -614,7 +614,7 @@ export default function Workbench() {
                 {area === 'setup' && (
                     <>
                         {order && page.planning && <ManageWorkOrderPlan key={order.id + ':' + page.planning.adjustments.length}
-                            order={order} planning={page.planning} canPlan={page.canPlan} canRecordScrap={quality}
+                            order={order} planning={page.planning} travelerUrl={traveler(order.id)} canPlan={page.canPlan} canRecordScrap={quality}
                             canReadMaterials={operator || warehouse || engineer || quality} today={page.today} />}
                         {page.canPlan && page.planningOptions.length > 0 && (
                             <details className={panel} open={!page.requestedOrder}>

@@ -96,7 +96,7 @@ export function CreateWorkOrderPlan({ revisions, lines }) {
         if (form.processing || reading || (salesOrder.trim() && !selectedSales)) return;
         const container = event.currentTarget.closest('details');
         form.post(url + '/create-order', {
-            preserveScroll: true,
+            preserveScroll: 'errors',
             onSuccess: () => {
                 form.setData(initialPlan(revisions, lines));
                 setSalesOrder('');
@@ -195,7 +195,7 @@ export function CreateWorkOrderPlan({ revisions, lines }) {
     );
 }
 
-export function ManageWorkOrderPlan({ order, planning, canPlan, canRecordScrap, canReadMaterials, today }) {
+export function ManageWorkOrderPlan({ order, planning, travelerUrl, canPlan, canRecordScrap, canReadMaterials, today }) {
     const fixed = { order_id: order.id };
     const [requestKey] = useState(planning.requestKey);
     const active = !['DONE', 'REJECTED', 'CANCELLED', 'CHANGE_HOLD'].includes(order.status);
@@ -218,7 +218,7 @@ export function ManageWorkOrderPlan({ order, planning, canPlan, canRecordScrap, 
                     {' · '}{item.line}{' · '}{Number(item.produced_qty)}/{Number(item.planned_qty)} 台
                 </li>)}</ul>
                 <div className="flex flex-wrap gap-4 text-om-accent">
-                    <Link href={`/operator/work-order/${order.id}/traveler`}>查看工艺流程与记录</Link>
+                    <Link href={travelerUrl}>查看工艺流程与记录</Link>
                     {canReadMaterials && <Link href={url + '?' + new URLSearchParams({ area: 'materials', order: order.order_no })}>查看工单领退料</Link>}
                 </div>
             </section>

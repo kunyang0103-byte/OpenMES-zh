@@ -950,6 +950,9 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->transfer(2, 'ISSUE');
         $this->launch(1);
         $this->launch(2);
+        $this->asRole('quality')->get('/operator/execution?area=quality')->assertInertia(fn ($page) => $page
+            ->has('qualityQueue.ready', 1)->where('qualityQueue.ready.0.order_no', $this->order->order_no)
+            ->where('qualityQueue.ready.0.reason', fn ($reason) => str_contains($reason, '登记必检 IPQC')));
         $this->act('quality', 'ipqc', ['serial' => 'E-PSN-1', 'number' => 1, 'passed' => false, 'scope' => 'batch', 'reason' => '影响范围待核对']);
         $this->act('operator', 'bind', ['serial' => 'E-PSN-2', 'station_id' => $this->stations[0], 'lot' => $this->lot, 'quantity' => 1], false);
         $hold = ['serial' => 'E-PSN-1', 'hold_id' => DB::table('execution_holds')->value('id'), 'reason' => '已全批复核'];
