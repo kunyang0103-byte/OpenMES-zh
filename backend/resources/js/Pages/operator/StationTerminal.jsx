@@ -16,6 +16,19 @@ const context = (job) => job?.unit ? { unit: job.unit, step: job.step, cycle: jo
 const jobKey = (job) => [job?.order_id, job?.unit, job?.step, job?.cycle, job?.release, job?.mode, job?.next?.kind].join(':');
 const uncertain = (error) => !error.status || error.status >= 500;
 
+function scannerIsNext(job) {
+    if (!job || job.waiting) return false;
+    if (job.choices || ['confirm_label', 'start'].includes(job.mode)) return true;
+    if (job.mode === 'fqc') return !job.presented;
+
+    const next = job.next;
+    if (!next) return false;
+    if (next.kind === 'sign') return !job.presented;
+    if (!job.mine) return !(job.presented && (next.kind === 'ipqc' || next.review_pending));
+
+    return ['material', 'store'].includes(next.kind) || (next.kind === 'finish' && !job.finish_requested);
+}
+
 async function request(path, data, sessionId) {
     const headers = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
     if (data !== undefined) {
@@ -52,9 +65,11 @@ export default function StationTerminal() {
     const [busy, setBusy] = useState(false);
     const [retryWork, setRetryWork] = useState(false);
     const [scanHasInput, setScanHasInput] = useState(false);
+    const [scannerFocusRequest, setScannerFocusRequest] = useState(null);
     const scanInput = useRef(null);
     const scanVersion = useRef(0);
     const scanTarget = useRef(null);
+    const focusActivity = useRef(0);
     const busyRef = useRef(false);
     const retryRef = useRef(null);
     const refreshRef = useRef(false);
@@ -117,6 +132,17 @@ export default function StationTerminal() {
     }, [stationReady, station?.id, worker?.session_id]);
 
     useEffect(() => {
+        if (!scannerFocusRequest) return;
+        const { source, activity, version } = scannerFocusRequest;
+        const active = document.activeElement;
+        if (version === mutationVersion.current && activity === focusActivity.current && document.hasFocus()
+            && (active === document.body || (active === source && source?.matches('button')))
+            && scannerIsNext(deskRef.current?.job)) {
+            scanInput.current?.focus({ preventScroll: true });
+        }
+    }, [scannerFocusRequest]);
+
+    useEffect(() => {
         async function refresh() {
             if (busyRef.current || refreshRef.current) return;
             const version = mutationVersion.current;
@@ -138,14 +164,21 @@ export default function StationTerminal() {
         return () => clearInterval(timer);
     }, []);
 
-    async function run(operation, { focus = false } = {}) {
+    async function run(operation, { focus = false, focusAfterApply = false } = {}) {
         if (busyRef.current) return null;
         busyRef.current = true;
         mutationVersion.current += 1;
+        const focusRequest = focusAfterApply ? { source: document.activeElement, activity: focusActivity.current,
+            version: mutationVersion.current } : null;
         setBusy(true);
         setNotice(null);
         try {
-            return await operation();
+            const result = await operation();
+            if (focusRequest && ['issued', 'recorded', 'completed', 'material_saved', 'finish_cancelled'].includes(result?.status)
+                && scannerIsNext(result.job)) {
+                setScannerFocusRequest(focusRequest);
+            }
+            return result;
         } catch (error) {
             setNotice({ text: error.message || '连接暂时中断，请重试。', tone: 'error' });
             if ([401, 403, 409].includes(error.status)) await sync(true).catch(() => {});
@@ -266,10 +299,15 @@ export default function StationTerminal() {
         }, { focus: true });
     }
 
-    function action(kind, data = {}, focus = false) {
+    function action(kind, data = {}) {
         if (retryRef.current || choice || badgeMode || worker?.session_id !== sessionRef.current?.worker?.session_id) return null;
         const target = job?.unit ? context(job) : { order_id: job?.order_id, release: job?.release, preparation: job?.preparation };
-        return run(() => workRequest('/action', { kind, ...target, ...data }), { focus });
+        return run(() => workRequest('/action', { kind, ...target, ...data }), { focusAfterApply: true });
+    }
+
+    function retry() {
+        const command = retryRef.current;
+        if (command) return run(() => submitWork(command), { focus: command.path === '/scan', focusAfterApply: command.path === '/action' });
     }
 
     function setBadgeIntent(intent) {
@@ -285,7 +323,8 @@ export default function StationTerminal() {
     const actionLocked = busy || retryWork || Boolean(choice);
 
     return (
-        <main className="terminal-screen">
+        <main className="terminal-screen" onFocusCapture={() => { focusActivity.current += 1; }}
+            onInputCapture={() => { focusActivity.current += 1; }}>
             <Head title="工位终端" />
             <header className="terminal-top">
                 <div className="terminal-shell terminal-top-inner">
@@ -312,8 +351,7 @@ export default function StationTerminal() {
                     </div>}
                 </div>
                 {retryWork && <div className="terminal-actions-row terminal-retry">
-                    <button type="button" className="terminal-button secondary" disabled={busy}
-                        onClick={() => run(() => submitWork(retryRef.current), { focus: true })}>重试同一请求</button>
+                    <button type="button" className="terminal-button secondary" disabled={busy} onClick={retry}>重试同一请求</button>
                 </div>}
                 {(!session || !station || session.personal_login) ? (
                     <section className="terminal-card terminal-empty">
@@ -461,7 +499,7 @@ function StationNext({ job, station, action, busy }) {
             const credential = data.get('quality_credential');
             form.reset();
             await action('fqc', { checks: inspectionChecks, quality_challenge: signature.challenge,
-                quality_method: method, quality_credential: credential }, false);
+                quality_method: method, quality_credential: credential });
         }}>
             <h3>本人签字核验</h3>
             <label className="terminal-field"><span>核验方式</span>
@@ -473,7 +511,7 @@ function StationNext({ job, station, action, busy }) {
         </form>;
         return <form className="terminal-action" onSubmit={async (event) => {
             const checks = formValues(event).checks;
-            const result = await action('fqc_prepare', { checks }, false);
+            const result = await action('fqc_prepare', { checks });
             if (result?.signature) {
                 setInspectionChecks(checks);
                 setSignature(result.signature);
