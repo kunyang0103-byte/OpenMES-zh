@@ -14,6 +14,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\StationAssignments;
 use App\Services\Production\OperatorScreens;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Inertia\Inertia;
 
 class WorkstationManagementController extends Controller
@@ -23,26 +24,29 @@ class WorkstationManagementController extends Controller
      */
     public function index(Line $line, CustomFieldService $cf, OperatorScreens $screens)
     {
+        $canAdministerProduction = Gate::allows('administerProduction', Line::class);
         $workstations = $line->workstations()
             ->with('executionCapabilities:id,is_active', 'workstationType:id,name')
-            ->withCount(['templateSteps', 'workers'])
+            ->withCount('templateSteps')
+            ->when($canAdministerProduction, fn ($query) => $query->withCount('workers'))
             ->orderBy('code')
             ->get();
-        $derived = $screens->derivedFor($workstations);
+        $derived = $canAdministerProduction ? $screens->derivedFor($workstations) : [];
 
         return Inertia::render('admin/workstations/Index', [
-            'workers' => $this->workerOptions(),
+            'canAdministerProduction' => $canAdministerProduction,
+            'workers' => $canAdministerProduction ? $this->workerOptions($line) : [],
             'executionCapabilities' => $this->executionCapabilityOptions(),
-            'customFields' => $cf->clientConfig('workstation'),
+            'customFields' => $canAdministerProduction ? $cf->clientConfig('workstation') : [],
             'line' => $line->only('id', 'name', 'code'),
             'workstations' => $workstations->map(fn ($ws) => array_merge(
-                $this->formData($ws),
-                [
-                    'template_steps_count' => $ws->template_steps_count,
+                $this->formData($ws, $canAdministerProduction),
+                ['template_steps_count' => $ws->template_steps_count],
+                $canAdministerProduction ? [
                     'workers_count' => $ws->workers_count,
                     // What the routing gives the bench, shown beside the manual choice.
                     'derived_screens' => $derived[$ws->id],
-                ]
+                ] : [],
             ))->values(),
         ]);
     }
@@ -52,10 +56,13 @@ class WorkstationManagementController extends Controller
      */
     public function create(Line $line, CustomFieldService $cf)
     {
+        $canAdministerProduction = Gate::allows('administerProduction', Line::class);
+
         return Inertia::render('admin/workstations/Create', [
+            'canAdministerProduction' => $canAdministerProduction,
             'line' => $line->only('id', 'name', 'code'),
             'executionCapabilities' => $this->executionCapabilityOptions(),
-            'customFields' => $cf->clientConfig('workstation'),
+            'customFields' => $canAdministerProduction ? $cf->clientConfig('workstation') : [],
         ]);
     }
 
@@ -76,7 +83,7 @@ class WorkstationManagementController extends Controller
         $validated['line_id'] = $line->id;
         $validated['is_active'] = $request->boolean('is_active', true);
         unset($validated['custom_field_files']);
-        if ($cf->touched($request)) {
+        if (Gate::allows('administerProduction', Line::class) && $cf->touched($request)) {
             $validated['custom_fields'] = $cf->fromRequest($request, 'workstation') ?: null;
         }
 
@@ -99,18 +106,25 @@ class WorkstationManagementController extends Controller
             abort(404);
         }
 
+        $canAdministerProduction = Gate::allows('administerProduction', Line::class);
+        $form = $this->formData($workstation, $canAdministerProduction);
+        if ($canAdministerProduction) {
+            $form['derived_screens'] = $screens->derived($workstation);
+        }
+
         return Inertia::render('admin/workstations/Edit', [
+            'canAdministerProduction' => $canAdministerProduction,
             'line' => $line->only('id', 'name', 'code'),
-            'workstation' => [...$this->formData($workstation), 'derived_screens' => $screens->derived($workstation)],
+            'workstation' => $form,
             'executionCapabilities' => $this->executionCapabilityOptions(),
-            'customFields' => $cf->clientConfig('workstation'),
-            'workers' => $this->workerOptions(),
+            'customFields' => $canAdministerProduction ? $cf->clientConfig('workstation') : [],
+            'workers' => $canAdministerProduction ? $this->workerOptions($line) : [],
         ]);
     }
 
-    private function workerOptions()
+    private function workerOptions(Line $line)
     {
-        $workers = Worker::active()->orderBy('name')->with('workstation')
+        $workers = Worker::where('tenant_id', $line->tenant_id)->active()->orderBy('name')->with('workstation')
             ->when(Worker::hasModuleRelation('crew'), fn ($query) => $query->with('crew'))
             ->get();
 
@@ -124,9 +138,11 @@ class WorkstationManagementController extends Controller
         ])->values();
     }
 
-    private function formData(Workstation $workstation): array
+    private function formData(Workstation $workstation, bool $canAdministerProduction): array
     {
-        return [...$workstation->only('id', 'code', 'name', 'workstation_type', 'operator_screens', 'unit_label_actions', 'is_active', 'custom_fields', 'execution_capacity'),
+        $privateFields = $canAdministerProduction ? ['operator_screens', 'unit_label_actions', 'custom_fields'] : [];
+
+        return [...$workstation->only('id', 'code', 'name', 'workstation_type', 'workstation_type_id', 'is_active', 'execution_capacity', ...$privateFields),
             'execution_capability_ids' => $workstation->executionCapabilities->filter(fn ($type) => $type->is_active)->modelKeys(),
             'primary_capability' => $workstation->workstationType?->name];
     }
@@ -141,12 +157,8 @@ class WorkstationManagementController extends Controller
      */
     public function update(UpdateWorkstationRequest $request, Line $line, Workstation $workstation, CustomFieldService $cf)
     {
-        // Ensure workstation belongs to this line
-        if ($workstation->line_id !== $line->id) {
-            abort(404);
-        }
-
         $validated = $request->validated();
+        $canAdministerProduction = Gate::allows('administerProduction', Line::class);
         // An empty list means "follow the routing"; a request without the key
         // (a script editing the name) leaves the bench's choice alone.
         if (array_key_exists('operator_screens', $validated)) {
@@ -156,15 +168,18 @@ class WorkstationManagementController extends Controller
             $validated['unit_label_actions'] = $validated['unit_label_actions'] ?: null;
         }
 
-        $validated['is_active'] = $request->boolean('is_active');
+        if ($request->exists('is_active') || $canAdministerProduction) {
+            $validated['is_active'] = $request->boolean('is_active');
+        }
         unset($validated['custom_field_files']);
-        if ($cf->touched($request)) {
+        if ($canAdministerProduction && $cf->touched($request)) {
             $validated['custom_fields'] = $cf->fromRequest($request, 'workstation', $workstation->custom_fields) ?: null;
         }
 
         $capabilities = $validated['execution_capability_ids'] ?? null;
-        unset($validated['execution_capability_ids']);
-        DB::transaction(function () use ($workstation, $validated, $capabilities) {
+        $workerIds = $canAdministerProduction ? ($validated['worker_ids'] ?? []) : null;
+        unset($validated['execution_capability_ids'], $validated['worker_ids']);
+        DB::transaction(function () use ($line, $workstation, $validated, $capabilities, $workerIds) {
             $locked = Workstation::lockForUpdate()->findOrFail($workstation->id);
             if (isset($validated['execution_capacity']) && $validated['execution_capacity'] < $locked->execution_capacity) {
                 Execution::require($validated['execution_capacity'] >= app(StationAssignments::class)->occupied($locked->id, true),
@@ -174,18 +189,14 @@ class WorkstationManagementController extends Controller
             if ($capabilities !== null) {
                 $locked->executionCapabilities()->sync($capabilities);
             }
-        });
 
-        // Update worker assignments
-        $workerIds = $request->input('worker_ids', []);
-        // Un-assign workers no longer selected (only those currently at THIS workstation)
-        Worker::where('workstation_id', $workstation->id)
-            ->whereNotIn('id', $workerIds)
-            ->update(['workstation_id' => null]);
-        // Assign selected workers (may move them from another workstation)
-        if (! empty($workerIds)) {
-            Worker::whereIn('id', $workerIds)->update(['workstation_id' => $workstation->id]);
-        }
+            if ($workerIds !== null) {
+                Worker::where('tenant_id', $line->tenant_id)->where('workstation_id', $locked->id)
+                    ->whereNotIn('id', $workerIds)->update(['workstation_id' => null]);
+                Worker::where('tenant_id', $line->tenant_id)->whereIn('id', $workerIds)
+                    ->update(['workstation_id' => $locked->id]);
+            }
+        });
 
         return redirect()->route('admin.lines.workstations.index', $line)
             ->with('success', 'Workstation updated successfully.');

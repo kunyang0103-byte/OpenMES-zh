@@ -5,6 +5,7 @@ namespace App\Http\Requests\Web\Admin;
 use App\Http\Requests\Concerns\AllowsModuleFields;
 use App\Http\Requests\Concerns\MergesCustomFieldRules;
 use App\Http\Requests\Concerns\ValidatesLineStockLocation;
+use App\Models\Line;
 use Illuminate\Foundation\Http\FormRequest;
 
 class StoreLineRequest extends FormRequest
@@ -15,7 +16,7 @@ class StoreLineRequest extends FormRequest
 
     public function authorize(): bool
     {
-        // Route middleware already restricts admin routes to the Admin role.
+        // The named route is authorized by TabAccessMiddleware.
         return true;
     }
 
@@ -37,13 +38,20 @@ class StoreLineRequest extends FormRequest
 
     public function rules(): array
     {
-        return $this->withModuleFields(array_merge([
+        $basic = [
             'code' => ['required', 'string', 'max:50', 'unique:lines,code'],
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
+            'is_active' => ['boolean'],
+        ];
+
+        if (! $this->user()->can('administerProduction', Line::class)) {
+            return $basic;
+        }
+
+        return $this->withModuleFields(array_merge($basic, [
             // The stock location this line's consumption comes off.
             'warehouse_id' => $this->stockLocationRules(),
-            'is_active' => ['boolean'],
             // Share of calendar capacity planning may load (100 = all of it).
             'planning_efficiency_pct' => ['nullable', 'numeric', 'min:1', 'max:100'],
         ], $this->customFieldRules()));

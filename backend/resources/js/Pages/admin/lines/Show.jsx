@@ -341,7 +341,7 @@ function LineStatusesCard({ line, lineStatuses }) {
 
 // ── Workstations ──────────────────────────────────────────────────────────────
 
-function WorkstationsCard({ line, effectiveWorkstations }) {
+function WorkstationsCard({ line, effectiveWorkstations, canAdministerProduction = true }) {
     const virtual = effectiveWorkstations.some((ws) => ws.is_line_itself);
 
     // Declared in the same config form the admin lists use, so the cells get the
@@ -358,7 +358,7 @@ function WorkstationsCard({ line, effectiveWorkstations }) {
             label: __('Code'),
             className: 'font-mono text-om-muted',
         },
-        {
+        ...(canAdministerProduction ? [{
             key: 'state',
             label: __('State'),
             value: (r) => r.state ?? '',
@@ -374,8 +374,8 @@ function WorkstationsCard({ line, effectiveWorkstations }) {
             render: (r) => ((r.operators ?? []).length
                 ? <span className="text-om-ink">{r.operators.join(', ')}</span>
                 : <span className="text-om-faintest">{em}</span>),
-        },
-    ], []);
+        }] : []),
+    ], [canAdministerProduction]);
 
     return (
         <Card
@@ -924,6 +924,7 @@ function WorkOrdersCard({ line, workOrders, productTypeNames, batchCounts }) {
 export default function LineShow() {
     const {
         line,
+        canAdministerProduction = true,
         workOrders = [],
         availableOperators = [],
         canManageLinePersonnel = false,
@@ -942,6 +943,20 @@ export default function LineShow() {
     const toggleActive = () => {
         router.post(`/admin/lines/${line.id}/toggle-active`, {}, { preserveScroll: true });
     };
+
+    if (!canAdministerProduction) {
+        return (
+            <div className="w-full px-4 py-5 sm:px-6 sm:py-6">
+                <Head title={`${line.name} — ${__('Configure')}`} />
+                <PageTrail append={line.name} />
+                <Header line={line} onToggleActive={toggleActive} />
+                <div className="grid items-start gap-4 xl:grid-cols-2">
+                    <WorkstationsCard line={line} effectiveWorkstations={effectiveWorkstations} canAdministerProduction={false} />
+                    <ProductTypesCard line={line} allProductTypes={allProductTypes} assignedTypeIds={assignedTypeIds} />
+                </div>
+            </div>
+        );
+    }
 
     return (
         <>

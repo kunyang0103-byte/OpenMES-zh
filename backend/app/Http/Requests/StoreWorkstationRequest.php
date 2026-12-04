@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Models\Line;
 use App\Services\CustomFieldService;
 use App\Services\Production\OperatorScreens;
 use Illuminate\Foundation\Http\FormRequest;
@@ -12,19 +13,23 @@ class StoreWorkstationRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return true; // the route group already requires the admin tab
+        return true; // The named route is authorized by TabAccessMiddleware.
     }
 
     public function rules(): array
     {
-        return array_merge([
+        $basic = [
             'code' => ['required', 'string', 'max:50', 'unique:workstations,code'],
             'name' => ['required', 'string', 'max:255'],
             'workstation_type' => ['nullable', 'string', 'max:100'],
+            'workstation_type_id' => self::primaryTypeRules(),
             'is_active' => ['boolean'],
-            ...self::operatorScreenRules(),
             ...self::executionRules(),
-        ], app(CustomFieldService::class)->rules('workstation'));
+        ];
+
+        return $this->user()->can('administerProduction', Line::class)
+            ? array_merge($basic, self::operatorScreenRules(), app(CustomFieldService::class)->rules('workstation'))
+            : $basic;
     }
 
     public function attributes(): array
@@ -51,5 +56,11 @@ class StoreWorkstationRequest extends FormRequest
             'execution_capability_ids.*' => ['required', 'integer', 'distinct',
                 Rule::exists('workstation_types', 'id')->where('is_active', true)->withoutTrashed()],
         ];
+    }
+
+    public static function primaryTypeRules(?int $currentId = null): array
+    {
+        return ['nullable', 'integer', Rule::exists('workstation_types', 'id')->withoutTrashed()
+            ->where(fn ($query) => $query->where('is_active', true)->orWhere('id', $currentId))];
     }
 }

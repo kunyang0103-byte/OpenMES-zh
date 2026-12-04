@@ -4,23 +4,25 @@ import { moduleFormFields, moduleFormInitial } from '../../../lib/moduleFields';
 /** Where an installed module hangs its own fields on this form (HookRegistry). */
 export const LINE_FIELDS_HOOK = 'display.admin.lines.form.fields';
 
-export function lineFields(warehouses = [], hooks = {}) {
+export function lineFields(warehouses = [], hooks = {}, canAdministerProduction = true) {
     return [
         { name: 'code', label: __('Code'), required: true },
         { name: 'name', label: __('Name'), required: true },
-        {
-            name: 'warehouse_id', label: __('Stock location'), type: 'select',
-            help: __('Consumption booked on this line is deducted from this location.'),
-            options: [
-                { value: '', label: __('— None —') },
-                ...warehouses.map((w) => ({ value: String(w.id), label: w.name })),
-            ],
-        },
-        {
-            name: 'planning_efficiency_pct', label: __('Planning efficiency (%)'), type: 'number', min: 1, max: 100, step: 0.5,
-            help: __('Share of shift capacity (after scheduled maintenance) that planning may load. 100 = no derating. Not the same as OEE.'),
-        },
-        ...moduleFormFields(hooks, LINE_FIELDS_HOOK),
+        ...(canAdministerProduction ? [
+            {
+                name: 'warehouse_id', label: __('Stock location'), type: 'select',
+                help: __('Consumption booked on this line is deducted from this location.'),
+                options: [
+                    { value: '', label: __('— None —') },
+                    ...warehouses.map((w) => ({ value: String(w.id), label: w.name })),
+                ],
+            },
+            {
+                name: 'planning_efficiency_pct', label: __('Planning efficiency (%)'), type: 'number', min: 1, max: 100, step: 0.5,
+                help: __('Share of shift capacity (after scheduled maintenance) that planning may load. 100 = no derating. Not the same as OEE.'),
+            },
+            ...moduleFormFields(hooks, LINE_FIELDS_HOOK),
+        ] : []),
         { name: 'description', label: __('Description'), type: 'textarea' },
         { name: 'is_active', label: __('Active'), type: 'checkbox' },
     ];
@@ -34,6 +36,15 @@ export function lineFields(warehouses = [], hooks = {}) {
  * value is coerced for the input that shows it.
  */
 export function lineInitial(record, hooks = {}, options = {}) {
+    if (options.canAdministerProduction === false) {
+        return {
+            code: record?.code ?? '',
+            name: record?.name ?? '',
+            description: record?.description ?? '',
+            is_active: record ? !!record.is_active : true,
+        };
+    }
+
     const modules = moduleFormInitial(record, hooks, LINE_FIELDS_HOOK, options);
     if (!record) {
         return { code: '', name: '', warehouse_id: '', planning_efficiency_pct: '100', description: '', is_active: true, ...modules };

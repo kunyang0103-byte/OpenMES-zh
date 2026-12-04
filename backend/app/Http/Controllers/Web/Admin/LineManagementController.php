@@ -16,6 +16,7 @@ use App\Services\Execution\Execution;
 use App\Services\Line\LineOperatorAssignment;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 
 class LineManagementController extends Controller
@@ -30,8 +31,18 @@ class LineManagementController extends Controller
      * shape; per-line counts come as props. Advanced per-line config (view
      * templates, statuses, operators, product types) stays on the show page.
      */
-    public function index()
+    public function index(Request $request)
     {
+        if (Gate::denies('administerProduction', Line::class)) {
+            $lines = Line::where('tenant_id', $request->user()->tenant_id)->withCount('workstations')->get();
+
+            return Inertia::render('admin/lines/Index', [
+                'canAdministerProduction' => false,
+                'lines' => $lines->map(fn ($line) => $line->only('id', 'code', 'name', 'description', 'is_active')),
+                'counts' => $lines->mapWithKeys(fn ($line) => [$line->id => ['workstations' => $line->workstations_count]]),
+            ]);
+        }
+
         $lines = Line::withCount(['workstations', 'workOrders', 'users'])->get(['id']);
 
         return Inertia::render('admin/lines/Index', [
@@ -97,6 +108,10 @@ class LineManagementController extends Controller
      */
     public function create()
     {
+        if (Gate::denies('administerProduction', Line::class)) {
+            return Inertia::render('admin/lines/Create', ['canAdministerProduction' => false]);
+        }
+
         return Inertia::render('admin/lines/Create', [
             'warehouses' => $this->warehouseOptions(),
             'customFields' => app(CustomFieldService::class)->clientConfig('line'),
@@ -124,9 +139,14 @@ class LineManagementController extends Controller
      */
     public function store(StoreLineRequest $request)
     {
-        $cf = app(CustomFieldService::class);
         $validated = $request->validated();
+        if (Gate::denies('administerProduction', Line::class)) {
+            Line::create($validated);
 
+            return $this->saved($request, redirect()->route('admin.lines.index'), 'Production line created successfully.');
+        }
+
+        $cf = app(CustomFieldService::class);
         unset($validated['custom_field_files']);
         if ($cf->touched($request)) {
             $validated['custom_fields'] = $cf->fromRequest($request, 'line') ?: null;
@@ -142,6 +162,20 @@ class LineManagementController extends Controller
      */
     public function show(Request $request, Line $line, LineOperatorAssignment $assignment)
     {
+        if (Gate::denies('administerProduction', Line::class)) {
+            return Inertia::render('admin/lines/Show', [
+                'canAdministerProduction' => false,
+                'line' => $line->only('id', 'code', 'name', 'description', 'is_active') + [
+                    'workstations_count' => $line->workstations()->count(),
+                    'product_types' => $line->productTypes()->where('product_types.tenant_id', $line->tenant_id)
+                        ->get(['product_types.id', 'product_types.code', 'product_types.name']),
+                ],
+                'effectiveWorkstations' => $line->workstations()->orderBy('code')->get(['id', 'code', 'name']),
+                'allProductTypes' => ProductType::where('tenant_id', $line->tenant_id)->active()->orderBy('name')->get(['id', 'code', 'name']),
+                'assignedTypeIds' => $line->productTypes()->where('product_types.tenant_id', $line->tenant_id)->pluck('product_types.id'),
+            ]);
+        }
+
         $canManageLinePersonnel = $request->user()->tenant_id === $line->tenant_id && Gate::allows('manageAssignments', $line);
         $line->load([
             'workstations.workers:id,name,workstation_id',
@@ -272,6 +306,13 @@ class LineManagementController extends Controller
      */
     public function edit(Line $line)
     {
+        if (Gate::denies('administerProduction', Line::class)) {
+            return Inertia::render('admin/lines/Edit', [
+                'canAdministerProduction' => false,
+                'line' => $line->only('id', 'code', 'name', 'description', 'is_active'),
+            ]);
+        }
+
         return Inertia::render('admin/lines/Edit', [
             'line' => $line->only('id', 'code', 'name', 'description', 'warehouse_id', 'is_active', 'custom_fields'),
             'warehouses' => $this->warehouseOptions(),
@@ -285,9 +326,14 @@ class LineManagementController extends Controller
      */
     public function update(UpdateLineRequest $request, Line $line)
     {
-        $cf = app(CustomFieldService::class);
         $validated = $request->validated();
+        if (Gate::denies('administerProduction', Line::class)) {
+            $line->update($validated);
 
+            return $this->saved($request, redirect()->route('admin.lines.index'), 'Production line updated successfully.');
+        }
+
+        $cf = app(CustomFieldService::class);
         unset($validated['custom_field_files']);
         if ($cf->touched($request)) {
             $validated['custom_fields'] = $cf->fromRequest($request, 'line', $line->custom_fields) ?: null;
@@ -359,7 +405,7 @@ class LineManagementController extends Controller
     {
         $validated = $request->validate([
             'product_type_ids' => 'nullable|array',
-            'product_type_ids.*' => 'exists:product_types,id',
+            'product_type_ids.*' => [Rule::exists('product_types', 'id')->where('tenant_id', $line->tenant_id)->withoutTrashed()],
         ]);
 
         $line->productTypes()->sync($validated['product_type_ids'] ?? []);

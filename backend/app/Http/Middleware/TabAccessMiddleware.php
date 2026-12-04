@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Line;
 use App\Support\TabRegistry;
 use Closure;
 use Illuminate\Http\Request;
@@ -17,6 +18,14 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class TabAccessMiddleware
 {
+    private const ENGINEERING_LINE_ROUTES = [
+        'admin.lines.index', 'admin.lines.create', 'admin.lines.store',
+        'admin.lines.show', 'admin.lines.edit', 'admin.lines.update', 'admin.lines.toggle-active',
+        'admin.lines.product-types.sync',
+        'admin.lines.workstations.index', 'admin.lines.workstations.create', 'admin.lines.workstations.store',
+        'admin.lines.workstations.edit', 'admin.lines.workstations.update', 'admin.lines.workstations.toggle-active',
+    ];
+
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
@@ -37,6 +46,10 @@ class TabAccessMiddleware
         abort_unless(\App\Support\ModuleRegistry::isTabEnabled($tab), 404);
 
         if (! $user->can(TabRegistry::permission($tab))) {
+            if ($this->canAccessEngineeringLines($request)) {
+                return $next($request);
+            }
+
             // The dashboard is the admin panel's implicit home. Bouncing a user
             // who CAN open other tabs with a hard 403 there is a dead end (the
             // field 403 on /admin/dashboard). For that one case, on a normal
@@ -54,5 +67,20 @@ class TabAccessMiddleware
         }
 
         return $next($request);
+    }
+
+    private function canAccessEngineeringLines(Request $request): bool
+    {
+        if (! $request->routeIs(...self::ENGINEERING_LINE_ROUTES)
+            || ! $request->user()->can('configureEngineering', Line::class)) {
+            return false;
+        }
+
+        // TenantScope leaves a standalone (null-tenant) account unscoped. The
+        // delegated route grant must still match null to null on that account.
+        $line = $request->route('line');
+        abort_unless($line === null || ($line instanceof Line && $line->tenant_id === $request->user()->tenant_id), 404);
+
+        return true;
     }
 }

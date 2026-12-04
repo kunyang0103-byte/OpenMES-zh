@@ -4710,6 +4710,8 @@
   "Workstation Code": "工位编码",
   "Workstation Name": "工位名称",
   "Workstation Type": "工位类型",
+  "Primary Workstation Type": "主要工位类型",
+  "Additional Workstation Capabilities": "附加工位能力",
   "Workstation Types": "工位类型",
   "Workstation View": "工位视图",
   "Workstation View Columns": "工位视图显示列",

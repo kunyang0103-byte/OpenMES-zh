@@ -6,7 +6,7 @@ import { __ } from '../../../lib/i18n';
 import { lineFields, lineInitial } from './fields';
 
 export default function LinesIndex() {
-    const { counts = {}, warehouses, customFields, hooks } = usePage().props;
+    const { counts = {}, warehouses, customFields, hooks, lines = [], canAdministerProduction = true } = usePage().props;
 
     const drawer = useResourceDrawer();
 
@@ -14,8 +14,10 @@ export default function LinesIndex() {
         { key: 'code', label: __('Code'), className: 'font-mono text-om-muted' },
         { key: 'name', label: __('Name'), className: 'font-medium text-om-ink', filter: 'text', link: true },
         { key: 'ws', label: __('Stations'), value: (r) => counts[r.id]?.workstations ?? 0, render: (r) => counts[r.id]?.workstations ?? 0 },
-        { key: 'wo', label: __('Work Orders'), value: (r) => counts[r.id]?.work_orders ?? 0, render: (r) => counts[r.id]?.work_orders ?? 0 },
-        { key: 'ops', label: __('Operators'), value: (r) => counts[r.id]?.operators ?? 0, render: (r) => counts[r.id]?.operators ?? 0 },
+        ...(canAdministerProduction ? [
+            { key: 'wo', label: __('Work Orders'), value: (r) => counts[r.id]?.work_orders ?? 0, render: (r) => counts[r.id]?.work_orders ?? 0 },
+            { key: 'ops', label: __('Operators'), value: (r) => counts[r.id]?.operators ?? 0, render: (r) => counts[r.id]?.operators ?? 0 },
+        ] : []),
         { key: 'is_active', label: __('Status'), value: (r) => __(r.is_active ? 'Active' : 'Inactive'), render: (r) => <ActiveBadge active={r.is_active} /> },
     ];
 
@@ -27,7 +29,7 @@ export default function LinesIndex() {
             icon: r.is_active ? 'deactivate' : 'activate',
             onClick: () => router.post(`/admin/lines/${r.id}/toggle-active`, {}, { preserveScroll: true }),
         },
-        {
+        ...(canAdministerProduction ? [{
             label: __('Delete'),
             icon: 'delete',
             variant: 'danger',
@@ -36,14 +38,14 @@ export default function LinesIndex() {
                 confirmLabel: __('Delete'),
             },
             onClick: () => router.delete(`/admin/lines/${r.id}`, { preserveScroll: true }),
-        },
+        }] : []),
     ];
 
     return (
         <>
             <Head title={__('Production Lines')} />
             <ResourceTable
-                shape="lines_all"
+                {...(canAdministerProduction ? { shape: 'lines_all' } : { rows: lines })}
                 detailHref={(r) => `/admin/lines/${r.id}`}
                 title={__('Production Lines')}
                 createHref="/admin/lines/create"
@@ -58,11 +60,11 @@ export default function LinesIndex() {
             <ResourceFormDrawer
                 {...drawer.props}
                 action="/admin/lines"
-                fields={lineFields(warehouses ?? [], hooks ?? {})}
-                initial={(record) => lineInitial(record, hooks ?? {}, { perRecord: false })}
+                fields={lineFields(warehouses ?? [], hooks ?? {}, canAdministerProduction)}
+                initial={(record) => lineInitial(record, hooks ?? {}, { perRecord: false, canAdministerProduction })}
                 customFields={customFields}
                 ensure={['warehouses', 'customFields', 'hooks']}
-                ready={warehouses !== undefined}
+                ready={!canAdministerProduction || warehouses !== undefined}
                 title={{ create: __('New Production Line'), edit: __('Edit Production Line') }}
             />
         </>

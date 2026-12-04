@@ -22,7 +22,7 @@ const LABEL_ACTIONS = [
 ];
 
 export default function WorkstationForm({ line, workstation = null, workers = [], customFields = [], onSuccess, onCancel }) {
-    const { executionCapabilities = [] } = usePage().props;
+    const { executionCapabilities = [], canAdministerProduction = true } = usePage().props;
     const editing = workstation != null;
     const assignedWorkerIds = workers
         .filter((w) => editing && w.workstation_id === workstation.id)
@@ -31,16 +31,19 @@ export default function WorkstationForm({ line, workstation = null, workers = []
     const form = useForm({
         code: workstation?.code ?? '',
         name: workstation?.name ?? '',
-        workstation_type: workstation?.workstation_type ?? '',
+        workstation_type_id: workstation?.workstation_type_id ?? '',
         execution_capacity: workstation?.execution_capacity ?? 1,
         execution_capability_ids: workstation?.execution_capability_ids ?? [],
         is_active: editing ? !!workstation.is_active : true,
-        worker_ids: assignedWorkerIds,
-        // null = the tabs follow the routing; a list pins them.
-        operator_screens: workstation?.operator_screens ?? null,
-        // null = the SN label station offers everything here.
-        unit_label_actions: workstation?.unit_label_actions ?? null,
-        ...customFieldInitial(workstation?.custom_fields),
+        ...(canAdministerProduction ? {
+            workstation_type: workstation?.workstation_type ?? '',
+            worker_ids: assignedWorkerIds,
+            // null = the tabs follow the routing; a list pins them.
+            operator_screens: workstation?.operator_screens ?? null,
+            // null = the SN label station offers everything here.
+            unit_label_actions: workstation?.unit_label_actions ?? null,
+            ...customFieldInitial(workstation?.custom_fields),
+        } : {}),
     });
     const derivedScreens = workstation?.derived_screens ?? ['queue', 'workstation'];
     const autoScreens = form.data.operator_screens == null;
@@ -106,7 +109,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                     {form.errors.name && <p className="mt-1 text-xs text-om-blocked">{form.errors.name}</p>}
                 </div>
 
-                <div>
+                {canAdministerProduction && <div>
                     <div className="block text-sm font-medium text-om-muted mb-1">
                         {__('Workstation Type')}
                     </div>
@@ -120,7 +123,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                     />
                     <p className="text-sm text-om-muted mt-1">{__('Optional classification for this workstation')}</p>
                     {form.errors.workstation_type && <p className="mt-1 text-xs text-om-blocked">{form.errors.workstation_type}</p>}
-                </div>
+                </div>}
 
                 <Checkbox
                     checked={form.data.is_active}
@@ -130,7 +133,22 @@ export default function WorkstationForm({ line, workstation = null, workers = []
 
                 <fieldset className="space-y-3 border-t border-om-line2 pt-5">
                     <legend className="text-base font-semibold text-om-ink">逐台生产工位能力</legend>
-                    {workstation?.primary_capability && <p>已有工位类型 · {workstation.primary_capability}</p>}
+                    <label className="block text-sm font-medium text-om-muted">
+                        {__('Primary Workstation Type')}
+                        <select
+                            className="form-input mt-1 w-full"
+                            value={form.data.workstation_type_id}
+                            onChange={(event) => form.setData('workstation_type_id', event.target.value === '' ? '' : Number(event.target.value))}
+                        >
+                            <option value="">{__('— None —')}</option>
+                            {workstation?.workstation_type_id && !executionCapabilities.some(({ id }) => id === workstation.workstation_type_id) && (
+                                <option value={workstation.workstation_type_id}>{workstation.primary_capability}</option>
+                            )}
+                            {executionCapabilities.map(({ id, name, code }) => <option key={id} value={id}>{name} · {code}</option>)}
+                        </select>
+                        {form.errors.workstation_type_id && <span className="mt-1 block text-xs text-om-blocked">{form.errors.workstation_type_id}</span>}
+                    </label>
+                    <p className="text-sm font-medium text-om-muted">{__('Additional Workstation Capabilities')}</p>
                     {executionCapabilities.length ? executionCapabilities.map((capability) => (
                         <Checkbox
                             key={capability.id}
@@ -159,7 +177,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                 </fieldset>
 
                 {/* Operator tabs: what the person at this bench sees in the top bar */}
-                <div className="border-t border-om-line2 pt-5" data-testid="operator-screens">
+                {canAdministerProduction && <div className="border-t border-om-line2 pt-5" data-testid="operator-screens">
                     <h2 className="text-base font-semibold text-om-ink mb-1">{__('Operator screens')}</h2>
                     <p className="text-sm text-om-muted mb-3">{__('The tabs an operator at this workstation sees. Supervisors, admins and the whole-line view always see every tab.')}</p>
                     <Checkbox
@@ -182,10 +200,10 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                         ))}
                     </div>
                     {(form.errors.operator_screens || form.errors['operator_screens.0']) && <p className="mt-1 text-xs text-om-blocked">{form.errors.operator_screens || form.errors['operator_screens.0']}</p>}
-                </div>
+                </div>}
 
                 {/* SN label station: what the operator does here */}
-                <div className="border-t border-om-line2 pt-5" data-testid="unit-label-actions">
+                {canAdministerProduction && <div className="border-t border-om-line2 pt-5" data-testid="unit-label-actions">
                     <h2 className="text-base font-semibold text-om-ink mb-1">{__('SN label station')}</h2>
                     <p className="text-sm text-om-muted mb-3">{__('What the SN label station offers an operator at this workstation. Nothing ticked: everything. Supervisors, admins and the whole-line view always see everything.')}</p>
                     <div className="flex flex-col gap-2">
@@ -199,10 +217,10 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                         ))}
                     </div>
                     {(form.errors.unit_label_actions || form.errors['unit_label_actions.0']) && <p className="mt-1 text-xs text-om-blocked">{form.errors.unit_label_actions || form.errors['unit_label_actions.0']}</p>}
-                </div>
+                </div>}
 
                 {/* Assigned Workers */}
-                {editing && <div className="border-t border-om-line2 pt-5">
+                {editing && canAdministerProduction && <div className="border-t border-om-line2 pt-5">
                     <h2 className="text-base font-semibold text-om-ink mb-1">{__('Assigned Workers')}</h2>
                     <p className="text-sm text-om-muted mb-3">{__('Workers regularly operating at this workstation.')}</p>
 

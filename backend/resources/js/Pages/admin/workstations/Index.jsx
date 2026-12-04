@@ -9,7 +9,7 @@ import useConfirm from '../../../components/useConfirm';
 import { __ } from '../../../lib/i18n';
 
 export default function WorkstationsIndex() {
-    const { line, workstations = [], workers = [], customFields = [] } = usePage().props;
+    const { line, workstations = [], workers = [], customFields = [], canAdministerProduction = true } = usePage().props;
     const [editing, setEditing] = useState(null);
     const [creating, setCreating] = useState(false);
     const closeDrawer = () => { setEditing(null); setCreating(false); };
@@ -80,21 +80,21 @@ export default function WorkstationsIndex() {
                                         <ActiveBadge active={ws.is_active} />
                                     </div>
                                     <p className="text-[11px] text-om-faint font-mono">{ws.code}</p>
-                                    {ws.workstation_type && (
-                                        <p className="text-xs text-om-muted mt-1">{__('Type: :type', { type: ws.workstation_type })}</p>
+                                    {(ws.primary_capability || ws.workstation_type) && (
+                                        <p className="text-xs text-om-muted mt-1">{__('Type: :type', { type: ws.primary_capability || ws.workstation_type })}</p>
                                     )}
                                 </div>
                             </div>
 
-                            <div className="mb-4 p-3 bg-om-panel rounded-om-sm grid grid-cols-2 gap-3">
+                            <div className={`mb-4 p-3 bg-om-panel rounded-om-sm grid gap-3 ${canAdministerProduction ? 'grid-cols-2' : 'grid-cols-1'}`}>
                                 <div className="text-center">
                                     <p className="font-mono text-[22px] text-om-ink">{ws.template_steps_count}</p>
                                     <p className="flex items-center justify-center gap-1.5 text-xs text-om-muted"><Icon name="workflow" size={13} />{__('Template Steps')}</p>
                                 </div>
-                                <div className="text-center">
+                                {canAdministerProduction && <div className="text-center">
                                     <p className="font-mono text-[22px] text-om-ink">{ws.workers_count}</p>
                                     <p className="flex items-center justify-center gap-1.5 text-xs text-om-muted"><Icon name="users" size={13} />{__('Workers')}</p>
-                                </div>
+                                </div>}
                             </div>
 
                             <div className="flex gap-2 pt-4 border-t border-om-line2">
@@ -118,7 +118,7 @@ export default function WorkstationsIndex() {
                                         )}
                                     </IconButton>
                                 </Tooltip>
-                                {ws.template_steps_count === 0 ? (
+                                {canAdministerProduction && (ws.template_steps_count === 0 ? (
                                     <Tooltip label={__('Delete')}>
                                         <IconButton
                                             onClick={() => handleDelete(ws)}
@@ -134,7 +134,7 @@ export default function WorkstationsIndex() {
                                             <Icon name="lock-keyhole" size={16} />
                                         </span>
                                     </Tooltip>
-                                )}
+                                ))}
                             </div>
                         </div>
                     ))}

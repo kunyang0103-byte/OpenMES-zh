@@ -4,9 +4,21 @@ namespace App\Policies;
 
 use App\Models\Line;
 use App\Models\User;
+use App\Services\Execution\Execution;
+use App\Support\TabRegistry;
 
 class LinePolicy
 {
+    public function configureEngineering(User $user): bool
+    {
+        return Execution::can($user, Execution::ENGINEER);
+    }
+
+    public function administerProduction(User $user): bool
+    {
+        return $user->can(TabRegistry::permission('production'));
+    }
+
     public function viewAny(User $user): bool
     {
         return true; // role-filtered in controller

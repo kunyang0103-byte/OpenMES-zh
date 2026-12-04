@@ -5,7 +5,7 @@ import ResourceForm from '../../../components/ResourceForm';
 import { lineFields, lineInitial } from './fields';
 
 export default function LineCreate() {
-    const { warehouses = [], hooks = {} } = usePage().props;
+    const { warehouses = [], hooks = {}, canAdministerProduction = true } = usePage().props;
     return (
         <div className="max-w-7xl mx-auto">
             <Head title={__("New Production Line")} />
@@ -13,8 +13,8 @@ export default function LineCreate() {
             <ResourceForm
                 action="/admin/lines"
                 method="post"
-                fields={lineFields(warehouses, hooks)}
-                initial={lineInitial(null, hooks)}
+                fields={lineFields(warehouses, hooks, canAdministerProduction)}
+                initial={lineInitial(null, hooks, { canAdministerProduction })}
                 submitLabel="Create"
                 cancelHref="/admin/lines"
             />
