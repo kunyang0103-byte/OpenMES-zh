@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Head, Link, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage, useRemember } from '@inertiajs/react';
 import { Badge, Button, Dropdown, Icon, Modal, ProgressBar, StatusPill, Tabs, TextField, useToast } from '@openmes/ui';
 import AppDataTable from '../../components/AppDataTable';
 import AppLayout from '../../layouts/AppLayout';
@@ -95,13 +95,17 @@ export default function Station() {
     const weightRef = useRef(null);
     const cancelWeighing = () => { setWeighing(null); setWeight(''); focusScan(); };
 
-    // Labels arrive faster than they are printed: the unit's, then the carton it
-    // just filled, then the pallet that carton filled. Each waits its turn
-    // behind the one on screen, so none is lost.
-    const [labels, setLabels] = useState([]);
-    const showLabel = useCallback((label) => setLabels((queue) => [...queue, label]), []);
-    const closeLabel = useCallback(() => setLabels((queue) => queue.slice(1)), []);
-    const label = labels[0] ?? null;
+    const [labels, setLabels] = useRemember([], `packaging:labels:${auth?.user?.id}`);
+    const [label, setLabel] = useState(null);
+    const queueLabel = useCallback((next, preview = false) => {
+        if (!next.pdf) return;
+        setLabels((queue) => queue.some((entry) => entry.pdf === next.pdf) ? queue : [...queue, next]);
+        if (preview) setLabel(next);
+    }, [setLabels]);
+    const closeLabel = useCallback(() => {
+        setLabel(null);
+        setTimeout(() => (weightRef.current ?? scanRef.current)?.focus(), 0);
+    }, []);
 
     const [packingSteps, setPackingSteps] = useState(initialPackingSteps); // the routing's packing steps this station works on
     const [scanTarget, setScanTarget] = useState('auto'); // 'auto' | 'carton:<id>' | 'pallet:<id>' | 'none'
@@ -262,19 +266,19 @@ export default function Station() {
     }, [cartonCall, loadCartons, toast]);
     // The bench's box by default; a scan that filled a box names that one (it may
     // be a box the server just opened for the unit's order).
-    const closeCarton = useCallback(async (target) => {
+    const closeCarton = useCallback(async (target, preview = false) => {
         const box = target?.carton_no ? target : activeCarton;
         if (!box) return;
         const data = await cartonCall(`/packaging/cartons/${box.id}/close`);
         if (data?.carton) {
             toast({ severity: 'success', title: data.message });
             if (packingUnit) refreshPackingUnit();
-            else showLabel({ pdf: data.label_pdf, zpl: null, title: __('Carton label'), subtitle: data.carton.carton_no });
+            else queueLabel({ pdf: data.label_pdf, zpl: null, title: __('Carton label'), subtitle: data.carton.carton_no }, preview);
             setActiveCarton((current) => (current?.id === box.id ? null : current));
             loadCartons();
             onPalletClosedRef.current?.(data.pallet_closed);
         }
-    }, [activeCarton, cartonCall, loadCartons, showLabel, toast, packingUnit, refreshPackingUnit]);
+    }, [activeCarton, cartonCall, loadCartons, queueLabel, toast, packingUnit, refreshPackingUnit]);
     const putCartonOnPallet = useCallback(async () => {
         const active = activePalletRef.current;
         if (!activeCarton || !active) return;
@@ -403,15 +407,15 @@ export default function Station() {
             setActivePallet(list.find((p) => p.active_by_id === auth?.user?.id) ?? null);
         } catch {}
     }, [auth?.user?.id]);
-    // A pallet that closed itself because it is full: the bench drops it, its label queues behind the current one.
+    // A full pallet closes automatically. Its label stays available at the bench.
     const onPalletClosed = useCallback((closed) => {
         if (!closed) return;
         setActivePallet(null);
         setPalletWoId('');
         fetchOpenPallets();
         toast({ severity: 'success', title: closed.message });
-        showLabel({ pdf: closed.label_pdf, zpl: closed.label_zpl, title: __('Pallet label'), subtitle: closed.pallet_no });
-    }, [fetchOpenPallets, setPalletWoId, showLabel, toast]);
+        queueLabel({ pdf: closed.label_pdf, zpl: closed.label_zpl, title: __('Pallet label'), subtitle: closed.pallet_no });
+    }, [fetchOpenPallets, setPalletWoId, queueLabel, toast]);
     onPalletClosedRef.current = onPalletClosed;
 
     const poll = useCallback(async () => {
@@ -478,7 +482,7 @@ export default function Station() {
     }, [scanTarget, cartons, openPallets]);
 
     // Scan the process serial (or the serial number): the unit goes where the
-    // bench says, and its label shows for printing.
+    // bench says, and its label joins the print queue.
     const submitPsnLabel = useCallback(async (e) => {
         e?.preventDefault();
         const term = (weighing?.psn ?? psn).trim();
@@ -529,13 +533,12 @@ export default function Station() {
                         formatTime(new Date()),
                     ].filter(Boolean).join(' · '));
                 }
-                // A unit labelled upstream only needs the confirmation; the print
-                // dialog shows when the label is still missing or the step prints one.
+                // A unit labelled upstream only needs the packing confirmation.
                 if (packingUnit) {
                     setPackingLabel(data.label_pdf);
                     refreshPackingUnit();
                 } else {
-                    if (data.label_needed !== false) showLabel({ pdf: data.label_pdf, zpl: data.label_zpl, title: __('Unit label'), subtitle: unit.serial_no });
+                    if (data.label_needed !== false) queueLabel({ pdf: data.label_pdf, zpl: data.label_zpl, title: __('Unit label'), subtitle: unit.serial_no ?? term });
                     onPalletClosed(data.pallet_closed);
                 }
                 setPsn('');
@@ -543,8 +546,7 @@ export default function Station() {
                 loadCartons(); // picks up a carton the scan just opened for this bench
                 fetchOpenPallets();
                 loadPackingSteps();
-                // A box that just reached its configured size closes itself and prints
-                // its list; the server says so, whichever box the unit went into.
+                // A box that just reached its configured size closes and queues its label.
                 if (data.carton_full && unit.carton) {
                     const full = unit.carton;
                     setTimeout(() => closeCarton(full), 400);
@@ -569,7 +571,7 @@ export default function Station() {
         } finally {
             setPsnBusy(false);
         }
-    }, [psn, psnBusy, weighing, weight, activeCarton, activePallet, scanTarget, cartons, openPallets, packingSteps, loadCartonUnits, loadCartons, fetchOpenPallets, loadPackingSteps, closeCarton, onPalletClosed, showLabel, openPicks, report, handleScan, scannerMode, packingUnit, packingContext?.state, refreshPackingUnit]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [psn, psnBusy, weighing, weight, activeCarton, activePallet, scanTarget, cartons, openPallets, packingSteps, loadCartonUnits, loadCartons, fetchOpenPallets, loadPackingSteps, closeCarton, onPalletClosed, queueLabel, openPicks, report, handleScan, scannerMode, packingUnit, packingContext?.state, refreshPackingUnit]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const createPallet = useCallback(async () => {
         if (!canCreatePallet) return;
@@ -837,6 +839,30 @@ export default function Station() {
                         </form>}
                         {packingUnit && packingContext.state !== 'unassigned' && <ResultSlot result={result} />}
 
+                        {labels.length > 0 && <section aria-labelledby="packaging-print-queue" className="border-t border-om-line2 pt-3">
+                            <h2 id="packaging-print-queue" className="text-sm font-semibold" aria-live="polite">
+                                {__('Labels to print (:count)', { count: labels.length })}
+                            </h2>
+                            <ul className="mt-1 max-h-36 overflow-y-auto divide-y divide-om-line">
+                                {labels.map((entry) => (
+                                    <li key={entry.pdf} className="flex items-center justify-between gap-2 py-1.5">
+                                        <button type="button" className="text-left text-sm text-om-accent hover:underline"
+                                            onClick={() => setLabel(entry)}>
+                                            {entry.title} · {entry.subtitle}
+                                        </button>
+                                        <button type="button" className="shrink-0 text-xs text-om-muted hover:underline"
+                                            aria-label={__('Remove :label from print queue', { label: entry.subtitle })}
+                                            onClick={() => {
+                                                setLabels((queue) => queue.filter((item) => item.pdf !== entry.pdf));
+                                                (weightRef.current ?? scanRef.current)?.focus();
+                                            }}>
+                                            {__('Mark handled')}
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>}
+
                         {!packingUnit && <>
                         {/* My carton */}
                         <section aria-labelledby="my-carton" className="flex flex-col gap-2.5 border-t border-om-line2 pt-4">
@@ -887,14 +913,14 @@ export default function Station() {
                                                 {__('Put on pallet :pallet', { pallet: activePallet.pallet_no })}
                                             </Button>
                                         )}
-                                        <Button variant="outline" size="sm" leftIcon={<Icon name="printer" size={13} />} onClick={() => showLabel({ pdf: activeCarton.label_pdf, zpl: null, title: __('Carton label'), subtitle: activeCarton.carton_no })}>
+                                        <Button variant="outline" size="sm" leftIcon={<Icon name="printer" size={13} />} onClick={() => setLabel({ pdf: activeCarton.label_pdf, zpl: null, title: __('Carton label'), subtitle: activeCarton.carton_no })}>
                                             {__('Units list')}
                                         </Button>
                                         <Button variant="ghost" size="sm" className="border-transparent text-om-muted" disabled={cartonBusy} onClick={putCartonDown} title={__('Leave the carton open for another station')}>
                                             {__('Put down')}
                                         </Button>
                                         <span className="flex-1" />
-                                        <Button variant="primary" size="sm" leftIcon={<Icon name="package-check" size={13} />} loading={cartonBusy} disabled={cartonBusy || cartonUnits.length === 0} onClick={() => closeCarton()}>
+                                        <Button variant="primary" size="sm" leftIcon={<Icon name="package-check" size={13} />} loading={cartonBusy} disabled={cartonBusy || cartonUnits.length === 0} onClick={() => closeCarton(undefined, true)}>
                                             {__('Close carton & print')}
                                         </Button>
                                     </div>
@@ -1135,7 +1161,7 @@ export default function Station() {
                 open={label != null}
                 onClose={closeLabel}
                 title={label?.title ?? __('Unit label')}
-                subtitle={[label?.subtitle, labels.length > 1 ? __('+:count waiting', { count: labels.length - 1 }) : null].filter(Boolean).join(' · ')}
+                subtitle={label?.subtitle}
                 pdfUrl={label?.pdf ?? null}
                 zplUrl={label?.zpl ?? null}
             />
