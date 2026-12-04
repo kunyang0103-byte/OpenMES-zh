@@ -7,7 +7,7 @@ import Tooltip from '../../../components/Tooltip';
 import { __ } from '../../../lib/i18n';
 
 export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
-    const { productType, templates = [] } = usePage().props;
+    const { productType, templates = [], canManageTemplate = true, canCreateTemplate = canManageTemplate } = usePage().props;
 
     const [creating, setCreating] = useState(initiallyCreating);
     const [toDelete, setToDelete] = useState(null);
@@ -53,7 +53,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                             </h1>
                             <p className="text-sm text-om-muted mt-1">{productType.name}</p>
                         </div>
-                        <Button
+                        {canCreateTemplate && <Button
                             variant="accent"
                             onClick={() =>
                                 setCreating(true)
@@ -63,7 +63,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
                             </svg>
                             {__('Create Template')}
-                        </Button>
+                        </Button>}
                     </div>
                 </div>
 
@@ -92,7 +92,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
                                                 </svg>
-                                                {__(':count steps', { count: template.steps_count })}
+                                                {template.steps_count == null ? __('Select a product revision') : __(':count steps', { count: template.steps_count })}
                                             </span>
                                             <span>{__('Created:')} {template.created_at}</span>
                                         </div>
@@ -103,7 +103,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                             variant="secondary"
                                             onClick={() =>
                                                 router.visit(
-                                                    `/admin/product-types/${productType.id}/process-templates/${template.id}`,
+                                                    template.show_url ?? `/admin/product-types/${productType.id}/process-templates/${template.id}`,
                                                 )
                                             }
                                         >
@@ -114,6 +114,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                             {__('View Steps')}
                                         </Button>
 
+                                        {canManageTemplate && <>
                                         <Tooltip label={__('Edit')}>
                                             <IconButton
                                                 onClick={() =>
@@ -167,6 +168,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                                 </span>
                                             </Tooltip>
                                         )}
+                                        </>}
                                     </div>
                                 </div>
                             </div>
@@ -181,7 +183,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                         <p className="text-sm text-om-muted mt-1 mb-4">
                             {__('Create a template to define how this product is manufactured.')}
                         </p>
-                        <Button
+                        {canCreateTemplate && <Button
                             variant="accent"
                             onClick={() =>
                                 setCreating(true)
@@ -191,13 +193,13 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
                             </svg>
                             {__('Create Template')}
-                        </Button>
+                        </Button>}
                     </div>
                 )}
             </div>
 
-            <CreateTemplateDrawer productType={productType} open={creating} onClose={() => setCreating(false)} />
-            <ConfirmDialog
+            {canCreateTemplate && <CreateTemplateDrawer productType={productType} open={creating} onClose={() => setCreating(false)} />}
+            {canManageTemplate && <ConfirmDialog
                 open={toDelete !== null}
                 onClose={() => setToDelete(null)}
                 onConfirm={confirmDestroy}
@@ -205,7 +207,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                 confirmLabel={__('Delete')}
                 cancelLabel={__('Cancel')}
                 destructive
-            />
+            />}
         </>
     );
 }

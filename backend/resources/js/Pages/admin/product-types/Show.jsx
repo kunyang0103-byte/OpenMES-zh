@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import CreateTemplateDrawer from '../process-templates/CreateDrawer';
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { Button, Icon } from '@openmes/ui';
 import AppDataTable from '../../../components/AppDataTable';
 import ResourceFormDrawer, { useResourceDrawer } from '../../../components/ResourceFormDrawer';
@@ -13,6 +13,7 @@ import CustomFieldsDisplay from '../../../components/CustomFieldsDisplay';
 import EngineeringDocuments from '../../../components/EngineeringDocuments.jsx';
 import { __ } from '../../../lib/i18n';
 import PageTrail from '../../../components/PageTrail';
+import { lifecycleLabel } from '../product-revisions/fields';
 
 const WO_STATUS_LABELS = {
     PENDING:     'Pending',
@@ -59,12 +60,17 @@ function ucWords(str) {
 const linkButton = 'inline-flex items-center justify-center gap-2 rounded-om-sm border border-om-line bg-om-card px-3 py-2 text-[12px] font-medium text-om-ink transition-colors hover:bg-om-chip';
 
 function SetupLink({ icon, href, children, detail, onClick }) {
-    return <Link href={href} onClick={onClick} className="group flex min-w-0 items-center gap-3 rounded-om-sm px-3 py-2.5 hover:bg-om-chip transition-colors">
+    const content = <>
         <Icon name={icon} size={16} className="shrink-0 text-om-muted" />
         <span className="min-w-0 flex-1 text-[13px]">{children}</span>
         {detail != null && <span className="shrink-0 font-mono text-[11px] text-om-muted">{detail}</span>}
-        <Icon name="chevron-right" size={14} className="shrink-0 text-om-faint" />
-    </Link>;
+    </>;
+    const className = 'flex min-w-0 items-center gap-3 rounded-om-sm px-3 py-2.5';
+    return href
+        ? <Link href={href} onClick={onClick} className={className + ' transition-colors hover:bg-om-chip'}>
+            {content}<Icon name="chevron-right" size={14} className="shrink-0 text-om-faint" />
+        </Link>
+        : <span className={className + ' text-om-muted'}>{content}</span>;
 }
 
 export default function ProductTypeShow({
@@ -74,16 +80,51 @@ export default function ProductTypeShow({
     serials = { total: 0, status_counts: {}, recent: [] },
     customFields = [],
     setup = {},
+    routing = [],
+    canManageProducts,
+    canCreateTemplate,
+    canDesignRoutes = false,
+    canViewEngineeringDocuments = true,
 }) {
+    const { props: { auth }, url } = usePage();
+    const admin = canManageProducts ?? auth?.user?.roles?.includes('Admin');
+    const canCreate = canCreateTemplate ?? admin;
+    const tabs = auth?.user?.accessibleTabs ?? [];
+    const canAccess = (tab) => admin || tabs.includes(tab);
     const drawer = useResourceDrawer();
     const [creatingTemplate, setCreatingTemplate] = useState(false);
     const openTemplate = e => { e.preventDefault(); setCreatingTemplate(true); };
-    const templateCount = productType.process_templates?.length ?? 0;
+    const [selection, select] = useState(() => {
+        const revision = new URLSearchParams(url.split('?')[1]).get('revision');
+        return revision ? 'revision-' + revision : '';
+    });
+    const templates = productType.process_templates ?? [];
+    const templatesUrl = `/admin/product-types/${productType.id}/process-templates`;
+    const templateCount = templates.length;
     const workOrderCount = productType.work_order_count ?? recentWorkOrders.length;
     const totalWorkOrders = productType.total_work_order_count ?? workOrderCount;
     const serialStatusCounts = serials.status_counts ?? {};
-    const template = productType.process_templates?.find(t => t.is_active);
-    const templateUrl = template ? `/admin/product-types/${productType.id}/process-templates/${template.id}` : `/admin/product-types/${productType.id}/process-templates/create`;
+    const effective = routing.filter((row) => row.is_effective ?? row.status === 'released')
+        .filter((row) => templates.some((template) => template.id === row.process_template_id));
+    const legacy = routing.length === 0 ? templates.filter((template) => template.is_active) : [];
+    const choices = effective.length > 0
+        ? effective.map((row) => {
+            const template = templates.find(({ id }) => id === row.process_template_id);
+            return { row, template, value: 'revision-' + row.id, label: `${row.revision_code} · ${template.name} v${template.version}` };
+        })
+        : legacy.map((template) => ({ template, value: 'template-' + template.id, label: `${template.name} v${template.version}` }));
+    const selected = choices.find(({ value }) => value === selection) ?? (choices.length === 1 ? choices[0] : null);
+    const selectedTemplate = selected?.template;
+    const selectedRoute = selected?.row;
+    const templateUrl = (template) => `${templatesUrl}/${template.id}`;
+    const phaseUrl = selectedRoute?.show_url ?? (selectedTemplate && templateUrl(selectedTemplate));
+    const createUrl = !templateCount && canCreate ? templatesUrl + '/create' : undefined;
+    const bomUrl = selectedRoute?.has_draft || selectedRoute?.latest_version
+        ? phaseUrl + (phaseUrl.includes('?') ? '&' : '?') + 'section=bom'
+        : selectedTemplate && canAccess('production') && templateUrl(selectedTemplate) + '/bom';
+    const steps = selectedRoute?.view_step_count ?? selectedRoute?.step_count ?? selectedTemplate?.steps_count ?? selectedTemplate?.steps?.length;
+    const assigned = selectedRoute?.view_assigned_station_count ?? selectedRoute?.assigned_station_count
+        ?? selectedTemplate?.assigned_station_count ?? selectedTemplate?.steps?.filter((step) => step.workstation_id).length;
 
     const handleToggleActive = () => {
         router.post(`/admin/product-types/${productType.id}/toggle-active`, {}, { preserveScroll: true });
@@ -114,8 +155,10 @@ export default function ProductTypeShow({
                     </div>
                     <div className="flex flex-wrap items-start gap-2">
                         <Link href="/admin/product-types" className={linkButton}><Icon name="arrow-left" size={14} />{__('Back')}</Link>
-                        <Button size="sm" variant="outline" onClick={() => drawer.edit(productType)} leftIcon={<Icon name="pencil" size={14} />}>{__('Edit Product Type')}</Button>
-                        <Button size="sm" variant="outline" onClick={handleToggleActive} leftIcon={<Icon name={productType.is_active ? 'circle-slash' : 'circle-check'} size={14} />}>{__(productType.is_active ? 'Deactivate' : 'Activate')}</Button>
+                        {admin && <>
+                            <Button size="sm" variant="outline" onClick={() => drawer.edit(productType)} leftIcon={<Icon name="pencil" size={14} />}>{__('Edit Product Type')}</Button>
+                            <Button size="sm" variant="outline" onClick={handleToggleActive} leftIcon={<Icon name={productType.is_active ? 'circle-slash' : 'circle-check'} size={14} />}>{__(productType.is_active ? 'Deactivate' : 'Activate')}</Button>
+                        </>}
                     </div>
                 </header>
 
@@ -127,18 +170,29 @@ export default function ProductTypeShow({
                     </summary>
                     <div className="border-t border-om-line px-2 py-2 sm:px-3">
                         <p className="px-3 py-2 text-xs text-om-muted">{__('Follow these links to configure the product. A BOM is optional; assign stations only when using station routing.')}</p>
+                        {choices.length > 1 && <label className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
+                            <span>{__(effective.length ? 'Product Revision' : 'Process Template')}</span>
+                            <select value={selected?.value ?? ''} onChange={(event) => select(event.target.value)}
+                                className="max-w-full rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
+                                <option value="">{__('Select a revision or template')}</option>
+                                {choices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+                            </select>
+                        </label>}
+                        {!choices.length && templateCount > 0 && <p className="px-3 py-2 text-xs text-om-muted">
+                            {__('Choose a process template below to view its production steps.')}
+                        </p>}
                         <div className="grid grid-cols-1 lg:grid-cols-2">
-                            <SetupLink icon="clock" href="/settings/system?tab=general" detail={setup.timezone}>{__('Check plant timezone')}</SetupLink>
-                            <SetupLink icon="workflow" href={templateUrl} onClick={template ? undefined : openTemplate} detail={template?.steps?.length ?? 0}>{__('Define the process steps')}</SetupLink>
-                            <SetupLink icon="layers" href={template ? `${templateUrl}/bom` : templateUrl} onClick={template ? undefined : openTemplate} detail={template?.bom_count ?? 0}>{__('Configure the BOM')}</SetupLink>
-                            <SetupLink icon="package-plus" href="/admin/materials">{__('Receive the materials required by the BOM')}</SetupLink>
-                            <SetupLink icon="factory" href="/admin/lines">{__('Create the line and its workstations')}</SetupLink>
-                            <SetupLink icon="monitor" href={templateUrl} onClick={template ? undefined : openTemplate} detail={`${template?.steps?.filter(s => s.workstation_id).length ?? 0}/${template?.steps?.length ?? 0}`}>{__('Assign a workstation to each process step')}</SetupLink>
-                            <SetupLink icon="users" href="/admin/users">{__('Configure operator accounts and assignments')}</SetupLink>
-                            <SetupLink icon="clipboard-plus" href="/admin/work-orders">{__('Create a work order')}</SetupLink>
-                            <SetupLink icon="calendar-days" href="/admin/schedule">{__('Plan the production start')}</SetupLink>
+                            {admin && <SetupLink icon="clock" href="/settings/system?tab=general" detail={setup.timezone}>{__('Check plant timezone')}</SetupLink>}
+                            <SetupLink icon="workflow" href={phaseUrl ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={steps}>{__('Define the process steps')}</SetupLink>
+                            <SetupLink icon="layers" href={bomUrl ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={selectedRoute?.bom_count ?? (!selectedRoute?.latest_version && !selectedRoute?.has_draft ? selectedTemplate?.bom_count : undefined)}>{__('Configure the BOM')}</SetupLink>
+                            {canAccess('materials') && <SetupLink icon="package-plus" href="/admin/materials">{__('Receive the materials required by the BOM')}</SetupLink>}
+                            {(canDesignRoutes || canAccess('production')) && <SetupLink icon="factory" href="/admin/lines">{__('Create the line and its workstations')}</SetupLink>}
+                            <SetupLink icon="monitor" href={phaseUrl ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={steps == null || assigned == null ? undefined : `${assigned}/${steps}`}>{__('Assign a workstation to each process step')}</SetupLink>
+                            {canAccess('admin') && <SetupLink icon="users" href="/admin/users">{__('Configure operator accounts and assignments')}</SetupLink>}
+                            {canAccess('orders') && <SetupLink icon="clipboard-plus" href="/admin/work-orders">{__('Create a work order')}</SetupLink>}
+                            {canAccess('schedule') && <SetupLink icon="calendar-days" href="/admin/schedule">{__('Plan the production start')}</SetupLink>}
                         </div>
-                        {setup.lines?.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-om-line px-3 pt-3 pb-2 text-xs text-om-muted">
+                        {(canDesignRoutes || canAccess('production')) && setup.lines?.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-om-line px-3 pt-3 pb-2 text-xs text-om-muted">
                             {__('Lines')}:
                             {setup.lines.map(line => <Link key={line.id} className={linkButton} href={`/admin/lines/${line.id}`}><Icon name="factory" size={13} />{line.name}</Link>)}
                         </div>}
@@ -160,42 +214,55 @@ export default function ProductTypeShow({
                                 >
                                     {__("View All")}
                                 </Link>
-                                <Link
-                                    href={`/admin/product-types/${productType.id}/process-templates/create`} onClick={openTemplate}
+                                {canCreate && <Link
+                                    href={templatesUrl + '/create'} onClick={openTemplate}
                                     className="inline-flex items-center gap-2 rounded-om-sm bg-om-ink px-3 py-2 text-[12px] font-semibold text-om-on-ink hover:bg-om-ink-hover"
                                 >
                                     <Icon name="plus" size={16} className="shrink-0" />
                                     {__("Create")}
-                                </Link>
+                                </Link>}
                             </div>
                         </div>
 
-                        {productType.process_templates && productType.process_templates.length > 0 ? (
+                        {templates.length > 0 ? (
                             <div className="space-y-2">
-                                {productType.process_templates.map((template) => (
-                                    <Link
-                                        key={template.id}
-                                        href={`/admin/product-types/${productType.id}/process-templates/${template.id}`}
-                                        className="block p-3 bg-om-panel rounded-om-sm hover:bg-om-chip transition-colors"
-                                    >
-                                        <div className="flex items-start justify-between">
-                                            <div className="flex-1">
-                                                <div className="flex items-center gap-2 mb-1">
-                                                    <p className="font-medium text-om-ink">{template.name}</p>
-                                                    {template.is_active ? (
-                                                        <span className="px-2 py-1 bg-om-running-bg text-om-running rounded-full text-xs font-medium">{__("Active")}</span>
-                                                    ) : (
-                                                        <span className="px-2 py-1 bg-om-chip text-om-muted rounded-full text-xs font-medium">{__("Inactive")}</span>
-                                                    )}
+                                {templates.map((template) => {
+                                    const revisions = routing.filter((row) => row.process_template_id === template.id);
+                                    const contextual = selectedRoute?.process_template_id === template.id ? selectedRoute : null;
+                                    const route = contextual ?? (revisions.length === 1 ? revisions[0] : null);
+                                    const url = route?.show_url ?? template.show_url ?? templateUrl(template);
+                                    const count = route?.view_step_count ?? route?.step_count
+                                        ?? (revisions.length === 0 ? template.steps_count ?? template.steps?.length : null);
+                                    return (
+                                        <div key={template.id} className="rounded-om-sm bg-om-panel">
+                                            <Link href={url} className="flex items-start justify-between gap-2 rounded-om-sm p-3 hover:bg-om-chip">
+                                                <div className="min-w-0">
+                                                    <div className="mb-1 flex flex-wrap items-center gap-2">
+                                                        <p className="font-medium text-om-ink">{template.name}</p>
+                                                        <span className={`rounded-full px-2 py-1 text-xs font-medium ${template.is_active ? 'bg-om-running-bg text-om-running' : 'bg-om-chip text-om-muted'}`}>
+                                                            {__(template.is_active ? 'Active' : 'Inactive')}
+                                                        </span>
+                                                    </div>
+                                                    <p className="text-xs text-om-muted">
+                                                        {__('Version')} {template.version}
+                                                        {route && <> &bull; {route.revision_code}</>}
+                                                        {count != null && <> &bull; {__(':count steps', { count })}</>}
+                                                        {route?.has_draft && <> &bull; {__('Draft')}</>}
+                                                        {route?.latest_version > 0 && <> &bull; {__('Published')} V{route.latest_version}</>}
+                                                    </p>
                                                 </div>
-                                                <p className="text-xs text-om-muted">
-                                                    {__("Version")} {template.version} &bull; {__(":count steps", { count: template.steps?.length ?? 0 })}
-                                                </p>
-                                            </div>
-                                            <Icon name="chevron-right" size={16} className="shrink-0 text-om-faint" />
+                                                <Icon name="chevron-right" size={16} className="shrink-0 text-om-faint" />
+                                            </Link>
+                                            {revisions.length > 1 && <ul className="flex flex-wrap gap-2 px-3 pb-3 text-xs">
+                                                {revisions.map((revision) => <li key={revision.id}>
+                                                    <Link className="text-om-accent hover:underline" href={revision.show_url}>
+                                                        {revision.revision_code} · {lifecycleLabel(revision.status)} · {__(':count steps', { count: revision.view_step_count ?? revision.step_count })}
+                                                    </Link>
+                                                </li>)}
+                                            </ul>}
                                         </div>
-                                    </Link>
-                                ))}
+                                    );
+                                })}
                             </div>
                         ) : (
                             <div className="text-center py-8 bg-om-panel rounded-om-sm">
@@ -341,16 +408,16 @@ export default function ProductTypeShow({
                     </div>
                 </div>
 
-                <EngineeringDocuments entityType="product_type" entityId={productType.id} />
-                <CreateTemplateDrawer productType={productType} open={creatingTemplate} onClose={() => setCreatingTemplate(false)} />
-                <ResourceFormDrawer
+                {canViewEngineeringDocuments && <EngineeringDocuments entityType="product_type" entityId={productType.id} />}
+                {canCreate && <CreateTemplateDrawer productType={productType} open={creatingTemplate} onClose={() => setCreatingTemplate(false)} />}
+                {admin && <ResourceFormDrawer
                     {...drawer.props}
                     action="/admin/product-types"
                     fields={PRODUCT_TYPE_FIELDS}
                     initial={productTypeInitial}
                     customFields={customFields}
                     title={{ edit: __('Edit Product Type') }}
-                />
+                />}
             </div>
         </>
     );

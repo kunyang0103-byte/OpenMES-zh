@@ -12,6 +12,8 @@ import RoutingGraph from '../../../components/flow/RoutingGraph';
 import { __ } from '../../../lib/i18n';
 import Tooltip from '../../../components/Tooltip';
 import useConfirm from '../../../components/useConfirm';
+import RouteVersionEditor from '../../operator/routing/RouteVersionEditor';
+import { lifecycleLabel } from '../product-revisions/fields';
 
 /* ------------------------------------------------------------------ */
 /* Small SVG helper                                                      */
@@ -665,7 +667,7 @@ function EditStepForm({ step, productType, processTemplate, processSegments, wor
 /* ------------------------------------------------------------------ */
 /* Per-step photo (one image per step) — upload / replace / delete       */
 /* ------------------------------------------------------------------ */
-function StepPhoto({ step, photo, baseUrl }) {
+function StepPhoto({ step, photo, baseUrl, editable }) {
     const form = useForm({ photo: null, template_step_id: step.id });
     const inputRef = useRef(null);
     const [zoom, setZoom] = useState(false);
@@ -711,16 +713,16 @@ function StepPhoto({ step, photo, baseUrl }) {
                             />
                         </button>
                     </Tooltip>
-                    <div className="flex flex-col gap-1">
+                    {editable && <div className="flex flex-col gap-1">
                         <button type="button" onClick={pick} disabled={form.processing} className="text-xs text-om-accent hover:underline text-left">
                             {form.processing ? __('Uploading…') : __('Replace photo')}
                         </button>
                         <button type="button" onClick={remove} className="text-xs text-om-blocked hover:underline text-left">
                             {__('Remove')}
                         </button>
-                    </div>
+                    </div>}
                 </>
-            ) : (
+            ) : editable && (
                 <button
                     type="button"
                     onClick={pick}
@@ -753,7 +755,7 @@ const MEDIA_ACCEPT = {
     video: 'video/mp4,video/webm',
 };
 
-function StepInstructionsEditor({ step, productType, processTemplate }) {
+function StepInstructionsEditor({ step, productType, processTemplate, editable }) {
     const mediaBase = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}/media`;
     const checklistBase = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}/checklist-items`;
     const media = (processTemplate.media ?? []).filter((m) => m.template_step_id === step.id);
@@ -830,12 +832,12 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                                     {!['image', 'pdf', 'video'].includes(m.media_type) && __(m.media_type ? m.media_type.charAt(0).toUpperCase() + m.media_type.slice(1) : '')}
                                 </span>
                                 <a href={m.url} target="_blank" rel="noopener noreferrer" className="text-om-accent hover:underline truncate max-w-[260px]">{m.title || m.original_name}</a>
-                                <button type="button" onClick={() => router.delete(`${mediaBase}/${m.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>
+                                {editable && <button type="button" onClick={() => router.delete(`${mediaBase}/${m.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>}
                             </li>
                         ))}
                     </ul>
                 )}
-                <div className="flex flex-wrap items-center gap-2">
+                {editable && <div className="flex flex-wrap items-center gap-2">
                     <Dropdown
                         size="sm"
                         className="min-w-[110px]"
@@ -860,7 +862,7 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                         {mediaForm.processing ? __('Uploading…') : __('Upload file')}
                     </Button>
                     <input ref={fileRef} type="file" accept={MEDIA_ACCEPT[mediaForm.data.media_type]} className="hidden" onChange={onFile} />
-                </div>
+                </div>}
                 {mediaForm.errors.file && <p className="text-xs text-om-blocked mt-1">{mediaForm.errors.file}</p>}
             </div>
 
@@ -873,12 +875,12 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                             <li key={c.id} className="flex items-center gap-2 text-sm">
                                 <span className="text-om-ink">{c.label}</span>
                                 {c.is_required && <span className="text-[10px] uppercase text-om-downtime">{__('required')}</span>}
-                                <button type="button" onClick={() => router.delete(`${checklistBase}/${c.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>
+                                {editable && <button type="button" onClick={() => router.delete(`${checklistBase}/${c.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>}
                             </li>
                         ))}
                     </ul>
                 )}
-                <form onSubmit={addItem} className="flex flex-wrap items-center gap-2">
+                {editable && <form onSubmit={addItem} className="flex flex-wrap items-center gap-2">
                     <div className="flex-1 min-w-[180px]">
                         <TextField
                             value={itemForm.data.label}
@@ -894,7 +896,7 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                         label={__('Required')}
                     />
                     <Button type="submit" variant="secondary" size="sm" loading={itemForm.processing}>{__('Add')}</Button>
-                </form>
+                </form>}
             </div>
 
             {/* Typed operator outputs */}
@@ -908,12 +910,12 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                                 <span className="font-mono text-[10px] text-om-muted">{o.key}</span>
                                 <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-om-chip text-om-muted">{o.value_type}</span>
                                 {o.is_required && <span className="text-[10px] uppercase text-om-downtime">{__('required')}</span>}
-                                <button type="button" onClick={() => router.delete(`${outputsBase}/${o.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>
+                                {editable && <button type="button" onClick={() => router.delete(`${outputsBase}/${o.id}`, { preserveScroll: true })} className="text-xs text-om-blocked hover:underline ml-auto">{__('Remove')}</button>}
                             </li>
                         ))}
                     </ul>
                 )}
-                <form onSubmit={addOutput} className="flex flex-wrap items-center gap-2">
+                {editable && <form onSubmit={addOutput} className="flex flex-wrap items-center gap-2">
                     <div className="w-[160px]">
                         <TextField mono value={outputForm.data.key} onChange={(v) => outputForm.setData('key', v)} placeholder={__('key (e.g. output_qcpic)')} aria-label={__('key (e.g. output_qcpic)')} />
                     </div>
@@ -952,7 +954,7 @@ function StepInstructionsEditor({ step, productType, processTemplate }) {
                         label={__('Required')}
                     />
                     <Button type="submit" variant="secondary" size="sm" loading={outputForm.processing}>{__('Add')}</Button>
-                </form>
+                </form>}
                 {outputForm.errors.options && <p className="text-xs text-om-blocked mt-1">{outputForm.errors.options}</p>}
                 {outputForm.errors.key && <p className="text-xs text-om-blocked mt-1">{outputForm.errors.key}</p>}
             </div>
@@ -966,7 +968,7 @@ function StepCard({
     step, photo, photosBaseUrl, isFirst, isLast, onEditStart,
     productType, processTemplate,
     onMoveUp, onMoveDown, onDelete,
-    dragHandleProps,
+    dragHandleProps, editable, canEditInstructions,
 }) {
     return (
         <div className="card" {...dragHandleProps}>
@@ -1064,7 +1066,7 @@ function StepCard({
                             </div>
 
                             {/* Actions */}
-                            <div className="flex gap-1 ml-4">
+                            {editable && <div className="flex gap-1 ml-4">
                                 <Tooltip label={__("Edit")}>
                                     <button
                                         type="button"
@@ -1112,7 +1114,7 @@ function StepCard({
                                         <Icon d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                                     </button>
                                 </Tooltip>
-                            </div>
+                            </div>}
                         </div>
 
                         {step.instruction && (
@@ -1121,9 +1123,9 @@ function StepCard({
                             </div>
                         )}
 
-                        <StepPhoto step={step} photo={photo} baseUrl={photosBaseUrl} />
+                        <StepPhoto step={step} photo={photo} baseUrl={photosBaseUrl} editable={canEditInstructions} />
 
-                        <StepInstructionsEditor step={step} productType={productType} processTemplate={processTemplate} />
+                        <StepInstructionsEditor step={step} productType={productType} processTemplate={processTemplate} editable={canEditInstructions} />
 
                     </div>
                 </div>
@@ -1146,9 +1148,32 @@ function RailStep({ id, index, disabled, children }) {
 
 /* ------------------------------------------------------------------ */
 export default function ProcessTemplatesShow() {
-    const { productType, processTemplate, workstations = [], processSegments = [], workstationTypes = [] } = usePage().props;
-
-    const steps = processTemplate.steps ?? [];
+    const { props, url } = usePage();
+    const {
+        auth, productType, processTemplate, workstations = [], processSegments = [], workstationTypes = [],
+        routeDesign, routeRevisions = [], selectedRevision: selectedRevisionId, unassignedRevisions = [],
+        canEditLegacySteps = true, canManageTemplate = true, canViewTemplateBom = canManageTemplate,
+        canViewEngineeringDocuments = true, errors = {},
+    } = props;
+    const templateUrl = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}`;
+    const productUrl = `/admin/product-types/${productType.id}`;
+    const canDashboard = auth?.user?.accessibleTabs?.includes('dashboard');
+    const [routeDirty, setRouteDirty] = useState(false);
+    const [associateId, setAssociateId] = useState('');
+    const [updatingRevision, setUpdatingRevision] = useState(false);
+    const selectedRevision = routeRevisions.find(({ id }) => id === (selectedRevisionId ?? routeDesign?.product?.id));
+    const toAssociate = unassignedRevisions.find(({ id }) => String(id) === associateId);
+    const updateRevision = (href) => router.post(href, {}, {
+        preserveScroll: true, onStart: () => setUpdatingRevision(true), onFinish: () => setUpdatingRevision(false),
+        onSuccess: () => setAssociateId(''),
+    });
+    const controlled = Boolean(routeDesign?.draft || routeDesign?.versions?.length);
+    const unresolved = routeRevisions.length > 1 && !selectedRevision;
+    const legacyEditable = canEditLegacySteps && !controlled && !unresolved;
+    const LegacySteps = controlled || unresolved ? 'details' : 'div';
+    const steps = processTemplate.legacy_steps ?? processTemplate.steps ?? [];
+    const routeSteps = routeDesign?.published?.steps ?? routeDesign?.draft?.design?.steps;
+    const initialTab = new URLSearchParams(url.split('?')[1]).get('section') === 'bom' ? 'bom' : 'step';
     const activeWoCount = processTemplate.active_work_order_count ?? 0;
     const allPhotos = processTemplate.photos ?? [];
     const photoByStep = {};
@@ -1278,9 +1303,10 @@ export default function ProcessTemplatesShow() {
                     <Breadcrumbs
                         linkAs={Link}
                         items={[
-                            { label: __('Dashboard'), href: '/admin/dashboard', icon: 'layout-dashboard' },
+                            ...(canDashboard ? [{ label: __('Dashboard'), href: '/admin/dashboard', icon: 'layout-dashboard' }] : []),
                             { label: __('Product Types'), href: '/admin/product-types', icon: 'box' },
-                            { label: productType.name, href: `/admin/product-types/${productType.id}/process-templates` },
+                            { label: productType.name, href: selectedRevision ? `${productUrl}?revision=${selectedRevision.id}` : productUrl },
+                            { label: __('Process Templates'), href: `${productUrl}/process-templates` },
                             { label: processTemplate.name },
                         ]}
                     />
@@ -1288,7 +1314,7 @@ export default function ProcessTemplatesShow() {
 
                 {/* In-use warning (template-edit-guard): editing steps here
                     mutates the template in place. */}
-                {activeWoCount > 0 && (
+                {legacyEditable && activeWoCount > 0 && (
                     <div className="mb-4 flex items-start gap-3 rounded-lg border border-om-downtime/40 bg-om-downtime-bg px-4 py-3">
                         <svg className="w-5 h-5 mt-0.5 shrink-0 text-om-downtime" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
@@ -1322,37 +1348,97 @@ export default function ProcessTemplatesShow() {
                         )}
                         <span className="px-2 py-0.5 border border-om-line2 text-om-muted rounded font-mono text-[10px]">v{processTemplate.version}</span>
                         <span className="font-mono text-[11px] text-om-muted">
-                            {productType.name} · {steps.length} {__("steps")}{totalMinutes > 0 ? ` · ~${totalMinutes} min` : ''}
+                            {productType.name}
+                            {selectedRevision && ` · ${selectedRevision.revision_code}`}
+                            {!unresolved && ` · ${routeSteps?.length ?? steps.length} ${__('steps')}`}
+                            {!routeSteps && totalMinutes > 0 && ` · ~${totalMinutes} min`}
                         </span>
                         <div className="flex-1" />
-                        <button
+                        {canManageTemplate && <button
                             type="button"
                             onClick={() => setEditingTemplate(true)}
                             className="text-[12.5px] font-medium text-om-ink border border-om-line2 rounded-om-sm px-3 py-2 hover:bg-om-chip"
                         >
                             {__("Edit")}
-                        </button>
-                        <a
-                            href={`/admin/product-types/${productType.id}/process-templates/${processTemplate.id}/bom${selectedStep ? `?step_id=${selectedStep.id}` : ''}`}
+                        </button>}
+                        {canViewTemplateBom && <Link
+                            href={`${templateUrl}/bom${!controlled && selectedStep ? `?step_id=${selectedStep.id}` : ''}`}
                             className="text-[12.5px] font-medium text-om-ink border border-om-line2 rounded-om-sm px-3 py-2 hover:bg-om-chip"
                         >
-                            {__("BOM")}
-                        </a>
-                        <button
+                            {__(controlled ? 'Template BOM' : 'BOM')}
+                        </Link>}
+                        {legacyEditable && <button
                             type="button"
                             onClick={() => setShowAddForm(true)}
                             className="text-[12.5px] font-semibold text-white bg-om-ink rounded-om-sm px-3.5 py-2 hover:opacity-90"
                         >
                             + {__("Add Step")}
-                        </button>
+                        </button>}
                     </div>
 
+                    {routeRevisions.length > 0 && <div className="flex flex-wrap items-center gap-3 border-b border-om-line2 px-5 py-3">
+                        <label className="flex flex-wrap items-center gap-2 text-sm">
+                            <span>{__('Product Revision')}</span>
+                            <select value={selectedRevision?.id ?? ''} onChange={(event) => {
+                                if (!event.target.value) return;
+                                if (routeDirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) return;
+                                setRouteDirty(false);
+                                router.visit(`${templateUrl}?revision=${event.target.value}`);
+                            }} className="rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
+                                <option value="" disabled>{__('Select a product revision')}</option>
+                                {routeRevisions.map((revision) => <option value={revision.id} key={revision.id}>
+                                    {revision.revision_code} · {lifecycleLabel(revision.status)}
+                                </option>)}
+                            </select>
+                        </label>
+                        {selectedRevision && canManageTemplate && <Link className="text-sm text-om-accent hover:underline"
+                            href={`/admin/product-revisions/${selectedRevision.id}`}>{__('Revision details')}</Link>}
+                        {selectedRevision?.release_url && <Button type="button" size="sm" disabled={updatingRevision}
+                            onClick={() => {
+                                if (window.confirm(__('Release product revision :revision?', { revision: selectedRevision.revision_code }))) {
+                                    updateRevision(selectedRevision.release_url);
+                                }
+                            }}>{__('Release Product Revision')}</Button>}
+                    </div>}
+
+                    {unassignedRevisions.length > 0 && <form className="flex flex-wrap items-end gap-3 border-b border-om-line2 px-5 py-3"
+                        onSubmit={(event) => {
+                            event.preventDefault();
+                            if (toAssociate?.associate_url) updateRevision(toAssociate.associate_url);
+                        }}>
+                        <label className="flex flex-wrap items-center gap-2 text-sm">
+                            <span>{__('Unassigned product revision')}</span>
+                            <select value={associateId} onChange={(event) => setAssociateId(event.target.value)}
+                                className="rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
+                                <option value="">{__('Select a draft product revision')}</option>
+                                {unassignedRevisions.map(({ id, revision_code }) => <option key={id} value={id}>{revision_code}</option>)}
+                            </select>
+                        </label>
+                        <Button type="submit" size="sm" variant="outline" disabled={!toAssociate || updatingRevision}>
+                            {__('Assign this process template')}
+                        </Button>
+                    </form>}
+
+                    {Object.values(errors).length > 0 && <ul role="alert" className="mx-5 my-3 rounded-om-sm bg-om-blocked-bg p-3 text-sm text-om-blocked">
+                            {[...new Set(Object.values(errors))].map((message) => <li key={message}>{message}</li>)}
+                    </ul>}
+                    {routeDesign && <div className="space-y-3 px-5 py-4">
+                        <RouteVersionEditor key={routeDesign.product.id} props={{ ...routeDesign, errors }} url={routeDesign.url} showUrl={routeDesign.showUrl}
+                            initialTab={initialTab} onDirty={setRouteDirty} />
+                    </div>}
+                    {unresolved && <p className="px-5 py-3 text-sm text-om-muted">{__('Select a product revision to view its process steps and routing.')}</p>}
+
+                    {((!controlled && !unresolved) || steps.length > 0) && (
+                    <LegacySteps>
+                        {(controlled || unresolved) && <summary className="cursor-pointer border-t border-om-line2 px-5 py-3 text-sm font-semibold">
+                            {__('Original template steps and work instructions')}
+                        </summary>}
                     {/* Rail + graph + detail */}
                     <div className="flex" style={{ minHeight: 560 }}>
                         {/* Left rail — compact reorderable step list */}
                         <div className="w-[296px] shrink-0 bg-om-panel border-r border-om-line2 p-3.5 overflow-y-auto" style={{ maxHeight: 720 }}>
                             <div className="flex items-baseline justify-between mx-1 mb-2.5">
-                                <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-om-faint">{__("Steps · drag to reorder")}</span>
+                                <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-om-faint">{__(legacyEditable ? 'Steps · drag to reorder' : 'Steps')}</span>
                                 {saveStatus && (
                                     <span className={`font-mono text-[9px] ${saveStatus === 'error' ? 'text-om-blocked' : 'text-om-faint'}`}>
                                         {saveStatus === 'saving' ? __('Saving…') : saveStatus === 'saved' ? __('Saved') : __('Error — reload page')}
@@ -1360,12 +1446,12 @@ export default function ProcessTemplatesShow() {
                                 )}
                             </div>
                             {orderedSteps.length > 0 ? (
-                                <DragDropProvider onDragEnd={persistOrder}>
+                                <DragDropProvider onDragEnd={legacyEditable ? persistOrder : undefined}>
                                     <div className="flex flex-col gap-[7px]">
                                         {orderedSteps.map((step, idx) => {
                                             const isSelected = selectedStep?.id === step.id;
                                             return (
-                                                <RailStep key={step.id} id={step.id} index={idx}>
+                                                <RailStep key={step.id} id={step.id} index={idx} disabled={!legacyEditable}>
                                                     {({ ref, handleRef, isDragging }) => (
                                                         <div
                                                             ref={ref}
@@ -1381,7 +1467,7 @@ export default function ProcessTemplatesShow() {
                                                                     : 'bg-om-card border-om-line2 hover:border-om-faintest'
                                                             }`}
                                                         >
-                                                            <span ref={handleRef} className="cursor-grab active:cursor-grabbing text-om-faintest hover:text-om-muted text-[11px] leading-none" title={__("Drag to reorder")}>⠿</span>
+                                                            {legacyEditable && <span ref={handleRef} className="cursor-grab active:cursor-grabbing text-om-faintest hover:text-om-muted text-[11px] leading-none" title={__("Drag to reorder")}>⠿</span>}
                                                             <span className={`w-[22px] h-[22px] rounded-full font-mono text-[10px] font-bold flex items-center justify-center shrink-0 ${
                                                                 isSelected ? 'bg-om-accent text-white' : 'bg-om-chip text-om-accent'
                                                             }`}
@@ -1405,29 +1491,30 @@ export default function ProcessTemplatesShow() {
                             ) : (
                                 <p className="text-xs text-om-faint px-1">{__("No production steps yet")}</p>
                             )}
-                            <button
+                            {legacyEditable && <button
                                 type="button"
                                 onClick={() => setShowAddForm(true)}
                                 className="mt-2 w-full text-center border border-dashed border-om-faintest rounded-om-sm py-2.5 text-xs text-om-muted hover:text-om-ink hover:border-om-muted"
                             >
                                 + {__("Add Step")}
-                            </button>
+                            </button>}
                         </div>
 
                         {/* Right: graph strip + selected-step detail */}
                         <div className="flex-1 min-w-0 flex flex-col">
-                            <div className="border-b border-om-line2">
+                            {!controlled && <div className="border-b border-om-line2">
                                 <RoutingGraph
                                     compact
                                     height={280}
                                     steps={steps}
                                     links={processTemplate.links}
-                                    baseUrl={`/admin/product-types/${productType.id}/process-templates/${processTemplate.id}`}
+                                    baseUrl={templateUrl}
+                                    readOnly={!legacyEditable}
                                     selectedId={selectedStep?.id ?? null}
                                     onSelectStep={setSelectedStepId}
                                     focusSelected
                                 />
-                            </div>
+                            </div>}
                             <div className="flex-1 bg-om-card p-4 overflow-y-auto [&_.drag-handle]:hidden" style={{ maxHeight: 560 }}>
                                 {selectedStep ? (
                                     /*
@@ -1451,25 +1538,30 @@ export default function ProcessTemplatesShow() {
                                         onMoveUp={handleMoveUp}
                                         onMoveDown={handleMoveDown}
                                         onDelete={handleDelete}
+                                        editable={legacyEditable}
+                                        canEditInstructions={legacyEditable && canManageTemplate}
                                     />
                                 ) : (
                                     <div className="h-full flex flex-col items-center justify-center text-center py-12">
                                         <p className="text-lg font-medium text-om-muted">{__("No production steps yet")}</p>
                                         <p className="text-sm text-om-muted mt-1 mb-4">{__("Add steps to define the manufacturing process for this product.")}</p>
-                                        <button type="button" onClick={() => setShowAddForm(true)} className="inline-block btn-touch btn-primary">
+                                        {legacyEditable && <button type="button" onClick={() => setShowAddForm(true)} className="inline-block btn-touch btn-primary">
                                             <Icon d="M12 4v16m8-8H4" className="w-5 h-5 inline-block mr-2" />
                                             {__("Add First Step")}
-                                        </button>
+                                        </button>}
                                     </div>
                                 )}
                             </div>
                         </div>
                     </div>
 
+                    </LegacySteps>
+                    )}
+
                     {/* Photos + documents band */}
                     <div className="grid gap-4 lg:grid-cols-[1.4fr_1fr] items-start bg-om-panel border-t border-om-line2 p-5">
-                        <PhotosSection productType={productType} processTemplate={processTemplate} />
-                        <EngineeringDocuments entityType="process_template" entityId={processTemplate.id} variant="band" />
+                        <PhotosSection productType={productType} processTemplate={processTemplate} editable={canManageTemplate} />
+                        {canViewEngineeringDocuments && <EngineeringDocuments entityType="process_template" entityId={processTemplate.id} variant="band" />}
                     </div>
                 </div>
 
@@ -1482,7 +1574,7 @@ export default function ProcessTemplatesShow() {
                 /edit page is untouched; this is a second door onto the same
                 controller action. */}
             <Modal
-                open={editingTemplate}
+                open={canManageTemplate && editingTemplate}
                 onClose={() => setEditingTemplate(false)}
                 title={__('Edit Process Template')}
                 subtitle={`${productType.name} — ${__('Version')} ${processTemplate.version}`}
@@ -1509,7 +1601,7 @@ export default function ProcessTemplatesShow() {
             </Modal>
 
             <Modal
-                open={showAddForm}
+                open={legacyEditable && showAddForm}
                 onClose={() => setShowAddForm(false)}
                 title={__('Add New Step')}
                 closeLabel={__('Close')}
@@ -1541,7 +1633,7 @@ export default function ProcessTemplatesShow() {
                 in state, so a save that re-renders the page feeds the form the
                 fresh row instead of the stale one it opened with. */}
             <Modal
-                open={editingStep != null}
+                open={legacyEditable && editingStep != null}
                 onClose={() => setEditingId(null)}
                 title={__('Edit Step')}
                 subtitle={editingStep?.name}
@@ -1580,7 +1672,7 @@ export default function ProcessTemplatesShow() {
  * the server re-encodes every image (strips EXIF and any embedded payloads)
  * and serves files through an authenticated endpoint — never a public URL.
  */
-function PhotosSection({ productType, processTemplate }) {
+function PhotosSection({ productType, processTemplate, editable }) {
     // Only general (non-step) photos here; per-step photos live on each StepCard.
     const photos = (processTemplate.photos ?? []).filter((p) => !p.template_step_id);
     const baseUrl = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}/photos`;
@@ -1614,9 +1706,9 @@ function PhotosSection({ productType, processTemplate }) {
             <div className="flex items-baseline gap-2 mb-2.5">
                 <h2 className="text-sm font-bold text-om-ink">{__("General Reference Photos")}</h2>
                 <span className="font-mono text-[10px] text-om-faint">{photos.length}/20</span>
-                <button type="button" onClick={() => fileInputRef.current?.click()} className="ml-auto text-[11.5px] font-semibold text-om-accent hover:underline">
+                {editable && <button type="button" onClick={() => fileInputRef.current?.click()} className="ml-auto text-[11.5px] font-semibold text-om-accent hover:underline">
                     + {__('Upload')}
-                </button>
+                </button>}
             </div>
 
             <input
@@ -1672,7 +1764,7 @@ function PhotosSection({ productType, processTemplate }) {
                             <div className="font-mono text-[8.5px] text-om-faintest">
                                 {photo.width}×{photo.height} · {photo.file_size}
                             </div>
-                            <Tooltip label={__("Delete photo")}>
+                            {editable && <Tooltip label={__("Delete photo")}>
                                 <button
                                     type="button"
                                     onClick={() => handleDelete(photo)}
@@ -1681,16 +1773,16 @@ function PhotosSection({ productType, processTemplate }) {
                                 >
                                     <Icon d="M6 18L18 6M6 6l12 12" className="w-4 h-4" />
                                 </button>
-                            </Tooltip>
+                            </Tooltip>}
                         </div>
                     ))}
-                    <button
+                    {editable && <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
                         className="w-[150px] min-h-[110px] border border-dashed border-om-faintest rounded-om-sm flex items-center justify-center text-center text-[11px] text-om-muted hover:text-om-ink hover:border-om-muted"
                     >
                         + {__('JPEG/PNG/WebP')}<br />{__('max 10 MB')}
-                    </button>
+                    </button>}
             </div>
 
             {/* Lightbox */}

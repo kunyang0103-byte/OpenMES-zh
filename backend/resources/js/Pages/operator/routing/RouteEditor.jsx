@@ -339,12 +339,12 @@ const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) 
     ? [{ from: item.from, to: id }, { from: id, to: item.to }]
     : [item]);
 
-export default function RouteEditor({ props, url, draft, onDirty }) {
+export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step' }) {
     const [history, setHistory] = useState(() => ({ past: [], current: draft.design, future: [] }));
     const [saved, setSaved] = useState(draft.design);
     const [processing, setProcessing] = useState(false);
     const [selection, setSelection] = useState(() => ({ step: draft.design.steps?.[0]?.id }));
-    const [tab, setTab] = useState('step');
+    const [tab, setTab] = useState(initialTab);
     const [notice, setNotice] = useState('');
     const [preview, setPreview] = useState(false);
     const [role, setRole] = useState('');

@@ -18,18 +18,23 @@ import { __ } from '../../../lib/i18n';
  * shape; cross-table counts come from the `counts` prop (keyed by id).
  */
 export default function ProductTypesIndex() {
+    const { readOnlyProducts } = usePage().props;
+    return readOnlyProducts ? <ProductCards list={readOnlyProducts} /> : <RealtimeProducts />;
+}
+
+function RealtimeProducts() {
+    const collection = useMemo(() => realtimeCollection('product_types'), []);
+    const { data } = useLiveQuery((q) => q.from({ r: collection }).orderBy(({ r }) => r.name, 'asc'));
+    return <ProductCards list={data ?? []} />;
+}
+
+function ProductCards({ list }) {
     // `customFields` is optional — only sent once the drawer asks for it.
-    const { counts = {}, customFields, imageUrls } = usePage().props;
+    const { counts = {}, customFields, imageUrls, canManageProducts = true } = usePage().props;
 
     // This list draws its own cards rather than using ResourceTable, so the
     // drawer is wired to the two controls by hand; the behaviour is the same.
     const drawer = useResourceDrawer();
-
-    const collection = useMemo(() => realtimeCollection('product_types'), []);
-    const { data: rows } = useLiveQuery((q) =>
-        q.from({ r: collection }).orderBy(({ r }) => r.name, 'asc'),
-    );
-    const list = rows ?? [];
 
     const [toDelete, setToDelete] = useState(null);
 
@@ -55,7 +60,7 @@ export default function ProductTypesIndex() {
 
             <div className="flex flex-col gap-4 sm:flex-row sm:justify-between sm:items-center mb-5">
                 <h1 className="text-[28px] font-semibold tracking-[-0.025em] text-om-ink">{__('Product Types')}</h1>
-                <div className="flex flex-wrap items-center gap-2">
+                {canManageProducts && <div className="flex flex-wrap items-center gap-2">
                     <Button variant="outline" onClick={() => router.visit('/admin/import/product-types')}>
                         <Icon name="upload" size={16} />
                         {__('Import')}
@@ -73,7 +78,7 @@ export default function ProductTypesIndex() {
                         <Icon name="plus" size={16} />
                         {__('Add Product Type')}
                     </Button>
-                </div>
+                </div>}
             </div>
 
             <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -138,7 +143,7 @@ export default function ProductTypesIndex() {
 
                                     {/* Actions */}
                                     <div className="pt-4 border-t border-om-line">
-                                        <div className="flex items-center justify-between mb-3">
+                                        {canManageProducts && <div className="flex items-center justify-between mb-3">
                                             <div className="flex items-center gap-2">
                                                 <Tooltip label={pt.is_active ? __('Deactivate') : __('Activate')}>
                                                     <Switch
@@ -178,7 +183,7 @@ export default function ProductTypesIndex() {
                                                     </Tooltip>
                                                 )}
                                             </div>
-                                        </div>
+                                        </div>}
                                         <Button
                                             variant="secondary"
                                             className="w-full"
@@ -199,14 +204,17 @@ export default function ProductTypesIndex() {
                 <div className="bg-om-card border border-om-line rounded-om text-center py-12">
                     <Icon name="package" size={40} className="mx-auto text-om-faintest mb-4" />
                     <p className="text-[15px] font-semibold text-om-ink">{__('No product types yet')}</p>
+                    {canManageProducts && <>
                     <p className="text-sm text-om-muted mt-1 mb-4">{__('Get started by creating your first product type.')}</p>
                     <Button variant="accent" onClick={drawer.create}>
                         <Icon name="plus" size={16} />
                         {__('Create Product Type')}
                     </Button>
+                    </>}
                 </div>
             )}
 
+            {canManageProducts && <>
             <ConfirmDialog
                 open={toDelete !== null}
                 onClose={() => setToDelete(null)}
@@ -227,6 +235,7 @@ export default function ProductTypesIndex() {
                 ready={customFields !== undefined}
                 title={{ create: __('New Product Type'), edit: __('Edit Product Type') }}
             />
+            </>}
         </div>
     );
 }

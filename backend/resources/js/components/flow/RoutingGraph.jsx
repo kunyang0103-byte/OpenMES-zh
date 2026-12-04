@@ -108,11 +108,11 @@ function focusNodeIds(steps, selectedId) {
     return steps.slice(start, start + FOCUS_WINDOW).map((s) => ({ id: String(s.id) }));
 }
 
-export default function RoutingGraph({ steps, links: initialLinks, baseUrl, compact = false, height = 340, selectedId = null, onSelectStep, nodeBadge, focusSelected = false }) {
+export default function RoutingGraph({ steps, links: initialLinks, baseUrl, compact = false, height = 340, selectedId = null, onSelectStep, nodeBadge, focusSelected = false, readOnly = false }) {
     // The backend advertises the link editor by sending a links array; while it
     // doesn't (the DAG-routing backend hasn't shipped), the graph is read-only:
     // the implicit chain renders, but nothing can be drawn or removed.
-    const editable = Array.isArray(initialLinks);
+    const editable = !readOnly && Array.isArray(initialLinks);
     const toast = useToast();
     const [links, setLinks] = useState(initialLinks ?? []);
     useEffect(() => { setLinks(initialLinks ?? []); }, [initialLinks]);
@@ -181,12 +181,12 @@ export default function RoutingGraph({ steps, links: initialLinks, baseUrl, comp
                     target: String(l.to),
                     type: 'link',
                     animated: true,
-                    deletable: true,
+                    deletable: editable,
                     selected: selected.has(`l${l.id}`),
                     markerEnd: { type: MarkerType.ArrowClosed, color: l.kind === 'rework' ? 'var(--om-blocked)' : 'var(--om-accent)' },
                     data: l.kind === 'rework'
-                        ? { linkId: l.id, tone: 'danger', dashed: true, label: __('rework'), onRemove: () => removeLink(l.id) }
-                        : { linkId: l.id, tone: 'accent', label: __('then'), onRemove: () => removeLink(l.id) },
+                        ? { linkId: l.id, tone: 'danger', dashed: true, label: __('rework'), onRemove: editable ? () => removeLink(l.id) : undefined }
+                        : { linkId: l.id, tone: 'accent', label: __('then'), onRemove: editable ? () => removeLink(l.id) : undefined },
                 }))
                 : pairs.map(([a, b]) => ({
                     id: `i${a}-${b}`,
@@ -200,7 +200,7 @@ export default function RoutingGraph({ steps, links: initialLinks, baseUrl, comp
                     data: { tone: 'muted', dashed: true },
                 }));
         });
-    }, [steps, links, pairs, explicit, positions, structureKey, selectedId, nodeBadge, setNodes, setEdges]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [steps, links, pairs, explicit, editable, positions, structureKey, selectedId, nodeBadge, setNodes, setEdges]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const onConnect = useCallback(async ({ source, target }) => {
         if (!source || !target) return;

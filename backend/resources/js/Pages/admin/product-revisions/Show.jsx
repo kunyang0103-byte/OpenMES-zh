@@ -34,8 +34,11 @@ export default function ProductRevisionShow({ productRevision }) {
                 <dl className="space-y-2">
                     <Row label={__('Product type')} value={productRevision.product_type
                         ? `${productRevision.product_type.name} (${productRevision.product_type.code})` : '—'} />
-                    <Row label={__('Process template')} value={productRevision.process_template
-                        ? `${productRevision.process_template.name} v${productRevision.process_template.version}` : '—'} />
+                    <Row label={__('Process template')} value={productRevision.process_template && productRevision.product_type
+                        ? <Link className="text-om-accent hover:underline"
+                            href={`/admin/product-types/${productRevision.product_type.id}/process-templates/${productRevision.process_template.id}?revision=${productRevision.id}`}>
+                            {productRevision.process_template.name} v{productRevision.process_template.version}
+                        </Link> : '—'} />
                     <Row label={__('Effective from')} value={productRevision.effective_from ? formatDate(productRevision.effective_from) : '—'} />
                     <Row label={__('Effective to')} value={productRevision.effective_to ? formatDate(productRevision.effective_to) : '—'} />
                     <Row label={__('External reference')} value={productRevision.external_ref || '—'} />
