@@ -170,7 +170,7 @@ function RouteAction({ action, index, list, setList, versions, actionChoices, ea
     );
 }
 
-function Operation({ step, index, steps, graph, setStep, props, actionChoices, stationChoices, capabilities, url, problems, connections }) {
+function Operation({ step, index, steps, graph, setStep, props, actionChoices, stationChoices, capabilities, url, problems, connections, focusWorkstations }) {
     const [templateName, setTemplateName] = useState('');
     const update = (delta) => setStep({ ...step, ...delta });
     const list = step.actions ?? [];
@@ -179,10 +179,22 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
     const previousActions = steps.filter((row) => predecessors.has(row.id) && row.id !== step.id).flatMap((row) => row.actions ?? []);
     const display = (action) => props.actions.find((version) => version.id === action.action_version_id)?.name ?? '尚未选版本';
     const linkedSteps = steps.map((entry) => ({ ...entry, depends_on: incoming.get(entry.id) }));
+    const stationFields = <>
+        <Select label="执行工位" value={step.station_id} options={stationChoices.selected}
+            onChange={(value) => update({ station_id: nullableNumber(value) })} />
+        <Select label="工位能力" value={step.capability_id} options={capabilities}
+            onChange={(value) => update({ capability_id: nullableNumber(value) })} />
+    </>;
 
     return (
         <section className="route-properties space-y-4">
             <header><h3>{step.name || '未命名工序'}</h3><p>工序 {step.number ?? '—'} · {list.length} 个动作</p></header>
+            {focusWorkstations && (
+                <fieldset data-workstation-assignment className="grid gap-3 rounded-om-sm border border-om-line p-3 sm:grid-cols-2">
+                    <legend className="px-1 text-sm font-semibold">工位分配</legend>
+                    {stationFields}
+                </fieldset>
+            )}
             {problems.length > 0 && <ul className="route-issues" aria-label="工序检查问题">{problems.map((problem) => <li key={problem}>{problem}</li>)}</ul>}
             <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="工序编号">
@@ -198,10 +210,7 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
                 </Field>
                 {(props.crafts ?? []).length > 0 && <Select label="作业工种" empty="不限工种" value={step.craft_id} options={options(props.crafts)}
                     onChange={(value) => update({ craft_id: nullableNumber(value) })} />}
-                <Select label="执行工位" value={step.station_id} options={stationChoices.selected}
-                    onChange={(value) => update({ station_id: nullableNumber(value) })} />
-                <Select label="工位能力" value={step.capability_id} options={capabilities}
-                    onChange={(value) => update({ capability_id: nullableNumber(value) })} />
+                {!focusWorkstations && stationFields}
                 <Select label="工序类别" value={step.class ?? 'general'}
                     options={Object.entries({ general: '一般', important: '重要', key: '关键', special: '特殊' }).map(([value, label]) => ({ value, label }))}
                     onChange={(value) => update({ class: value })} />
@@ -339,11 +348,15 @@ const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) 
     ? [{ from: item.from, to: id }, { from: id, to: item.to }]
     : [item]);
 
-export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step' }) {
+export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step', focusWorkstations = false }) {
     const [history, setHistory] = useState(() => ({ past: [], current: draft.design, future: [] }));
     const [saved, setSaved] = useState(draft.design);
     const [processing, setProcessing] = useState(false);
-    const [selection, setSelection] = useState(() => ({ step: draft.design.steps?.[0]?.id }));
+    const [selection, setSelection] = useState(() => {
+        const steps = draft.design.steps ?? [];
+        const unassigned = focusWorkstations ? steps.find((step) => !step.station_id && !step.capability_id) : null;
+        return { step: (unassigned ?? steps[0])?.id };
+    });
     const [tab, setTab] = useState(initialTab);
     const [notice, setNotice] = useState('');
     const [preview, setPreview] = useState(false);
@@ -370,6 +383,11 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
 
     useEffect(() => onDirty(dirty), [dirty, onDirty]);
     useEffect(() => { inspector.current?.scrollTo({ top: 0 }); }, [preview, tab, selectedStep?.id, selection?.edge]);
+    useEffect(() => {
+        if (!focusWorkstations) return;
+        const station = inspector.current?.querySelector('[data-workstation-assignment] select');
+        station?.focus();
+    }, [focusWorkstations]);
 
     const focusStep = (id, position) => {
         const point = position ?? positions[id];
@@ -540,12 +558,16 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
                                 {selectedStep && <>
                                     <Operation key={selectedStep.id} step={selectedStep} index={steps.indexOf(selectedStep)} steps={steps} graph={graph}
                                         setStep={updateStep} props={props} actionChoices={actionChoices} stationChoices={stationChoices}
-                                        capabilities={capabilityChoices} url={url} problems={[...new Set(problems[selectedStep.id])]}
+                                        capabilities={capabilityChoices} url={url} problems={[...new Set(problems[selectedStep.id])]} focusWorkstations={focusWorkstations}
                                         connections={<StepLinks step={selectedStep} steps={steps} graph={graph} onWire={wire} onEdge={(id) => select({ edge: id })}
                                             onRemove={() => removeStep(selectedStep)} onUpdate={updateGraph} onConfigure={() => setTab('configuration')}
                                             onPosition={(x, y) => place({ [selectedStep.id]: { x: positions[selectedStep.id].x + x, y: positions[selectedStep.id].y + y } })} />} />
                                 </>}
-                                {!selectedEdge && !selectedStep && <p className="route-properties text-sm text-om-muted">选择工序或连线，在这里编辑属性。</p>}
+                                {!selectedEdge && !selectedStep && <p className="route-properties text-sm text-om-muted">
+                                    {focusWorkstations
+                                        ? steps.length ? '选择要分配工位的工序。' : '添加工序后，即可在此为工序分配工位或能力。'
+                                        : '选择工序或连线，在这里编辑属性。'}
+                                </p>}
                             </>}
                         </>
                     )}

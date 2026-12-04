@@ -73,11 +73,16 @@ function RouteSummary({ route, stations, lines, executors, actions, title, summa
     );
 }
 
-export default function RouteVersionEditor({ props, url, showUrl, onDirty, initialTab }) {
+export default function RouteVersionEditor({ props, url, showUrl, onDirty, section }) {
     const { engineer, product, draft, inspection, versions, published, selectedVersion } = props;
     const [dirty, setDirty] = useState(false);
     const [busy, setBusy] = useState(false);
-    const versionUrl = (version) => showUrl + (showUrl.includes('?') ? '&' : '?') + 'version=' + version;
+    const stationView = section === 'workstations';
+    const editingSection = stationView || section === 'steps' ? section : null;
+    const versionUrl = (version, preserveFocus = false) => showUrl + (showUrl.includes('?') ? '&' : '?')
+        + 'version=' + version + (preserveFocus && editingSection ? '&section=' + editingSection : '');
+    const draftSource = selectedVersion || (editingSection ? versions[0]?.version : null);
+    const editLabel = stationView ? '编辑工位' : '编辑工序';
     const updateDirty = useCallback((value) => {
         setDirty(value);
         onDirty?.(value);
@@ -85,8 +90,8 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, initi
     const summary = useRef(null);
 
     useEffect(() => {
-        if (initialTab === 'bom') summary.current?.scrollIntoView();
-    }, [initialTab, selectedVersion]);
+        if (section === 'bom') summary.current?.scrollIntoView();
+    }, [section, selectedVersion]);
     const checkEdits = (event) => {
         if (dirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) event.preventDefault();
     };
@@ -108,17 +113,22 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, initi
         <section className="space-y-4" aria-label="工艺路线">
             <div className="flex flex-wrap items-center gap-3" aria-label="路线版本">
                 {draft && (selectedVersion
-                    ? <Link className={linkStyle} href={versionUrl(0)}>当前草稿</Link>
+                    ? <Link className={editingSection ? 'btn-touch btn-primary' : linkStyle} href={versionUrl(0, true)}>
+                        {editingSection ? editLabel : '当前草稿'}
+                    </Link>
                     : <span className="font-semibold" aria-current="page">当前草稿</span>)}
                 {versions.map((entry) => (
-                    <Link key={entry.version} className={linkStyle} href={versionUrl(entry.version)} onClick={checkEdits} onSuccess={() => updateDirty(false)}
+                    <Link key={entry.version} className={linkStyle} href={versionUrl(entry.version, true)} onClick={checkEdits} onSuccess={() => updateDirty(false)}
                         aria-current={selectedVersion === entry.version ? 'page' : undefined}>
                         V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}
                     </Link>
                 ))}
                 {engineer && !draft && (
-                    <Button type="button" disabled={busy} onClick={() => submit('/draft', selectedVersion ? { version: selectedVersion } : {})}>
-                        {selectedVersion ? '复制此版本为草稿' : '新建草稿'}
+                    <Button type="button" disabled={busy} onClick={() => submit('/draft', {
+                        ...(draftSource ? { version: draftSource } : {}),
+                        ...(editingSection ? { section: editingSection } : {}),
+                    })}>
+                        {editingSection ? `${editLabel}（创建草稿）` : selectedVersion ? '复制此版本为草稿' : '新建草稿'}
                     </Button>
                 )}
             </div>
@@ -127,7 +137,8 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, initi
             {!published && draft && (
                 <>
                     {engineer
-                        ? <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={updateDirty} initialTab={initialTab} />
+                        ? <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={updateDirty}
+                            initialTab={section === 'bom' ? 'bom' : 'step'} focusWorkstations={stationView} />
                         : <ReadOnlyCanvas route={draft.design} props={props} />}
                     {inspection?.errors?.length > 0 && (
                         <section className={panel} aria-label="发布前检查">

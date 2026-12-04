@@ -532,7 +532,7 @@ function AddStepForm({ productType, processTemplate, processSegments, workstatio
 /* ------------------------------------------------------------------ */
 /* Inline step-edit form                                                 */
 /* ------------------------------------------------------------------ */
-function EditStepForm({ step, productType, processTemplate, processSegments, workstations, workstationTypes = [], onCancel, onSaved }) {
+function EditStepForm({ step, productType, processTemplate, processSegments, workstations, workstationTypes = [], showStationFirst, onCancel, onSaved }) {
     const form = useForm({
         name: step.name ?? '',
         instruction: step.instruction ?? '',
@@ -563,8 +563,28 @@ function EditStepForm({ step, productType, processTemplate, processSegments, wor
         );
     };
 
+    const station = (
+        <div className={showStationFirst ? 'mb-4' : undefined}>
+            <div className="form-label">{__("Workstation (Optional)")}</div>
+            <Dropdown
+                aria-label={__("Workstation (Optional)")}
+                value={data.workstation_id == null ? '' : String(data.workstation_id)}
+                onChange={(v) => setData('workstation_id', v)}
+                options={[
+                    { value: '', label: __('No specific workstation') },
+                    ...workstations.map((ws) => ({
+                        value: String(ws.id),
+                        label: `${ws.name} (${ws.line_name ?? '-'})`,
+                    })),
+                ]}
+                className="w-full"
+            />
+        </div>
+    );
+
     return (
         <form onSubmit={submit}>
+            {showStationFirst && station}
             {processSegments.length > 0 && (
                 <div className="mb-4">
                     <div className="form-label">{__("Linked Process Segment")}</div>
@@ -598,22 +618,7 @@ function EditStepForm({ step, productType, processTemplate, processSegments, wor
                     />
                 </div>
 
-                <div>
-                    <div className="form-label">{__("Workstation (Optional)")}</div>
-                    <Dropdown
-                        aria-label={__("Workstation (Optional)")}
-                        value={data.workstation_id == null ? '' : String(data.workstation_id)}
-                        onChange={(v) => setData('workstation_id', v)}
-                        options={[
-                            { value: '', label: __('No specific workstation') },
-                            ...workstations.map((ws) => ({
-                                value: String(ws.id),
-                                label: `${ws.name} (${ws.line_name ?? '-'})`,
-                            })),
-                        ]}
-                        className="w-full"
-                    />
-                </div>
+                {!showStationFirst && station}
 
                 <div className="md:col-span-2">
                     <TextField
@@ -1178,7 +1183,8 @@ export default function ProcessTemplatesShow() {
     const LegacySteps = controlled || unresolved ? 'details' : 'div';
     const steps = processTemplate.legacy_steps ?? processTemplate.steps ?? [];
     const routeSteps = routeDesign?.published ? processTemplate.steps : routeDesign?.draft?.design?.steps;
-    const initialTab = new URLSearchParams(url.split('?')[1]).get('section') === 'bom' ? 'bom' : 'step';
+    const section = new URLSearchParams(url.split('?')[1]).get('section');
+    const showLegacyAssignment = section === 'workstations' && legacyEditable && !routeDesign?.engineer;
     const activeWoCount = processTemplate.active_work_order_count ?? 0;
     const allPhotos = processTemplate.photos ?? [];
     const photoByStep = {};
@@ -1194,7 +1200,9 @@ export default function ProcessTemplatesShow() {
     const [addFormKey, setAddFormKey] = useState(0);
     const [editFormKey, setEditFormKey] = useState(0);
     const [stepFormKey, setStepFormKey] = useState(0);
-    const [selectedStepId, setSelectedStepId] = useState(null);
+    const [selectedStepId, setSelectedStepId] = useState(() =>
+        showLegacyAssignment ? steps.find((step) => !step.workstation_id)?.id ?? null : null
+    );
     const selectedStep = steps.find((st) => st.id === selectedStepId) ?? steps[0] ?? null;
     const totalMinutes = steps.reduce((acc, st) => acc + (Number(st.estimated_duration_minutes) || 0), 0);
 
@@ -1372,6 +1380,8 @@ export default function ProcessTemplatesShow() {
                         >
                             {__(controlled ? 'Template BOM' : 'BOM')}
                         </Link>}
+                        {showLegacyAssignment && selectedStep && <Button type="button" size="sm" variant="outline"
+                            onClick={() => setEditingId(selectedStep.id)}>{__('Edit workstation')}</Button>}
                         {legacyEditable && <button
                             type="button"
                             onClick={() => setShowAddForm(true)}
@@ -1431,7 +1441,7 @@ export default function ProcessTemplatesShow() {
                     </ul>}
                     {routeDesign && <div className="space-y-3 px-5 py-4">
                         <RouteVersionEditor key={routeDesign.product.id} props={{ ...routeDesign, errors }} url={routeDesign.url} showUrl={routeDesign.showUrl}
-                            initialTab={initialTab} onDirty={setRouteDirty} />
+                            section={section} onDirty={setRouteDirty} />
                     </div>}
                     {unresolved && <p className="px-5 py-3 text-sm text-om-muted">{__('Select a product revision to view its process steps and routing.')}</p>}
 
@@ -1661,6 +1671,7 @@ export default function ProcessTemplatesShow() {
                         processSegments={processSegments}
                         workstations={workstations}
                         workstationTypes={workstationTypes}
+                        showStationFirst={showLegacyAssignment}
                         onCancel={() => setEditingId(null)}
                         onSaved={() => {
                             setEditingId(null);
