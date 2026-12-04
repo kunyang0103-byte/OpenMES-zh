@@ -30,7 +30,7 @@ class AuthenticateStationBadge
             }
 
             $writing = ! $request->isMethodSafe();
-            if ($writing && $request->header('X-Station-Session') !== $terminal->session_id) {
+            if (($writing || $request->hasHeader('X-Station-Session')) && $request->header('X-Station-Session') !== $terminal->session_id) {
                 return response()->json(['message' => '工位人员已变化，请重新确认当前作业。'], 409);
             }
 

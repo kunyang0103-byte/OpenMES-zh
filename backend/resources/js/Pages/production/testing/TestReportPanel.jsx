@@ -22,7 +22,8 @@ function ReportForm({ action, title, form, children }) {
             className="tr-action"
             onSubmit={(event) => {
                 event.preventDefault();
-                if (!form.processing) form.post(root + action, { preserveScroll: true, onSuccess: () => {
+                if (!form.processing) form.post(root + action, { preserveScroll: true, onSuccess: (page) => {
+                    if (page.props.flash?.error) return;
                     element.current?.reset();
                     form.reset();
                 } });
@@ -128,32 +129,43 @@ function Review({ id }) {
 
 export default function TestReportPanel({ step, report, unit, canOpen, canRun = true }) {
     const policy = step.test_report;
-    if (!policy) return null;
+    if (!policy || !report) return null;
+    const record = policy.mode === 'manual' ? <Manual key={report.task} task={report.task} policy={policy} />
+        : <><Upload key={report.station} station={report.station} /><Match key={report.task} task={report.task} /></>;
     return (
         <section className="tr-item">
             <h3>本工位测试</h3>
-            <p>在仪器本机启动测试。{policy.mode === 'manual' ? '本工序已获准手录。' : '由 MES 接收设备报告。'}</p>
-            <p>{policy.min_reports} 份独立合格报告 · {report?.satisfied ? '报告齐备' : '等待合格报告'}</p>
-            {policy.measurements.map((spec) => (
-                <p key={spec.id}>
-                    {spec.id} {spec.unit}{spec.min != null && ' · 下限 ' + spec.min}{spec.max != null && ' · 上限 ' + spec.max}
-                </p>
-            ))}
+            <p>{policy.min_reports} 份独立合格报告 · {report.satisfied ? '报告齐备' : '等待合格报告'}</p>
+            {policy.measurements.length > 0 && <details>
+                <summary>查看检测项目和工艺限值</summary>
+                {policy.measurements.map((spec) => (
+                    <p key={spec.id}>
+                        {spec.id} {spec.unit}{spec.min != null && ' · 下限 ' + spec.min}{spec.max != null && ' · 上限 ' + spec.max}
+                    </p>
+                ))}
+            </details>}
             {report?.task && <p>测试任务号 <code>{report.task}</code></p>}
             {report?.task && <p>{report.started ? '已登记仪器开测' : '等待仪器实际开测'}</p>}
-            {report?.can_test && !report.task && unit?.serial_no && canOpen && (
+            {!report.satisfied && report.can_test && !report.task && unit?.serial_no && canOpen && (
                 <Claim key={unit.serial_unit_id} step={step} station={report.station} unit={unit} />
             )}
-            {canRun && report?.can_test && report.mine && (
+            {canRun && !report.satisfied && report.can_test && report.mine && (
                 <>
-                    {!report.started && <Start key={report.task + '-start'} task={report.task} />}
-                    {policy.mode === 'manual'
-                        ? <Manual key={report.task} task={report.task} policy={policy} />
-                        : <><Upload key={report.station} station={report.station} /><Match key={report.task} task={report.task} /></>}
-                    {report.can_interrupt && <Interrupt key={report.task + '-interrupt'} task={report.task} />}
+                    {!report.started && <>
+                        <p>在仪器上开始测试后，登记本台开测。</p>
+                        <Start key={report.task + '-start'} task={report.task} />
+                    </>}
+                    <details open={report.started || undefined}>
+                        <summary>登记已完成测试的报告</summary>
+                        {record}
+                    </details>
+                    {report.can_interrupt && <details>
+                        <summary>登记仪器中断</summary>
+                        <Interrupt key={report.task + '-interrupt'} task={report.task} />
+                    </details>}
                 </>
             )}
-            {report && (
+            {report.task && !report.satisfied && (
                 <button className="tr-button tr-secondary" type="button" onClick={() => router.reload()}>刷新设备报告</button>
             )}
             {(report?.can_test || report?.can_review) && report.ended.map((previous) => (
@@ -183,7 +195,7 @@ export default function TestReportPanel({ step, report, unit, canOpen, canRun = 
                     {(report.mine || report.can_review || (report.can_test && !row.task_id)) && (
                         <a href={root + '/' + row.id + '/original'}>获取原始报告</a>
                     )}
-                    {row.status === 'review' && report.can_review && <Review id={row.id} />}
+                    {canRun && row.status === 'review' && report.can_review && row.task_id === report.task && <Review id={row.id} />}
                 </article>
             ))}
         </section>

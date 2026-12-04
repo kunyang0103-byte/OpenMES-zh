@@ -93,6 +93,7 @@ function Submit({
     const form = recoverable ? station : inertia;
     function send(e) {
         e.preventDefault();
+        if (form.processing) return;
         const payload = (values) => {
             const scannedUnit = values.scanned_unit?.trim();
             return {
@@ -123,7 +124,8 @@ function Submit({
         inertia.post(url, {
             preserveScroll: true,
             preserveState: true,
-            onSuccess: () => {
+            onSuccess: (page) => {
+                if (page.props.flash?.error) return;
                 inertia.reset();
                 setExpanded(false);
             },
@@ -140,7 +142,9 @@ function Submit({
         <form className="tr-action" onSubmit={send} aria-busy={form.processing}>
             {children}
             {recoverable && <StationDraftStatus form={station} />}
-            {inputs.map((f) => f.options ? (
+            {inputs.map((f) => f.options?.length === 1 && String(form.data[f.key]) === String(f.options[0].id) ? (
+                <p className="tr-note" key={f.key}>{f.label} · {f.options[0].label || f.options[0].name}</p>
+            ) : f.options ? (
                 <label className="tr-input" key={f.key}>
                     <span>{f.label}</span>
                     <select aria-label={f.label} value={form.data[f.key]} required={!f.optional}
@@ -579,15 +583,21 @@ function Detail({ step, feeder, node }) {
                 ]}
             />
             {step.instruction && (!ordered || !acting) && <p className="tr-note">{step.instruction}</p>}
+            {nextAction && (
+                <p className="tr-note" aria-current="step">当前动作 · {nextAction.parameters.label || nextAction.name}</p>
+            )}
             {sequence.length > 0 && (
-                <ol aria-label="工序动作" className="tr-note">
+                <details className="tr-note">
+                    <summary>查看工序动作与进度</summary>
+                    <ol aria-label="工序动作">
                     {sequence.map((action) => (
                         <li key={action.id} aria-current={action.state === 'ready' ? 'step' : undefined}>
                             {action.name}{action.parameters.label && action.parameters.label !== action.name ? ' · ' + action.parameters.label : ''}
                             {' · '}{({ done: '已完成', ready: '待执行', waiting: '待前序' })[action.state]}
                         </li>
                     ))}
-                </ol>
+                    </ol>
+                </details>
             )}
             {parts.map((part) => (
                 <p className="tr-item" key={`${part.code}/${part.revision}`}>
@@ -676,7 +686,7 @@ function Detail({ step, feeder, node }) {
                     report={current?.number === step.number ? p.testReports : null}
                     unit={unit}
                     canOpen={acting && (ordered ? actionReady('device_test') : (!step.timed || !!pass?.started_at))}
-                    canRun={!ordered || actionReady('device_test')}
+                    canRun={acting && (ordered ? actionReady('device_test') : (!step.timed || !!pass?.started_at))}
                 />
             )}
             {acting &&
@@ -984,6 +994,7 @@ export default function WorkOrderTraveler() {
     ]);
     const selected = search.get('node') || p.firstTask?.node || recordKey(initial);
     const active = nodes.find((n) => recordKey(n.step, n.feeder) === selected);
+    const nextTask = p.firstTask;
     const state =
         unit?.serial_status === 'shipped'
             ? '已发运'
@@ -1293,6 +1304,11 @@ export default function WorkOrderTraveler() {
                 <p className="tr-note" role="status">
                     {p.orderBlocker}
                 </p>
+            )}
+            {p.shell === 'operator' && nextTask && (nextTask.node !== selected || nextTask.tab !== tab) && (
+                <p className="tr-note"><Link className="tr-button tr-secondary" href={nextTask.href}>
+                    返回当前作业 · {nextTask.action}
+                </Link> <span>{nextTask.place}</span></p>
             )}
             {Object.values(errors || {}).length > 0 && (
                 <p role="alert" className="tr-error">

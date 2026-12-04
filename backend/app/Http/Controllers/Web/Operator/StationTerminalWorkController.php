@@ -30,7 +30,15 @@ class StationTerminalWorkController
 
     public function work(Request $request): JsonResponse
     {
-        return $this->json($this->work->desk($this->station($request), $request->user(), $request->integer('unit') ?: null, $this->session($request)));
+        $focus = $request->validate([
+            'unit' => 'required_with:step,cycle,release|integer|min:1',
+            'step' => 'required_with:cycle,release|integer|min:1',
+            'cycle' => 'required_with:step,release|integer|min:1',
+            'release' => 'required_with:step,cycle|integer|min:1',
+        ]);
+
+        return $this->json($this->work->desk($this->station($request), $request->user(),
+            $request->integer('unit') ?: null, $this->session($request), isset($focus['step']) ? $focus : null));
     }
 
     public function scan(Request $request): JsonResponse
@@ -63,7 +71,7 @@ class StationTerminalWorkController
             'test_match' => [...$context, 'run_key' => 'required|string|max:120'],
             'test_review' => [...$context, 'report' => $id, 'reason' => $reason],
             'fqc_prepare', 'fqc' => [...$context, ...$checks],
-            'timed', 'sign', 'test_open', 'test_start', 'continue' => $context,
+            'timed', 'sign', 'test_open', 'test_start', 'continue', 'cancel_finish' => $context,
             default => abort(404),
         };
         $data = $request->validate(['operation' => 'required|uuid', ...$rules]) + ['kind' => $kind];
@@ -118,7 +126,7 @@ class StationTerminalWorkController
         });
 
         return $this->json($result + ['replayed' => $replayed, ...$this->work->desk(
-            $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request))]);
+            $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request), $result['focus'] ?? null)]);
     }
 
     private function session(Request $request): ?string

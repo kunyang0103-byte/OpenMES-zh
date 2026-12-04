@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -31,7 +32,7 @@ class StationTerminalWork
         return app(ShiftSupport::class)->constrainOrders($orders, $actor);
     }
 
-    public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null): array
+    public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null): array
     {
         $permit = DB::table('execution_qualifications')->where('workstation_id', $station->id)
             ->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->exists();
@@ -40,8 +41,17 @@ class StationTerminalWork
         }
 
         $orders = $this->orders($station, $actor);
+        $focused = null;
         if ($focus && ($unit = SerialUnit::whereIn('work_order_id', (clone $orders)->select('id'))->find($focus))) {
-            if ($focused = $this->forUnit($unit, $station, $actor, session: $session)) {
+            if ($operation !== null) {
+                $job = $this->forUnit($unit, $station, $actor, (int) $operation['step'], $session);
+                if ($job && $job['step'] === (int) $operation['step'] && $job['cycle'] === (int) $operation['cycle']
+                    && $job['release'] === (int) $operation['release']) {
+                    $focused = $job;
+                }
+            }
+            $focused ??= $this->forUnit($unit, $station, $actor, session: $session);
+            if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
                 return ['job' => $focused, 'waiting' => null];
             }
         }
@@ -57,9 +67,14 @@ class StationTerminalWork
             ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no']);
         foreach ($active as $run) {
             $unit = SerialUnit::find($run->serial_unit_id);
-            if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))) {
+            if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))
+                && ($job['mine'] || ! $focused)) {
                 return ['job' => $job, 'waiting' => null];
             }
+        }
+
+        if ($focused) {
+            return ['job' => $focused, 'waiting' => null];
         }
 
         $waiting = null;
@@ -133,8 +148,9 @@ class StationTerminalWork
             return null;
         }
         $plan = Execution::plan($card->release_id);
-        if (UnitLabelService::required($plan) && ! $this->labels->record($card)?->confirmed_at) {
-            $label = $this->labels->record($card);
+        $needsLabel = UnitLabelService::required($plan);
+        $label = $needsLabel ? $this->labels->record($card) : null;
+        if ($needsLabel && ! $label?->confirmed_at) {
             $step = UnitLabelService::labelStep($plan);
             if (! $label || (int) $label->workstation_id !== $station->id || ! Execution::can($actor, Execution::OPERATE)
                 || ! $this->qualified($order, $step, $station, $actor)) {
@@ -142,8 +158,9 @@ class StationTerminalWork
             }
             $job = $this->job($order, $step, $unit, $card);
             $job['waiting'] = $this->initialBlocker($unit, $card, $plan, $step, $station);
+            $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
 
-            return $job + ['mode' => 'confirm_label'];
+            return $job + ['mode' => 'confirm_label', 'can_print' => $template && ($template->hasField('barcode') || $template->hasField('qr'))];
         }
 
         $steps = $this->assignments->eligibleSteps($unit, $card, $plan, $actor, $station->id, shiftSupport: true);
@@ -178,7 +195,7 @@ class StationTerminalWork
                 $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
                 $kind = $job['next']['kind'] ?? null;
                 $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor);
-                if ($kind === 'sign' || ($quality && ($kind === 'ipqc' || ($kind === 'test' && ($job['next']['test']['can_review'] ?? false))))) {
+                if ($kind === 'sign' || ($quality && ($kind === 'ipqc' || ($job['next']['review_pending'] ?? false)))) {
                     $available[] = $job;
                 }
             }
@@ -268,8 +285,11 @@ class StationTerminalWork
         }
         if ($step['test'] && ($rows === [] || ($row['kind'] ?? null) === 'device_test') && ! TestReportService::requirementsMet($card, $step)) {
             $test = $this->permanent($unit->workOrder, $actor) ? app(TestReportService::class)->traveler($card, $step, $actor) : null;
+            $reviewPending = ($test['can_review'] ?? false) && (int) $test['station'] === $station->id && $test['task']
+                && $test['reports']->contains(fn ($report) => $report->status === 'review' && $report->task_id === $test['task']);
 
-            return ['kind' => 'test', 'name' => '等待本台的合格设备报告', 'test' => $test];
+            return ['kind' => 'test', 'name' => '本台设备测试', 'test' => $test, 'review_pending' => $reviewPending,
+                'mode' => $step['test_report']['mode'] ?? null];
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
             && ! DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'],
@@ -300,7 +320,7 @@ class StationTerminalWork
                 : ['kind' => 'wait', 'name' => $card->fqc_at ? '等待本台完成包装封装' : '等待本台 FQC 放行'];
         }
 
-        return ['kind' => 'finish', 'name' => $job['mine'] ? '回扫本台 SN 完工' : '扫描实物 SN 接手'];
+        return ['kind' => 'finish', 'name' => $job['mine'] ? '作业完成后，回扫本台实物 SN 登记完工。' : '扫描实物 SN 接手。'];
     }
 
     private function signer(array $step, array $keys, $tasks, Workstation $station, User $actor, ?int $actual): array

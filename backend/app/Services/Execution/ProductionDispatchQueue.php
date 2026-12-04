@@ -21,8 +21,15 @@ class ProductionDispatchQueue
             $materialWait = $desk['material_waits'][0] ?? null;
             $launch = $desk['can_launch'] && $shortages === [];
             $preparation = $desk['pending_preparation'];
+            $destination = $desk['url'].($station === null ? '' : '?'.http_build_query(['workstation' => $station]));
+            $launchUrl = $destination.($station === null ? '?' : '&').'launch=1';
             $row = ['id' => $order->id, 'order_no' => $order->order_no,
-                'href' => $task['href'] ?? ($preparation ? $desk['url'].'#order-preparation' : $desk['url'])];
+                'href' => $task['href'] ?? match (true) {
+                    $preparation !== null => $destination.'#order-preparation',
+                    $launch => $launchUrl,
+                    $materialWait !== null => $materialWait['href'],
+                    default => $destination,
+                }];
             if ($task || $launch || $desk['preparation_stations'] !== []) {
                 $result['ready'][] = $row + ['reason' => match (true) {
                     $task !== null => $task['identifier'].' · '.$task['action'],

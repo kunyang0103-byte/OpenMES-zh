@@ -13,6 +13,8 @@ const operationId = () => {
     return [digits.slice(0, 8), digits.slice(8, 12), digits.slice(12, 16), digits.slice(16, 20), digits.slice(20)].join('-');
 };
 const context = (job) => job?.unit ? { unit: job.unit, step: job.step, cycle: job.cycle, release: job.release } : {};
+const jobKey = (job) => [job?.order_id, job?.unit, job?.step, job?.cycle, job?.release, job?.mode, job?.next?.kind].join(':');
+const uncertain = (error) => !error.status || error.status >= 500;
 
 async function request(path, data, sessionId) {
     const headers = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
@@ -23,11 +25,12 @@ async function request(path, data, sessionId) {
     if (sessionId) headers['X-Station-Session'] = sessionId;
     const response = await fetch(base + path, { method: data === undefined ? 'GET' : 'POST', headers,
         body: data === undefined ? undefined : JSON.stringify(data), cache: 'no-store' });
-    const payload = await response.json().catch(() => ({}));
+    const payload = await response.json().catch(() => null);
     if (!response.ok) {
-        const first = Object.values(payload.errors ?? {})[0];
-        throw Object.assign(new Error(first?.[0] || payload.message || '请求未完成，请刷新工位状态后重试。'), { status: response.status });
+        const first = Object.values(payload?.errors ?? {})[0];
+        throw Object.assign(new Error(first?.[0] || payload?.message || '请求未完成，请核对工位状态后重试。'), { status: response.status });
     }
+    if (!payload) throw new Error('未收到有效的工位回执。');
     return payload;
 }
 
@@ -35,7 +38,7 @@ async function send(path, data, sessionId) {
     try {
         return await request(path, data, sessionId);
     } catch (error) {
-        if (error.status || path === '/badge') throw error;
+        if (!uncertain(error) || path === '/badge' || ['fqc_prepare', 'fqc'].includes(data.kind)) throw error;
         return request(path, data, sessionId);
     }
 }
@@ -47,8 +50,13 @@ export default function StationTerminal() {
     const [badgeMode, setBadgeMode] = useState(null);
     const [choice, setChoice] = useState(null);
     const [busy, setBusy] = useState(false);
+    const [retryWork, setRetryWork] = useState(false);
+    const [scanHasInput, setScanHasInput] = useState(false);
     const scanInput = useRef(null);
+    const scanVersion = useRef(0);
+    const scanTarget = useRef(null);
     const busyRef = useRef(false);
+    const retryRef = useRef(null);
     const refreshRef = useRef(false);
     const mutationVersion = useRef(0);
     const sessionRef = useRef(null);
@@ -63,26 +71,41 @@ export default function StationTerminal() {
         setDesk(value);
     }
 
-    async function sync(owned = false) {
+    function clearScanner() {
+        if (scanInput.current) scanInput.current.value = '';
+        scanVersion.current += 1;
+        scanTarget.current = null;
+        setScanHasInput(false);
+    }
+
+    function clearRetry() {
+        retryRef.current = null;
+        setRetryWork(false);
+    }
+
+    async function sync(owned = false, preserveScan = false) {
         const version = mutationVersion.current;
         const updated = await request('/session');
         if (version !== mutationVersion.current || (busyRef.current && !owned)) return;
         if (sessionRef.current?.worker?.session_id !== updated.worker?.session_id) {
+            if (sessionRef.current?.worker) {
+                if (!preserveScan) clearScanner();
+                setNotice({ text: '工位人员会话已变更，请核对当前身份后重新扫码。', tone: 'info' });
+            }
             updateDesk(null);
             setChoice(null);
+            setBadgeMode(null);
+            clearRetry();
         }
         sessionRef.current = updated;
         setSession(updated);
         if (!updated.worker) return;
-        const selected = deskRef.current?.job?.unit;
-        const work = await request('/work' + (selected ? '?unit=' + selected : ''), undefined, updated.worker.session_id);
+        const selected = deskRef.current?.job;
+        const focus = new URLSearchParams(selected?.choices ? { unit: selected.unit } : context(selected)).toString();
+        const work = await request('/work' + (focus ? '?' + focus : ''), undefined, updated.worker.session_id);
         if (sessionRef.current.worker?.session_id !== updated.worker.session_id
             || version !== mutationVersion.current || (busyRef.current && !owned)) return;
         updateDesk(work);
-        if (work.job?.finish_requested && work.job.next?.kind === 'finish') {
-            if (owned) await workRequest('/action', { kind: 'continue', ...context(work.job) });
-            else await run(() => workRequest('/action', { kind: 'continue', ...context(work.job) }));
-        }
     }
 
     function focusScanner() {
@@ -96,14 +119,16 @@ export default function StationTerminal() {
     useEffect(() => {
         async function refresh() {
             if (busyRef.current || refreshRef.current) return;
+            const version = mutationVersion.current;
             refreshRef.current = true;
             try {
                 await sync();
             } catch (error) {
+                if (version !== mutationVersion.current || busyRef.current) return;
                 if (error.status === 401 || error.status === 403 || error.status === 409) {
                     updateDesk(null);
                 }
-                setNotice({ text: error.message, error: true });
+                if (!retryRef.current) setNotice({ text: error.message, tone: 'error' });
             } finally {
                 refreshRef.current = false;
             }
@@ -118,10 +143,11 @@ export default function StationTerminal() {
         busyRef.current = true;
         mutationVersion.current += 1;
         setBusy(true);
+        setNotice(null);
         try {
             return await operation();
         } catch (error) {
-            setNotice({ text: error.message || '连接暂时中断，请重试。', error: true });
+            setNotice({ text: error.message || '连接暂时中断，请重试。', tone: 'error' });
             if ([401, 403, 409].includes(error.status)) await sync(true).catch(() => {});
             return null;
         } finally {
@@ -131,75 +157,132 @@ export default function StationTerminal() {
         }
     }
 
-    async function workRequest(path, data, code) {
-        const result = await send(path, { operation: operationId(), ...data }, sessionRef.current?.worker?.session_id);
+    async function submitWork(command) {
+        const { path, data, sessionId, code, target, scanned } = command;
+        let result;
+        try {
+            result = await send(path, data, sessionId);
+            if (typeof result.status !== 'string') throw new Error('未收到有效的作业回执。');
+        } catch (error) {
+            if (uncertain(error) && !['fqc_prepare', 'fqc'].includes(data.kind)) {
+                retryRef.current = command;
+                setRetryWork(true);
+                throw new Error('尚未收到作业回执。请重试同一请求以核对结果。');
+            }
+            clearRetry();
+            if (uncertain(error)) {
+                await sync(true).catch(() => {});
+                throw new Error('签署回执暂时不可用，请核对当前作业状态后再操作。');
+            }
+            throw error;
+        }
+        clearRetry();
+        if (scanned === scanVersion.current) clearScanner();
         if (result.status === 'choose') {
-            setChoice({ code, items: result.choices, release: result.release });
+            setChoice({ code, target, items: result.choices, release: result.release });
         } else if (result.status !== 'quality_challenge') {
             setChoice(null);
         }
         if ('job' in result) updateDesk(result);
-        if (result.message) setNotice({ text: result.message, error: false });
+        if (result.message) {
+            const informational = ['choose', 'duplicate', 'pending', 'quality', 'signer'].includes(result.status);
+            setNotice({ text: (result.replayed ? '已核对原请求。' : '') + result.message,
+                tone: informational ? 'info' : 'success' });
+        }
         return result;
+    }
+
+    function workRequest(path, data, { code, target, scanned } = {}) {
+        return submitWork({ path, data: { operation: operationId(), ...data }, sessionId: sessionRef.current?.worker?.session_id,
+            code, target, scanned });
     }
 
     async function badgeRequest(code, intent) {
         const current = sessionRef.current;
-        const updated = await send('/badge', { code, intent, revision: current.revision });
+        let updated;
+        try {
+            updated = await request('/badge', { code, intent, revision: current.revision });
+        } catch (error) {
+            if (!uncertain(error)) throw error;
+            await sync(true, true).catch(() => {});
+            if (sessionRef.current?.revision !== current.revision) {
+                setNotice({ text: '工位人员状态已更新，请核对当前身份。', tone: 'info' });
+                return 'accepted';
+            }
+            throw new Error('暂未收到刷卡回执，请核对当前人员身份。');
+        }
         if (updated.status === 'choose') {
-            setChoice({ badge: true, code, intent: updated.badge_intent });
-            return true;
+            setChoice({ badge: true, code, intent: updated.badge_intent, target: context(deskRef.current?.job) });
+            setNotice({ text: '请选择本次扫码用途。', tone: 'info' });
+            return 'accepted';
         }
         if (updated.status === 'not_badge') {
-            if (!current.worker) setNotice({ text: '未识别到本工位的有效工作证。', error: true });
-            return !current.worker;
+            if (current.worker && intent === 'auto') return 'work';
+            setNotice({ text: '未识别到本工位的有效工作证。', tone: 'error' });
+            return 'rejected';
         }
         if (updated.status === 'debounced') {
-            setNotice({ text: '已识别重复读卡。', error: false });
-            return true;
+            setNotice({ text: '已识别重复读卡。', tone: 'info' });
+            return 'accepted';
         }
+        if (!['entered', 'left'].includes(updated.status)) throw new Error('未收到有效的刷卡回执，请核对当前人员身份。');
         sessionRef.current = updated;
         setSession(updated);
         updateDesk(null);
         setChoice(null);
         setBadgeMode(null);
-        setNotice({ text: updated.worker ? '人员身份已确认。' : '已安全离岗。', error: false });
-        await sync(true);
-        return true;
+        setNotice({ text: updated.worker ? `已确认 ${updated.worker.name} 在岗。` : '已离岗。', tone: 'success' });
+        await sync(true).catch(() => {
+            setNotice({ text: '人员状态已更新，作业信息正在重新连接。', tone: 'info' });
+        });
+        return 'accepted';
     }
 
     async function onScan(event) {
         event.preventDefault();
         const input = event.currentTarget.elements.namedItem('scan');
-        const code = input.value;
-        input.value = '';
+        const code = input.value.trim();
         if (!code || !station) return;
         if (busyRef.current) {
-            setNotice({ text: '上一条扫码正在处理，请在状态更新后重新扫描。', error: false });
+            setNotice({ text: '上一条请求正在处理。这次扫码已保留在输入框。', tone: 'info' });
             return;
         }
-        setChoice(null);
+        if (retryRef.current || choice) {
+            setNotice({ text: '这次扫码已保留。请先处理上一条扫码提示。', tone: 'info' });
+            return;
+        }
+        if (worker && !badgeMode && scanTarget.current !== null && scanTarget.current !== jobKey(deskRef.current?.job)) {
+            input.select();
+            setNotice({ text: '当前作业已更新。请核对工序后重新扫码。', tone: 'info' });
+            return;
+        }
+        const scanned = scanVersion.current;
+        const target = context(job);
+        input.select();
         await run(async () => {
-            if (await badgeRequest(code, badgeMode || 'auto')) return;
-            await workRequest('/scan', { code: code.trim(), ...context(job) }, code.trim());
+            const badge = await badgeRequest(code, badgeMode || 'auto');
+            if (badge === 'work') await workRequest('/scan', { code, ...target }, { code, target, scanned });
+            if (badge === 'accepted' && scanned === scanVersion.current) clearScanner();
         }, { focus: true });
     }
 
-    function action(kind, data = {}, focus = true) {
+    function action(kind, data = {}, focus = false) {
+        if (retryRef.current || choice || badgeMode || worker?.session_id !== sessionRef.current?.worker?.session_id) return null;
         const target = job?.unit ? context(job) : { order_id: job?.order_id, release: job?.release, preparation: job?.preparation };
         return run(() => workRequest('/action', { kind, ...target, ...data }), { focus });
     }
 
     function setBadgeIntent(intent) {
+        if (busyRef.current || retryRef.current || choice) return;
         setBadgeMode((current) => current === intent ? null : intent);
-        setChoice(null);
         focusScanner();
     }
 
     const awaitingBadge = !worker || badgeMode;
     const scanLabel = badgeMode === 'leave' ? '扫描本人工作证离岗' : badgeMode === 'enter' ? '扫描接班人员工作证'
-        : !worker ? '扫描工作证登录' : job?.finish_requested && job.next?.kind === 'material' ? '扫描物料批次码'
+        : !worker ? '扫描工作证登录' : job?.mine && job.next?.kind === 'material' ? '扫描物料批次码或实物 SN'
             : job?.next?.kind === 'store' && job.finish_requested ? '扫描成品库位码' : '扫描实物 SN';
+    const actionLocked = busy || retryWork || Boolean(choice);
 
     return (
         <main className="terminal-screen">
@@ -215,22 +298,29 @@ export default function StationTerminal() {
                     </div>
                     {worker && <div className="terminal-account">
                         <span className="terminal-account-name"><UserRound size={16} aria-hidden="true" />{worker.name}</span>
-                        <button type="button" onClick={() => setBadgeIntent('enter')} aria-pressed={badgeMode === 'enter'}>交接</button>
-                        <button type="button" onClick={() => setBadgeIntent('leave')} aria-pressed={badgeMode === 'leave'}><LogOut size={16} aria-hidden="true" />离岗</button>
+                        <button type="button" disabled={actionLocked} onClick={() => setBadgeIntent('enter')} aria-pressed={badgeMode === 'enter'}>交接</button>
+                        <button type="button" disabled={actionLocked} onClick={() => setBadgeIntent('leave')} aria-pressed={badgeMode === 'leave'}><LogOut size={16} aria-hidden="true" />离岗</button>
                     </div>}
                 </div>
             </header>
             <div className="terminal-shell terminal-main">
-                {notice && <div className={'terminal-notice' + (notice.error ? ' is-error' : '')} role={notice.error ? 'alert' : 'status'}>
-                    {notice.error ? <CircleAlert size={20} aria-hidden="true" /> : <CheckCircle2 size={20} aria-hidden="true" />}
-                    {notice.text}
+                <div className="terminal-feedback">
+                    {(busy || notice) && <div className={'terminal-notice is-' + (busy ? 'info' : notice.tone)}
+                        role={!busy && notice.tone === 'error' ? 'alert' : 'status'}>
+                        {busy ? <Activity size={20} aria-hidden="true" /> : notice.tone === 'error' ? <CircleAlert size={20} aria-hidden="true" /> : notice.tone === 'success' ? <CheckCircle2 size={20} aria-hidden="true" /> : <ClipboardList size={20} aria-hidden="true" />}
+                        {busy ? '正在处理…' : notice.text}
+                    </div>}
+                </div>
+                {retryWork && <div className="terminal-actions-row terminal-retry">
+                    <button type="button" className="terminal-button secondary" disabled={busy}
+                        onClick={() => run(() => submitWork(retryRef.current), { focus: true })}>重试同一请求</button>
                 </div>}
                 {(!session || !station || session.personal_login) ? (
                     <section className="terminal-card terminal-empty">
                         <BadgeCheck size={36} aria-hidden="true" />
                         <h2>{!session ? '正在连接工位' : session.personal_login ? '请结束个人网页会话' : '本终端等待绑定'}</h2>
                         <p>{!session ? '正在读取终端状态。' : session.personal_login ? '结束个人登录后，在本页刷工作证。' : '由管理员在工位终端管理中绑定这台设备。'}</p>
-                        <button className="terminal-button secondary" onClick={() => run(() => sync(true))} type="button"><RefreshCw size={17} aria-hidden="true" />刷新状态</button>
+                        <button className="terminal-button secondary" disabled={busy} onClick={() => run(() => sync(true))} type="button"><RefreshCw size={17} aria-hidden="true" />刷新状态</button>
                     </section>
                 ) : (
                     <div className={'terminal-grid' + (worker ? '' : ' terminal-grid-single')}>
@@ -238,34 +328,43 @@ export default function StationTerminal() {
                             <div className="terminal-line"><span className="terminal-live" />{station.line_name ?? '生产工位'}</div>
                             <ScanLine size={46} strokeWidth={1.5} aria-hidden="true" className="terminal-scanner-icon" />
                             <h2>{scanLabel}</h2>
-                            <p>{awaitingBadge ? '将工作证对准扫码器，读码成功后自动进入工位。'
-                                : '扫描工牌可直接离岗或交接。键盘输入后按回车。'}</p>
-                            <form onSubmit={onScan} className="terminal-scan-form">
+                            <p>{awaitingBadge ? '工作证读码成功后自动更新人员状态。' : '键盘输入后按回车。'}</p>
+                            <form onSubmit={onScan} className="terminal-scan-form" aria-busy={busy}>
                                 <label className="terminal-sr-only" htmlFor="terminal-scan">{scanLabel}</label>
                                 <input ref={scanInput} id="terminal-scan" name="scan" type="password"
-                                    autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={100} placeholder={awaitingBadge ? '工作证扫码区' : '实物扫码区'} />
-                                <button className="terminal-button" type="submit" disabled={busy} aria-label="提交扫码"><ArrowRight size={22} aria-hidden="true" /></button>
+                                    onChange={(event) => {
+                                        scanVersion.current += 1;
+                                        scanTarget.current = jobKey(job);
+                                        setScanHasInput(Boolean(event.target.value));
+                                    }}
+                                    autoComplete="off" autoCapitalize="none" spellCheck={false}
+                                    maxLength={100} placeholder={awaitingBadge ? '工作证扫码区' : '实物扫码区'} />
+                                <button className="terminal-button" type="submit" disabled={actionLocked} aria-label="提交扫码"><ArrowRight size={22} aria-hidden="true" /></button>
                             </form>
-                            {badgeMode && <button className="terminal-text-button" type="button" onClick={() => setBadgeIntent(badgeMode)}>取消{badgeMode === 'leave' ? '离岗' : '交接'}</button>}
+                            {scanHasInput && <button className="terminal-text-button" type="button" onClick={() => { clearScanner(); focusScanner(); }}>清空扫码框</button>}
+                            {badgeMode && <button className="terminal-text-button" type="button" disabled={actionLocked}
+                                onClick={() => setBadgeIntent(badgeMode)}>取消{badgeMode === 'leave' ? '离岗' : '交接'}</button>}
                             {choice?.badge && <div className="terminal-choices">
                                 <strong>此码同时匹配工牌和作业，请确认本次用途</strong>
-                                <button className="terminal-button secondary" type="button" disabled={busy}
+                                <button className="terminal-button secondary" type="button" disabled={busy || retryWork}
                                     onClick={() => run(() => badgeRequest(choice.code, choice.intent), { focus: true })}>{choice.intent === 'leave' ? '按工牌离岗' : '按工牌登录或交接'}</button>
-                                {worker && <button className="terminal-button secondary" type="button" disabled={busy}
-                                    onClick={() => run(() => workRequest('/scan', { code: choice.code.trim(), ...context(job) }, choice.code.trim()), { focus: true })}>按作业扫码</button>}
+                                {worker && <button className="terminal-button secondary" type="button" disabled={busy || retryWork}
+                                    onClick={() => run(() => workRequest('/scan', { code: choice.code, ...choice.target }, choice), { focus: true })}>按作业扫码</button>}
                             </div>}
                             {choice?.items && <div className="terminal-choices">
                                 <strong>选择本次办理的工序</strong>
-                                {choice.items.map((item) => <button key={item.step} className="terminal-button secondary" type="button" disabled={busy}
-                                    onClick={() => run(() => workRequest('/scan', { code: choice.code, selected_step: item.step,
-                                        selected_cycle: item.cycle, selected_release: choice.release }, choice.code), { focus: true })}>{item.name}</button>)}
+                                {choice.items.map((item) => <button key={item.step} className="terminal-button secondary" type="button" disabled={busy || retryWork}
+                                    onClick={() => run(() => workRequest('/scan', { code: choice.code, ...choice.target,
+                                        selected_step: item.step, selected_cycle: item.cycle, selected_release: choice.release }, choice), { focus: true })}>{item.name}</button>)}
                             </div>}
+                            {choice && <button type="button" className="terminal-text-button" disabled={busy || retryWork}
+                                onClick={() => { setChoice(null); setNotice(null); focusScanner(); }}>取消本次选择</button>}
                         </section>
-                        {worker && !badgeMode && <section className="terminal-card terminal-work" aria-live="polite">
+                        {worker && <section className="terminal-card terminal-work" inert={Boolean(badgeMode)}>
                             <div className="terminal-card-label"><ClipboardList size={18} aria-hidden="true" />当前作业</div>
                             {job ? <>
                                 <div className="terminal-job-heading">
-                                    <h2>{job.step_name}</h2>
+                                    <h2>{job.choices ? '待选择工序' : job.step_name}</h2>
                                     {job.active && <span className="terminal-running"><Activity size={15} aria-hidden="true" />{job.mine ? '本人作业中' : '作业已开工'}</span>}
                                 </div>
                                 <div className="terminal-job-meta">
@@ -273,8 +372,14 @@ export default function StationTerminal() {
                                     {job.product && <span>{job.product}</span>}
                                     {job.serial && <span>SN <strong>{job.serial}</strong></span>}
                                 </div>
-                                <StationNext key={[job.unit, job.step, job.cycle, job.mode, job.next?.kind, job.next?.key].join(':')} job={job} action={action} busy={busy} />
-                                {job.sop && <div className="terminal-sop"><h3>作业指导</h3><div>{job.sop}</div></div>}
+                                {job.sop && !job.choices && <div className="terminal-sop"><h3>作业指导</h3><div>{job.sop}</div></div>}
+                                <StationNext key={[worker.session_id, job.order_id, job.unit, job.release, job.step, job.cycle, job.preparation, job.mode, job.next?.kind, job.next?.key].join(':')}
+                                    job={job} station={station.id} action={action} busy={actionLocked} />
+                                {job.finish_requested && <div className="terminal-actions-row">
+                                    {job.next?.kind === 'finish' && <button type="button" disabled={actionLocked} className="terminal-button"
+                                        onClick={() => action('continue')}>登记完工</button>}
+                                    <button type="button" disabled={actionLocked} className="terminal-button secondary" onClick={() => action('cancel_finish')}>撤销待完工</button>
+                                </div>}
                             </> : <div className="terminal-no-job"><h2>等待可执行作业</h2><p>{desk?.waiting ?? '正在核对当前工位的任务。'}</p></div>}
                         </section>}
                     </div>
@@ -284,9 +389,9 @@ export default function StationTerminal() {
     );
 }
 
-function CheckFields({ items }) {
+function CheckFields({ items, checked = [] }) {
     return items.map(({ key, label }) => <label key={key} className="terminal-check">
-        <input name="checks" type="checkbox" value={key} required />{label}
+        <input name="checks" type="checkbox" value={key} defaultChecked={checked.includes(key)} required />{label}
     </label>);
 }
 
@@ -307,10 +412,31 @@ function formValues(event) {
     };
 }
 
-function StationNext({ job, action, busy }) {
+function PersonalTestEntry({ job, station }) {
+    const [copied, setCopied] = useState(false);
+    const query = new URLSearchParams({ unit: job.unit, node: 'm-' + job.step, workstation: station });
+    const address = window.location.origin + '/operator/work-order/' + job.order_id + '/traveler?' + query;
+
+    return <>
+        <p>在已个人登录的设备打开本台工艺流转卡，在「本工位测试」登记人工实测结果。</p>
+        {navigator.clipboard?.writeText ? <button type="button" className="terminal-button secondary" onClick={async () => {
+            try {
+                await navigator.clipboard.writeText(address);
+                setCopied(true);
+            } catch {
+                setCopied(false);
+            }
+        }}>{copied ? '已复制本台流转卡地址' : '复制本台流转卡地址'}</button> : null}
+        <code className="terminal-step-instruction">{address}</code>
+    </>;
+}
+
+function StationNext({ job, station, action, busy }) {
     const [signature, setSignature] = useState(null);
     const [method, setMethod] = useState('password');
+    const [inspectionChecks, setInspectionChecks] = useState([]);
     const next = job.next;
+    if (job.choices) return <p className="terminal-instruction">扫描本台实物 SN 后选择待办工序。</p>;
     if (job.waiting) return <p className="terminal-instruction">{job.waiting}</p>;
     if (job.mode === 'preparation') return <div className="terminal-action">
         <p>{job.text}</p><button type="button" className="terminal-button" disabled={busy} onClick={() => action('preparation')}>确认{job.name}</button>
@@ -323,8 +449,8 @@ function StationNext({ job, action, busy }) {
         </form>;
     }
     if (job.mode === 'confirm_label') return <div className="terminal-action">
-        <p>打印并粘贴 SN 标签后，扫描本台实物标签开工。</p>
-        <a className="terminal-button secondary" href={base + '/label/' + job.unit} target="_blank" rel="noreferrer"><Printer size={17} aria-hidden="true" />打印 SN 标签</a>
+        <p>{job.can_print ? '打印并粘贴 SN 标签后，扫描本台实物标签开工。' : '扫描已贴在本台实物上的 SN。需要打印时，请先配置带扫码字段的整机标签模板。'}</p>
+        {job.can_print && <a className="terminal-button secondary" href={base + '/label/' + job.unit} target="_blank" rel="noreferrer"><Printer size={17} aria-hidden="true" />打印 SN 标签</a>}
     </div>;
     if (job.mode === 'start') return <p className="terminal-instruction">扫描本台实物 SN 开工。</p>;
     if (job.mode === 'fqc') {
@@ -334,8 +460,8 @@ function StationNext({ job, action, busy }) {
             const data = formValues(event);
             const credential = data.get('quality_credential');
             form.reset();
-            await action('fqc', { checks: signature.checks, quality_challenge: signature.challenge,
-                quality_method: method, quality_credential: credential });
+            await action('fqc', { checks: inspectionChecks, quality_challenge: signature.challenge,
+                quality_method: method, quality_credential: credential }, false);
         }}>
             <h3>本人签字核验</h3>
             <label className="terminal-field"><span>核验方式</span>
@@ -343,17 +469,18 @@ function StationNext({ job, action, busy }) {
             </label>
             <label className="terminal-field"><span>{method === 'pin' ? '个人 PIN' : '个人密码'}</span><input name="quality_credential" type="password" required maxLength={512} autoComplete="off" /></label>
             <div className="terminal-actions-row"><button className="terminal-button" type="submit" disabled={busy}>签署放行</button>
-                <button className="terminal-button secondary" type="button" onClick={() => setSignature(null)}>返回检查</button></div>
+                <button className="terminal-button secondary" type="button" disabled={busy} onClick={() => setSignature(null)}>返回检查</button></div>
         </form>;
         return <form className="terminal-action" onSubmit={async (event) => {
             const checks = formValues(event).checks;
             const result = await action('fqc_prepare', { checks }, false);
             if (result?.signature) {
-                setSignature({ ...result.signature, checks });
+                setInspectionChecks(checks);
+                setSignature(result.signature);
                 setMethod(result.signature.methods[0]);
             }
         }}>
-            <h3>成品检验</h3><CheckFields items={job.checks.map((label) => ({ key: label, label }))} />
+            <h3>成品检验</h3><CheckFields items={job.checks.map((label) => ({ key: label, label }))} checked={inspectionChecks} />
             <button className="terminal-button" type="submit" disabled={busy}>发起 FQC 签放行</button>
         </form>;
     }
@@ -362,15 +489,23 @@ function StationNext({ job, action, busy }) {
         {job.presented ? <button className="terminal-button" type="button" disabled={busy} onClick={() => action('sign')}>本人签认</button>
             : <p>扫描本台实物 SN 后签认。</p>}
     </div>;
-    if (!job.mine && !(job.presented && (next.kind === 'ipqc' || next.test?.can_review))) {
+    if (!job.presented && (next.kind === 'ipqc' || next.review_pending)) {
+        return <p className="terminal-instruction">扫描本台实物 SN 后{next.kind === 'ipqc' ? '登记巡检' : '复核测试报告'}。</p>;
+    }
+    if (!job.mine && !(job.presented && (next.kind === 'ipqc' || next.review_pending))) {
         return <p className="terminal-instruction">扫描本台实物 SN 接手。</p>;
     }
     if (next.kind === 'material') return <div className="terminal-action"><h3>{next.name}</h3>
+        {job.finish_requested && <p>请补扫实际已安装物料的批次。剩余要求满足后系统会登记完工。</p>}
         <ul className="terminal-materials">{next.materials.map((item) => <li key={item.code + ':' + item.revision}><strong>{item.code}</strong>
             {item.revision && <span>{item.revision}</span>}<span>已装 {item.installed} / {item.required}</span></li>)}</ul>
-        <form className="terminal-actions-row" onSubmit={(event) => {
+        <form className="terminal-actions-row" onSubmit={async (event) => {
+            const form = event.currentTarget;
             const values = formValues(event);
-            return action('material', { code: values.get('material'), quantity: values.get('quantity') });
+            const code = values.get('material');
+            const quantity = values.get('quantity');
+            const result = await action('material', { code, quantity });
+            if (result && form.elements.material?.value === code && form.elements.quantity?.value === quantity) form.reset();
         }}>
             <label className="terminal-field"><span>批次码</span><input name="material" maxLength={100} required autoComplete="off" /></label>
             <label className="terminal-field compact"><span>数量</span><input name="quantity" type="number" min="0.001" step="0.001" required defaultValue="1" /></label>
@@ -389,7 +524,11 @@ function StationNext({ job, action, busy }) {
             const values = formValues(event);
             return action(next.kind, { checks: values.checks, records: values.records });
         }}>
-            <h3>{next.name}</h3><CheckFields items={checks} /><TextFields items={records} prefix="record:" />
+            <h3>{next.name}</h3>
+            {configured && next.fields.filter((entry) => entry.kind === 'instruction').map((entry) => (
+                <p key={entry.id} className="terminal-step-instruction">{entry.parameters?.text}</p>
+            ))}
+            <CheckFields items={checks} /><TextFields items={records} prefix="record:" />
             <button className="terminal-button" type="submit" disabled={busy}>保存作业记录</button>
         </form>;
     }
@@ -410,17 +549,35 @@ function StationNext({ job, action, busy }) {
         <button className="terminal-button" type="button" disabled={busy} onClick={() => action('timed')}>开始当前作业</button></div>;
     if (next.kind === 'test') {
         const test = next.test;
+        const canRun = job.mine && test?.can_test;
+        const reviews = next.review_pending && job.presented
+            ? test.reports.filter((report) => report.status === 'review' && report.task_id === test.task) : [];
         return <div className="terminal-action"><h3>{next.name}</h3>
-            {test?.can_test && !test.task && <button className="terminal-button" type="button" disabled={busy} onClick={() => action('test_open')}>登记测试任务</button>}
-            {test?.mine && !test.started && <button className="terminal-button" type="button" disabled={busy} onClick={() => action('test_start')}>登记仪器开测</button>}
-            {test?.mine && test.started && <form className="terminal-actions-row" onSubmit={(event) => action('test_match', { run_key: formValues(event).get('run_key') })}>
+            {!reviews.length && (!canRun || (test.task && !test.mine)) && <p>{test?.task ? '等待测试员提交本台的合格报告。' : '等待有资质的测试员为本台登记测试任务。'}</p>}
+            {!reviews.length && canRun && !test.task && <button className="terminal-button" type="button" disabled={busy} onClick={() => action('test_open')}>登记测试任务</button>}
+            {!reviews.length && canRun && test.mine && !test.started && <>
+                <p>在仪器开始本台测试后，登记开测。</p>
+                <button className="terminal-button" type="button" disabled={busy} onClick={() => action('test_start')}>登记仪器开测</button>
+            </>}
+            {!reviews.length && canRun && test.mine && test.started && next.mode === 'manual' && <PersonalTestEntry job={job} station={station} />}
+            {!reviews.length && canRun && test.mine && test.started && next.mode !== 'manual' && <form className="terminal-action" onSubmit={async (event) => {
+                const form = event.currentTarget;
+                const run_key = formValues(event).get('run_key');
+                const result = await action('test_match', { run_key });
+                if (result && form.elements.run_key?.value === run_key) form.reset();
+            }}>
+                <p>设备报告会按任务自动关联。已有报告待核对时，请以仪器和报告原件上的运行号关联。</p>
                 <label className="terminal-field"><span>核对仪器运行号</span><input name="run_key" maxLength={120} autoComplete="off" required /></label>
                 <button className="terminal-button secondary" type="submit" disabled={busy}>关联已收到报告</button>
             </form>}
-            {test?.can_review && test.reports.filter((report) => report.status === 'review' && report.task_id === test.task).map((report) =>
+            {reviews.map((report) =>
                 <form key={report.id} className="terminal-action" onSubmit={(event) => action('test_review', { report: report.id, reason: formValues(event).get('reason') })}>
+                    {report.reason && <p>{report.reason}</p>}
+                    {report.comparison?.measurements.filter((reading) => reading.pass === false).map((reading) => (
+                        <p key={reading.id}>{reading.id} · {String(reading.value)} {reading.unit} · 超出工艺限值</p>
+                    ))}
                     <label className="terminal-field"><span>{report.run_key} · 复核意见</span><input name="reason" maxLength={1500} required /></label>
-                    <button className="terminal-button secondary" type="submit" disabled={busy}>记录质量复核</button>
+                    <button className="terminal-button secondary" type="submit" disabled={busy}>确认不合格并要求复测</button>
                 </form>)}
         </div>;
     }
@@ -433,5 +590,5 @@ function StationNext({ job, action, busy }) {
         <label className="terminal-field"><span>巡检记录</span><input name="reason" maxLength={1500} required /></label>
         <button className="terminal-button" type="submit" disabled={busy}>登记巡检</button>
     </form>;
-    return <p className="terminal-instruction">{job.finish_requested && next.kind === 'finish' ? '正在确认完工记录。' : next.name}</p>;
+    return <p className="terminal-instruction">{job.finish_requested && next.kind === 'finish' ? '本工序已具备完工条件，请确认登记。' : next.name}</p>;
 }

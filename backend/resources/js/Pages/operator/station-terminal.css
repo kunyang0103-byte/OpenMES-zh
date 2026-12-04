@@ -26,7 +26,8 @@
     display: inline-flex; align-items: center; gap: 6px; min-height: 42px; padding: 7px 12px;
     border: 1px solid #66838b; border-radius: 8px; color: white; background: transparent; font-weight: 650;
 }
-.terminal-account button:hover, .terminal-account button[aria-pressed="true"] { background: #315662; }
+.terminal-account button:not(:disabled):hover, .terminal-account button[aria-pressed="true"] { background: #315662; }
+.terminal-account button:disabled, .terminal-text-button:disabled { opacity: .55; }
 .terminal-main { padding-block: clamp(22px, 5vw, 56px); }
 .terminal-grid { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 22px; align-items: start; }
 .terminal-grid-single { max-width: 620px; margin-inline: auto; grid-template-columns: minmax(0, 1fr); }
@@ -54,6 +55,7 @@
 .terminal-choices { width: 100%; display: grid; gap: 8px; }
 .terminal-choices button { width: 100%; justify-content: start; }
 .terminal-work { display: grid; gap: 15px; }
+.terminal-work[inert] { opacity: .7; }
 .terminal-card-label { color: var(--terminal-primary); }
 .terminal-job-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .terminal-running { display: inline-flex; align-items: center; gap: 6px; color: #14614f; background: #e2f3eb; padding: 5px 8px; border-radius: 6px; font-size: .82rem; font-weight: 700; }
@@ -72,12 +74,16 @@
 .terminal-materials li span:last-child { margin-left: auto; }
 .terminal-sop { padding-top: 12px; border-top: 1px solid var(--terminal-line); }
 .terminal-sop div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; margin-top: 5px; }
+.terminal-step-instruction { white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-empty, .terminal-no-job { display: grid; gap: 12px; }
 .terminal-empty { max-width: 620px; margin-inline: auto; }
 .terminal-empty svg { color: var(--terminal-primary); }
 .terminal-notice { display: flex; align-items: center; gap: 9px; margin-bottom: 16px; padding: 11px 15px; border: 1px solid #b2d7c8; border-radius: 10px; background: #e3f3eb; color: #14543e; font-weight: 650; }
+.terminal-feedback { min-height: 62px; }
 .terminal-notice.is-error { border-color: #ecc4b9; background: #fff2ee; color: #8c2e23; }
+.terminal-notice.is-info { border-color: #bad2dc; background: #edf6fa; color: #264d63; }
 .terminal-notice svg { flex: 0 0 auto; }
+.terminal-retry { margin-bottom: 16px; }
 .terminal-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 740px) {

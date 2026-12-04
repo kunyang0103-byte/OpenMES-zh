@@ -534,13 +534,15 @@ function primaryOf(status) {
     return { label: __('Start'), cls: 'bg-om-accent text-white' };
 }
 
-function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
+function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus, nextTask }) {
     const prio = priorityTag(wo.priority);
     const { planned, produced, remaining, pct } = progressOf(wo);
     const due = dueInfo(wo.due_date ?? wo.completed_at, wo.status);
     const batch = currentBatch(wo);
     const step = !wo.execution_release_id && wo.uses_step_ledger ? batchCurrentStep(batch) : null;
-    const primary = wo.execution_release_id ? {label:wo.status==='DONE'?'查看记录':'工艺作业',cls:'bg-om-ink text-om-on-ink'} : primaryOf(wo.status);
+    const primary = wo.execution_release_id
+        ? { label: nextTask ? '办理当前作业' : '查看流转卡', cls: 'bg-om-ink text-om-on-ink' }
+        : primaryOf(wo.status);
     const done = wo.status === 'DONE';
     return (
         <div
@@ -600,7 +602,7 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
             <span className={`hidden md:block font-mono text-[12.5px] text-right ${due.hot ? 'text-om-blocked font-semibold' : 'text-om-muted'}`}>{due.label}</span>
             <button type="button" onClick={(e) => {
                         e.stopPropagation();
-                        if (wo.execution_release_id) router.visit('/operator/work-order/' + wo.id + '/traveler');
+                        if (wo.execution_release_id) router.visit(nextTask?.href ?? '/operator/work-order/' + wo.id + '/traveler');
                         else onSelect(wo.id);
                     }}
                     className={`text-center text-[13px] font-semibold rounded-[9px] py-2.5 cursor-pointer ${primary.cls}`}>
@@ -610,7 +612,7 @@ function QueueRow({ wo, pos, selected, onSelect, lineStatuses, cycleStatus }) {
     );
 }
 
-function QueueList({ orders, selectedId, onSelect, lineStatuses, cycleStatus, onClearFilters }) {
+function QueueList({ orders, selectedId, onSelect, lineStatuses, cycleStatus, onClearFilters, readyByOrder }) {
     const groups = groupOrders(orders);
     if (!groups.length) {
         return <FilteredEmpty onClear={onClearFilters} />;
@@ -625,11 +627,19 @@ function QueueList({ orders, selectedId, onSelect, lineStatuses, cycleStatus, on
             <div className="bg-om-card border border-om-line rounded-xl overflow-hidden">
                 {g.rows.map((wo, i) => (
                     <QueueRow key={wo.id} wo={wo} pos={i + 1} selected={wo.id === selectedId} onSelect={onSelect}
-                              lineStatuses={lineStatuses} cycleStatus={cycleStatus} />
+                              lineStatuses={lineStatuses} cycleStatus={cycleStatus} nextTask={readyByOrder.get(wo.id)} />
                 ))}
             </div>
         </section>
     ));
+}
+
+function DispatchRows({ orders }) {
+    return <ul className="space-y-1 text-sm">
+        {orders.map((order) => <li key={order.id}>
+            <Link className="text-om-accent underline" href={order.href}>{order.order_no}</Link> · {order.reason}
+        </li>)}
+    </ul>;
 }
 
 // ─── PAGE ────────────────────────────────────────────────────────────────────
@@ -696,6 +706,10 @@ export default function Queue() {
     const visibleIds = useMemo(() => new Set(visible.map((wo) => wo.id)), [visible]);
     const visibleActive = activeWorkOrders.filter((wo) => visibleIds.has(wo.id));
     const visibleCompleted = completedWorkOrders.filter((wo) => visibleIds.has(wo.id));
+    const dispatchIds = new Set(applyFilter(allOrders, filter, query, orderSearchText).map((order) => order.id));
+    const ready = (dispatchQueue?.ready ?? []).filter((order) => dispatchIds.has(order.id));
+    const waiting = (dispatchQueue?.waiting ?? []).filter((order) => dispatchIds.has(order.id));
+    const readyByOrder = new Map(ready.map((order) => [order.id, order]));
 
     const { selectedId, select, toggle, mobileOpen, closeMobile } = useOrderSelection(listSource, { autoSelect: !focused });
     const selected = listSource.find((wo) => wo.id === selectedId) ?? allOrders.find((wo) => wo.id === selectedId) ?? null;
@@ -811,19 +825,16 @@ export default function Queue() {
                         <Link className="text-om-accent underline" href="/operator/production-time/corrections">工时补正</Link>
                     </nav>
                 )}
-                {dispatchQueue && (dispatchQueue.ready.length > 0 || dispatchQueue.waiting.length > 0) && (
-                    <section className="mb-4 grid gap-4 rounded-xl border border-om-line bg-om-card p-4 md:grid-cols-2" aria-label="逐台作业顺序">
-                        {[['当前可做', dispatchQueue.ready], ['等待处理', dispatchQueue.waiting]].map(([title, orders]) => (
-                            <div key={title}>
-                                <h2 className="mb-2 font-semibold">{title}</h2>
-                                {orders.length === 0 && <p className="text-sm text-om-muted">暂无工单</p>}
-                                <ol className="space-y-1 text-sm">
-                                    {orders.map((order) => <li key={order.id}><Link className="text-om-accent underline" href={order.href}>
-                                        {order.order_no}
-                                    </Link> · {order.reason}</li>)}
-                                </ol>
-                            </div>
-                        ))}
+                {(ready.length > 0 || waiting.length > 0) && (
+                    <section className="mb-4 grid gap-4 rounded-xl border border-om-line bg-om-card p-4" aria-label="逐台作业顺序">
+                        {ready.length > 0 && <div>
+                            <h2 className="mb-2 font-semibold">当前可做</h2>
+                            <DispatchRows orders={ready} />
+                        </div>}
+                        {waiting.length > 0 && <details open={ready.length === 0 || undefined}>
+                            <summary className="cursor-pointer font-semibold">等待处理（{waiting.length}）</summary>
+                            <div className="mt-2"><DispatchRows orders={waiting} /></div>
+                        </details>}
                     </section>
                 )}
 
@@ -940,7 +951,7 @@ export default function Queue() {
                 {/* ── List view (grouped by status) ── */}
                 {view === 'list' && (
                     <QueueList orders={visible} selectedId={selectedId} onSelect={focused ? toggle : select}
-                               lineStatuses={lineStatuses} cycleStatus={cycleStatus} onClearFilters={clearFilters} />
+                               lineStatuses={lineStatuses} cycleStatus={cycleStatus} onClearFilters={clearFilters} readyByOrder={readyByOrder} />
                 )}
 
                 {view !== 'list' && (
