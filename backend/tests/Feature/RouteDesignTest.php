@@ -737,9 +737,10 @@ class RouteDesignTest extends TestCase
             ->where('canCreateTemplate', true)->where('canManageProducts', false)
             ->where('unassignedRevisions.0.id', $revision->id));
         $this->get($templates.'/create')->assertOk();
-        $this->post($templates, ['name' => '原生新模板'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->post($templates, ['name' => '原生新模板', 'is_active' => false])->assertRedirect()->assertSessionHasNoErrors();
         $template = $product->processTemplates()->where('name', '原生新模板')->sole();
         $this->assertSame(4, $template->version);
+        $this->assertFalse($template->is_active);
         $this->assertNull($revision->fresh()->process_template_id);
         $link = $templates.'/'.$template->id;
         $selected = NativeProcessRouting::url($template, $revision->id);
@@ -752,6 +753,7 @@ class RouteDesignTest extends TestCase
             ->assertRedirect($selected.'&version=0&section=workstations')->assertSessionHasNoErrors();
         $this->get($selected)->assertInertia(fn (AssertableInertia $page) => $page
             ->where('routeDesign.engineer', true)->where('routeDesign.draft.design.steps', []));
+        $this->get($base)->assertInertia(fn (AssertableInertia $page) => $page->where('routing.0.is_effective', true));
         $this->assertSame($template->id, $revision->fresh()->process_template_id);
         $this->assertTrue($revision->fresh()->isReleased());
         $this->assertSame(1, $legacy->steps()->count());

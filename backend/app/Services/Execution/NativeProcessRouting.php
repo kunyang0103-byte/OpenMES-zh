@@ -101,7 +101,9 @@ class NativeProcessRouting
                 'id' => $revision->id,
                 'revision_code' => $revision->revision_code,
                 'status' => $revision->lifecycle_status->value,
-                'is_effective' => $revision->isSelectable() && $template->is_active,
+                // Explicitly selected released revisions pin their own template.
+                // The template's active flag controls the unversioned fallback.
+                'is_effective' => $revision->isSelectable(),
                 'process_template_id' => $template->id,
                 'step_count' => $steps->count(),
                 'assigned_station_count' => $steps->whereNotNull('workstation_id')->count(),
