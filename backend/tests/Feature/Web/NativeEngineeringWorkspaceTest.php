@@ -116,6 +116,48 @@ class NativeEngineeringWorkspaceTest extends TestCase
         $this->from($bomUrl)->put($mutation, $draft)->assertRedirect($bomUrl)->assertSessionHasNoErrors();
     }
 
+    public function test_a_delayed_redirect_reports_its_own_save_even_after_another_engineer_saves(): void
+    {
+        [$product, $template, $revision] = $this->routeContext();
+        $first = User::factory()->supervisor()->create()->givePermissionTo(Execution::ENGINEER);
+        $second = User::factory()->supervisor()->create()->givePermissionTo(Execution::ENGINEER);
+        $url = route('admin.product-types.process-templates.show', [$product, $template]);
+        $draftUrl = route('admin.product-types.process-templates.show', [
+            $product, $template, 'revision' => $revision->id, 'version' => 0,
+        ]);
+        $mutation = "{$url}/routing/{$revision->id}/draft";
+
+        $this->actingAs($first)->post($mutation)->assertRedirect($draftUrl);
+        $initial = $this->get($draftUrl)->inertiaProps('routeDesign.draft');
+        $firstDesign = [...$initial['design'], 'title' => 'First engineer save'];
+        $this->from($draftUrl)->put($mutation, ['token' => $initial['token'], 'design' => $firstDesign, 'request_id' => 'save_first'])
+            ->assertRedirect($draftUrl)->assertSessionHasNoErrors()->assertSessionHas('route_draft_save');
+        $firstReceipt = session('route_draft_save');
+        $firstToken = $firstReceipt['save']['token'];
+        $this->assertNotSame($initial['token'], $firstToken);
+
+        $afterFirst = $this->actingAs($second)->get($draftUrl)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('routeDesign.saveReceipt', null)->where('routeDesign.draft.token', $firstToken))
+            ->inertiaProps('routeDesign.draft');
+        $secondDesign = [...$afterFirst['design'], 'title' => 'Second engineer save'];
+        $this->from($draftUrl)->put($mutation, ['token' => $firstToken, 'design' => $secondDesign, 'request_id' => 'save_second'])
+            ->assertRedirect($draftUrl)->assertSessionHasNoErrors()->assertSessionHas('route_draft_save');
+        $secondToken = session('route_draft_save.save.token');
+        $this->assertNotSame($firstToken, $secondToken);
+
+        $this->actingAs($first)->withSession(['route_draft_save' => $firstReceipt])->get($draftUrl)
+            ->assertInertia(fn (AssertableInertia $page) => $page
+                ->where('routeDesign.saveReceipt', ['request_id' => 'save_first', 'previous_token' => $initial['token'], 'token' => $firstToken])
+                ->where('routeDesign.draft.token', $secondToken)
+                ->where('routeDesign.draft.design.title', 'Second engineer save'));
+
+        $this->from($draftUrl)->put($mutation, ['token' => $firstToken, 'design' => $secondDesign, 'request_id' => 'save_stale_same_design'])
+            ->assertRedirect($draftUrl)->assertSessionHasErrors('execution');
+        $this->from($draftUrl)->put($mutation, ['token' => $secondToken, 'design' => $secondDesign, 'request_id' => 'save_unchanged'])
+            ->assertRedirect($draftUrl)->assertSessionHasNoErrors()
+            ->assertSessionHas('route_draft_save.save', ['request_id' => 'save_unchanged', 'previous_token' => $secondToken, 'token' => $secondToken]);
+    }
+
     public function test_operator_and_quality_cannot_start_a_native_draft_and_admin_can_still_open_the_template(): void
     {
         [$product, $template, $revision] = $this->routeContext();

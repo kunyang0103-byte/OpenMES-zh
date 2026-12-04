@@ -97,6 +97,9 @@ class RouteDesignController extends Controller
         $draft = $versions->firstWhere('version', 0);
         $published = $selected > 0 ? $versions->firstWhere('version', $selected) : null;
         abort_if($selected > 0 && ! $published, 404);
+        $receipt = $request->session()->get('route_draft_save');
+        $saveReceipt = $engineer && $selected === 0 && $receipt && $receipt['revision_id'] === $product->id && $receipt['actor_id'] === $actor->id
+            ? $receipt['save'] : null;
         [$erpRef, $erpRows] = RouteCompiler::erpRows($product);
         $operationTemplates = $engineer ? DB::table('execution_operation_templates')
             ->where('tenant_id', $actor->tenant_id)->orderBy('name')->get()->map(fn ($row) => [
@@ -115,6 +118,7 @@ class RouteDesignController extends Controller
             'engineer' => $engineer && $product->isReleased(),
             'product' => ['id' => $product->id, 'name' => $product->productType->name, 'code' => $product->productType->code, 'revision' => $product->revision_code],
             'draft' => $draftReader && $draft ? ['token' => $draft->edit_token, 'design' => RouteDesignService::definition($draft)] : null,
+            'saveReceipt' => $saveReceipt,
             'inspection' => $draftReader && $draft && ! $published ? $this->designs->inspection($product, $draft, $actor) : null,
             'published' => $published ? RouteDesignService::frozen($published) : null,
             'selectedVersion' => $selected,
@@ -145,12 +149,24 @@ class RouteDesignController extends Controller
 
     public function save(Request $request): RedirectResponse
     {
-        $data = $request->validate(['token' => 'required|string|size:26', 'design' => 'required|array']);
+        $data = $request->validate([
+            'token' => 'required|string|size:26',
+            'design' => 'required|array',
+            'request_id' => 'nullable|string|max:64',
+        ]);
         $actor = $request->user();
         $revision = $this->revisionForMutation($request);
-        $this->designs->save($revision, $data['design'], $data['token'], $actor);
+        $savedToken = $this->designs->save($revision, $data['design'], $data['token'], $actor);
+        $response = $this->backToDraft($request, $revision)->with('success', '路线草稿已保存。');
+        if (isset($data['request_id'])) {
+            $response->with('route_draft_save', [
+                'actor_id' => $actor->id,
+                'revision_id' => $revision->id,
+                'save' => ['request_id' => $data['request_id'], 'previous_token' => $data['token'], 'token' => $savedToken],
+            ]);
+        }
 
-        return $this->backToDraft($request, $revision)->with('success', '路线草稿已保存。');
+        return $response;
     }
 
     public function discard(Request $request): RedirectResponse

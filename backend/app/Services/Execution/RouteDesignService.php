@@ -104,24 +104,27 @@ class RouteDesignService
         ];
     }
 
-    public function save(ProductRevision $revision, array $design, string $token, User $actor): void
+    public function save(ProductRevision $revision, array $design, string $token, User $actor): string
     {
         Execution::authorize($actor, Execution::ENGINEER);
         $design = RouteDesignInput::route($design, $actor->tenant_id);
-        DB::transaction(function () use ($revision, $design, $token, $actor) {
+        return DB::transaction(function () use ($revision, $design, $token, $actor): string {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
             $original = self::definition($draft);
             if ($original === $design) {
-                return;
+                return $draft->edit_token;
             }
             $semantic = $design;
             unset($original['graph']['positions'], $semantic['graph']['positions']);
             $line = isset($design['line_id']) ? Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
+            $savedToken = (string) Str::ulid();
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
-                'edit_token' => Str::ulid(), 'edited_by' => $semantic === $original ? $draft->edited_by : $actor->id, 'updated_at' => now(),
+                'edit_token' => $savedToken, 'edited_by' => $semantic === $original ? $draft->edited_by : $actor->id, 'updated_at' => now(),
             ]);
+
+            return $savedToken;
         });
     }
 

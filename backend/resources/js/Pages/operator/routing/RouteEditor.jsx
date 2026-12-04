@@ -510,16 +510,22 @@ export default function RouteEditor({ props, url, draft, serverToken, onDirty, i
         event.preventDefault();
         if (processing || !dirty || preview || conflict) return;
         const fqc = (design.fqc ?? []).map((item) => item.trim()).filter(Boolean);
+        const requestId = uniqueId('save');
         let responded = false;
         setSaveError('');
-        router.put(url + '/draft', { token: editToken, design: { ...design, fqc } }, {
+        router.put(url + '/draft', { token: editToken, request_id: requestId, design: { ...design, fqc } }, {
             preserveScroll: true,
             onStart: () => setProcessing(true),
             onSuccess: (page) => {
                 responded = true;
-                const currentDraft = (page.props.routeDesign ?? page.props).draft;
-                if (!currentDraft) return setSaveError('当前草稿已变更。此页保留你的修改。');
-                setEditToken(currentDraft.token);
+                const { draft: currentDraft, saveReceipt } = page.props.routeDesign ?? page.props;
+                if (!saveReceipt || saveReceipt.request_id !== requestId || saveReceipt.previous_token !== editToken) {
+                    return setSaveError('未能核实本次保存结果，修改仍保留在此页。');
+                }
+                if (currentDraft?.token !== saveReceipt.token) {
+                    return setSaveError('当前草稿已变更。此页保留你的修改。');
+                }
+                setEditToken(saveReceipt.token);
                 setSaved(design);
                 setNotice('');
             },
