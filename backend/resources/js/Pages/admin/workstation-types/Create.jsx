@@ -4,7 +4,7 @@ import ResourceForm from '../../../components/ResourceForm';
 import { WORKSTATION_TYPE_FIELDS, workstationTypeInitial } from './fields';
 import { __ } from '../../../lib/i18n';
 
-export default function WorkstationTypeCreate() {
+export default function WorkstationTypeCreate({ stationReturn }) {
     return (
         <div className="max-w-7xl mx-auto">
             <Head title={__('New Workstation Type')} />
@@ -13,9 +13,9 @@ export default function WorkstationTypeCreate() {
                 action="/admin/workstation-types"
                 method="post"
                 fields={WORKSTATION_TYPE_FIELDS}
-                initial={workstationTypeInitial(null)}
+                initial={{ ...workstationTypeInitial(null), return_line_id: stationReturn?.line, return_workstation_id: stationReturn?.workstation }}
                 submitLabel={__('Create')}
-                cancelHref="/admin/workstation-types"
+                cancelHref={stationReturn?.url ?? '/admin/workstation-types'}
             />
         </div>
     );

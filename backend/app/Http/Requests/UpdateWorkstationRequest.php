@@ -23,9 +23,9 @@ class UpdateWorkstationRequest extends FormRequest
             'code' => ['required', 'string', 'max:50', 'unique:workstations,code,'.$this->route('workstation')->id],
             'name' => ['required', 'string', 'max:255'],
             'workstation_type' => ['nullable', 'string', 'max:100'],
-            'workstation_type_id' => StoreWorkstationRequest::primaryTypeRules($this->route('workstation')->workstation_type_id),
+            'workstation_type_id' => StoreWorkstationRequest::primaryTypeRules($this->route('line')->tenant_id, $this->route('workstation')->workstation_type_id),
             'is_active' => ['boolean'],
-            ...StoreWorkstationRequest::executionRules(),
+            ...StoreWorkstationRequest::executionRules($this->route('line')->tenant_id),
         ];
 
         if (! $this->user()->can('administerProduction', Line::class)) {

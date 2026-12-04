@@ -4712,6 +4712,8 @@
   "Workstation Type": "工位类型",
   "Primary Workstation Type": "主要工位类型",
   "Additional Workstation Capabilities": "附加工位能力",
+  "Shared workstation type": "共享工位类型",
+  "Organization workstation type": "本组织工位类型",
   "Workstation Types": "工位类型",
   "Workstation View": "工位视图",
   "Workstation View Columns": "工位视图显示列",

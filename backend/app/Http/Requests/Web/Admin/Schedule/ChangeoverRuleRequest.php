@@ -4,6 +4,7 @@ namespace App\Http\Requests\Web\Admin\Schedule;
 
 use App\Models\ChangeoverRule;
 use App\Models\Workstation;
+use App\Models\WorkstationType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Validator;
@@ -50,7 +51,7 @@ class ChangeoverRuleRequest extends FormRequest
             'attribute' => ['required', Rule::in(ChangeoverRule::ATTRIBUTES)],
             'from_value' => ['nullable', 'string', 'max:255'],
             'to_value' => ['nullable', 'string', 'max:255'],
-            'workstation_type_id' => ['nullable', 'integer', Rule::exists('workstation_types', 'id')->whereNull('deleted_at')],
+            'workstation_type_id' => ['nullable', 'integer', WorkstationType::referenceRule($this->user()->tenant_id)],
             'workstation_id' => ['nullable', 'integer', Rule::exists('workstations', 'id')->whereNull('deleted_at')],
             'setup_minutes' => ['required', 'integer', 'min:0', 'max:10080'],
             'is_active' => ['boolean'],

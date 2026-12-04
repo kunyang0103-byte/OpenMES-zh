@@ -13,7 +13,10 @@ class WorkstationTypeController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
-        $query = WorkstationType::query()->withCount('workstations');
+        $tenantId = $request->user()->tenant_id;
+        $query = WorkstationType::availableTo($tenantId)->withCount([
+            'workstations' => fn ($stations) => $stations->whereHas('line', fn ($lines) => $lines->where('tenant_id', $tenantId)),
+        ]);
         if (!$request->boolean('include_inactive')) {
             $query->where('is_active', true);
         }
@@ -27,10 +30,12 @@ class WorkstationTypeController extends Controller
         return response()->json(['data' => $query->orderBy('name')->get()]);
     }
 
-    public function show(WorkstationType $workstationType): JsonResponse
+    public function show(Request $request, WorkstationType $workstationType): JsonResponse
     {
         $this->authorize('view', $workstationType);
-        $workstationType->loadCount('workstations');
+        $workstationType->loadCount([
+            'workstations' => fn ($stations) => $stations->whereHas('line', fn ($lines) => $lines->where('tenant_id', $request->user()->tenant_id)),
+        ]);
         return response()->json(['data' => $workstationType]);
     }
 

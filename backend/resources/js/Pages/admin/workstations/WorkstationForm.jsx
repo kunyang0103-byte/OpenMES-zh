@@ -22,8 +22,9 @@ const LABEL_ACTIONS = [
 ];
 
 export default function WorkstationForm({ line, workstation = null, workers = [], customFields = [], onSuccess, onCancel }) {
-    const { executionCapabilities = [], canAdministerProduction = true } = usePage().props;
+    const { executionCapabilities = [], canAdministerProduction = true, canManageWorkstationTypes = false } = usePage().props;
     const editing = workstation != null;
+    const typeCreateHref = `/admin/workstation-types/create?return_line_id=${line.id}${editing ? `&return_workstation_id=${workstation.id}` : ''}`;
     const assignedWorkerIds = workers
         .filter((w) => editing && w.workstation_id === workstation.id)
         .map((w) => w.id);
@@ -149,7 +150,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                         {form.errors.workstation_type_id && <span className="mt-1 block text-xs text-om-blocked">{form.errors.workstation_type_id}</span>}
                     </label>
                     <p className="text-sm font-medium text-om-muted">{__('Additional Workstation Capabilities')}</p>
-                    {executionCapabilities.length ? executionCapabilities.map((capability) => (
+                    {executionCapabilities.map((capability) => (
                         <Checkbox
                             key={capability.id}
                             label={`${capability.name} · ${capability.code}`}
@@ -158,7 +159,10 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                                 ? [...form.data.execution_capability_ids, capability.id]
                                 : form.data.execution_capability_ids.filter((id) => id !== capability.id))}
                         />
-                    )) : <p className="text-sm text-om-muted">请先在工位类型中维护标准能力。</p>}
+                    ))}
+                    {canManageWorkstationTypes && <Link href={typeCreateHref} className="inline-block text-sm text-om-accent hover:underline">
+                        {__('New Workstation Type')}
+                    </Link>}
                     <label className="block text-sm font-medium text-om-muted">
                         并行容量（台）
                         <input

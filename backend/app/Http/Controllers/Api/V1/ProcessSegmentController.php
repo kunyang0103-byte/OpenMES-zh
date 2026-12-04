@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\ProcessSegment;
+use App\Models\WorkstationType;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -121,7 +122,7 @@ class ProcessSegmentController extends Controller
             'name'                       => [$isUpdate ? 'sometimes' : 'required', 'string', 'max:255'],
             'description'                => ['nullable', 'string'],
             'segment_type'               => [$isUpdate ? 'sometimes' : 'required', Rule::in(ProcessSegment::TYPES)],
-            'workstation_type_id'        => ['nullable', 'integer', 'exists:workstation_types,id'],
+            'workstation_type_id'        => ['nullable', 'integer', WorkstationType::referenceRule($segment === null ? $tenantId : $segment->tenant_id)],
             'estimated_duration_minutes' => ['nullable', 'integer', 'min:0', 'max:100000'],
             'required_operators'         => ['nullable', 'integer', 'min:1', 'max:50'],
             'standard_instruction'       => ['nullable', 'string'],

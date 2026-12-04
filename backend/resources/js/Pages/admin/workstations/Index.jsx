@@ -9,7 +9,7 @@ import useConfirm from '../../../components/useConfirm';
 import { __ } from '../../../lib/i18n';
 
 export default function WorkstationsIndex() {
-    const { line, workstations = [], workers = [], customFields = [], canAdministerProduction = true } = usePage().props;
+    const { line, workstations = [], workers = [], customFields = [], canAdministerProduction = true, canManageWorkstationTypes = false } = usePage().props;
     const [editing, setEditing] = useState(null);
     const [creating, setCreating] = useState(false);
     const closeDrawer = () => { setEditing(null); setCreating(false); };
@@ -46,13 +46,18 @@ export default function WorkstationsIndex() {
                         <h1 className="text-[28px] font-semibold tracking-tight text-om-ink">{__('Workstations')}</h1>
                         <p className="text-sm text-om-muted mt-1">{line.name}</p>
                     </div>
-                    <button type="button"
+                    <div className="flex flex-wrap items-center gap-2">
+                        {canManageWorkstationTypes && <Link href="/admin/workstation-types" className="rounded-om-sm border border-om-line px-4 py-2 text-sm font-medium text-om-ink hover:bg-om-chip">
+                            {__('Workstation Types')}
+                        </Link>}
+                        <button type="button"
                         onClick={() => { setEditing(null); setCreating(true); }}
                         className="inline-flex items-center gap-1.5 bg-om-ink text-om-on-ink px-4 py-2 rounded-om-sm text-sm font-medium hover:bg-om-ink-hover"
                     >
                         <Icon name="plus" size={14} />
                         {__('Add Workstation')}
-                    </button>
+                        </button>
+                    </div>
                 </div>
             </div>
 

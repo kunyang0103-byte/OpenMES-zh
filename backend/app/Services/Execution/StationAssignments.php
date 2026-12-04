@@ -41,7 +41,7 @@ class StationAssignments
 
     public function stations(int $lineId, ?int $tenantId, int $capabilityId): Collection
     {
-        if (! WorkstationType::active()->whereKey($capabilityId)->exists()) {
+        if (! WorkstationType::availableTo($tenantId)->active()->whereKey($capabilityId)->exists()) {
             return new Collection;
         }
 

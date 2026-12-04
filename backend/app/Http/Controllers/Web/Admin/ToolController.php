@@ -21,10 +21,10 @@ class ToolController extends Controller
     public function index()
     {
         return Inertia::render('admin/tools/Index', [
-            'workstationTypeNames' => WorkstationType::pluck('name', 'id'),
+            'workstationTypeNames' => WorkstationType::whereNull('tenant_key')->pluck('name', 'id'),
             // Option lists for the list page's create/edit drawer. Optional, so the
             // queries only run once someone opens it — most visits never do.
-            'workstationTypes' => Inertia::optional(fn () => WorkstationType::active()->orderBy('name')->get(['id', 'name'])),
+            'workstationTypes' => Inertia::optional(fn () => WorkstationType::whereNull('tenant_key')->active()->orderBy('name')->get(['id', 'name'])),
             'customFields' => Inertia::optional(fn () => app(CustomFieldService::class)->clientConfig('tool')),
         ]);
     }
@@ -35,7 +35,7 @@ class ToolController extends Controller
     public function create()
     {
         return Inertia::render('admin/tools/Create', [
-            'workstationTypes' => WorkstationType::active()->orderBy('name')->get(['id', 'name']),
+            'workstationTypes' => WorkstationType::whereNull('tenant_key')->active()->orderBy('name')->get(['id', 'name']),
             'customFields' => app(CustomFieldService::class)->clientConfig('tool'),
         ]);
     }
@@ -50,7 +50,7 @@ class ToolController extends Controller
             'code' => 'required|string|max:50|unique:tools',
             'name' => 'required|string|max:255',
             'description' => 'nullable|string|max:2000',
-            'workstation_type_id' => 'nullable|exists:workstation_types,id',
+            'workstation_type_id' => ['nullable', WorkstationType::sharedReferenceRule()],
             'status' => 'nullable|string|in:available,in_use,maintenance,retired',
             'next_service_at' => 'nullable|date',
         ], $cf->rules('tool')), [], $cf->attributeNames('tool'));
@@ -79,7 +79,7 @@ class ToolController extends Controller
                 // the form would save it back one day earlier on every edit.
                 'next_service_at' => $tool->next_service_at?->toDateString(),
             ],
-            'workstationTypes' => WorkstationType::active()->orderBy('name')->get(['id', 'name']),
+            'workstationTypes' => WorkstationType::whereNull('tenant_key')->active()->orderBy('name')->get(['id', 'name']),
             'customFields' => app(CustomFieldService::class)->clientConfig('tool'),
         ]);
     }
@@ -94,7 +94,7 @@ class ToolController extends Controller
             'code' => 'required|string|max:50|unique:tools,code,'.$tool->id,
             'name' => 'required|string|max:255',
             'description' => 'nullable|string|max:2000',
-            'workstation_type_id' => 'nullable|exists:workstation_types,id',
+            'workstation_type_id' => ['nullable', WorkstationType::sharedReferenceRule()],
             'status' => 'nullable|string|in:available,in_use,maintenance,retired',
             'next_service_at' => 'nullable|date',
         ], $cf->rules('tool')), [], $cf->attributeNames('tool'));

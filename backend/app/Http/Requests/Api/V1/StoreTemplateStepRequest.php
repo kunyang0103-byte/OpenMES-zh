@@ -4,6 +4,7 @@ namespace App\Http\Requests\Api\V1;
 
 use App\Http\Requests\Concerns\ValidatesEquipmentParameters;
 use App\Models\TemplateStep;
+use App\Models\WorkstationType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -40,7 +41,7 @@ class StoreTemplateStepRequest extends FormRequest
             'parameters.*' => ['nullable', 'string', 'max:1000'],
             'required_operators' => ['nullable', 'integer', 'min:1'],
             'workstation_id' => ['nullable', 'integer', 'exists:workstations,id'],
-            'workstation_type_id' => ['nullable', 'integer', Rule::exists('workstation_types', 'id')->where('is_active', true)->whereNull('deleted_at')],
+            'workstation_type_id' => ['nullable', 'integer', WorkstationType::referenceRule($this->route('process_template')->productType?->tenant_id, active: true)],
         ];
     }
 }

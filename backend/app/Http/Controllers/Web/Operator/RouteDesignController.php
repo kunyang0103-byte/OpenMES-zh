@@ -118,7 +118,7 @@ class RouteDesignController extends Controller
             'lines' => Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'stations' => Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
                 ->orderBy('code')->get(['id', 'line_id', 'code', 'name']),
-            'capabilities' => WorkstationType::active()->orderBy('name')->get(['id', 'name']),
+            'capabilities' => WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('name')->get(['id', 'name']),
             'crafts' => StationCrafts::options($actor),
             'materials' => $erpRef === null ? Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->get(['id', 'code', 'name']) : [],
             'erpRef' => $erpRef, 'erpRows' => $erpRows,
@@ -181,7 +181,7 @@ class RouteDesignController extends Controller
         $actor = $request->user();
         Execution::authorize($actor, Execution::ENGINEER);
         $revision = $this->revisionForMutation($request);
-        $data = RouteDesignInput::operation($request->all());
+        $data = RouteDesignInput::operation($request->all(), $actor->tenant_id);
         $step = $data['step'];
         if (isset($step['craft_id'])) {
             StationCrafts::definition($actor, (int) $step['craft_id']);

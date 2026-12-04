@@ -14,6 +14,7 @@ use App\Sync\Shapes\ShipmentItemsRecentShape;
 use App\Sync\Shapes\ShipmentScansRecentShape;
 use App\Sync\Shapes\UnitAliasesShape;
 use App\Sync\Shapes\WorkOrdersActiveShape;
+use App\Sync\Shapes\WorkstationTypesShape;
 
 /**
  * Whitelist of shapes the HTTP proxy will serve. Clients request a shape by
@@ -104,11 +105,7 @@ class ShapeRegistry
             'columns' => ['id', 'name', 'color', 'sort_order', 'line_id', 'is_default', 'is_done_status', 'created_at', 'updated_at'],
             'where' => 'line_id IS NULL',
         ],
-        'workstation_types' => [
-            'table' => 'workstation_types',
-            'tabs' => ['structure'],
-            'columns' => ['id', 'code', 'name', 'description', 'is_active', 'created_at', 'updated_at'],
-        ],
+        'workstation_types' => WorkstationTypesShape::class,
         'subassemblies' => [
             'table' => 'subassemblies',
             'tabs' => ['structure'],

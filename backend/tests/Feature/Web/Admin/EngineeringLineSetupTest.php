@@ -3,6 +3,9 @@
 namespace Tests\Feature\Web\Admin;
 
 use App\Models\Line;
+use App\Models\Material;
+use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\Tenant;
 use App\Models\User;
@@ -11,6 +14,9 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteCompiler;
+use App\Services\Execution\RouteDesignService;
+use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationAssignments;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -33,8 +39,6 @@ class EngineeringLineSetupTest extends TestCase
         $tenant = Tenant::factory()->create();
         $engineer = User::factory()->create(['tenant_id' => $tenant->id]);
         $engineer->assignRole('Operator')->givePermissionTo(Execution::ENGINEER);
-        $primary = WorkstationType::factory()->create(['is_active' => true]);
-        $additional = WorkstationType::factory()->create(['is_active' => true]);
         $product = ProductType::factory()->create(['tenant_id' => $tenant->id, 'is_active' => true]);
 
         $this->post('/login', ['username' => $engineer->username, 'password' => 'password'])->assertRedirect();
@@ -64,7 +68,21 @@ class EngineeringLineSetupTest extends TestCase
 
         $stationUrl = "{$lineUrl}/workstations";
         $this->get("{$stationUrl}/create")->assertInertia(fn (Assert $page) => $page
-            ->component('admin/workstations/Create')->has('executionCapabilities', 2));
+            ->component('admin/workstations/Create')->has('executionCapabilities', 0)->where('canManageWorkstationTypes', true));
+        $this->get("/admin/workstation-types/create?return_line_id={$line->id}")->assertInertia(fn (Assert $page) => $page
+            ->component('admin/workstation-types/Create')->where('stationReturn.line', $line->id));
+        $this->post('/admin/workstation-types', ['code' => 'ENG-PRIMARY', 'name' => 'Assembly', 'return_line_id' => $line->id])
+            ->assertRedirect("{$stationUrl}/create")->assertSessionHasNoErrors();
+        $this->post('/admin/workstation-types', ['code' => 'ENG-ADDITIONAL', 'name' => 'Label'])->assertRedirect('/admin/workstation-types');
+        $primary = WorkstationType::where('code', 'ENG-PRIMARY')->sole();
+        $additional = WorkstationType::where('code', 'ENG-ADDITIONAL')->sole();
+        $this->assertSame($tenant->id, $primary->tenant_key);
+        $this->get('/admin/workstation-types')->assertInertia(fn (Assert $page) => $page
+            ->component('admin/workstation-types/Index')->has('types', 2)->where('types.0.canEdit', true));
+        $this->put("/admin/workstation-types/{$primary->id}", ['code' => $primary->code, 'name' => 'Assembly revised', 'is_active' => true])
+            ->assertRedirect('/admin/workstation-types')->assertSessionHasNoErrors();
+        $this->get("{$stationUrl}/create")->assertInertia(fn (Assert $page) => $page
+            ->component('admin/workstations/Create')->has('executionCapabilities', 2)->where('executionCapabilities.0.name', 'Assembly revised'));
         $this->post($stationUrl, [
             'code' => 'ENG-BENCH', 'name' => 'Engineering bench', 'workstation_type_id' => $primary->id,
             'execution_capability_ids' => [$additional->id], 'execution_capacity' => 3,
@@ -90,6 +108,39 @@ class EngineeringLineSetupTest extends TestCase
             $rule = ['number' => 1, 'name' => 'Engineering validation', 'capability_id' => $type->id];
             $this->assertSame([$station->id], app(StationAssignments::class)->freeze($order, $rule)['stations']);
         }
+
+        $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id, 'tenant_id' => $tenant->id]);
+        $revision = ProductRevision::factory()->released()->create(['product_type_id' => $product->id, 'process_template_id' => $template->id]);
+        $this->get("/operator/product-routes/{$revision->id}")->assertInertia(fn (Assert $page) => $page
+            ->has('capabilities', 2)->where('capabilities.0.id', $primary->id));
+        $actions = app(StandardActions::class);
+        $label = $actions->add($engineer, ['code' => 'LABEL', 'name' => 'First label', 'kind' => 'unit_label_confirm']);
+        $bind = $actions->add($engineer, ['code' => 'BIND', 'name' => 'Install part', 'kind' => 'material_bind']);
+        $material = Material::factory()->create(['tenant_id' => $tenant->id]);
+        $definition = [
+            'title' => 'Route capability proof', 'source' => 'trial', 'line_id' => $line->id,
+            'steps' => [[
+                'id' => 'label', 'number' => 10, 'name' => 'First label', 'responsible' => 'Assembly', 'capability_id' => $additional->id,
+                'actions' => [['id' => 'label_action', 'action_version_id' => $label]],
+            ], [
+                'id' => 'bind', 'number' => 20, 'name' => 'Install part', 'responsible' => 'Assembly', 'capability_id' => $primary->id,
+                'actions' => [['id' => 'bind_action', 'action_version_id' => $bind]],
+            ]],
+            'bom' => [['id' => $material->id, 'qty' => 1, 'step_id' => 'bind']],
+        ];
+        $frozen = app(RouteCompiler::class)->compile($revision, $definition, $engineer);
+        $this->assertSame([$station->id, $station->id], array_column($frozen['steps'], 'station'));
+
+        $this->post("/operator/product-routes/{$revision->id}/draft")->assertRedirect()->assertSessionHasNoErrors();
+        $token = RouteDesignService::versions($revision->id)->where('version', 0)->value('edit_token');
+        $this->put("/operator/product-routes/{$revision->id}/draft", ['token' => $token, 'design' => $definition])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $foreign = Tenant::factory()->create();
+        $foreignCapability = WorkstationType::factory()->create(['tenant_key' => $foreign->id]);
+        $definition['steps'][0]['capability_id'] = $foreignCapability->id;
+        $token = RouteDesignService::versions($revision->id)->where('version', 0)->value('edit_token');
+        $this->putJson("/operator/product-routes/{$revision->id}/draft", ['token' => $token, 'design' => $definition])
+            ->assertUnprocessable()->assertJsonValidationErrors('steps.0.capability_id');
     }
 
     public function test_engineering_grant_is_scoped_and_excludes_staff_global_dictionaries_and_deletes(): void
@@ -125,11 +176,23 @@ class EngineeringLineSetupTest extends TestCase
         $this->deleteJson($stationUrl)->assertForbidden();
         $this->deleteJson($lineUrl)->assertForbidden();
         $this->postJson("{$lineUrl}/assign-operator", ['user_id' => $operator->id])->assertForbidden();
-        $this->postJson('/admin/workstation-types', ['code' => 'NEW-TYPE', 'name' => 'Global type'])->assertForbidden();
+        $shared = WorkstationType::factory()->create();
+        $foreignType = WorkstationType::factory()->create(['tenant_key' => $foreign->id]);
+        $this->post('/admin/workstation-types', ['code' => $foreignType->code, 'name' => 'Standalone type', 'tenant_key' => $foreign->id])
+            ->assertRedirect('/admin/workstation-types')->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('workstation_types', ['code' => $foreignType->code, 'tenant_key' => 0]);
+        $this->get('/admin/workstation-types')->assertInertia(fn (Assert $page) => $page
+            ->has('types', 2)->where('types.0.id', $shared->id)->where('types.0.canEdit', false)->where('types.1.canEdit', true));
+        $this->postJson("/admin/workstation-types/{$shared->id}/toggle-active")->assertForbidden();
+        $this->postJson("/admin/workstation-types/{$foreignType->id}/toggle-active")->assertNotFound();
+        $this->putJson($stationUrl, ['code' => $station->code, 'name' => $station->name, 'workstation_type_id' => $foreignType->id,
+            'execution_capability_ids' => [$foreignType->id]])->assertUnprocessable()
+            ->assertJsonValidationErrors(['workstation_type_id', 'execution_capability_ids.0']);
         $this->getJson('/admin/users')->assertForbidden();
 
         $this->actingAs($operator)->getJson('/admin/lines')->assertForbidden();
         $this->postJson("{$lineUrl}/workstations", ['code' => 'UNAUTHORIZED', 'name' => 'Blocked station'])->assertForbidden();
+        $this->postJson('/admin/workstation-types', ['code' => 'UNAUTHORIZED', 'name' => 'Blocked capability'])->assertForbidden();
         $this->assertDatabaseMissing('workstations', ['code' => 'UNAUTHORIZED']);
     }
 }

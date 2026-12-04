@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\Line;
+use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
 use App\Support\TabRegistry;
 use Closure;
@@ -27,6 +28,11 @@ class TabAccessMiddleware
         'admin.lines.workstations.edit', 'admin.lines.workstations.update', 'admin.lines.workstations.toggle-active',
     ];
 
+    private const ENGINEERING_CAPABILITY_ROUTES = [
+        'admin.workstation-types.index', 'admin.workstation-types.create', 'admin.workstation-types.store',
+        'admin.workstation-types.edit', 'admin.workstation-types.update', 'admin.workstation-types.toggle-active',
+    ];
+
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
@@ -48,6 +54,7 @@ class TabAccessMiddleware
 
         if (! $user->can(TabRegistry::permission($tab))
             && ! $this->canAccessEngineeringLines($request)
+            && ! ($request->routeIs(...self::ENGINEERING_CAPABILITY_ROUTES) && $user->can('configureCapabilities', WorkstationType::class))
             && ! $this->canAccessProcessRouting($request)) {
             // The dashboard is the admin panel's implicit home. Bouncing a user
             // who CAN open other tabs with a hard 403 there is a dead end (the

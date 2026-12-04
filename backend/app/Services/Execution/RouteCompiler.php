@@ -202,7 +202,7 @@ class RouteCompiler
         $stationId = (int) ($step['station_id'] ?? 0);
         $capability = (int) ($step['capability_id'] ?? 0);
         if ($capability) {
-            Execution::require(WorkstationType::active()->whereKey($capability)->exists(), '所选工位能力已停用。');
+            Execution::require(WorkstationType::availableTo($actor->tenant_id)->active()->whereKey($capability)->exists(), '请选择本组织可用的工位能力。');
             $stations = app(StationAssignments::class)->stations($lineId, $actor->tenant_id, $capability);
             $station = $stationId ? $stations->firstWhere('id', $stationId) : $stations->first();
         } else {
@@ -218,6 +218,9 @@ class RouteCompiler
         Execution::require(filled($task['label'] ?? null) && filled($task['responsible'] ?? null), '预装或签认需要作业名称和责任岗位。');
         $station = (int) ($task['station'] ?? 0);
         $capability = (int) ($task['capability_id'] ?? 0);
+        if ($capability) {
+            Execution::require(WorkstationType::availableTo($actor->tenant_id)->active()->whereKey($capability)->exists(), '请选择本组织可用的工位能力。');
+        }
         if ($capability && ! $stock) {
             $candidates = app(StationAssignments::class)->stations($lineId, $actor->tenant_id, $capability);
             $candidate = $station ? $candidates->firstWhere('id', $station) : $candidates->first();

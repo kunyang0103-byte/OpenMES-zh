@@ -35,6 +35,7 @@ class WorkstationManagementController extends Controller
 
         return Inertia::render('admin/workstations/Index', [
             'canAdministerProduction' => $canAdministerProduction,
+            'canManageWorkstationTypes' => $this->canManageWorkstationTypes(),
             'workers' => $canAdministerProduction ? $this->workerOptions($line) : [],
             'executionCapabilities' => $this->executionCapabilityOptions(),
             'customFields' => $canAdministerProduction ? $cf->clientConfig('workstation') : [],
@@ -60,6 +61,7 @@ class WorkstationManagementController extends Controller
 
         return Inertia::render('admin/workstations/Create', [
             'canAdministerProduction' => $canAdministerProduction,
+            'canManageWorkstationTypes' => $this->canManageWorkstationTypes(),
             'line' => $line->only('id', 'name', 'code'),
             'executionCapabilities' => $this->executionCapabilityOptions(),
             'customFields' => $canAdministerProduction ? $cf->clientConfig('workstation') : [],
@@ -114,6 +116,7 @@ class WorkstationManagementController extends Controller
 
         return Inertia::render('admin/workstations/Edit', [
             'canAdministerProduction' => $canAdministerProduction,
+            'canManageWorkstationTypes' => $this->canManageWorkstationTypes(),
             'line' => $line->only('id', 'name', 'code'),
             'workstation' => $form,
             'executionCapabilities' => $this->executionCapabilityOptions(),
@@ -150,6 +153,11 @@ class WorkstationManagementController extends Controller
     private function executionCapabilityOptions()
     {
         return WorkstationType::active()->orderBy('name')->get(['id', 'name', 'code']);
+    }
+
+    private function canManageWorkstationTypes(): bool
+    {
+        return Gate::any(['configureCapabilities', 'administerDirectory'], WorkstationType::class);
     }
 
     /**

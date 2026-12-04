@@ -128,7 +128,7 @@ class CollectionBroadcaster
         $class = get_class($model);
         $fresh = $model->fresh() ?? $model;
         $row = $fresh->attributesToArray();
-        $tenant = $fresh->getAttribute('tenant_id');
+        $tenant = self::tenant($fresh);
 
         foreach (self::map() as $name => [$mclass, $member]) {
             if ($mclass !== $class) {
@@ -259,7 +259,7 @@ class CollectionBroadcaster
             foreach ($events as $event) {
                 $model::{$event}(function ($m) use ($collections, $event) {
                     $row = $m->attributesToArray();
-                    $tenant = $m->getAttribute('tenant_id');
+                    $tenant = self::tenant($m);
                     $table = $m->getTable();
 
                     foreach ($collections as $name => $member) {
@@ -279,5 +279,10 @@ class CollectionBroadcaster
                 });
             }
         }
+    }
+
+    private static function tenant($model): ?int
+    {
+        return $model instanceof Models\WorkstationType ? ($model->tenant_key ?: null) : $model->getAttribute('tenant_id');
     }
 }

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\Tool;
+use App\Models\WorkstationType;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -52,7 +53,7 @@ class ToolController extends Controller
             'code' => ['required', 'string', 'max:50', 'unique:tools,code'],
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
-            'workstation_type_id' => ['nullable', 'integer', 'exists:workstation_types,id'],
+            'workstation_type_id' => ['nullable', 'integer', WorkstationType::sharedReferenceRule()],
             'status' => ['nullable', Rule::in(self::STATUSES)],
             'next_service_at' => ['nullable', 'date'],
         ]);
@@ -68,7 +69,7 @@ class ToolController extends Controller
             'code' => ['sometimes', 'required', 'string', 'max:50', Rule::unique('tools', 'code')->ignore($tool->id)],
             'name' => ['sometimes', 'required', 'string', 'max:255'],
             'description' => ['sometimes', 'nullable', 'string'],
-            'workstation_type_id' => ['sometimes', 'nullable', 'integer', 'exists:workstation_types,id'],
+            'workstation_type_id' => ['sometimes', 'nullable', 'integer', WorkstationType::sharedReferenceRule()],
             'status' => ['sometimes', Rule::in(self::STATUSES)],
             'next_service_at' => ['sometimes', 'nullable', 'date'],
         ]);

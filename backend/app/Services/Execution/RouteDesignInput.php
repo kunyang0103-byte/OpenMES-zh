@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\WorkstationType;
 use App\Services\Execution\Testing\TestReportPolicy;
 use Illuminate\Support\Facades\Validator;
 
@@ -9,7 +10,7 @@ class RouteDesignInput
 {
     private const KEY = 'regex:/^[a-z][a-z0-9_]{0,39}$/';
 
-    public static function route(array $input): array
+    public static function route(array $input, ?int $tenantId): array
     {
         return Validator::make($input, [
             'title' => 'nullable|string|max:120',
@@ -20,7 +21,7 @@ class RouteDesignInput
             'fqc' => 'nullable|array|max:30',
             'fqc.*' => 'required|string|max:200|distinct:strict',
             'steps' => 'nullable|array|max:60',
-            ...self::stepRules('steps.*'),
+            ...self::stepRules('steps.*', $tenantId),
             'graph' => 'sometimes|array:version,edges,positions,options,conditions',
             'graph.version' => 'required_with:graph|integer|in:1',
             'graph.edges' => 'present_with:graph|array|list|max:240',
@@ -55,15 +56,15 @@ class RouteDesignInput
         ])->validate();
     }
 
-    public static function operation(array $input): array
+    public static function operation(array $input, ?int $tenantId): array
     {
         return Validator::make($input, [
             'name' => 'required|string|max:120',
-            ...self::stepRules('step'),
+            ...self::stepRules('step', $tenantId),
         ])->validate();
     }
 
-    private static function stepRules(string $path): array
+    private static function stepRules(string $path, ?int $tenantId): array
     {
         return [
             $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions,quality_disposition,craft_id',
@@ -71,7 +72,7 @@ class RouteDesignInput
             $path.'.name' => 'nullable|string|max:120',
             $path.'.number' => 'nullable|integer|min:1|max:9999',
             $path.'.station_id' => 'nullable|integer|min:1',
-            $path.'.capability_id' => 'nullable|integer|min:1',
+            $path.'.capability_id' => ['nullable', 'integer', WorkstationType::referenceRule($tenantId)],
             $path.'.craft_id' => 'nullable|integer|min:1',
             $path.'.depends_on' => 'nullable|array|max:60',
             $path.'.depends_on.*' => ['required', self::KEY],
@@ -87,18 +88,18 @@ class RouteDesignInput
             $path.'.actions.*.depends_on.*' => ['required', self::KEY],
             ...StandardActions::parameterRules($path.'.actions.*.parameters'),
             ...TestReportPolicy::rules($path.'.actions.*.test_report'),
-            ...self::tasks($path.'.actions.*.parallel_preassembly', 1, true),
-            ...self::tasks($path.'.actions.*.dual_sign', 2),
+            ...self::tasks($path.'.actions.*.parallel_preassembly', 1, $tenantId, true),
+            ...self::tasks($path.'.actions.*.dual_sign', 2, $tenantId),
         ];
     }
 
-    private static function tasks(string $path, int $max, bool $preassembly = false): array
+    private static function tasks(string $path, int $max, ?int $tenantId, bool $preassembly = false): array
     {
         return [
             $path => 'nullable|array|max:'.$max,
             $path.'.*' => 'array:station,capability_id,label,responsible'.($preassembly ? ',item_code,revision,quantity,requires_quality,bom_mode' : ''),
             $path.'.*.station' => 'nullable|integer|min:1',
-            $path.'.*.capability_id' => 'nullable|integer|min:1',
+            $path.'.*.capability_id' => ['nullable', 'integer', WorkstationType::referenceRule($tenantId)],
             $path.'.*.label' => 'nullable|string|max:100',
             $path.'.*.responsible' => 'nullable|string|max:100',
             ...($preassembly ? [

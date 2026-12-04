@@ -186,7 +186,7 @@ class ProcessSegmentController extends Controller
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:4000'],
             'segment_type' => ['required', Rule::in(ProcessSegment::TYPES)],
-            'workstation_type_id' => ['nullable', 'integer', 'exists:workstation_types,id'],
+            'workstation_type_id' => ['nullable', 'integer', WorkstationType::referenceRule($segment === null ? $tenantId : $segment->tenant_id)],
             'estimated_duration_minutes' => ['nullable', 'integer', 'min:0', 'max:100000'],
             'required_operators' => ['required', 'integer', 'min:1', 'max:50'],
             'standard_instruction' => ['nullable', 'string', 'max:8000'],

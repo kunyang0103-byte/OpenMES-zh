@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Models\Line;
+use App\Models\WorkstationType;
 use App\Services\CustomFieldService;
 use App\Services\Production\OperatorScreens;
 use Illuminate\Foundation\Http\FormRequest;
@@ -22,9 +23,9 @@ class StoreWorkstationRequest extends FormRequest
             'code' => ['required', 'string', 'max:50', 'unique:workstations,code'],
             'name' => ['required', 'string', 'max:255'],
             'workstation_type' => ['nullable', 'string', 'max:100'],
-            'workstation_type_id' => self::primaryTypeRules(),
+            'workstation_type_id' => self::primaryTypeRules($this->route('line')->tenant_id),
             'is_active' => ['boolean'],
-            ...self::executionRules(),
+            ...self::executionRules($this->route('line')->tenant_id),
         ];
 
         return $this->user()->can('administerProduction', Line::class)
@@ -48,19 +49,18 @@ class StoreWorkstationRequest extends FormRequest
         ];
     }
 
-    public static function executionRules(): array
+    public static function executionRules(?int $tenantId): array
     {
         return [
             'execution_capacity' => ['sometimes', 'required', 'integer', 'min:1', 'max:1000'],
             'execution_capability_ids' => ['sometimes', 'array'],
             'execution_capability_ids.*' => ['required', 'integer', 'distinct',
-                Rule::exists('workstation_types', 'id')->where('is_active', true)->withoutTrashed()],
+                WorkstationType::referenceRule($tenantId, active: true)],
         ];
     }
 
-    public static function primaryTypeRules(?int $currentId = null): array
+    public static function primaryTypeRules(?int $tenantId, ?int $currentId = null): array
     {
-        return ['nullable', 'integer', Rule::exists('workstation_types', 'id')->withoutTrashed()
-            ->where(fn ($query) => $query->where('is_active', true)->orWhere('id', $currentId))];
+        return ['nullable', 'integer', WorkstationType::referenceRule($tenantId, active: true, currentId: $currentId)];
     }
 }

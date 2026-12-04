@@ -8,23 +8,24 @@ import { WORKSTATION_TYPE_FIELDS, workstationTypeInitial } from './fields';
 export default function WorkstationTypesIndex() {
     const drawer = useResourceDrawer();
 
-    const { counts = {} } = usePage().props;
+    const { types = [], canDelete = false } = usePage().props;
 
     const columns = [
         { key: 'code', label: __('Code'), className: 'font-mono text-om-muted' },
         { key: 'name', label: __('Name'), className: 'font-medium text-om-ink', filter: 'text' },
-        { key: 'workstations', label: __('Workstations'), value: (r) => counts[r.id] ?? 0, render: (r) => counts[r.id] ?? 0 },
+        { key: 'workstations_count', label: __('Workstations') },
+        { key: 'shared', label: __('Scope'), value: (r) => __(r.shared ? 'Shared workstation type' : 'Organization workstation type') },
         { key: 'is_active', label: __('Status'), value: (r) => __(r.is_active ? 'Active' : 'Inactive'), render: (r) => <ActiveBadge active={r.is_active} /> },
     ];
 
-    const actions = (r) => [
+    const actions = (r) => r.canEdit ? [
         { label: __('Edit'), icon: 'edit', onClick: () => drawer.edit(r) },
         {
             label: r.is_active ? __('Deactivate') : __('Activate'),
             icon: r.is_active ? 'deactivate' : 'activate',
             onClick: () => router.post(`/admin/workstation-types/${r.id}/toggle-active`, {}, { preserveScroll: true }),
         },
-        {
+        ...(canDelete ? [{
             label: __('Delete'),
             icon: 'delete',
             variant: 'danger',
@@ -33,14 +34,14 @@ export default function WorkstationTypesIndex() {
                 confirmLabel: __('Delete workstation type'),
             },
             onClick: () => router.delete(`/admin/workstation-types/${r.id}`, { preserveScroll: true }),
-        },
-    ];
+        }] : []),
+    ] : [];
 
     return (
         <>
             <Head title={__('Workstation Types')} />
             <ResourceTable
-                shape="workstation_types"
+                rows={types}
                 title={__('Workstation Types')}
                 createHref="/admin/workstation-types/create"
                 onCreate={drawer.create}

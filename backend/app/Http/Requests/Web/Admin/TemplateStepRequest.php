@@ -4,6 +4,7 @@ namespace App\Http\Requests\Web\Admin;
 
 use App\Http\Requests\Concerns\ValidatesEquipmentParameters;
 use App\Models\TemplateStep;
+use App\Models\WorkstationType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -52,7 +53,7 @@ abstract class TemplateStepRequest extends FormRequest
             'workstation_id' => ['nullable', Rule::exists('workstations', 'id')->whereNull('deleted_at')
                 ->where(fn ($query) => $query->whereIn('line_id', DB::table('lines')->where('tenant_id', $tenant)
                     ->whereNull('deleted_at')->select('id')))],
-            'workstation_type_id' => ['nullable', Rule::exists('workstation_types', 'id')->where('is_active', true)->whereNull('deleted_at')],
+            'workstation_type_id' => ['nullable', WorkstationType::referenceRule($tenant, active: true)],
             'process_segment_id' => ['nullable', Rule::exists('process_segments', 'id')
                 ->where('tenant_id', $tenant)->whereNull('deleted_at')],
             'is_optional' => 'boolean',

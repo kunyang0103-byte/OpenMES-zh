@@ -98,7 +98,7 @@ class RouteDesignService
     public function save(ProductRevision $revision, array $design, string $token, User $actor): void
     {
         Execution::authorize($actor, Execution::ENGINEER);
-        $design = RouteDesignInput::route($design);
+        $design = RouteDesignInput::route($design, $actor->tenant_id);
         DB::transaction(function () use ($revision, $design, $token, $actor) {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);

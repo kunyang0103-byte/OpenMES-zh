@@ -3,9 +3,14 @@
 namespace App\Models;
 
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Support\TenantContext;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\Exists;
+use Illuminate\Validation\Rules\Unique;
 
 class WorkstationType extends Model
 {
@@ -23,7 +28,48 @@ class WorkstationType extends Model
     {
         return [
             'is_active' => 'boolean',
+            'tenant_key' => 'integer',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        static::addGlobalScope('available_workstation_types', function (Builder $query) {
+            $tenantId = auth()->hasUser() ? auth()->user()->tenant_id : app(TenantContext::class)->id();
+            if (auth()->hasUser() || $tenantId !== null) {
+                $query->availableTo($tenantId);
+            }
+        });
+    }
+
+    public function scopeAvailableTo(Builder $query, ?int $tenantId): Builder
+    {
+        return $query->where(fn ($types) => $types->whereNull('workstation_types.tenant_key')
+            ->orWhere('workstation_types.tenant_key', $tenantId ?? 0));
+    }
+
+    public function isAvailableTo(?int $tenantId): bool
+    {
+        return $this->tenant_key === null || $this->tenant_key === ($tenantId ?? 0);
+    }
+
+    public static function referenceRule(?int $tenantId, bool $active = false, ?int $currentId = null): Exists
+    {
+        return Rule::exists('workstation_types', 'id')->withoutTrashed()
+            ->where(fn ($query) => $query->where(function ($scope) use ($tenantId) {
+                $scope->whereNull('tenant_key')->orWhere('tenant_key', $tenantId ?? 0);
+            })->when($active, fn ($scope) => $scope->where(fn ($types) => $types
+                ->where('is_active', true)->orWhere('id', $currentId))));
+    }
+
+    public static function sharedReferenceRule(): Exists
+    {
+        return Rule::exists('workstation_types', 'id')->withoutTrashed()->whereNull('tenant_key');
+    }
+
+    public static function uniqueCode(?int $tenantKey, ?int $id = null): Unique
+    {
+        return Rule::unique('workstation_types', 'code')->withoutTrashed()->where('tenant_key', $tenantKey)->ignore($id);
     }
 
     /**
