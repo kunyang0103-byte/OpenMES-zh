@@ -70,9 +70,10 @@ class RouteDesignService
     private function seed(ProductRevision $revision): array
     {
         $template = $revision->processTemplate;
+        $template->loadMissing('steps.workstation');
         $stepIds = [];
         $steps = [];
-        $lineId = null;
+        $stationLines = [];
         foreach ($template->steps as $step) {
             $id = 'step_'.$step->step_number;
             $steps[] = [
@@ -82,10 +83,13 @@ class RouteDesignService
                 'class' => $step->config['traveler']['class'] ?? 'general',
                 'depends_on' => [], 'actions' => [],
             ];
-            $lineId ??= $step->workstation?->line_id;
+            if ($step->workstation) {
+                $stationLines[$step->workstation->line_id] = true;
+            }
             $stepIds[$step->step_number] = $id;
         }
-        if ($lineId === null) {
+        $lineId = count($stationLines) === 1 ? array_key_first($stationLines) : null;
+        if ($stationLines === []) {
             $availableLines = Line::where('tenant_id', $revision->productType->tenant_id)->where('is_active', true)->limit(2)->pluck('id');
             $lineId = $availableLines->count() === 1 ? $availableLines->first() : null;
         }
@@ -113,7 +117,7 @@ class RouteDesignService
             }
             $semantic = $design;
             unset($original['graph']['positions'], $semantic['graph']['positions']);
-            $line = isset($design['line_id']) ? \App\Models\Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
+            $line = isset($design['line_id']) ? Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
                 'edit_token' => Str::ulid(), 'edited_by' => $semantic === $original ? $draft->edited_by : $actor->id, 'updated_at' => now(),

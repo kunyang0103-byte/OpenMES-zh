@@ -78,6 +78,8 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
     const [dirty, setDirty] = useState(false);
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
+    const [lastDraft, setLastDraft] = useState(draft);
+    const editingDraft = draft ?? (dirty && selectedVersion === 0 ? lastDraft : null);
     const stationView = section === 'workstations';
     const editingSection = stationView || section === 'steps' ? section : null;
     const focusSection = editingSection || (section === 'bom' ? section : null);
@@ -111,9 +113,10 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
             window.removeEventListener('beforeunload', beforeUnload);
         };
     }, [dirty]);
+    useEffect(() => { if (draft) setLastDraft(draft); }, [draft]);
     useEffect(() => {
-        if (published || !draft) updateDirty(false);
-    }, [draft, published, updateDirty]);
+        if (published || !editingDraft) updateDirty(false);
+    }, [editingDraft, published, updateDirty]);
     const qualityStatus = !inspection?.requires_quality ? '工艺可直接发布'
         : inspection.from_previous ? '沿用已确认的质量签名'
             : inspection.reviewed ? '质量已确认' : '等待独立质量确认';
@@ -154,7 +157,7 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
     return (
         <section className="space-y-4" aria-label="工艺路线">
             <div className="flex flex-wrap items-center gap-3" aria-label="路线版本">
-                {draft && (selectedVersion
+                {editingDraft && (selectedVersion
                     ? <Link className={editingSection ? 'btn-touch btn-primary' : linkStyle} href={versionUrl(0, true)}>
                         {editingSection ? editLabel : '当前草稿'}
                     </Link>
@@ -164,7 +167,7 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                         ? <span key={entry.version} className="font-semibold" aria-current="page">已发布 V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}</span>
                         : <Link key={entry.version} className={linkStyle} href={versionUrl(entry.version, true)}>V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}</Link>
                 ))}
-                {engineer && !draft && (
+                {engineer && !editingDraft && (
                     <Button type="button" disabled={busy} onClick={() => submit('/draft', {
                         ...(draftSource ? { version: draftSource } : {}),
                         ...(focusSection ? { section: focusSection } : {}),
@@ -177,7 +180,7 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                 role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
             {published && <><ReadOnlyCanvas key={selectedVersion} route={published} props={props} />
                 <RouteSummary route={published} title={'已发布 V' + selectedVersion} summaryRef={summary} {...props} /></>}
-            {!published && draft && (
+            {!published && editingDraft && (
                 <>
                     <section className={panel} aria-label="发布前检查">
                         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -204,9 +207,9 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                             </ul>}
                     </section>
                     {engineer
-                        ? <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={updateDirty}
+                        ? <RouteEditor key={product.id} props={props} url={url} draft={editingDraft} serverToken={draft?.token} onDirty={updateDirty}
                             initialTab={section === 'bom' ? 'bom' : 'step'} focusSection={editingSection} />
-                        : <ReadOnlyCanvas route={draft.design} props={props} />}
+                        : <ReadOnlyCanvas route={editingDraft.design} props={props} />}
                     {inspection?.frozen && !dirty && <details className={panel} open={!engineer || inspection.may_approve}>
                         <summary className="cursor-pointer font-medium">查看待发布内容</summary>
                         <RouteSummary route={inspection.frozen} title="待发布预览" {...props} />
@@ -218,7 +221,7 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                     </details>}
                 </>
             )}
-            {!published && !draft && versions.length > 0 && <p className={panel}>请选择已发布版本查看或复制。</p>}
+            {!published && !editingDraft && versions.length > 0 && <p className={panel}>请选择已发布版本查看或复制。</p>}
         </section>
     );
 }

@@ -357,7 +357,7 @@ const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) 
     ? [{ from: item.from, to: id }, { from: id, to: item.to }]
     : [item]);
 
-export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step', focusSection }) {
+export default function RouteEditor({ props, url, draft, serverToken, onDirty, initialTab = 'step', focusSection }) {
     const focusWorkstations = focusSection === 'workstations';
     const [remembered, remember] = useRemember(null, `route-draft:${props.product.id}`);
     const restored = remembered?.token === draft.token ? remembered.design : null;
@@ -391,7 +391,7 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
     const selectedEdge = graph.edges.find((edge) => edgeKey(edge) === selection?.edge);
     const currentSelection = selectedStep ? { step: selectedStep.id } : selectedEdge ? { edge: edgeKey(selectedEdge) } : null;
     const dirty = design !== saved;
-    const conflict = editToken !== draft.token;
+    const conflict = editToken !== serverToken;
     const problems = stepProblems(design, graph, props, saveError ? props.errors ?? {} : {});
     if (!dirty) for (const step of steps) {
         if (step.name) problems[step.id].push(...(props.inspection?.errors ?? []).filter((message) => message.includes(`工序「${step.name}」`)));
@@ -518,6 +518,7 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
             onSuccess: (page) => {
                 responded = true;
                 const currentDraft = (page.props.routeDesign ?? page.props).draft;
+                if (!currentDraft) return setSaveError('当前草稿已变更。此页保留你的修改。');
                 setEditToken(currentDraft.token);
                 setSaved(design);
                 setNotice('');
