@@ -7,6 +7,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.
+- Same-origin engineering document requests can use the existing browser session on preview deployments with custom ports.
+- Native serial-unit label PDFs render Chinese product names using an embedded font.
+
 ## [0.30.0] - 2026-11-30
 
 ### Added
