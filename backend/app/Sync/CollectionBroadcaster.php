@@ -283,6 +283,6 @@ class CollectionBroadcaster
 
     private static function tenant($model): ?int
     {
-        return $model instanceof Models\WorkstationType ? ($model->tenant_key ?: null) : $model->getAttribute('tenant_id');
+        return $model instanceof Models\WorkstationType ? $model->tenant_key : $model->getAttribute('tenant_id');
     }
 }

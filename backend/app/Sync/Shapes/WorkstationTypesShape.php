@@ -26,4 +26,9 @@ class WorkstationTypesShape extends Shape
     {
         return '(tenant_key IS NULL OR tenant_key = '.(int) $user->tenant_id.')';
     }
+
+    public function tenantChannel(User $user): string
+    {
+        return (string) ($user->tenant_id ?? 0);
+    }
 }

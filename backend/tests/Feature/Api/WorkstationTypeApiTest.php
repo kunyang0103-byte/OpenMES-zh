@@ -2,11 +2,14 @@
 
 namespace Tests\Feature\Api;
 
+use App\Events\CollectionChanged;
 use App\Models\Line;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Event;
 use Tests\TestCase;
 
 class WorkstationTypeApiTest extends TestCase
@@ -41,6 +44,41 @@ class WorkstationTypeApiTest extends TestCase
         $r = $this->authOperator()->getJson('/api/v1/workstation-types');
         $r->assertStatus(200);
         $this->assertCount(1, $r->json('data')); // active only by default
+    }
+
+    public function test_scoped_references_and_reverb_namespaces_keep_standalone_and_named_tenants_apart(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $shared = WorkstationType::factory()->create(['is_active' => true]);
+        $named = WorkstationType::factory()->create(['tenant_key' => $tenant->id, 'is_active' => true]);
+        $changes = [];
+        Event::listen(CollectionChanged::class, function (CollectionChanged $event) use (&$changes) {
+            if ($event->collection === 'workstation_types') {
+                $changes[] = $event->broadcastOn()[0]->name;
+            }
+        });
+        $standalone = WorkstationType::factory()->create(['tenant_key' => 0, 'is_active' => true]);
+        $this->assertSame(['private-col.0.workstation_types'], $changes);
+
+        $this->actingAs($this->admin)->getJson('/api/collections/workstation_types')
+            ->assertOk()->assertJsonPath('channel', 'col.0.workstation_types')->assertJsonCount(2, 'rows')
+            ->assertJsonFragment(['id' => $shared->id])->assertJsonFragment(['id' => $standalone->id])
+            ->assertJsonMissing(['id' => $named->id]);
+
+        $admin = User::factory()->create(['tenant_id' => $tenant->id]);
+        $admin->assignRole('Admin');
+        $this->actingAs($admin)->getJson('/api/collections/workstation_types')
+            ->assertOk()->assertJsonPath('channel', "col.{$tenant->id}.workstation_types")->assertJsonCount(2, 'rows')
+            ->assertJsonFragment(['id' => $shared->id])->assertJsonFragment(['id' => $named->id])
+            ->assertJsonMissing(['id' => $standalone->id]);
+        $this->getJson("/api/v1/workstation-types/{$standalone->id}")->assertNotFound();
+
+        $line = Line::factory()->create(['tenant_id' => $tenant->id]);
+        $payload = ['code' => 'API-BENCH', 'name' => 'API bench'];
+        $this->postJson("/api/v1/lines/{$line->id}/workstations", $payload + ['workstation_type_id' => $standalone->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('workstation_type_id');
+        $this->postJson("/api/v1/lines/{$line->id}/workstations", $payload + ['workstation_type_id' => $named->id])
+            ->assertCreated()->assertJsonPath('data.workstation_type_id', $named->id);
     }
 
     public function test_admin_can_create(): void

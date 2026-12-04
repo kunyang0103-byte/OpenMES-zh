@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Support\SoftDeleteRegistry;
 use App\Sync\ShapeRegistry;
+use App\Sync\Shapes\WorkstationTypesShape;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -66,6 +67,9 @@ class CollectionController extends Controller
         // matching where CollectionBroadcaster publishes each row. Inside a
         // scope the user listens to that scope's partition of the channel only.
         $tenantKey = $scoped ? $user->tenant_id : 'g';
+        if ($shape instanceof WorkstationTypesShape) {
+            $tenantKey = $shape->tenantChannel($user);
+        }
         $partition = $scopes->subscriptionPartition($name, $shape->table(), $user);
         if ($partition !== null) {
             $tenantKey .= '@'.$partition;

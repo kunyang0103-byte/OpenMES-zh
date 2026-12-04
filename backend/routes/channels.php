@@ -39,22 +39,23 @@ Broadcast::channel('col.{tenant}.{collection}', function ($user, string $tenant,
         }
     }
 
-    $userTenant = $user->tenant_id === null ? 'g' : (string) $user->tenant_id;
+    // Same gate as the snapshot (CollectionController): the collection's own
+    // access rule, so a user never gets live rows they can't load, or the reverse.
+    $shape = app(\App\Sync\ShapeRegistry::class)->find($collection);
+    if ($shape === null || ! $shape->allows($user)) {
+        return false;
+    }
+
+    $userTenant = $shape instanceof \App\Sync\Shapes\WorkstationTypesShape
+        ? $shape->tenantChannel($user)
+        : ($user->tenant_id === null ? 'g' : (string) $user->tenant_id);
     // A user may subscribe to their own tenant channel AND the global ("g")
     // channel: global tables (no tenant_id column — e.g. skills, issues) and
     // global lookup rows are visible to every tenant, mirroring the null-safe
     // TenantScope and CollectionController's snapshot. Without the "g" allowance
     // a tenant user is denied live updates for every global collection, so rows
     // created/deleted on those tables never reflect without a full reload.
-    if ($tenant !== $userTenant && $tenant !== 'g') {
-        return false;
-    }
-
-    // Same gate as the snapshot (CollectionController): the collection's own
-    // access rule, so a user never gets live rows they can't load, or the reverse.
-    $shape = app(\App\Sync\ShapeRegistry::class)->find($collection);
-
-    if ($shape === null || ! $shape->allows($user)) {
+    if ($tenant !== $userTenant && ($tenant !== 'g' || $shape instanceof \App\Sync\Shapes\ProductTypesShape)) {
         return false;
     }
 
