@@ -7314,7 +7314,7 @@
   "Start packing": "开始包装",
   "Choose a lot for every material.": "请为每种物料选择一个批次。",
   "No lot with enough stock - receive the packaging first.": "没有库存足够的批次，请先接收包装物料。",
-  "No single lot has the required quantity.": "单一批次的可用量均不足。",
+  "Suggested split across lots": "建议分批领用",
   "pending": "待处理",
   "Default for its type": "此类型的默认模板",
   "Not default": "非默认",

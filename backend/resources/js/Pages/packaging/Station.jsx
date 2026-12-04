@@ -10,6 +10,7 @@ import { BigButton, Chip, ResultSlot, ScanInput } from '../../components/station
 import useScanBuffer from '../../lib/useScanBuffer';
 import { __, formatTime } from '../../lib/i18n';
 import { readParam, writeParams } from '../../lib/urlState';
+import { packingLotChoices } from './packingLotChoices';
 
 function csrf() {
     const meta = document.querySelector('meta[name="csrf-token"]');
@@ -142,7 +143,7 @@ export default function Station() {
 
     // Packaging from the BOM: with lot tracking on, the lots are picked here
     // before the first unit goes into the box.
-    const [pickStep, setPickStep] = useState(null); // { step, materials, candidates, picks: {material_id: lot_id}, error }
+    const [pickStep, setPickStep] = useState(null); // { step, materials, candidates, picks: {material_id: option key}, error }
     const pickRequest = useRef(null);
     const openPicks = useCallback(async (step) => {
         pickRequest.current?.abort();
@@ -156,12 +157,9 @@ export default function Station() {
             if (!res.ok) throw new Error('Packaging lookup failed');
             const data = await res.json();
             if (request.signal.aborted) return;
-            const candidates = (data.candidates ?? []).map((material) => ({
-                ...material,
-                candidates: (material.candidates ?? []).filter((lot) => Number(lot.quantity_available) >= Number(material.required_qty)),
-            }));
-            const picks = Object.fromEntries(candidates.filter((material) => material.candidates.length === 1)
-                .map((material) => [material.material_id, String(material.candidates[0].id)]));
+            const candidates = (data.candidates ?? []).map((material) => ({ ...material, ...packingLotChoices(material) }));
+            const picks = Object.fromEntries(candidates.filter((material) => material.initial)
+                .map((material) => [material.material_id, material.initial]));
             setPickStep({ step, materials: data.materials ?? [], candidates, picks, error: null, loading: false });
         } catch {
             if (!request.signal.aborted) setPickStep((p) => (p ? { ...p, loading: false, error: __('Network error, try again.') } : p));
@@ -184,9 +182,9 @@ export default function Station() {
         if (!pickStep || pickStep.loading) return;
         const picks = {};
         for (const c of pickStep.candidates) {
-            const lotId = pickStep.picks[c.material_id];
-            if (!lotId) { setPickStep((p) => ({ ...p, error: __('Choose a lot for every material.') })); return; }
-            picks[c.material_id] = [{ material_lot_id: Number(lotId), picked_qty: c.required_qty }];
+            const choice = c.options.find((option) => option.key === pickStep.picks[c.material_id]);
+            if (!choice) { setPickStep((p) => ({ ...p, error: __('Choose a lot for every material.') })); return; }
+            picks[c.material_id] = choice.lots.map((lot) => ({ material_lot_id: Number(lot.id), picked_qty: lot.pickedQty }));
         }
         setPickStep((p) => ({ ...p, loading: true, submitting: true, error: null }));
         try {
@@ -1105,24 +1103,23 @@ export default function Station() {
                                     <span id={`pick-${c.material_id}`} className="text-[13px] font-semibold text-om-ink">{c.material_name}</span>
                                     <span className="whitespace-nowrap font-mono text-[11px] text-om-muted">{c.required_qty} {c.unit_of_measure}</span>
                                 </div>
-                                {c.candidates.length === 0 && <ModalNote tone="warning">{__('No single lot has the required quantity.')}</ModalNote>}
-                                {c.candidates.length === 1 && <p className="text-sm font-mono">{c.candidates[0].lot_number} · {__('avail.')} {c.candidates[0].quantity_available} {c.unit_of_measure}</p>}
-                                {c.candidates.length > 1 && <div role="radiogroup" aria-labelledby={`pick-${c.material_id}`} className="flex flex-col gap-[5px]">
-                                    {c.candidates.map((l) => {
-                                        const on = String(pickStep.picks[c.material_id] ?? '') === String(l.id);
+                                {c.options.length === 0 && <ModalNote tone="warning">{__('No lot with enough stock - receive the packaging first.')}</ModalNote>}
+                                {c.initial && <PackingChoice choice={c.options[0]} unit={c.unit_of_measure} />}
+                                {!c.initial && c.options.length > 0 && <div role="radiogroup" aria-labelledby={`pick-${c.material_id}`} className="flex flex-col gap-[5px]">
+                                    {c.options.map((choice) => {
+                                        const on = pickStep.picks[c.material_id] === choice.key;
                                         return (
                                             <button
-                                                key={l.id}
+                                                key={choice.key}
                                                 type="button"
                                                 role="radio"
                                                 aria-checked={on}
                                                 disabled={pickStep.loading}
-                                                onClick={() => setPickStep((p) => ({ ...p, error: null, picks: { ...p.picks, [c.material_id]: String(l.id) } }))}
+                                                onClick={() => setPickStep((p) => ({ ...p, error: null, picks: { ...p.picks, [c.material_id]: choice.key } }))}
                                                 className={`flex cursor-pointer items-center gap-[11px] rounded-[9px] border px-3 py-2.5 text-left ${on ? 'border-om-accent bg-om-accent-bg' : 'border-om-line2 bg-om-card hover:border-om-line'}`}
                                             >
                                                 <span aria-hidden="true" className={`h-4 w-4 shrink-0 rounded-full ${on ? 'border-[5px] border-om-accent' : 'border-2 border-om-faintest'}`} />
-                                                <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-semibold text-om-ink">{l.lot_number}</span>
-                                                <span className="whitespace-nowrap font-mono text-[11px] text-om-muted">{__('avail.')} {l.quantity_available} {c.unit_of_measure}</span>
+                                                <PackingChoice choice={choice} unit={c.unit_of_measure} />
                                             </button>
                                         );
                                     })}
@@ -1196,6 +1193,15 @@ function Empty({ children }) {
 function ModalNote({ tone, children }) {
     const cls = tone === 'error' ? 'bg-om-blocked-bg text-om-blocked' : 'bg-om-downtime-bg text-om-downtime';
     return <div role={tone === 'error' ? 'alert' : undefined} className={`rounded-[9px] px-3 py-2.5 text-[12.5px] font-medium ${cls}`}>{children}</div>;
+}
+
+function PackingChoice({ choice, unit }) {
+    return <span className="grid gap-1 text-sm">
+        {choice.key === 'proposal' && <span className="font-semibold">{__('Suggested split across lots')}</span>}
+        {choice.lots.map((lot) => (
+            <span key={lot.id} className="font-mono">{lot.lot_number} × {lot.pickedQty} {unit} · {__('avail.')} {lot.quantity_available}</span>
+        ))}
+    </span>;
 }
 
 const PER_LABEL = { unit: 'Per unit', carton: 'Per carton', pallet: 'Per pallet' };
