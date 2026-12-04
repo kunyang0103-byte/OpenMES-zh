@@ -334,6 +334,7 @@ function useNavTree() {
     const moduleNav = page.props.moduleNav;
     const engineering = page.props.engineeringWorkspace;
     const desks = page.props.productionDeskTabs;
+    const deskHome = page.props.productionDeskHome;
     // Which admin tabs this user may open (#144) — role grants and enabled
     // modules, resolved server-side.
     const allowedTabs = page.props.auth?.user?.accessibleTabs;
@@ -347,7 +348,7 @@ function useNavTree() {
         if ((! isAdmin && isSupervisor) || (isAdmin && viewAs === 'supervisor')) {
             const groups = mergeSupervisorItems(SUPERVISOR_GROUPS, supervisorModuleItems(moduleNav));
             return {
-                home: engineering?.home ? engineering.products : undefined,
+                home: engineering?.home ? engineering.products : deskHome ?? undefined,
                 links: [...withGrantedTabs(withEnabledModules(SUPERVISOR_LINKS, enabledModules), allowedTabs), ...deskLinks],
                 groups: withGrantedTabs(withEnabledModules(withEngineeringProduction(groups, 'supervisor-production', engineering), enabledModules), allowedTabs),
                 // The supervisor tree is gated by the route group's role
@@ -361,13 +362,13 @@ function useNavTree() {
         }
 
         return {
-            home: engineering?.home ? engineering.products : undefined,
+            home: engineering?.home ? engineering.products : deskHome ?? undefined,
             links: [...ADMIN_LINKS, ...deskLinks],
             groups: withEngineeringProduction(mergeModuleNav(moduleNav), 'production', engineering,
                 !isAdmin && Array.isArray(allowedTabs) && !allowedTabs.includes('production')),
             showTab: (key) => ! Array.isArray(allowedTabs) || ! key || allowedTabs.includes(key),
         };
-    }, [isAdmin, isSupervisor, viewAs, moduleNav, engineering, desks, allowedTabs, enabledModules]);
+    }, [isAdmin, isSupervisor, viewAs, moduleNav, engineering, desks, deskHome, allowedTabs, enabledModules]);
 }
 
 export default function AppLayout({ children }) {

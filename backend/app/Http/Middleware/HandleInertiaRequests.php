@@ -79,6 +79,7 @@ class HandleInertiaRequests extends Middleware
             'nav' => [
                 'alertCount' => fn () => $this->alertCount($user),
             ],
+            'productionDeskHome' => fn () => $user?->hasRole('Supervisor') ? app(OperatorWorkspace::class)->deskHomeUrl($request, $user) : null,
             'productionDeskTabs' => fn () => $user ? app(OperatorWorkspace::class)->staffTabs($user) : [],
             'engineeringWorkspace' => fn () => $user && EngineeringWorkspace::canConfigure($user) ? [
                 'products' => route(EngineeringWorkspace::HOME, absolute: false),

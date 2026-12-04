@@ -26,7 +26,7 @@ class OperatorWorkspace
 
         $tabs = [];
         if (WorkOrderPlanService::canPlan($user)) {
-            $tabs[] = ['area' => 'setup', 'label' => '生产计划', 'icon' => 'clipboard-list'];
+            $tabs[] = ['area' => 'setup', 'label' => '生产计划', 'action' => '下达生产工单', 'icon' => 'clipboard-list'];
         } elseif (Execution::can($user, Execution::SUPERVISE)) {
             $tabs[] = ['area' => 'setup', 'label' => '岗位授权', 'icon' => 'clipboard-list'];
         }

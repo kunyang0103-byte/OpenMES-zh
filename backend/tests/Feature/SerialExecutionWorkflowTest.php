@@ -691,6 +691,9 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->app['auth']->forgetGuards();
         $this->post('/login', ['username' => $this->fixture['users']['supervisor']->username, 'password' => self::TEST_PASSWORD])
             ->assertRedirect('/supervisor/dashboard');
+        $this->asRole('supervisor')->get('/supervisor/dashboard')->assertInertia(fn ($page) => $page
+            ->where('productionDeskHome', null)->where('productionDeskTabs.0.action', '下达生产工单')
+            ->where('productionDeskTabs.0.url', '/operator/execution?area=setup'));
     }
 
     public function test_quality_desk_uses_personal_authorization_and_preserves_an_intended_link(): void

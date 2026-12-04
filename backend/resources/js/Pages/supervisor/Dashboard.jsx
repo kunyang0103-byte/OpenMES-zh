@@ -16,7 +16,9 @@ const ISSUE_PILL_STATUS = {
 };
 
 export default function SupervisorDashboard() {
-    const { lines = [], selectedLineId, stats = {}, throughput = {}, issueStats = {}, recentIssues = [], operatorRates = [], operatorCanManageShiftSupport } = usePage().props;
+    const { lines = [], selectedLineId, stats = {}, throughput = {}, issueStats = {}, recentIssues = [], operatorRates = [],
+        operatorCanManageShiftSupport, productionDeskTabs = [] } = usePage().props;
+    const planning = productionDeskTabs.find((tab) => tab.area === 'setup' && tab.action);
 
     const changeLine = (id) => router.get('/supervisor/dashboard', id ? { line_id: id } : {}, { preserveState: false });
 
@@ -96,15 +98,18 @@ export default function SupervisorDashboard() {
             <Head title={__('Supervisor Dashboard')} />
             <PageTrail items={[{ label: __('Supervisor'), href: '/supervisor/dashboard', icon: 'layout-dashboard' }]} />
             <div className="max-w-7xl mx-auto space-y-6">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                     <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-om-ink">{__('Supervisor Dashboard')}</h1>
-                    {operatorCanManageShiftSupport && <Link href="/operator/shift-support" className="ml-auto mr-4 text-sm text-om-accent">跨线支援</Link>}
-                    <Dropdown
-                        options={lines.map((l) => ({ value: String(l.id), label: l.name }))}
-                        value={selectedLineId == null ? '' : String(selectedLineId)}
-                        onChange={(v) => changeLine(v)}
-                        className="min-w-[180px]"
-                    />
+                    <div className="flex flex-wrap items-center gap-3">
+                        {planning && <Link href={planning.url} className="rounded-om-sm bg-om-ink px-3 py-2 text-sm font-medium text-om-on-ink">{planning.action}</Link>}
+                        {operatorCanManageShiftSupport && <Link href="/operator/shift-support" className="text-sm text-om-accent">跨线支援</Link>}
+                        <Dropdown
+                            options={lines.map((l) => ({ value: String(l.id), label: l.name }))}
+                            value={selectedLineId == null ? '' : String(selectedLineId)}
+                            onChange={(v) => changeLine(v)}
+                            className="min-w-[180px]"
+                        />
+                    </div>
                 </div>
 
                 <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
