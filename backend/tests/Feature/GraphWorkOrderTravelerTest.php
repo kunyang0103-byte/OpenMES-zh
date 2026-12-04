@@ -9,6 +9,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WarehouseStock;
 use App\Services\Execution\Execution;
+use App\Services\Execution\NativeProcessRouting;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StandardActions;
 use Database\Seeders\IssueTypesSeeder;
@@ -74,7 +75,9 @@ class GraphWorkOrderTravelerTest extends TestCase
                 ['from' => 'branch_a', 'to' => 'join'], ['from' => 'branch_b', 'to' => 'join'],
             ]],
         ]])->assertRedirect()->assertSessionHasNoErrors();
-        $approval = $this->get($routeUrl)->assertOk()->viewData('page')['props']['inspection'];
+        $nativeDraft = NativeProcessRouting::url($revision->processTemplate, $revision->id, 0);
+        $this->get($routeUrl.'?version=0')->assertRedirect($nativeDraft);
+        $approval = $this->get($nativeDraft)->assertOk()->viewData('page')['props']['routeDesign']['inspection'];
         $this->asActor($users['quality'])->post($routeUrl.'/approve', [
             'token' => $draft->value('edit_token'), 'fingerprint' => $approval['fingerprint'],
         ])->assertRedirect()->assertSessionHasNoErrors();
