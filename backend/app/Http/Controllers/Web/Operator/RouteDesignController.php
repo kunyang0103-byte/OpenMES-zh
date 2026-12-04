@@ -128,7 +128,7 @@ class RouteDesignController extends Controller
 
     public function start(Request $request): RedirectResponse
     {
-        $data = $request->validate(['version' => 'nullable|integer|min:1', 'section' => 'nullable|in:steps,workstations']);
+        $data = $request->validate(['version' => 'nullable|integer|min:1', 'section' => 'nullable|in:steps,workstations,bom']);
         $actor = $request->user();
         $revision = $this->revisionForMutation($request);
         $this->designs->start($revision, $actor, $data['version'] ?? null);
@@ -240,7 +240,7 @@ class RouteDesignController extends Controller
         parse_str($refererQuery ?: '', $query);
         $section = $query['section'] ?? null;
 
-        return $this->returnToDesign($request, $revision, 0, in_array($section, ['steps', 'workstations'], true) ? $section : null);
+        return $this->returnToDesign($request, $revision, 0, in_array($section, ['steps', 'workstations', 'bom'], true) ? $section : null);
     }
 
     private function reader(Request $request): array

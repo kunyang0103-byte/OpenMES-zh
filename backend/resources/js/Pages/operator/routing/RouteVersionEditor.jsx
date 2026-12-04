@@ -77,11 +77,13 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
     const { engineer, product, draft, inspection, versions, published, selectedVersion } = props;
     const [dirty, setDirty] = useState(false);
     const [busy, setBusy] = useState(false);
+    const [feedback, setFeedback] = useState(null);
     const stationView = section === 'workstations';
     const editingSection = stationView || section === 'steps' ? section : null;
+    const focusSection = editingSection || (section === 'bom' ? section : null);
     const versionUrl = (version, preserveFocus = false) => showUrl + (showUrl.includes('?') ? '&' : '?')
-        + 'version=' + version + (preserveFocus && editingSection ? '&section=' + editingSection : '');
-    const draftSource = selectedVersion || (editingSection ? versions[0]?.version : null);
+        + 'version=' + version + (preserveFocus && focusSection ? '&section=' + focusSection : '');
+    const draftSource = selectedVersion || versions[0]?.version;
     const editLabel = stationView ? '编辑工位' : '编辑工序';
     const updateDirty = useCallback((value) => {
         setDirty(value);
@@ -90,22 +92,60 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
     const summary = useRef(null);
 
     useEffect(() => {
-        if (section === 'bom') summary.current?.scrollIntoView();
-    }, [section, selectedVersion]);
-    const checkEdits = (event) => {
-        if (dirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) event.preventDefault();
-    };
+        if (section === 'bom' && published) summary.current?.scrollIntoView();
+    }, [section, selectedVersion, published]);
+    useEffect(() => {
+        if (!dirty) return;
+        const beforeUnload = (event) => {
+            event.preventDefault();
+            event.returnValue = true;
+        };
+        const stop = router.on('before', (event) => {
+            if (event.detail.visit.method === 'get' && !window.confirm('当前草稿有未保存的修改。继续离开此页？')) event.preventDefault();
+        });
+        window.addEventListener('beforeunload', beforeUnload);
+        return () => {
+            stop();
+            window.removeEventListener('beforeunload', beforeUnload);
+        };
+    }, [dirty]);
+    useEffect(() => {
+        if (published || !draft) updateDirty(false);
+    }, [draft, published, updateDirty]);
     const qualityStatus = !inspection?.requires_quality ? '工艺可直接发布'
         : inspection.from_previous ? '沿用已确认的质量签名'
             : inspection.reviewed ? '质量已确认' : '等待独立质量确认';
-    const submit = (path, fields) => router.post(url + path, fields, {
-        preserveScroll: true, onStart: () => setBusy(true), onFinish: () => setBusy(false),
-    });
+    const submit = (path, fields) => {
+        if (busy || dirty) return;
+        setFeedback(null);
+        let responded = false;
+        router.post(url + path, fields, {
+            preserveScroll: true,
+            onStart: () => setBusy(true),
+            onSuccess: (page) => {
+                responded = true;
+                const version = (page.props.routeDesign ?? page.props).selectedVersion;
+                const message = path === '/publish' ? `已发布 V${version}，供新工单使用。`
+                    : path === '/approve' ? '质量已确认。可由工艺人员发布。' : '草稿已建立。';
+                setFeedback({ message });
+            },
+            onError: (errors) => {
+                responded = true;
+                setFeedback({ error: true, message: Object.values(errors).flat().join(' ') });
+            },
+            onFinish: () => {
+                setBusy(false);
+                if (!responded) setFeedback({ error: true, message: '未收到操作结果，请检查连接后核对当前版本。' });
+            },
+        });
+    };
     const discard = () => {
-        if (!window.confirm('删除当前未发布的路线草稿？')) return;
+        if (dirty || busy || !window.confirm('删除当前未发布的路线草稿？草稿内容将无法恢复。')) return;
         router.delete(url + '/draft', {
-            data: { token: draft.token }, onStart: () => setBusy(true), onFinish: () => setBusy(false),
-            onSuccess: () => updateDirty(false),
+            data: { token: draft.token }, preserveScroll: true,
+            onStart: () => { setBusy(true); setFeedback(null); }, onFinish: () => setBusy(false),
+            onSuccess: () => { updateDirty(false); setFeedback({ message: '未发布草稿已删除。' }); },
+            onError: (errors) => setFeedback({ error: true, message: Object.values(errors).flat().join(' ') }),
         });
     };
 
@@ -116,43 +156,32 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                     ? <Link className={editingSection ? 'btn-touch btn-primary' : linkStyle} href={versionUrl(0, true)}>
                         {editingSection ? editLabel : '当前草稿'}
                     </Link>
-                    : <span className="font-semibold" aria-current="page">当前草稿</span>)}
+                    : <span className="font-semibold" aria-current="page">草稿（未发布）</span>)}
                 {versions.map((entry) => (
-                    <Link key={entry.version} className={linkStyle} href={versionUrl(entry.version, true)} onClick={checkEdits} onSuccess={() => updateDirty(false)}
-                        aria-current={selectedVersion === entry.version ? 'page' : undefined}>
-                        V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}
-                    </Link>
+                    selectedVersion === entry.version
+                        ? <span key={entry.version} className="font-semibold" aria-current="page">已发布 V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}</span>
+                        : <Link key={entry.version} className={linkStyle} href={versionUrl(entry.version, true)}>V{entry.version} · {entry.source === 'trial' ? '试制' : '正式'}</Link>
                 ))}
                 {engineer && !draft && (
                     <Button type="button" disabled={busy} onClick={() => submit('/draft', {
                         ...(draftSource ? { version: draftSource } : {}),
-                        ...(editingSection ? { section: editingSection } : {}),
+                        ...(focusSection ? { section: focusSection } : {}),
                     })}>
                         {editingSection ? `${editLabel}（创建草稿）` : selectedVersion ? '复制此版本为草稿' : '新建草稿'}
                     </Button>
                 )}
             </div>
+            {feedback && <p className={panel + (feedback.error ? ' text-om-blocked' : ' text-om-running')}
+                role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
             {published && <><ReadOnlyCanvas key={selectedVersion} route={published} props={props} />
                 <RouteSummary route={published} title={'已发布 V' + selectedVersion} summaryRef={summary} {...props} /></>}
             {!published && draft && (
                 <>
-                    {engineer
-                        ? <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={updateDirty}
-                            initialTab={section === 'bom' ? 'bom' : 'step'} focusWorkstations={stationView} />
-                        : <ReadOnlyCanvas route={draft.design} props={props} />}
-                    {inspection?.errors?.length > 0 && (
-                        <section className={panel} aria-label="发布前检查">
+                    <section className={panel} aria-label="发布前检查">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
                             <h2 className="font-semibold">发布前检查</h2>
-                            <ul className="list-disc pl-5">{inspection.errors.map((error) => <li key={error}>{error}</li>)}</ul>
-                        </section>
-                    )}
-                    {inspection?.frozen && (
-                        <>
-                            <RouteSummary route={inspection.frozen} title="待发布预览" {...props} />
-                            <section className={panel}>
-                                <p>{qualityStatus}</p>
-                                {dirty && <p>请先保存草稿，以更新待发布内容。</p>}
-                                <div className="flex flex-wrap gap-3">
+                            {inspection?.frozen && (
+                                <div className="flex flex-wrap items-center gap-3">
                                     {inspection.may_approve && (
                                         <Button type="button" disabled={dirty || busy}
                                             onClick={() => submit('/approve', { token: draft.token, fingerprint: inspection.fingerprint })}>
@@ -165,10 +194,26 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
                                         </Button>
                                     )}
                                 </div>
-                            </section>
-                        </>
-                    )}
-                    {engineer && <Button type="button" variant="secondary" disabled={busy} onClick={discard}>删除草稿</Button>}
+                            )}
+                        </div>
+                        {dirty ? <p>请先保存草稿，以更新发布检查。</p> : inspection?.frozen ? <p>{qualityStatus}</p>
+                            : inspection?.errors?.length > 0 && <ul className="list-disc pl-5 text-om-blocked">
+                                {inspection.errors.map((error) => <li key={error}>{error}</li>)}
+                            </ul>}
+                    </section>
+                    {engineer
+                        ? <RouteEditor key={product.id} props={props} url={url} draft={draft} onDirty={updateDirty}
+                            initialTab={section === 'bom' ? 'bom' : 'step'} focusSection={editingSection} />
+                        : <ReadOnlyCanvas route={draft.design} props={props} />}
+                    {inspection?.frozen && !dirty && <details className={panel} open={!engineer || inspection.may_approve}>
+                        <summary className="cursor-pointer font-medium">查看待发布内容</summary>
+                        <RouteSummary route={inspection.frozen} title="待发布预览" {...props} />
+                    </details>}
+                    {engineer && <details className="text-sm text-om-muted">
+                        <summary className="cursor-pointer">草稿管理</summary>
+                        {dirty ? <p className="mt-2">保存当前修改后可删除草稿。</p>
+                            : <Button type="button" className="mt-2" variant="secondary" disabled={busy} onClick={discard}>删除草稿</Button>}
+                    </details>}
                 </>
             )}
             {!published && !draft && versions.length > 0 && <p className={panel}>请选择已发布版本查看或复制。</p>}

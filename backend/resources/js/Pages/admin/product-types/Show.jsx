@@ -107,9 +107,11 @@ export default function ProductTypeShow({
     const serialStatusCounts = serials.status_counts ?? {};
     const effective = routing.filter((row) => row.is_effective ?? row.status === 'released')
         .filter((row) => templates.some((template) => template.id === row.process_template_id));
+    const drafts = canDesignRoutes && !effective.length ? routing.filter((row) => row.status === 'draft') : [];
+    const revisionsForSetup = effective.length ? effective : drafts;
     const legacy = routing.length === 0 ? templates.filter((template) => template.is_active) : [];
-    const choices = effective.length > 0
-        ? effective.map((row) => {
+    const choices = revisionsForSetup.length > 0
+        ? revisionsForSetup.map((row) => {
             const template = templates.find(({ id }) => id === row.process_template_id);
             return { row, template, value: 'revision-' + row.id, label: `${row.revision_code} · ${template.name} v${template.version}` };
         })
@@ -120,8 +122,8 @@ export default function ProductTypeShow({
     const templateUrl = (template) => `${templatesUrl}/${template.id}`;
     const phaseUrl = selectedRoute?.show_url ?? (selectedTemplate && templateUrl(selectedTemplate));
     const createUrl = !templateCount && canCreate ? templatesUrl + '/create' : undefined;
-    const openDraftStations = canDesignRoutes && selectedRoute?.has_draft;
-    const processSection = (section, draft = false) => {
+    const openDraft = canDesignRoutes && selectedRoute?.has_draft;
+    const processSection = (section, draft = openDraft) => {
         if (!phaseUrl) return undefined;
         const [path, query] = phaseUrl.split('?');
         const params = new URLSearchParams(query);
@@ -130,13 +132,13 @@ export default function ProductTypeShow({
         return path + '?' + params;
     };
     const bomUrl = selectedRoute?.has_draft || selectedRoute?.latest_version
-        ? phaseUrl + (phaseUrl.includes('?') ? '&' : '?') + 'section=bom'
+        ? processSection('bom')
         : selectedTemplate && canAccess('production') && templateUrl(selectedTemplate) + '/bom';
     const steps = selectedRoute?.view_step_count ?? selectedRoute?.step_count ?? selectedTemplate?.steps_count ?? selectedTemplate?.steps?.length;
     const assigned = selectedRoute?.view_assigned_station_count ?? selectedRoute?.assigned_station_count
         ?? selectedTemplate?.assigned_station_count ?? selectedTemplate?.steps?.filter((step) => step.workstation_id).length;
-    const stationSteps = openDraftStations ? selectedRoute.draft_step_count : steps;
-    const stationAssigned = openDraftStations ? selectedRoute.draft_assigned_station_count : assigned;
+    const stationSteps = openDraft ? selectedRoute.draft_step_count : steps;
+    const stationAssigned = openDraft ? selectedRoute.draft_assigned_station_count : assigned;
     const stationCount = stationSteps == null || stationAssigned == null ? undefined : `${stationAssigned}/${stationSteps}`;
 
     const handleToggleActive = () => {
@@ -184,7 +186,7 @@ export default function ProductTypeShow({
                     <div className="border-t border-om-line px-2 py-2 sm:px-3">
                         <p className="px-3 py-2 text-xs text-om-muted">{__('Follow these links to configure the product. A BOM is optional; assign stations only when using station routing.')}</p>
                         {choices.length > 1 && <label className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
-                            <span>{__(effective.length ? 'Product Revision' : 'Process Template')}</span>
+                            <span>{__(revisionsForSetup.length ? 'Product Revision' : 'Process Template')}</span>
                             <select value={selected?.value ?? ''} onChange={(event) => select(event.target.value)}
                                 className="max-w-full rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
                                 <option value="">{__('Select a revision or template')}</option>
@@ -199,12 +201,11 @@ export default function ProductTypeShow({
                         </p>}
                         <div className="grid grid-cols-1 lg:grid-cols-2">
                             {admin && <SetupLink icon="clock" href="/settings/system?tab=general" detail={setup.timezone}>{__('Check plant timezone')}</SetupLink>}
-                            <SetupLink icon="workflow" href={processSection('steps') ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={steps}>{__('Define the process steps')}</SetupLink>
-                            <SetupLink icon="layers" href={bomUrl ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={selectedRoute?.bom_count ?? (!selectedRoute?.latest_version && !selectedRoute?.has_draft ? selectedTemplate?.bom_count : undefined)}>{__('Configure the BOM')}</SetupLink>
+                            {(phaseUrl || createUrl) && <SetupLink icon="workflow" href={processSection('steps') ?? createUrl} onClick={createUrl ? openTemplate : undefined} detail={openDraft ? selectedRoute.draft_step_count : steps}>{__('Define the process steps')}</SetupLink>}
+                            {bomUrl && <SetupLink icon="layers" href={bomUrl} detail={selectedRoute?.bom_count ?? (!selectedRoute?.latest_version && !selectedRoute?.has_draft ? selectedTemplate?.bom_count : undefined)}>{__('Configure the BOM')}</SetupLink>}
                             {canAccess('materials') && <SetupLink icon="package-plus" href="/admin/materials">{__('Receive the materials required by the BOM')}</SetupLink>}
                             {(canDesignRoutes || canAccess('production')) && <SetupLink icon="factory" href="/admin/lines">{__('Create the line and its workstations')}</SetupLink>}
-                            <SetupLink icon="monitor" href={processSection('workstations', openDraftStations) ?? createUrl}
-                                onClick={createUrl ? openTemplate : undefined} detail={stationCount}>{__('Assign a workstation to each process step')}</SetupLink>
+                            {phaseUrl && <SetupLink icon="monitor" href={processSection('workstations')} detail={stationCount}>{__('Assign a workstation to each process step')}</SetupLink>}
                             {canAccess('admin') && <SetupLink icon="users" href="/admin/users">{__('Configure operator accounts and assignments')}</SetupLink>}
                             {canAccess('orders') && <SetupLink icon="clipboard-plus" href="/admin/work-orders">{__('Create a work order')}</SetupLink>}
                             {canAccess('schedule') && <SetupLink icon="calendar-days" href="/admin/schedule">{__('Plan the production start')}</SetupLink>}

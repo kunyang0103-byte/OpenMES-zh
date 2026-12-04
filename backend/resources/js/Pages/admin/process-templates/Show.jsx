@@ -1170,13 +1170,11 @@ export default function ProcessTemplatesShow() {
     const [associateId, setAssociateId] = useState('');
     const [updatingRevision, setUpdatingRevision] = useState(false);
     const selectedRevision = routeRevisions.find(({ id }) => id === (selectedRevisionId ?? routeDesign?.product?.id));
-    const toAssociate = unassignedRevisions.find(({ id }) => String(id) === associateId);
+    const toAssociate = unassignedRevisions.length === 1 ? unassignedRevisions[0]
+        : unassignedRevisions.find(({ id }) => String(id) === associateId);
     const updateRevision = (href) => router.post(href, {}, {
         preserveScroll: true, onStart: () => setUpdatingRevision(true), onFinish: () => setUpdatingRevision(false),
-        onSuccess: () => {
-            setAssociateId('');
-            setRouteDirty(false);
-        },
+        onSuccess: () => setAssociateId(''),
     });
     const controlled = Boolean(routeDesign?.draft || routeDesign?.versions?.length);
     const unresolved = routeRevisions.length > 1 && !selectedRevision;
@@ -1396,24 +1394,24 @@ export default function ProcessTemplatesShow() {
                         </button>}
                     </div>
 
-                    {routeRevisions.length > 0 && <div className="flex flex-wrap items-center gap-3 border-b border-om-line2 px-5 py-3">
-                        <label className="flex flex-wrap items-center gap-2 text-sm">
+                    {(routeRevisions.length > 1 || (selectedRevision && showRevisionDetails) || selectedRevision?.release_url) && <div className="flex flex-wrap items-center gap-3 border-b border-om-line2 px-5 py-3">
+                        {routeRevisions.length > 1 && <label className="flex flex-wrap items-center gap-2 text-sm">
                             <span>{__('Product Revision')}</span>
                             <select value={selectedRevision?.id ?? ''} onChange={(event) => {
                                 if (!event.target.value) return;
-                                if (routeDirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) return;
-                                setRouteDirty(false);
-                                router.visit(`${templateUrl}?revision=${event.target.value}`);
+                                const params = new URLSearchParams({ revision: event.target.value });
+                                if (section) params.set('section', section);
+                                router.visit(`${templateUrl}?${params}`);
                             }} className="rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
                                 <option value="" disabled>{__('Select a product revision')}</option>
                                 {routeRevisions.map((revision) => <option value={revision.id} key={revision.id}>
                                     {revision.revision_code} · {lifecycleLabel(revision.status)}
                                 </option>)}
                             </select>
-                        </label>
+                        </label>}
                         {selectedRevision && showRevisionDetails && <Link className="text-sm text-om-accent hover:underline"
                             href={`/admin/product-revisions/${selectedRevision.id}`}>{__('Revision details')}</Link>}
-                        {selectedRevision?.release_url && <Button type="button" size="sm" disabled={updatingRevision}
+                        {selectedRevision?.release_url && <Button type="button" size="sm" disabled={updatingRevision || routeDirty}
                             onClick={() => {
                                 if (window.confirm(__('Release product revision :revision?', { revision: selectedRevision.revision_code }))) {
                                     updateRevision(selectedRevision.release_url);
@@ -1424,19 +1422,20 @@ export default function ProcessTemplatesShow() {
                     {unassignedRevisions.length > 0 && <form className="flex flex-wrap items-end gap-3 border-b border-om-line2 px-5 py-3"
                         onSubmit={(event) => {
                             event.preventDefault();
-                            if (!toAssociate?.associate_url) return;
-                            if (routeDirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) return;
+                            if (!toAssociate?.associate_url || routeDirty) return;
                             updateRevision(toAssociate.associate_url);
                         }}>
-                        <label className="flex flex-wrap items-center gap-2 text-sm">
+                        {unassignedRevisions.length === 1 ? <p className="self-center text-sm">
+                            {__('Unassigned product revision')} <span className="font-semibold">{toAssociate.revision_code}</span>
+                        </p> : <label className="flex flex-wrap items-center gap-2 text-sm">
                             <span>{__('Unassigned product revision')}</span>
                             <select value={associateId} onChange={(event) => setAssociateId(event.target.value)}
                                 className="rounded-om-sm border border-om-line bg-om-card px-2 py-1.5">
                                 <option value="">{__('Select a draft product revision')}</option>
                                 {unassignedRevisions.map(({ id, revision_code }) => <option key={id} value={id}>{revision_code}</option>)}
                             </select>
-                        </label>
-                        <Button type="submit" size="sm" variant="outline" disabled={!toAssociate || updatingRevision}>
+                        </label>}
+                        <Button type="submit" size="sm" variant="outline" disabled={!toAssociate || updatingRevision || routeDirty}>
                             {__('Assign this process template')}
                         </Button>
                     </form>}

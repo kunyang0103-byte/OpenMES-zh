@@ -1,4 +1,4 @@
-import { router } from '@inertiajs/react';
+import { router, useRemember } from '@inertiajs/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Icon } from '@openmes/ui';
 import TestReportConfig from '../../production/testing/TestReportConfig';
@@ -202,7 +202,7 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
                         onChange={(event) => update({ number: nullableNumber(event.target.value) })} />
                 </Field>
                 <Field label="工序名称">
-                    <input className={field} value={step.name ?? ''} maxLength={120} onChange={(event) => update({ name: event.target.value })} />
+                    <input className={field} data-operation-name value={step.name ?? ''} maxLength={120} onChange={(event) => update({ name: event.target.value })} />
                 </Field>
                 <Field label="责任岗位">
                     <input className={field} value={step.responsible ?? ''} maxLength={100}
@@ -348,17 +348,23 @@ const withInserted = (edges, edge, id) => edges.flatMap((item) => edgeKey(item) 
     ? [{ from: item.from, to: id }, { from: id, to: item.to }]
     : [item]);
 
-export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step', focusWorkstations = false }) {
-    const [history, setHistory] = useState(() => ({ past: [], current: draft.design, future: [] }));
+export default function RouteEditor({ props, url, draft, onDirty, initialTab = 'step', focusSection }) {
+    const focusWorkstations = focusSection === 'workstations';
+    const [remembered, remember] = useRemember(null, `route-draft:${props.product.id}`);
+    const restored = remembered?.token === draft.token ? remembered.design : null;
+    const [history, setHistory] = useState(() => ({ past: [], current: restored ?? draft.design, future: [] }));
     const [saved, setSaved] = useState(draft.design);
+    const [editToken, setEditToken] = useState(draft.token);
     const [processing, setProcessing] = useState(false);
     const [selection, setSelection] = useState(() => {
-        const steps = draft.design.steps ?? [];
-        const unassigned = focusWorkstations ? steps.find((step) => !step.station_id && !step.capability_id) : null;
-        return { step: (unassigned ?? steps[0])?.id };
+        const steps = (restored ?? draft.design).steps ?? [];
+        const incomplete = focusWorkstations ? steps.find((step) => !step.station_id && !step.capability_id)
+            : focusSection === 'steps' ? steps.find((step) => !step.name?.trim() || !step.responsible?.trim() || !step.actions?.length) : null;
+        return { step: (incomplete ?? steps[0])?.id };
     });
     const [tab, setTab] = useState(initialTab);
     const [notice, setNotice] = useState('');
+    const [saveError, setSaveError] = useState('');
     const [preview, setPreview] = useState(false);
     const [role, setRole] = useState('');
     const [choices, setChoices] = useState({});
@@ -376,18 +382,21 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
     const selectedEdge = graph.edges.find((edge) => edgeKey(edge) === selection?.edge);
     const currentSelection = selectedStep ? { step: selectedStep.id } : selectedEdge ? { edge: edgeKey(selectedEdge) } : null;
     const dirty = design !== saved;
-    const problems = stepProblems(design, graph, props, props.errors ?? {});
+    const conflict = editToken !== draft.token;
+    const problems = stepProblems(design, graph, props, saveError ? props.errors ?? {} : {});
     if (!dirty) for (const step of steps) {
         if (step.name) problems[step.id].push(...(props.inspection?.errors ?? []).filter((message) => message.includes(`工序「${step.name}」`)));
     }
 
     useEffect(() => onDirty(dirty), [dirty, onDirty]);
+    useEffect(() => {
+        remember(dirty ? { token: editToken, design } : null);
+    }, [design, dirty, editToken, remember]);
     useEffect(() => { inspector.current?.scrollTo({ top: 0 }); }, [preview, tab, selectedStep?.id, selection?.edge]);
     useEffect(() => {
-        if (!focusWorkstations) return;
-        const station = inspector.current?.querySelector('[data-workstation-assignment] select');
-        station?.focus();
-    }, [focusWorkstations]);
+        const field = focusWorkstations ? '[data-workstation-assignment] select:not(:disabled)' : '[data-operation-name]';
+        if (focusSection) inspector.current?.querySelector(field)?.focus({ preventScroll: true });
+    }, [focusSection, focusWorkstations]);
 
     const focusStep = (id, position) => {
         const point = position ?? positions[id];
@@ -398,11 +407,13 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
     const commit = (next) => {
         if (processing) return;
         setNotice('');
+        setSaveError('');
         setHistory(({ past, current }) => ({ past: [...past.slice(-79), current], current: next, future: [] }));
     };
     const review = (redo) => {
         if (processing || preview) return;
         setNotice('');
+        setSaveError('');
         setHistory(({ past, current, future }) => {
             if (redo && future.length) return { past: [...past, current], current: future[0], future: future.slice(1) };
             if (!redo && past.length) return { past: past.slice(0, -1), current: past.at(-1), future: [current, ...future] };
@@ -488,12 +499,28 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
     };
     const save = (event) => {
         event.preventDefault();
-        if (processing) return;
+        if (processing || !dirty || preview || conflict) return;
         const fqc = (design.fqc ?? []).map((item) => item.trim()).filter(Boolean);
-        router.put(url + '/draft', { token: draft.token, design: { ...design, fqc } }, {
-            preserveScroll: true, onStart: () => setProcessing(true), onFinish: () => setProcessing(false),
-            onSuccess: () => { setSaved(design); setNotice(''); },
-            onError: () => setNotice('保存失败。请核对页面提示后重试。'),
+        let responded = false;
+        setSaveError('');
+        router.put(url + '/draft', { token: editToken, design: { ...design, fqc } }, {
+            preserveScroll: true,
+            onStart: () => setProcessing(true),
+            onSuccess: (page) => {
+                responded = true;
+                const currentDraft = (page.props.routeDesign ?? page.props).draft;
+                setEditToken(currentDraft.token);
+                setSaved(design);
+                setNotice('');
+            },
+            onError: (errors) => {
+                responded = true;
+                setSaveError(Object.values(errors).flat().join(' ') || '保存失败。');
+            },
+            onFinish: () => {
+                setProcessing(false);
+                if (!responded) setSaveError('未收到保存结果，修改仍保留在此页。请检查连接后重试。');
+            },
         });
     };
 
@@ -504,11 +531,12 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
     const capabilityChoices = options(props.capabilities);
     const roles = [...new Set(steps.map((step) => step.responsible?.trim()).filter(Boolean))].map((name) => ({ label: name, value: name }));
     const simulation = preview ? simulateRoute(steps, graph, choices, completed) : null;
+    const firstIssue = steps.find(({ id }) => problems[id].length > 0);
 
     return (
         <form className="route-workspace" aria-label="工艺路线设计器" onSubmit={save} onKeyDown={shortcuts}>
             <div className="route-workspace-toolbar">
-                <div className="route-workspace-heading"><span><Icon name="waypoints" size={19} /></span><div><h2>工艺路线设计</h2><p>{dirty ? '有未保存修改' : '草稿已保存'}</p></div></div>
+                <div className="route-workspace-heading"><span><Icon name="waypoints" size={19} /></span><h2>工艺路线设计</h2></div>
                 <div className="route-workspace-actions">
                     <RouteTool icon="undo-2" disabled={preview || processing || !history.past.length} onClick={() => review(false)} title="撤销 (Ctrl+Z)">撤销</RouteTool>
                     <RouteTool icon="redo-2" disabled={preview || processing || !history.future.length} onClick={() => review(true)} title="重做 (Ctrl+Shift+Z)">重做</RouteTool>
@@ -517,13 +545,22 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
                         updateGraph({ positions: layout });
                         requestAnimationFrame(() => api.current?.frame());
                     }}>自动排版</RouteTool>
-                    <RouteTool icon="play" aria-pressed={preview} data-testid="route-preview" onClick={() => {
+                    <RouteTool icon="play" disabled={processing || !steps.length} aria-pressed={preview} data-testid="route-preview" onClick={() => {
                         setCompleted(new Set()); setChoices({}); setNotice(''); setPreview(!preview);
                     }}>{preview ? '返回设计' : '工程预览'}</RouteTool>
-                    <Button type="submit" loading={processing} disabled={preview}>保存草稿</Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Button type="submit" loading={processing} disabled={preview || !dirty || processing || conflict}>保存草稿</Button>
+                        <span role="status" className="text-xs text-om-muted">{processing ? '正在保存…' : dirty ? '有未保存修改' : '草稿已保存，发布后供新工单使用。'}</span>
+                    </div>
                 </div>
             </div>
+            {conflict && <p role="alert" className="route-notice">草稿已被更新。此页保留你的修改，请在新标签页打开当前草稿并核对。</p>}
+            {saveError && !conflict && <p role="alert" className="route-notice">{saveError}</p>}
             {notice && <p role="status" className="route-notice">{notice}</p>}
+            {preview && firstIssue && <div className="route-notice flex flex-wrap items-center justify-between gap-2">
+                <p>「{firstIssue.name || `工序 ${firstIssue.number ?? '—'}`}」{problems[firstIssue.id][0]}</p>
+                <RouteTool onClick={() => { setPreview(false); select({ step: firstIssue.id }); focusStep(firstIssue.id); }}>去修改工序</RouteTool>
+            </div>}
             <fieldset className="route-workspace-body" disabled={processing} data-preview={preview}>
                 {!preview && <RoutePalette templates={props.operationTemplates} onAdd={add} disabled={processing || steps.length >= 60} />}
                 <RouteCanvas steps={steps} graph={graph} positions={positions} props={props} selection={currentSelection} onSelect={select}
