@@ -101,6 +101,7 @@ class SalesDispatchService
         $units = $this->units($pallet, $carton)->where('tenant_id', $actor->tenant_id);
         Execution::require($units->isNotEmpty() && $units->count() <= Shipment::MAX_ITEMS, '容器没有整机或超过单张发运清单的台数。');
         $rows = [];
+        $remaining = 's.quantity - (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)';
         foreach ($units as $unit) {
             $order = $this->shippingOrder((int) $unit->work_order_id, $actor);
             Execution::require($order->execution_release_id && $unit->serial_no, '容器内存在没有成品 SN 的逐台整机或普通物料。');
@@ -115,8 +116,9 @@ class SalesDispatchService
                 ->when($order->customer_order_no, fn ($q) => $q->where('s.order_no', $order->customer_order_no))
                 ->when($order->execution_sales_line_id, fn ($q) => $q->where('s.id', $order->execution_sales_line_id))
                 ->when($salesOrder, fn ($q) => $q->where('s.order_no', $salesOrder))
-                ->whereRaw('s.quantity > (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)')
-                ->orderBy('s.order_no')->orderBy('s.line_no')->get(['s.order_no', 's.line_no', 's.customer_code']);
+                ->whereRaw("$remaining > 0")
+                ->select('s.order_no', 's.line_no', 's.customer_code')->selectRaw("$remaining as remaining_qty")
+                ->orderBy('s.order_no')->orderBy('s.line_no')->get();
             Execution::require($matches->isNotEmpty(), '该整机没有产品、版本及余量均匹配的有效销售单行。');
             $rows[] = ['serial' => $unit->serial_no, 'choices' => $matches];
         }

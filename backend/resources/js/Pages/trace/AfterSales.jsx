@@ -1,8 +1,10 @@
 import { Head, Link, router } from '@inertiajs/react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 
 export default function AfterSales({ serial, trace }) {
     const [scan, setScan] = useState(serial);
+    const [looking, setLooking] = useState(false);
+    const input = useRef(null);
     return (
         <main className="mx-auto max-w-5xl space-y-6 px-4 py-8 text-om-ink">
             <Head title="售后整机追溯" />
@@ -12,19 +14,29 @@ export default function AfterSales({ serial, trace }) {
             </header>
             <form onSubmit={(event) => {
                 event.preventDefault();
-                router.get('/after-sales', { serial: scan.trim() }, { preserveState: true });
+                const code = scan.trim();
+                if (!code || looking) return;
+                router.get('/after-sales', { serial: code }, {
+                    preserveState: true,
+                    onStart: () => setLooking(true),
+                    onFinish: () => {
+                        setLooking(false);
+                        input.current?.focus();
+                        input.current?.select();
+                    },
+                });
             }} className="flex flex-wrap items-end gap-2">
                 <label className="grid gap-1">
                     出厂 SN
-                    <input autoFocus required value={scan} onChange={(event) => setScan(event.target.value)}
+                    <input ref={input} autoFocus required autoComplete="off" maxLength={255} value={scan} onChange={(event) => setScan(event.target.value)}
                         className="rounded-md border border-om-line bg-om-surface p-2 font-mono" />
                 </label>
-                <button className="rounded-md bg-om-accent px-4 py-2 text-white">查询</button>
+                <button disabled={looking} className="rounded-md bg-om-accent px-4 py-2 text-white">{looking ? '查询中…' : '查询'}</button>
             </form>
-            {serial && !trace && <p role="status">未找到可查询的已发运整机。</p>}
-            {trace && <>
+            {!looking && serial && !trace && <p role="status">{serial} · 未找到可查询的已发运整机。</p>}
+            {!looking && trace && <>
                 <section className="rounded-lg border border-om-line bg-om-surface p-4">
-                    <h2 className="font-mono text-xl font-semibold">{trace.serial}</h2>
+                    <h2 role="status" className="font-mono text-xl font-semibold">{trace.serial}</h2>
                     <p>{[trace.product, trace.order].filter(Boolean).join(' · ')}</p>
                 </section>
                 <TraceSection title="实际用料" rows={trace.materials} render={(row) => (

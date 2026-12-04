@@ -99,6 +99,8 @@ export default function Loading() {
             } else {
                 show('blocked', __('Undo refused'), await errorMessage(res));
             }
+        } catch {
+            show('blocked', __('No connection'), __('Check the expected list before trying again.'));
         } finally {
             setUndoing(null);
             refocus();
@@ -164,7 +166,7 @@ export default function Loading() {
                 {active && controlledShipment && totals.missing > 0 &&
                     <p className="text-sm text-om-muted" aria-live="polite">还需扫描 {totals.missing} 个箱或托盘。</p>}
                 {active && (!controlledShipment || totals.missing === 0) && (
-                    <Button size="lg" variant={totals.missing === 0 ? 'success' : 'primary'} onClick={onConfirmClick} loading={confirming} data-testid="confirm-loading">
+                    <Button size="lg" variant={totals.missing === 0 ? 'success' : 'primary'} onClick={onConfirmClick} loading={confirming} disabled={busy || undoing !== null} data-testid="confirm-loading">
                         {__('Confirm loading')}
                     </Button>
                 )}
@@ -186,7 +188,6 @@ export default function Loading() {
                     name="code"
                     value={code}
                     onChange={(e) => setCode(e.target.value)}
-                    onBlur={refocus}
                     disabled={!active}
                     autoFocus
                     autoComplete="off"

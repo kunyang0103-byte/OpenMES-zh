@@ -19,6 +19,7 @@ export default function Manifest({ shipmentNumber }) {
     const [lines, setLines] = useState({});
     const [notice, setNotice] = useState(null);
     const [reading, setReading] = useState(false);
+    const [removed, setRemoved] = useState(null);
     const scan = useRef(null);
     const form = useForm({ shipment_no: shipmentNumber });
     const orders = matchingOrders(packages);
@@ -35,7 +36,7 @@ export default function Manifest({ shipmentNumber }) {
 
     async function read(event) {
         event.preventDefault();
-        if (reading || !barcode.trim()) return;
+        if (reading || form.processing || !barcode.trim()) return;
         setReading(true);
         setNotice(null);
         try {
@@ -63,7 +64,7 @@ export default function Manifest({ shipmentNumber }) {
     }
 
     function create() {
-        if (!order || !rows.length || rows.some((row) => !row.line)) return;
+        if (reading || form.processing || !order || !rows.length || rows.some((row) => !row.line)) return;
         form.transform((data) => ({
             ...data,
             area: 'shipping',
@@ -71,6 +72,24 @@ export default function Manifest({ shipmentNumber }) {
             rows: rows.map(({ serial, line }) => ({ serial, line })),
         }));
         form.post(url + '/shipment', { preserveScroll: true, preserveState: true });
+    }
+
+    function restore() {
+        const alreadyAdded = packages.some((item) => item.identifier === removed.identifier && item.unit_type === removed.unit_type);
+        if (alreadyAdded) {
+            setNotice({ text: removed.identifier + ' 已在本次清单中。' });
+            setRemoved(null);
+            return;
+        }
+        const next = [...packages, removed];
+        if (!matchingOrders(next).length) {
+            setNotice({ error: true, text: '当前清单的销售单已变化，无法恢复该容器。' });
+            return;
+        }
+        setPackages(next);
+        setNotice({ text: removed.identifier + ' 已恢复到清单。' });
+        setRemoved(null);
+        scan.current?.focus();
     }
 
     return (
@@ -85,17 +104,21 @@ export default function Manifest({ shipmentNumber }) {
                         autoComplete="off"
                         maxLength={100}
                         required
+                        readOnly={form.processing}
                         value={barcode}
                         onChange={(event) => setBarcode(event.target.value)}
                     />
                 </label>
-                <Button type="submit" loading={reading}>
+                <Button type="submit" loading={reading} disabled={form.processing}>
                     加入清单
                 </Button>
             </form>
-            <p className={notice?.error ? 'text-sm text-om-blocked' : 'text-sm text-om-muted'} aria-live="polite">
+            <p className={notice?.error ? 'text-sm text-om-blocked' : 'text-sm text-om-muted'} role={notice?.error ? 'alert' : 'status'}>
                 {notice?.text || '系统会带出该容器内的整机和符合条件的销售行。'}
             </p>
+            {removed && <Button type="button" variant="secondary" onClick={restore} disabled={reading || form.processing}>
+                恢复 {removed.identifier}
+            </Button>}
             {packages.length > 0 && (
                 <>
                     <ul className="divide-y divide-om-line">
@@ -111,9 +134,10 @@ export default function Manifest({ shipmentNumber }) {
                                     type="button"
                                     className="text-sm text-om-accent"
                                     aria-label={'移除 ' + item.identifier}
-                                    disabled={form.processing}
+                                    disabled={reading || form.processing}
                                     onClick={() => {
                                         setPackages(packages.filter((p) => p !== item));
+                                        setRemoved(item);
                                         setNotice({ text: item.identifier + ' 已从本次清单移除。' });
                                     }}
                                 >
@@ -127,6 +151,7 @@ export default function Manifest({ shipmentNumber }) {
                             ERP 销售单
                             <select
                                 className={input}
+                                disabled={form.processing}
                                 value={orders.includes(order) ? order : ''}
                                 onChange={(event) => {
                                     setOrderChoice(event.target.value);
@@ -155,13 +180,14 @@ export default function Manifest({ shipmentNumber }) {
                                     {row.serial} 的销售行
                                     <select
                                         className={input}
+                                        disabled={form.processing}
                                         value={row.line}
                                         onChange={(event) => setLines({ ...lines, [row.serial]: event.target.value })}
                                     >
                                         <option value="">请选择</option>
                                         {row.choices.map((choice) => (
                                             <option key={choice.line_no} value={choice.line_no}>
-                                                {choice.line_no} · {choice.customer_code}
+                                                {choice.line_no} · {choice.customer_code} · 余 {Number(choice.remaining_qty)} 台
                                             </option>
                                         ))}
                                     </select>
@@ -172,7 +198,7 @@ export default function Manifest({ shipmentNumber }) {
                         type="button"
                         loading={form.processing}
                         onClick={create}
-                        disabled={!orders.includes(order) || rows.some((row) => !row.line)}
+                        disabled={reading || !orders.includes(order) || rows.some((row) => !row.line)}
                     >
                         创建并打开装车
                     </Button>

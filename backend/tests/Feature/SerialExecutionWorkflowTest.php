@@ -840,7 +840,8 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('shipping')->getJson($packRead)->assertUnprocessable()->assertJsonValidationErrors('execution');
         $shipper->lines()->attach($this->fixture['line']->id);
         $this->asRole('shipping')->getJson($packRead)->assertOk()->assertJsonCount(4, 'rows')
-            ->assertJsonPath('rows.0.choices.0.order_no', 'CDU-SO');
+            ->assertJsonPath('rows.0.choices.0.order_no', 'CDU-SO')
+            ->assertJsonPath('rows.0.choices.0.remaining_qty', fn ($quantity) => (int) $quantity === 100);
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-SO', 'shipment_no' => 'INCOMPLETE', 'rows' => [$parts[0]]], false);
         $this->assertDatabaseMissing('shipments', ['shipment_no' => 'INCOMPLETE']);
         $this->act('shipping', 'shipment', ['sales_order' => 'CDU-OTHER', 'shipment_no' => 'WRONG', 'rows' => $parts], false);

@@ -5,6 +5,7 @@ import { __ } from '../../../lib/i18n';
 import OperatorLayout from '../../../layouts/OperatorLayout';
 import { InspectionStatus } from './Index';
 import ReceivingSample from './ReceivingSample';
+import { receivingStateLabel } from '../receiving/receivingState';
 
 const DISPOSITION_LABEL = {
     accept: 'Accept',
@@ -23,7 +24,7 @@ const DISPOSITION_LABEL = {
  * just keeps the buttons off their screen.
  */
 export default function InspectionShow() {
-    const { inspection, dispositions = [], can = {} } = usePage().props;
+    const { inspection, receivingState, receivingDelivery, dispositions = [], can = {} } = usePage().props;
     const pending = inspection.status === 'pending';
     const decided = inspection.disposition && inspection.disposition !== 'pending';
 
@@ -62,11 +63,12 @@ export default function InspectionShow() {
 
             <ReceivingSample inspection={inspection} editable={pending && can.perform} />
             {inspection.purchase_receipt && (
-                <InlineAlert severity="info" title={__('Purchase delivery inspection')}>
+                <InlineAlert severity="info" title={receivingStateLabel(receivingState)}>
                     {__('Delivery :delivery, row :row.', { delivery: inspection.purchase_receipt.delivery_no, row: inspection.purchase_receipt.delivery_line_no })}
-                    {' '}{inspection.purchase_receipt.intake_code
-                        ? '检验合格并由质量签放后，仓库可扫码上架。'
-                        : __('A passing result unlocks the separate put-away scan.')}
+                    {receivingDelivery && <Link className="ml-2 text-om-accent underline"
+                        href={'/operator/receiving?' + new URLSearchParams({
+                            supplier_code: receivingDelivery.supplier_code, delivery_no: receivingDelivery.delivery_no,
+                        }) + '#receipt-' + receivingDelivery.id}>查看收货批次</Link>}
                 </InlineAlert>
             )}
 

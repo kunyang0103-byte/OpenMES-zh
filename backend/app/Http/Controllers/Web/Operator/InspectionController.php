@@ -16,6 +16,7 @@ use App\Models\User;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Quality\DispositionService;
 use App\Services\Quality\InboundInspectionService;
+use App\Support\InspectionPermissions;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -84,10 +85,15 @@ class InspectionController extends Controller
     public function show(Request $request, Inspection $inspection): Response
     {
         $this->authorize('view', $inspection);
+        $receipt = $inspection->purchaseReceipt;
+        $user = $request->user();
 
         return Inertia::render('operator/inspections/Show', [
             'line' => $this->line($request),
             'sampling' => collect((array) app(\App\Services\Quality\ReceivingSamplingService::class)->sample($inspection->id))->except('evidence_path')->all(),
+            'receivingState' => $receipt?->receivingState(),
+            'receivingDelivery' => $receipt && ! $user->isWorkstationAccount() && $user->checkPermissionTo(InspectionPermissions::RECEIVE)
+                ? $receipt->only('id', 'supplier_code', 'delivery_no') : null,
             'inspection' => $inspection->load([
                 'results' => fn ($q) => $q->orderBy('id'),
                 'material:id,code,name,unit_of_measure',

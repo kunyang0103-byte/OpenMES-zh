@@ -119,6 +119,11 @@ export default function Station() {
     const setPalletWoId = useCallback((v) => { setPalletWoIdState(v); writeParams({ work_order: v }); }, []);
     const [palletBatchId, setPalletBatchId] = useState(''); // selected batch (when the WO has several)
     const [palletBusy, setPalletBusy] = useState(false);
+    const palletWo = palletWoId ? palletOrders.find((it) => String(it.id) === String(palletWoId))
+        : (palletOrders.length === 1 ? palletOrders[0] : null);
+    const palletBatches = palletWo?.batches ?? [];
+    const selectedPalletBatch = palletBatches.find((batch) => String(batch.id) === String(palletBatchId));
+    const canCreatePallet = !!palletWo && !palletBusy && (palletBatches.length < 2 || !!selectedPalletBatch);
     const lastHistoryIdRef = useRef(0);
     const [manualCode, setManualCode] = useState('');
     const activePalletRef = useRef(null);
@@ -138,20 +143,35 @@ export default function Station() {
     // Packaging from the BOM: with lot tracking on, the lots are picked here
     // before the first unit goes into the box.
     const [pickStep, setPickStep] = useState(null); // { step, materials, candidates, picks: {material_id: lot_id}, error }
+    const pickRequest = useRef(null);
     const openPicks = useCallback(async (step) => {
+        pickRequest.current?.abort();
+        const request = new AbortController();
+        pickRequest.current = request;
         setTab('steps');
         setOpenStepId(step.id);
         setPickStep({ step, materials: step.materials ?? [], candidates: [], picks: {}, error: null, loading: true });
         try {
-            const res = await fetch(`/packaging/packing-steps/${step.id}/materials`, { headers: XHR });
+            const res = await fetch(`/packaging/packing-steps/${step.id}/materials`, { headers: XHR, signal: request.signal });
+            if (!res.ok) throw new Error('Packaging lookup failed');
             const data = await res.json();
-            const picks = {};
-            (data.candidates ?? []).forEach((c) => { picks[c.material_id] = String(c.proposed?.[0]?.material_lot_id ?? c.candidates?.[0]?.id ?? ''); });
-            setPickStep({ step, materials: data.materials ?? [], candidates: data.candidates ?? [], picks, error: null, loading: false });
+            if (request.signal.aborted) return;
+            const candidates = (data.candidates ?? []).map((material) => ({
+                ...material,
+                candidates: (material.candidates ?? []).filter((lot) => Number(lot.quantity_available) >= Number(material.required_qty)),
+            }));
+            const picks = Object.fromEntries(candidates.filter((material) => material.candidates.length === 1)
+                .map((material) => [material.material_id, String(material.candidates[0].id)]));
+            setPickStep({ step, materials: data.materials ?? [], candidates, picks, error: null, loading: false });
         } catch {
-            setPickStep((p) => (p ? { ...p, loading: false, error: __('Network error, try again.') } : p));
+            if (!request.signal.aborted) setPickStep((p) => (p ? { ...p, loading: false, error: __('Network error, try again.') } : p));
         }
     }, []);
+    const closePicks = () => {
+        if (pickStep?.submitting) return;
+        pickRequest.current?.abort();
+        setPickStep(null);
+    };
 
     const loadPackingSteps = useCallback(async () => {
         try {
@@ -161,14 +181,14 @@ export default function Station() {
     }, []);
 
     const confirmPicks = useCallback(async () => {
-        if (!pickStep) return;
+        if (!pickStep || pickStep.loading) return;
         const picks = {};
         for (const c of pickStep.candidates) {
             const lotId = pickStep.picks[c.material_id];
             if (!lotId) { setPickStep((p) => ({ ...p, error: __('Choose a lot for every material.') })); return; }
             picks[c.material_id] = [{ material_lot_id: Number(lotId), picked_qty: c.required_qty }];
         }
-        setPickStep((p) => ({ ...p, loading: true, error: null }));
+        setPickStep((p) => ({ ...p, loading: true, submitting: true, error: null }));
         try {
             const res = await fetch(`/packaging/packing-steps/${pickStep.step.id}/start`, {
                 method: 'POST',
@@ -176,13 +196,13 @@ export default function Station() {
                 body: JSON.stringify({ picks }),
             });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) { setPickStep((p) => ({ ...p, loading: false, error: data.message || __('Error') })); return; }
+            if (!res.ok) { setPickStep((p) => ({ ...p, loading: false, submitting: false, error: data.message || __('Error') })); return; }
             setPickStep(null);
             toast({ severity: 'success', title: __('Packaging picked · packing started') });
             loadPackingSteps();
             focusScan();
         } catch {
-            setPickStep((p) => ({ ...p, loading: false, error: __('Network error, try again.') }));
+            setPickStep((p) => ({ ...p, loading: false, submitting: false, error: __('Network error, try again.') }));
         }
     }, [pickStep, loadPackingSteps, toast]);
 
@@ -554,15 +574,15 @@ export default function Station() {
     }, [psn, psnBusy, weighing, weight, activeCarton, activePallet, scanTarget, cartons, openPallets, packingSteps, loadCartonUnits, loadCartons, fetchOpenPallets, loadPackingSteps, closeCarton, onPalletClosed, showLabel, openPicks, report, handleScan, scannerMode, packingUnit, packingContext?.state, refreshPackingUnit]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const createPallet = useCallback(async () => {
-        if (!palletWoId || palletBusy) return;
+        if (!canCreatePallet) return;
         setPalletBusy(true);
         try {
             const res = await fetch('/packaging/pallets', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf(), ...XHR },
                 body: JSON.stringify({
-                    work_order_id: Number(palletWoId),
-                    ...(palletBatchId ? { batch_id: Number(palletBatchId) } : {}),
+                    work_order_id: Number(palletWo.id),
+                    ...(selectedPalletBatch ? { batch_id: Number(selectedPalletBatch.id) } : {}),
                 }),
             });
             const data = await res.json().catch(() => ({}));
@@ -581,7 +601,7 @@ export default function Station() {
         } finally {
             setPalletBusy(false);
         }
-    }, [palletWoId, palletBatchId, palletBusy, fetchOpenPallets, setPalletWoId, report, toast]);
+    }, [palletWo, selectedPalletBatch, canCreatePallet, fetchOpenPallets, setPalletWoId, report, toast]);
 
     // Resume an already-open pallet (e.g. one started on a previous shift) so the
     // next scans keep filling it instead of creating a new pallet.
@@ -670,9 +690,6 @@ export default function Station() {
 
     // Work order selected for a new pallet + its batches. A single batch
     // auto-links server-side, so the picker only shows when there are 2+.
-    const palletWo = palletOrders.find((it) => String(it.id) === String(palletWoId));
-    const palletBatches = palletWo?.batches ?? [];
-    const canCreatePallet = !!palletWoId && !palletBusy && (palletBatches.length < 2 || !!palletBatchId);
 
     // What the order's packing step says about its boxes and pallets.
     const configFor = (workOrderId) => packingSteps.find((st) => st.work_order_id === workOrderId)?.config ?? {};
@@ -953,6 +970,8 @@ export default function Station() {
                                     <span id="pallet-order" className={FIELD_LABEL}>{__('Create pallet for order')}</span>
                                     {palletOrders.length === 0 ? (
                                         <span className="text-[12.5px] text-om-faint">{__('No order is ready to pack.')}</span>
+                                    ) : palletOrders.length === 1 && palletWo ? (
+                                        <span className="text-sm">{palletWo.order_no} · {palletWo.product}</span>
                                     ) : palletOrders.length <= CHIP_MAX ? (
                                         <div role="radiogroup" aria-labelledby="pallet-order" className="flex flex-wrap gap-1.5">
                                             {palletOrders.map((o) => (
@@ -971,7 +990,8 @@ export default function Station() {
                                             className="w-full"
                                         />
                                     )}
-                                    {palletWo && palletOrders.length <= CHIP_MAX && <span className="-mt-1 text-[12px] text-om-muted">{palletWo.product}</span>}
+                                    {palletWo && palletOrders.length > 1 && palletOrders.length <= CHIP_MAX && <span className="-mt-1 text-[12px] text-om-muted">{palletWo.product}</span>}
+                                    {palletBatches.length === 1 && <span className="text-[12px] text-om-muted">{__('Batch')} {palletBatches[0].label}</span>}
                                     {palletBatches.length >= 2 && (
                                         <>
                                             <span id="pallet-batch" className={`${FIELD_LABEL} mt-0.5`}>{__('Batch')}</span>
@@ -1061,14 +1081,16 @@ export default function Station() {
             {/* The packaging lots, picked before the step's first unit goes into the box. */}
             <Modal
                 open={pickStep != null}
-                onClose={() => setPickStep(null)}
+                onClose={closePicks}
                 title={__('Pick the lots')}
                 subtitle={pickStep ? `${pickStep.step.order_no} · ${__('Step :n', { n: pickStep.step.step_number })} ${pickStep.step.name}` : ''}
                 closeLabel={__('Close')}
                 footer={(
                     <>
-                        <Button variant="secondary" onClick={() => setPickStep(null)}>{__('Cancel')}</Button>
-                        <Button variant="accent" loading={!!pickStep?.loading} disabled={!!pickStep?.loading || !(pickStep?.candidates?.length)} onClick={confirmPicks}>{__('Start packing')}</Button>
+                        <Button variant="secondary" onClick={closePicks} disabled={!!pickStep?.submitting}>{__('Cancel')}</Button>
+                        <Button variant="accent" loading={!!pickStep?.loading}
+                            disabled={!!pickStep?.loading || !pickStep?.candidates.length || pickStep.candidates.some((material) => !pickStep.picks[material.material_id])}
+                            onClick={confirmPicks}>{__('Start packing')}</Button>
                     </>
                 )}
             >
@@ -1083,8 +1105,10 @@ export default function Station() {
                                     <span id={`pick-${c.material_id}`} className="text-[13px] font-semibold text-om-ink">{c.material_name}</span>
                                     <span className="whitespace-nowrap font-mono text-[11px] text-om-muted">{c.required_qty} {c.unit_of_measure}</span>
                                 </div>
-                                <div role="radiogroup" aria-labelledby={`pick-${c.material_id}`} className="flex flex-col gap-[5px]">
-                                    {(c.candidates ?? []).map((l) => {
+                                {c.candidates.length === 0 && <ModalNote tone="warning">{__('No single lot has the required quantity.')}</ModalNote>}
+                                {c.candidates.length === 1 && <p className="text-sm font-mono">{c.candidates[0].lot_number} · {__('avail.')} {c.candidates[0].quantity_available} {c.unit_of_measure}</p>}
+                                {c.candidates.length > 1 && <div role="radiogroup" aria-labelledby={`pick-${c.material_id}`} className="flex flex-col gap-[5px]">
+                                    {c.candidates.map((l) => {
                                         const on = String(pickStep.picks[c.material_id] ?? '') === String(l.id);
                                         return (
                                             <button
@@ -1092,6 +1116,7 @@ export default function Station() {
                                                 type="button"
                                                 role="radio"
                                                 aria-checked={on}
+                                                disabled={pickStep.loading}
                                                 onClick={() => setPickStep((p) => ({ ...p, error: null, picks: { ...p.picks, [c.material_id]: String(l.id) } }))}
                                                 className={`flex cursor-pointer items-center gap-[11px] rounded-[9px] border px-3 py-2.5 text-left ${on ? 'border-om-accent bg-om-accent-bg' : 'border-om-line2 bg-om-card hover:border-om-line'}`}
                                             >
@@ -1101,7 +1126,7 @@ export default function Station() {
                                             </button>
                                         );
                                     })}
-                                </div>
+                                </div>}
                             </div>
                         ))}
                         {pickStep.error && <ModalNote tone="error">{pickStep.error}</ModalNote>}

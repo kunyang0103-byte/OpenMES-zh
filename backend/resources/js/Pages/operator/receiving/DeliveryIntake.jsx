@@ -72,6 +72,7 @@ export default function DeliveryIntake({ filter }) {
     const { rows } = form.data;
     const supplier = valueOf(form.data.supplier_code);
     const delivery = valueOf(form.data.delivery_no);
+    const currentResults = completed.filter((row) => row.supplier_code === supplier && row.delivery_no === delivery);
     const order = valueOf(draft.order_no);
     const material = valueOf(draft.material_code);
     const deliveryQuery = supplier && delivery && new URLSearchParams({ supplier_code: supplier, delivery_no: delivery }).toString();
@@ -82,7 +83,7 @@ export default function DeliveryIntake({ filter }) {
     const purchase = useLookup('/intake/purchase-lines', purchaseQuery);
     const recorded = new Set([
         ...(lookup?.data?.recorded ?? []),
-        ...completed.filter((row) => row.supplier_code === supplier && row.delivery_no === delivery).map((row) => row.delivery_line_no),
+        ...currentResults.map((row) => row.delivery_line_no),
     ]);
     const electronicRows = lookup?.data?.rows ?? [];
     const candidates = (purchase?.data ?? []).filter((row) =>
@@ -121,18 +122,23 @@ export default function DeliveryIntake({ filter }) {
                 throw new Error('Missing delivery fields');
             }
             const scanned = Object.fromEntries([...scanFields, ...optionalScanFields].map((key) => [key, valueOf(data[key])]));
-            if (rows.length && (supplier !== scanned.supplier_code || delivery !== scanned.delivery_no)) {
+            const sameDelivery = supplier === scanned.supplier_code && delivery === scanned.delivery_no;
+            if (rows.length && !sameDelivery) {
                 alert('当前送货单有暂存行。请先提交当前整单，再扫描其他送货单。');
                 return;
             }
-            if (supplier === scanned.supplier_code && delivery === scanned.delivery_no
+            if (sameDelivery && form.data.delivery_date && scanned.delivery_date && form.data.delivery_date !== scanned.delivery_date) {
+                alert('行码上的送货日期与当前单据不同，请核对实际送货日期。');
+                return;
+            }
+            if (sameDelivery
                 && (recorded.has(scanned.delivery_line_no) || rows.some((row) => row.delivery_line_no === scanned.delivery_line_no))) {
                 alert(`送货行 ${scanned.delivery_line_no} 已暂存或已登记，请核对当前单据。`);
                 return;
             }
             if (loadDraft(scanned)) {
                 form.setData({ ...form.data, supplier_code: scanned.supplier_code, delivery_no: scanned.delivery_no,
-                    delivery_date: scanned.delivery_date || (delivery === scanned.delivery_no && supplier === scanned.supplier_code ? form.data.delivery_date : '') });
+                    delivery_date: scanned.delivery_date || (sameDelivery ? form.data.delivery_date : '') });
                 setCode('');
             }
         } catch {
@@ -170,7 +176,13 @@ export default function DeliveryIntake({ filter }) {
             onError: () => alert('整单未登记。核对标出的送货行后，可以再次提交。'),
             onSuccess: (page) => {
                 const savedRows = new Set(rows.map((row) => row.delivery_line_no));
-                setCompleted(page.props.receipts.filter((row) => savedRows.has(row.delivery_line_no)));
+                const receipts = (page.props.receipts ?? []).filter((row) => row.supplier_code === supplier
+                    && row.delivery_no === delivery && savedRows.has(row.delivery_line_no));
+                if (receipts.length !== rows.length) {
+                    alert('尚未取得整单收货记录。请查看送货单记录核对结果。');
+                    return;
+                }
+                setCompleted(receipts);
                 form.setData('rows', []);
                 setRemoved(null);
                 inform(`整单已登记 ${rows.length} 行。`);
@@ -327,9 +339,9 @@ export default function DeliveryIntake({ filter }) {
                     {feedback && <p role={feedback.error ? 'alert' : 'status'} className={feedback.error ? 'text-sm text-om-blocked' : 'text-sm text-om-muted'}>{feedback.message}</p>}
                 </div>
             </fieldset>
-            {completed.length > 0 && (
+            {currentResults.length > 0 && (
                 <ul className="space-y-1" aria-label="本次登记结果">
-                    {completed.map((row) => <li key={row.id} className="text-sm">
+                    {currentResults.map((row) => <li key={row.id} className="text-sm">
                         行 {row.delivery_line_no} · <a className="text-om-accent" href={`#receipt-${row.id}`}>{row.putaway_lot}</a> · {receivingStateLabel(row.receiving_state)}
                     </li>)}
                 </ul>

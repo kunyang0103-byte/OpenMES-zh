@@ -88,10 +88,12 @@ export default function Workbench() {
     const engineeringExtra = extraChoices('engineering_by', 'quality_by');
     const substitutes = order?.substitute_dispatch_options ?? [];
     const qualityExtra = extraChoices('quality_by', 'engineering_by');
-    const pendingTransfers = (order?.transfers ?? []).filter(
-        (row) => row.document_state === 'posted' && !row.signed_at && row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state),
-    );
-    const discrepancies = (order?.transfers ?? []).filter((row) => row.document_state === 'posted' && row.pending_qty > 0);
+    const postedTransfers = (order?.transfers ?? []).filter((row) => row.document_state === 'posted');
+    const unreceived = postedTransfers.filter((row) => !row.signed_at);
+    const pendingTransfers = unreceived.filter((row) => row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state));
+    const discrepancies = postedTransfers.filter((row) => row.pending_qty > 0);
+    const canIssue = warehouse && ['ACCEPTED', 'IN_PROGRESS'].includes(order?.status);
+    const hasIssueStock = substitutes.length > 0 || order?.available_materials?.items.some((item) => item.available > 0);
     const discrepancyChoices = (rows) => rows.map((row) => option(row.id, `${row.reference} · ${row.lot_number} · 待核 ${row.pending_qty}`));
     const supplemental = discrepancyChoices(discrepancies.filter((row) => row.issued_by !== roleId && ['released', 'consumed'].includes(row.lot_state)));
     const toWriteOff = discrepancyChoices(discrepancies);
@@ -272,10 +274,15 @@ export default function Workbench() {
                                 <MaterialReadyList availability={order.available_materials} />
                             </div>
                         )}
-                        {order &&
-                            warehouse &&
-                            !['DONE', 'CANCELLED'].includes(order.status) &&
-                            (substitutes.length > 0 || order.available_materials?.items.some((item) => item.available > 0)) &&
+                        {warehouse && (unreceived.length > 0 || discrepancies.length > 0) && (
+                            <p role="status" className="text-sm md:col-span-2">
+                                待产线签收 {unreceived.length} 笔 · 收货差异待核 {discrepancies.length} 笔
+                            </p>
+                        )}
+                        {canIssue && !hasIssueStock && order.available_materials && (
+                            <p className="text-sm text-om-muted md:col-span-2">当前没有可发库存。物料上架并有可用量后可扫码发料。</p>
+                        )}
+                        {canIssue && hasIssueStock &&
                             actions(
                                 '仓库扫码发料',
                                 'dispatch-material',
@@ -533,7 +540,7 @@ export default function Workbench() {
                         )}
                         {shipments.some((s) => ['planned', 'loading'].includes(s.status)) && (
                             <section className={panel + ' md:col-span-2'}>
-                                <h2 className="font-semibold">待装车</h2>
+                                <h2 className="font-semibold">待装车 {shipments.filter((s) => ['planned', 'loading'].includes(s.status)).length} 单</h2>
                                 {shipments
                                     .filter((s) => ['planned', 'loading'].includes(s.status))
                                     .map((s) => (

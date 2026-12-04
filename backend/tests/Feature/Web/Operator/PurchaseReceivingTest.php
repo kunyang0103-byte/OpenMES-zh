@@ -262,9 +262,13 @@ class PurchaseReceivingTest extends TestCase
             ->patch("$base/results/{$inspection->results->sole()->id}", ['value_numeric' => 10])->assertSessionHasNoErrors();
         $this->post("$base/complete")->assertSessionHasNoErrors();
         $this->assertFalse($receipt->fresh()->canPutAway());
+        $this->get($base)->assertInertia(fn (Assert $page) => $page->where('receivingState', 'release_pending')
+            ->where('receivingDelivery.delivery_no', 'SYN-D1'));
         $this->post("$base/disposition", ['disposition' => 'accept'])->assertForbidden();
         $this->actingAs($quality)->post("$base/disposition", ['disposition' => 'accept'])->assertSessionHasNoErrors();
         $this->assertTrue($receipt->fresh()->canPutAway());
+        $this->get($base)->assertInertia(fn (Assert $page) => $page->where('receivingState', 'ready_to_put_away')
+            ->where('receivingDelivery', null));
         $this->assertDatabaseCount('stock_documents', 0);
     }
 
