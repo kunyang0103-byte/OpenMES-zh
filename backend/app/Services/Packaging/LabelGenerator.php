@@ -363,12 +363,21 @@ class LabelGenerator
             return $label;
         }, $labels);
 
-        return Pdf::loadView($view, [
+        $pdf = Pdf::loadView($view, [
             'labels' => $labels,
             'template' => $template,
             'widthMm' => $widthMm,
             'heightMm' => $heightMm,
         ])->setPaper([0, 0, $this->mmToPt($widthMm), $this->mmToPt($heightMm)]);
+
+        if ($template->type === LabelTemplate::TYPE_SERIAL_UNIT) {
+            $dompdf = $pdf->getDomPDF();
+            $fontMetrics = new SerialUnitPdfFontMetrics($dompdf->getCanvas(), $dompdf->getOptions());
+            $dompdf->setFontMetrics($fontMetrics);
+            $dompdf->getCss()->setFontMetrics($fontMetrics);
+        }
+
+        return $pdf;
     }
 
     private function mmToPt(float $mm): float

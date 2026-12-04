@@ -1,0 +1,2 @@
+*.ttf binary
+*.ufm text eol=lf -diff
