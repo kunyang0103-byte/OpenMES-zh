@@ -426,7 +426,7 @@ export default function ProductTypeShow({
                 </div>
 
                 {canViewEngineeringDocuments && <EngineeringDocuments entityType="product_type" entityId={productType.id} />}
-                {canCreate && <CreateTemplateDrawer productType={productType} open={creatingTemplate} onClose={() => setCreatingTemplate(false)} />}
+                {canCreate && <CreateTemplateDrawer productType={productType} initialActive={Boolean(admin)} open={creatingTemplate} onClose={() => setCreatingTemplate(false)} />}
                 {admin && <ResourceFormDrawer
                     {...drawer.props}
                     action="/admin/product-types"

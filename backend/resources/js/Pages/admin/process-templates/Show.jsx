@@ -973,7 +973,7 @@ function StepCard({
     step, photo, photosBaseUrl, isFirst, isLast, onEditStart,
     productType, processTemplate,
     onMoveUp, onMoveDown, onDelete,
-    dragHandleProps, editable, canEditInstructions,
+    dragHandleProps, editable, canDelete, canEditInstructions,
 }) {
     return (
         <div className="card" {...dragHandleProps}>
@@ -1109,7 +1109,7 @@ function StepCard({
                                     </Tooltip>
                                 )}
 
-                                <Tooltip label={__("Delete")}>
+                                {canDelete && <Tooltip label={__("Delete")}>
                                     <button
                                         type="button"
                                         onClick={() => onDelete(step)}
@@ -1118,7 +1118,7 @@ function StepCard({
                                     >
                                         <Icon d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                                     </button>
-                                </Tooltip>
+                                </Tooltip>}
                             </div>}
                         </div>
 
@@ -1157,7 +1157,8 @@ export default function ProcessTemplatesShow() {
     const {
         auth, enabledModules = [], productType, processTemplate, workstations = [], processSegments = [], workstationTypes = [],
         routeDesign, routeRevisions = [], selectedRevision: selectedRevisionId, unassignedRevisions = [],
-        canEditLegacySteps = true, canManageTemplate = true, canViewTemplateBom = canManageTemplate,
+        canEditLegacySteps = true, canManageTemplate = true, canDeleteLegacySteps = canManageTemplate,
+        canViewTemplateBom = canManageTemplate,
         canViewEngineeringDocuments = true, errors = {},
     } = props;
     const templateUrl = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}`;
@@ -1184,7 +1185,8 @@ export default function ProcessTemplatesShow() {
     const steps = processTemplate.legacy_steps ?? processTemplate.steps ?? [];
     const routeSteps = routeDesign?.published ? processTemplate.steps : routeDesign?.draft?.design?.steps;
     const section = new URLSearchParams(url.split('?')[1]).get('section');
-    const showLegacyAssignment = section === 'workstations' && legacyEditable && !routeDesign?.engineer;
+    const showLegacyStepEdit = legacyEditable && !routeDesign?.engineer && ['steps', 'workstations'].includes(section);
+    const showLegacyAssignment = showLegacyStepEdit && section === 'workstations';
     const activeWoCount = processTemplate.active_work_order_count ?? 0;
     const allPhotos = processTemplate.photos ?? [];
     const photoByStep = {};
@@ -1380,8 +1382,11 @@ export default function ProcessTemplatesShow() {
                         >
                             {__(controlled ? 'Template BOM' : 'BOM')}
                         </Link>}
-                        {showLegacyAssignment && selectedStep && <Button type="button" size="sm" variant="outline"
-                            onClick={() => setEditingId(selectedStep.id)}>{__('Edit workstation')}</Button>}
+                        {showLegacyStepEdit && selectedStep && (
+                            <Button type="button" size="sm" variant="outline" onClick={() => setEditingId(selectedStep.id)}>
+                                {__(showLegacyAssignment ? 'Edit workstation' : 'Edit Step')}
+                            </Button>
+                        )}
                         {legacyEditable && <button
                             type="button"
                             onClick={() => setShowAddForm(true)}
@@ -1556,6 +1561,7 @@ export default function ProcessTemplatesShow() {
                                         onMoveDown={handleMoveDown}
                                         onDelete={handleDelete}
                                         editable={legacyEditable}
+                                        canDelete={canDeleteLegacySteps}
                                         canEditInstructions={legacyEditable && canManageTemplate}
                                     />
                                 ) : (

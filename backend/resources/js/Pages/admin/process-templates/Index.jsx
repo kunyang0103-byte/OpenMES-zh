@@ -198,7 +198,7 @@ export default function ProcessTemplatesIndex({ initiallyCreating = false }) {
                 )}
             </div>
 
-            {canCreateTemplate && <CreateTemplateDrawer productType={productType} open={creating} onClose={() => setCreating(false)} />}
+            {canCreateTemplate && <CreateTemplateDrawer productType={productType} initialActive={canManageTemplate} open={creating} onClose={() => setCreating(false)} />}
             {canManageTemplate && <ConfirmDialog
                 open={toDelete !== null}
                 onClose={() => setToDelete(null)}

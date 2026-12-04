@@ -2,8 +2,8 @@ import { useForm } from '@inertiajs/react';
 import { Button, Checkbox, Modal } from '@openmes/ui';
 import { __ } from '../../../lib/i18n';
 
-export default function CreateTemplateDrawer({ productType, open, onClose }) {
-    const form = useForm({ name: '', is_active: true });
+export default function CreateTemplateDrawer({ productType, open, onClose, initialActive = true }) {
+    const form = useForm({ name: '', is_active: initialActive });
     return <Modal open={open} onClose={onClose} side="right" width={560}
         title={__('Create Process Template')} subtitle={productType.name} closeLabel={__('Close')} keepMounted>
         <form className="space-y-5" onSubmit={e => {
