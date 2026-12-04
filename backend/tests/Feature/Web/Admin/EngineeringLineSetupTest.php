@@ -111,8 +111,13 @@ class EngineeringLineSetupTest extends TestCase
 
         $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id, 'tenant_id' => $tenant->id]);
         $revision = ProductRevision::factory()->released()->create(['product_type_id' => $product->id, 'process_template_id' => $template->id]);
-        $this->get("/operator/product-routes/{$revision->id}")->assertInertia(fn (Assert $page) => $page
-            ->has('capabilities', 2)->where('capabilities.0.id', $primary->id));
+        $templateUrl = route('admin.product-types.process-templates.show', [$product, $template]);
+        $nativeUrl = route('admin.product-types.process-templates.show', [$product, $template, 'revision' => $revision->id]);
+        $draftUrl = "{$templateUrl}/routing/{$revision->id}/draft";
+        $this->get("/operator/product-routes/{$revision->id}")->assertRedirect($nativeUrl);
+        $this->get($nativeUrl)->assertInertia(fn (Assert $page) => $page
+            ->component('admin/process-templates/Show')->has('routeDesign.capabilities', 2)
+            ->where('routeDesign.capabilities.0.id', $primary->id));
         $actions = app(StandardActions::class);
         $label = $actions->add($engineer, ['code' => 'LABEL', 'name' => 'First label', 'kind' => 'unit_label_confirm']);
         $bind = $actions->add($engineer, ['code' => 'BIND', 'name' => 'Install part', 'kind' => 'material_bind']);
@@ -131,15 +136,15 @@ class EngineeringLineSetupTest extends TestCase
         $frozen = app(RouteCompiler::class)->compile($revision, $definition, $engineer);
         $this->assertSame([$station->id, $station->id], array_column($frozen['steps'], 'station'));
 
-        $this->post("/operator/product-routes/{$revision->id}/draft")->assertRedirect()->assertSessionHasNoErrors();
+        $this->post($draftUrl)->assertRedirect()->assertSessionHasNoErrors();
         $token = RouteDesignService::versions($revision->id)->where('version', 0)->value('edit_token');
-        $this->put("/operator/product-routes/{$revision->id}/draft", ['token' => $token, 'design' => $definition])
+        $this->put($draftUrl, ['token' => $token, 'design' => $definition])
             ->assertRedirect()->assertSessionHasNoErrors();
         $foreign = Tenant::factory()->create();
         $foreignCapability = WorkstationType::factory()->create(['tenant_key' => $foreign->id]);
         $definition['steps'][0]['capability_id'] = $foreignCapability->id;
         $token = RouteDesignService::versions($revision->id)->where('version', 0)->value('edit_token');
-        $this->putJson("/operator/product-routes/{$revision->id}/draft", ['token' => $token, 'design' => $definition])
+        $this->putJson($draftUrl, ['token' => $token, 'design' => $definition])
             ->assertUnprocessable()->assertJsonValidationErrors('steps.0.capability_id');
     }
 
