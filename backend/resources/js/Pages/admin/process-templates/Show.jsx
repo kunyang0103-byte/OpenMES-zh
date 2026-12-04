@@ -1150,7 +1150,7 @@ function RailStep({ id, index, disabled, children }) {
 export default function ProcessTemplatesShow() {
     const { props, url } = usePage();
     const {
-        auth, productType, processTemplate, workstations = [], processSegments = [], workstationTypes = [],
+        auth, enabledModules = [], productType, processTemplate, workstations = [], processSegments = [], workstationTypes = [],
         routeDesign, routeRevisions = [], selectedRevision: selectedRevisionId, unassignedRevisions = [],
         canEditLegacySteps = true, canManageTemplate = true, canViewTemplateBom = canManageTemplate,
         canViewEngineeringDocuments = true, errors = {},
@@ -1158,6 +1158,8 @@ export default function ProcessTemplatesShow() {
     const templateUrl = `/admin/product-types/${productType.id}/process-templates/${processTemplate.id}`;
     const productUrl = `/admin/product-types/${productType.id}`;
     const canDashboard = auth?.user?.accessibleTabs?.includes('dashboard');
+    const showRevisionDetails = enabledModules.includes('product_engineering')
+        && (routeDesign || auth?.user?.accessibleTabs?.includes('product_engineering'));
     const [routeDirty, setRouteDirty] = useState(false);
     const [associateId, setAssociateId] = useState('');
     const [updatingRevision, setUpdatingRevision] = useState(false);
@@ -1165,14 +1167,17 @@ export default function ProcessTemplatesShow() {
     const toAssociate = unassignedRevisions.find(({ id }) => String(id) === associateId);
     const updateRevision = (href) => router.post(href, {}, {
         preserveScroll: true, onStart: () => setUpdatingRevision(true), onFinish: () => setUpdatingRevision(false),
-        onSuccess: () => setAssociateId(''),
+        onSuccess: () => {
+            setAssociateId('');
+            setRouteDirty(false);
+        },
     });
     const controlled = Boolean(routeDesign?.draft || routeDesign?.versions?.length);
     const unresolved = routeRevisions.length > 1 && !selectedRevision;
     const legacyEditable = canEditLegacySteps && !controlled && !unresolved;
     const LegacySteps = controlled || unresolved ? 'details' : 'div';
     const steps = processTemplate.legacy_steps ?? processTemplate.steps ?? [];
-    const routeSteps = routeDesign?.published?.steps ?? routeDesign?.draft?.design?.steps;
+    const routeSteps = routeDesign?.published ? processTemplate.steps : routeDesign?.draft?.design?.steps;
     const initialTab = new URLSearchParams(url.split('?')[1]).get('section') === 'bom' ? 'bom' : 'step';
     const activeWoCount = processTemplate.active_work_order_count ?? 0;
     const allPhotos = processTemplate.photos ?? [];
@@ -1391,7 +1396,7 @@ export default function ProcessTemplatesShow() {
                                 </option>)}
                             </select>
                         </label>
-                        {selectedRevision && canManageTemplate && <Link className="text-sm text-om-accent hover:underline"
+                        {selectedRevision && showRevisionDetails && <Link className="text-sm text-om-accent hover:underline"
                             href={`/admin/product-revisions/${selectedRevision.id}`}>{__('Revision details')}</Link>}
                         {selectedRevision?.release_url && <Button type="button" size="sm" disabled={updatingRevision}
                             onClick={() => {
@@ -1404,7 +1409,9 @@ export default function ProcessTemplatesShow() {
                     {unassignedRevisions.length > 0 && <form className="flex flex-wrap items-end gap-3 border-b border-om-line2 px-5 py-3"
                         onSubmit={(event) => {
                             event.preventDefault();
-                            if (toAssociate?.associate_url) updateRevision(toAssociate.associate_url);
+                            if (!toAssociate?.associate_url) return;
+                            if (routeDirty && !window.confirm('当前草稿有未保存的修改。继续切换？')) return;
+                            updateRevision(toAssociate.associate_url);
                         }}>
                         <label className="flex flex-wrap items-center gap-2 text-sm">
                             <span>{__('Unassigned product revision')}</span>

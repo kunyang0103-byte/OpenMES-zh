@@ -7042,6 +7042,7 @@
   "Revision details": "版本详情",
   "Template BOM": "模板 BOM",
   "Original template steps and work instructions": "原模板工序与作业指导",
+  "Open a process template to associate an unassigned product revision.": "打开工艺模板，为尚未关联模板的产品版本建立关联。",
   "Unassigned product revision": "未关联工艺模板的产品版本",
   "Select a draft product revision": "选择草稿产品版本",
   "Assign this process template": "关联此工艺模板",

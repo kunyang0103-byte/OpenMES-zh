@@ -81,6 +81,7 @@ export default function ProductTypeShow({
     customFields = [],
     setup = {},
     routing = [],
+    unassignedRevisions = [],
     canManageProducts,
     canCreateTemplate,
     canDesignRoutes = false,
@@ -178,7 +179,10 @@ export default function ProductTypeShow({
                                 {choices.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
                             </select>
                         </label>}
-                        {!choices.length && templateCount > 0 && <p className="px-3 py-2 text-xs text-om-muted">
+                        {unassignedRevisions.length > 0 && <p className="px-3 py-2 text-xs text-om-muted">
+                            {__('Open a process template to associate an unassigned product revision.')}
+                        </p>}
+                        {!unassignedRevisions.length && !choices.length && templateCount > 0 && <p className="px-3 py-2 text-xs text-om-muted">
                             {__('Choose a process template below to view its production steps.')}
                         </p>}
                         <div className="grid grid-cols-1 lg:grid-cols-2">

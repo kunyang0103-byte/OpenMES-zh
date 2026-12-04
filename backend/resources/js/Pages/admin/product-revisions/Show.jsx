@@ -1,4 +1,4 @@
-import { Head, Link } from '@inertiajs/react';
+import { Head, Link, usePage } from '@inertiajs/react';
 import AppLayout from '../../../layouts/AppLayout';
 // Explicit extension: `components/engineeringDocuments.js` differs only in case,
 // so an extensionless import resolves to the wrong file on case-insensitive
@@ -7,7 +7,10 @@ import EngineeringDocuments from '../../../components/EngineeringDocuments.jsx';
 import { __, formatDate } from '../../../lib/i18n';
 import { LIFECYCLE_BADGE_STYLES, lifecycleLabel } from './fields';
 
-export default function ProductRevisionShow({ productRevision }) {
+export default function ProductRevisionShow({ productRevision, processTemplateUrl, canViewEngineeringDocuments = true }) {
+    const tabs = usePage().props.auth?.user?.accessibleTabs ?? [];
+    const template = productRevision.process_template;
+    const templateLabel = template ? `${template.name} v${template.version}` : '—';
     const status = productRevision.lifecycle_status;
 
     return (
@@ -15,10 +18,11 @@ export default function ProductRevisionShow({ productRevision }) {
             <Head title={`${__('Product Revision')} ${productRevision.revision_code}`} />
 
             <nav className="text-sm text-om-muted mb-4">
-                <Link href="/admin/dashboard" className="hover:text-om-ink">{__('Dashboard')}</Link>
-                {' / '}
-                <Link href="/admin/product-revisions" className="hover:text-om-ink">{__('Product Revisions')}</Link>
-                {' / '}
+                {tabs.includes('dashboard') && <><Link href="/admin/dashboard" className="hover:text-om-ink">{__('Dashboard')}</Link>{' / '}</>}
+                {tabs.includes('product_engineering')
+                    ? <><Link href="/admin/product-revisions" className="hover:text-om-ink">{__('Product Revisions')}</Link>{' / '}</>
+                    : productRevision.product_type && <><Link href={`/admin/product-types/${productRevision.product_type.id}?revision=${productRevision.id}`}
+                        className="hover:text-om-ink">{productRevision.product_type.name}</Link>{' / '}</>}
                 <span className="text-om-ink">{productRevision.revision_code}</span>
             </nav>
 
@@ -34,11 +38,9 @@ export default function ProductRevisionShow({ productRevision }) {
                 <dl className="space-y-2">
                     <Row label={__('Product type')} value={productRevision.product_type
                         ? `${productRevision.product_type.name} (${productRevision.product_type.code})` : '—'} />
-                    <Row label={__('Process template')} value={productRevision.process_template && productRevision.product_type
-                        ? <Link className="text-om-accent hover:underline"
-                            href={`/admin/product-types/${productRevision.product_type.id}/process-templates/${productRevision.process_template.id}?revision=${productRevision.id}`}>
-                            {productRevision.process_template.name} v{productRevision.process_template.version}
-                        </Link> : '—'} />
+                    <Row label={__('Process template')} value={processTemplateUrl
+                        ? <Link className="text-om-accent hover:underline" href={processTemplateUrl}>{templateLabel}</Link>
+                        : templateLabel} />
                     <Row label={__('Effective from')} value={productRevision.effective_from ? formatDate(productRevision.effective_from) : '—'} />
                     <Row label={__('Effective to')} value={productRevision.effective_to ? formatDate(productRevision.effective_to) : '—'} />
                     <Row label={__('External reference')} value={productRevision.external_ref || '—'} />
@@ -51,10 +53,12 @@ export default function ProductRevisionShow({ productRevision }) {
                 </dl>
             </div>
 
-            <EngineeringDocuments entityType="product_revision" entityId={productRevision.id} />
-            <p className="text-xs text-om-muted mt-2 max-w-2xl">
-                {__('A complete assembly keeps its engineering documents here, on its product type or product revision.')}
-            </p>
+            {canViewEngineeringDocuments && <>
+                <EngineeringDocuments entityType="product_revision" entityId={productRevision.id} />
+                <p className="text-xs text-om-muted mt-2 max-w-2xl">
+                    {__('A complete assembly keeps its engineering documents here, on its product type or product revision.')}
+                </p>
+            </>}
         </>
     );
 }
