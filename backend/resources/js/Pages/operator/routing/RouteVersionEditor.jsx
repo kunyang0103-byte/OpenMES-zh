@@ -101,7 +101,9 @@ export default function RouteVersionEditor({ props, url, showUrl, onDirty, secti
             event.returnValue = true;
         };
         const stop = router.on('before', (event) => {
-            if (event.detail.visit.method === 'get' && !window.confirm('当前草稿有未保存的修改。继续离开此页？')) event.preventDefault();
+            const visit = event.detail.visit;
+            if (visit.method === 'get' && !visit.prefetch && !visit.async
+                && !window.confirm('当前草稿有未保存的修改。继续离开此页？')) event.preventDefault();
         });
         window.addEventListener('beforeunload', beforeUnload);
         return () => {

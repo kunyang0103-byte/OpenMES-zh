@@ -52,6 +52,7 @@ class NativeEngineeringWorkspaceTest extends TestCase
         [$product, $template, $revision] = $this->routeContext($tenant);
         $line = Line::factory()->create(['tenant_id' => $tenant->id]);
         $station = Workstation::factory()->create(['line_id' => $line->id]);
+        Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
         $other = Tenant::create(['name' => 'Separate company']);
         ProductType::factory()->create(['tenant_id' => $other->id]);
         Line::factory()->create(['tenant_id' => $other->id]);
@@ -80,6 +81,7 @@ class NativeEngineeringWorkspaceTest extends TestCase
             ->component('admin/process-templates/Show')
             ->where('routeDesign.product.id', $revision->id)
             ->where('routeDesign.selectedVersion', 0)
+            ->where('routeDesign.draft.design.line_id', $line->id)
             ->has('routeDesign.draft'));
 
         $this->get(route('admin.users.index'))->assertForbidden();
@@ -94,6 +96,24 @@ class NativeEngineeringWorkspaceTest extends TestCase
         $this->delete(route('admin.lines.workstations.destroy', [$line, $station]))->assertForbidden();
         $this->assertNotSoftDeleted($station);
         $this->assertSame([$roleName], $engineer->fresh()->getRoleNames()->all());
+    }
+
+    public function test_native_bom_work_keeps_its_section_and_leaves_a_choice_between_active_lines(): void
+    {
+        [$product, $template, $revision] = $this->routeContext();
+        Line::factory()->count(2)->create();
+        $engineer = User::factory()->supervisor()->create()->givePermissionTo(Execution::ENGINEER);
+        $templateUrl = route('admin.product-types.process-templates.show', [$product, $template]);
+        $bomUrl = route('admin.product-types.process-templates.show', [
+            $product, $template, 'revision' => $revision->id, 'version' => 0, 'section' => 'bom',
+        ]);
+        $mutation = "{$templateUrl}/routing/{$revision->id}/draft";
+
+        $this->actingAs($engineer)->post($mutation, ['section' => 'bom'])->assertRedirect($bomUrl)->assertSessionHasNoErrors();
+        $draft = $this->get($bomUrl)->assertInertia(fn (AssertableInertia $page) => $page
+            ->has('routeDesign.lines', 2)->where('routeDesign.draft.design.line_id', null))
+            ->inertiaProps('routeDesign.draft');
+        $this->from($bomUrl)->put($mutation, $draft)->assertRedirect($bomUrl)->assertSessionHasNoErrors();
     }
 
     public function test_operator_and_quality_cannot_start_a_native_draft_and_admin_can_still_open_the_template(): void

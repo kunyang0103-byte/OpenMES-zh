@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\User;
@@ -83,6 +84,10 @@ class RouteDesignService
             ];
             $lineId ??= $step->workstation?->line_id;
             $stepIds[$step->step_number] = $id;
+        }
+        if ($lineId === null) {
+            $availableLines = Line::where('tenant_id', $revision->productType->tenant_id)->where('is_active', true)->limit(2)->pluck('id');
+            $lineId = $availableLines->count() === 1 ? $availableLines->first() : null;
         }
         [$erpRef, $rows] = RouteCompiler::erpRows($revision);
         $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->first();

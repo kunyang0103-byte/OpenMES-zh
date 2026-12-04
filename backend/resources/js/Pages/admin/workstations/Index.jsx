@@ -10,9 +10,12 @@ import { __ } from '../../../lib/i18n';
 
 export default function WorkstationsIndex() {
     const { line, workstations = [], workers = [], customFields = [], canAdministerProduction = true, canManageWorkstationTypes = false } = usePage().props;
-    const [editing, setEditing] = useState(null);
-    const [creating, setCreating] = useState(false);
-    const closeDrawer = () => { setEditing(null); setCreating(false); };
+    const [editing, setEditing] = useState(undefined);
+    const [open, setOpen] = useState(false);
+    const [formRun, setFormRun] = useState(0);
+    const openDrawer = (station = null) => { setEditing(station); setOpen(true); };
+    const closeDrawer = () => setOpen(false);
+    const finish = () => { setFormRun((run) => run + 1); closeDrawer(); };
     const { confirm, dialog: confirmDialog } = useConfirm();
 
     const handleToggle = (ws) => {
@@ -50,13 +53,13 @@ export default function WorkstationsIndex() {
                         {canManageWorkstationTypes && <Link href="/admin/workstation-types" className="rounded-om-sm border border-om-line px-4 py-2 text-sm font-medium text-om-ink hover:bg-om-chip">
                             {__('Workstation Types')}
                         </Link>}
-                        <button type="button"
-                        onClick={() => { setEditing(null); setCreating(true); }}
+                        {workstations.length > 0 && <button type="button"
+                        onClick={() => openDrawer()}
                         className="inline-flex items-center gap-1.5 bg-om-ink text-om-on-ink px-4 py-2 rounded-om-sm text-sm font-medium hover:bg-om-ink-hover"
                     >
                         <Icon name="plus" size={14} />
                         {__('Add Workstation')}
-                        </button>
+                        </button>}
                     </div>
                 </div>
             </div>
@@ -67,7 +70,7 @@ export default function WorkstationsIndex() {
                     <p className="text-lg font-medium text-om-muted">{__('No workstations yet')}</p>
                     <p className="text-sm text-om-muted mt-1 mb-4">{__('Get started by creating your first workstation for this line.')}</p>
                     <button type="button"
-                        onClick={() => { setEditing(null); setCreating(true); }}
+                        onClick={() => openDrawer()}
                         className="inline-flex items-center gap-1.5 bg-om-ink text-om-on-ink px-4 py-2 rounded-om-sm text-sm font-medium hover:bg-om-ink-hover"
                     >
                         <Icon name="plus" size={14} />
@@ -104,7 +107,7 @@ export default function WorkstationsIndex() {
 
                             <div className="flex gap-2 pt-4 border-t border-om-line2">
                                 <button type="button"
-                                    onClick={() => setEditing(ws)}
+                                    onClick={() => openDrawer(ws)}
                                     className="flex-1 inline-flex items-center justify-center gap-2 text-[12px] px-3 py-2 border border-om-line rounded-om-sm text-om-muted hover:bg-om-bg font-medium"
                                 >
                                     <Icon name="pencil" size={14} />
@@ -147,21 +150,22 @@ export default function WorkstationsIndex() {
             )}
 
             <Modal
-                open={creating || editing !== null}
+                open={open}
                 onClose={closeDrawer}
                 side="right"
                 width={560}
-                title={creating ? __('Create Workstation') : __('Edit Workstation')}
+                title={editing ? __('Edit Workstation') : __('Create Workstation')}
                 subtitle={editing ? `${line.name} · ${editing.name}` : line.name}
                 closeLabel={__('Close')}
+                keepMounted
             >
-                {(creating || editing) && <WorkstationForm
-                    key={editing?.id ?? 'new'}
+                {editing !== undefined && <WorkstationForm
+                    key={`${editing?.id ?? 'new'}:${formRun}`}
                     line={line}
                     workstation={editing}
                     workers={workers}
                     customFields={customFields}
-                    onSuccess={closeDrawer}
+                    onSuccess={finish}
                     onCancel={closeDrawer}
                 />}
             </Modal>

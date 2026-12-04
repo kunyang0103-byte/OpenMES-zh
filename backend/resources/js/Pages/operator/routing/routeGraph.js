@@ -90,7 +90,7 @@ export function terminalSteps(steps, simulation) {
 
 export function stepProblems(design, graph, props, requestErrors) {
     const steps = design.steps ?? [];
-    const stationLine = new Map(props.stations.map(({ id, line_id }) => [id, line_id]));
+    const stations = new Map(props.stations.map((station) => [station.id, station]));
     const versions = new Map(props.actions.map(({ id, kind }) => [id, kind]));
     const numbers = new Map();
     const conditions = new Map(graph.conditions.map((rule) => [rule.step_id, rule]));
@@ -109,7 +109,11 @@ export function stepProblems(design, graph, props, requestErrors) {
         else if (numbers.get(step.number) > 1) problems.add('工序编号重复。');
         if (!step.responsible?.trim()) problems.add('填写责任岗位。');
         if (!step.station_id && !step.capability_id) problems.add('设置执行工位或工位能力。');
-        if (step.station_id && design.line_id && stationLine.get(step.station_id) !== design.line_id) problems.add('执行工位须属于当前生产线。');
+        const station = stations.get(step.station_id);
+        if (step.station_id && (!station || (design.line_id && station.line_id !== design.line_id))) problems.add('选择当前生产线已启用的执行工位。');
+        if (step.capability_id && station?.capability_ids && !station.capability_ids.includes(step.capability_id)) problems.add('执行工位须具备所选能力。');
+        if (step.capability_id && design.line_id && !step.station_id && !props.stations.some(({ line_id, capability_ids }) =>
+            line_id === design.line_id && capability_ids?.includes(step.capability_id))) problems.add('当前产线没有具备所选能力的启用工位。');
         if (list.length === 0) problems.add('添加至少一个标准动作。');
         if (list.some((action) => !versions.has(action.action_version_id))) problems.add('选择有效的标准动作版本。');
         if (list.slice(0, -1).some((action) => versions.get(action.action_version_id) === 'finish_step')) problems.add('扫码完工须排在最后。');

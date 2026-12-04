@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import { Link, useForm, usePage } from '@inertiajs/react';
-import { Button, Checkbox } from '@openmes/ui';
+import { Button, Checkbox, Modal } from '@openmes/ui';
 import CustomFields from '../../../components/CustomFields';
+import ResourceForm from '../../../components/ResourceForm';
 import { customFieldInitial, customFieldProps, submitForm } from '../../../lib/customFieldForm';
 import { __ } from '../../../lib/i18n';
+import { WORKSTATION_TYPE_FIELDS, workstationTypeInitial } from '../workstation-types/fields';
 
 // The operator tabs a bench can show, in tab order (keys match OperatorScreens::ALL).
 const SCREENS = [
@@ -24,7 +27,7 @@ const LABEL_ACTIONS = [
 export default function WorkstationForm({ line, workstation = null, workers = [], customFields = [], onSuccess, onCancel }) {
     const { executionCapabilities = [], canAdministerProduction = true, canManageWorkstationTypes = false } = usePage().props;
     const editing = workstation != null;
-    const typeCreateHref = `/admin/workstation-types/create?return_line_id=${line.id}${editing ? `&return_workstation_id=${workstation.id}` : ''}`;
+    const [creatingType, setCreatingType] = useState(false);
     const assignedWorkerIds = workers
         .filter((w) => editing && w.workstation_id === workstation.id)
         .map((w) => w.id);
@@ -48,6 +51,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
     });
     const derivedScreens = workstation?.derived_screens ?? ['queue', 'workstation'];
     const autoScreens = form.data.operator_screens == null;
+    const extraCapabilities = executionCapabilities.filter(({ id }) => id !== form.data.workstation_type_id);
     const toggleScreen = (key) => {
         const current = form.data.operator_screens ?? derivedScreens;
         const next = current.includes(key) ? current.filter((k) => k !== key) : [...current, key];
@@ -75,6 +79,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
     };
 
     return (
+        <>
             <form onSubmit={submit} className="space-y-5">
                 <div>
                     <div className="block text-sm font-medium text-om-muted mb-1">
@@ -134,7 +139,7 @@ export default function WorkstationForm({ line, workstation = null, workers = []
 
                 <fieldset className="space-y-3 border-t border-om-line2 pt-5">
                     <legend className="text-base font-semibold text-om-ink">逐台生产工位能力</legend>
-                    <label className="block text-sm font-medium text-om-muted">
+                    {(executionCapabilities.length > 0 || workstation?.workstation_type_id) && <label className="block text-sm font-medium text-om-muted">
                         {__('Primary Workstation Type')}
                         <select
                             className="form-input mt-1 w-full"
@@ -148,9 +153,9 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                             {executionCapabilities.map(({ id, name, code }) => <option key={id} value={id}>{name} · {code}</option>)}
                         </select>
                         {form.errors.workstation_type_id && <span className="mt-1 block text-xs text-om-blocked">{form.errors.workstation_type_id}</span>}
-                    </label>
-                    <p className="text-sm font-medium text-om-muted">{__('Additional Workstation Capabilities')}</p>
-                    {executionCapabilities.map((capability) => (
+                    </label>}
+                    {extraCapabilities.length > 0 && <p className="text-sm font-medium text-om-muted">{__('Additional Workstation Capabilities')}</p>}
+                    {extraCapabilities.map((capability) => (
                         <Checkbox
                             key={capability.id}
                             label={`${capability.name} · ${capability.code}`}
@@ -160,9 +165,11 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                                 : form.data.execution_capability_ids.filter((id) => id !== capability.id))}
                         />
                     ))}
-                    {canManageWorkstationTypes && <Link href={typeCreateHref} className="inline-block text-sm text-om-accent hover:underline">
+                    {executionCapabilities.length === 0 && <p className="text-sm text-om-muted">暂无启用的工位能力。</p>}
+                    {canManageWorkstationTypes && <button type="button" onClick={() => setCreatingType(true)} disabled={form.processing}
+                        className="text-sm text-om-accent hover:underline">
                         {__('New Workstation Type')}
-                    </Link>}
+                    </button>}
                     <label className="block text-sm font-medium text-om-muted">
                         并行容量（台）
                         <input
@@ -277,5 +284,12 @@ export default function WorkstationForm({ line, workstation = null, workers = []
                     )}
                 </div>
             </form>
+            {canManageWorkstationTypes && <Modal open={creatingType} onClose={() => setCreatingType(false)} width={520}
+                title={__('New Workstation Type')} closeLabel={__('Close')}>
+                {creatingType && <ResourceForm action="/admin/workstation-types" fields={WORKSTATION_TYPE_FIELDS}
+                    initial={{ ...workstationTypeInitial(null), stay: 1 }} customFields={[]} bare
+                    submitLabel={__('Create')} onSuccess={() => setCreatingType(false)} onCancel={() => setCreatingType(false)} />}
+            </Modal>}
+        </>
     );
 }

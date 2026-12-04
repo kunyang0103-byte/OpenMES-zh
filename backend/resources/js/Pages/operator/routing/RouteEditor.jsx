@@ -1,8 +1,8 @@
-import { router, useRemember } from '@inertiajs/react';
+import { Link, router, useRemember } from '@inertiajs/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Icon } from '@openmes/ui';
 import TestReportConfig from '../../production/testing/TestReportConfig';
-import { Field, Select, field, options, uniqueId } from './RoutingShell';
+import { Field, Select, actionsUrl, field, options, uniqueId } from './RoutingShell';
 import RouteCanvas, { layoutRoute, nodeHeight, nodeWidth, RoutePalette, RouteTool } from './RouteCanvas';
 import { EdgeProperties, PreviewPanel, RouteOptions, StepLinks } from './RoutePanels';
 import QualityDispositionProperty from './QualityDispositionProperty';
@@ -179,11 +179,17 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
     const previousActions = steps.filter((row) => predecessors.has(row.id) && row.id !== step.id).flatMap((row) => row.actions ?? []);
     const display = (action) => props.actions.find((version) => version.id === action.action_version_id)?.name ?? '尚未选版本';
     const linkedSteps = steps.map((entry) => ({ ...entry, depends_on: incoming.get(entry.id) }));
+    const eligibleStations = step.capability_id ? stationChoices.selected.filter(({ value }) =>
+        stationChoices.capabilities.get(value)?.includes(step.capability_id)) : stationChoices.selected;
+    const invalidStation = step.station_id && !eligibleStations.some(({ value }) => value === step.station_id);
+    const stationOptions = invalidStation ? [...eligibleStations, { value: step.station_id,
+        label: `${stationChoices.all.find(({ value }) => value === step.station_id)?.label ?? step.station_id}（当前不可用）` }] : eligibleStations;
     const stationFields = <>
-        <Select label="执行工位" value={step.station_id} options={stationChoices.selected}
+        <Select label="执行工位" value={step.station_id} options={stationOptions} disabled={!stationOptions.length}
+            empty={step.capability_id ? '按工位能力匹配' : '请选择'}
             onChange={(value) => update({ station_id: nullableNumber(value) })} />
-        <Select label="工位能力" value={step.capability_id} options={capabilities}
-            onChange={(value) => update({ capability_id: nullableNumber(value) })} />
+        {(capabilities.length > 0 || step.capability_id) && <Select label="工位能力" value={step.capability_id} options={capabilities}
+            empty="不限制能力" onChange={(value) => update({ capability_id: nullableNumber(value) })} />}
     </>;
 
     return (
@@ -230,9 +236,9 @@ function Operation({ step, index, steps, graph, setStep, props, actionChoices, s
                     earlier={[...previousActions, ...list.slice(0, i)].map((entry) => ({ id: entry.id, label: display(entry) }))}
                     executors={props.executors} stations={stationChoices.selected} allStations={stationChoices.all} capabilities={capabilities} />
             ))}
-            <Select label="添加动作版本" disabled={list.length >= 24} options={actionChoices} value="" onChange={(value) => {
+            {actionChoices.length > 0 ? <Select label="添加动作版本" disabled={list.length >= 24} options={actionChoices} value="" onChange={(value) => {
                 if (value) update({ actions: [...list, { id: uniqueId('action'), action_version_id: Number(value), parameters: {}, depends_on: [] }] });
-            }} />
+            }} /> : <Link className="text-sm text-om-accent hover:underline" href={actionsUrl}>先在标准动作库建立动作版本</Link>}
             {list.length > 0 && (
                 <details>
                     <summary>工序模板</summary>
@@ -317,6 +323,8 @@ function fromTemplate(step, number) {
 }
 
 function RouteSettings({ design, props, update, commit }) {
+    const source = props.erpRef === null ? { value: 'trial', label: '独立试制 BOM' }
+        : { value: 'erp', label: 'ERP 已发布 BOM' };
     return (
         <section className="route-properties space-y-3">
             <header><h3>路线属性</h3></header>
@@ -324,9 +332,10 @@ function RouteSettings({ design, props, update, commit }) {
                 <input className={field} value={design.title ?? ''} maxLength={120} onChange={(event) => update('title', event.target.value)} />
             </Field>
             <Select label="生产线" value={design.line_id} options={options(props.lines)} onChange={(value) => update('line_id', nullableNumber(value))} />
-            <Select label="BOM 来源" value={design.source}
-                options={props.erpRef ? [{ value: 'erp', label: 'ERP 已发布 BOM' }] : [{ value: 'trial', label: '独立试制 BOM' }, { value: 'erp', label: 'ERP 已发布 BOM' }]}
-                onChange={(value) => value && value !== design.source && commit({ ...design, source: value, bom: [] })} />
+            {design.source === source.value ? <p className="text-sm">BOM 来源 · {source.label}</p>
+                : <Button type="button" variant="secondary" onClick={() => commit({ ...design, source: source.value, bom: [] })}>
+                    改用{source.label}并重新分配物料
+                </Button>}
             <Field label="版面备注">
                 <textarea className={field} value={design.notes ?? ''} maxLength={1500} onChange={(event) => update('notes', event.target.value)} />
             </Field>
@@ -526,8 +535,11 @@ export default function RouteEditor({ props, url, draft, onDirty, initialTab = '
 
     const actionChoices = options(props.actions, (action) => action.code + ' · V' + action.version + ' · ' + action.name);
     const stations = options(props.stations, (row) => row.code + ' · ' + row.name);
-    const available = new Set(props.stations.filter((row) => !design.line_id || row.line_id === design.line_id).map((row) => row.id));
-    const stationChoices = { all: stations, selected: stations.filter((option) => available.has(option.value)) };
+    const availableLines = new Set(props.lines.map(({ id }) => id));
+    const available = new Set(props.stations.filter((row) => design.line_id ? row.line_id === design.line_id && availableLines.has(row.line_id)
+        : availableLines.has(row.line_id)).map((row) => row.id));
+    const stationChoices = { all: stations, selected: stations.filter((option) => available.has(option.value)),
+        capabilities: new Map(props.stations.map(({ id, capability_ids }) => [id, capability_ids])) };
     const capabilityChoices = options(props.capabilities);
     const roles = [...new Set(steps.map((step) => step.responsible?.trim()).filter(Boolean))].map((name) => ({ label: name, value: name }));
     const simulation = preview ? simulateRoute(steps, graph, choices, completed) : null;

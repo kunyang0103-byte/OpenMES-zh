@@ -102,6 +102,14 @@ class RouteDesignController extends Controller
             ->where('tenant_id', $actor->tenant_id)->orderBy('name')->get()->map(fn ($row) => [
                 'id' => $row->id, 'name' => $row->name, 'step' => json_decode($row->definition, true, 512, JSON_THROW_ON_ERROR),
             ]) : [];
+        $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('name')->get(['id', 'name']);
+        $stations = Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->with(['executionCapabilities' => fn ($q) => $q->whereIn('workstation_types.id', $capabilities->modelKeys())])
+            ->orderBy('code')->get(['id', 'line_id', 'code', 'name', 'workstation_type_id'])
+            ->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name') + [
+                'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])
+                    ->modelKeys(),
+            ]);
 
         return [
             'engineer' => $engineer && $product->isReleased(),
@@ -116,9 +124,8 @@ class RouteDesignController extends Controller
             'actions' => $this->standardActions->versions($actor),
             'executors' => StandardActions::EXECUTORS,
             'lines' => Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)->orderBy('name')->get(['id', 'name']),
-            'stations' => Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-                ->orderBy('code')->get(['id', 'line_id', 'code', 'name']),
-            'capabilities' => WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('name')->get(['id', 'name']),
+            'stations' => $stations,
+            'capabilities' => $capabilities,
             'crafts' => StationCrafts::options($actor),
             'materials' => $erpRef === null ? Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->get(['id', 'code', 'name']) : [],
             'erpRef' => $erpRef, 'erpRows' => $erpRows,

@@ -73,7 +73,8 @@ class EngineeringLineSetupTest extends TestCase
             ->component('admin/workstation-types/Create')->where('stationReturn.line', $line->id));
         $this->post('/admin/workstation-types', ['code' => 'ENG-PRIMARY', 'name' => 'Assembly', 'return_line_id' => $line->id])
             ->assertRedirect("{$stationUrl}/create")->assertSessionHasNoErrors();
-        $this->post('/admin/workstation-types', ['code' => 'ENG-ADDITIONAL', 'name' => 'Label'])->assertRedirect('/admin/workstation-types');
+        $this->from("{$stationUrl}/create")->post('/admin/workstation-types', ['code' => 'ENG-ADDITIONAL', 'name' => 'Label', 'stay' => 1])
+            ->assertRedirect("{$stationUrl}/create")->assertSessionHasNoErrors();
         $primary = WorkstationType::where('code', 'ENG-PRIMARY')->sole();
         $additional = WorkstationType::where('code', 'ENG-ADDITIONAL')->sole();
         $this->assertSame($tenant->id, $primary->tenant_key);
@@ -117,7 +118,9 @@ class EngineeringLineSetupTest extends TestCase
         $this->get("/operator/product-routes/{$revision->id}")->assertRedirect($nativeUrl);
         $this->get($nativeUrl)->assertInertia(fn (Assert $page) => $page
             ->component('admin/process-templates/Show')->has('routeDesign.capabilities', 2)
-            ->where('routeDesign.capabilities.0.id', $primary->id));
+            ->where('routeDesign.capabilities.0.id', $primary->id)
+            ->where('routeDesign.stations.0.id', $station->id)
+            ->where('routeDesign.stations.0.capability_ids', [$primary->id, $additional->id]));
         $actions = app(StandardActions::class);
         $label = $actions->add($engineer, ['code' => 'LABEL', 'name' => 'First label', 'kind' => 'unit_label_confirm']);
         $bind = $actions->add($engineer, ['code' => 'BIND', 'name' => 'Install part', 'kind' => 'material_bind']);
