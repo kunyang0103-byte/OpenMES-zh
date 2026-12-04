@@ -595,7 +595,9 @@ export default function Workbench() {
                         {(engineer || quality) && (
                             <div className={panel + ' flex flex-wrap gap-4 text-om-accent'}>
                                 {engineer && <Link href="/operator/standard-actions">标准动作库</Link>}
-                                <Link href="/operator/product-routes">产品工艺路线</Link>
+                                {page.engineeringWorkspace
+                                    ? <Link href={page.engineeringWorkspace.products}>产品型号</Link>
+                                    : <Link href="/operator/product-routes">产品工艺路线</Link>}
                             </div>
                         )}
                         {engineer && revisions.some((revision) => !revision.designed) && (

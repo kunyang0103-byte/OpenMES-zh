@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Auth\AuthService;
+use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\OperatorHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -224,6 +225,10 @@ class AuthController extends Controller
     {
         if ($user->hasRole('Admin')) {
             return route('admin.dashboard');
+        }
+
+        if ($engineeringHome = EngineeringWorkspace::homeRoute($user)) {
+            return route($engineeringHome);
         }
 
         if ($user->hasRole('Supervisor')) {

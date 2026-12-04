@@ -128,6 +128,9 @@ Route::get('/', function () {
         if ($user->hasRole('Admin')) {
             return redirect()->route('admin.dashboard');
         }
+        if ($engineeringHome = \App\Services\Execution\EngineeringWorkspace::homeRoute($user)) {
+            return redirect()->route($engineeringHome);
+        }
         if ($user->hasRole('Supervisor')) {
             return redirect()->route('supervisor.dashboard');
         }

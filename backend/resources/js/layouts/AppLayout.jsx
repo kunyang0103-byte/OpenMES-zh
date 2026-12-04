@@ -265,6 +265,31 @@ function mergeModuleNav(moduleNav) {
     return mergeGroups(base, custom);
 }
 
+function withEngineeringProduction(groups, groupKey, workspace, delegatedOnly = false) {
+    if (!workspace) return groups;
+    const links = [
+        { label: 'Product Types', href: workspace.products, lucide: 'box' },
+        { label: 'Production lines and workstations', href: workspace.lines, lucide: 'factory' },
+    ].map((link) => ({ ...link, match: [link.href] }));
+
+    return groups.map((group) => {
+        if (group.key !== groupKey) return group;
+        const children = delegatedOnly ? group.children.filter((child) => child.tab) : group.children;
+        const newLinks = links.filter((link) => !children.some((child) =>
+            child.href === link.href || child.children?.some((nested) => nested.href === link.href),
+        ));
+        if (newLinks.length === 0) return group;
+
+        return {
+            ...group,
+            alwaysVisible: true,
+            href: workspace.home && group.href ? workspace.products : group.href,
+            match: groupMatch(delegatedOnly ? [] : group.match, [...newLinks, ...children]),
+            children: [...newLinks, ...children],
+        };
+    });
+}
+
 /**
  * App chrome (sidebar + header) for authenticated React pages.
  *
@@ -306,6 +331,7 @@ function useNavTree() {
     const isSupervisor = page.props.auth?.user?.roles?.includes('Supervisor');
     const viewAs = page.props.viewAs;
     const moduleNav = page.props.moduleNav;
+    const engineering = page.props.engineeringWorkspace;
     // Which admin tabs this user may open (#144) — role grants and enabled
     // modules, resolved server-side.
     const allowedTabs = page.props.auth?.user?.accessibleTabs;
@@ -314,9 +340,11 @@ function useNavTree() {
 
     return useMemo(() => {
         if ((! isAdmin && isSupervisor) || (isAdmin && viewAs === 'supervisor')) {
+            const groups = mergeSupervisorItems(SUPERVISOR_GROUPS, supervisorModuleItems(moduleNav));
             return {
+                home: engineering?.home ? engineering.products : undefined,
                 links: withGrantedTabs(withEnabledModules(SUPERVISOR_LINKS, enabledModules), allowedTabs),
-                groups: withGrantedTabs(withEnabledModules(mergeSupervisorItems(SUPERVISOR_GROUPS, supervisorModuleItems(moduleNav)), enabledModules), allowedTabs),
+                groups: withGrantedTabs(withEnabledModules(withEngineeringProduction(groups, 'supervisor-production', engineering), enabledModules), allowedTabs),
                 // The supervisor tree is gated by the route group's role
                 // middleware, not the admin access matrix. Only its entries that
                 // carry a `tab` key (an admin page granted in Settings → Access)
@@ -328,11 +356,13 @@ function useNavTree() {
         }
 
         return {
+            home: engineering?.home ? engineering.products : undefined,
             links: ADMIN_LINKS,
-            groups: mergeModuleNav(moduleNav),
+            groups: withEngineeringProduction(mergeModuleNav(moduleNav), 'production', engineering,
+                !isAdmin && Array.isArray(allowedTabs) && !allowedTabs.includes('production')),
             showTab: (key) => ! Array.isArray(allowedTabs) || ! key || allowedTabs.includes(key),
         };
-    }, [isAdmin, isSupervisor, viewAs, moduleNav, allowedTabs, enabledModules]);
+    }, [isAdmin, isSupervisor, viewAs, moduleNav, engineering, allowedTabs, enabledModules]);
 }
 
 export default function AppLayout({ children }) {
@@ -356,6 +386,7 @@ export default function AppLayout({ children }) {
     const [hasPageTitle, pageTitleCtx] = usePageTitlePresence(navTrail);
 
     const [mobileOpen, setMobileOpen] = useState(false);
+    useEffect(() => setMobileOpen(false), [page.url]);
     const [dark, setDark] = useState(
         () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark'),
     );
@@ -422,6 +453,8 @@ export default function AppLayout({ children }) {
                 <header className="lg:hidden shrink-0 flex items-center gap-3 h-14 px-4 bg-om-card border-b border-om-line z-20">
                     <button
                         onClick={() => setMobileOpen(true)}
+                        aria-label={__('Navigation')}
+                        aria-expanded={mobileOpen}
                         className="p-2 rounded-om-sm text-om-muted hover:bg-om-chip hover:text-om-ink"
                     >
                         <UiIcon name="menu" size={24} />
@@ -583,7 +616,7 @@ function Sidebar({
     // Which entries this user may see. The admin tree hides tabs the role can't
     // reach and modules switched off for this install (#144); the supervisor
     // tree is gated by its routes, so everything in it shows.
-    const { links: navLinks, groups: navGroups, showTab } = useNavTree();
+    const { home, links: navLinks, groups: navGroups, showTab } = useNavTree();
 
     // Menu search: a non-empty query swaps the nav tree for a flat result list.
     // Matches both the English label and its translation so users can search
@@ -613,7 +646,7 @@ function Sidebar({
         >
             {/* Logo / header — split orange/black brand mark + lowercase wordmark */}
             <div className="flex items-center h-11 px-3 shrink-0 border-b border-om-line">
-                <Link href={navRoot(navLinks)?.href} className="flex items-center gap-2 min-w-0 overflow-hidden">
+                <Link href={home ?? navRoot(navLinks)?.href} className="flex items-center gap-2 min-w-0 overflow-hidden">
                     {showLabels ? (
                         <>
                             <img src="/logo_open_mes.png" alt="OpenMES" className="h-9 w-auto shrink-0" />
@@ -637,6 +670,7 @@ function Sidebar({
 
                 <button
                     onClick={onCloseMobile}
+                    aria-label={__('Close')}
                     className={`lg:hidden ${showLabels && isAdmin ? '' : 'ml-auto'} p-1.5 rounded-om-sm text-om-faint hover:text-om-ink hover:bg-om-chip shrink-0`}
                 >
                     <UiIcon name="x" size={20} />

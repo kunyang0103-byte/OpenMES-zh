@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\ShiftSupport;
 use Closure;
 use Illuminate\Http\Request;
@@ -77,6 +78,11 @@ class HandleInertiaRequests extends Middleware
             'nav' => [
                 'alertCount' => fn () => $this->alertCount($user),
             ],
+            'engineeringWorkspace' => fn () => $user && EngineeringWorkspace::canConfigure($user) ? [
+                'products' => route(EngineeringWorkspace::HOME, absolute: false),
+                'lines' => route('admin.lines.index', absolute: false),
+                'home' => EngineeringWorkspace::homeRoute($user) !== null,
+            ] : null,
             // Menu items registered by enabled modules via MenuRegistry. The old
             // Blade sidebar read the registry directly; the React sidebar can't,
             // so bridge it here. Only enabled modules populate the registry

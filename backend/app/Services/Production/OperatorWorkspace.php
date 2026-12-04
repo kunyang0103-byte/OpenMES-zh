@@ -4,6 +4,7 @@ namespace App\Services\Production;
 
 use App\Models\Inspection;
 use App\Models\User;
+use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\ShiftSupport;
@@ -144,7 +145,10 @@ class OperatorWorkspace
         if ($engineering) {
             $add('standard-actions', '标准动作库', '/operator/standard-actions', ['/operator/standard-actions']);
         }
-        if ($engineering || $quality) {
+        if ($engineering && EngineeringWorkspace::canConfigure($user)) {
+            $productTypes = route(EngineeringWorkspace::HOME, absolute: false);
+            $add('product-types', 'Product Types', $productTypes, [$productTypes]);
+        } elseif ($engineering || $quality) {
             $add('product-routes', '产品工艺路线', '/operator/product-routes', ['/operator/product-routes']);
         }
         $area('trace', '追溯查询');

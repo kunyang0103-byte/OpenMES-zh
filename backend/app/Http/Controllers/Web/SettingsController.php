@@ -9,6 +9,8 @@ use App\Http\Requests\UpdateProductionTargetsRequest;
 use App\Http\Requests\UpdateRoleTabAccessRequest;
 use App\Http\Requests\UpdateSystemSettingsRequest;
 use App\Services\Dashboard\ProductionTargets;
+use App\Services\Execution\EngineeringWorkspace;
+use App\Services\Execution\OperatorHandoff;
 use App\Services\Quality\FirstPassYieldService;
 use App\Services\Settings\ConfigurationImporter;
 use App\Services\Settings\ProductionScenarioImporter;
@@ -78,6 +80,8 @@ class SettingsController extends Controller
             return back()->withErrors(['current_password' => __('Current password is incorrect.')]);
         }
 
+        $forced = $user->force_password_change;
+
         // Update password
         $user->update([
             'password' => Hash::make($validated['password']),
@@ -93,6 +97,10 @@ class SettingsController extends Controller
         // Keep this session alive — it is the one that just proved knowledge of
         // the old password — by re-storing the hash the guard now compares against.
         auth()->guard('web')->logoutOtherDevices($validated['password']);
+
+        if ($forced && ! app(OperatorHandoff::class)->pending($request) && ($home = EngineeringWorkspace::homeRoute($user))) {
+            return redirect()->intended(route($home))->with('success', __('Password changed successfully.'));
+        }
 
         return redirect()->route($user->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) ? 'after-sales.index' : 'settings.index')
             ->with('success', __('Password changed successfully.'));
