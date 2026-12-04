@@ -10,17 +10,17 @@ class ProductionDispatchQueue
 {
     public function __construct(private UnitWorklist $worklist) {}
 
-    public function forOrders(Collection $orders, User $actor, ?int $station = null): array
+    public function forOrders(Collection $orders, User $actor, ?int $station = null, bool $qualityOnly = false): array
     {
         $rows = $orders->whereNotNull('execution_release_id')->where('tenant_id', $actor->tenant_id)->values();
         $result = ['ready' => [], 'waiting' => []];
         foreach ($rows as $order) {
-            $desk = $this->worklist->forOrder($order, $actor, $station);
+            $desk = $this->worklist->forOrder($order, $actor, $station, $qualityOnly);
             $task = $desk['tasks'][0] ?? null;
-            $shortages = array_column($desk['shortages'], 'code');
-            $materialWait = $desk['material_waits'][0] ?? null;
+            $shortages = $qualityOnly ? [] : array_column($desk['shortages'], 'code');
+            $materialWait = $qualityOnly ? null : ($desk['material_waits'][0] ?? null);
             $launch = $desk['can_launch'] && $shortages === [];
-            $preparation = $desk['pending_preparation'];
+            $preparation = $qualityOnly ? null : $desk['pending_preparation'];
             $destination = $desk['url'].($station === null ? '' : '?'.http_build_query(['workstation' => $station]));
             $launchUrl = $destination.($station === null ? '?' : '&').'launch=1';
             $row = ['id' => $order->id, 'order_no' => $order->order_no,
@@ -44,6 +44,7 @@ class ProductionDispatchQueue
                     $shortages !== [] => '产线缺少已签收物料 · '.implode('、', $shortages),
                     $materialWait !== null => $materialWait['identifier'].' · '.$materialWait['place'].' 缺料 '.$unitShortages,
                     collect($desk['units'])->contains(fn ($unit) => $unit['status'] === 'blocked') => '整机有待处理的质量冻结',
+                    $qualityOnly => '等待工序、检测结果或本人有效工位授权',
                     default => '等待前置工序、签认或当前岗位可执行的任务',
                 };
                 $result['waiting'][] = $row + ['reason' => $reason];

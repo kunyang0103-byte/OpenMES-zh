@@ -56,13 +56,13 @@ export default function Workbench() {
     const sections = Object.entries(page.availableAreas);
     const listedOrders = orders.filter((o) => area !== 'materials' || !['DONE', 'CANCELLED'].includes(o.status));
     const showOrders = ['production', 'materials', 'trace'].includes(area) || (area === 'setup' && (engineer || quality || page.canPlan || changeApprover));
+    const RecentOrders = area === 'setup' ? 'details' : 'section';
     const showSerial = ['production', 'quality', 'trace'].includes(area);
     const [scan, setScan] = useState(page.searched || '');
     const [traceTerm, setTraceTerm] = useState(page.traceTerm || '');
     const [deliveryFilter, setDeliveryFilter] = useState(page.exceptionFilter || '');
-    const [orderText, setOrderText] = useState(order?.order_no || '');
-    const lookup = (params) => router.get(url, { area, ...params }, { preserveState: false });
-    const revs = revisions.filter((r) => r.released && r.approved).map((r) => option(r.id, r.label));
+    const [orderText, setOrderText] = useState(page.requestedOrder || order?.order_no || '');
+    const lookup = (params) => router.get(url, { area, ...params }, { preserveState: area === 'setup' });
     const approvals = revisions.filter((r) => r.approval);
     const pendingQualifications = qualifications.filter(
         (q) =>
@@ -77,10 +77,9 @@ export default function Workbench() {
             (r) => r.product_id === order?.product_type_id && r.approved && r.released,
         )
         .map((r) => option(r.id, r.label));
-    const lineOpts = lines.map((l) => option(l.id, l.name));
     const st = stations.map((s) => option(s.id, s.code + ' · ' + s.name));
     const selectedOrder = { order_id: order?.id };
-    const station = choice('station_id', '当前工位', st);
+    const station = choice('station_id', '授权工位', st);
     const roleId = page.auth.user.id;
     const extraChoices = (side, other) =>
         (order?.extra ?? [])
@@ -171,7 +170,7 @@ export default function Workbench() {
                             }}
                         >
                             <label>
-                                生产工单号
+                                {area === 'setup' ? '计划编号或工单号' : '生产工单号'}
                                 <input
                                     className={input}
                                     list="execution-orders"
@@ -217,8 +216,8 @@ export default function Workbench() {
             {page.requestedOrder && !order && <p role="status">没有找到可查看的工单 {page.requestedOrder}。</p>}
             {page.searched && !order && <p role="status">没有找到该整机，请核对扫描的编号。</p>}
             {showOrders && !order && (
-                <section className={panel}>
-                    <h2 className="font-semibold">可选工单</h2>
+                <RecentOrders className={panel}>
+                    {area === 'setup' ? <summary className="cursor-pointer font-semibold">最近下达的工单</summary> : <h2 className="font-semibold">可选工单</h2>}
                     {listedOrders.map((o) => (
                         <p key={o.id}>
                             <Link
@@ -239,7 +238,7 @@ export default function Workbench() {
                         </p>
                     ))}
                     {!listedOrders.length && <p>当前没有可选的受控工单。</p>}
-                </section>
+                </RecentOrders>
             )}
             {order && (
                 <section className={panel}>
@@ -382,6 +381,35 @@ export default function Workbench() {
                 )}
                 {area === 'quality' && (
                     <>
+                        {page.qualityQueue && (
+                            <section className={panel}>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h2 className="font-semibold">生产质量待办</h2>
+                                    <span className="text-sm text-om-muted">当前办理人 {page.auth.user.name}</span>
+                                </div>
+                                {page.qualityQueue.ready.length > 0 ? (
+                                    <ul className="divide-y divide-om-line">
+                                        {page.qualityQueue.ready.map((row) => (
+                                            <li key={row.id} className="flex flex-wrap items-baseline justify-between gap-2 py-2">
+                                                <Link className="font-medium text-om-accent" href={row.href}>{row.order_no} · {row.reason}</Link>
+                                                <span className="text-sm text-om-muted">待本人办理</span>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                ) : <p role="status">当前没有符合本人授权的可办质量任务。</p>}
+                                {page.qualityQueue.waiting.length > 0 && (
+                                    <details>
+                                        <summary className="cursor-pointer">等待前置条件的工单（{page.qualityQueue.waiting.length}）</summary>
+                                        <ul className="mt-2 space-y-2">
+                                            {page.qualityQueue.waiting.map((row) => <li key={row.id}>
+                                                <Link className="text-om-accent" href={row.href}>{row.order_no}</Link>
+                                                <span> · {row.reason}</span>
+                                            </li>)}
+                                        </ul>
+                                    </details>
+                                )}
+                            </section>
+                        )}
                         {quality && <Link href="/operator/inspections/plans" className="text-om-accent">来料检验方案</Link>}
                         {quality && page.sampleStats.length > 0 && (
                             <div className={panel}>
@@ -585,12 +613,18 @@ export default function Workbench() {
                 )}
                 {area === 'setup' && (
                     <>
-                        {page.canPlan && revs.length > 0 && lineOpts.length > 0 && <CreateWorkOrderPlan revisions={revs} lines={lineOpts} />}
-                        {page.canPlan && (!revs.length || !lineOpts.length) && (
-                            <p className={panel}>下达前需要已确认的产品版本和启用的生产线。</p>
+                        {order && page.planning && <ManageWorkOrderPlan key={order.id + ':' + page.planning.adjustments.length}
+                            order={order} planning={page.planning} canPlan={page.canPlan} canRecordScrap={quality}
+                            canReadMaterials={operator || warehouse || engineer || quality} today={page.today} />}
+                        {page.canPlan && page.planningOptions.length > 0 && (
+                            <details className={panel} open={!page.requestedOrder}>
+                                <summary className="cursor-pointer font-semibold">下达并接收工单</summary>
+                                <CreateWorkOrderPlan revisions={page.planningOptions} lines={lines} />
+                            </details>
                         )}
-                        {order && page.planning && <ManageWorkOrderPlan order={order} planning={page.planning}
-                            canPlan={page.canPlan} canRecordScrap={quality} today={page.today} />}
+                        {page.canPlan && !page.planningOptions.length && (
+                            <p className={panel}>{lines.length ? '已发布的工艺版本暂未匹配可用产线。请核对版本与工位配置。' : '当前没有可下达工单的启用产线。'}</p>
+                        )}
                         {quality && page.samplingPlans.length > 0 && <SamplingRules options={page.samplingPlans} />}
                         {(engineer || quality) && (
                             <div className={panel + ' flex flex-wrap gap-4 text-om-accent'}>

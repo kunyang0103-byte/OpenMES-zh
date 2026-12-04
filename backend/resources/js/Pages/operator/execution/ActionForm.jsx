@@ -43,6 +43,7 @@ export default function Action({
     children,
     submit = title,
     collapsible = false,
+    retainOnClose = false,
     requiresSignature = false,
 }) {
     const { order, unit, plan, operationCycles, selectedOperationStation } = usePage().props;
@@ -179,6 +180,7 @@ export default function Action({
                                     className={input}
                                     type={f.type ?? 'text'}
                                     min={f.min}
+                                    max={f.max}
                                     step={f.step}
                                     required={!f.optional}
                                     value={form.data[f.key] ?? ''}
@@ -207,12 +209,14 @@ export default function Action({
                         variant="secondary"
                         disabled={form.processing || station.pending}
                         onClick={() => {
-                            form.reset();
-                            if (!enabled) inertia.clearErrors();
+                            if (!retainOnClose) {
+                                form.reset();
+                                if (!enabled) inertia.clearErrors();
+                            }
                             setOpen(false);
                         }}
                     >
-                        取消
+                        {retainOnClose ? '收起' : '取消'}
                     </Button>
                 )}
             </div>

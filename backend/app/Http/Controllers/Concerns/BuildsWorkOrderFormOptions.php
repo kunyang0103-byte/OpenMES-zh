@@ -7,8 +7,10 @@ use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Models\User;
 use App\Services\CustomFieldService;
 use App\Services\Execution\ReleaseService;
+use App\Services\Execution\WorkOrderPlanService;
 
 /**
  * Option lists the work-order create form needs to render its pickers.
@@ -19,6 +21,14 @@ use App\Services\Execution\ReleaseService;
  */
 trait BuildsWorkOrderFormOptions
 {
+    protected function serialOnlyPlanUrl(User $actor): ?string
+    {
+        return WorkOrderPlanService::canPlan($actor) && $actor->hasAnyRole(['Admin', 'Supervisor', 'Operator'])
+            && ReleaseService::onlyManagedProducts($actor->tenant_id)
+            ? route('operator.execution.index', ['area' => 'setup'], absolute: false)
+            : null;
+    }
+
     /**
      * @return array<string, mixed>
      */

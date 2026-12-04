@@ -157,14 +157,36 @@ class ReleaseService
         Execution::require($order->product_type_id === $revision->product_type_id && $revision->isReleased(), '产品和已发布版本不匹配。');
         Execution::require((float) $order->planned_qty === floor((float) $order->planned_qty) && $order->planned_qty > 0
             && $order->line_id, '逐台工单需要整数计划量和生产线。');
+        return $this->persist($order, $revision, $actor, $reason, $this->prepare($order, $revision));
+    }
+
+    /** Resolve source records once when testing the same released revision against several lines. */
+    public function preparationSource(ProductRevision $revision, ?array $orderSnapshot = null): array
+    {
         $route = RouteDesignService::latest($revision->id);
         if ($route) {
-            $frozen = RouteDesignService::applicable($route);
+            return ['route' => $route, 'frozen' => RouteDesignService::applicable($route), 'snapshot' => $orderSnapshot ?? $revision->processTemplate->toSnapshot()];
+        }
+
+        $erp = DB::table('execution_boms')->where('product_revision_id', $revision->id)->first();
+        $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
+        Execution::require($erp && $rule, '该版本缺 ERP 已发布 BOM 或质量已确认的工艺规则。');
+
+        return ['route' => null, 'erp' => $erp, 'rule' => $rule, 'snapshot' => $revision->processTemplate->toSnapshot()];
+    }
+
+    /** Build and validate the release against the order's line without writing a release. */
+    public function prepare(WorkOrder $order, ProductRevision $revision, ?array $source = null): array
+    {
+        $source ??= $this->preparationSource($revision, $order->process_snapshot);
+        $route = $source['route'];
+        if ($route) {
+            $frozen = $source['frozen'];
             $steps = RouteDesignService::assign($order, $frozen['steps']);
-            $snapshot = $order->process_snapshot ?? $revision->processTemplate->toSnapshot();
+            $snapshot = $order->process_snapshot ?? $source['snapshot'];
             $order->process_snapshot = RouteDesignService::nativeSnapshot($snapshot, $frozen, $route, $steps);
 
-            return $this->persist($order, $revision, $actor, $reason, [
+            return $this->preparePreassembly($revision, [
                 'route_title' => $frozen['title'], 'route_version' => (int) $route->version, 'route_version_id' => (int) $route->id,
                 'bom_source' => $frozen['source'], 'bom_ref' => $frozen['source_ref'],
                 'erp_ref' => $frozen['source'] === 'erp' ? $frozen['source_ref'] : null,
@@ -173,10 +195,7 @@ class ReleaseService
                 ...(isset($frozen['direct_bom']) ? ['direct_bom' => $frozen['direct_bom']] : []),
             ]);
         }
-        $erp = DB::table('execution_boms')->where('product_revision_id', $revision->id)->first();
-        $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->whereNotNull('quality_by')->first();
-        Execution::require($erp && $rule, '该版本缺 ERP 已发布 BOM 或质量已确认的工艺规则。');
-        $snapshot = $revision->processTemplate->toSnapshot();
+        ['erp' => $erp, 'rule' => $rule, 'snapshot' => $snapshot] = $source;
         $policies = collect(json_decode($rule->rules, true, 512, JSON_THROW_ON_ERROR))->keyBy('number');
         $steps = [];
         $variants = $order->selectedVariantSteps($snapshot['steps']);
@@ -207,17 +226,23 @@ class ReleaseService
         }
         $order->process_snapshot ??= $snapshot;
 
-        return $this->persist($order, $revision, $actor, $reason, [
+        return $this->preparePreassembly($revision, [
             'route_title' => $snapshot['template_name'], 'bom_source' => 'erp', 'bom_ref' => $erp->source_ref, 'erp_ref' => $erp->source_ref,
             'bom' => $materials, 'steps' => $steps, 'fqc' => json_decode($rule->fqc_checks, true, 512, JSON_THROW_ON_ERROR),
         ]);
     }
 
-    private function persist(WorkOrder $order, ProductRevision $revision, ?User $actor, string $reason, array $plan): int
+    private function preparePreassembly(ProductRevision $revision, array $plan): array
     {
         if (! isset($plan['direct_bom']) && collect($plan['steps'])->contains(fn ($step) => ! empty($step['traveler']['stock_feeders']))) {
             [$plan['steps'], $plan['direct_bom']] = app(PreassemblyRequirements::class)->split($plan['bom'], $plan['steps'], $revision);
         }
+
+        return $plan;
+    }
+
+    private function persist(WorkOrder $order, ProductRevision $revision, ?User $actor, string $reason, array $plan): int
+    {
         $process = $order->process_snapshot;
         $process['bom'] = $this->nativeBom($plan['bom']);
         $order->process_snapshot = $process;

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Auth\AuthService;
 use App\Services\Execution\EngineeringWorkspace;
+use App\Services\Production\OperatorWorkspace;
 use App\Services\Execution\OperatorHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -231,6 +232,10 @@ class AuthController extends Controller
             return route($engineeringHome);
         }
 
+        if ($desk = app(OperatorWorkspace::class)->deskHomeUrl(request(), $user)) {
+            return $desk;
+        }
+
         if ($user->hasRole('Supervisor')) {
             return route('supervisor.dashboard');
         }
@@ -250,11 +255,6 @@ class AuthController extends Controller
 
                 return route($route, ['line' => $workstation->line_id]);
             }
-        }
-
-        $workspace=app(\App\Services\Production\OperatorWorkspace::class);
-        if (($profile=$workspace->profile(request(),$user)) && $profile['home']['key'] !== 'queue') {
-            return $workspace->homeUrl($profile);
         }
 
         // Operators always land on line selection — their primary screen. Any

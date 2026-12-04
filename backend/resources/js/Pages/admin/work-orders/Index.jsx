@@ -12,6 +12,7 @@ import { isOverdue, TERMINAL_WO_STATUSES as TERMINAL } from '../../../lib/alerts
 
 export default function WorkOrdersIndex() {
     const {
+        serialPlanUrl,
         counts = {}, lineNames = {}, productTypeNames = {}, customerNames = {},
         // Create-form options, same props the standalone create page receives.
         lines = [], productTypes = [], customers = [], bomTemplates = [], productRevisions = [], customFields = [],
@@ -237,9 +238,9 @@ export default function WorkOrdersIndex() {
                 breadcrumbs={[{ label: 'Dashboard', href: '/admin/dashboard', icon: 'layout-dashboard' }]}
                 // No create entry point without `create work orders` — ResourceTable
                 // hides the button when neither prop is set.
-                createHref={canCreate ? '/admin/work-orders/create' : undefined}
-                onCreate={canCreate ? () => setCreating(true) : undefined}
-                createLabel={__('New Work Order')}
+                createHref={canCreate ? serialPlanUrl ?? '/admin/work-orders/create' : undefined}
+                onCreate={canCreate && !serialPlanUrl ? () => setCreating(true) : undefined}
+                createLabel={serialPlanUrl ? '下达工单' : __('New Work Order')}
                 columns={columns}
                 orderBy="order_no"
                 actionSlots={actionSlots}
@@ -249,7 +250,7 @@ export default function WorkOrdersIndex() {
                 bulkActionItems={bulkActionItems}
             />
 
-            {canCreate && (
+            {canCreate && !serialPlanUrl && (
                 <Modal
                     open={creating}
                     onClose={() => setCreating(false)}

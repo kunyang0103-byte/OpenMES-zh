@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Execution\EngineeringWorkspace;
+use App\Services\Production\OperatorWorkspace;
 use App\Services\Execution\OperatorHandoff;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -134,6 +135,10 @@ class TwoFactorChallengeController extends Controller
 
         if ($engineeringHome = EngineeringWorkspace::homeRoute($user)) {
             return redirect()->intended(route($engineeringHome));
+        }
+
+        if ($desk = app(OperatorWorkspace::class)->deskHomeUrl($request, $user)) {
+            return redirect()->intended($desk);
         }
 
         if ($user->hasRole('Supervisor')) {

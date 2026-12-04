@@ -9,6 +9,8 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -16,6 +18,46 @@ use Illuminate\Support\Facades\DB;
 /** Navigation for personal accounts working on lines with released per-unit BOMs. */
 class OperatorWorkspace
 {
+    public function staffTabs(User $user): array
+    {
+        if (! $user->hasAnyRole(['Admin', 'Supervisor']) || $user->isWorkstationAccount() || $user->hasRole(ShippedUnitTrace::ROLE)) {
+            return [];
+        }
+
+        $tabs = [];
+        if (WorkOrderPlanService::canPlan($user)) {
+            $tabs[] = ['area' => 'setup', 'label' => '生产计划', 'icon' => 'clipboard-list'];
+        } elseif (Execution::can($user, Execution::SUPERVISE)) {
+            $tabs[] = ['area' => 'setup', 'label' => '岗位授权', 'icon' => 'clipboard-list'];
+        }
+        if (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL)) {
+            $tabs[] = ['area' => 'quality', 'label' => '质量与返工', 'icon' => 'clipboard-check'];
+        }
+
+        return array_map(fn ($tab) => [...$tab, 'url' => route('operator.execution.index', ['area' => $tab['area']], absolute: false)], $tabs);
+    }
+
+    public function deskHomeUrl(Request $request, User $user): ?string
+    {
+        if ($user->hasRole('Admin') || $user->isWorkstationAccount() || $user->hasRole(ShippedUnitTrace::ROLE)) {
+            return null;
+        }
+        if ($user->hasRole('Supervisor')) {
+            // A general supervisor inherits order creation for shift coverage. Direct grants identify a desk assignment.
+            $granted = $user->getDirectPermissions()->pluck('name');
+            $area = match (true) {
+                $granted->contains('create work orders') && WorkOrderPlanService::canPlan($user) => 'setup',
+                $granted->intersect([Execution::QUALITY, Execution::FINAL])->isNotEmpty() => 'quality',
+                default => null,
+            };
+
+            return $area ? route('operator.execution.index', ['area' => $area]) : null;
+        }
+        $profile = $this->profile($request, $user);
+
+        return $profile && $profile['home']['key'] !== 'queue' ? $this->homeUrl($profile) : null;
+    }
+
     public function profile(Request $request, ?User $user, ?int $chosenLine = null): ?array
     {
         if (! $user || $user->isWorkstationAccount() || ! $user->hasRole('Operator') || $user->hasAnyRole(['Admin', 'Supervisor'])) {
@@ -74,7 +116,9 @@ class OperatorWorkspace
                 }
             }
         }
-        if ($steps->isEmpty() && ! Execution::can($user, Execution::ENGINEER) && ! Execution::can($user, Execution::QUALITY)) {
+        if ($steps->isEmpty() && ! Execution::can($user, Execution::ENGINEER) && ! Execution::can($user, Execution::QUALITY)
+            && ! WorkOrderPlanService::canPlan($user) && ! Execution::can($user, Execution::SUPERVISE)
+            && ! $user->checkPermissionTo('approve work order changes')) {
             $request->attributes->set($key, null);
 
             return null;
@@ -92,16 +136,17 @@ class OperatorWorkspace
         $buyer = $has(InspectionPermissions::CLOSE_RECEIVING);
         $disposition = $has(InspectionPermissions::DISPOSITION);
         $inspect = $user->can('viewAny', Inspection::class);
-        $plan = $has('create work orders');
+        $plan = WorkOrderPlanService::canPlan($user);
+        $changeApprover = $has('approve work order changes');
         $floor = ($operate || $device || $fqc) && $assigned->isNotEmpty();
-        if (! $floor && ($operate || $device || $fqc) && ! ($quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan)) {
+        if (! $floor && ($operate || $device || $fqc) && ! ($quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
             $tab = ['key' => 'lines', 'label' => '我的产线', 'url' => '/operator/select-line', 'prefixes' => ['/operator/select-line'], 'workspace' => true];
             $profile = ['tabs' => [$tab], 'home' => $tab, 'line' => null];
             $request->attributes->set($key, $profile);
 
             return $profile;
         }
-        if (! ($floor || $quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan)) {
+        if (! ($floor || $quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
             $request->attributes->set($key, null);
 
             return null;
@@ -131,7 +176,7 @@ class OperatorWorkspace
             $area('materials', $receive ? '工单发料' : ($canSignMaterial ? '领料签收' : '超领审批'));
         }
         if ($quality || $disposition || $buyer || $receive || $engineering) {
-            $area('quality', $quality ? '质量处置' : ($disposition ? '异常处置' : '来料异常'));
+            $area('quality', $quality ? '质量与返工' : ($disposition ? '异常处置' : '来料异常'));
         }
         if ($ship) {
             $area('shipping', '销售发运');
@@ -139,8 +184,8 @@ class OperatorWorkspace
         if ($receive) {
             $area('inventory', '成品库存');
         }
-        if ($plan || $engineering || $supervise || $quality) {
-            $area('setup', $plan ? '生产计划' : ($engineering ? '工艺设置' : ($supervise ? '岗位授权' : '质量标准')));
+        if ($plan || $engineering || $supervise || $quality || $changeApprover) {
+            $area('setup', $plan ? '生产计划' : ($engineering ? '工艺设置' : ($supervise ? '岗位授权' : ($quality ? '质量标准' : '工程变更审批'))));
         }
         if ($engineering) {
             $add('standard-actions', '标准动作库', '/operator/standard-actions', ['/operator/standard-actions']);

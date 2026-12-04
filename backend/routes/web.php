@@ -131,6 +131,9 @@ Route::get('/', function () {
         if ($engineeringHome = \App\Services\Execution\EngineeringWorkspace::homeRoute($user)) {
             return redirect()->route($engineeringHome);
         }
+        if ($desk = app(\App\Services\Production\OperatorWorkspace::class)->deskHomeUrl(request(), $user)) {
+            return redirect()->to($desk);
+        }
         if ($user->hasRole('Supervisor')) {
             return redirect()->route('supervisor.dashboard');
         }

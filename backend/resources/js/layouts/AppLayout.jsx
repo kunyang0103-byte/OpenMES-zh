@@ -104,7 +104,7 @@ export function dedupeTrail(items) {
     return items.filter((item, i) => i === 0 || item.label !== items[i - 1].label);
 }
 
-function navTrailFor(path, groups, links, tab = null) {
+function navTrailFor(path, groups, links, tab = null, area = null) {
     let best = null;
 
     const consider = (node, chain) => {
@@ -112,6 +112,7 @@ function navTrailFor(path, groups, links, tab = null) {
         // → ?tab=…) all match the same path; only the open tab's entry counts,
         // or the first of them (General) would name every tab.
         if (node.query && node.query !== (tab || 'general')) return;
+        if (node.area && node.area !== area) return;
         const matches = node.match ?? (node.href ? [node.href] : []);
         // Score on the prefixes that actually matched, not the longest in the
         // array: a group lists every child's path, so scoring the whole array let
@@ -332,6 +333,7 @@ function useNavTree() {
     const viewAs = page.props.viewAs;
     const moduleNav = page.props.moduleNav;
     const engineering = page.props.engineeringWorkspace;
+    const desks = page.props.productionDeskTabs;
     // Which admin tabs this user may open (#144) — role grants and enabled
     // modules, resolved server-side.
     const allowedTabs = page.props.auth?.user?.accessibleTabs;
@@ -339,11 +341,14 @@ function useNavTree() {
     const enabledModules = page.props.enabledModules;
 
     return useMemo(() => {
+        const deskLinks = (desks ?? []).map(({ area, url, label, icon }) => ({
+            area, href: url, label, lucide: icon, match: ['/operator/execution'], exact: true,
+        }));
         if ((! isAdmin && isSupervisor) || (isAdmin && viewAs === 'supervisor')) {
             const groups = mergeSupervisorItems(SUPERVISOR_GROUPS, supervisorModuleItems(moduleNav));
             return {
                 home: engineering?.home ? engineering.products : undefined,
-                links: withGrantedTabs(withEnabledModules(SUPERVISOR_LINKS, enabledModules), allowedTabs),
+                links: [...withGrantedTabs(withEnabledModules(SUPERVISOR_LINKS, enabledModules), allowedTabs), ...deskLinks],
                 groups: withGrantedTabs(withEnabledModules(withEngineeringProduction(groups, 'supervisor-production', engineering), enabledModules), allowedTabs),
                 // The supervisor tree is gated by the route group's role
                 // middleware, not the admin access matrix. Only its entries that
@@ -357,12 +362,12 @@ function useNavTree() {
 
         return {
             home: engineering?.home ? engineering.products : undefined,
-            links: ADMIN_LINKS,
+            links: [...ADMIN_LINKS, ...deskLinks],
             groups: withEngineeringProduction(mergeModuleNav(moduleNav), 'production', engineering,
                 !isAdmin && Array.isArray(allowedTabs) && !allowedTabs.includes('production')),
             showTab: (key) => ! Array.isArray(allowedTabs) || ! key || allowedTabs.includes(key),
         };
-    }, [isAdmin, isSupervisor, viewAs, moduleNav, engineering, allowedTabs, enabledModules]);
+    }, [isAdmin, isSupervisor, viewAs, moduleNav, engineering, desks, allowedTabs, enabledModules]);
 }
 
 export default function AppLayout({ children }) {
@@ -371,7 +376,9 @@ export default function AppLayout({ children }) {
     // usePage().url is reactive across SPA navigation; strip the query string
     // so prefix matching for active-state works (e.g. /admin/work-orders?status=).
     const path = (page.url || '').split('?')[0];
-    const tab = new URLSearchParams((page.url || '').split('?')[1] || '').get('tab');
+    const params = new URLSearchParams((page.url || '').split('?')[1] || '');
+    const tab = params.get('tab');
+    const area = params.get('area');
 
     const [collapsed, setCollapsed] = useState(
         () => typeof window !== 'undefined' && localStorage.getItem('sb') === '1',
@@ -380,8 +387,8 @@ export default function AppLayout({ children }) {
     // the module registered, not fall off the trail entirely.
     const { links: navLinks, groups: navGroups } = useNavTree();
     const navTrail = useMemo(
-        () => navTrailFor(path, navGroups, navLinks, tab),
-        [path, tab, navGroups, navLinks],
+        () => navTrailFor(path, navGroups, navLinks, tab, area),
+        [path, tab, area, navGroups, navLinks],
     );
     const [hasPageTitle, pageTitleCtx] = usePageTitlePresence(navTrail);
 
@@ -427,6 +434,7 @@ export default function AppLayout({ children }) {
                         csrfToken={csrf_token}
                         appVersion={appVersion}
                         path={path}
+                        area={area}
                         collapsed={collapsed}
                         mobileOpen={mobileOpen}
                         showLabels={showLabels}
@@ -606,7 +614,7 @@ function DesktopClock({ collapsed, onToggleCollapsed, navTrail = [], showNavTrai
 }
 
 function Sidebar({
-    auth, alertCount, csrfToken, appVersion, path, collapsed, mobileOpen, showLabels,
+    auth, alertCount, csrfToken, appVersion, path, area, collapsed, mobileOpen, showLabels,
     dark, onToggleCollapsed, onToggleDark, onCloseMobile,
 }) {
     const isAdmin = auth?.user?.roles?.includes('Admin');
@@ -714,6 +722,7 @@ function Sidebar({
                                 key={link.href}
                                 link={link}
                                 path={path}
+                                area={area}
                                 collapsed={collapsed}
                                 showLabels={showLabels}
                                 alertCount={link.alert ? alertCount : 0}
@@ -931,8 +940,8 @@ function SearchResultLink({ item, path, onNavigate }) {
     );
 }
 
-function NavLink({ link, path, collapsed, showLabels, alertCount }) {
-    const active = isActive(path, link.match, link.exact);
+function NavLink({ link, path, area, collapsed, showLabels, alertCount }) {
+    const active = (!link.area || link.area === area) && isActive(path, link.match, link.exact);
     const activeClass = active ? 'bg-om-ink text-om-on-ink' : 'text-om-muted hover:bg-om-chip hover:text-om-ink';
 
     // The alerts entry answers its own badge on hover: a count tells you
@@ -950,6 +959,7 @@ function NavLink({ link, path, collapsed, showLabels, alertCount }) {
             <Wrapper placement="right" {...wrapperProps}>
                 <Link
                     href={link.href}
+                    aria-current={active ? 'page' : undefined}
                     prefetch
                     className={`flex items-center gap-3 px-3 py-2.5 rounded-om-sm text-[13px] font-medium transition-colors
                                 ${activeClass} ${collapsed && !showLabels ? 'justify-center !px-0' : ''}`}

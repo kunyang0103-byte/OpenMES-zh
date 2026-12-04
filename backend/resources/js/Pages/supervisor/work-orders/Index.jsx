@@ -12,6 +12,7 @@ const TERMINAL = ['DONE', 'REJECTED', 'CANCELLED'];
 
 export default function SupervisorWorkOrdersIndex() {
     const {
+        serialPlanUrl,
         counts = {}, lineNames = {}, productTypeNames = {}, customerNames = {}, can = {},
         // Create-form options, same props the standalone create page receives.
         lines = [], productTypes = [], customers = [], bomTemplates = [], productRevisions = [], customFields = [],
@@ -190,9 +191,9 @@ export default function SupervisorWorkOrdersIndex() {
                 titleIcon="clipboard-list"
                 // No create entry point without `create work orders` — ResourceTable
                 // hides the button when neither prop is set.
-                createHref={canCreate ? '/supervisor/work-orders/create' : undefined}
-                onCreate={canCreate ? () => setCreating(true) : undefined}
-                createLabel={__('New Work Order')}
+                createHref={canCreate ? serialPlanUrl ?? '/supervisor/work-orders/create' : undefined}
+                onCreate={canCreate && !serialPlanUrl ? () => setCreating(true) : undefined}
+                createLabel={serialPlanUrl ? '下达工单' : __('New Work Order')}
                 columns={columns}
                 orderBy="order_no"
                 actionSlots={actionSlots}
@@ -200,7 +201,7 @@ export default function SupervisorWorkOrdersIndex() {
                 bulkActionItems={bulkActionItems}
             />
 
-            {canCreate && (
+            {canCreate && !serialPlanUrl && (
                 <Modal
                     open={creating}
                     onClose={() => setCreating(false)}

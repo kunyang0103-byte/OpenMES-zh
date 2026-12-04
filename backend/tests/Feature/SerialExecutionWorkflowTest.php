@@ -658,6 +658,63 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('operator')->get('/operator/execution')->assertRedirect(route('operator.select-line'));
     }
 
+    public function test_planning_desk_matches_released_routes_and_survives_a_supervisor_login(): void
+    {
+        $this->setupOrder(2);
+        $planner = $this->fixture['users']['pmc'];
+        $planner->syncRoles(['Supervisor']);
+        $extra = \App\Models\Line::factory()->create(['tenant_id' => $planner->tenant_id, 'is_active' => true]);
+        $lineId = $this->fixture['line']->id;
+        $revA = $this->fixture['revisions']['A']->id;
+        $revB = $this->fixture['revisions']['B']->id;
+        $count = DB::table('execution_releases')->count();
+
+        $this->asRole('pmc')->get('/operator/execution?area=setup')->assertInertia(fn ($page) => $page
+            ->where('areaLabel', '生产计划')->has('productionDeskTabs', 1)
+            ->where('planningOptions.0.id', $revA)->where('planningOptions.0.line_ids', [$lineId])
+            ->where('planningOptions.1.id', $revB)->where('planningOptions.1.line_ids', [$lineId])
+            ->where('lines', fn ($lines) => $lines->pluck('id')->contains($extra->id)));
+        $this->assertSame($count, DB::table('execution_releases')->count());
+        $this->getJson('/operator/execution/sales-lines?order_no=CDU-OTHER')
+            ->assertOk()->assertJsonCount(1)->assertJsonPath('0.revision_id', $revA);
+        $this->getJson('/operator/execution/sales-lines?order_no=CDU-SO')
+            ->assertOk()->assertJsonCount(2)->assertJsonPath('1.revision_id', $revB);
+        $this->get('/supervisor/work-orders/create')->assertRedirect('/operator/execution?area=setup');
+
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->post('/login', ['username' => $planner->username, 'password' => self::TEST_PASSWORD])
+            ->assertRedirect('/operator/execution?area=setup');
+        $this->asRole('supervisor');
+        $this->fixture['users']['supervisor']->syncRoles(['Supervisor']);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->post('/login', ['username' => $this->fixture['users']['supervisor']->username, 'password' => self::TEST_PASSWORD])
+            ->assertRedirect('/supervisor/dashboard');
+    }
+
+    public function test_quality_desk_uses_personal_authorization_and_preserves_an_intended_link(): void
+    {
+        $this->setupOrder(1);
+        $actor = $this->fixture['users']['quality'];
+        $actor->syncRoles(['Supervisor']);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->post('/login', ['username' => $actor->username, 'password' => self::TEST_PASSWORD])
+            ->assertRedirect('/operator/execution?area=quality');
+
+        $this->asRole('quality')->get('/operator/execution?area=quality')->assertInertia(fn ($page) => $page
+            ->where('areaLabel', '质量与返工')->has('qualityQueue.ready', 0)
+            ->has('productionDeskTabs', 2)->where('productionDeskTabs.1.area', 'quality'));
+        $this->asRole('pmc')->get('/operator/execution?area=setup')->assertInertia(fn ($page) => $page
+            ->where('qualityQueue', null)->has('productionDeskTabs', 0));
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->withSession(['url.intended' => url('/supervisor/work-orders/E2E')])->post('/login',
+            ['username' => $actor->username, 'password' => self::TEST_PASSWORD])
+            ->assertRedirect('/supervisor/work-orders/E2E');
+    }
+
     public function test_controlled_order_cannot_be_accepted_without_product_in_managed_only_site(): void
     {
         $order = WorkOrder::create(['order_no' => 'UNCONFIGURED', 'planned_qty' => 2, 'tenant_id' => $this->fixture['product']->tenant_id,

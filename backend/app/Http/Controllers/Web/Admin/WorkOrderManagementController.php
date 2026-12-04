@@ -48,12 +48,14 @@ class WorkOrderManagementController extends Controller
     {
         $canCreate = (bool) $request->user()?->can('create', WorkOrder::class);
 
+        $serialPlanUrl = $this->serialOnlyPlanUrl($request->user());
         $counts = WorkOrder::withCount('batches')
             ->get(['id'])
             ->mapWithKeys(fn ($w) => [$w->id => $w->batches_count]);
 
         return Inertia::render('admin/work-orders/Index', [
             'counts' => $counts,
+            'serialPlanUrl' => $serialPlanUrl,
             // Name maps cover every line/product/customer an existing row might
             // reference, including deactivated ones — unlike the create-form
             // options below, which only offer what is still selectable.
@@ -62,16 +64,20 @@ class WorkOrderManagementController extends Controller
             'customerNames' => Customer::pluck('name', 'id'),
             // Feeds the list's "New work order" modal, which renders the same form
             // as the create page — only sent to users who may create.
-            ...($canCreate ? $this->createFormOptions($customFields) : []),
+            ...($canCreate && ! $serialPlanUrl ? $this->createFormOptions($customFields) : []),
         ]);
     }
 
-    public function create(CustomFieldService $customFields)
+    public function create(Request $request, CustomFieldService $customFields)
     {
         // The tab gate answers "may you open this section", not "may you create
         // an order" — that is `create work orders` (WorkOrderPolicy). store() is
         // covered by StoreWorkOrderRequest::authorize().
         $this->authorize('create', WorkOrder::class);
+
+        if ($serialPlanUrl = $this->serialOnlyPlanUrl($request->user())) {
+            return redirect($serialPlanUrl);
+        }
 
         return Inertia::render('admin/work-orders/Create', $this->createFormOptions($customFields));
     }

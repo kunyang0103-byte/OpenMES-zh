@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\DB;
 class UnitWorklist
 {
     /** Read-only projection of the assignments and per-unit records for the selected order. */
-    public function forOrder(WorkOrder $order, User $actor, ?int $selectedStation = null): array
+    public function forOrder(WorkOrder $order, User $actor, ?int $selectedStation = null, bool $qualityOnly = false): array
     {
         $plan = Execution::plan($order->execution_release_id);
         $orderBlocker = Execution::orderBlocker($order);
@@ -51,11 +51,11 @@ class UnitWorklist
         $crafts = StationCrafts::forUser($actor);
         $operatorCandidates = fn ($step) => array_values(array_filter($candidates($step),
             fn ($station) => StationCrafts::allows($crafts, $step, $station)));
-        $operator = Execution::can($actor, Execution::OPERATE);
+        $operator = ! $qualityOnly && Execution::can($actor, Execution::OPERATE);
         $quality = Execution::can($actor, Execution::QUALITY);
         $final = Execution::can($actor, Execution::FINAL);
-        $warehouse = Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE);
-        $device = Execution::can($actor, Execution::DEVICE);
+        $warehouse = ! $qualityOnly && Execution::can($actor, \App\Support\InspectionPermissions::RECEIVE);
+        $device = ! $qualityOnly && Execution::can($actor, Execution::DEVICE);
         $url = '/operator/work-order/'.$order->id.'/traveler';
         $tasks = [];
         $units = [];

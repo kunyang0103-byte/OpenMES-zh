@@ -11,9 +11,12 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\WorkOrderService;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\DB;
 
 class WorkOrderPlanService
@@ -21,6 +24,48 @@ class WorkOrderPlanService
     public static function canPlan(User $actor): bool
     {
         return Execution::can($actor, 'create work orders') && $actor->can('create', WorkOrder::class);
+    }
+
+    public function availableLines(User $actor): EloquentBuilder
+    {
+        return Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+            ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($query) => $query->whereIn('id', $actor->lines()->select('lines.id')));
+    }
+
+    public function revisions(User $actor): EloquentBuilder
+    {
+        return ProductRevision::whereHas('productType', fn ($query) => $query
+            ->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->selectable()->whereHas('processTemplate')
+            ->whereIn('id', ReleaseService::managedRevisionIds());
+    }
+
+    public function options(User $actor, Collection $lines): array
+    {
+        $release = app(ReleaseService::class);
+
+        return $this->revisions($actor)->with('productType:id,code,name', 'processTemplate.steps.workstation')
+            ->orderBy('product_type_id')->orderBy('revision_code')->get()->flatMap(function (ProductRevision $revision) use ($actor, $lines, $release) {
+                try {
+                    $source = $release->preparationSource($revision);
+                } catch (ValidationException) {
+                    return [];
+                }
+                $lineIds = $lines->filter(function (Line $line) use ($actor, $revision, $release, $source) {
+                    $order = new WorkOrder;
+                    $order->forceFill(['tenant_id' => $actor->tenant_id, 'line_id' => $line->id]);
+                    try {
+                        $release->prepare($order, $revision, $source);
+                    } catch (ValidationException) {
+                        return false;
+                    }
+
+                    return true;
+                })->modelKeys();
+
+                return $lineIds === [] ? [] : [['id' => $revision->id, 'line_ids' => $lineIds,
+                    'label' => $revision->productType->code.' · '.$revision->productType->name.' / '.$revision->revision_code]];
+            })->values()->all();
     }
 
     public function create(array $input, ProductRevision $revision, User $actor): array
@@ -37,9 +82,7 @@ class WorkOrderPlanService
         $fingerprint = hash('sha256', Execution::json([$revision->id, $salesId, $legacySalesOrder, $splits->all()]));
 
         return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $key, $fingerprint) {
-            $lineIds = Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
-                ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($query) => $query->whereIn('id', $actor->lines()->pluck('lines.id')))
-                ->whereIn('id', $splits->pluck('line_id'))->pluck('id');
+            $lineIds = $this->availableLines($actor)->whereIn('id', $splits->pluck('line_id'))->pluck('id');
             Execution::require($lineIds->count() === $splits->count(), '请选择不同的、已启用且有权限的生产线。');
 
             $inserted = DB::table('execution_order_groups')->insertOrIgnore([...$key, 'fingerprint' => $fingerprint,

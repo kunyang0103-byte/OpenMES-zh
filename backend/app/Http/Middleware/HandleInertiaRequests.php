@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Production\OperatorWorkspace;
 use Closure;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -78,6 +79,7 @@ class HandleInertiaRequests extends Middleware
             'nav' => [
                 'alertCount' => fn () => $this->alertCount($user),
             ],
+            'productionDeskTabs' => fn () => $user ? app(OperatorWorkspace::class)->staffTabs($user) : [],
             'engineeringWorkspace' => fn () => $user && EngineeringWorkspace::canConfigure($user) ? [
                 'products' => route(EngineeringWorkspace::HOME, absolute: false),
                 'lines' => route('admin.lines.index', absolute: false),

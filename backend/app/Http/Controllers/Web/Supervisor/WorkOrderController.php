@@ -30,11 +30,13 @@ class WorkOrderController extends Controller
 
     public function index(Request $request, CustomFieldService $customFields)
     {
+        $serialPlanUrl = $this->serialOnlyPlanUrl($request->user());
         $counts = WorkOrder::withCount('batches')->get(['id'])
             ->mapWithKeys(fn ($w) => [$w->id => $w->batches_count]);
 
         return Inertia::render('supervisor/work-orders/Index', [
             'counts' => $counts,
+            'serialPlanUrl' => $serialPlanUrl,
             // Name maps cover every line/product/customer an existing row might
             // reference, including deactivated ones — unlike the create-form
             // options below, which only offer what is still selectable.
@@ -47,7 +49,7 @@ class WorkOrderController extends Controller
             'can' => ['delete' => (bool) $request->user()?->can('delete work orders')],
             // Feeds the list's "New work order" modal, which renders the same form
             // as the create page — only sent to users who may create.
-            ...($request->user()?->can('create', WorkOrder::class) ? $this->createFormOptions($customFields) : []),
+            ...(! $serialPlanUrl && $request->user()?->can('create', WorkOrder::class) ? $this->createFormOptions($customFields) : []),
         ]);
     }
 
@@ -55,9 +57,13 @@ class WorkOrderController extends Controller
      * Create a work order. Supervisors hold the `create work orders` ability
      * (WorkOrderPolicy); this mirrors the admin flow but stays in /supervisor.
      */
-    public function create(CustomFieldService $customFields)
+    public function create(Request $request, CustomFieldService $customFields)
     {
         $this->authorize('create', WorkOrder::class);
+
+        if ($serialPlanUrl = $this->serialOnlyPlanUrl($request->user())) {
+            return redirect($serialPlanUrl);
+        }
 
         return Inertia::render('supervisor/work-orders/Create', $this->createFormOptions($customFields));
     }

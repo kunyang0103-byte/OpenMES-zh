@@ -19,6 +19,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
 use App\Services\Execution\PreassemblyInventory;
+use App\Services\Execution\ProductionDispatchQueue;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\SalesDispatchService;
@@ -86,7 +87,7 @@ class ExecutionController extends Controller
         $grants = [
             'production' => [Execution::OPERATE, Execution::DEVICE, Execution::FINAL],
             'materials' => [InspectionPermissions::RECEIVE, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
-            'quality' => [InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, Execution::ENGINEER, Execution::QUALITY],
+            'quality' => [InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, Execution::ENGINEER, Execution::QUALITY, Execution::FINAL],
             'shipping' => [Execution::SHIP],
             'inventory' => [InspectionPermissions::RECEIVE],
             'setup' => ['create work orders', 'approve work order changes', Execution::SUPERVISE, Execution::ENGINEER, Execution::QUALITY],
@@ -134,6 +135,7 @@ class ExecutionController extends Controller
                     ? app(SubstituteApprovals::class)->dispatchOptions($order) : [],
                 'extra' => DB::table('execution_extra_requests')->where('work_order_id', $order->id)->orderByDesc('id')->get()];
         }
+        $planningLines = $canPlan ? $planning->availableLines($actor)->orderBy('name')->get(['id', 'name']) : new \Illuminate\Database\Eloquent\Collection;
         $manage = $area === 'setup' && $perms->intersect([Execution::ENGINEER, Execution::QUALITY, Execution::SUPERVISE])->isNotEmpty();
         $revisionRows = $area !== 'setup' ? [] : ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
             ->whereIn('id', ReleaseService::managedRevisionIds())
@@ -149,7 +151,8 @@ class ExecutionController extends Controller
                     'approval' => ! $designed && $rule && ! $rule->quality_by && (int) $rule->configured_by !== $actor->id
                         ? ReleaseService::approvalFingerprint($rule) : null];
             });
-        $stations = ! $manage ? [] : Workstation::whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->orderBy('code')->get(['id', 'line_id', 'code', 'name']);
+        $stations = ! $manage ? [] : Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->orderBy('code')->get(['id', 'line_id', 'code', 'name']);
         $qualifications = collect();
         if ($manage) {
             $qualifications = DB::table('execution_qualifications as q')->join('users as u', 'u.id', '=', 'q.user_id')
@@ -166,6 +169,13 @@ class ExecutionController extends Controller
             ->with('inspection:id,lot_number,status,disposition')
             ->when($exceptionFilter !== '', fn ($q) => $q->where(fn ($w) => $w->where('delivery_no', $exceptionFilter)->orWhereHas('inspection', fn ($i) => $i->where('lot_number', $exceptionFilter))))
             ->latest('id')->when($exceptionFilter === '', fn ($q) => $q->limit(100))->get();
+        $qualityQueue = $area === 'quality' && $perms->intersect([Execution::QUALITY, Execution::FINAL])->isNotEmpty()
+            ? app(ProductionDispatchQueue::class)->forOrders((clone $orders)->whereNotIn('status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED])
+                ->whereExists(fn ($q) => $q->selectRaw('1')->from('execution_cards as c')
+                    ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->whereColumn('c.work_order_id', 'work_orders.id')
+                    ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
+                    ->where(fn ($q) => $q->where('work_orders.status', '!=', WorkOrder::STATUS_DONE)
+                        ->orWhereNull('c.fqc_at')->orWhere('u.status', SerialUnit::STATUS_BLOCKED)))->byPriority()->get(), $actor, qualityOnly: true) : null;
         $term = trim((string) $request->query('trace', ''));
         $traceUnits = [];
         $traceLots = [];
@@ -200,16 +210,16 @@ class ExecutionController extends Controller
                 ->orderByDesc('defective')->limit(10)->get() : [],
             'permissions' => $perms, 'today' => today()->toDateString(), 'order' => $orderData, 'searched' => $searched, 'area' => $area,
             'availableAreas' => $availableAreas, 'requestedOrder' => $request->query('order'),
-            'areaLabel' => collect($profile['tabs'] ?? [])->firstWhere('area', $area)['label'] ?? $areas[$area],
+            'areaLabel' => collect($profile['tabs'] ?? $workspace->staffTabs($actor))->firstWhere('area', $area)['label'] ?? $areas[$area],
+            'qualityQueue' => $qualityQueue,
             'orders' => (clone $orders)->latest('id')->limit(120)->get(['id', 'order_no', 'status']),
             'canPlan' => $canPlan,
             'engineeringChange' => $order && $area === 'setup' && $perms->intersect([Execution::ENGINEER, Execution::QUALITY, 'approve work order changes'])->isNotEmpty()
                 ? app(EngineeringChangeService::class)->workbench($order, $request->integer('engineering_change') ?: null) : null,
             'planning' => $order && $area === 'setup' ? $this->planning($order, $orders, $planning) : null,
             'revisions' => $revisionRows, 'stations' => $stations,
-            'lines' => $area === 'setup' ? Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
-                ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($q) => $q->whereIn('id', $actor->lines()->pluck('lines.id')))
-                ->get(['id', 'name']) : [],
+            'lines' => $planningLines,
+            'planningOptions' => $canPlan ? $planning->options($actor, $planningLines) : [],
             'people' => $manage ? User::where('tenant_id', $actor->tenant_id)->where('account_type', '!=', 'workstation')->orderBy('name')->get(['id', 'username', 'name']) : [],
             'qualifications' => $qualifications,
             'crafts' => $manage && $perms->contains(Execution::SUPERVISE) ? StationCrafts::options($actor) : [],
@@ -245,6 +255,7 @@ class ExecutionController extends Controller
             'produced' => $siblings->sum('produced_qty'),
             'launched' => $planning->launchedSlots($order),
             'requestKey' => (string) Str::ulid(),
+            'revision' => $order->productRevision?->revision_code,
             'adjustments' => DB::table('execution_plan_adjustments')->where('work_order_id', $order->id)->latest('id')
                 ->get(['prior_target', 'new_target', 'launched_slots', 'cancel_remaining', 'reason', 'created_at']),
             'decisions' => $planning->decisions($order)->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
@@ -258,13 +269,21 @@ class ExecutionController extends Controller
     {
         $actor = $request->user();
         abort_unless(WorkOrderPlanService::canPlan($actor), 403);
-        $data = $request->validate(['order_no' => 'required|string|max:80', 'revision_id' => 'required|integer|min:1']);
-        $revision = ProductRevision::whereHas('productType', fn ($query) => $query->where('tenant_id', $actor->tenant_id))->findOrFail($data['revision_id']);
-        $sales = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $data['order_no'])
-            ->where('active', true)->where('product_type_id', $revision->product_type_id)->where('revision', $revision->revision_code)->orderBy('line_no')->get();
+        $data = $request->validate(['order_no' => 'required|string|max:80', 'revision_id' => 'nullable|integer|min:1']);
+        $revisionId = $data['revision_id'] ?? null;
+        if ($revisionId) {
+            ProductRevision::whereHas('productType', fn ($query) => $query->where('tenant_id', $actor->tenant_id))->findOrFail($revisionId);
+        }
+        $revisions = $revisionId ? ProductRevision::whereKey($revisionId) : $planning->revisions($actor);
+        $sales = DB::table('execution_sales_lines as s')
+            ->joinSub($revisions->select('id', 'product_type_id', 'revision_code'), 'r', fn ($join) => $join
+                ->on('r.product_type_id', '=', 's.product_type_id')->on('r.revision_code', '=', 's.revision'))
+            ->where('s.tenant_key', $actor->tenant_id ?? 0)->where('s.order_no', $data['order_no'])->where('s.active', true)
+            ->orderBy('s.line_no')->get(['s.*', 'r.id as revision_id']);
 
         return response()->json($sales->map(fn ($line) => ['id' => $line->id, 'order_no' => $line->order_no,
-            'line_no' => $line->line_no, 'remaining' => $planning->salesRemaining($line)]));
+            'line_no' => $line->line_no, 'remaining' => $planning->salesRemaining($line),
+            ...($revisionId ? [] : ['revision_id' => $line->revision_id])]));
     }
 
     private function transfers(WorkOrder $order, bool $warehouse)
