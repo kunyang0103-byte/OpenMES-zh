@@ -168,6 +168,53 @@ class PurchaseReceivingTest extends TestCase
         $this->assertDatabaseCount('purchase_receipts', 3);
     }
 
+    public function test_entire_delivery_is_atomic_and_idempotent_across_distinct_purchase_lines_and_supplier_batches(): void
+    {
+        $second = $this->purchaseLine('2', '4.000');
+        $second->update(['revision' => 'B', 'project_no' => 'SYN-PROJECT-B']);
+        PurchaseIntakeStandard::create([
+            'material_id' => $this->material->id, 'revision' => 'B',
+            'mode' => PurchaseIntakeStandard::MODE_ORDINARY, 'published_by_id' => $this->receiver->id,
+        ]);
+        $this->actingAs($this->receiver)->getJson('/operator/receiving/intake/purchase-lines?'.http_build_query([
+            'supplier_code' => 'SYN-SUP', 'order_no' => $this->line->order_no, 'material_code' => $this->material->code,
+        ]))->assertOk()->assertJsonCount(2)->assertJsonPath('1.project_no', 'SYN-PROJECT-B');
+
+        $header = ['supplier_code' => 'SYN-SUP', 'delivery_no' => 'SYN-D1'];
+        $first = array_diff_key($this->paper(['purchase_line_no' => '1', 'supplier_lots' => [
+            ['reference' => 'SYN-B-1', 'quantity' => 3], ['reference' => 'SYN-B-2', 'quantity' => 1],
+        ]]), $header);
+        $next = [...$first, 'delivery_line_no' => '2', 'purchase_line_no' => '2', 'supplier_lots' => [
+            ['reference' => 'SYN-B-1', 'quantity' => 4],
+        ]];
+        $url = '/operator/receiving/intake-delivery';
+        $this->post($url, [...$header, 'rows' => [$first, [...$next, 'received_qty' => 3]]])
+            ->assertSessionHasErrors('rows.1.supplier_lots');
+        $this->assertDatabaseCount('purchase_receipts', 0);
+        $this->assertDatabaseCount('inspections', 0);
+        $this->assertDatabaseCount('inspection_results', 0);
+        $this->assertDatabaseCount('material_lots', 0);
+        $this->assertDatabaseCount('stock_documents', 0);
+
+        $this->post($url, [...$header, 'rows' => [$first, [...$next, 'delivery_line_no' => '1']]])
+            ->assertSessionHasErrors(['rows.0.delivery_line_no', 'rows.1.delivery_line_no']);
+        $this->post($url, [...$header, 'rows' => [$first, $next]])->assertSessionHasNoErrors();
+        $this->post($url, [...$header, 'rows' => [$next, $first]])->assertSessionHasNoErrors();
+        $this->post($url, [...$header, 'rows' => [$first, [...$next, 'expected_qty' => 5]]])
+            ->assertSessionHasErrors('rows.1.delivery_line_no');
+
+        $this->assertDatabaseCount('purchase_receipts', 2);
+        $this->assertDatabaseCount('inspections', 1);
+        $this->assertDatabaseCount('stock_documents', 0);
+        $this->assertSame($this->line->id, PurchaseReceipt::where('delivery_line_no', '1')->sole()->purchase_order_line_id);
+        $this->assertSame($second->id, PurchaseReceipt::where('delivery_line_no', '2')->sole()->purchase_order_line_id);
+        $this->get('/operator/receiving?supplier_code=SYN-SUP&delivery_no=SYN-D1')
+            ->assertInertia(fn (Assert $page) => $page->has('receipts', 2)
+                ->where('receipts.0.receiving_state', 'inspection_pending')->where('receipts.0.can_put_away', false)
+                ->where('receipts.0.supplier_lots.1.reference', 'SYN-B-2')
+                ->where('receipts.1.receiving_state', 'ready_to_put_away')->where('receipts.1.can_put_away', true));
+    }
+
     public function test_electronic_delivery_line_matches_exact_purchase_line_and_unknown_rows_remain_on_hold(): void
     {
         $second = $this->purchaseLine('2', '4.000');

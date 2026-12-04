@@ -25,6 +25,20 @@ class PurchaseDeliveryIntakeService
             ->where('supplier_code', $supplier)->where('delivery_no', $delivery);
     }
 
+    public function registerDelivery(array $header, array $rows, User $actor): void
+    {
+        DB::transaction(function () use ($header, $rows, $actor) {
+            foreach (collect($rows)->sortBy('delivery_line_no', SORT_NATURAL) as $index => $row) {
+                try {
+                    $this->register([...$header, ...$row], $actor);
+                } catch (ValidationException $error) {
+                    throw ValidationException::withMessages(collect($error->errors())
+                        ->mapWithKeys(fn ($messages, $key) => ["rows.$index.$key" => $messages])->all());
+                }
+            }
+        }, 3);
+    }
+
     public function register(array $data, User $actor): PurchaseReceipt
     {
         $key = ['tenant_id' => $actor->tenant_id, ...Arr::only($data, ['supplier_code', 'delivery_no', 'delivery_line_no'])];
@@ -33,6 +47,9 @@ class PurchaseDeliveryIntakeService
         $batches = collect($data['supplier_lots'] ?? [])->map(fn ($lot) => [
             'reference' => $lot['reference'], 'quantity' => self::decimal($lot['quantity']),
         ])->sortBy('reference', SORT_STRING)->values()->all();
+        if (count(array_unique(array_column($batches, 'reference'))) !== count($batches)) {
+            throw ValidationException::withMessages(['supplier_lots' => '同一送货行的供应商批号不能重复。']);
+        }
         if ($batches && self::decimal(array_sum(array_column($batches, 'quantity'))) !== self::decimal($data['received_qty'])) {
             throw ValidationException::withMessages(['supplier_lots' => '各供应商批号数量之和必须等于本行实到数量。']);
         }

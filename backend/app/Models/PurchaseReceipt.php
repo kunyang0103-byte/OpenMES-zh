@@ -109,4 +109,21 @@ class PurchaseReceipt extends Model
         return $this->inspection->isAccepted()
             || (! $this->source_line && $this->inspection->status === Inspection::STATUS_PASS && ! $this->inspection->hasDecision());
     }
+
+    public function receivingState(): string
+    {
+        $inspection = $this->inspection;
+
+        return match (true) {
+            $this->put_away_at !== null => 'put_away',
+            $this->intake_hold !== null => $this->intake_hold,
+            $this->canPutAway() => 'ready_to_put_away',
+            $inspection?->status === Inspection::STATUS_PENDING => 'inspection_pending',
+            $inspection?->isRejected() === true => $inspection->disposition,
+            (bool) $this->resolution()?->deviation => 'approvals_pending',
+            $inspection?->disposition === Inspection::DISPOSITION_QUARANTINE => 'quarantine',
+            $inspection?->status === Inspection::STATUS_PASS && ! $inspection->hasDecision() => 'release_pending',
+            default => 'quality_decision_pending',
+        };
+    }
 }

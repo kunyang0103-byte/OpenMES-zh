@@ -16,6 +16,8 @@ use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Warehouse\PurchaseDeliveryIntakeService;
 use App\Services\Warehouse\PurchaseReceivingService;
 use App\Support\InspectionPermissions;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -44,18 +46,7 @@ class PurchaseReceivingController extends Controller
         ]);
 
         $searched = isset($filter['order_no'], $filter['material_code']);
-        $purchaseLines = $searched ? PurchaseOrderLine::where('tenant_id', $actor->tenant_id)
-            ->where('order_no', $filter['order_no'])
-            ->whereHas('material', fn ($query) => $query->where('code', $filter['material_code']))
-            ->with('material:id,code,name,unit_of_measure,is_active')
-            ->withSum('receipts as received_total', 'received_qty')
-            ->orderBy('organization_code')->orderBy('line_no')->get()
-            ->map(fn (PurchaseOrderLine $line) => [
-                ...$line->only('id', 'organization_code', 'order_no', 'line_no', 'supplier_code', 'project_no', 'revision',
-                    'ordered_qty', 'closed_at', 'close_reason', 'snapshot_at', 'material'),
-                'remaining_qty' => $line->remainingQuantity($line->received_total ?? 0),
-                'receivable' => $line->erp_receivable && ! $line->closed_at && $line->material->is_active,
-            ]) : [];
+        $purchaseLines = $searched ? $this->purchaseLines($actor, $filter) : [];
 
         $deliveryView = isset($filter['supplier_code'], $filter['delivery_no']);
         $receipts = PurchaseReceipt::where('tenant_id', $actor->tenant_id)
@@ -88,6 +79,7 @@ class PurchaseReceivingController extends Controller
                 'certificate_name' => $receipt->intakeStandard?->certificate_name,
                 'putaway_batches' => array_values($receipt->putAwayBatches()),
                 'can_put_away' => $receipt->canPutAway(), 'putaway_lot' => $receipt->putAwayLotNumber(),
+                'receiving_state' => $receipt->receivingState(),
                 'erp_reference' => $receipt->stockDocument?->erp_reference, 'erp_synced' => (bool) $receipt->stockDocument?->erp_synced_at,
                 'resolution' => $receipt->resolution(),
             ]);
@@ -156,15 +148,80 @@ class PurchaseReceivingController extends Controller
         return response()->json(['rows' => $rows, 'recorded' => $recorded]);
     }
 
+    public function intakePurchaseLines(Request $request): JsonResponse
+    {
+        $this->checkView($request->user());
+        $filter = $request->validate([
+            'supplier_code' => ['required', 'string', 'max:80'],
+            'order_no' => ['required', 'string', 'max:80'],
+            'material_code' => ['required', 'string', 'max:100'],
+        ]);
+
+        return response()->json($this->purchaseLines($request->user(), $filter));
+    }
+
+    private function purchaseLines(User $actor, array $filter): Collection
+    {
+        return PurchaseOrderLine::where('tenant_id', $actor->tenant_id)
+            ->where('order_no', $filter['order_no'])
+            ->when(isset($filter['supplier_code']), fn ($rows) => $rows->where('supplier_code', $filter['supplier_code']))
+            ->whereHas('material', fn ($query) => $query->where('code', $filter['material_code']))
+            ->with('material:id,code,name,unit_of_measure,is_active')
+            ->withSum('receipts as received_total', 'received_qty')
+            ->orderBy('organization_code')->orderBy('line_no')->get()
+            ->map(fn (PurchaseOrderLine $line) => [
+                ...$line->only('id', 'organization_code', 'order_no', 'line_no', 'supplier_code', 'project_no', 'revision',
+                    'ordered_qty', 'closed_at', 'close_reason', 'snapshot_at', 'material'),
+                'remaining_qty' => $line->remainingQuantity($line->received_total ?? 0),
+                'receivable' => $line->erp_receivable && ! $line->closed_at && $line->material->is_active,
+            ]);
+    }
+
     public function intake(Request $request): RedirectResponse
     {
         $actor = $request->user();
         abort_unless($this->allowed($actor, InspectionPermissions::RECEIVE), 403);
+        $data = $request->validate([...$this->intakeHeaderRules(), ...$this->intakeRowRules()]);
+        $receipt = $this->intake->register($data, $actor);
+
+        return redirect()->route('operator.receiving.index', $receipt->only('supplier_code', 'delivery_no'))
+            ->with('success', $receipt->wasRecentlyCreated ? '本行实收已登记。' : '本行已登记，已打开原收货记录。');
+    }
+
+    public function intakeDelivery(Request $request): RedirectResponse
+    {
+        $actor = $request->user();
+        abort_unless($this->allowed($actor, InspectionPermissions::RECEIVE), 403);
+        $rowRules = $this->intakeRowRules();
+        $rowRules['delivery_line_no'][] = 'distinct:strict';
+        // The same supplier lot may appear on several different delivery rows.
+        $rowRules['supplier_lots.*.reference'] = ['required', 'string', 'max:100'];
+        $rowKeys = array_filter(array_keys($rowRules), fn ($key) => ! str_contains($key, '.'));
+        $rules = collect($rowRules)->mapWithKeys(fn ($rules, $key) => ["rows.*.$key" => $rules]);
         $data = $request->validate([
+            ...$this->intakeHeaderRules(),
+            'rows' => ['required', 'array', 'list', 'min:1'],
+            'rows.*' => ['required', 'array:'.implode(',', $rowKeys)],
+            ...$rules->all(),
+        ]);
+        $this->intake->registerDelivery(Arr::except($data, 'rows'), $data['rows'], $actor);
+
+        return redirect()->route('operator.receiving.index', Arr::only($data, ['supplier_code', 'delivery_no']));
+    }
+
+    private function intakeHeaderRules(): array
+    {
+        return [
             'supplier_code' => ['required', 'string', 'max:80'],
             'delivery_no' => ['required', 'string', 'max:80'],
-            'delivery_line_no' => ['required', 'string', 'max:40'],
             'delivery_date' => ['nullable', 'date_format:Y-m-d'],
+        ];
+    }
+
+    private function intakeRowRules(): array
+    {
+        return [
+            'delivery_line_no' => ['required', 'string', 'max:40'],
             'organization_code' => ['nullable', 'string', 'max:40'],
             'order_no' => ['required', 'string', 'max:80'],
             'purchase_line_no' => ['nullable', 'string', 'max:40'],
@@ -176,11 +233,7 @@ class PurchaseReceivingController extends Controller
             'supplier_lots.*' => ['required', 'array:reference,quantity'],
             'supplier_lots.*.reference' => ['required', 'string', 'max:100', 'distinct:strict'],
             'supplier_lots.*.quantity' => ['required', 'numeric', 'decimal:0,3', 'min:0.001', 'max:999999999999.999'],
-        ]);
-        $receipt = $this->intake->register($data, $actor);
-
-        return redirect()->route('operator.receiving.index', $receipt->only('supplier_code', 'delivery_no'))
-            ->with('success', $receipt->wasRecentlyCreated ? '本行实收已登记。' : '本行已登记，已打开原收货记录。');
+        ];
     }
 
     public function review(Request $request, PurchaseReceipt $receipt): RedirectResponse

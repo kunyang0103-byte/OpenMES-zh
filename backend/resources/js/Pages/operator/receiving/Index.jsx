@@ -7,6 +7,7 @@ import DeliveryIntake from './DeliveryIntake';
 import { useStationOperation } from '../../../lib/stationOperation';
 import StationRecovery, { StationDraftStatus } from '../../../components/operator/StationRecovery';
 import ErpSnapshotWarning from '../../../components/operator/ErpSnapshotWarning';
+import { receivingStateLabel } from './receivingState';
 
 const route = '/operator/receiving';
 const panel = 'rounded-om bg-om-card border border-om-line p-5 space-y-4';
@@ -72,11 +73,12 @@ export default function Receiving() {
             </div>
 
             <StationRecovery group="receiving" />
-            <ErpSnapshotWarning warning={erpWarning} />
             {can.receive && <DeliveryIntake filter={filter} />}
 
-            <form onSubmit={search} className={panel}>
-                <h2 className="text-lg font-semibold">{__('Find purchase lines')}</h2>
+            <details className={panel} open={Boolean(filter.order_no || !can.receive) || undefined}>
+                <summary className="text-lg font-semibold cursor-pointer">{__('Find purchase lines')}</summary>
+                <ErpSnapshotWarning warning={erpWarning} />
+            <form onSubmit={search}>
                 <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
                     <Field
                         label="Purchase order number"
@@ -113,7 +115,7 @@ export default function Receiving() {
             )}
 
             {purchaseLines.length > 0 && (
-                <section className={panel}>
+                <section className="space-y-4">
                     <h2 className="text-lg font-semibold">
                         {visibleLines.length > 1 ? __('Select the matching purchase line') : '已匹配采购行'}
                     </h2>
@@ -173,6 +175,7 @@ export default function Receiving() {
                     )}
                 </section>
             )}
+            </details>
 
             <section className={panel}>
                 <div className="flex flex-wrap items-end justify-between gap-3">
@@ -180,7 +183,6 @@ export default function Receiving() {
                         <h2 className="text-lg font-semibold">
                             {filter.delivery_no ? filter.supplier_code + ' / ' + filter.delivery_no : __('Receiving records')}
                         </h2>
-                        <p className="text-sm text-om-muted">ERP 状态来自只读快照和回读凭据。</p>
                         {filter.delivery_no && <Link href={route}>查看近期所有送货单</Link>}
                     </div>
                     <form onSubmit={searchLot} className="flex gap-2 items-end">
@@ -273,17 +275,6 @@ function CloseForm({ row }) {
     );
 }
 
-const holdLabels = {
-    unmatched: '暂收待采购核对',
-    electronic_mismatch: '送货明细不符 · 暂收待核',
-    purchase_unavailable: '采购行不可收或超出采购余额 · 暂收待核',
-    short: '短少 · 待采购核对',
-    over: '超出本行应到量 · 暂收待核',
-    no_arrival: '采购已核对 · 实到为零',
-    certificate_pending: '待补资料',
-    standard_pending: '待核对收货标准或检验方案',
-};
-
 function ReviewControls({ receipt, can, purchaseLines, filter }) {
     const buyer = useForm({ purchase_review_note: '', purchase_line_id: '' });
     const quality = useForm({ certificate_ref: '' });
@@ -324,7 +315,7 @@ function ReviewControls({ receipt, can, purchaseLines, filter }) {
                         onChange={(event) => buyer.setData('purchase_line_id', event.target.value)}>
                         <option value="">选择采购行</option>
                         {candidates.map((row) => <option key={row.id} value={row.id}>
-                            {[row.organization_code, row.order_no, row.line_no, row.project_no].filter(Boolean).join(' / ')}
+                            {[row.organization_code, row.order_no, row.line_no, row.project_no, `余 ${row.remaining_qty}`].filter(Boolean).join(' / ')}
                         </option>)}
                     </select>
                 </label>
@@ -350,19 +341,15 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
     const verifiedLot = scannedLot && scannedLot === form.data.lot_code && scannedLot === receipt.putaway_lot;
     const locked = form.processing || form.pending || form.recorded;
     const locationInput = useRef(null);
+    useEffect(() => {
+        if (verifiedLot && receipt.can_put_away && !locked) locationInput.current?.focus();
+    }, [verifiedLot, receipt.can_put_away, locked]);
     const inspection = receipt.inspection;
     const lots = receipt.supplier_lots ?? [];
     const allocation = receipt.resolution?.batch_allocations;
     const releasedBatches = receipt.putaway_batches ?? [];
-    const state = receipt.put_away_at
-        ? 'Put away in MES'
-        : receipt.intake_hold ? holdLabels[receipt.intake_hold]
-        : receipt.can_put_away ? 'Ready for put-away'
-        : inspection?.status === 'pending' ? 'Awaiting inspection'
-        : inspection?.status === 'pass' && (!inspection.disposition || inspection.disposition === 'pending') ? '待质量签放'
-        : 'Held for quality decision';
     return (
-        <li className="py-3 space-y-2">
+        <li id={'receipt-' + receipt.id} className="py-3 space-y-2 scroll-mt-20">
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                     <p className="font-semibold">
@@ -378,13 +365,15 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
                         {(receipt.purchase_line?.line_no ?? receipt.source_line?.purchase_line_no) &&
                             ' / ' + (receipt.purchase_line?.line_no ?? receipt.source_line?.purchase_line_no)}
                     </p>}
-                    {receipt.certificate_name && <p className="text-sm">{receipt.certificate_name} · {receipt.certificate_ref ?? '待补'}</p>}
-                    {receipt.purchase_review_note && <p className="text-sm">采购核对 · {receipt.purchase_review_note}</p>}
+                    {receipt.certificate_name && (can.record_certificate || receipt.intake_hold === 'certificate_pending') && (
+                        <p className="text-sm">{receipt.certificate_name} · {can.record_certificate ? receipt.certificate_ref ?? '待补' : '待核验'}</p>
+                    )}
+                    {can.close && receipt.purchase_review_note && <p className="text-sm">采购核对 · {receipt.purchase_review_note}</p>}
                     {lots.map((batch, index) => (
                         <p className="text-sm" key={batch.reference}>
                             {batch.reference} · {Number(batch.quantity)}
                             {allocation && <> · 放行 {Number(allocation[index].accepted_qty)} · 隔离待核 {Number(allocation[index].held_qty)}</>}
-                            {lots.length > 1 && can.receive && (!allocation || Number(allocation[index].accepted_qty) > 0) && (
+                            {lots.length > 1 && can.receive && (receipt.can_put_away || receipt.put_away_at) && (!allocation || Number(allocation[index].accepted_qty) > 0) && (
                                 <a className="ml-2 text-om-accent" target="_blank" rel="noreferrer" href={route + '/' + receipt.id + '/label?batch=' + index}>放行批次标签</a>
                             )}
                             {allocation?.[index]?.held_lot_id && can.receive && (
@@ -393,18 +382,13 @@ function ReceiptRow({ receipt, can, scannedLot, purchaseLines, filter }) {
                         </p>
                     ))}
                 </div>
-                <span className="text-sm text-om-muted">
-                    {__(state)}
-                    {receipt.location && ' · ' + receipt.location.code}
-                    {receipt.put_away_at &&
-                        (receipt.erp_synced ? ' · ERP 回读已匹配 ' + receipt.erp_reference : ' · ERP 回读待核对')}
-                    {['reject', 'return_to_supplier', 'scrap', 'quarantine'].includes(inspection?.disposition) &&
-                        !receipt.resolution &&
-                        ' · ' +
-                            { reject: '拒收', return_to_supplier: '退供应商', scrap: '报废', quarantine: '已隔离' }[
-                                inspection.disposition
-                            ]}
-                </span>
+                <div className="text-sm">
+                    <p className="font-semibold">{receivingStateLabel(receipt.receiving_state)}{receipt.location && ' · ' + receipt.location.code}</p>
+                    {receipt.put_away_at && <details className="text-om-muted">
+                        <summary className="cursor-pointer">ERP 回读</summary>
+                        {receipt.erp_synced ? '已匹配 ' + (receipt.erp_reference ?? '') : '待核对'}
+                    </details>}
+                </div>
                 <div className="flex gap-3 text-sm font-semibold text-om-accent">
                     {receipt.resolution?.held_lot_id && can.receive && (
                         <a target="_blank" rel="noreferrer" href={route + '/' + receipt.id + '/label?part=held'}>

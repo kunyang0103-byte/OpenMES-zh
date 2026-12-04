@@ -352,7 +352,9 @@ Route::middleware('auth')->group(function () {
             Route::get('/', 'index')->name('index');
             Route::post('/', 'store')->name('store');
             Route::get('/delivery', 'deliveryLookup')->name('delivery');
+            Route::get('/intake/purchase-lines', 'intakePurchaseLines')->name('intake.purchase-lines');
             Route::post('/intake', 'intake')->name('intake');
+            Route::post('/intake-delivery', 'intakeDelivery')->name('intake-delivery');
             Route::post('/{receipt}/review', 'review')->name('review')->whereNumber('receipt');
             Route::post('/{receipt}/certificate', 'certificate')->name('certificate')->whereNumber('receipt');
             Route::post('/{receipt}/refresh-standard', 'refreshStandard')->name('refresh-standard')->whereNumber('receipt');
