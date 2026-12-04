@@ -111,10 +111,16 @@ class EngineeringWorkspaceEntryTest extends TestCase
             ->assertRedirect(route('admin.dashboard'));
         $this->post('/logout')->assertRedirect(route('login'));
 
+        $supervisor = User::factory()->create(['password' => Hash::make(self::PASSWORD)]);
+        $supervisor->assignRole('Supervisor');
+        $this->post('/login', ['username' => $supervisor->username, 'password' => self::PASSWORD])
+            ->assertRedirect(route('supervisor.dashboard'));
+        $this->post('/logout')->assertRedirect(route('login'));
+
         $quality = $this->engineer();
         $quality->givePermissionTo(Execution::QUALITY);
         $this->post('/login', ['username' => $quality->username, 'password' => self::PASSWORD])
-            ->assertRedirect(route('supervisor.dashboard'));
+            ->assertRedirect(route('operator.execution.index', ['area' => 'quality']));
     }
 
     public function test_engineer_uses_the_product_types_home_when_returning_to_root(): void
