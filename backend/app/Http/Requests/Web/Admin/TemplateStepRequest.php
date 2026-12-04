@@ -5,11 +5,12 @@ namespace App\Http\Requests\Web\Admin;
 use App\Http\Requests\Concerns\ValidatesEquipmentParameters;
 use App\Models\TemplateStep;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 /**
  * Shared validation for adding/updating a process-template step. Route
- * middleware (role:Admin) gates access; the controller checks ownership.
+ * middleware checks the actor, template ownership and controlled history.
  */
 abstract class TemplateStepRequest extends FormRequest
 {
@@ -22,6 +23,8 @@ abstract class TemplateStepRequest extends FormRequest
 
     public function rules(): array
     {
+        $tenant = $this->user()->tenant_id;
+
         return [
             'name' => 'required|string|max:255',
             'kind' => ['nullable', Rule::in(TemplateStep::KINDS)],
@@ -30,7 +33,8 @@ abstract class TemplateStepRequest extends FormRequest
             'config.unit' => ['nullable', Rule::in(TemplateStep::PACKING_UNITS)],
             'config.carton_capacity' => ['nullable', 'integer', 'min:1', 'max:100000'],
             'config.pallet_capacity' => ['nullable', 'integer', 'min:1', 'max:100000'],
-            'config.label_template_id' => ['nullable', 'integer', 'exists:label_templates,id'],
+            'config.label_template_id' => ['nullable', 'integer', Rule::exists('label_templates', 'id')
+                ->where('tenant_id', $tenant)->whereNull('deleted_at')],
             // Same as the API: a typo must not switch the scale check on at 0 g.
             'config.unit_label' => ['nullable', 'boolean'],
             'config.weight_expected_g' => ['nullable', 'numeric', 'gt:0', 'max:1000000'],
@@ -45,9 +49,12 @@ abstract class TemplateStepRequest extends FormRequest
             'parameters' => ['nullable', 'array', self::keyValueMapRule()],
             'parameters.*' => 'nullable|string|max:1000',
             'required_operators' => 'nullable|integer|min:1',
-            'workstation_id' => 'nullable|exists:workstations,id',
+            'workstation_id' => ['nullable', Rule::exists('workstations', 'id')->whereNull('deleted_at')
+                ->where(fn ($query) => $query->whereIn('line_id', DB::table('lines')->where('tenant_id', $tenant)
+                    ->whereNull('deleted_at')->select('id')))],
             'workstation_type_id' => ['nullable', Rule::exists('workstation_types', 'id')->where('is_active', true)->whereNull('deleted_at')],
-            'process_segment_id' => 'nullable|exists:process_segments,id',
+            'process_segment_id' => ['nullable', Rule::exists('process_segments', 'id')
+                ->where('tenant_id', $tenant)->whereNull('deleted_at')],
             'is_optional' => 'boolean',
             'variant_group' => 'nullable|string|max:50',
             'is_default_variant' => 'boolean',

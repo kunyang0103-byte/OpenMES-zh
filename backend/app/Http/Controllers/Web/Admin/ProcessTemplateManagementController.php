@@ -55,6 +55,8 @@ class ProcessTemplateManagementController extends Controller
 
         return Inertia::render('admin/process-templates/Create', [
             'productType' => $productType->only('id', 'name'),
+            'canManageTemplate' => $request->user()->can('tab:production'),
+            'canCreateTemplate' => $request->user()->can('tab:production') || Execution::can($request->user(), Execution::ENGINEER),
             'templates' => $productType->processTemplates()->where('tenant_id', $productType->tenant_id)
                 ->with('steps')->withCount('bomItems')->orderByDesc('version')->get()
                 ->map(fn ($template) => $routing->templateRow($template)),
@@ -168,7 +170,8 @@ class ProcessTemplateManagementController extends Controller
 
         return Inertia::render('admin/process-templates/Show', [
             'canManageTemplate' => $canManageTemplate,
-            'canEditLegacySteps' => $canManageTemplate && ! $controlled,
+            'canEditLegacySteps' => ! $controlled && NativeProcessRouting::mayEditLegacySteps($actor),
+            'canDeleteLegacySteps' => ! $controlled && $canManageTemplate,
             'canDesignRoutes' => $canDesignRoutes,
             'canViewEngineeringDocuments' => $actor->can('view engineering documents'),
             'routeDesign' => $routeDesign,
@@ -551,13 +554,9 @@ class ProcessTemplateManagementController extends Controller
 
         $stepIds = $validated['order'];
 
-        // Verify every submitted ID belongs to this template
-        $validCount = DB::table('template_steps')
-            ->where('process_template_id', $processTemplate->id)
-            ->whereIn('id', $stepIds)
-            ->count();
-
-        if ($validCount !== count($stepIds)) {
+        // A reorder must include every live step exactly once.
+        $currentIds = $processTemplate->steps()->pluck('id')->all();
+        if (count($currentIds) !== count($stepIds) || array_diff($currentIds, $stepIds)) {
             return response()->json(['error' => 'Invalid step IDs'], 422);
         }
 

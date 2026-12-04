@@ -158,15 +158,21 @@ class NativeProcessRouting
         return $template->steps->map(fn (TemplateStep $step) => $step->only('id', 'workstation_id'))->values();
     }
 
-    /** Serialize legacy writes with creation of the first controlled draft. */
-    public static function editLegacySteps(ProcessTemplate $template, Closure $edit): mixed
+    public static function mayEditLegacySteps(User $actor): bool
     {
-        return DB::transaction(function () use ($template, $edit) {
+        return $actor->can('tab:production') || Execution::can($actor, Execution::ENGINEER);
+    }
+
+    /** Serialize legacy writes with creation of the first controlled draft. */
+    public static function editLegacySteps(ProcessTemplate $template, User $actor, Closure $edit): mixed
+    {
+        return DB::transaction(function () use ($template, $actor, $edit) {
             ProcessTemplate::whereKey($template->id)->lockForUpdate()->firstOrFail();
             $revisions = $template->productRevisions()->withTrashed()
                 ->where('product_type_id', $template->product_type_id)->select('id');
             Execution::require(! DB::table('execution_route_versions')->whereIn('product_revision_id', $revisions)->exists(),
                 '此模板已有受控工艺路线。请在对应产品版本的工艺模板中修改并发布草稿。');
+            abort_unless(self::mayEditLegacySteps($actor), 403);
 
             return $edit();
         });

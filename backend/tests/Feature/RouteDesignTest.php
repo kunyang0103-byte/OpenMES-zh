@@ -10,6 +10,7 @@ use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\TemplateStep;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
@@ -761,6 +762,58 @@ class RouteDesignTest extends TestCase
 
         $this->asActor($this->fixture['users']['operator'])->get($selected)->assertForbidden();
         $this->post($link.'/routing/'.$revision->id.'/draft')->assertForbidden();
+    }
+
+    public function test_engineer_can_amend_own_legacy_steps_until_controlled_design_starts(): void
+    {
+        $product = ProductType::factory()->create();
+        $template = ProcessTemplate::factory()->create(['product_type_id' => $product->id]);
+        $step = TemplateStep::factory()->create(['process_template_id' => $template->id, 'name' => '旧工序']);
+        $snapshot = $template->toSnapshot();
+        $existingOrder = WorkOrder::factory()->create([
+            'product_type_id' => $product->id,
+            'status' => WorkOrder::STATUS_IN_PROGRESS,
+            'process_snapshot' => $snapshot,
+        ]);
+        $foreignTenant = Tenant::factory()->create();
+        $foreignProduct = ProductType::factory()->create(['tenant_id' => $foreignTenant->id]);
+        $foreignTemplate = ProcessTemplate::factory()->create([
+            'product_type_id' => $foreignProduct->id,
+            'tenant_id' => $foreignTenant->id,
+        ]);
+        $foreignLine = Line::factory()->create(['tenant_id' => $foreignTenant->id]);
+        $foreignStation = Workstation::factory()->create(['line_id' => $foreignLine->id]);
+        $station = $this->fixture['stations'][0];
+        $url = NativeProcessRouting::url($template);
+        $steps = $url.'/steps';
+        $this->asActor($this->fixture['users']['engineer'])->get($url)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('canEditLegacySteps', true)->where('canDeleteLegacySteps', false)
+            ->where('processTemplate.steps.0.name', '旧工序')->where('processTemplate.active_work_order_count', 1));
+        $this->postJson(NativeProcessRouting::url($foreignTemplate).'/steps', ['name' => '异组织'])->assertNotFound();
+        $this->putJson($steps.'/'.$step->id, ['name' => '异组织工位', 'workstation_id' => $foreignStation->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('workstation_id');
+        $this->post($steps, ['name' => '新增工序', 'workstation_id' => $station->id])
+            ->assertRedirect($url)->assertSessionHasNoErrors();
+        $newStep = $template->steps()->where('name', '新增工序')->sole();
+        $this->put($steps.'/'.$step->id, ['name' => '更新旧工序', 'workstation_id' => $station->id])
+            ->assertRedirect($url)->assertSessionHasNoErrors();
+        $this->postJson($steps.'/reorder', ['order' => [$newStep->id]])->assertUnprocessable();
+        $this->postJson($steps.'/reorder', ['order' => [$newStep->id, $step->id]])->assertOk();
+        $this->assertSame(1, $newStep->fresh()->step_number);
+        $this->post($steps.'/'.$newStep->id.'/move-down')->assertRedirect($url)->assertSessionHasNoErrors();
+        $this->assertSame(2, $newStep->fresh()->step_number);
+        $this->delete($steps.'/'.$step->id)->assertForbidden();
+        $this->assertSame($station->id, $step->fresh()->workstation_id);
+        $this->assertSame($snapshot, $existingOrder->fresh()->process_snapshot);
+        $revision = ProductRevision::factory()->released()->create([
+            'product_type_id' => $product->id, 'process_template_id' => $template->id,
+        ]);
+        $this->get($url)->assertInertia(fn (AssertableInertia $page) => $page->where('canEditLegacySteps', true));
+        $this->post($steps, ['name' => '关联后仍可维护'])->assertRedirect($url)->assertSessionHasNoErrors();
+        $this->post($url.'/routing/'.$revision->id.'/draft')->assertSessionHasNoErrors();
+        $this->postJson($steps, ['name' => '第二份并行工序'])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->get($url)->assertInertia(fn (AssertableInertia $page) => $page->where('canEditLegacySteps', false));
+        $this->assertSame($snapshot, $existingOrder->fresh()->process_snapshot);
     }
 
     public function test_graph_publication_projects_variant_bom_and_preserves_signed_and_frozen_releases(): void

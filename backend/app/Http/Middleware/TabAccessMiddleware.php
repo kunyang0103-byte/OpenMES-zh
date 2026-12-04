@@ -101,6 +101,9 @@ class TabAccessMiddleware
 
         return $engineer && $request->routeIs(
             'admin.product-types.process-templates.create', 'admin.product-types.process-templates.store',
+            'admin.product-types.process-templates.add-step', 'admin.product-types.process-templates.update-step',
+            'admin.product-types.process-templates.reorder-steps',
+            'admin.product-types.process-templates.move-step-up', 'admin.product-types.process-templates.move-step-down',
             'admin.product-types.process-templates.revisions.associate', 'admin.product-types.process-templates.revisions.release',
             'admin.product-types.process-templates.routing.start', 'admin.product-types.process-templates.routing.save',
             'admin.product-types.process-templates.routing.discard', 'admin.product-types.process-templates.routing.publish',

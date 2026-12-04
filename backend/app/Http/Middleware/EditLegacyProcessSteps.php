@@ -16,6 +16,6 @@ class EditLegacyProcessSteps
         abort_unless($template && $product, 404);
         NativeProcessRouting::authorizeOwner($request->user(), $product, $template);
 
-        return NativeProcessRouting::editLegacySteps($template, fn () => $next($request));
+        return NativeProcessRouting::editLegacySteps($template, $request->user(), fn () => $next($request));
     }
 }
