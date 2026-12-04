@@ -9,6 +9,7 @@ use App\Models\ProductRevision;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\NativeProcessRouting;
 use App\Services\Execution\RouteCompiler;
 use App\Services\Execution\RouteDesignInput;
 use App\Services\Execution\RouteDesignService;
@@ -16,6 +17,7 @@ use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -68,13 +70,31 @@ class RouteDesignController extends Controller
         ]);
     }
 
-    public function show(Request $request, int $revision): Response
+    public function show(Request $request, int $revision): Response|RedirectResponse
     {
-        [$actor, $engineer] = $this->reader($request);
+        [$actor] = $this->reader($request);
         $product = RouteDesignService::revision($revision, $actor);
-        $versions = RouteDesignService::versions($product->id)->latest('version')->get();
+        $template = $product->processTemplate;
+        abort_if($template && ($template->product_type_id !== $product->product_type_id || $template->tenant_id !== $actor->tenant_id), 404);
+        if ($template) {
+            $version = $request->query('version');
+            abort_if($version !== null && filter_var($version, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false, 404);
+
+            return redirect(NativeProcessRouting::url($template, $product->id, $version === null ? null : (int) $version));
+        }
+
+        return Inertia::render('operator/routing/Design', $this->designProps(
+            $request, $product, $request->integer('version'),
+            RouteDesignService::versions($product->id)->latest('version')->get(),
+        ));
+    }
+
+    public function designProps(Request $request, ProductRevision $product, int $selected, Collection $versions): array
+    {
+        $actor = $request->user();
+        $engineer = Execution::can($actor, Execution::ENGINEER);
+        $draftReader = $engineer || Execution::can($actor, Execution::QUALITY);
         $draft = $versions->firstWhere('version', 0);
-        $selected = $request->integer('version');
         $published = $selected > 0 ? $versions->firstWhere('version', $selected) : null;
         abort_if($selected > 0 && ! $published, 404);
         [$erpRef, $erpRows] = RouteCompiler::erpRows($product);
@@ -83,11 +103,11 @@ class RouteDesignController extends Controller
                 'id' => $row->id, 'name' => $row->name, 'step' => json_decode($row->definition, true, 512, JSON_THROW_ON_ERROR),
             ]) : [];
 
-        return Inertia::render('operator/routing/Design', [
+        return [
             'engineer' => $engineer && $product->isReleased(),
             'product' => ['id' => $product->id, 'name' => $product->productType->name, 'code' => $product->productType->code, 'revision' => $product->revision_code],
-            'draft' => $draft ? ['token' => $draft->edit_token, 'design' => RouteDesignService::definition($draft)] : null,
-            'inspection' => $draft && ! $published ? $this->designs->inspection($product, $draft, $actor) : null,
+            'draft' => $draftReader && $draft ? ['token' => $draft->edit_token, 'design' => RouteDesignService::definition($draft)] : null,
+            'inspection' => $draftReader && $draft && ! $published ? $this->designs->inspection($product, $draft, $actor) : null,
             'published' => $published ? RouteDesignService::frozen($published) : null,
             'selectedVersion' => $selected,
             'versions' => $versions->filter(fn ($row) => $row->version > 0)->map(fn ($row) => [
@@ -103,59 +123,64 @@ class RouteDesignController extends Controller
             'materials' => $erpRef === null ? Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->get(['id', 'code', 'name']) : [],
             'erpRef' => $erpRef, 'erpRows' => $erpRows,
             'operationTemplates' => $operationTemplates,
-        ]);
+        ];
     }
 
-    public function start(Request $request, int $revision): RedirectResponse
+    public function start(Request $request): RedirectResponse
     {
-        $data = $request->validate(['version' => 'nullable|integer|min:1']);
+        $data = $request->validate(['version' => 'nullable|integer|min:1', 'section' => 'nullable|in:steps,workstations']);
         $actor = $request->user();
-        $this->designs->start(RouteDesignService::revision($revision, $actor), $actor, $data['version'] ?? null);
+        $revision = $this->revisionForMutation($request);
+        $this->designs->start($revision, $actor, $data['version'] ?? null);
 
-        return to_route('operator.routing.show', $revision)->with('success', '路线草稿已建立。');
+        return $this->returnToDesign($request, $revision, 0, $data['section'] ?? null)->with('success', '路线草稿已建立。');
     }
 
-    public function save(Request $request, int $revision): RedirectResponse
+    public function save(Request $request): RedirectResponse
     {
         $data = $request->validate(['token' => 'required|string|size:26', 'design' => 'required|array']);
         $actor = $request->user();
-        $this->designs->save(RouteDesignService::revision($revision, $actor), $data['design'], $data['token'], $actor);
+        $revision = $this->revisionForMutation($request);
+        $this->designs->save($revision, $data['design'], $data['token'], $actor);
 
-        return back()->with('success', '路线草稿已保存。');
+        return $this->backToDraft($request, $revision)->with('success', '路线草稿已保存。');
     }
 
-    public function discard(Request $request, int $revision): RedirectResponse
+    public function discard(Request $request): RedirectResponse
     {
         $data = $request->validate(['token' => 'required|string|size:26']);
         $actor = $request->user();
-        $this->designs->discard(RouteDesignService::revision($revision, $actor), $data['token'], $actor);
+        $revision = $this->revisionForMutation($request);
+        $this->designs->discard($revision, $data['token'], $actor);
 
-        return to_route('operator.routing.show', $revision)->with('success', '路线草稿已删除。');
+        return $this->returnToDesign($request, $revision)->with('success', '路线草稿已删除。');
     }
 
-    public function approve(Request $request, int $revision): RedirectResponse
+    public function approve(Request $request): RedirectResponse
     {
         $data = $request->validate(['token' => 'required|string|size:26', 'fingerprint' => 'required|string|size:64']);
         $actor = $request->user();
-        $this->designs->approve(RouteDesignService::revision($revision, $actor), $data['token'], $data['fingerprint'], $actor);
+        $revision = $this->revisionForMutation($request);
+        $this->designs->approve($revision, $data['token'], $data['fingerprint'], $actor);
 
-        return back()->with('success', '工艺路线及工序 BOM 已完成质量确认。');
+        return $this->backToDraft($request, $revision)->with('success', '工艺路线及工序 BOM 已完成质量确认。');
     }
 
-    public function publish(Request $request, int $revision): RedirectResponse
+    public function publish(Request $request): RedirectResponse
     {
         $data = $request->validate(['token' => 'required|string|size:26']);
         $actor = $request->user();
-        $version = $this->designs->publish(RouteDesignService::revision($revision, $actor), $data['token'], $actor);
+        $revision = $this->revisionForMutation($request);
+        $version = $this->designs->publish($revision, $data['token'], $actor);
 
-        return to_route('operator.routing.show', ['revision' => $revision, 'version' => $version])->with('success', '工艺路线已发布。');
+        return $this->returnToDesign($request, $revision, $version)->with('success', '工艺路线已发布。');
     }
 
-    public function storeOperation(Request $request, int $revision): RedirectResponse
+    public function storeOperation(Request $request): RedirectResponse
     {
         $actor = $request->user();
         Execution::authorize($actor, Execution::ENGINEER);
-        RouteDesignService::revision($revision, $actor);
+        $revision = $this->revisionForMutation($request);
         $data = RouteDesignInput::operation($request->all());
         $step = $data['step'];
         if (isset($step['craft_id'])) {
@@ -176,7 +201,46 @@ class RouteDesignController extends Controller
             'created_by' => $actor->id, 'created_at' => now(),
         ]);
 
-        return back()->with('success', '工序模板已保存，可在其他产品路线中复用。');
+        return $this->backToDraft($request, $revision)->with('success', '工序模板已保存，可在其他产品路线中复用。');
+    }
+
+    private function revisionForMutation(Request $request): ProductRevision
+    {
+        $actor = $request->user();
+        $revision = RouteDesignService::revision((int) $request->route('revision'), $actor);
+        if ($request->route('process_template') !== null) {
+            $template = $revision->processTemplate;
+            abort_unless($template && $revision->product_type_id === (int) $request->route('product_type')
+                && $template->id === (int) $request->route('process_template'), 404);
+            NativeProcessRouting::authorizeOwner($actor, $revision->productType, $template);
+        }
+
+        return $revision;
+    }
+
+    private function returnToDesign(Request $request, ProductRevision $revision, ?int $version = null, ?string $section = null): RedirectResponse
+    {
+        if ($request->route('process_template') !== null) {
+            return redirect(NativeProcessRouting::url($revision->processTemplate, $revision->id, $version, $section));
+        }
+
+        return to_route('operator.routing.show', [
+            'revision' => $revision->id,
+            ...($version ? ['version' => $version] : []),
+        ]);
+    }
+
+    private function backToDraft(Request $request, ProductRevision $revision): RedirectResponse
+    {
+        if ($request->route('process_template') === null) {
+            return back();
+        }
+
+        $refererQuery = parse_url($request->headers->get('referer', ''), PHP_URL_QUERY);
+        parse_str($refererQuery ?: '', $query);
+        $section = $query['section'] ?? null;
+
+        return $this->returnToDesign($request, $revision, 0, in_array($section, ['steps', 'workstations'], true) ? $section : null);
     }
 
     private function reader(Request $request): array

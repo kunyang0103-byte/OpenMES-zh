@@ -39,6 +39,7 @@ class ReleaseService
         Execution::require($checks !== [] && count($checks) === count(array_unique($checks)), '请填写不重复的 FQC 必检项。');
         DB::transaction(function () use ($revision, $rules, $checks, $actor) {
             ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+            Execution::require(! RouteDesignService::versions($revision->id)->exists(), '请在关联工艺模板中修改受控工艺路线。');
             $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->lockForUpdate()->first();
             if ($recipe && json_decode($recipe->rules, true) == $rules && json_decode($recipe->fqc_checks, true) === array_values($checks)) {
                 return;
@@ -60,6 +61,8 @@ class ReleaseService
         Execution::authorize($actor, Execution::QUALITY);
         Execution::require($revision->productType?->tenant_id === $actor->tenant_id, '产品不属于当前组织。');
         DB::transaction(function () use ($revision, $actor, $reviewedRecipe) {
+            ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
+            Execution::require(! RouteDesignService::versions($revision->id)->exists(), '请在关联工艺模板中审核受控工艺路线草稿。');
             $rule = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->lockForUpdate()->firstOrFail();
             Execution::require(! $reviewedRecipe || hash_equals(self::approvalFingerprint($rule), $reviewedRecipe),
                 '工艺规则已更新，请重新打开审核。');

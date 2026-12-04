@@ -10,6 +10,7 @@ use App\Http\Requests\Api\V1\UpdateTemplateStepRequest;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\TemplateStep;
+use App\Services\Execution\Execution;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -73,9 +74,11 @@ class ProcessTemplateController extends Controller
     {
         $this->authorize('delete', $processTemplate);
 
-        // Optional: prevent deletion if used by work orders
-        // (work orders snapshot the template so this is safe, but warn anyway)
-        $processTemplate->delete();
+        DB::transaction(function () use ($processTemplate) {
+            $processTemplate = ProcessTemplate::whereKey($processTemplate->id)->lockForUpdate()->firstOrFail();
+            Execution::require(! $processTemplate->productRevisions()->exists(), '此工艺模板已关联产品版本，请保留版本历史。');
+            $processTemplate->delete();
+        });
 
         return response()->json(['message' => 'Process template deleted']);
     }

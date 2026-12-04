@@ -10,6 +10,10 @@ use App\Http\Requests\Web\Admin\UpdateProductRevisionRequest;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Services\Execution\NativeProcessRouting;
+use App\Services\Execution\RouteDesignService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class ProductRevisionController extends Controller
@@ -37,11 +41,16 @@ class ProductRevisionController extends Controller
      * Detail page — primarily a host for the engineering-documents panel (#179),
      * so CAD files can be attached to a specific product revision.
      */
-    public function show(ProductRevision $productRevision)
+    public function show(Request $request, ProductRevision $productRevision)
     {
-        $productRevision->load(['productType:id,code,name', 'processTemplate:id,name,version']);
+        $product = $productRevision->productType;
+        abort_unless($product, 404);
+        $template = $productRevision->processTemplate;
+        NativeProcessRouting::authorizeOwner($request->user(), $product, $template);
 
         return Inertia::render('admin/product-revisions/Show', [
+            'processTemplateUrl' => $template ? NativeProcessRouting::url($template, $productRevision->id) : null,
+            'canViewEngineeringDocuments' => $request->user()->can('view engineering documents'),
             'productRevision' => [
                 'id' => $productRevision->id,
                 'revision_code' => $productRevision->revision_code,
@@ -85,48 +94,65 @@ class ProductRevisionController extends Controller
 
     public function update(UpdateProductRevisionRequest $request, ProductRevision $productRevision)
     {
-        // A released or obsolete revision is immutable — its configuration is
-        // frozen so historical work orders stay consistent. Only DRAFT edits.
-        if (! $productRevision->isDraft()) {
-            return back()->with('error', __('Only draft revisions can be edited. Released revisions are immutable.'));
-        }
+        return DB::transaction(function () use ($request, $productRevision) {
+            $productRevision = ProductRevision::whereKey($productRevision->id)->lockForUpdate()->firstOrFail();
+            if (! $productRevision->isDraft()) {
+                return back()->with('error', __('Only draft revisions can be edited. Released revisions are immutable.'));
+            }
 
-        $productRevision->update($request->validated());
+            $productRevision->update($request->validated());
 
-        return $this->saved($request, redirect()->route('admin.product-revisions.index'), __('Product revision :code updated.', ['code' => $productRevision->revision_code]));
+            return $this->saved($request, redirect()->route('admin.product-revisions.index'), __('Product revision :code updated.', ['code' => $productRevision->revision_code]));
+        });
     }
 
     public function destroy(ProductRevision $productRevision)
     {
-        // A revision already used by a work order is kept for traceability.
-        if ($productRevision->workOrders()->exists()) {
-            return back()->with('error', __('Cannot delete a revision that is used by work orders.'));
-        }
+        return DB::transaction(function () use ($productRevision) {
+            $productRevision = ProductRevision::whereKey($productRevision->id)->lockForUpdate()->firstOrFail();
+            if (RouteDesignService::versions($productRevision->id)->exists()) {
+                return back()->with('error', '此产品版本保留有受控工艺路线历史。');
+            }
+            if ($productRevision->workOrders()->exists()) {
+                return back()->with('error', __('Cannot delete a revision that is used by work orders.'));
+            }
 
-        $productRevision->delete();
+            $productRevision->delete();
 
-        return redirect()->route('admin.product-revisions.index')
-            ->with('success', __('Product revision :code deleted.', ['code' => $productRevision->revision_code]));
+            return redirect()->route('admin.product-revisions.index')
+                ->with('success', __('Product revision :code deleted.', ['code' => $productRevision->revision_code]));
+        });
     }
 
     /** DRAFT → RELEASED. Requires a process template so production has a config. */
-    public function release(ProductRevision $productRevision)
+    public function release(Request $request, ProductRevision $productRevision)
     {
-        if (! $productRevision->isDraft()) {
-            return back()->with('error', __('Only draft revisions can be released.'));
-        }
+        return DB::transaction(function () use ($request, $productRevision) {
+            $productRevision = ProductRevision::whereKey($productRevision->id)->lockForUpdate()->firstOrFail();
+            $product = $productRevision->productType;
+            abort_unless($product, 404);
+            $template = $productRevision->processTemplate;
+            $expected = $request->route('process_template');
+            abort_if($expected && $expected->id !== $template?->id, 404);
+            NativeProcessRouting::authorizeOwner($request->user(), $product, $template);
+            $redirect = $expected ? redirect(NativeProcessRouting::url($template, $productRevision->id)) : back();
 
-        if (! $productRevision->process_template_id) {
-            return back()->with('error', __('Select a process template before releasing the revision.'));
-        }
+            if (! $productRevision->isDraft()) {
+                return $redirect->with('error', __('Only draft revisions can be released.'));
+            }
 
-        $productRevision->update([
-            'lifecycle_status' => RevisionLifecycle::Released,
-            'released_at' => now(),
-            'released_by_id' => auth()->id(),
-        ]);
+            if (! $template) {
+                return $redirect->with('error', __('Select a process template before releasing the revision.'));
+            }
 
-        return back()->with('success', __('Product revision :code released.', ['code' => $productRevision->revision_code]));
+            $productRevision->update([
+                'lifecycle_status' => RevisionLifecycle::Released,
+                'released_at' => now(),
+                'released_by_id' => $request->user()->id,
+            ]);
+
+            return $redirect->with('success', __('Product revision :code released.', ['code' => $productRevision->revision_code]));
+        });
     }
 
     /** RELEASED → OBSOLETE. Kept for historical traceability, no longer selectable. */

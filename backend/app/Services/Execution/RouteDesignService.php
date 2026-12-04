@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -49,11 +50,13 @@ class RouteDesignService
     public function start(ProductRevision $revision, User $actor, ?int $version): void
     {
         Execution::authorize($actor, Execution::ENGINEER);
+        Execution::require($revision->isReleased() && (bool) $revision->process_template_id, '请先通过产品模板发布产品版本。');
         DB::transaction(function () use ($revision, $actor, $version) {
-            $this->lockRevision($revision, $actor);
+            ProcessTemplate::whereKey($revision->process_template_id)->lockForUpdate()->firstOrFail();
+            $revision = $this->lockRevision($revision, $actor);
             $query = self::versions($revision->id);
             Execution::require(! (clone $query)->where('version', 0)->exists(), '该产品已有一份草稿，请先完成或删除当前草稿。');
-            $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : null;
+            $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : self::latest($revision->id);
             $design = $source ? self::definition($source) : $this->seed($revision);
             DB::table('execution_route_versions')->insert([
                 'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
@@ -231,11 +234,15 @@ class RouteDesignService
         return null;
     }
 
-    private function lockRevision(ProductRevision $revision, User $actor): void
+    private function lockRevision(ProductRevision $revision, User $actor): ProductRevision
     {
         $locked = ProductRevision::whereKey($revision->id)->lockForUpdate()->firstOrFail();
         abort_unless($locked->productType?->tenant_id === $actor->tenant_id, 404);
-        Execution::require($locked->isReleased() && (bool) $locked->processTemplate, '请先通过产品模板发布产品版本。');
+        $template = $locked->processTemplate;
+        Execution::require($locked->isReleased() && $template && $template->product_type_id === $locked->product_type_id
+            && $template->tenant_id === $actor->tenant_id, '请先通过产品模板发布产品版本。');
+
+        return $locked;
     }
 
     private function lockDraft(ProductRevision $revision, string $token): object

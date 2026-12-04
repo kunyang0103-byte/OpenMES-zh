@@ -521,10 +521,12 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
         // ISA-95 Personnel Classes — admin mutations
 
         // Template Steps
-        Route::post('/process-templates/{process_template}/steps', [ProcessTemplateController::class, 'addStep']);
-        Route::post('/process-templates/{process_template}/steps/reorder', [ProcessTemplateController::class, 'reorderSteps']);
-        Route::patch('/template-steps/{template_step}', [ProcessTemplateController::class, 'updateStep']);
-        Route::delete('/template-steps/{template_step}', [ProcessTemplateController::class, 'destroyStep']);
+        Route::middleware(\App\Http\Middleware\EditLegacyProcessSteps::class)->controller(ProcessTemplateController::class)->group(function () {
+            Route::post('/process-templates/{process_template}/steps', 'addStep');
+            Route::post('/process-templates/{process_template}/steps/reorder', 'reorderSteps');
+            Route::patch('/template-steps/{template_step}', 'updateStep');
+            Route::delete('/template-steps/{template_step}', 'destroyStep');
+        });
 
         // Workstation Types
         Route::post('/workstation-types', [WorkstationTypeController::class, 'store']);

@@ -841,14 +841,33 @@ Route::middleware('auth')->group(function () {
             Route::put('/{process_template}', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'update'])->name('update');
             Route::delete('/{process_template}', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'destroy'])->name('destroy');
             Route::post('/{process_template}/toggle-active', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'toggleActive'])->name('toggle-active');
+            Route::prefix('/{process_template}/revisions/{revision}')->name('revisions.')->where(['revision' => '[0-9]+'])
+                ->controller(\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class)->group(function () {
+                    Route::post('/associate', 'associateRevision')->name('associate');
+                    Route::post('/release', 'releaseRevision')->name('release');
+                });
 
             // Template steps management
-            Route::post('/{process_template}/steps', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'addStep'])->name('add-step');
-            Route::put('/{process_template}/steps/{step}', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'updateStep'])->name('update-step');
-            Route::delete('/{process_template}/steps/{step}', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'deleteStep'])->name('delete-step');
-            Route::post('/{process_template}/steps/reorder', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'reorderSteps'])->name('reorder-steps');
-            Route::post('/{process_template}/steps/{step}/move-up', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'moveStepUp'])->name('move-step-up');
-            Route::post('/{process_template}/steps/{step}/move-down', [\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class, 'moveStepDown'])->name('move-step-down');
+            Route::middleware(\App\Http\Middleware\EditLegacyProcessSteps::class)
+                ->controller(\App\Http\Controllers\Web\Admin\ProcessTemplateManagementController::class)->group(function () {
+                    Route::post('/{process_template}/steps', 'addStep')->name('add-step');
+                    Route::put('/{process_template}/steps/{step}', 'updateStep')->name('update-step');
+                    Route::delete('/{process_template}/steps/{step}', 'deleteStep')->name('delete-step');
+                    Route::post('/{process_template}/steps/reorder', 'reorderSteps')->name('reorder-steps');
+                    Route::post('/{process_template}/steps/{step}/move-up', 'moveStepUp')->name('move-step-up');
+                    Route::post('/{process_template}/steps/{step}/move-down', 'moveStepDown')->name('move-step-down');
+                });
+
+            Route::prefix('/{process_template}/routing/{revision}')->name('routing.')
+                ->where(['product_type' => '[0-9]+', 'process_template' => '[0-9]+', 'revision' => '[0-9]+'])
+                ->controller(\App\Http\Controllers\Web\Operator\RouteDesignController::class)->group(function () {
+                    Route::post('/draft', 'start')->name('start');
+                    Route::put('/draft', 'save')->name('save');
+                    Route::delete('/draft', 'discard')->name('discard');
+                    Route::post('/approve', 'approve')->name('approve');
+                    Route::post('/publish', 'publish')->name('publish');
+                    Route::post('/operation-templates', 'storeOperation')->name('operations.store');
+                });
 
             // Reference photos (work instructions) — uploads throttled (DoS guard)
             Route::post('/{process_template}/photos', [\App\Http\Controllers\Web\Admin\ProcessTemplatePhotoController::class, 'store'])

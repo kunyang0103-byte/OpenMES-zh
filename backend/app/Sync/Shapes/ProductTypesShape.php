@@ -37,7 +37,7 @@ class ProductTypesShape extends Shape
 
     public function where(User $user): ?string
     {
-        return null; // admin sees all
+        return $user->tenant_id === null ? 'tenant_id IS NULL' : null;
     }
 
     public function tabs(): array

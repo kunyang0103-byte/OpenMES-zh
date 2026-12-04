@@ -48,6 +48,11 @@ class ProcessTemplate extends Model
         return $this->hasMany(TemplateStep::class)->orderBy('step_number');
     }
 
+    public function productRevisions(): HasMany
+    {
+        return $this->hasMany(ProductRevision::class);
+    }
+
     /**
      * Get the BOM items for this process template.
      */

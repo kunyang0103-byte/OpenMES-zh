@@ -4,14 +4,20 @@ namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Concerns\StaysOnList;
 use App\Http\Controllers\Controller;
+use App\Http\Controllers\Web\Operator\RouteDesignController;
 use App\Http\Requests\Web\Admin\StoreTemplateStepRequest;
 use App\Http\Requests\Web\Admin\UpdateTemplateStepRequest;
 use App\Models\AuditLog;
 use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\NativeProcessRouting;
+use App\Services\Execution\RouteDesignService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
@@ -22,39 +28,36 @@ class ProcessTemplateManagementController extends Controller
     /**
      * Display process templates for a product type
      */
-    public function index(ProductType $productType)
+    public function index(Request $request, ProductType $productType)
     {
-        $templates = $productType->processTemplates()
-            ->withCount('steps')
+        NativeProcessRouting::authorizeOwner($request->user(), $productType);
+        $routing = new NativeProcessRouting($productType);
+        $templates = $productType->processTemplates()->where('tenant_id', $productType->tenant_id)
+            ->with('steps')->withCount('bomItems')
             ->orderBy('version', 'desc')
             ->get();
 
         return Inertia::render('admin/process-templates/Index', [
             'productType' => $productType->only('id', 'name'),
-            'templates' => $templates->map(fn ($t) => [
-                'id' => $t->id,
-                'name' => $t->name,
-                'version' => $t->version,
-                'is_active' => (bool) $t->is_active,
-                'steps_count' => $t->steps_count,
-                'created_at' => $t->created_at->format('Y-m-d H:i'),
-            ]),
+            'canManageTemplate' => $request->user()->can('tab:production'),
+            'canCreateTemplate' => $request->user()->can('tab:production') || Execution::can($request->user(), Execution::ENGINEER),
+            'templates' => $templates->map(fn ($template) => $routing->templateRow($template)),
         ]);
     }
 
     /**
      * Show the form for creating a new process template
      */
-    public function create(ProductType $productType)
+    public function create(Request $request, ProductType $productType)
     {
+        NativeProcessRouting::authorizeOwner($request->user(), $productType);
+        $routing = new NativeProcessRouting($productType);
+
         return Inertia::render('admin/process-templates/Create', [
             'productType' => $productType->only('id', 'name'),
-            'templates' => $productType->processTemplates()->withCount('steps')->orderByDesc('version')->get()
-                ->map(fn ($t) => [
-                    'id' => $t->id, 'name' => $t->name, 'version' => $t->version,
-                    'is_active' => (bool) $t->is_active, 'steps_count' => $t->steps_count,
-                    'created_at' => $t->created_at->format('Y-m-d H:i'),
-                ]),
+            'templates' => $productType->processTemplates()->where('tenant_id', $productType->tenant_id)
+                ->with('steps')->withCount('bomItems')->orderByDesc('version')->get()
+                ->map(fn ($template) => $routing->templateRow($template)),
         ]);
     }
 
@@ -63,18 +66,23 @@ class ProcessTemplateManagementController extends Controller
      */
     public function store(Request $request, ProductType $productType)
     {
+        NativeProcessRouting::authorizeOwner($request->user(), $productType);
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'is_active' => 'boolean',
         ]);
 
-        // Get the next version number
-        $latestVersion = $productType->processTemplates()->max('version') ?? 0;
-        $validated['version'] = $latestVersion + 1;
-        $validated['product_type_id'] = $productType->id;
-        $validated['is_active'] = $request->boolean('is_active', true);
+        $template = DB::transaction(function () use ($request, $productType, $validated) {
+            $productType = ProductType::whereKey($productType->id)->lockForUpdate()->firstOrFail();
+            $latestVersion = $productType->processTemplates()->withTrashed()->max('version') ?? 0;
 
-        $template = ProcessTemplate::create($validated);
+            return $productType->processTemplates()->create([
+                ...$validated,
+                'tenant_id' => $productType->tenant_id,
+                'version' => $latestVersion + 1,
+                'is_active' => $request->boolean('is_active', true),
+            ]);
+        });
 
         return redirect()->route('admin.product-types.process-templates.show', [$productType, $template])
             ->with('success', __('Process template created successfully. Now add production steps.'));
@@ -83,32 +91,98 @@ class ProcessTemplateManagementController extends Controller
     /**
      * Display the specified process template
      */
-    public function show(ProductType $productType, ProcessTemplate $processTemplate)
+    public function show(Request $request, ProductType $productType, ProcessTemplate $processTemplate, RouteDesignController $editor)
     {
-        // Ensure template belongs to this product type
-        if ($processTemplate->product_type_id !== $productType->id) {
-            abort(404);
+        $actor = $request->user();
+        NativeProcessRouting::authorizeOwner($actor, $productType, $processTemplate);
+        $canManageTemplate = $actor->can('tab:production');
+        $canDesignRoutes = Execution::can($actor, Execution::ENGINEER);
+        $canReadDraft = $canDesignRoutes || Execution::can($actor, Execution::QUALITY);
+        $routing = new NativeProcessRouting($productType);
+        $revision = $routing->select($processTemplate, $this->routeParameter($request, 'revision', 1));
+        $version = $this->routeParameter($request, 'version', 0);
+        abort_if($version !== null && ! $revision, 404);
+        $published = $routing->published($revision, $version);
+        $controlled = $routing->hasControlledHistory($processTemplate);
+        $versions = $revision ? $routing->routeHistory($revision) : collect();
+        $inDraft = $canReadDraft && $versions->contains('version', 0);
+        $selectedVersion = $version ?? ($inDraft ? 0 : (int) ($published->version ?? 0));
+        $routeDesign = null;
+        if ($revision && ($published || ($canReadDraft && ($revision->isReleased() || $inDraft)))) {
+            $showUrl = NativeProcessRouting::url($processTemplate, $revision->id);
+            $routeDesign = $editor->designProps($request, $revision, $selectedVersion, $versions) + [
+                'url' => NativeProcessRouting::url($processTemplate).'/routing/'.$revision->id,
+                'showUrl' => $showUrl,
+            ];
         }
 
         $processTemplate->load([
             'steps' => fn ($q) => $q->orderBy('step_number', 'asc'),
-            'steps.workstation.line',
-            'steps.processSegment',
+            'steps.workstation' => fn ($q) => $q->whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id))->with('line'),
+            'steps.processSegment' => fn ($q) => $q->where('tenant_id', $actor->tenant_id),
             'photos.uploadedBy',
             'stepMedia',
             'checklistItems',
             'outputs',
         ]);
-        $workstations = Workstation::active()->with('line')->orderBy('name')->get();
+        $workstations = Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->with('line')->orderBy('name')->get();
         $processSegments = \App\Models\ProcessSegment::query()
+            ->where('tenant_id', $actor->tenant_id)
             ->active()
             ->orderBy('segment_type')
             ->orderBy('code')
             ->get();
 
+        $legacySteps = $processTemplate->steps->map(fn ($s) => [
+            'id' => $s->id,
+            'step_number' => $s->step_number,
+            'name' => $s->name,
+            'instruction' => $s->instruction,
+            'requires_confirmation' => (bool) $s->requires_confirmation,
+            'quantity_entry' => $s->quantity_entry ?? TemplateStep::QUANTITY_ENTRY_QUANTITIES,
+            'estimated_duration_minutes' => $s->estimated_duration_minutes,
+            'setup_time_minutes' => $s->setup_time_minutes,
+            'run_time_per_unit_minutes' => $s->run_time_per_unit_minutes,
+            'workstation_id' => $s->workstation_id,
+            'workstation_type_id' => $s->workstation_type_id,
+            'parameters' => $s->parameters ?? [],
+            'process_segment_id' => $s->process_segment_id,
+            'is_optional' => (bool) $s->is_optional,
+            'variant_group' => $s->variant_group,
+            'is_default_variant' => (bool) $s->is_default_variant,
+            'kind' => $s->kind,
+            'config' => $s->config,
+            'workstation' => $s->workstation ? [
+                'id' => $s->workstation->id,
+                'name' => $s->workstation->name,
+                'line_name' => $s->workstation->line?->name,
+            ] : null,
+            'process_segment' => $s->processSegment ? [
+                'id' => $s->processSegment->id,
+                'code' => $s->processSegment->code,
+            ] : null,
+        ]);
+        $effectiveSteps = $published ? $this->publishedSteps($published)
+            : (! $revision && $controlled ? collect() : $legacySteps);
+
         return Inertia::render('admin/process-templates/Show', [
+            'canManageTemplate' => $canManageTemplate,
+            'canEditLegacySteps' => $canManageTemplate && ! $controlled,
+            'canDesignRoutes' => $canDesignRoutes,
+            'canViewEngineeringDocuments' => $actor->can('view engineering documents'),
+            'routeDesign' => $routeDesign,
+            'routeRevisions' => $routing->revisionRows($processTemplate, $actor),
+            'unassignedRevisions' => $canDesignRoutes ? NativeProcessRouting::unassignedRevisions($productType)
+                ->map(fn (ProductRevision $item) => [
+                    'id' => $item->id,
+                    'revision_code' => $item->revision_code,
+                    'associate_url' => NativeProcessRouting::url($processTemplate).'/revisions/'.$item->id.'/associate',
+                ]) : [],
+            'selectedRevision' => $revision?->id,
+            'hasControlledHistory' => $controlled,
             // Packing steps may name the label they print; only label types packing prints.
-            'labelTemplates' => \App\Models\LabelTemplate::where('is_active', true)
+            'labelTemplates' => \App\Models\LabelTemplate::where('tenant_id', $actor->tenant_id)->where('is_active', true)
                 ->whereIn('type', [\App\Models\LabelTemplate::TYPE_SERIAL_UNIT, \App\Models\LabelTemplate::TYPE_CARTON, \App\Models\LabelTemplate::TYPE_PALLET])
                 ->orderBy('type')->orderBy('name')->get(['id', 'name', 'type', 'size']),
             'productType' => $processTemplate->productType->only('id', 'name'),
@@ -120,35 +194,9 @@ class ProcessTemplateManagementController extends Controller
                 // Warn the admin: editing steps here won't touch these running
                 // orders (they keep their frozen snapshot) and isn't versioned.
                 'active_work_order_count' => $processTemplate->activeWorkOrderCount(),
-                'steps' => $processTemplate->steps->map(fn ($s) => [
-                    'id' => $s->id,
-                    'step_number' => $s->step_number,
-                    'name' => $s->name,
-                    'instruction' => $s->instruction,
-                    'requires_confirmation' => (bool) $s->requires_confirmation,
-                    'quantity_entry' => $s->quantity_entry ?? TemplateStep::QUANTITY_ENTRY_QUANTITIES,
-                    'estimated_duration_minutes' => $s->estimated_duration_minutes,
-                    'setup_time_minutes' => $s->setup_time_minutes,
-                    'run_time_per_unit_minutes' => $s->run_time_per_unit_minutes,
-                    'workstation_id' => $s->workstation_id,
-                    'workstation_type_id' => $s->workstation_type_id,
-                    'parameters' => $s->parameters ?? [],
-                    'process_segment_id' => $s->process_segment_id,
-                    'is_optional' => (bool) $s->is_optional,
-                    'variant_group' => $s->variant_group,
-                    'is_default_variant' => (bool) $s->is_default_variant,
-                    'kind' => $s->kind,
-                    'config' => $s->config,
-                    'workstation' => $s->workstation ? [
-                        'id' => $s->workstation->id,
-                        'name' => $s->workstation->name,
-                        'line_name' => $s->workstation->line?->name,
-                    ] : null,
-                    'process_segment' => $s->processSegment ? [
-                        'id' => $s->processSegment->id,
-                        'code' => $s->processSegment->code,
-                    ] : null,
-                ]),
+                'route_version' => $published ? (int) $published->version : null,
+                'steps' => $effectiveSteps,
+                'legacy_steps' => $controlled ? $legacySteps : null,
                 'photos' => $processTemplate->photos->map(fn ($p) => [
                     'id' => $p->id,
                     'template_step_id' => $p->template_step_id,
@@ -201,6 +249,59 @@ class ProcessTemplateManagementController extends Controller
                 'instruction' => $s->standard_instruction,
                 'duration' => $s->estimated_duration_minutes,
             ]),
+        ]);
+    }
+
+    public function associateRevision(Request $request, ProductType $productType, ProcessTemplate $processTemplate, int $revision)
+    {
+        Execution::authorize($request->user(), Execution::ENGINEER);
+        NativeProcessRouting::authorizeOwner($request->user(), $productType, $processTemplate);
+
+        DB::transaction(function () use ($productType, $processTemplate, $revision) {
+            ProcessTemplate::whereKey($processTemplate->id)->lockForUpdate()->firstOrFail();
+            $revision = ProductRevision::where('product_type_id', $productType->id)->lockForUpdate()->findOrFail($revision);
+            Execution::require($revision->isDraft() && ($revision->process_template_id === null || $revision->process_template_id === $processTemplate->id),
+                '只能关联尚未选定模板的本产品草稿版本。');
+            $revision->update(['process_template_id' => $processTemplate->id]);
+        });
+
+        return redirect(NativeProcessRouting::url($processTemplate, $revision))->with('success', '产品版本已关联此工艺模板。');
+    }
+
+    public function releaseRevision(
+        Request $request, ProductType $productType, ProcessTemplate $processTemplate, int $revision, ProductRevisionController $revisions,
+    ) {
+        Execution::authorize($request->user(), Execution::ENGINEER);
+        NativeProcessRouting::authorizeOwner($request->user(), $productType, $processTemplate);
+        $productRevision = ProductRevision::where('product_type_id', $productType->id)
+            ->where('process_template_id', $processTemplate->id)->findOrFail($revision);
+
+        return $revisions->release($request, $productRevision);
+    }
+
+    private function routeParameter(Request $request, string $key, int $minimum): ?int
+    {
+        $value = $request->query($key);
+        if ($value === null) {
+            return null;
+        }
+        $number = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => $minimum]]);
+        abort_if($number === false, 404);
+
+        return $number;
+    }
+
+    private function publishedSteps(object $published): Collection
+    {
+        $design = RouteDesignService::applicable($published);
+        $steps = RouteDesignService::nativeSnapshot([], $design, $published, $design['steps'])['steps'];
+
+        return collect($steps)->map(fn (array $step, int $index) => [
+            ...$step,
+            'id' => $design['steps'][$index]['id'],
+            'workstation' => $step['workstation_id'] ? [
+                'id' => $step['workstation_id'], 'name' => $step['workstation_name'],
+            ] : null,
         ]);
     }
 
@@ -258,21 +359,22 @@ class ProcessTemplateManagementController extends Controller
      */
     public function destroy(ProductType $productType, ProcessTemplate $processTemplate)
     {
-        // Ensure template belongs to this product type
-        if ($processTemplate->product_type_id !== $productType->id) {
-            abort(404);
-        }
+        NativeProcessRouting::authorizeOwner(auth()->user(), $productType, $processTemplate);
 
-        // Check if template has steps
-        if ($processTemplate->steps()->count() > 0) {
-            return redirect()->route('admin.product-types.process-templates.index', $productType)
-                ->with('error', 'Cannot delete process template with existing steps. Deactivate it instead.');
-        }
+        return DB::transaction(function () use ($productType, $processTemplate) {
+            $processTemplate = ProcessTemplate::whereKey($processTemplate->id)->lockForUpdate()->firstOrFail();
+            $redirect = redirect()->route('admin.product-types.process-templates.index', $productType);
+            if ($processTemplate->productRevisions()->exists()) {
+                return $redirect->with('error', '此工艺模板已关联产品版本，请保留版本历史。');
+            }
+            if ($processTemplate->steps()->exists()) {
+                return $redirect->with('error', 'Cannot delete process template with existing steps. Deactivate it instead.');
+            }
 
-        $processTemplate->delete();
+            $processTemplate->delete();
 
-        return redirect()->route('admin.product-types.process-templates.index', $productType)
-            ->with('success', 'Process template deleted successfully.');
+            return $redirect->with('success', 'Process template deleted successfully.');
+        });
     }
 
     /**

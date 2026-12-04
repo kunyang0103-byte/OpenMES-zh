@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\Line;
+use App\Services\Execution\Execution;
 use App\Support\TabRegistry;
 use Closure;
 use Illuminate\Http\Request;
@@ -45,11 +46,9 @@ class TabAccessMiddleware
         // 404 so a deep link behaves like the area doesn't exist, not "forbidden".
         abort_unless(\App\Support\ModuleRegistry::isTabEnabled($tab), 404);
 
-        if (! $user->can(TabRegistry::permission($tab))) {
-            if ($this->canAccessEngineeringLines($request)) {
-                return $next($request);
-            }
-
+        if (! $user->can(TabRegistry::permission($tab))
+            && ! $this->canAccessEngineeringLines($request)
+            && ! $this->canAccessProcessRouting($request)) {
             // The dashboard is the admin panel's implicit home. Bouncing a user
             // who CAN open other tabs with a hard 403 there is a dead end (the
             // field 403 on /admin/dashboard). For that one case, on a normal
@@ -82,5 +81,30 @@ class TabAccessMiddleware
         abort_unless($line === null || ($line instanceof Line && $line->tenant_id === $request->user()->tenant_id), 404);
 
         return true;
+    }
+
+    private function canAccessProcessRouting(Request $request): bool
+    {
+        $engineer = Execution::can($request->user(), Execution::ENGINEER);
+        $quality = Execution::can($request->user(), Execution::QUALITY);
+        if ($request->routeIs(
+            'admin.product-types.index', 'admin.product-types.show', 'admin.product-types.image',
+            'admin.product-types.process-templates.index', 'admin.product-types.process-templates.show',
+            'admin.product-revisions.show',
+        )) {
+            return $engineer || $quality;
+        }
+
+        if ($request->routeIs('admin.product-types.process-templates.routing.approve')) {
+            return $quality;
+        }
+
+        return $engineer && $request->routeIs(
+            'admin.product-types.process-templates.create', 'admin.product-types.process-templates.store',
+            'admin.product-types.process-templates.revisions.associate', 'admin.product-types.process-templates.revisions.release',
+            'admin.product-types.process-templates.routing.start', 'admin.product-types.process-templates.routing.save',
+            'admin.product-types.process-templates.routing.discard', 'admin.product-types.process-templates.routing.publish',
+            'admin.product-types.process-templates.routing.operations.store',
+        );
     }
 }

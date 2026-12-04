@@ -9,12 +9,14 @@ use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
+use App\Models\TemplateStep;
 use App\Models\User;
 use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\NativeProcessRouting;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\RouteDesignService;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -612,7 +614,7 @@ class RouteDesignTest extends TestCase
         $this->post($this->url.'/operation-templates', [
             'name' => '通用扫码安装', 'step' => $design['steps'][1],
         ])->assertRedirect()->assertSessionHasNoErrors();
-        $view = $this->get($this->url)->assertOk()->viewData('page')['props']['operationTemplates'];
+        $view = $this->get($this->nativeUrl().'&version=0')->assertOk()->viewData('page')['props']['routeDesign']['operationTemplates'];
         $this->assertSame('通用扫码安装', $view[0]['name']);
         $this->assertNull($view[0]['step']['station_id']);
         $this->assertSame([], $view[0]['step']['actions'][0]['depends_on']);
@@ -699,8 +701,8 @@ class RouteDesignTest extends TestCase
 
         $design['steps'][1]['craft_id'] = $craft;
         $this->save($design);
-        $this->get($this->url)->assertInertia(fn (AssertableInertia $page) => $page->has('crafts', 1)
-            ->where('crafts.0.name', '电气装配')->where('draft.design.steps.1.craft_id', $craft)->etc());
+        $this->get($this->nativeUrl().'&version=0')->assertInertia(fn (AssertableInertia $page) => $page->has('routeDesign.crafts', 1)
+            ->where('routeDesign.crafts.0.name', '电气装配')->where('routeDesign.draft.design.steps.1.craft_id', $craft)->etc());
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
             ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
         $this->openOrder('ROUTE-CRAFT');
@@ -720,21 +722,88 @@ class RouteDesignTest extends TestCase
         return $this->actingAs($user, 'web');
     }
 
+    public function test_engineer_can_create_a_native_template_and_explicitly_associate_a_draft_revision(): void
+    {
+        $product = ProductType::factory()->create();
+        $otherProduct = ProductType::factory()->create();
+        $revision = ProductRevision::factory()->create(['product_type_id' => $product->id]);
+        $otherRevision = ProductRevision::factory()->create(['product_type_id' => $otherProduct->id]);
+        $legacy = ProcessTemplate::factory()->withSteps(1)->create(['product_type_id' => $product->id, 'version' => 3]);
+        $base = '/admin/product-types/'.$product->id;
+        $templates = $base.'/process-templates';
+        $engineer = $this->fixture['users']['engineer'];
+        $this->assertFalse($engineer->hasRole('Admin'));
+        $this->asActor($engineer)->get($base)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('canCreateTemplate', true)->where('canManageProducts', false)
+            ->where('unassignedRevisions.0.id', $revision->id));
+        $this->get($templates.'/create')->assertOk();
+        $this->post($templates, ['name' => '原生新模板'])->assertRedirect()->assertSessionHasNoErrors();
+        $template = $product->processTemplates()->where('name', '原生新模板')->sole();
+        $this->assertSame(4, $template->version);
+        $this->assertNull($revision->fresh()->process_template_id);
+        $link = $templates.'/'.$template->id;
+        $selected = NativeProcessRouting::url($template, $revision->id);
+        $associate = '/revisions/'.$revision->id.'/associate';
+        $this->post($link.'/revisions/'.$otherRevision->id.'/associate')->assertNotFound();
+        $this->post($link.$associate)->assertRedirect($selected)->assertSessionHasNoErrors();
+        $this->postJson($templates.'/'.$legacy->id.$associate)->assertUnprocessable();
+        $this->post($link.'/revisions/'.$revision->id.'/release')->assertRedirect($selected)->assertSessionHasNoErrors();
+        $this->post($link.'/routing/'.$revision->id.'/draft', ['section' => 'workstations'])
+            ->assertRedirect($selected.'&version=0&section=workstations')->assertSessionHasNoErrors();
+        $this->get($selected)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('routeDesign.engineer', true)->where('routeDesign.draft.design.steps', []));
+        $this->assertSame($template->id, $revision->fresh()->process_template_id);
+        $this->assertTrue($revision->fresh()->isReleased());
+        $this->assertSame(1, $legacy->steps()->count());
+        $this->assertSame(2, $product->processTemplates()->count());
+
+        $this->asActor($this->fixture['users']['operator'])->get($selected)->assertForbidden();
+        $this->post($link.'/routing/'.$revision->id.'/draft')->assertForbidden();
+    }
+
     public function test_graph_publication_projects_variant_bom_and_preserves_signed_and_frozen_releases(): void
     {
         $engineer = $this->fixture['users']['engineer'];
         $quality = $this->fixture['users']['quality'];
         $this->asActor($engineer);
-        $design = $this->graphDesign();
-        $this->save($design);
+        $template = $this->revision->processTemplate;
+        $native = NativeProcessRouting::url($template);
+        $draftUrl = $this->nativeUrl().'&version=0';
+        $mutations = $native.'/routing/'.$this->revision->id;
+        $legacy = TemplateStep::factory()->create(['process_template_id' => $template->id, 'name' => '旧版工序']);
+        $other = ProductRevision::factory()->released()->create([
+            'product_type_id' => $this->revision->product_type_id, 'process_template_id' => $template->id, 'revision_code' => 'ZZ-OTHER',
+        ]);
+        $this->get($native)->assertInertia(fn (AssertableInertia $page) => $page->where('selectedRevision', null)
+            ->has('routeRevisions', 2)->where('processTemplate.steps.0.name', '旧版工序'));
+        $this->post($mutations.'/draft')->assertRedirect($draftUrl)->assertSessionHasNoErrors();
+        $design = $this->graphDesign(start: false);
+        $this->put($mutations.'/draft', ['token' => $this->draft()->edit_token, 'design' => $design])
+            ->assertRedirect($draftUrl)->assertSessionHasNoErrors();
+        $this->get('/admin/product-types/'.$template->product_type_id)
+            ->assertInertia(fn (AssertableInertia $page) => $page->where('routing.0.step_count', 1)
+                ->where('routing.0.view_step_count', 5)->where('routing.0.view_assigned_station_count', 5)
+                ->where('routing.0.draft_step_count', 5)->where('routing.0.draft_assigned_station_count', 5)
+                ->where('productType.process_templates.0.steps_count', null));
         $inspection = $this->inspection();
         $this->assertTrue($inspection['requires_quality']);
         $this->assertFalse($inspection['may_publish']);
-        $this->asActor($quality)->post($this->url.'/approve', [
+        $this->asActor($quality)->post($mutations.'/approve', [
             'token' => $this->draft()->edit_token, 'fingerprint' => $inspection['fingerprint'],
-        ])->assertRedirect()->assertSessionHasNoErrors();
-        $this->asActor($engineer)->post($this->url.'/publish', ['token' => $this->draft()->edit_token])
-            ->assertRedirect($this->url.'?version=1')->assertSessionHasNoErrors();
+        ])->assertRedirect($draftUrl)->assertSessionHasNoErrors();
+        $this->asActor($engineer)->post($mutations.'/publish', ['token' => $this->draft()->edit_token])
+            ->assertRedirect($this->nativeUrl().'&version=1')->assertSessionHasNoErrors();
+        $this->get($this->url.'?version=1')->assertRedirect($this->nativeUrl().'&version=1');
+        $this->get($this->nativeUrl().'&version=1')->assertInertia(fn (AssertableInertia $page) => $page
+            ->component('admin/process-templates/Show')->where('processTemplate.route_version', 1)
+            ->where('processTemplate.version', $template->version)->has('processTemplate.steps', 4)
+            ->where('processTemplate.steps.0.workstation_id', $this->fixture['stations'][0]->id)
+            ->where('processTemplate.legacy_steps.0.id', $legacy->id)->where('canEditLegacySteps', false));
+        $this->get($native.'?revision='.$other->id.'&version=1')->assertNotFound();
+        $this->get($native.'?revision='.$other->id)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('processTemplate.route_version', null)->where('processTemplate.steps.0.id', $legacy->id));
+        $this->asActor(User::factory()->create()->assignRole('Admin'))
+            ->postJson($native.'/steps', ['name' => '第二套编辑入口'])->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->openOrder('GRAPH-V1');
         $first = WorkOrder::where('order_no', 'GRAPH-V1')->sole();
         $baseline = Execution::plan($first->execution_release_id);
@@ -773,6 +842,10 @@ class RouteDesignTest extends TestCase
         $third = WorkOrder::where('order_no', 'GRAPH-V3')->sole();
         $current = Execution::plan($third->execution_release_id);
         $this->assertSame('heated', $current['graph']['selection']['package']);
+        $this->asActor($engineer)->get($this->nativeUrl())->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('processTemplate.route_version', 3)->has('processTemplate.steps', 5));
+        $this->get($this->nativeUrl().'&version=1')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('processTemplate.route_version', 1)->has('processTemplate.steps', 4));
         $this->assertSame(['assembly', 'heat'], array_column($current['steps'], null, 'id')['join']['depends_on']);
         $this->assertSame([8, 20], array_column($current['bom'], 'step'));
         $this->assertSame($baseline, Execution::plan($first->execution_release_id));
@@ -925,9 +998,9 @@ class RouteDesignTest extends TestCase
         $this->post($this->url.'/publish', ['token' => $this->draft()->edit_token])->assertSessionHasErrors('execution');
     }
 
-    private function graphDesign(): array
+    private function graphDesign(bool $start = true): array
     {
-        $design = $this->design();
+        $design = $this->design($start);
         $actions = app(\App\Services\Execution\StandardActions::class);
         $engineer = $this->fixture['users']['engineer'];
         $check = $actions->add($engineer, [
@@ -963,14 +1036,16 @@ class RouteDesignTest extends TestCase
         return $design;
     }
 
-    private function design(): array
+    private function design(bool $start = true): array
     {
         foreach (['LABEL-01' => 'unit_label_confirm', 'PRESS-01' => 'material_bind'] as $code => $kind) {
             $this->post('/operator/standard-actions', ['code' => $code, 'name' => $code, 'kind' => $kind])->assertRedirect()->assertSessionHasNoErrors();
         }
         $actionIds = DB::table('execution_action_versions as v')->join('process_segments as s', 's.id', '=', 'v.process_segment_id')
             ->pluck('v.id', 's.code');
-        $this->post($this->url.'/draft')->assertRedirect()->assertSessionHasNoErrors();
+        if ($start) {
+            $this->post($this->url.'/draft')->assertRedirect()->assertSessionHasNoErrors();
+        }
 
         return [
             'title' => '台式线束试制', 'source' => 'trial', 'line_id' => $this->fixture['line']->id, 'trial_ref' => 'TRIAL-ALPHA',
@@ -1001,7 +1076,12 @@ class RouteDesignTest extends TestCase
 
     private function inspection(): array
     {
-        return $this->get($this->url)->assertOk()->viewData('page')['props']['inspection'];
+        return $this->get($this->nativeUrl().'&version=0')->assertOk()->viewData('page')['props']['routeDesign']['inspection'];
+    }
+
+    private function nativeUrl(): string
+    {
+        return NativeProcessRouting::url($this->revision->processTemplate, $this->revision->id);
     }
 
     private function openOrder(string $order, ?int $line = null): void

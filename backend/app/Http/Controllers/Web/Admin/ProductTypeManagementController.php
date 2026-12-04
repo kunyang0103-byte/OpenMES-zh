@@ -10,7 +10,10 @@ use App\Models\BatchStepLotConsumption;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Services\CustomFieldService;
+use App\Services\Execution\Execution;
+use App\Services\Execution\NativeProcessRouting;
 use App\Services\Media\ImageSanitizer;
+use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -29,10 +32,12 @@ class ProductTypeManagementController extends Controller
      * (see Pages/admin/product-types/Index.jsx). Only the cross-table counts —
      * which don't map to per-row sync — are passed as a prop, keyed by id.
      */
-    public function index()
+    public function index(Request $request)
     {
-        $counts = ProductType::withCount(['processTemplates', 'workOrders'])
-            ->get(['id'])
+        $products = ProductType::where('tenant_id', $request->user()->tenant_id);
+        $canManage = $request->user()->can('tab:production');
+        $counts = (clone $products)->select('id')->withCount(['processTemplates', 'workOrders'])
+            ->get()
             ->mapWithKeys(fn ($pt) => [$pt->id => [
                 'process_templates' => $pt->process_templates_count,
                 'work_orders' => $pt->work_orders_count,
@@ -40,13 +45,17 @@ class ProductTypeManagementController extends Controller
 
         return Inertia::render('admin/product-types/Index', [
             'counts' => $counts,
+            'canManageProducts' => $canManage,
+            'readOnlyProducts' => $canManage ? null : $products->orderBy('name')->get([
+                'id', 'code', 'name', 'description', 'unit_of_measure', 'is_active', 'category', 'external_code', 'external_system',
+            ]),
             // Option lists for the list page's create/edit drawer. Optional, so the
             // queries only run once someone opens it — most visits never do.
             'customFields' => Inertia::optional(fn () => app(CustomFieldService::class)->clientConfig('product_type')),
             // `image_url` is an accessor over `image_path`, and neither is in the
             // `product_types` collection — so the drawer can't read the current
             // photo off the row the way it reads every other field.
-            'imageUrls' => Inertia::optional(fn () => ProductType::whereNotNull('image_path')
+            'imageUrls' => Inertia::optional(fn () => (clone $products)->whereNotNull('image_path')
                 ->get(['id', 'image_path'])
                 ->mapWithKeys(fn ($pt) => [$pt->id => $pt->imageUrl()])),
         ]);
@@ -93,9 +102,15 @@ class ProductTypeManagementController extends Controller
     /**
      * Display the specified product type
      */
-    public function show(ProductType $productType, CustomFieldService $cf)
+    public function show(Request $request, ProductType $productType, CustomFieldService $cf)
     {
-        $productType->load(['processTemplates.steps', 'processTemplates.bomItems']);
+        NativeProcessRouting::authorizeOwner($request->user(), $productType);
+        $templates = $productType->processTemplates()->where('tenant_id', $productType->tenant_id)
+            ->orderByDesc('version')->with('steps')->withCount('bomItems')->get();
+        $routing = new NativeProcessRouting($productType);
+        $actor = $request->user();
+        $canDesignRoutes = Execution::can($actor, Execution::ENGINEER);
+        $canManageProducts = $actor->can('tab:production');
         $recentWorkOrders = $productType->workOrders()
             ->orderBy('created_at', 'desc')
             ->limit(10)
@@ -111,6 +126,12 @@ class ProductTypeManagementController extends Controller
         $serials = $this->serialsProducedFor($workOrderIds);
 
         return Inertia::render('admin/product-types/Show', [
+            'canManageProducts' => $canManageProducts,
+            'canCreateTemplate' => $canDesignRoutes || $canManageProducts,
+            'canDesignRoutes' => $canDesignRoutes,
+            'canViewEngineeringDocuments' => $actor->can('view engineering documents'),
+            'routing' => $templates->flatMap(fn ($template) => $routing->revisionRows($template, $actor))->values(),
+            'unassignedRevisions' => $canDesignRoutes ? NativeProcessRouting::unassignedRevisions($productType) : [],
             'setup' => [
                 'lines' => $productType->lines()->get(['lines.id', 'lines.name'])->map(fn ($line) => $line->only('id', 'name')),
                 'timezone' => config('app.timezone'),
@@ -124,14 +145,7 @@ class ProductTypeManagementController extends Controller
                 'is_active' => $productType->is_active,
                 'image_url' => $productType->imageUrl(),
                 'custom_fields' => $productType->custom_fields,
-                'process_templates' => $productType->processTemplates->map(fn ($t) => [
-                    'id' => $t->id,
-                    'name' => $t->name,
-                    'version' => $t->version,
-                    'is_active' => $t->is_active,
-                    'steps' => $t->steps->map(fn ($s) => ['id' => $s->id, 'workstation_id' => $s->workstation_id])->values(),
-                    'bom_count' => $t->bomItems->count(),
-                ])->values(),
+                'process_templates' => $templates->map(fn ($template) => $routing->templateRow($template)),
                 'total_work_order_count' => $totalWorkOrderCount,
             ],
             'recentWorkOrders' => $recentWorkOrders->map(fn ($wo) => [
@@ -164,6 +178,7 @@ class ProductTypeManagementController extends Controller
             ->join('material_lots', 'material_lots.id', '=', 'batch_step_lot_consumption.material_lot_id')
             ->join('materials', 'materials.id', '=', 'material_lots.material_id')
             ->where('work_orders.product_type_id', $productType->id)
+            ->where('work_orders.tenant_id', $productType->tenant_id)
             ->whereNull('batch_steps.deleted_at')
             ->whereNull('batches.deleted_at')
             ->whereNull('work_orders.deleted_at')
@@ -282,8 +297,9 @@ class ProductTypeManagementController extends Controller
      * Stream the product photo. Files live on the private disk under a
      * server-generated name and are only ever served through here.
      */
-    public function image(ProductType $productType)
+    public function image(Request $request, ProductType $productType)
     {
+        NativeProcessRouting::authorizeOwner($request->user(), $productType);
         abort_unless($productType->image_path && Storage::exists($productType->image_path), 404);
 
         // mime comes from our own re-encode — a known-safe raster type.

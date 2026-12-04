@@ -15,14 +15,14 @@ class HandleInertiaRequests extends Middleware
 
     public function handle(Request $request, Closure $next)
     {
-        $operatorScreen = $request->is('operator/*');
-        if ($operatorScreen) {
+        $privateScreen = $request->is('operator/*') || $request->routeIs('admin.product-types.process-templates.show');
+        if ($privateScreen) {
             Inertia::encryptHistory();
         }
         $response = parent::handle($request, $next);
         $inertiaPage = $response->headers->has('X-Inertia')
             || str_starts_with($response->headers->get('Content-Type', ''), 'text/html');
-        if (($operatorScreen && $inertiaPage) || $request->is('login', 'login/pin', '2fa/challenge')) {
+        if (($privateScreen && $inertiaPage) || $request->is('login', 'login/pin', '2fa/challenge')) {
             $response->headers->set('Cache-Control', 'private, no-store');
         }
 
