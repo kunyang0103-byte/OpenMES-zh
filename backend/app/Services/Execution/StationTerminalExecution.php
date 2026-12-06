@@ -43,7 +43,10 @@ class StationTerminalExecution
                 ->where('b.tenant_key', $actor->tenant_id ?? 0)->where('p.code', strtoupper($normalized))->exists())
             || MaterialLot::where('tenant_id', $actor->tenant_id)
                 ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $normalized))])->exists()
-            || ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('code', $normalized)->exists();
+            || ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('code', $normalized)->exists()
+            || DB::table('execution_identifiers as i')->join('serial_units as u', 'u.id', '=', 'i.serial_unit_id')
+                ->where('i.tenant_key', $actor->tenant_id ?? 0)->where('u.tenant_id', $actor->tenant_id)
+                ->where('i.identifier', $normalized)->whereNotNull('i.reserved_step_no')->whereNull('u.serial_no')->exists();
     }
 
     public function scan(Workstation $station, User $actor, array $data, string $session): array

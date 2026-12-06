@@ -5,6 +5,7 @@ namespace App\Http\Requests\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\UnitProductionService;
+use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
 class InspectionActionRequest extends FormRequest
@@ -28,7 +29,10 @@ class InspectionActionRequest extends FormRequest
                 'signer_id' => 'sometimes|integer|min:1', 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
                 'badge_code' => 'required_if:quality_method,badge|string|max:100'],
             'inspection_ng_hold' => [],
-            UnitProductionService::BIND_FINAL_SN => ['code' => 'required|string|max:100', 'rescan' => 'sometimes|string|max:100'],
+            UnitProductionService::BIND_FINAL_SN => [
+                'code' => ['required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
+                'rescan' => ['sometimes', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
+            ],
             UnitProductionService::CANCEL_FINAL_SN => [],
             default => null,
         };

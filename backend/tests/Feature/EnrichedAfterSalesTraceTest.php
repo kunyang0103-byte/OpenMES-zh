@@ -19,10 +19,8 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\Str;
@@ -251,33 +249,31 @@ class EnrichedAfterSalesTraceTest extends TestCase
         $rework = DB::table('execution_reworks')->insertGetId([
             'card_id' => $card, 'target_step' => 1, 'test_step' => 2, 'reason' => 'Initial failure', 'status' => 'closed', 'opened_by' => $this->actor->id,
         ]);
-        // The optional bad-part case migration has not landed on this branch.
-        Schema::create('execution_bad_part_cases', function (Blueprint $table) {
-            $table->id();
-            $table->unsignedBigInteger('rework_id');
-            $table->unsignedBigInteger('serial_unit_id');
-            $table->unsignedBigInteger('tenant_id');
-            $table->unsignedBigInteger('card_id');
-            $table->text('defect_reason');
-            $table->softDeletes();
-        });
-        $case = ['rework_id' => $rework, 'serial_unit_id' => $unit->id, 'tenant_id' => $unit->tenant_id, 'card_id' => $card, 'deleted_at' => null];
-        $first = DB::table('execution_bad_part_cases')->insertGetId([...$case, 'defect_reason' => 'Bent pin']);
-        $second = DB::table('execution_bad_part_cases')->insertGetId([...$case, 'defect_reason' => 'Split housing']);
+        $case = ['rework_id' => $rework, 'serial_unit_id' => $unit->id, 'tenant_id' => $unit->tenant_id, 'card_id' => $card,
+            'work_order_id' => $this->order->id, 'reported_by' => $this->actor->id, 'reported_at' => now()];
+        $first = DB::table('execution_bad_part_cases')->insertGetId([
+            ...$case, 'case_no' => 'BP-TRACE-1', 'status' => 'closed', 'defect_reason' => 'Bent pin', 'closed_at' => now(),
+        ]);
+        $second = DB::table('execution_bad_part_cases')->insertGetId([
+            ...$case, 'case_no' => 'BP-TRACE-2', 'status' => 'quarantined', 'defect_reason' => 'Split housing',
+        ]);
         foreach ([
             ['tenant_id' => Tenant::factory()->create()->id],
             ['serial_unit_id' => $other->id],
             ['card_id' => $otherCard],
             ['deleted_at' => now()],
-        ] as $mismatch) {
-            DB::table('execution_bad_part_cases')->insert([...$case, ...$mismatch, 'defect_reason' => 'Hidden']);
+        ] as $index => $mismatch) {
+            DB::table('execution_bad_part_cases')->insert([...$case, ...$mismatch, 'case_no' => 'BP-HIDDEN-'.$index, 'defect_reason' => 'Hidden']);
         }
 
         $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
             ->has('trace.reworks.0.bad_part_cases', 2)
+            ->where('trace.reworks.0.bad_part_case.case_no', 'BP-TRACE-1')
             ->where('trace.reworks.0.bad_part_cases.0.id', $first)
+            ->where('trace.reworks.0.bad_part_cases.0.status', 'closed')
             ->where('trace.reworks.0.bad_part_cases.0.defect_reason', 'Bent pin')
             ->where('trace.reworks.0.bad_part_cases.1.id', $second)
+            ->where('trace.reworks.0.bad_part_cases.1.status', 'quarantined')
             ->where('trace.reworks.0.bad_part_cases.1.defect_reason', 'Split housing'));
     }
 
@@ -333,7 +329,7 @@ class EnrichedAfterSalesTraceTest extends TestCase
         }
     }
 
-    public function test_inspection_photos_are_guarded_with_and_without_the_optional_inspection_schema(): void
+    public function test_migrated_inspection_rows_are_traced_and_photos_are_guarded(): void
     {
         $this->actingAs($this->actor);
         $unit = SerialUnit::factory()->create([
@@ -341,14 +337,6 @@ class EnrichedAfterSalesTraceTest extends TestCase
         ]);
         $card = $this->card($unit);
         $url = '/api/mes/v1/after-sales/inspection-evidence/';
-        if (! Schema::hasTable('execution_inspection_evidences')) {
-            $this->getJson($url.'1?serial='.$unit->serial_no)->assertNotFound();
-            $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()
-                ->assertInertia(fn (Assert $page) => $page->has('trace.process_inspections.inspection_evidences', 0));
-
-            return;
-        }
-
         Storage::fake('local');
         $bytes = 'inspection photo';
         $location = ['tenant_id' => $unit->tenant_id, 'serial_unit_id' => $unit->id, 'card_id' => $card, 'step_no' => 1, 'cycle' => 1, 'action_id' => 'appearance'];
@@ -368,8 +356,10 @@ class EnrichedAfterSalesTraceTest extends TestCase
         $download = $url.$id.'?serial='.$unit->serial_no;
         $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
             ->where('trace.process_inspections.inspection_results.0.verdict', 'ok')
+            ->where('trace.process_inspections.inspection_results.0.text_value', 'Clean')
             ->where('trace.process_inspections.inspection_evidences.0.download_url', $download)
             ->missing('trace.process_inspections.inspection_evidences.0.path')
+            ->where('trace.process_inspections.inspection_signatures.0.role_type', 'self')
             ->where('trace.process_inspections.inspection_signatures.0.signer_name', $this->actor->name));
         $another = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
         $this->get($url.$id.'?serial='.$another->serial_no)->assertNotFound();

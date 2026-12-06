@@ -97,14 +97,24 @@ class MidRouteFinalSnTest extends TestCase
                     ->assertJsonPath('job.finish_requested', false);
             }
             $focus = ['unit' => $unit->id, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
-            $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'bind_final_sn', 'code' => 'DISCARDED-LABEL',
+            $discarded = str_pad('DISCARDED-LABEL-', 128, 'A');
+            $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'bind_final_sn', 'code' => $discarded,
                 'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'rescan_final_sn');
+            $this->assertDatabaseHas('execution_identifiers', ['identifier' => $discarded, 'reserved_step_no' => 2]);
             $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'cancel_bind_final_sn',
                 'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'final_sn_cancelled');
-            $this->assertDatabaseMissing('execution_identifiers', ['identifier' => 'DISCARDED-LABEL']);
+            $this->assertDatabaseMissing('execution_identifiers', ['identifier' => $discarded]);
             $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'bind_final_sn', 'code' => 'FINAL-ONE',
                 'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'rescan_final_sn');
             $this->assertNull($unit->fresh()->serial_no);
+            $this->travel(61)->seconds();
+            for ($attempt = 0; $attempt < 20; $attempt++) {
+                $this->postJson('/station-terminal/badge', ['code' => 'INVALID-'.$attempt, 'revision' => 1, 'intent' => 'auto'])->assertOk();
+            }
+            $this->postJson('/station-terminal/badge', ['code' => 'INVALID-20', 'revision' => 1, 'intent' => 'auto'])->assertTooManyRequests();
+            $this->postJson('/station-terminal/badge', ['code' => 'FINAL-ONE', 'revision' => 0, 'intent' => 'auto'])->assertConflict();
+            $this->postJson('/station-terminal/badge', ['code' => 'FINAL-ONE', 'revision' => 1, 'intent' => 'auto'])
+                ->assertOk()->assertJsonPath('status', 'not_badge')->assertJsonPath('worker.session_id', $session);
             $this->postJson('/station-terminal/scan', [...$focus, 'code' => 'FINAL-WRONG', 'operation' => (string) Str::uuid()], $headers)->assertUnprocessable();
             $this->postJson('/station-terminal/scan', [...$focus, 'code' => 'FINAL-ONE', 'operation' => (string) Str::uuid()], $headers)->assertOk()
                 ->assertJsonPath('job.next.kind', 'finish');
