@@ -69,10 +69,12 @@ class BomImportRequest extends EngineeringRequest
         $columns = [];
         $rowRules = [
             ...BomItemRequest::AMOUNTS,
-            'material_code' => 'required|string|max:50',
+            'material_code' => 'nullable|required_without:component_product_code|prohibits:component_product_code|string|max:50',
+            'component_product_code' => 'nullable|required_without:material_code|string|max:50',
             'product_type_code' => 'nullable|string|max:50',
             'process_template_version' => 'nullable|integer|between:1,2147483647',
             'template_step_id' => 'nullable|integer|min:1',
+            'step_number' => 'nullable|integer|between:1,2147483647',
             'per' => ['nullable', Rule::in(BomItem::PER)],
             'consumed_at' => 'nullable|in:start,during,end',
         ];
@@ -89,8 +91,9 @@ class BomImportRequest extends EngineeringRequest
             }
             $columns[$header] = $column;
         }
-        if (array_diff(['material_code', 'quantity_per_unit'], $columns) !== []) {
-            throw ValidationException::withMessages(['file' => 'Include material_code and quantity_per_unit columns.']);
+        if (! in_array('quantity_per_unit', $columns, true)
+            || array_intersect(['material_code', 'component_product_code'], $columns) === []) {
+            throw ValidationException::withMessages(['file' => 'Include quantity_per_unit and at least one component code column.']);
         }
 
         return array_map(function (array $row) use ($columns, $rowRules) {

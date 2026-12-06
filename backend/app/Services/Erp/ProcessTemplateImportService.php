@@ -231,6 +231,12 @@ class ProcessTemplateImportService
             return $this->created(['code' => $product->code, 'version' => $template->version]);
         }
 
+        // Replacing steps can detach BOM rows, so synchronize with BOM imports.
+        $draft = $product->processTemplates()->lockForUpdate()->findOrFail($draft->id);
+        if ($draft->is_active || WorkOrder::where('process_snapshot->template_id', $draft->id)->exists()) {
+            return $this->error('process_template_version', __('The selected draft template is no longer editable.'));
+        }
+
         $before = $this->stepState($draft);
 
         if ($this->sameSteps($draft, $steps) && $draft->name === $name) {

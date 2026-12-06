@@ -30,12 +30,13 @@ class StandardActions
         'finish_step' => ['label' => '扫码完工', 'trace' => true, 'parameters' => []],
     ];
 
-    public function versions(User $actor): Collection
+    public function versions(User $actor, bool $selectable = false): Collection
     {
         return DB::table('execution_action_versions as v')
             ->join('process_segments as s', 's.id', '=', 'v.process_segment_id')
             ->where('s.tenant_id', $actor->tenant_id)
-            ->orderBy('s.code')->orderByDesc('v.version')
+            ->when($selectable, fn ($query) => $query->whereNull('s.deleted_at')->where('s.is_active', true))
+            ->orderBy('s.code')->orderByDesc('v.version')->orderBy('v.id')
             ->get(['v.id', 'v.process_segment_id', 'v.version', 'v.definition', 's.code'])
             ->map(fn ($row) => [
                 'id' => (int) $row->id, 'segment_id' => (int) $row->process_segment_id,

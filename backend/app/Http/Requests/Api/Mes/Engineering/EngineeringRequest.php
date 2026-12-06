@@ -38,7 +38,7 @@ abstract class EngineeringRequest extends FormRequest
 
     protected function uniqueCode(string $table, ?int $id = null): Unique
     {
-        return Rule::unique($table, 'code')->withoutTrashed()->ignore($id);
+        return Rule::unique($table, 'code')->where('tenant_id', $this->user()->tenant_id)->withoutTrashed()->ignore($id);
     }
 
     protected function activeTenantReference(string $table): Exists

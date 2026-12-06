@@ -28,7 +28,7 @@ class StandardActionController extends Controller
 
     public function index(ListRequest $request): JsonResponse
     {
-        $versions = $this->actions->versions($request->user())
+        $versions = $this->actions->versions($request->user(), selectable: true)
             ->when($request->filled('segment_id'), fn ($rows) => $rows->where('segment_id', (int) $request->validated('segment_id')))
             ->when($request->filled('kind'), fn ($rows) => $rows->where('kind', $request->validated('kind')))
             ->when($request->filled('q'), function ($rows) use ($request) {
@@ -41,14 +41,14 @@ class StandardActionController extends Controller
         $perPage = $request->integer('per_page', 25);
         $paginator = new LengthAwarePaginator($versions->forPage($page, $perPage)->values(), $versions->count(), $perPage, $page);
 
-        return Api::ok([
-            'actions' => $paginator->items(),
-            'executors' => StandardActions::EXECUTORS,
-        ], extra: ['meta' => Api::pagination($paginator)]);
+        return Api::ok($paginator->items(), extra: [
+            'meta' => Api::pagination($paginator) + ['executors' => StandardActions::EXECUTORS],
+        ]);
     }
 
     public function store(ActionRequest $request, ?ProcessSegment $segment = null): JsonResponse
     {
+        abort_if($segment && ! $segment->is_active, 404);
         $actor = $request->user();
         $id = $this->actions->add($actor, $request->validated(), $segment?->id);
 
@@ -77,7 +77,7 @@ class StandardActionController extends Controller
             StationCrafts::definition($actor, $step['craft_id']);
         }
         $actions = $step['actions'] ?? [];
-        $available = $this->actions->versions($actor)->keyBy('id');
+        $available = $this->actions->versions($actor, selectable: true)->keyBy('id');
         if ($actions === [] || collect($actions)->contains(fn ($action) => ! $available->has($action['action_version_id'] ?? 0))) {
             throw ValidationException::withMessages(['step.actions' => 'Select a valid standard action version for each action.']);
         }

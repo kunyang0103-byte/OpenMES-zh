@@ -10,6 +10,7 @@ use App\Http\Middleware\EnsurePasswordChanged;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\RejectMalformedModelKeys;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint;
+use App\Http\Requests\Api\Mes\Engineering\RouteRequest;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Session\Middleware\AuthenticateSession;
@@ -33,25 +34,26 @@ Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
                 Route::post('products', 'store');
                 Route::match(['put', 'patch'], 'products/{product}', 'update');
                 Route::post('products/{product}/toggle-active', 'toggle');
+                Route::post('products/{product}/templates', 'templateStore');
+                Route::match(['put', 'patch'], 'templates/{template}', 'templateUpdate');
+                Route::post('templates/{template}/toggle-active', 'templateToggle');
+            });
+            Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
                 Route::post('products/{product}/revisions', 'revisionStore');
                 Route::match(['put', 'patch'], 'revisions/{revision}', 'revisionUpdate');
                 Route::post('revisions/{revision}/associate-template', 'associate')->name('revisions.associate');
                 Route::post('revisions/{revision}/release', 'release');
                 Route::post('revisions/{revision}/obsolete', 'obsolete');
-                Route::post('products/{product}/templates', 'templateStore');
-                Route::match(['put', 'patch'], 'templates/{template}', 'templateUpdate');
-                Route::post('templates/{template}/toggle-active', 'templateToggle');
             });
             Route::delete('products/{product}', 'destroy')->middleware(EngineeringEndpoint::class.':production');
         });
 
         Route::controller(BomController::class)->group(function () {
-            Route::middleware(EngineeringEndpoint::class.':read')->group(function () {
-                Route::get('materials', 'materials');
-                Route::get('templates/{template}/bom', 'index');
-            });
-            Route::middleware(EngineeringEndpoint::class.':configure')->group(function () {
-                Route::post('materials', 'materialStore');
+            Route::get('materials', 'materials')->middleware(EngineeringEndpoint::class.':material-read');
+            Route::post('materials', 'materialStore')->middleware(EngineeringEndpoint::class.':materials');
+            Route::get('templates/{template}/bom', 'index')->middleware(EngineeringEndpoint::class.':read');
+            Route::get('templates/{template}/bom/snapshots', 'snapshots')->middleware(EngineeringEndpoint::class.':route');
+            Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
                 Route::post('templates/{template}/bom', 'store');
                 Route::match(['put', 'patch'], 'templates/{template}/bom/{item}', 'update');
                 Route::delete('templates/{template}/bom/{item}', 'destroy');
@@ -114,13 +116,13 @@ Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
                     Route::get($path.'/options', 'options');
                     Route::get($path.'/inspection', 'inspection');
                     Route::post($path.'/simulate', 'simulate');
-                    Route::post($path.'/validate', 'simulate');
+                    Route::post($path.'/validate', 'validateDesign');
                 });
                 Route::middleware(EngineeringEndpoint::class)->group(function () use ($path) {
                     Route::post($path.'/draft', 'start');
                     Route::put($path.'/draft', 'save');
                     Route::delete($path.'/draft', 'discard');
-                    Route::get($path.'/draft/receipts/{requestId}', 'receipt')->where('requestId', '[^/]{1,64}');
+                    Route::get($path.'/draft/receipts/{requestId}', 'receipt')->where('requestId', RouteRequest::REQUEST_ID);
                     Route::post($path.'/publish', 'publish');
                 });
                 Route::post($path.'/approve', 'approve')->middleware(EngineeringEndpoint::class.':quality');

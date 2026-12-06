@@ -24,11 +24,12 @@ use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class RouteVersionController extends Controller
 {
-    public function __construct(private RouteDesignService $designs, private RouteCompiler $compiler, private StandardActions $actions) {}
+    public function __construct(private RouteDesignService $designs, private StandardActions $actions) {}
 
     public function index(ListRequest $request): JsonResponse
     {
@@ -80,16 +81,29 @@ class RouteVersionController extends Controller
         abort_if($selected !== null && $row === null, 404);
         $frozen = $row && $row->version > 0 ? RouteDesignService::frozen($row) : null;
 
-        return Api::ok([
-            'revision' => $revision->only('id', 'revision_code', 'product_type_id', 'process_template_id', 'lifecycle_status'),
+        $view = [
+            'revision' => $revision->only('id', 'revision_code', 'product_type_id', 'process_template_id', 'lifecycle_status', 'description', 'change_reason', 'external_ref') + [
+                'effective_from' => $revision->effective_from?->toDateString(),
+                'effective_to' => $revision->effective_to?->toDateString(),
+            ],
+            'draft' => $draft ? $this->draft($draft) : null,
+            'published' => $frozen === null ? null : $this->frozen($frozen),
+            'selected_version' => (int) ($row->version ?? 0),
+            'versions' => $versions->filter(fn ($version) => $version->version > 0)->map($this->version(...))->values(),
+        ];
+        if (! $this->workspaceRoute($request)) {
+            if ($frozen === null && $published !== null) {
+                $view['published'] = $this->frozen(RouteDesignService::frozen($published));
+            }
+
+            return Api::ok($view);
+        }
+
+        return Api::ok($view + [
             'product' => $revision->productType->only('id', 'code', 'name'),
             'template' => $template?->only('id', 'name', 'version', 'is_active'),
             'design' => $row ? RouteDesignService::definition($row) : null,
-            'draft_token' => $row && $row->version === 0 ? $row->edit_token : null,
-            'draft' => $draft ? $this->draft($draft) : null,
-            'published' => $frozen,
-            'selected_version' => (int) ($row->version ?? 0),
-            'versions' => $versions->filter(fn ($version) => $version->version > 0)->map($this->version(...))->values(),
+            'draft_token' => $row && (int) $row->version === 0 ? $row->edit_token : null,
             'inspection' => match (true) {
                 $row === null => null,
                 $frozen === null => $this->inspect($revision, $row, $actor),
@@ -103,7 +117,9 @@ class RouteVersionController extends Controller
     {
         $this->template($revision, $request->user());
 
-        return Api::ok($this->referenceData($request->user(), $revision));
+        return Api::ok(array_intersect_key($this->referenceData($request->user(), $revision), array_flip([
+            'lines', 'stations', 'capabilities', 'crafts', 'materials', 'erp_ref', 'erp_rows', 'actions', 'operation_templates',
+        ])));
     }
 
     public function start(RouteRequest $request, ProductRevision $revision): JsonResponse
@@ -124,30 +140,44 @@ class RouteVersionController extends Controller
             }
             $draft = $this->currentDraft($revision);
             if ($draft) {
-                return $this->conflict($draft);
+                return Api::error(409, 'STATE_CONFLICT', 'This revision already has a route draft.', [
+                    'details' => ['current_token' => $draft->edit_token],
+                ]);
             }
             $this->designs->start($revision, $actor, $request->validated('version'));
             $draft = $this->currentDraft($revision);
 
-            return Api::ok($this->draft($draft) + ['inspection' => $this->inspect($revision, $draft, $actor)], 201);
+            $data = $this->draft($draft);
+            if ($this->workspaceRoute($request)) {
+                $data['inspection'] = $this->inspect($revision, $draft, $actor);
+            }
+
+            return Api::ok($data, 201);
         });
     }
 
     public function save(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
         return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor) use ($request) {
+            $requestId = $request->validated('request_id') ?? (string) Str::ulid();
+            $identity = $this->receiptIdentity($revision, $actor, $requestId);
+            if (DB::table('mes_route_save_receipts')->where($identity)->exists()) {
+                return Api::error(409, 'IDEMPOTENCY_MISMATCH', 'This request ID already has a save receipt.');
+            }
             $token = $this->designs->save($revision, $request->validated('design'), $draft->edit_token, $actor);
             $saved = $this->currentDraft($revision);
-            $receipt = ['request_id' => $request->validated('request_id'), 'previous_token' => $draft->edit_token, 'token' => $token];
-            if ($receipt['request_id'] !== null) {
-                Api::receipts()->put($this->receiptKey($revision, $actor, $receipt['request_id']), $receipt, now()->addDay());
+            $receipt = ['request_id' => $requestId, 'previous_token' => $draft->edit_token, 'token' => $token];
+            DB::table('mes_route_save_receipts')->insert([...$identity, ...$receipt, 'created_at' => now()]);
+
+            $data = [
+                'draft' => $this->draft($saved),
+                'save' => $receipt,
+            ];
+            if ($this->workspaceRoute($request)) {
+                $data['inspection'] = $this->inspect($revision, $saved, $actor);
             }
 
-            return Api::ok([
-                'draft' => $this->draft($saved),
-                'save_receipt' => $receipt,
-                'inspection' => $this->inspect($revision, $saved, $actor),
-            ]);
+            return Api::ok($data);
         });
     }
 
@@ -155,8 +185,8 @@ class RouteVersionController extends Controller
     {
         $actor = $request->user();
         $this->template($revision, $actor);
-        $receipt = Api::receipts()->get($this->receiptKey($revision, $actor, $requestId));
-        abort_if($receipt === null, 404);
+        $receipt = DB::table('mes_route_save_receipts')->where($this->receiptIdentity($revision, $actor, $requestId))
+            ->firstOrFail(['request_id', 'previous_token', 'token']);
 
         return Api::ok($receipt);
     }
@@ -196,7 +226,7 @@ class RouteVersionController extends Controller
 
             return Api::ok($this->version($published) + [
                 'revision_id' => $revision->id, 'fingerprint' => $published->quality_fingerprint,
-                'frozen' => RouteDesignService::frozen($published),
+                'frozen' => $this->frozen(RouteDesignService::frozen($published)),
             ], 201);
         });
     }
@@ -213,41 +243,46 @@ class RouteVersionController extends Controller
         return Api::ok($this->inspect($revision, $draft, $actor));
     }
 
+    public function validateDesign(RouteRequest $request, ProductRevision $revision): JsonResponse
+    {
+        return Api::ok($this->inspectDesign($revision, $request->validated('design'), $request->user()));
+    }
+
     public function simulate(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
-        $actor = $request->user();
-        $this->template($revision, $actor);
+        $emptyProjection = ['applicable_steps' => [], 'execution_order' => [], 'parallel_branches' => []];
         $design = $request->validated('design');
         $options = $request->validated('options', []);
-        try {
-            if ($options !== []) {
-                $graphOptions = $design['graph']['options'] ?? [];
-                $unknown = array_diff(array_keys($options), array_column($graphOptions, 'id'));
-                if ($unknown !== []) {
-                    throw ValidationException::withMessages(['options' => 'Choose values for options defined in the route graph.']);
-                }
-                $design['graph']['options'] = array_map(fn ($option) => array_key_exists($option['id'], $options)
-                    ? [...$option, 'selected' => $options[$option['id']]] : $option, $graphOptions);
+        if ($options !== []) {
+            $graphOptions = $design['graph']['options'] ?? [];
+            if (array_diff(array_keys($options), array_column($graphOptions, 'id')) !== []) {
+                return Api::ok(['valid' => false, 'errors' => ['options' => ['Choose options defined in the route graph.']]] + $emptyProjection);
             }
-            $frozen = $this->compiler->compile($revision, $design, $actor);
-            $projected = RouteGraph::applicable($frozen);
-        } catch (ValidationException $exception) {
-            return Api::ok([
-                'valid' => false, 'errors' => collect($exception->errors())->flatten()->values(),
-                'applicable_steps' => [], 'execution_order' => [], 'parallel_branches' => [],
-            ]);
+            $design['graph']['options'] = array_map(fn ($option) => array_key_exists($option['id'], $options)
+                ? [...$option, 'selected' => $options[$option['id']]] : $option, $graphOptions);
         }
+        $inspection = $this->inspectDesign($revision, $design, $request->user());
+        if (! $inspection['valid']) {
+            return Api::ok($inspection + $emptyProjection);
+        }
+        $projected = RouteGraph::applicable($inspection['frozen']);
         $steps = $projected['steps'];
 
-        return Api::ok([
-            'valid' => true, 'errors' => [],
+        return Api::ok($inspection + [
             'applicable_steps' => $steps, 'execution_order' => array_column($steps, 'id'),
             'parallel_branches' => isset($projected['graph']) ? $this->parallelBranches($steps) : [],
             'graph' => $projected['graph'] ?? null,
-            'requires_quality' => RouteCompiler::hasQualityControls($frozen),
-            'fingerprint' => RouteCompiler::qualityFingerprint($frozen),
-            'frozen' => $frozen,
         ]);
+    }
+
+    private function inspectDesign(ProductRevision $revision, array $design, User $actor): array
+    {
+        $this->template($revision, $actor);
+
+        return $this->inspect($revision, (object) [
+            'id' => null, 'definition' => Execution::json($design), 'edited_by' => $actor->id,
+            'quality_by' => null, 'quality_fingerprint' => null,
+        ], $actor);
     }
 
     private function parallelBranches(array $steps): array
@@ -268,15 +303,17 @@ class RouteVersionController extends Controller
     private function referenceData(User $actor, ProductRevision $revision): array
     {
         [$reference, $erpRows] = RouteCompiler::erpRows($revision);
-        $lines = Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
+        $lines = Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')
+            ->get(['id', 'code', 'name', 'description', 'is_active', 'planning_efficiency_pct']);
         $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
         $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get();
         $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->with('executionCapabilities')
-            ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'execution_capacity') + [
+            ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'is_active', 'execution_capacity') + [
                 'workstation_type_id' => $capabilities->find($station->workstation_type_id)?->id,
                 'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])->modelKeys(),
             ]);
-        $actions = $this->actions->versions($actor);
+        $actions = $this->actions->versions($actor, selectable: true);
+        $erpRows = array_map($this->frozenBom(...), $erpRows);
 
         return [
             'materials' => $materials, 'lines' => $lines, 'capabilities' => $capabilities->map(LineWorkstationController::capability(...)),
@@ -330,9 +367,14 @@ class RouteVersionController extends Controller
 
     private function conflict(?object $draft): JsonResponse
     {
-        return Api::error(409, 'DRAFT_CONFLICT', 'The route draft has changed. Refresh the draft before retrying.', [
-            'data' => ['current_token' => $draft?->edit_token],
-        ]);
+        $details = $draft ? ['details' => ['current_token' => $draft->edit_token]] : [];
+
+        return Api::error(409, 'STALE_DRAFT', 'The route draft has changed. Refresh the draft before retrying.', $details);
+    }
+
+    private function workspaceRoute(Request $request): bool
+    {
+        return $request->is('api/mes/v1/engineering/routes/*');
     }
 
     private function draft(object $draft): array
@@ -340,9 +382,9 @@ class RouteVersionController extends Controller
         return ['token' => $draft->edit_token, 'design' => RouteDesignService::definition($draft)];
     }
 
-    private function receiptKey(ProductRevision $revision, User $actor, string $requestId): string
+    private function receiptIdentity(ProductRevision $revision, User $actor, string $requestId): array
     {
-        return 'mes-engineering-route-save:'.hash('sha256', Execution::json([$actor->tenant_id, $actor->id, $revision->id, $requestId]));
+        return ['tenant_key' => $actor->tenant_id ?? 0, 'product_revision_id' => $revision->id, 'user_id' => $actor->id, 'request_id' => $requestId];
     }
 
     private function version(object $row): array
@@ -355,16 +397,16 @@ class RouteVersionController extends Controller
 
     private function inspect(ProductRevision $revision, object $draft, User $actor): array
     {
-        $inspection = $this->designs->inspection($revision, $draft, $actor);
+        $inspection = $this->designs->inspection($revision, $draft, $actor, structuredErrors: true);
+        if (isset($inspection['errors'])) {
+            return ['valid' => false, 'errors' => $inspection['errors']];
+        }
         if (! $revision->isReleased() || ! $revision->productType->is_active || ! $this->template($revision, $actor)?->is_active) {
             $inspection['may_publish'] = false;
             $inspection['may_approve'] = false;
         }
 
-        return ['valid' => ! isset($inspection['errors']), ...$inspection] + [
-            'errors' => [], 'requires_quality' => null, 'fingerprint' => null, 'reviewed' => false,
-            'from_previous' => false, 'may_publish' => false, 'may_approve' => false, 'frozen' => null,
-        ];
+        return ['valid' => true, ...$inspection, 'frozen' => $this->frozen($inspection['frozen'])];
     }
 
     private function requireActiveSetup(ProductRevision $revision, User $actor): void
@@ -377,9 +419,36 @@ class RouteVersionController extends Controller
     private function publishedInspection(object $row, array $frozen): array
     {
         return [
-            'valid' => true, 'errors' => [], 'requires_quality' => RouteCompiler::hasQualityControls($frozen),
+            'valid' => true, 'requires_quality' => $row->quality_by !== null || RouteCompiler::hasQualityControls($frozen),
             'fingerprint' => $row->quality_fingerprint, 'reviewed' => $row->quality_by !== null,
-            'from_previous' => false, 'may_publish' => false, 'may_approve' => false, 'frozen' => $frozen,
+            'from_previous' => false, 'may_publish' => false, 'may_approve' => false, 'frozen' => $this->frozen($frozen),
+        ];
+    }
+
+    private function frozen(array $route): array
+    {
+        return [
+            ...$route,
+            'steps' => array_map(fn (array $step) => [
+                ...$step,
+                'station_id' => $step['station'] ?? null,
+                'craft_id' => $step['craft_id'] ?? null,
+                'responsible' => $step['traveler']['responsible'] ?? '',
+                'class' => $step['traveler']['class'] ?? 'general',
+                'test_report' => $step['test_report'] ?? null,
+                'quality_disposition' => $step['quality_disposition'] ?? null,
+            ], $route['steps']),
+            'bom' => array_map($this->frozenBom(...), $route['bom']),
+            'direct_bom' => array_map($this->frozenBom(...), $route['direct_bom'] ?? $route['bom']),
+            'graph' => $route['graph'] ?? null,
+        ];
+    }
+
+    private function frozenBom(array $row): array
+    {
+        return [
+            ...$row, 'revision' => $row['revision'] ?? null,
+            'qty' => rtrim(rtrim(number_format((float) $row['qty'], 3, '.', ''), '0'), '.'),
         ];
     }
 }

@@ -6,6 +6,7 @@ use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class BomService
@@ -24,6 +25,15 @@ class BomService
     }
 
     public function addItem(ProcessTemplate $template, array $data): BomItem
+    {
+        return DB::transaction(function () use ($template, $data) {
+            $locked = ProcessTemplate::whereKey($template->id)->lockForUpdate()->firstOrFail();
+
+            return $this->createItem($locked, $data);
+        });
+    }
+
+    private function createItem(ProcessTemplate $template, array $data): BomItem
     {
         $data['process_template_id'] = $template->id;
 
@@ -47,6 +57,16 @@ class BomService
 
     public function updateItem(BomItem $item, array $data): BomItem
     {
+        return DB::transaction(function () use ($item, $data) {
+            $template = ProcessTemplate::whereKey($item->process_template_id)->lockForUpdate()->firstOrFail();
+            $locked = $template->bomItems()->lockForUpdate()->findOrFail($item->id);
+
+            return $this->applyItemChanges($locked, $data);
+        });
+    }
+
+    private function applyItemChanges(BomItem $item, array $data): BomItem
+    {
         // Swapping the material can introduce a loop just as adding one can.
         if (array_key_exists('material_id', $data) && (int) $data['material_id'] !== (int) $item->material_id) {
             $this->guardAgainstCycle($item->processTemplate, $data['material_id']);
@@ -64,7 +84,10 @@ class BomService
 
     public function removeItem(BomItem $item): void
     {
-        $item->delete();
+        DB::transaction(function () use ($item) {
+            $template = ProcessTemplate::whereKey($item->process_template_id)->lockForUpdate()->firstOrFail();
+            $template->bomItems()->lockForUpdate()->findOrFail($item->id)->delete();
+        });
     }
 
     /**

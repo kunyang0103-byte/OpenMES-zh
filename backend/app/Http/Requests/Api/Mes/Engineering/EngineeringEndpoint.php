@@ -12,10 +12,10 @@ use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\TabRegistry;
 use Closure;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
-use Illuminate\Cache\Repository;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\RecordNotFoundException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -25,8 +25,6 @@ use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Session\TokenMismatchException;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Throwable;
@@ -50,8 +48,13 @@ class EngineeringEndpoint
                 $engineer = Execution::can($actor, Execution::ENGINEER);
                 $quality = Execution::can($actor, Execution::QUALITY);
                 $production = $actor->can('administerProduction', Line::class);
+                $materials = $actor->can(TabRegistry::permission('materials'));
+                $productEngineering = $actor->can(TabRegistry::permission('product_engineering'));
                 $allowed = match ($grant) {
                     'read' => $engineer || $quality || $production,
+                    'material-read' => $engineer || $quality || $materials,
+                    'materials' => $engineer || $materials,
+                    'product-engineering' => $engineer || $productEngineering,
                     'route' => $engineer || $quality,
                     'quality' => $quality,
                     'production' => $production,
@@ -62,6 +65,9 @@ class EngineeringEndpoint
                 if (! $allowed) {
                     $required = match ($grant) {
                         'read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production'],
+                        'material-read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:materials'],
+                        'materials' => [Execution::ENGINEER, 'tab:materials'],
+                        'product-engineering' => [Execution::ENGINEER, 'tab:product_engineering'],
                         'route' => [Execution::ENGINEER, Execution::QUALITY],
                         'quality' => [Execution::QUALITY],
                         'production' => ['tab:production'],
@@ -164,13 +170,6 @@ class EngineeringEndpoint
             'page' => $page->currentPage(), 'per_page' => $page->perPage(),
             'total' => $page->total(), 'last_page' => $page->lastPage(),
         ];
-    }
-
-    public static function receipts(): Repository
-    {
-        return Cache::build([
-            'driver' => 'database', 'connection' => DB::getDefaultConnection(), 'table' => 'cache',
-        ]);
     }
 
     public static function error(int $status, string $code, string $message, array $extra = []): JsonResponse

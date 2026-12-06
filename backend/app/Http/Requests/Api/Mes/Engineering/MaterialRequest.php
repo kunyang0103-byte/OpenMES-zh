@@ -9,7 +9,7 @@ class MaterialRequest extends EngineeringRequest
     public function rules(): array
     {
         return [
-            'code' => ['required', 'string', 'max:50', $this->uniqueCode('materials')->where('tenant_id', $this->user()->tenant_id)],
+            'code' => ['required', 'string', 'max:50', $this->uniqueCode('materials')],
             'name' => 'required|string|max:255',
             'description' => 'nullable|string',
             'unit_of_measure' => 'nullable|string|max:20',

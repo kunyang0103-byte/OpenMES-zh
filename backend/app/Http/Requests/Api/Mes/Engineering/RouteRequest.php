@@ -8,6 +8,8 @@ use Illuminate\Validation\Validator;
 
 class RouteRequest extends EngineeringRequest
 {
+    public const REQUEST_ID = '[A-Za-z0-9][A-Za-z0-9._-]{0,63}';
+
     private const TOKEN = ['required', 'string', 'regex:/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i'];
 
     public function rules(): array
@@ -15,8 +17,9 @@ class RouteRequest extends EngineeringRequest
         return match ($this->route()->getActionMethod()) {
             'show' => ['version' => 'sometimes|integer|between:0,2147483647'],
             'start' => ['version' => 'nullable|integer|between:1,2147483647'],
-            'save' => ['token' => self::TOKEN, 'request_id' => 'nullable|string|max:64', 'design' => 'required|array'],
+            'save' => ['token' => self::TOKEN, 'request_id' => ['sometimes', 'required', 'string', 'regex:/^'.self::REQUEST_ID.'$/D'], 'design' => 'required|array'],
             'approve' => ['token' => self::TOKEN, 'fingerprint' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/']],
+            'validateDesign' => ['design' => 'required|array'],
             'simulate' => ['design' => 'required|array', 'options' => 'sometimes|array|max:12', 'options.*' => ['required', 'string', 'regex:/^[a-z][a-z0-9_]{0,39}$/']],
             default => ['token' => self::TOKEN],
         };
