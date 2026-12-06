@@ -117,6 +117,10 @@ class MesStandaloneModeTest extends TestCase
         ]));
         [$order, $lot] = ProcessInspectionFixture::order($fixture, 'STANDALONE-INSPECTION', 2);
         $this->signInAs($engineer)->getJson(self::API."/engineering/routes/{$revision->id}")->assertOk();
+        $this->getJson(self::API.'/planning/options')->assertOk()
+            ->assertJsonCount(1, 'data.lines')->assertJsonPath('data.lines.0.id', $fixture['line']->id)
+            ->assertJsonPath('data.revisions', []);
+        $this->postJson(self::API.'/planning/orders')->assertForbidden();
         $this->signInAs($fixture['users']['operator']);
 
         $vouchers = self::API.'/warehouse/vouchers';

@@ -27,6 +27,9 @@ class PlanningController extends Controller
     {
         $actor = $request->user();
         $lines = $this->planning->availableLines($actor)->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
+        if (! WorkOrderPlanService::canPlan($actor)) {
+            return Json::success(['lines' => $lines, 'revisions' => []]);
+        }
         $compatible = collect($this->planning->options($actor, $lines))->keyBy('id');
         $revisions = $this->planning->revisions($actor)->with('productType:id,code,name', 'processTemplate.steps.workstation')
             ->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id')->get();

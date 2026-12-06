@@ -12,7 +12,7 @@ class PlanningRequest extends WarehouseRequest
         $actor = $this->user();
 
         return match ($this->route()->getActionMethod()) {
-            'orders' => WorkOrderPlanService::canPlan($actor) || Execution::can($actor, 'view work orders'),
+            'options', 'orders' => WorkOrderPlanService::canPlan($actor) || Execution::can($actor, 'view work orders'),
             default => WorkOrderPlanService::canPlan($actor),
         };
     }
