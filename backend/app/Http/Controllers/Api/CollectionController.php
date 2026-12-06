@@ -5,11 +5,9 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Support\SoftDeleteRegistry;
 use App\Sync\ShapeRegistry;
-use App\Sync\Shapes\WorkstationTypesShape;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 /**
  * Initial snapshot for a synced collection (the "load once" half of the Reverb
@@ -48,10 +46,7 @@ class CollectionController extends Controller
             $query->whereNull('deleted_at');
         }
 
-        // Same tenant scope as App\Scopes\TenantScope: only when the user has a
-        // tenant and the table carries tenant_id.
-        $scoped = $user?->tenant_id && $this->tableHasTenant($shape->table());
-        if ($scoped) {
+        if ($shape->hasTenant()) {
             $query->where('tenant_id', $user->tenant_id);
         }
 
@@ -66,10 +61,7 @@ class CollectionController extends Controller
         // tables live on "g" for everyone; tenant tables on the user's tenant —
         // matching where CollectionBroadcaster publishes each row. Inside a
         // scope the user listens to that scope's partition of the channel only.
-        $tenantKey = $scoped ? $user->tenant_id : 'g';
-        if ($shape instanceof WorkstationTypesShape) {
-            $tenantKey = $shape->tenantChannel($user);
-        }
+        $tenantKey = $shape->tenantChannel($user);
         $partition = $scopes->subscriptionPartition($name, $shape->table(), $user);
         if ($partition !== null) {
             $tenantKey .= '@'.$partition;
@@ -80,12 +72,5 @@ class CollectionController extends Controller
             'channel' => "col.{$tenantKey}.{$name}",
             'at' => now()->timestamp,
         ]);
-    }
-
-    private function tableHasTenant(string $table): bool
-    {
-        static $cache = [];
-
-        return $cache[$table] ??= Schema::hasColumn($table, 'tenant_id');
     }
 }

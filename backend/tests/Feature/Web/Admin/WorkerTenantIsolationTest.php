@@ -78,11 +78,30 @@ class WorkerTenantIsolationTest extends TestCase
         $this->assertSame($this->tenantA->id, Worker::withoutGlobalScopes()->where('code', 'W-NEW')->value('tenant_id'));
     }
 
-    public function test_a_user_without_a_tenant_still_sees_every_worker(): void
+    public function test_standalone_and_tenant_workers_are_isolated_in_snapshots_and_live_channels(): void
     {
-        $this->actingAs(User::factory()->create(['tenant_id' => null]));
+        $standalone = User::factory()->admin()->create(['tenant_id' => null]);
+        $worker = Worker::factory()->create(['code' => 'W-S', 'tenant_id' => null]);
+        $snapshot = '/api/collections/workers';
+        $this->actingAs($standalone)->getJson($snapshot)->assertOk()
+            ->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.code', $worker->code)->assertJsonPath('channel', 'col.g.workers');
+        $this->assertSame([$worker->code], Worker::query()->pluck('code')->all());
+        $this->get(route('admin.workers.show', $this->workerA))->assertNotFound();
+        $this->actingAs($this->adminA)->getJson($snapshot)->assertOk()
+            ->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.code', $this->workerA->code);
+        $this->get(route('admin.workers.show', $worker))->assertNotFound();
 
-        $this->assertSame(['W-A', 'W-B'], Worker::query()->orderBy('code')->pluck('code')->all());
+        config(['broadcasting.default' => 'reverb']);
+        require base_path('routes/channels.php');
+        $subscribe = fn (string $tenant) => $this->postJson('/broadcasting/auth', [
+            'channel_name' => "private-col.{$tenant}.workers",
+            'socket_id' => '1234.5678',
+        ]);
+        $subscribe('g')->assertForbidden();
+        $subscribe((string) $this->adminA->tenant_id)->assertOk();
+        $this->actingAs($standalone);
+        $subscribe('g')->assertOk();
+        $subscribe((string) $this->adminA->tenant_id)->assertForbidden();
     }
 
     public function test_the_migration_gives_existing_workers_a_tenant(): void

@@ -5,6 +5,7 @@ namespace App\Sync;
 use App\Models\User;
 use App\Support\ModuleRegistry;
 use App\Support\TabRegistry;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * A named, server-defined synced collection.
@@ -34,6 +35,19 @@ abstract class Shape
      * Return null for unfiltered (use sparingly — only for truly public data).
      */
     abstract public function where(User $user): ?string;
+
+    final public function hasTenant(): bool
+    {
+        static $columns = [];
+        $table = $this->table();
+
+        return $columns[$table] ??= Schema::hasColumn($table, 'tenant_id');
+    }
+
+    public function tenantChannel(User $user): string
+    {
+        return $this->hasTenant() && $user->tenant_id !== null ? (string) $user->tenant_id : 'g';
+    }
 
     /**
      * Admin-panel tabs (TabRegistry keys) whose pages read this collection. A

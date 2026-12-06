@@ -46,16 +46,8 @@ Broadcast::channel('col.{tenant}.{collection}', function ($user, string $tenant,
         return false;
     }
 
-    $userTenant = $shape instanceof \App\Sync\Shapes\WorkstationTypesShape
-        ? $shape->tenantChannel($user)
-        : ($user->tenant_id === null ? 'g' : (string) $user->tenant_id);
-    // A user may subscribe to their own tenant channel AND the global ("g")
-    // channel: global tables (no tenant_id column — e.g. skills, issues) and
-    // global lookup rows are visible to every tenant, mirroring the null-safe
-    // TenantScope and CollectionController's snapshot. Without the "g" allowance
-    // a tenant user is denied live updates for every global collection, so rows
-    // created/deleted on those tables never reflect without a full reload.
-    if ($tenant !== $userTenant && ($tenant !== 'g' || $shape instanceof \App\Sync\Shapes\ProductTypesShape)) {
+    $sharedWorkstationTypes = $tenant === 'g' && $shape instanceof \App\Sync\Shapes\WorkstationTypesShape;
+    if ($tenant !== $shape->tenantChannel($user) && ! $sharedWorkstationTypes) {
         return false;
     }
 
