@@ -80,10 +80,11 @@ class ImportPurchaseReceivingSnapshot extends Command
             'delivery_lines.*.material_revision' => ['nullable', 'string', 'max:80'],
             'delivery_lines.*.expected_qty' => ['required', 'numeric', 'decimal:0,3', 'min:0.001', 'max:999999999999.999'],
             'locations' => ['sometimes', 'array'],
-            'locations.*' => ['array:warehouse_code,code,name'],
+            'locations.*' => ['array:warehouse_code,code,name,is_quarantine'],
             'locations.*.warehouse_code' => ['required', 'string', 'max:100'],
             'locations.*.code' => ['required', 'string', 'max:100', 'distinct:strict'],
             'locations.*.name' => ['required', 'string', 'max:160'],
+            'locations.*.is_quarantine' => ['sometimes', 'boolean'],
         ])->validate();
 
         DB::transaction(function () use ($data, $tenantId) {
@@ -182,6 +183,6 @@ class ImportPurchaseReceivingSnapshot extends Command
         }
 
         ($location ?? new ReceivingLocation($key + ['warehouse_id' => $warehouse->id]))
-            ->fill(['name' => $row['name']])->save();
+            ->fill(Arr::only($row, ['name', 'is_quarantine']))->save();
     }
 }

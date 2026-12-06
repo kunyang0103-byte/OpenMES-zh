@@ -21,6 +21,11 @@ use Illuminate\Support\Facades\DB;
 
 class WorkOrderPlanService
 {
+    public function queueReleaseMaterials(WorkOrder $order, ?User $actor): void
+    {
+        app(MaterialVoucherService::class)->ensureReleaseVoucher($order, $actor);
+    }
+
     public static function canPlan(User $actor): bool
     {
         return Execution::can($actor, 'create work orders') && $actor->can('create', WorkOrder::class);

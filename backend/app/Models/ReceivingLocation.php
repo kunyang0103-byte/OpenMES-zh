@@ -10,7 +10,12 @@ class ReceivingLocation extends Model
 {
     use HasTenant;
 
-    protected $fillable = ['tenant_id', 'warehouse_id', 'code', 'name', 'is_active'];
+    protected $fillable = ['tenant_id', 'warehouse_id', 'code', 'name', 'is_active', 'is_quarantine'];
+
+    protected function casts(): array
+    {
+        return ['is_active' => 'boolean', 'is_quarantine' => 'boolean'];
+    }
 
     public function warehouse(): BelongsTo
     {

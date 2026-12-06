@@ -7,6 +7,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Controlled work-order release creates a warehouse material issue voucher from the locked BOM. Production can request materials, sign for the quantities received, and track shortages while warehouse staff record the ERP voucher number.
+- Bad-part cases track removed components through a quarantine bin scan, urgent replacement issue, reinstallation, and passing quality verification.
+
 ### Fixed
 
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.

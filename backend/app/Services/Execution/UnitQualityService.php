@@ -2,17 +2,50 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionBadPartCase;
 use App\Models\SerialUnit;
 use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportPolicy;
+use App\Services\Execution\Testing\TestReportService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 class UnitQualityService
 {
+    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId): void
+    {
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $rework = $case->rework_id ? DB::table('execution_reworks')->where('card_id', $card->id)->where('id', $case->rework_id)->firstOrFail() : null;
+        Execution::require($card->id === $case->card_id && (! $rework || ($rework->status === 'closed' && $testId !== null)),
+            'Close the linked rework with a passing retest before closing this case.');
+
+        if ($testId !== null) {
+            $tests = DB::table('execution_tests')->where('card_id', $card->id);
+            $test = (clone $tests)->where('id', $testId)->firstOrFail();
+            $step = Execution::unitStep($plan, $test->step_no);
+            $allowed = $rework ? $rework->test_step === $test->step_no
+                : ($case->step_no === $test->step_no || in_array($test->step_no, Execution::downstreamNumbers($plan, $case->step_no), true));
+            $latest = $tests->where('step_no', $test->step_no)->where('cycle', Execution::stepCycle($card, $test->step_no))
+                ->orderByDesc('tested_at')->orderByDesc('id')->value('id');
+            Execution::require($step['test'] && $allowed && $latest === $test->id && $test->id > $case->retest_after_id
+                && Carbon::parse($test->tested_at, 'UTC')->gte($case->reinstalled_at) && TestReportService::requirementsMet($card, $step),
+                'Select the latest passing test for the affected operation and cycle, run after reinstallation.');
+
+            return;
+        }
+
+        $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $case->step_no)
+            ->where('cycle', Execution::stepCycle($card, $case->step_no));
+        $inspection = $inspections->latest('id')->first();
+        Execution::require($inspection && $inspection->id === $inspectionId && $inspection->id > $case->reinspection_after_id
+            && $inspection->passed && Carbon::parse($inspection->created_at)->gte($case->reinstalled_at),
+            'Select the latest passing re-inspection of this operation and cycle, recorded after reinstallation.');
+    }
+
     public function assign(User $person, Workstation $station, string $expiry, User $actor): void
     {
         Execution::authorize($actor, Execution::SUPERVISE);

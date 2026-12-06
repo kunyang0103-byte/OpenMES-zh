@@ -124,6 +124,9 @@ class WorkOrder extends Model
 
         static::created($accrue);
         static::updated(function (self $workOrder) use ($accrue): void {
+            if ($workOrder->wasChanged('execution_release_id') && ! $workOrder->getOriginal('execution_release_id')) {
+                app(WorkOrderPlanService::class)->queueReleaseMaterials($workOrder, auth()->user());
+            }
             if ($workOrder->wasChanged('status')) {
                 $accrue($workOrder);
             }

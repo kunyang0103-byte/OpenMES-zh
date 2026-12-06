@@ -99,6 +99,9 @@ class SoftDeleteRegistry
         'warehouses' => Models\Warehouse::class,
         'stock_documents' => Models\StockDocument::class,
         'stock_document_lines' => Models\StockDocumentLine::class,
+        'execution_material_vouchers' => Models\ExecutionMaterialVoucher::class,
+        'execution_material_voucher_lines' => Models\ExecutionMaterialVoucherLine::class,
+        'execution_bad_part_cases' => Models\ExecutionBadPartCase::class,
 
         // Maintenance
         'tools' => Models\Tool::class,
@@ -122,7 +125,7 @@ class SoftDeleteRegistry
     /** Attributes tried (in order) to label a trashed row in the Trash UI. */
     private const LABEL_ATTRIBUTES = [
         'name', 'title', 'lot_number', 'order_no', 'pallet_no', 'ean',
-        'serial_no', 'shipment_no', 'identifier', 'scanned_code', 'code', 'email', 'topic', 'key', 'original_filename', 'alias',
+        'serial_no', 'shipment_no', 'voucher_no', 'case_no', 'identifier', 'scanned_code', 'code', 'email', 'topic', 'key', 'original_filename', 'alias',
     ];
 
     /** @return list<string> */
