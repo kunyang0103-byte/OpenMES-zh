@@ -2,17 +2,68 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionBadPartCase;
 use App\Models\SerialUnit;
 use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportPolicy;
+use App\Services\Execution\Testing\TestReportService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 class UnitQualityService
 {
+    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId, ?int $structuredHoldId = null): void
+    {
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $rework = $case->rework_id ? DB::table('execution_reworks')->where('card_id', $card->id)->where('id', $case->rework_id)->firstOrFail() : null;
+        Execution::require($card->id === $case->card_id && (! $rework || ($rework->status === 'closed' && $rework->closed_at
+            && Carbon::parse($rework->closed_at)->gte($case->reinstalled_at))),
+            'Close the linked rework after reinstallation before closing this case.');
+
+        if ($structuredHoldId !== null) {
+            // Structured inspection release signs off the entire sheet, including its photos and signatures.
+            $hold = DB::table('execution_holds')->where([
+                'id' => $structuredHoldId, 'card_id' => $card->id, 'kind' => 'process_inspection',
+            ])->whereNotNull('cleared_at')->firstOrFail();
+            Execution::require(($rework->inspection_hold_id ?? null) === $hold->id && $rework->test_step === $hold->step_no
+                && ! Execution::unitStep($plan, $hold->step_no)['test']
+                && $hold->inspection_cycle !== null && Execution::stepCycle($card, $hold->step_no) > $hold->inspection_cycle
+                && Carbon::parse($hold->cleared_at)->gte($case->reinstalled_at),
+                'Select the signed structured re-inspection release for this replacement and rework cycle.');
+
+            return;
+        }
+
+        if ($testId !== null) {
+            $tests = DB::table('execution_tests')->where('card_id', $card->id);
+            $test = (clone $tests)->where('id', $testId)->firstOrFail();
+            $step = Execution::unitStep($plan, $test->step_no);
+            $allowed = $rework ? $rework->test_step === $test->step_no
+                : ($case->step_no === $test->step_no || in_array($test->step_no, Execution::downstreamNumbers($plan, $case->step_no), true));
+            $latest = $tests->where('step_no', $test->step_no)->where('cycle', Execution::stepCycle($card, $test->step_no))
+                ->orderByDesc('tested_at')->orderByDesc('id')->value('id');
+            Execution::require($step['test'] && $allowed && $latest === $test->id && $test->id > $case->retest_after_id
+                && Carbon::parse($test->tested_at, 'UTC')->gte($case->reinstalled_at) && TestReportService::requirementsMet($card, $step),
+                'Select the latest passing test for the affected operation and cycle, run after reinstallation.');
+
+            return;
+        }
+
+        $number = $rework?->test_step ?? $case->step_no;
+        Execution::require(! $rework || (empty($rework->inspection_hold_id) && ! Execution::unitStep($plan, $number)['test']),
+            'Select the device retest or signed structured inspection release required by this rework.');
+        $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $number)
+            ->where('cycle', Execution::stepCycle($card, $number));
+        $inspection = $inspections->latest('id')->first();
+        Execution::require($inspection && $inspection->id === $inspectionId && $inspection->id > $case->reinspection_after_id
+            && $inspection->passed && Carbon::parse($inspection->created_at)->gte($case->reinstalled_at),
+            'Select the latest passing re-inspection of this operation and cycle, recorded after reinstallation.');
+    }
+
     public function assign(User $person, Workstation $station, string $expiry, User $actor): void
     {
         Execution::authorize($actor, Execution::SUPERVISE);

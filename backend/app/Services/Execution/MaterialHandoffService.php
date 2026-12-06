@@ -2,6 +2,8 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionMaterialVoucherLine;
 use App\Models\MaterialLot;
 use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
@@ -12,6 +14,8 @@ use App\Models\WorkOrder;
 use App\Services\Warehouse\StockDocumentService;
 use App\Services\Warehouse\WarehouseStockService;
 use App\Support\InspectionPermissions;
+use Brick\Math\BigDecimal;
+use Brick\Math\BigRational;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -72,22 +76,24 @@ class MaterialHandoffService
         return $lot;
     }
 
-    public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null): void
+    public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null): object
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
         $lot = $this->lot($order, $code);
         $old = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('reference', $ref)->first();
         if ($old) {
             Execution::require($old->material_lot_id === $lot->id && (float) $old->quantity === $qty
-                && $old->substitute_approval_id === $approvalId && ($approvalReleaseId === null || $old->release_id === $approvalReleaseId),
+                && $old->substitute_approval_id === $approvalId && ($approvalReleaseId === null || $old->release_id === $approvalReleaseId)
+                && ($voucherLine === null || $old->voucher_line_id === $voucherLine->id),
                 '同一发料凭据的批号、数量或替代批准不一致。');
 
-            return;
+            return $old;
         }
         Execution::require(in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true), '工单当前不能发料。');
         $releaseId = $approvalReleaseId ?? (int) $order->execution_release_id;
+        $caseId = $voucherLine?->voucher?->bad_part_case_id;
         if ($releaseId !== (int) $order->execution_release_id) {
-            Execution::require($approvalId !== null && DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            Execution::require(($approvalId !== null || $caseId !== null) && DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
                 ->where('c.work_order_id', $order->id)->where('c.release_id', $releaseId)->whereNull('c.completed_at')
                 ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->exists(), '历史锁版当前无在制台可使用替代料。');
         }
@@ -97,14 +103,31 @@ class MaterialHandoffService
         $approval = $approvalId === null ? null : $this->substitutes->match(
             $order, $releaseId, $approvalId, $lot->material_id, $revision
         );
-        $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, $approval);
+        $replacementCase = $caseId === null ? null : $this->replacementCredit($order, $releaseId, $voucherLine, $lot, $revision, $qty, $approval);
+        $fractionalRedelivery = $caseId !== null && $approval && ! $this->substitutes->projectMilliunits($approval, self::milliunits($qty))->getDenominator()->isEqualTo(1);
+        if ($fractionalRedelivery) {
+            // Keep the fractional top-up with its original lot so the total can be installed as one approved quantity.
+            $source = DB::table('execution_transfers')->where('voucher_line_id', $voucherLine->id)
+                ->where('material_lot_id', $lot->id)->where('substitute_approval_id', $approvalId)->get();
+            $physical = self::milliunits($qty);
+            $writtenOff = $source->sum(fn ($transfer) => self::milliunits($transfer->written_off_qty));
+            $before = $source->sum(fn ($transfer) => self::milliunits($transfer->quantity)
+                - self::milliunits($transfer->written_off_qty) - self::milliunits($transfer->returned_qty));
+            Execution::require($writtenOff >= $physical && ! $this->substitutes->projectMilliunits($approval, $before)->getDenominator()->isEqualTo(1)
+                && $this->substitutes->projectMilliunits($approval, $before + $physical)->getDenominator()->isEqualTo(1),
+                'A fractional top-up must complete an installable quantity in the original written-off lot.');
+        }
+        $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, $approval, $replacementCase !== null, $fractionalRedelivery);
         $available = app(WarehouseStockService::class)->available(['warehouse_id' => $lot->warehouse_id, 'material_id' => $lot->material_id, 'material_lot_id' => $lot->id]);
         Execution::require(min((float) $lot->quantity_available, $available) >= $qty, '所扫库位或批次库存不足。');
         $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_ISSUE, $actor, $ref);
-        DB::table('execution_transfers')->insert(['work_order_id' => $order->id, 'release_id' => $releaseId, 'material_lot_id' => $lot->id,
+        $id = DB::table('execution_transfers')->insertGetId(['work_order_id' => $order->id, 'release_id' => $releaseId, 'material_lot_id' => $lot->id,
             'stock_document_id' => $doc->id, 'quantity' => $qty, 'reference' => $ref, 'issued_by' => $actor->id, 'created_at' => now(),
-            'substitute_approval_id' => $approvalId, 'actual_revision' => $revision]);
+            'substitute_approval_id' => $approvalId, 'actual_revision' => $revision, 'voucher_line_id' => $voucherLine?->id,
+            'replacement_case_id' => $replacementCase]);
         $this->stock->post($doc, $actor);
+
+        return DB::table('execution_transfers')->where('id', $id)->firstOrFail();
     }
 
     public function sign(WorkOrder $order, int $id, string $code, float $qty, User $actor): void
@@ -124,6 +147,7 @@ class MaterialHandoffService
             && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可签收。');
         $this->verifyReceiptRevision($lot, $row);
         DB::table('execution_transfers')->where('id', $id)->update(['received_qty' => $qty, 'signed_by' => $actor->id, 'signed_at' => now()]);
+        app(MaterialVoucherService::class)->syncTransfer($order, $row, $actor);
     }
 
     public function adjustDiscrepancy(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor, bool $writeOff): void
@@ -140,8 +164,8 @@ class MaterialHandoffService
 
             return;
         }
-        $pending = $this->transferQuantities($row)['pending_qty'];
-        Execution::require($qty > 0 && $qty <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
+        $pending = $this->transferMilliunits($row)['pending'];
+        Execution::require($qty > 0 && self::milliunits($qty) <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
         if (! $writeOff) {
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
                 && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可补签。');
@@ -150,16 +174,36 @@ class MaterialHandoffService
         DB::table('execution_transfer_adjustments')->insert(['transfer_id' => $id, 'kind' => $kind, 'quantity' => $qty,
             'reference' => $ref, 'reason' => $reason, 'recorded_by' => $actor->id, 'created_at' => now()]);
         DB::table('execution_transfers')->where('id', $id)->increment($writeOff ? 'written_off_qty' : 'supplemented_qty', $qty);
+        app(MaterialVoucherService::class)->syncTransfer($order, $row, $writeOff ? null : $actor);
     }
 
     public function transferQuantities(object $row): array
     {
-        $received = $row->signed_at ? (float) ($row->received_qty ?? $row->quantity) : null;
-        $total = round(($received ?? 0) + $row->supplemented_qty, 3);
+        $amounts = $this->transferMilliunits($row);
 
-        return ['initial_received_qty' => $received, 'total_received_qty' => $total,
-            'pending_qty' => $received === null ? 0.0 : round($row->quantity - $total - $row->written_off_qty, 3),
-            'net_qty' => round($total - $row->returned_qty, 3)];
+        return ['initial_received_qty' => $amounts['initial_received'] === null ? null : $amounts['initial_received'] / 1000.0,
+            'total_received_qty' => $amounts['received'] / 1000.0, 'pending_qty' => $amounts['pending'] / 1000.0,
+            'net_qty' => $amounts['net_received'] / 1000.0];
+    }
+
+    public static function milliunits(float|int|string $quantity): int
+    {
+        // SQLite aggregate queries may return a binary float instead of the stored decimal.
+        $decimal = is_float($quantity) ? number_format($quantity, 3, '.', '') : (string) $quantity;
+
+        return BigDecimal::of($decimal)->withPointMovedRight(3)->toInt();
+    }
+
+    public function transferMilliunits(object $row): array
+    {
+        $issued = self::milliunits($row->quantity);
+        $initial = $row->signed_at ? self::milliunits($row->received_qty ?? $row->quantity) : null;
+        $received = ($initial ?? 0) + self::milliunits($row->supplemented_qty);
+        $writtenOff = self::milliunits($row->written_off_qty);
+        $returned = self::milliunits($row->returned_qty);
+
+        return ['issued' => $issued, 'initial_received' => $initial, 'received' => $received, 'written_off' => $writtenOff, 'returned' => $returned,
+            'pending' => $initial === null ? 0 : $issued - $received - $writtenOff, 'net_received' => $received - $returned];
     }
 
     private function postedTransfers(int $orderId): Builder
@@ -186,7 +230,44 @@ class MaterialHandoffService
         Execution::require($row->substitute_approval_id === null || $row->actual_revision === $this->revision($lot), '实收物料版本与替代发料记录不符。');
     }
 
-    private function verifyIssueCapacity(WorkOrder $order, int $releaseId, array $plan, int $actualId, ?string $actualRevision, float $quantity, ?object $approval): void
+    private function replacementCredit(WorkOrder $order, int $releaseId, ExecutionMaterialVoucherLine $line, MaterialLot $lot, ?string $revision, float $quantity, ?object $approval): ?int
+    {
+        $case = ExecutionBadPartCase::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->where('emergency_voucher_id', $line->voucher_id)->where('status', ExecutionBadPartCase::REISSUE_REQUESTED)
+            ->lockForUpdate()->findOrFail($line->voucher->bad_part_case_id);
+        $card = DB::table('execution_cards')->where([
+            'id' => $case->card_id, 'work_order_id' => $order->id, 'release_id' => $releaseId, 'serial_unit_id' => $case->serial_unit_id,
+        ])->whereNull('completed_at')->exists();
+        $unit = $case->serialUnit()->where('tenant_id', $order->tenant_id)->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)->exists();
+        Execution::require($case->quarantine_scanned_at && $card && $unit, 'The bad part must be quarantined and its execution card open.');
+        Execution::require((int) ($approval->primary_material_id ?? $lot->material_id) === $case->material_id
+            && ($approval ? $approval->primary_revision : $revision) === $case->material_revision
+            && $line->step_no === $case->step_no, 'The emergency issue must match the bad-part material, revision and operation.');
+        if (! $case->removed_component_id) {
+            return null;
+        }
+
+        $component = $case->removedComponent()->where('tenant_id', $order->tenant_id)->where('serial_unit_id', $case->serial_unit_id)
+            ->whereNotNull('unbound_at')->firstOrFail();
+        $removedApproval = $component->substitute_approval_id
+            ? DB::table('execution_substitute_approvals')->find($component->substitute_approval_id)
+            : null;
+        $removedQty = $this->substitutes->projectMilliunits($removedApproval, self::milliunits($component->quantity));
+        $issued = DB::table('execution_transfers as t')->leftJoin('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
+            ->where('t.replacement_case_id', $case->id)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])
+            ->reduce(function (BigRational $sum, $row) {
+                $amounts = $this->transferMilliunits($row);
+
+                return $sum->plus($this->substitutes->projectMilliunits($row->substitute_approval_id ? $row : null,
+                    $amounts['issued'] - $amounts['written_off'] - $amounts['returned']))->simplified();
+            }, $this->substitutes->projectMilliunits($approval, self::milliunits($quantity)));
+        Execution::require($issued->isLessThanOrEqualTo($removedQty) && $issued->isLessThanOrEqualTo(self::milliunits($case->quantity)),
+            'Replacement issues cannot exceed the quantity removed and quarantined for this case.');
+
+        return $case->id;
+    }
+
+    private function verifyIssueCapacity(WorkOrder $order, int $releaseId, array $plan, int $actualId, ?string $actualRevision, float $quantity, ?object $approval, bool $replacement = false, bool $fractionalRedelivery = false): void
     {
         $primary = (int) ($approval->primary_material_id ?? $actualId);
         $revision = $approval ? $approval->primary_revision : $actualRevision;
@@ -196,27 +277,38 @@ class MaterialHandoffService
             ->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
         $currentReleaseId = (int) $order->execution_release_id;
         $counts[$currentReleaseId] = ($counts[$currentReleaseId] ?? 0) + app(WorkOrderPlanService::class)->launchCapacity($order);
-        $capacity = $counts->map(fn ($count, $id) => $count * $matches($id === $releaseId ? $plan : Execution::plan($id))->sum('qty'))->sum();
-        Execution::require($capacity > 0, '料号或版本未列入锁定 BOM。请注明差异并交工艺按原渠道取得替代批准。');
-        $normal = $this->postedTransfers($order->id)->join('material_lots as l', 't.material_lot_id', '=', 'l.id')
+        $bomQuantity = fn (Collection $lines) => $lines->sum(fn ($line) => self::milliunits($line['qty']));
+        $capacity = $counts->reduce(fn (BigRational $sum, $count, $id) => $sum->plus(
+            BigRational::of($count)->multipliedBy($bomQuantity($matches($id === $releaseId ? $plan : Execution::plan($id))))
+        ), BigRational::zero());
+        Execution::require($capacity->isPositive(), '料号或版本未列入锁定 BOM。请注明差异并交工艺按原渠道取得替代批准。');
+        // Trace-backed replacements have their own per-removal cap and never
+        // consume capacity reserved for the original BOM quantities.
+        $budgeted = $this->postedTransfers($order->id)->whereNull('t.replacement_case_id');
+        $normal = (clone $budgeted)->join('material_lots as l', 't.material_lot_id', '=', 'l.id')
             ->where('t.work_order_id', $order->id)->where('l.material_id', $primary)->whereNull('t.substitute_approval_id')
             ->groupBy('l.id')->selectRaw('l.id, sum(t.quantity - t.returned_qty - t.written_off_qty) as net')->get();
-        $issued = $normal->sum(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision ? $row->net : 0);
-        $alternates = $this->postedTransfers($order->id)->join('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
+        $issued = $normal->sum(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision ? self::milliunits($row->net) : 0);
+        $alternates = $budgeted->join('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
             ->where('t.work_order_id', $order->id)->where('a.primary_material_id', $primary)->where('a.primary_revision', $revision)
             ->get(['a.step_no', 'a.primary_quantity', 'a.actual_quantity', 't.release_id', 't.quantity', 't.returned_qty', 't.written_off_qty']);
-        $net = fn ($row) => $this->substitutes->project($row, (float) $row->quantity - (float) $row->returned_qty - (float) $row->written_off_qty);
+        $net = fn (BigRational $sum, $row) => $sum->plus($this->substitutes->projectMilliunits($row,
+            self::milliunits($row->quantity) - self::milliunits($row->returned_qty) - self::milliunits($row->written_off_qty)))->simplified();
         $extra = 0;
-        if ($approval) {
-            $quantity = $this->substitutes->equivalent($approval, $quantity);
-            $stepLimit = $counts[$releaseId] * $matches($plan)->where('step', $approval->step_no)->sum('qty');
-            $stepIssued = $alternates->where('release_id', $releaseId)->where('step_no', $approval->step_no)->sum($net);
-            Execution::require(round($stepIssued + $quantity, 3) <= round($stepLimit, 3), '替代用量超过该锁版工序的主料应领量。');
-        } else {
-            $extra = DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
-                ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity');
+        if ($approval && ! $fractionalRedelivery) {
+            $this->substitutes->equivalent($approval, $quantity);
         }
-        Execution::require(round($issued + $alternates->sum($net) + $quantity, 3) <= round($capacity + $extra, 3),
+        $quantity = $replacement ? BigRational::zero() : $this->substitutes->projectMilliunits($approval, self::milliunits($quantity));
+        if ($approval) {
+            $stepLimit = BigRational::of($counts[$releaseId])->multipliedBy($bomQuantity($matches($plan)->where('step', $approval->step_no)));
+            $stepIssued = $alternates->where('release_id', $releaseId)->where('step_no', $approval->step_no)->reduce($net, BigRational::zero());
+            Execution::require($stepIssued->plus($quantity)->isLessThanOrEqualTo($stepLimit), '替代用量超过该锁版工序的主料应领量。');
+        } else {
+            $extra = self::milliunits(DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
+                ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity'));
+        }
+        $used = $alternates->reduce($net, $quantity->plus($issued));
+        Execution::require($used->isLessThanOrEqualTo($capacity->plus($extra)),
             '原料和替代料合计超过该 BOM 应领量。请核对已发料或先退回未用料。');
     }
 
@@ -257,6 +349,7 @@ class MaterialHandoffService
             'reason' => $reason, 'returned_by' => $actor->id, 'created_at' => now()]);
         $this->stock->post($doc, $actor);
         DB::table('execution_transfers')->where('id', $id)->increment('returned_qty', $qty);
+        app(MaterialVoucherService::class)->syncTransfer($order, $row);
     }
 
     public function returnable(WorkOrder $order, MaterialLot $lot, object $row, ?array $inventory = null): float
@@ -276,9 +369,9 @@ class MaterialHandoffService
 
     private function document(WorkOrder $order, MaterialLot $lot, float $qty, string $type, User $actor, string $ref): StockDocument
     {
-        $doc = $this->stock->createDraft(['type' => $type, 'warehouse_id' => $lot->warehouse_id, 'work_order_id' => $order->id, 'notes' => $ref,
+        $doc = $this->stock->createDraft(['type' => $type, 'tenant_id' => $order->tenant_id, 'warehouse_id' => $lot->warehouse_id, 'work_order_id' => $order->id, 'notes' => $ref,
             'lines' => [['material_id' => $lot->material_id, 'material_lot_id' => $lot->id, 'lot_number' => $lot->lot_number,
-                'quantity' => $qty, 'unit_of_measure' => $lot->unit_of_measure]]],$actor);
+                'quantity' => $qty, 'unit_of_measure' => $lot->unit_of_measure]]], $actor);
 
         return $doc;
     }

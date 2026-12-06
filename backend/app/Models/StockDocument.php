@@ -78,11 +78,21 @@ class StockDocument extends Model
         'status' => self::STATUS_DRAFT,
     ];
 
+    protected static function booted(): void
+    {
+        static::updating(function (self $document): void {
+            if ($document->isDirty(['erp_reference', 'erp_synced_at'])) {
+                $document->voucher_erp_stamp = null;
+            }
+        });
+    }
+
     protected function casts(): array
     {
         return [
             'posted_at' => 'datetime',
             'erp_synced_at' => 'datetime',
+            'voucher_erp_stamp' => 'array',
         ];
     }
 

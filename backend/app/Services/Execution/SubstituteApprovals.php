@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\Material;
 use App\Models\User;
 use App\Models\WorkOrder;
+use Brick\Math\BigRational;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -134,6 +135,14 @@ class SubstituteApprovals
     public function project(object $approval, float $quantity): float
     {
         return $quantity * (float) $approval->primary_quantity / (float) $approval->actual_quantity;
+    }
+
+    public function projectMilliunits(?object $approval, int $physicalMilliunits): BigRational
+    {
+        $quantity = BigRational::of($physicalMilliunits);
+
+        return $approval === null ? $quantity : $quantity
+            ->multipliedBy((string) $approval->primary_quantity)->dividedBy((string) $approval->actual_quantity)->simplified();
     }
 
     public function active(object $approval): bool
