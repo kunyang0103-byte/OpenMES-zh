@@ -1,0 +1,362 @@
+import React, { useEffect, useId, useState } from 'react';
+import { Download, ImageOff, PackageCheck, ScanBarcode, Search, ZoomIn } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { usePolledResource } from '../../lib/realtime.js';
+import MaterialTreeView from './MaterialTreeView.jsx';
+
+const tabs = [{ value: 'internal', label: '内部全链路追溯' }, { value: 'after-sales', label: '售后出厂 SN 视图' }];
+const types = [
+    { value: '', label: '自动识别' }, { value: 'serial', label: '序列号' }, { value: 'lot', label: '物料批次' },
+    { value: 'work_order', label: '生产工单' }, { value: 'pallet', label: '托盘' }, { value: 'preassembly', label: '预装件' },
+];
+const dateTime = (value) => {
+    if (!value) return '—';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
+};
+const fileUrl = (route, serial) => `${MES_API}/after-sales/${route}?${new URLSearchParams({ serial })}`;
+
+function displayValue(value) {
+    if (value == null || value === '') return '—';
+    if (typeof value === 'boolean') return value ? '是' : '否';
+    if (typeof value === 'object') return JSON.stringify(value);
+    return String(value);
+}
+
+function Facts({ fields }) {
+    return <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-3 tabular-nums">
+        {fields.map(([label, value]) => <div key={label} className="min-w-0 rounded-md bg-slate-50 p-3">
+            <dt className="text-sm mes-muted">{label}</dt><dd className="mt-1 break-words font-semibold">{displayValue(value)}</dd>
+        </div>)}
+    </dl>;
+}
+
+function Verdict({ value }) {
+    const normalized = String(value ?? '').toLowerCase();
+    if (value === true || ['ok', 'pass', 'passed', '1', 'true'].includes(normalized)) return <Badge tone="ok">OK</Badge>;
+    if (value === false || ['ng', 'fail', 'failed', '0', 'false'].includes(normalized)) return <Badge tone="danger">NG</Badge>;
+    return <Badge>{displayValue(value)}</Badge>;
+}
+
+function OrderLink({ id, children }) {
+    return id ? <Link to={`/orders/${id}`} className="font-semibold text-teal-800 underline">{children ?? `工单 #${id}`}</Link> : <>{children ?? '—'}</>;
+}
+
+function InternalResult({ result }) {
+    const { type, unit, order, lot, pallet, part } = result;
+    const units = result.units ?? result.where_used?.map((binding) => ({ ...binding.unit, binding })) ?? [];
+    const unitColumns = [
+        { key: 'sn', label: '序列号', value: (row) => row.sn ?? row.serial_no ?? row.psn },
+        { key: 'status', label: '状态' }, { key: 'order_id', label: '生产工单', render: (row) => <OrderLink id={row.order_id} /> },
+        ...(type === 'lot' ? [
+            { key: 'quantity', label: '绑定数量', numeric: true, value: (row) => row.binding.quantity },
+            { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.binding.bound_at) },
+            { key: 'unbound_at', label: '解绑时间', value: (row) => dateTime(row.binding.unbound_at) },
+        ] : []),
+    ];
+    const historyColumns = [
+        { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
+        { key: 'step', label: '工序', value: (row) => row.batch_step?.name ?? row.parameters?.event },
+        { key: 'workstation', label: '工位', value: (row) => row.workstation?.name },
+        { key: 'operator', label: '操作人', value: (row) => row.operator?.name },
+        { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
+    ];
+    const bindingColumns = [
+        { key: 'serial_unit_id', label: '绑定单台 ID' }, { key: 'step_no', label: '工序', numeric: true },
+        { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.bound_at) },
+        { key: 'detached_at', label: '解绑时间', value: (row) => dateTime(row.detached_at) },
+    ];
+
+    return <div className="mes-stack">
+        <Card title={unit?.sn ?? unit?.psn ?? order?.order_no ?? lot?.lot_number ?? pallet?.pallet_no ?? part?.code} actions={
+            (order?.id || unit?.order_id) ? <OrderLink id={order?.id ?? unit?.order_id}>打开生产工单</OrderLink> : null
+        }>
+            {unit && <Facts fields={[
+                ['序列号', unit.sn ?? unit.serial_no], ['过程序列号', unit.psn], ['状态', unit.status],
+                ['序列号别名', result.aliases?.join(' · ')], ['装箱时间', dateTime(result.packing?.packed_at)],
+            ]} />}
+            {order && <Facts fields={[['工单号', order.order_no], ['状态', order.status], ['产线 ID', order.line_id]]} />}
+            {lot && <Facts fields={[
+                ['物料 ID', lot.material_id], ['供应商批次', lot.supplier_lot_no], ['批次状态', lot.status],
+                ['停用状态', result.active_stop ? '当前停用' : '—'],
+            ]} />}
+            {pallet && <Facts fields={[['托盘号', pallet.pallet_no], ['状态', pallet.status]]} />}
+            {part && <Facts fields={[['预装批次 ID', part.preassembly_batch_id], ['来源单台 ID', part.serial_unit_id], ['记录时间', dateTime(part.recorded_at)]]} />}
+        </Card>
+        {(['lot', 'work_order', 'pallet'].includes(type)) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns} rows={units} rowKey={(row) => row.binding?.binding_id ?? row.id} /></Card>}
+        {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
+        {unit && <>
+            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} />
+            <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
+        </>}
+    </div>;
+}
+
+const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/avif']);
+
+function InspectionPhoto({ photo, serial, onOpen }) {
+    const [url, setUrl] = useState('');
+    const [error, setError] = useState(false);
+    const [attempt, setAttempt] = useState(0);
+    const name = photo.original_name || `检验原图 ${photo.id}`;
+
+    useEffect(() => {
+        const controller = new AbortController();
+        let objectUrl;
+        async function load() {
+            try {
+                const response = await fetch(fileUrl(`inspection-evidence/${photo.id}`, serial), {
+                    credentials: 'same-origin', redirect: 'error', signal: controller.signal, cache: 'no-store',
+                });
+                if (!response.ok) throw new Error('无法读取原图');
+                const bytes = await response.arrayBuffer();
+                if (controller.signal.aborted) return;
+                // The authorized endpoint returns attachment bytes with application/octet-stream.
+                const type = imageTypes.has(photo.mime_type) ? photo.mime_type : 'image/jpeg';
+                objectUrl = URL.createObjectURL(new Blob([bytes], { type }));
+                setUrl(objectUrl);
+            } catch {
+                if (!controller.signal.aborted) setError(true);
+            }
+        }
+        load();
+        return () => {
+            controller.abort();
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+        };
+    }, [photo.id, photo.mime_type, serial, attempt]);
+
+    if (error) return <div className="grid gap-1 rounded-md border border-slate-200 p-2 text-sm">
+        <span><ImageOff size={16} className="inline" /> {name} · 原图暂不可用</span>
+        <Button variant="secondary" onClick={() => { setError(false); setUrl(''); setAttempt(attempt + 1); }}>重试原图</Button>
+    </div>;
+    return <button type="button" className="group grid gap-1 overflow-hidden rounded-md border border-slate-200 bg-slate-50 p-2 text-left"
+        aria-label={`查看原图 ${name}`} disabled={!url} onClick={() => onOpen({ url, name })}>
+        {url ? <img src={url} alt={name} className="aspect-[4/3] w-full rounded object-cover" onError={() => setError(true)} /> : <span className="grid aspect-[4/3] place-items-center mes-muted">加载原图…</span>}
+        <span className="flex items-center gap-1 break-all text-sm"><ZoomIn size={15} className="shrink-0" />{name}</span>
+        {photo.invalidated_at && <Badge tone="warning">已失效</Badge>}
+    </button>;
+}
+
+const inspectionColumns = [
+    { key: 'item_label', label: '检验项', value: (row) => row.item_label ?? row.item_id },
+    { key: 'value', label: '记录值', numeric: true, render: (row) => {
+        const value = row.numeric_value ?? row.text_value;
+        const answer = row.item_type === 'boolean' && ['false', 'true', '0', '1'].includes(String(value).toLowerCase())
+            ? ['true', '1'].includes(String(value).toLowerCase()) : value;
+        return `${displayValue(answer)}${row.unit ? ` ${row.unit}` : ''}`;
+    } },
+    { key: 'spec', label: '规格下限 / 上限', numeric: true, render: (row) => `${row.spec_min ?? '—'} / ${row.spec_max ?? '—'}` },
+    { key: 'verdict', label: '判定', render: (row) => <Verdict value={row.verdict} /> },
+    { key: 'recorded_at', label: '记录时间', value: (row) => dateTime(row.recorded_at) },
+    { key: 'note', label: '备注', render: (row) => <>{row.note ?? '—'} {row.invalidated_at && <Badge tone="warning">已失效</Badge>}</> },
+];
+
+function traceGroups(process) {
+    const groups = new Map();
+    for (const [key, rows] of Object.entries({ passes: process.passes, results: process.inspection_results,
+        photos: process.inspection_evidences, signatures: process.inspection_signatures, ipqc: process.ipqc })) {
+        for (const row of rows ?? []) {
+            const id = `${row.step_no}:${row.cycle}`;
+            if (!groups.has(id)) groups.set(id, { id, step: row.step_no, cycle: row.cycle, passes: [], results: [], photos: [], signatures: [], ipqc: [] });
+            groups.get(id)[key].push(row);
+        }
+    }
+    return [...groups.values()].sort((a, b) => a.step - b.step || a.cycle - b.cycle);
+}
+
+function CheckAnswers({ checks }) {
+    const entries = Object.entries(checks ?? {});
+    if (!entries.length) return null;
+    return <dl className="flex flex-wrap gap-2 text-sm">
+        {entries.map(([key, value]) => <div key={key} className="rounded bg-slate-100 px-2 py-1">
+            <dt className="inline font-medium">{value?.label ?? value?.name ?? key} </dt><dd className="inline">{displayValue(value?.value ?? value?.answer ?? value)}</dd>
+        </div>)}
+    </dl>;
+}
+
+function ProcessInspections({ process, serial }) {
+    const groups = traceGroups(process);
+    const [expanded, setExpanded] = useState(() => groups.find((group) => group.photos.length)?.id ?? groups[0]?.id);
+    const [photo, setPhoto] = useState(null);
+    const [zoomed, setZoomed] = useState(false);
+    const id = useId();
+
+    return <Card title="过程检验与原图画廊" className="grid gap-3">
+        {!groups.length && <EmptyState title="暂无过程检验记录" />}
+        {groups.map((group) => {
+            const open = expanded === group.id;
+            const panel = `${id}-step-${group.id}`;
+            return <section key={group.id} className="rounded-md border border-slate-200">
+                <h3><button type="button" className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-semibold tabular-nums"
+                    aria-expanded={open} aria-controls={panel} onClick={() => setExpanded(open ? null : group.id)}>
+                    <span>工序 {group.step ?? '—'} · 循环 {group.cycle ?? '—'}</span><span className="text-sm mes-muted">{group.results.length} 项检验 · {group.photos.length} 张原图 {open ? '▾' : '▸'}</span>
+                </button></h3>
+                <div id={panel} hidden={!open}>{open && <div className="grid gap-3 border-t border-slate-200 p-3">
+                    {group.passes.map((pass, index) => <div key={pass.id ?? index} className="grid gap-1 text-sm">
+                        <p>开工 {pass.started_by_name ?? '—'} · {dateTime(pass.started_at)}　完工 {pass.finished_by_name ?? '—'} · {dateTime(pass.finished_at)} {pass.invalidated_at && <Badge tone="warning">已失效</Badge>}</p>
+                        <CheckAnswers checks={pass.checks} />
+                    </div>)}
+                    {group.results.length > 0 && <DataTable label="过程检验项" searchable={false} columns={inspectionColumns} rows={group.results} />}
+                    {group.signatures.map((sign) => <p key={sign.id} className="text-sm"><Badge tone="info">{sign.role_label ?? ({ self: '自检', mutual: '互检' }[sign.role_type] ?? sign.role_type)}</Badge> {sign.signer_name ?? '—'} · {dateTime(sign.signed_at)} {sign.invalidated_at && <Badge tone="warning">已失效</Badge>}</p>)}
+                    {group.ipqc.map((entry) => <p key={entry.id} className="text-sm">IPQC <Verdict value={entry.passed} /> {entry.inspector_name ?? '—'} · {dateTime(entry.created_at)} {entry.observations}</p>)}
+                    {group.photos.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2">
+                        {group.photos.map((item) => <InspectionPhoto key={item.id} photo={item} serial={serial} onOpen={(selection) => { setZoomed(false); setPhoto(selection); }} />)}
+                    </div>}
+                </div>}</div>
+            </section>;
+        })}
+        <div className="grid gap-2 rounded-md bg-slate-50 p-3"><p><strong>FQC 放行</strong> · {process.fqc_by_name ?? '—'} · {dateTime(process.fqc_at)}</p><CheckAnswers checks={process.fqc_results} /></div>
+        <AnimatedModal open={Boolean(photo)} title={photo?.name} onClose={() => setPhoto(null)}>
+            {photo && <div className="mes-trace-photo grid gap-2">
+                <style>{'.mes-overlay__panel:has(.mes-trace-photo){width:min(100%,72rem)}'}</style>
+                <Button variant="secondary" aria-pressed={zoomed} onClick={() => setZoomed(!zoomed)}><ZoomIn size={16} />{zoomed ? '适合窗口' : '放大原图'}</Button>
+                <div className="max-h-[70vh] overflow-auto rounded bg-slate-100"><img src={photo.url} alt={photo.name}
+                    style={zoomed ? { width: '200%', maxWidth: 'none' } : { width: '100%', maxHeight: '65vh', objectFit: 'contain' }} /></div>
+            </div>}
+        </AnimatedModal>
+    </Card>;
+}
+
+const measurementColumns = [
+    { key: 'id', label: '测项', value: (row) => row.name ?? row.id },
+    { key: 'value', label: '测量值', numeric: true, value: (row) => row.value }, { key: 'unit', label: '单位' },
+    { key: 'min', label: '下限', numeric: true, value: (row) => row.min ?? row.spec_min },
+    { key: 'max', label: '上限', numeric: true, value: (row) => row.max ?? row.spec_max },
+    { key: 'verdict', label: '判定', render: (row) => <Verdict value={row.verdict ?? row.passed} /> },
+];
+
+function TestReports({ tests, serial }) {
+    return <Card title="测试报告与原件" className="grid gap-3">
+        {!tests.length && <EmptyState title="暂无测试报告" />}
+        {tests.map((test) => <section key={test.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
+            <header className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                <h3 className="font-semibold">{test.run_key ?? `报告 #${test.id}`} · 循环 {test.cycle ?? '—'} <Verdict value={test.verdict} /></h3>
+                {test.evidence && <a className="mes-button mes-button--secondary" href={fileUrl(`evidence/${test.id}`, serial)} target="_blank" rel="noopener"><Download size={16} />下载原件</a>}
+            </header>
+            <p className="text-sm mes-muted">工序 {test.step_no ?? '—'} · 来源 {test.source ?? '—'} · {dateTime(test.tested_at)}{test.filename && ` · ${test.filename}`}</p>
+            {(test.sha256 ?? test.evidence_sha256) && <code className="w-fit max-w-full break-all rounded bg-slate-100 px-2 py-1 text-xs">SHA-256 {test.sha256 ?? test.evidence_sha256}</code>}
+            {test.measurements?.length > 0 && <DataTable label="测试测量值" columns={measurementColumns}
+                rows={test.measurements.map((row, index) => ({ ...row, tableKey: index }))} searchable={false} rowKey={(row) => row.tableKey} />}
+        </section>)}
+    </Card>;
+}
+
+function defectReasons(value) {
+    if (!value) return [];
+    if (Array.isArray(value)) return value;
+    if (typeof value === 'string') {
+        try { const parsed = JSON.parse(value); if (Array.isArray(parsed)) return parsed; }
+        catch { /* The legacy field may contain a plain-text reason. */ }
+    }
+    return [value];
+}
+
+function ReworkHistory({ rows }) {
+    return <Card title="返工与坏件记录" className="grid gap-3">
+        {!rows.length && <EmptyState title="暂无返工或坏件记录" />}
+        {rows.map((row) => {
+            const cases = row.bad_part_cases?.length ? row.bad_part_cases : row.bad_part_case ? [row.bad_part_case] : [];
+            return <section key={row.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
+                <h3 className="font-semibold">返工工序 {row.target_step ?? '—'} · 复测工序 {row.test_step ?? '—'} <Badge>{row.status}</Badge></h3>
+                <Facts fields={[
+                    ['开启时间', dateTime(row.created_at ?? row.opened_at)], ['修复时间', dateTime(row.repaired_at)], ['关闭时间', dateTime(row.closed_at)],
+                    ['处理人员', row.actor_name ?? row.claimed_by_name ?? row.opened_by_name], ['返工原因', row.reason], ['修复备注', row.repair_notes],
+                ]} />
+                {cases.map((item, index) => <div className="rounded border-l-4 border-amber-400 bg-amber-50 p-2" key={`${item.id}:${index}`}>
+                    <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{item.status}</Badge>
+                    <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
+                </div>)}
+            </section>;
+        })}
+    </Card>;
+}
+
+function ShippedDossier({ data }) {
+    const process = data.process_inspections ?? {};
+    const shipment = data.shipment ?? {};
+    const serial = data.serial;
+    return <div className="mes-stack">
+        <Card className="border-t-4 border-t-teal-600" title={<span className="flex items-center gap-2"><PackageCheck size={21} />{serial}</span>} actions={<Badge tone="ok">已发运</Badge>}>
+            <Facts fields={[
+                ['产品', data.product], ['版本', data.product_revision ?? data.revision_code ?? data.revision], ['生产工单', data.order],
+                ['发运时间', dateTime(data.shipped_at)], ['FQC 签署', process.fqc_by_name], ['FQC 签署时间', dateTime(process.fqc_at)],
+            ]} />
+        </Card>
+        <MaterialTreeView serial={serial} tree={data.material_tree ?? []} materials={data.materials ?? []} />
+        <ProcessInspections process={process} serial={serial} />
+        <TestReports tests={data.tests ?? []} serial={serial} />
+        <ReworkHistory rows={data.reworks ?? []} />
+        <Card title="发运与随货单据" actions={(data.packing_list_available ?? shipment.packing_list_available) && (
+            <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={16} />下载出厂装箱单 PDF</a>
+        )}>
+            <Facts fields={[
+                ['发运单号', shipment.shipment_no], ['ERP 参考号', shipment.erp_reference], ['发运确认时间', dateTime(shipment.confirmed_at)],
+                ['客户', shipment.customer_name], ['销售单号', shipment.sales_order_ref], ['销售行号', shipment.sales_order_line],
+                ['MES 入库单号', shipment.receipt_document_no], ['MES 出库单号', shipment.issue_document_no], ['成品库位', shipment.fg_bin_code],
+                ['箱码', shipment.carton_code ?? data.packing?.carton], ['托盘码', shipment.pallet_code ?? data.packing?.pallet],
+            ]} />
+        </Card>
+    </div>;
+}
+
+function SearchForm({ internal, term, type, onSearch, busy }) {
+    const [input, setInput] = useState(term);
+    const [searchType, setSearchType] = useState(type);
+    return <Card>
+        <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (input.trim()) onSearch(input.trim(), searchType); }}>
+            {internal && <Select label="标识类型" options={types} value={searchType} onChange={(event) => setSearchType(event.target.value)} />}
+            <div className="min-w-52 flex-1"><Input scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={255} required autoComplete="off"
+                value={input} onChange={(event) => setInput(event.target.value)} placeholder={internal ? '扫描或输入标识' : '扫描或输入整机出厂 SN'} /></div>
+            <Button type="submit" disabled={busy}><Search size={17} />{busy ? '查询中…' : '查询'}</Button>
+        </form>
+    </Card>;
+}
+
+export default function TracePage() {
+    const { user, role, can } = useAuth();
+    const internalAllowed = !user?.is_after_sales && role !== 'after-sales' && (can('view work orders') || can('trace.internal'));
+    const [params, setParams] = useSearchParams();
+    const internal = internalAllowed && params.get('view') !== 'after-sales';
+    const view = internal ? 'internal' : 'after-sales';
+    const term = (params.get(internal ? 'q' : 'serial') ?? '').trim();
+    const rawType = params.get('type') ?? '';
+    const type = internal ? ({ wo: 'work_order', order: 'work_order', unit: 'serial' }[rawType] ?? rawType) : '';
+    const id = useId();
+    const lookup = usePolledResource(async ({ signal }) => {
+        const query = new URLSearchParams(internal ? { q: term } : { serial: term });
+        if (internal && type) query.set('type', type);
+        const endpoint = internal ? 'trace/search' : 'after-sales/unit';
+        return (await api(`${MES_API}/${endpoint}?${query}`, { signal, cache: 'no-store' })).data;
+    }, { enabled: Boolean(user?.id && term), deps: [user?.id, view, term, type], intervalMs: 0 });
+
+    function search(nextTerm, nextType) {
+        if (nextTerm === term && nextType === type) { lookup.refresh(); return; }
+        const query = new URLSearchParams({ view, [internal ? 'q' : 'serial']: nextTerm });
+        if (internal && nextType) query.set('type', nextType);
+        setParams(query);
+    }
+
+    return <PageTransition className="mes-stack">
+        <header className="mes-page-heading"><h1 className="flex items-center gap-2"><ScanBarcode size={25} />{internalAllowed ? '产品追溯' : '售后整机出厂追溯（只读）'}</h1></header>
+        {internalAllowed && <AnimatedTabs id={id} label="追溯门户" tabs={tabs} value={view} onChange={(next) => { if (next !== view) setParams({ view: next }); }} />}
+        <div className="mes-stack" {...(internalAllowed ? { role: 'tabpanel', id: `${id}-panel-${view}`, 'aria-labelledby': `${id}-tab-${view}` } : {})}>
+            <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
+            {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
+                {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
+            </InlineAlert>}
+            {lookup.data && (internal ? <InternalResult key={`${term}:${type}`} result={lookup.data} /> : <ShippedDossier key={term} data={lookup.data} />)}
+        </div>
+    </PageTransition>;
+}

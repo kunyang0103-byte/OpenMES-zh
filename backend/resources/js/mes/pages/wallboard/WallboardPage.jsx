@@ -1,0 +1,213 @@
+import React, { useEffect, useId, useState } from 'react';
+import { Activity, ArrowLeft, Factory, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
+import { motion } from 'motion/react';
+import { Link } from 'react-router-dom';
+import { AnimatedNumber, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import Button from '../../components/ui/Button.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { usePolledResource } from '../../lib/realtime.js';
+import JsonImportModal from './JsonImportModal.jsx';
+import StaffingDrawer from './StaffingDrawer.jsx';
+
+const decimal = (number) => number.toFixed(2);
+const percent = (number) => `${number.toFixed(1)}%`;
+const statusLabels = { running: '在产运行', idle: '空闲待料', stopped: '停线异常', attention: '运行异常' };
+const boardStyle = `
+    .mes-tv { --tv-bg:#edf3f7; --tv-panel:#fff; --tv-border:#cbd9e3; --tv-text:#122c42; --tv-muted:#465f71; --tv-accent:#087974; --tv-track:#dbe8ee; background:var(--tv-bg); color:var(--tv-text); font-variant-numeric:tabular-nums; min-height:100dvh; padding:clamp(1rem,2.4vw,2.6rem); }
+    .mes-tv[data-theme=dark] { color-scheme:dark; --tv-bg:#081422; --tv-panel:#102133; --tv-border:#294054; --tv-text:#eef8ff; --tv-muted:#a9c1d3; --tv-accent:#57e2cf; --tv-track:#21374b; }
+    .mes-tv .mes-overlay { color-scheme:light; color:var(--color-mes-ink); }
+    .mes-tv__header,.mes-tv__controls,.mes-tv__line-head,.mes-tv__details { display:flex; align-items:center; flex-wrap:wrap; gap:.65rem 1rem; }
+    .mes-tv__header,.mes-tv__line-head { justify-content:space-between; }
+    .mes-tv__title { display:flex; align-items:center; gap:.75rem; font-size:clamp(1.65rem,3vw,3.1rem); font-weight:760; }
+    .mes-tv__title svg,.mes-tv__live { color:var(--tv-accent); }
+    .mes-tv__controls { align-items:flex-end; padding:.85rem; background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; }
+    .mes-tv .mes-tv__controls .mes-button,.mes-tv .mes-tv__controls .mes-input,.mes-tv__header .mes-button { color:var(--tv-text); background:var(--tv-panel); border:1px solid var(--tv-border); }
+    .mes-tv .mes-button:hover { border-color:var(--tv-accent); }
+    .mes-tv__meta { color:var(--tv-muted); }
+    .mes-tv__kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,9.2rem),1fr)); gap:.65rem; }
+    .mes-tv__tile,.mes-tv__line { background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; padding:clamp(.8rem,1.5vw,1.35rem); height:100%; }
+    .mes-tv__tile { border-top:2px solid var(--tv-accent); }
+    .mes-tv__tile p { color:var(--tv-muted); font-weight:620; }
+    .mes-tv__tile strong { display:block; color:var(--tv-accent); font-size:clamp(1.5rem,2.5vw,3.2rem); line-height:1.25; margin-top:.3rem; }
+    .mes-tv__grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr)); gap:1rem; }
+    .mes-tv__line { display:grid; align-content:start; gap:.85rem; }
+    .mes-tv__line h2 { font-size:clamp(1.25rem,2vw,2.3rem); font-weight:740; }
+    .mes-tv__state { display:inline-flex; align-items:center; gap:.55rem; white-space:nowrap; font-weight:670; }
+    .mes-tv__state i { display:block; width:.65rem; height:.65rem; border-radius:50%; background:#8296a7; }
+    .mes-tv__state[data-state=running] i { background:#22c985; animation:mes-tv-beacon 2.5s infinite; }
+    .mes-tv__state[data-state=stopped] i { background:#f15964; }
+    .mes-tv__state[data-state=attention] i { background:#e6a637; }
+    @keyframes mes-tv-beacon { 0%,100% { box-shadow:0 0 0 0 #22c98500; } 35% { box-shadow:0 0 0 .35rem #22c98545; } }
+    @media (prefers-reduced-motion:reduce) { .mes-tv__state[data-state=running] i { animation:none; } }
+    .mes-tv__work { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
+    .mes-tv__chip { padding:.15rem .5rem; border:1px solid var(--tv-border); border-radius:.3rem; background:var(--tv-track); }
+    .mes-tv__progress { height:.5rem; background:var(--tv-track); border-radius:.3rem; overflow:hidden; }
+    .mes-tv__progress div { height:100%; background:var(--tv-accent); transform-origin:left; }
+    .mes-tv__rank { display:grid; gap:.65rem; border-top:1px solid var(--tv-border); padding-top:.75rem; }
+    .mes-tv__rank h3 { font-weight:720; }
+    .mes-tv__step { display:grid; gap:.25rem; }
+    .mes-tv__step .mes-tv__progress { height:.28rem; }
+    :root:fullscreen .mes-tv,.mes-tv[data-fullscreen=true] { padding:clamp(.75rem,1.4vw,1.6rem); gap:.85rem; }
+    :root:fullscreen .mes-tv__controls,.mes-tv[data-fullscreen=true] .mes-tv__controls { padding:.45rem .65rem; gap:.45rem .65rem; }
+    :root:fullscreen .mes-tv__controls .mes-button,.mes-tv[data-fullscreen=true] .mes-tv__controls .mes-button { min-height:34px; }
+`;
+
+function Progress({ value, max, label }) {
+    const limit = Math.max(1, max);
+    const portion = max > 0 ? Math.min(value, max) : 0;
+    return <div className="mes-tv__progress" role="progressbar" aria-label={label} aria-valuenow={portion} aria-valuemax={limit}>
+        <motion.div initial={false} animate={{ scaleX: portion / limit }} transition={{ duration: 0.3 }} />
+    </div>;
+}
+
+function BoardKpis({ lines }) {
+    const sum = (key) => lines.reduce((total, line) => total + Number(line[key] ?? 0), 0);
+    const evaluated = sum('evaluated_units');
+    const running = lines.filter((line) => line.status === 'running' || (line.status === 'attention'
+        && (line.active_stations_count > 0 || line.active_work_orders?.some((order) => order.status === 'IN_PROGRESS')))).length;
+    const tiles = [
+        ['在产产线', <AnimatedNumber value={running} />],
+        ['实到 / 应到人数', <><AnimatedNumber value={sum('actual_headcount')} /> / <AnimatedNumber value={sum('planned_headcount')} /></>],
+        ['当日合格产量', <AnimatedNumber value={sum('good_output_today')} />],
+        ['在制 WIP', <AnimatedNumber value={sum('wip_units_count')} />],
+        ['一次合格率 FPY', evaluated ? <AnimatedNumber value={100 * sum('first_pass_units') / evaluated} format={percent} /> : '—'],
+        ['当前冻结/异常', <><AnimatedNumber value={sum('open_holds')} /> / <AnimatedNumber value={sum('ng_or_held_count')} /></>],
+        ['折算班组人时', <AnimatedNumber value={sum('crew_adjusted_man_hours')} format={decimal} />],
+    ];
+    return <StaggerList className="mes-tv__kpis">
+        {tiles.map(([label, value]) => <StaggerItem key={label}><section className="mes-tv__tile"><p>{label}</p><strong>{value}</strong></section></StaggerItem>)}
+    </StaggerList>;
+}
+
+function LineCard({ row }) {
+    const { line, shift, bottlenecks = [], active_work_orders: orders = [] } = row;
+    const status = row.status ?? row.state;
+    const output = Number(row.good_output_today ?? 0);
+    const target = Number(row.planned_output ?? 0);
+    const stepUnits = (step) => Number(step.waiting_units ?? 0) + Number(step.open_units ?? 0);
+    const max = Math.max(1, ...bottlenecks.map(stepUnits));
+    return <article className="mes-tv__line">
+        <header className="mes-tv__line-head">
+            <div><p className="mes-tv__meta">{line.code}{shift?.name && ` · ${shift.name}`}</p><h2>{line.name}</h2></div>
+            <span className="mes-tv__state" data-state={status}><i aria-hidden="true" />{statusLabels[status] ?? '状态未知'}</span>
+        </header>
+        <div className="mes-tv__work"><span className="mes-tv__meta">在制工单</span>{orders.length ? orders.map((order) => (
+            <span key={order.id} className="mes-tv__chip">{order.order_no}</span>
+        )) : '—'}</div>
+        <div>
+            <div className="mes-tv__details"><strong>{output} / {target}</strong><span className="mes-tv__meta">合格 / 计划产量</span></div>
+            <Progress value={output} max={target} label={`${line.name} 产量进度`} />
+        </div>
+        <div className="mes-tv__details">
+            <strong>实到 {row.actual_headcount ?? 0} / 应到 {row.planned_headcount ?? 0} 人 · 定编 ×{Number(row.crew_multiplier ?? 1).toFixed(3)}</strong>
+            <span>在用工位 {row.active_stations_count ?? 0} / {row.total_stations_count ?? 0}</span>
+        </div>
+        <p className="mes-tv__meta">记录工时 {decimal(Number(row.recorded_man_hours ?? 0))} h → 班组人时 {decimal(Number(row.crew_adjusted_man_hours ?? 0))} h</p>
+        <section className="mes-tv__rank">
+            <h3>Top 卡点工序排行</h3>
+            {bottlenecks.length ? bottlenecks.map((step) => <div className="mes-tv__step" key={`${step.work_order_id}:${step.step_no}`}>
+                <div className="mes-tv__line-head"><strong>{step.name ?? `工序 ${step.step_no}`}</strong><span className="mes-tv__meta">等待 {step.waiting_units} · 在做 {step.open_units} · 冻结 {step.held_units} · 最长 {Math.floor(step.longest_elapsed_seconds / 60)} 分</span></div>
+                <Progress value={stepUnits(step)} max={max} label={`${step.name ?? step.step_no}卡点数量`} />
+            </div>) : <p className="mes-tv__meta">暂无卡点</p>}
+        </section>
+    </article>;
+}
+
+export default function WallboardPage() {
+    const { user, can } = useAuth();
+    const [theme, setTheme] = useState('dark');
+    const [fullscreen, setFullscreen] = useState(false);
+    const [fullscreenError, setFullscreenError] = useState('');
+    const [paused, setPaused] = useState(false);
+    const [date, setDate] = useState('');
+    const [shift, setShift] = useState('');
+    const [shiftInput, setShiftInput] = useState('');
+    const [lineId, setLineId] = useState('');
+    const [modal, setModal] = useState(null);
+    const shiftsId = useId();
+    const filters = new URLSearchParams();
+    if (date) filters.set('business_date', date);
+    if (shift) filters.set('shift', shift);
+    if (lineId) filters.set('line_id', lineId);
+    const catalog = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard${date ? `?business_date=${date}` : ''}`, { signal, cache: 'no-store' })).data,
+        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), intervalMs: 0 });
+    const filtered = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard?${filters}`, { signal, cache: 'no-store' })).data,
+        { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), intervalMs: 0 });
+    const snapshot = shift || lineId ? filtered : catalog;
+    const listings = catalog.data?.lines ?? [];
+    const shiftNames = [...new Set(['白班', '夜班', ...listings.map((row) => row.shift?.name).filter(Boolean)])];
+    const businessDate = date || snapshot.data?.business_date || catalog.data?.business_date || '';
+    const lineOptions = listings.map(({ line, shift: lineShift }) => ({ ...line, shift: lineShift }));
+
+    const { refresh, loading, data, error } = snapshot;
+    useEffect(() => {
+        if (paused || loading || (!data && !error)) return;
+        // Keep the interval independent of the loaded snapshot so pausing preserves it.
+        const timer = setInterval(refresh, 15000);
+        return () => clearInterval(timer);
+    }, [paused, loading, data, error, refresh]);
+
+    useEffect(() => {
+        const sync = () => setFullscreen(document.fullscreenElement === document.documentElement);
+        document.addEventListener('fullscreenchange', sync);
+        sync();
+        return () => document.removeEventListener('fullscreenchange', sync);
+    }, []);
+
+    async function toggleFullscreen() {
+        setFullscreenError('');
+        try {
+            if (fullscreen) await document.exitFullscreen();
+            else await document.documentElement.requestFullscreen();
+        } catch {
+            setFullscreenError('当前浏览器无法切换全屏，请检查浏览器设置。');
+        }
+    }
+
+    return <main className="mes-tv mes-stack" data-theme={theme} data-fullscreen={fullscreen}>
+        <style>{boardStyle}</style>
+        <header className="mes-tv__header">
+            <h1 className="mes-tv__title"><Factory size={32} aria-hidden="true" />生产电视大屏</h1>
+            <div className="mes-tv__details">
+                <span className="mes-tv__live"><Activity size={16} aria-hidden="true" className="inline" /> {paused ? '轮询已暂停' : '实时轮询 · 15s'}</span>
+                <span className="mes-tv__meta">更新 <time dateTime={snapshot.data?.as_of}>{snapshot.data?.as_of ? new Date(snapshot.data.as_of).toLocaleTimeString('zh-CN', { hour12: false }) : '—'}</time></span>
+                <Link to="/" className="mes-button mes-button--secondary" onClick={() => { if (fullscreen) toggleFullscreen(); }}><ArrowLeft size={16} />返回工作台</Link>
+            </div>
+        </header>
+        <form className="mes-tv__controls" onSubmit={(event) => { event.preventDefault(); setShift(shiftInput.trim()); }}>
+            <Input label="生产日期" type="date" value={businessDate} onChange={(event) => setDate(event.target.value)} />
+            <Input label="班次" list={shiftsId} placeholder="当前班次" maxLength={64} value={shiftInput} onChange={(event) => setShiftInput(event.target.value)} />
+            <datalist id={shiftsId}>{shiftNames.map((name) => <option key={name} value={name} />)}</datalist>
+            <Button type="submit" variant="secondary">应用班次</Button>
+            <Select label="产线" value={lineId} onChange={(event) => setLineId(event.target.value)}>
+                <option value="">全部产线</option>{lineOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </Select>
+            <Button variant="secondary" onClick={() => setPaused(!paused)}>{paused ? <Play size={16} /> : <Pause size={16} />}{paused ? '恢复轮询' : '暂停轮询'}</Button>
+            <Button variant="secondary" onClick={snapshot.refresh}><RefreshCw size={16} />手动刷新</Button>
+            <Button variant="secondary" aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+                {theme === 'dark' ? <Moon size={16} /> : <Sun size={16} />}{theme === 'dark' ? '深色 TV 大屏' : '亮色办公'}
+            </Button>
+            <Button variant="secondary" aria-pressed={fullscreen} onClick={toggleFullscreen}>{fullscreen ? <Minimize size={16} /> : <Maximize size={16} />}{fullscreen ? '退出全屏' : '进入全屏'}</Button>
+            {can('execution.supervise') && <>
+                <Button variant="secondary" disabled={!lineOptions.length || !businessDate} onClick={() => setModal('staffing')}><Users size={16} />班组出勤填报</Button>
+                <Button variant="secondary" onClick={() => setModal('import')}><Upload size={16} />导入 JSON 模板</Button>
+            </>}
+        </form>
+        {fullscreenError && <InlineAlert tone="warning">{fullscreenError}</InlineAlert>}
+        {snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
+        {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}
+        {snapshot.data && <>
+            <BoardKpis lines={snapshot.data.lines} />
+            {snapshot.data.lines.length ? <StaggerList className="mes-tv__grid">
+                {snapshot.data.lines.map((row) => <StaggerItem key={row.line.id}><LineCard row={row} /></StaggerItem>)}
+            </StaggerList> : <EmptyState title="当前筛选无产线" />}
+        </>}
+        {modal === 'staffing' && <StaffingDrawer open lines={lineOptions} businessDate={businessDate} lineId={lineId} shift={shift} onClose={() => setModal(null)} onSaved={snapshot.refresh} />}
+        {modal === 'import' && <JsonImportModal open filters={filters} businessDate={businessDate} onClose={() => setModal(null)} onImported={snapshot.refresh} />}
+    </main>;
+}
