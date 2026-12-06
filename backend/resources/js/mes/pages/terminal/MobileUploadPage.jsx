@@ -35,7 +35,9 @@ export function MobileUploadPage() {
         || (remaining === 0 ? '上传链接已过期。' : data?.remaining_uploads === 0 ? '上传次数已用完。' : '');
 
     useLayoutEffect(() => {
-        if (window.location.hash || pathToken) window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
+        if (window.location.hash || window.location.pathname !== '/mes/mobile-upload') {
+            window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
+        }
     }, [pathToken]);
     useEffect(() => () => upload.current?.abort(), []);
 

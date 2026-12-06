@@ -26,7 +26,7 @@ async function mount(path, permissions, { authenticated = true, role = 'engineer
     vi.stubGlobal('fetch', vi.fn(fetcher ?? (async () => (
         authenticated ? Response.json({
             ok: true,
-            data: { user: { id: 1, name: '测试用户' }, roles: [role], permissions, tenant_id: 12 },
+            data: { user: { id: 1, name: '测试用户' }, roles: [role].flat(), permissions, tenant_id: 12 },
         }) : Response.json({ ok: false }, { status: 401 })
     ))));
     await act(async () => root.render(<MotionConfig reducedMotion="never"><MesRouter /></MotionConfig>));
@@ -92,6 +92,39 @@ describe('MES navigation', () => {
         expect(window.location.pathname + window.location.search).toBe(path);
         expect(container.querySelector('main h2')).toBeNull();
     });
+
+    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings'])('keeps After Sales out of %s with overlapping grants', async (path) => {
+        await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
+        expect((await find('.mes-alert')).textContent).toContain('无权访问');
+        expect(window.location.pathname).toBe(path);
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('redirects After Sales from the entry to the real trace page and only shows trace in navigation', async () => {
+        await mount('/mes', ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
+        expect((await find('main h1')).textContent).toContain('售后整机出厂追溯');
+        expect(window.location.pathname).toBe('/mes/trace');
+        expect([...container.querySelectorAll('nav[aria-label="主导航"] a')].map((link) => link.pathname)).toEqual(['/mes/trace']);
+    });
+
+    it('uses the server home for a function assigned to the base Operator role', async () => {
+        await mount('/mes', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me' ? {
+            user: { id: 1 }, roles: ['Operator'], permissions: ['execution.ship'], default_home: '/mes/shipping',
+        } : [] }) });
+        expect((await find('main h1')).textContent).toBe('装车与发运');
+        expect(window.location.pathname).toBe('/mes/shipping');
+    });
+
+    it('opens the badge terminal for a paired browser outside the workspace', async () => {
+        await mount('/mes/terminal', [], { fetcher: async (path) => {
+            if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
+            expect(path).toBe('/station-terminal/session');
+            return Response.json({ station: { id: 1, name: '工位一' }, revision: 0, worker: null });
+        } });
+        expect((await find('main h1')).textContent).toContain('工位一');
+        expect(container.querySelector('.mes-shell')).toBeNull();
+        expect(window.location.pathname).toBe('/mes/terminal');
+    });
 });
 
 describe('MES forced password change', () => {
@@ -139,12 +172,13 @@ describe('MES mobile upload grant', () => {
     ])('clears the URL before requesting upload metadata from %s', async (url, token) => {
         await mount(url, [], { fetcher: async (path, options) => {
             expect(window.location.pathname + window.location.hash).toBe('/mes/mobile-upload');
-            expect(path).toBe('/api/mes/v1/mobile-photo');
-            expect(options.headers.get('Authorization')).toBe(`MesPhoto ${token}`);
+            expect(path).toBe('/api/mes/v1/mobile-upload/info');
+            expect(options.headers['X-Inspection-Token']).toBe(token);
             expect(options.credentials).toBe('omit');
-            return Response.json({ data: { field_label: '拍摄照片', max_bytes: 1024, media_types: ['image/png'] } });
+            return Response.json({ data: { item_label: '接线照片', remaining_uploads: 5 } });
         } });
-        expect((await find('input[type="file"]')).accept).toBe('image/png');
+        expect((await find('input[type="file"]')).getAttribute('capture')).toBe('environment');
+        expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });
 });

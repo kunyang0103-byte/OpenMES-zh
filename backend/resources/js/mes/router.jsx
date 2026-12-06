@@ -1,7 +1,7 @@
 import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './lib/auth.jsx';
-import { currentPage, pages, toMesRoute } from './lib/navigation.js';
+import { canAccessPage, currentPage, pages, toMesRoute, tracePermissions } from './lib/navigation.js';
 import { PageTransition } from './components/MotionPrimitives.jsx';
 import AccessDenied from './components/ui/AccessDenied.jsx';
 import Button from './components/ui/Button.jsx';
@@ -10,20 +10,27 @@ import { ToastProvider } from './components/ui/ToastProvider.jsx';
 import MesShell from './layouts/MesShell.jsx';
 
 const LoginPage = lazy(() => import('./pages/LoginPage.jsx'));
-const HomePage = lazy(() => import('./pages/HomePage.jsx'));
-const TerminalPage = lazy(() => import('./pages/TerminalPage.jsx'));
-const WallboardPage = lazy(() => import('./pages/WallboardPage.jsx'));
-const MobileUploadPage = lazy(() => import('./pages/MobileUploadPage.jsx'));
+const HomeOverviewPage = lazy(() => import('./pages/home/HomeOverviewPage.jsx'));
+const TerminalPage = lazy(() => import('./pages/terminal/TerminalPage.jsx'));
+const WallboardPage = lazy(() => import('./pages/wallboard/WallboardPage.jsx'));
+const MobileUploadPage = lazy(() => import('./pages/terminal/MobileUploadPage.jsx'));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage.jsx'));
-const domain = (name) => lazy(() => import('./pages/DomainPages.jsx').then((module) => ({ default: module[name] })));
 
 const domainRoutes = [
-    [pages.products, domain('ProductsPage')], [pages.routes, domain('RoutesPage')], [pages.lines, domain('LinesPage')],
-    [pages.planning, domain('PlanningPage')], [pages.receiving, domain('ReceivingPage')],
-    [pages.issues, domain('IssuesPage')], [pages.inventory, domain('InventoryPage')],
-    [pages.orders, domain('OrdersPage')], [pages.order, domain('OrderPage')], [pages.preassembly, domain('PreassemblyPage')],
-    [pages.quality, domain('QualityPage')], [pages.shipping, domain('ShippingPage')], [pages.trace, domain('TracePage')],
-    [pages.settings, domain('SettingsPage')],
+    [pages.products, lazy(() => import('./pages/engineering/ProductsPage.jsx'))],
+    [pages.routes, lazy(() => import('./pages/engineering/RouteDesignerPage.jsx'))],
+    [pages.lines, lazy(() => import('./pages/engineering/LinesWorkstationsPage.jsx'))],
+    [pages.planning, lazy(() => import('./pages/planning/PlanningPage.jsx'))],
+    [pages.receiving, lazy(() => import('./pages/warehouse/ReceivingPage.jsx'))],
+    [pages.issues, lazy(() => import('./pages/warehouse/MaterialVouchersPage.jsx'))],
+    [pages.inventory, lazy(() => import('./pages/warehouse/InventoryErpPage.jsx'))],
+    [pages.orders, lazy(() => import('./pages/orders/OrdersListPage.jsx'))],
+    [pages.order, lazy(() => import('./pages/orders/OrderTravelerPage.jsx'))],
+    [pages.preassembly, lazy(() => import('./pages/preassembly/PreassemblyPage.jsx'))],
+    [pages.quality, lazy(() => import('./pages/quality/QualityPage.jsx'))],
+    [pages.shipping, lazy(() => import('./pages/shipping/ShippingPage.jsx'))],
+    [pages.trace, lazy(() => import('./pages/trace/TracePage.jsx'))],
+    [pages.settings, lazy(() => import('./pages/settings/SettingsPage.jsx'))],
 ];
 
 function Loading() {
@@ -49,13 +56,17 @@ function RequireSession({ children }) {
     return children;
 }
 
-function RequirePermission({ page, children }) {
-    const { hasAny } = useAuth();
-    if (hasAny(page.permissions)) return children;
+function RequirePermission({ page, children, allowGuest = false }) {
+    const auth = useAuth();
+    const { search } = useLocation();
+    const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
+    if (allowGuest && auth.status === 'guest') return children;
+    if (canAccessPage(page, auth) && (!Object.hasOwn(tracePermissions, view) || auth.hasAny(tracePermissions[view]))) return children;
+    const title = view === 'internal' ? '内部追溯' : page.title;
     return (
         <PageTransition className="mes-stack">
             <header className="mes-page-heading"><h1>{page.title}</h1></header>
-            <AccessDenied title={page.title} />
+            <AccessDenied title={title} />
         </PageTransition>
     );
 }
@@ -63,7 +74,7 @@ function RequirePermission({ page, children }) {
 function HomeEntry() {
     const { home, role } = useAuth();
     if (home !== '/mes' && role !== 'supervisor') return <Navigate to={toMesRoute(home)} replace />;
-    return <RequirePermission page={pages.home}><HomePage /></RequirePermission>;
+    return <RequirePermission page={pages.home}><HomeOverviewPage /></RequirePermission>;
 }
 
 function Workspace() {
@@ -77,16 +88,23 @@ function RouteContent({ children }) {
     return <Suspense fallback={<Loading />}>{children}</Suspense>;
 }
 
+function TerminalEntry() {
+    const { status } = useAuth();
+    // A bound station uses badge authentication independently of personal login.
+    if (!['guest', 'authenticated'].includes(status)) return <RequireSession />;
+    return <RequirePermission page={pages.terminal} allowGuest><RouteContent><TerminalPage /></RouteContent></RequirePermission>;
+}
+
 export function MesRoutes() {
     const { pathname } = useLocation();
     const standaloneGrant = ['/mobile-upload', '/mobile-photo'].includes(pathname) || pathname.startsWith('/mobile-upload/');
 
     return (
-        <AuthProvider enabled={!standaloneGrant && pathname !== '/terminal'}>
+        <AuthProvider enabled={!standaloneGrant}>
             <ToastProvider>
                 <Routes>
                     <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
-                    <Route path="/terminal" element={<RouteContent><TerminalPage /></RouteContent>} />
+                    <Route path="/terminal" element={<TerminalEntry />} />
                     <Route path="/wallboard" element={<RequireSession><RouteContent><RequirePermission page={pages.wallboard}><WallboardPage /></RequirePermission></RouteContent></RequireSession>} />
                     <Route path="/mobile-upload/:token?" element={<RouteContent><MobileUploadPage /></RouteContent>} />
                     <Route path="/mobile-photo" element={<RouteContent><MobileUploadPage /></RouteContent>} />

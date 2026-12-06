@@ -5,7 +5,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { multipart } from './terminalApi.js';
 
 export default function InlineTestPanel({ job, busy, action, request }) {
-    const { test, mode, review_pending: reviewPending } = job.next;
+    const { test, mode, review_pending: reviewPending, measurement_definitions: definitions = [] } = job.next;
     const canRun = job.mine && test?.can_test;
     const reviews = reviewPending && job.presented
         ? test.reports.filter((report) => report.status === 'review' && report.task_id === test.task) : [];
@@ -38,6 +38,11 @@ export default function InlineTestPanel({ job, busy, action, request }) {
                     <label className="st-field">测试判定<select name="verdict"><option value="pass">合格</option>
                         <option value="fail">不合格</option><option value="rework">返工</option></select></label>
                 </div>
+                {definitions.length > 0 && <ol className="list-decimal pl-5" aria-label="实测值录入顺序">
+                    {definitions.map(({ id, unit, min, max }) => <li key={id}>
+                        {id}{unit && ` (${unit})`}{min != null && ` · 下限 ${min}`}{max != null && ` · 上限 ${max}`}
+                    </li>)}
+                </ol>}
                 <label className="st-field">实测值（按工艺规定顺序，每行一项）
                     <textarea name="measurements" required rows={4} />
                 </label>

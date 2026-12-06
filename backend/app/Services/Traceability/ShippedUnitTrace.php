@@ -36,16 +36,23 @@ class ShippedUnitTrace
         $unit->load([
             'workOrder' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
             'workOrder.productType' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
+            'workOrder.productRevision' => fn ($q) => $q->withTrashed()->whereHas('productType', fn ($product) => $product->withTrashed()
+                ->where('tenant_id', $unit->tenant_id)),
             'carton' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
         $card = $this->card($unit);
+        $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
+            ->where('work_order_id', $card->work_order_id)->value('plan') : null;
+        $revision = $releasePlan === null ? null : (json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR)['revision'] ?? null);
         [$materials, $tree] = $this->materialGraph($unit);
 
         return [
             'serial' => $unit->serial_no,
             'order' => $unit->workOrder?->order_no,
             'product' => $unit->workOrder?->productType?->name,
+            'product_revision' => $revision ?? $unit->workOrder?->process_snapshot['revision']['revision_code']
+                ?? $unit->workOrder?->productRevision?->revision_code,
             'materials' => $materials,
             'material_tree' => $tree,
             'process_inspections' => $this->inspections($unit, $card),

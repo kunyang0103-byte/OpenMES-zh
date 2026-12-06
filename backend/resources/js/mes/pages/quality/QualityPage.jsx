@@ -145,7 +145,7 @@ function RouteReview({ row, revision, onApproved }) {
     const [error, setError] = useState('');
     const info = route.data?.inspection;
     const frozen = info?.frozen;
-    const author = route.data?.draft?.edited_by_name ?? route.data?.draft?.edited_by;
+    const author = row.draft_author_name ?? route.data?.draft?.edited_by_name ?? route.data?.draft?.edited_by;
 
     async function approve() {
         if (busy || !info?.may_approve) return;

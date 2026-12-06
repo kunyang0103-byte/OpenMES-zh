@@ -302,6 +302,10 @@ class MesExecutionBffTest extends TestCase
             'station_id' => $stations[1]->id])->assertCreated()->json('data.id');
         $badge = $this->badge('operator', 1);
         $focus = ['unit' => $id, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
+        $this->postJson('/station-terminal/scan', ['code' => $serial, 'operation' => (string) Str::uuid()], $badge)
+            ->assertOk()->assertJsonPath('status', 'started');
+        $this->getJson('/station-terminal/work?'.http_build_query($focus), $badge)->assertOk()
+            ->assertJsonPath('job.next.measurement_definitions.0', ['id' => 'pressure', 'unit' => 'MPa', 'min' => 1, 'max' => 1.5]);
         $body = ['focus' => json_encode($focus), 'task' => $task, 'run_key' => 'MANUAL-API', 'verdict' => 'pass',
             'ended_at' => now()->toIso8601String(), 'reason' => 'Manual readings recorded.',
             'measurements' => json_encode([['id' => 'pressure', 'value' => '1.2', 'unit' => 'MPa']])];
@@ -368,7 +372,10 @@ class MesExecutionBffTest extends TestCase
         $item = $this->postJson("$url/scan", ['code' => $dispatch])->assertOk()->assertJsonPath('data.scan.result', 'loaded')->json('data.item.id');
         $this->postJson("$url/items/$item/unload")->assertOk()->assertJsonPath('data.scan.result', 'removed');
         $this->postJson("$url/scan", ['code' => $dispatch])->assertOk()->assertJsonPath('data.scan.result', 'loaded');
-        $this->postJson("$url/confirm")->assertOk()->assertJsonPath('data.shipment.status', 'confirmed')->assertJsonPath('data.packing_list.items.0.serial', $serial);
+        $issueDocuments = $this->postJson("$url/confirm")->assertOk()->assertJsonPath('data.shipment.status', 'confirmed')
+            ->assertJsonPath('data.packing_list.items.0.serial', $serial)->assertJsonCount(1, 'data.issue_documents')
+            ->assertJsonStructure(['data' => ['issue_documents' => [['document_no', 'posted_at']]]])->json('data.issue_documents');
+        $this->getJson($url)->assertOk()->assertJsonPath('data.issue_documents', $issueDocuments);
         $this->assertDatabaseHas('serial_units', ['id' => $id, 'status' => SerialUnit::STATUS_SHIPPED]);
 
         $afterSales = User::factory()->create(['tenant_id' => $operator->tenant_id, 'force_password_change' => false]);
@@ -377,7 +384,7 @@ class MesExecutionBffTest extends TestCase
         $this->app['auth']->forgetGuards();
         $this->actingAs($afterSales, 'web')->withCookie(config('session.cookie'), Str::random(40));
         $trace = $this->get(self::API."/after-sales/unit?serial=$serial")->assertOk()
-            ->assertJsonPath('data.shipment.packing_list_available', true)->json('data');
+            ->assertJsonPath('data.shipment.packing_list_available', true)->assertJsonPath('data.product_revision', 'A')->json('data');
         $this->get($trace['tests'][0]['evidence'])->assertOk()->assertContent('Pressure 1.2 MPa');
         $pdf = $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $digest = hash('sha256', $pdf->getContent());

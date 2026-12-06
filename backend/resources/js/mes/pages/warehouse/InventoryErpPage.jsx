@@ -145,17 +145,16 @@ function BinForm({ bin, warehouses, onSaved }) {
     return <form className="mes-form" onSubmit={save}>
         {bin ? <Input label="所属仓库" readOnly value={bin.warehouse ? `${bin.warehouse.code} · ${bin.warehouse.name}` : `#${bin.warehouse_id}`}
             hint="所属仓库创建后不可变更。" />
-            : <>
-                <Input label="所属仓库 ID" type="text" inputMode="numeric" pattern="[1-9][0-9]*" required list="mes-warehouse-options" value={warehouseId}
-                    hint="可选已有仓库，或填写仓库主数据 ID。所属仓库创建后不可变更。" onChange={(event) => setWarehouseId(event.target.value)} />
-                <datalist id="mes-warehouse-options">{warehouses.map((item) => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}</datalist>
-            </>}
+            : <Select label="所属仓库" required value={warehouseId} onChange={(event) => setWarehouseId(event.target.value)}>
+                <option value="">{warehouses.length ? '请选择仓库' : '暂无仓库'}</option>
+                {warehouses.map((item) => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}
+            </Select>}
         <Input label="库位编码" required maxLength={128} value={code} onChange={(event) => setCode(event.target.value)} />
         <Input label="库位名称" required maxLength={160} value={name} onChange={(event) => setName(event.target.value)} />
         <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用库位</label>
         <label><input type="checkbox" checked={quarantine} onChange={(event) => setQuarantine(event.target.checked)} /> 待处理隔离区 (Quarantine)</label>
         {error && <InlineAlert tone="danger" title="保存库位失败">{error}</InlineAlert>}
-        <Button type="submit" disabled={busy || !code.trim() || !name.trim()}>{busy ? '保存中…' : '保存库位'}</Button>
+        <Button type="submit" disabled={busy || !code.trim() || !name.trim() || (!bin && !warehouseId)}>{busy ? '保存中…' : '保存库位'}</Button>
     </form>;
 }
 
@@ -165,7 +164,7 @@ function WarehouseBins({ canManage }) {
     const [notice, setNotice] = useState('');
     const resource = useInventoryList('bins', { is_active: status });
     const rows = resource.data?.data ?? [];
-    const warehouses = [...new Map(rows.filter((row) => row.warehouse).map((row) => [row.warehouse_id, row.warehouse])).values()];
+    const warehouses = resource.data?.meta?.warehouses ?? [];
     const columns = [
         { key: 'warehouse', label: '仓库', value: (row) => row.warehouse?.code, render: (row) => row.warehouse ? `${row.warehouse.code} · ${row.warehouse.name}` : `#${row.warehouse_id}` },
         { key: 'code', label: '库位编码', render: (row) => <strong>{row.code}</strong> },

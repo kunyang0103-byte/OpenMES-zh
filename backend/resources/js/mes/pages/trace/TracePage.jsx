@@ -12,6 +12,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import MaterialTreeView from './MaterialTreeView.jsx';
 
@@ -325,8 +326,9 @@ function SearchForm({ internal, term, type, onSearch, busy }) {
 }
 
 export default function TracePage() {
-    const { user, role, can } = useAuth();
-    const internalAllowed = !user?.is_after_sales && role !== 'after-sales' && (can('view work orders') || can('trace.internal'));
+    const { user, hasAny } = useAuth();
+    const internalAllowed = hasAny(tracePermissions.internal);
+    const showTabs = internalAllowed && hasAny(tracePermissions['after-sales']);
     const [params, setParams] = useSearchParams();
     const internal = internalAllowed && params.get('view') !== 'after-sales';
     const view = internal ? 'internal' : 'after-sales';
@@ -350,8 +352,8 @@ export default function TracePage() {
 
     return <PageTransition className="mes-stack">
         <header className="mes-page-heading"><h1 className="flex items-center gap-2"><ScanBarcode size={25} />{internalAllowed ? '产品追溯' : '售后整机出厂追溯（只读）'}</h1></header>
-        {internalAllowed && <AnimatedTabs id={id} label="追溯门户" tabs={tabs} value={view} onChange={(next) => { if (next !== view) setParams({ view: next }); }} />}
-        <div className="mes-stack" {...(internalAllowed ? { role: 'tabpanel', id: `${id}-panel-${view}`, 'aria-labelledby': `${id}-tab-${view}` } : {})}>
+        {showTabs && <AnimatedTabs id={id} label="追溯门户" tabs={tabs} value={view} onChange={(next) => { if (next !== view) setParams({ view: next }); }} />}
+        <div className="mes-stack" {...(showTabs ? { role: 'tabpanel', id: `${id}-panel-${view}`, 'aria-labelledby': `${id}-tab-${view}` } : {})}>
             <SearchForm key={`${view}:${term}:${type}`} internal={internal} term={term} type={type} onSearch={search} busy={lookup.loading} />
             {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
                 {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}

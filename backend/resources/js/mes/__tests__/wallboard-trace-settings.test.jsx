@@ -265,7 +265,8 @@ describe('整机追溯', () => {
             expect(url).toBe(`${apiRoot}/trace/search?q=WO-12&type=work_order`);
             return ok({ type: 'work_order', order: { id: 12, order_no: 'WO-12', status: 'IN_PROGRESS' }, units: [] });
         }, { path: '/trace?q=WO-12&type=work_order', permissions: ['view work orders'] });
-        expect(container.querySelector('button[role="tab"][aria-selected="true"]').textContent).toBe('内部全链路追溯');
+        expect(container.querySelector('h1').textContent).toBe('产品追溯');
+        expect(container.querySelector('[role="tablist"]')).toBeNull();
         expect(container.querySelector('a[href="/orders/12"]').textContent).toBe('打开生产工单');
     });
 });

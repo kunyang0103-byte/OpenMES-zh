@@ -46,8 +46,11 @@ class RouteVersionController extends Controller
         $page = $request->paginate($rows);
         $versions = DB::table('execution_route_versions')->whereIn('product_revision_id', $page->getCollection()->modelKeys())
             ->latest('version')->get()->groupBy('product_revision_id');
+        $authors = User::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereKey($versions->flatten(1)->where('version', 0)->pluck('edited_by')->filter()->unique()->values()->all())
+            ->pluck('name', 'id');
 
-        return Api::page($page, function (ProductRevision $revision) use ($actor, $versions) {
+        return Api::page($page, function (ProductRevision $revision) use ($actor, $versions, $authors) {
             $rows = $versions->get($revision->id, collect());
             $latest = $rows->first(fn ($row) => $row->version > 0);
             $draft = $rows->firstWhere('version', 0);
@@ -58,6 +61,7 @@ class RouteVersionController extends Controller
                 'template' => $revision->processTemplate->only('id', 'name', 'version', 'is_active'),
                 'published' => $latest ? $this->version($latest) : null,
                 'has_draft' => $draft !== null,
+                'draft_author_name' => $authors->get($draft?->edited_by),
                 'quality_review_status' => match (true) {
                     $inspection === null => ($latest?->quality_by ? 'reviewed' : 'not_required'),
                     ! $inspection['valid'] => 'invalid',

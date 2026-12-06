@@ -134,6 +134,8 @@ class MesEngineeringBffTest extends TestCase
             ->assertJsonPath('data.inspection.may_publish', false)->assertJsonPath('data.save.previous_token', $draft['token'])
             ->assertJsonPath('data.save.request_id', 'refill-first-save')->json('data');
         $firstToken = $token = $save['save']['token'];
+        $this->getJson(self::API.'/routes?q=REFILL')->assertOk()->assertJsonPath('data.0.quality_review_status', 'pending')
+            ->assertJsonPath('data.0.draft_author_name', $engineer->name);
         $this->assertTrue(Str::isUlid($token));
         $this->assertNotSame($draft['token'], $token);
         $this->putJson($route.'/draft', ['token' => $draft['token'], 'design' => [...$design, 'title' => 'Stale tab']])

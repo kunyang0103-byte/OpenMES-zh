@@ -31,7 +31,6 @@ export default function ShippingPage() {
     const [listVersion, setListVersion] = useState(0);
     const [creating, setCreating] = useState(false);
     const [working, setWorking] = useState(false);
-    const [receipt, setReceipt] = useState(null);
     const [mobilePanel, setMobilePanel] = useState('manifest');
     const writeLock = useRef(false);
     const detailRequest = useRef(null);
@@ -60,7 +59,7 @@ export default function ShippingPage() {
         return () => controller.abort();
     }, [selection, detailVersion]);
 
-    async function mutate(suffix, body, receiptAction = false) {
+    async function mutate(suffix, body) {
         if (writeLock.current || creating || !active || !isOpen(active)) return null;
         const current = active;
         detailRequest.current?.abort();
@@ -79,10 +78,10 @@ export default function ShippingPage() {
                     recent_scans: [data.scan, ...(current.recent_scans ?? []).filter((scan) => scan.id !== data.scan.id)].slice(0, 200),
                 });
             } else {
-                setActive({ ...(data.shipment ?? data), recent_scans: current.recent_scans });
-                if (receiptAction) {
-                    setReceipt({ shipmentId: current.id, packing: data.packing_list, issue: null, issuePending: Boolean(data.packing_list?.items?.length) });
-                }
+                setActive({
+                    ...(data.shipment ?? data), recent_scans: current.recent_scans,
+                    issue_documents: data.issue_documents ?? [],
+                });
             }
             refreshList();
             return data;
@@ -91,31 +90,6 @@ export default function ShippingPage() {
             setWorking(false);
         }
     }
-
-    useEffect(() => {
-        if (!receipt?.issuePending) return;
-        const controller = new AbortController();
-        const sn = receipt.packing.items[0].serial;
-        async function readIssue() {
-            let issue = null;
-            let issuePostedAt = null;
-            try {
-                const { data } = await api(`${MES_API}/after-sales/unit?serial=${encodeURIComponent(sn)}`, { signal: controller.signal });
-                if (data.shipment?.shipment_no === receipt.packing.shipment_no) issue = data.shipment.issue_document_no;
-                if (issue) {
-                    const query = new URLSearchParams({ type: 'product_issue', q: issue });
-                    const stock = await api(`${MES_API}/warehouse/erp/reconciliation?${query}`, { signal: controller.signal });
-                    issuePostedAt = stock.data.stock_documents.find((doc) => doc.document_no === issue)?.posted_at;
-                }
-            } catch {
-                // The shipment is already confirmed, even when the operator cannot read its stock document.
-            }
-            if (!controller.signal.aborted) setReceipt((current) => current.shipmentId === receipt.shipmentId
-                ? { ...current, issuePending: false, issue, issuePostedAt, sampleSerial: sn } : current);
-        }
-        readIssue();
-        return () => controller.abort();
-    }, [receipt]);
 
     const pending = working || creating;
 
@@ -140,7 +114,7 @@ export default function ShippingPage() {
                     <motion.div key={selection ?? 'empty'} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.15 }}>
                         {active ? <LoadingPanel shipment={active} busy={pending} mutate={mutate}
-                            focusToken={mobilePanel} receipt={receipt?.shipmentId === active.id ? receipt : null} activeError={activeError}
+                            focusToken={mobilePanel} activeError={activeError}
                             refresh={() => { setActiveError(''); setDetailVersion((value) => value + 1); }} />
                             : <Card title="扫码装车与发运确认">
                                 {activeError ? <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => openShipment(selection)}>重试</Button>}>{activeError}</InlineAlert>
@@ -350,7 +324,7 @@ function ShipmentBadge({ shipment }) {
     return <Badge tone={tones[shipment.status]}>{shipmentLabel(shipment)}</Badge>;
 }
 
-function LoadingPanel({ shipment, busy, mutate, refresh, activeError, receipt, focusToken }) {
+function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken }) {
     const scanner = useRef(null);
     const [code, setCode] = useState('');
     const [feedback, setFeedback] = useState(null);
@@ -373,7 +347,7 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, receipt, f
     async function write(action, body = {}) {
         setError('');
         try {
-            const data = await mutate(action, body, action === 'confirm');
+            const data = await mutate(action, body);
             if (!data) return;
             if (data.scan) {
                 const success = ['loaded', 'removed'].includes(data.scan.result);
@@ -420,10 +394,10 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, receipt, f
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
                 {shipment.status === 'confirmed' && <InlineAlert tone="ok" title="装车已确认，发运已过账">
                     <p>确认时间 {shipment.confirmed_at ?? '—'}</p>
-                    {receipt?.issuePending && <p>正在查询成品出库单…</p>}
-                    {receipt?.issue && <p>成品出库单 {receipt.issue} · SN {receipt.sampleSerial}</p>}
-                    {receipt?.issuePostedAt && <p>成品出库过账时间 {receipt.issuePostedAt}</p>}
-                    {receipt && !receipt.issuePending && !receipt.issue && <p>当前回执未返回可见的成品出库单号。</p>}
+                    {shipment.issue_documents?.map((document) => <div key={document.document_no}>
+                        <p>成品出库单 {document.document_no}</p>
+                        <p>成品出库过账时间 {document.posted_at}</p>
+                    </div>)}
                 </InlineAlert>}
                 <section aria-label="清单容器">
                     <h3 className="mb-2 font-semibold">清单容器</h3>

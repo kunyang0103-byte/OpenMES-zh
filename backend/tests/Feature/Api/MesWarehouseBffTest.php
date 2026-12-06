@@ -5,6 +5,7 @@ namespace Tests\Feature\Api;
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
+use App\Models\MaterialLot;
 use App\Models\OpeningStockCount;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
@@ -288,7 +289,9 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->postJson(self::WAREHOUSE."/receiving/receipts/{$rows[0]['id']}/put-away", [
             'lot_code' => $rows[0]['lot_code'], 'location_code' => 'CDU-R01',
         ])->assertOk()->assertJsonPath('data.receipt.status', 'put_away');
-        $warehouse->getJson(self::WAREHOUSE.'/inventory/materials?q='.$rows[0]['lot_code'])->assertOk()->assertJsonPath('data.0.bin.code', 'CDU-R01');
+        MaterialLot::where('lot_number', $rows[0]['lot_code'])->update(['expiry_date' => '2027-12-06']);
+        $warehouse->getJson(self::WAREHOUSE.'/inventory/materials?q='.$rows[0]['lot_code'])->assertOk()
+            ->assertJsonPath('data.0.bin.code', 'CDU-R01')->assertJsonPath('data.0.expiry_date', '2027-12-06');
         $warehouse->getJson(self::WAREHOUSE.'/inventory/finished-goods')->assertOk()->assertJsonCount(0, 'data');
     }
 
@@ -319,7 +322,8 @@ class MesWarehouseBffTest extends TestCase
         $this->putJson(self::WAREHOUSE."/bins/$id", ['warehouse_id' => $otherWarehouse->id, 'is_quarantine' => true])
             ->assertUnprocessable()->assertJsonValidationErrors(['warehouse_id']);
         $this->getJson(self::WAREHOUSE.'/bins?q=BFF-BIN')->assertOk()->assertJsonPath('data.0.is_quarantine', false)
-            ->assertJsonPath('data.0.warehouse_id', $this->fixture['line']->warehouse_id);
+            ->assertJsonPath('data.0.warehouse_id', $this->fixture['line']->warehouse_id)
+            ->assertJsonFragment($otherWarehouse->only('id', 'code', 'name'));
     }
 
     private function planInput(int $quantity = 4): array

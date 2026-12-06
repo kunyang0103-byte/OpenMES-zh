@@ -15,10 +15,11 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
         <ul className="st-materials">{materials.map((row) => {
             const key = materialKey(row);
             const complete = row.installed === row.required && !row.invalid;
+            const identifiers = row.bound_identifiers ?? scans[key] ?? [];
             return <motion.li key={key} initial={false}
                 animate={{ backgroundColor: complete ? '#ecfdf5' : '#f8fafc' }} transition={quick}>
                 <span><strong>{row.code}</strong> {row.revision && <span className="mes-muted">版本 {row.revision}</span>}
-                    {scans[key]?.length > 0 && <small>本班扫描 · {scans[key].join('、')}</small>}
+                    {identifiers.length > 0 && <small>已绑 · {identifiers.join('、')}</small>}
                 </span>
                 <span className="mes-numeric">{row.installed} / {row.required}</span>
                 <Badge tone={row.invalid ? 'danger' : complete ? 'ok' : 'warning'}>

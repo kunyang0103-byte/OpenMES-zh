@@ -70,6 +70,7 @@ class InventoryErpController extends Controller
             return [
                 ...$lot->only('id', 'lot_number', 'status', 'material_id', 'warehouse_id', 'quantity_received',
                     'quantity_available', 'supplier_lot_no', 'unit_of_measure', 'held_at', 'hold_reason'),
+                'expiry_date' => $lot->expiry_date?->toDateString(),
                 'material' => $lot->material, 'warehouse' => $lot->warehouse, 'stock_balances' => $lot->warehouseStocks->map->only(
                     ['id', 'warehouse_id', 'quantity', 'unit_of_measure', 'erp_synced_at']),
                 'revision' => $lot->extra_data['revision'] ?? null, 'bin_id' => $binId, 'bin' => $bins->get($binId),
@@ -111,15 +112,20 @@ class InventoryErpController extends Controller
 
     public function bins(InventoryRequest $request): JsonResponse
     {
+        $actor = $request->user();
         $filters = $request->validated();
-        $query = $this->binQuery($request->user())->with('warehouse:id,code,name,kind')
+        $query = $this->binQuery($actor)->with('warehouse:id,code,name,kind')
             ->where('is_active', $filters['is_active'] ?? true)
             ->when(isset($filters['is_quarantine']), fn ($q) => $q->where('is_quarantine', $filters['is_quarantine']))
             ->when($filters['warehouse_id'] ?? null, fn ($q, $id) => $q->where('warehouse_id', $id))
             ->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($t) => $t
                 ->whereLike('code', '%'.$term.'%')->orWhereLike('name', '%'.$term.'%')));
 
-        return Json::page($query->orderBy('code')->orderBy('id')->paginate($request->perPage(), page: $request->pageNumber()), $this->presentBin(...));
+        $warehouses = Warehouse::where('tenant_id', $actor->tenant_id)->orderBy('code')->orderBy('id')
+            ->get(['id', 'code', 'name']);
+
+        return Json::page($query->orderBy('code')->orderBy('id')->paginate($request->perPage(), page: $request->pageNumber()),
+            $this->presentBin(...), meta: ['warehouses' => $warehouses]);
     }
 
     public function storeBin(InventoryRequest $request): JsonResponse

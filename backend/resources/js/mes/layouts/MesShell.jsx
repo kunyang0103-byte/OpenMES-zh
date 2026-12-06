@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
-import { currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
+import { canAccessPage, currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
 import { AnimatedDrawer } from '../components/MotionPrimitives.jsx';
 import Badge from '../components/ui/Badge.jsx';
 import Button from '../components/ui/Button.jsx';
@@ -44,7 +44,7 @@ function SidebarNav({ onNavigate }) {
     const id = useId();
     const visibleGroups = navigationGroups.map((group) => ({
         ...group,
-        items: group.items.filter((item) => hasAny(item.permissions)),
+        items: group.items.filter((item) => canAccessPage(item, { hasAny, role })),
     })).filter((group) => group.items.length);
     const activeGroup = visibleGroups.find((group) => group.items.some((page) => (
         matchesPage(page, pathname) || (page === pages.orders && matchesPage(pages.order, pathname))
@@ -67,7 +67,7 @@ function SidebarNav({ onNavigate }) {
     return (
         <LayoutGroup id={id}>
             <nav className="mes-navigation" aria-label="主导航">
-                {(home === '/mes' || role === 'supervisor') && hasAny(pages.home.permissions) && (
+                {(home === '/mes' || role === 'supervisor') && canAccessPage(pages.home, { hasAny, role }) && (
                     <SidebarLink page={pages.home} pathname={pathname} onNavigate={onNavigate} />
                 )}
                 {visibleGroups.map(({ id: groupId, title, icon: Icon, items }) => {
@@ -171,8 +171,8 @@ export default function MesShell() {
                         <span aria-current="page">{page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
-                        {hasAny(pages.terminal.permissions) && <Shortcut page={pages.terminal} />}
-                        {hasAny(pages.wallboard.permissions) && <Shortcut page={pages.wallboard} />}
+                        {canAccessPage(pages.terminal, { hasAny, role }) && <Shortcut page={pages.terminal} />}
+                        {canAccessPage(pages.wallboard, { hasAny, role }) && <Shortcut page={pages.wallboard} />}
                         <Badge className="mes-org"><Building2 size={14} aria-hidden="true" />{orgName}</Badge>
                         <div className="mes-account">
                             <span className="mes-account__name" title={user?.name ?? user?.username}>{user?.name ?? user?.username}</span>

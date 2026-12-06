@@ -1,7 +1,7 @@
 <?php
 
-use App\Http\Controllers\Web\Operator\StationTerminalWorkController;
 use App\Http\Controllers\Web\Operator\MobileInspectionPhotoController;
+use App\Http\Controllers\Web\Operator\StationTerminalWorkController;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('station-terminal')->name('station-terminal.')->controller(StationTerminalWorkController::class)->group(function () {
@@ -12,6 +12,7 @@ Route::prefix('station-terminal')->name('station-terminal.')->controller(Station
         Route::post('action', 'action')->name('action');
         Route::get('label/{unit}', 'label')->whereNumber('unit')->name('label');
         Route::get('inspection-photos/{evidence}', 'inspectionPhoto')->whereNumber('evidence')->name('inspection-photo');
+        Route::get('reference-photos/{order}/{step}/{photo}', 'referencePhoto')->whereNumber(['order', 'step', 'photo'])->name('reference-photo');
     });
 });
 

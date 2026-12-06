@@ -19,6 +19,7 @@ use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -61,6 +62,28 @@ class StationTerminalWorkController
     public function inspectionPhoto(Request $request, int $evidence, ProcessInspectionService $inspection)
     {
         return $inspection->streamEvidence($evidence, $request->user(), $this->station($request));
+    }
+
+    public function referencePhoto(Request $request, int $order, int $step, int $photo)
+    {
+        $station = $this->station($request);
+        $actor = $request->user();
+        $order = $this->work->orders($station, $actor)->findOrFail($order);
+        if ($unitId = $request->integer('unit')) {
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->findOrFail($unitId);
+            $job = $this->work->forUnit($unit, $station, $actor, $step, $this->session($request));
+        } else {
+            $job = $this->work->orderJob($order, $station, $actor);
+        }
+        abort_unless($job && (int) $job['step'] === $step, 404);
+        $reference = $this->work->referencePhotos($job)->firstWhere('id', $photo);
+        abort_unless($reference && Storage::exists($reference->storage_path), 404);
+
+        return Storage::response($reference->storage_path, null, [
+            'Content-Type' => $reference->mime_type,
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
     }
 
     public function label(Request $request, int $unit, UnitLabelService $labels, LabelGenerator $generator)

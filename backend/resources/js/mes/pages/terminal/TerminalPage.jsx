@@ -70,7 +70,7 @@ function StationCockpit({ model }) {
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
     const select = (values) => setSelection({ key: focusKey, values });
-    const currentMaterials = job?.next?.materials ?? [];
+    const currentMaterials = job?.materials ?? job?.next?.materials ?? [];
     const remembered = ledger?.key === focusKey ? ledger : null;
     const materials = new Map((remembered?.materials ?? []).map((row) => [materialKey(row), row]));
     for (const row of currentMaterials) materials.set(materialKey(row), row);
@@ -173,7 +173,7 @@ function StationCockpit({ model }) {
         if (!['material_saved', 'completed'].includes(result.status)) return;
         const sameFocus = result.job && contextKey(result.job) === focusKey;
         if (!sameFocus && result.status !== 'completed') return;
-        const remaining = sameFocus ? result.job.next?.materials ?? [] : [];
+        const remaining = sameFocus ? result.job.materials ?? result.job.next?.materials ?? [] : [];
         const byKey = new Map(remaining.map((row) => [materialKey(row), row]));
         const reconciled = rows.map((row) => byKey.get(materialKey(row)) ?? { ...row, installed: row.required, invalid: 0 });
         const increases = reconciled.filter((row) => row.installed > rows.find((prior) => materialKey(row) === materialKey(prior)).installed);

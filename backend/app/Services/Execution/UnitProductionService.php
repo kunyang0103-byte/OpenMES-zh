@@ -413,7 +413,7 @@ class UnitProductionService
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();
         app(ProductionTimeService::class)->finish($unit, $card, $pass, $station, $actor, $finishedAt);
-        DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => $finishedAt, 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record'=>Execution::json($record)]);
+        DB::table('execution_passes')->where('id', $pass->id)->update(['finished_at' => $finishedAt, 'finished_by' => $actor->id, 'checks' => Execution::json($checks), 'production_record' => Execution::json($record)]);
         if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
             DB::table(MobilePhotoTokenService::TABLE)->where(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $pass->cycle])
                 ->whereNull('revoked_at')->update(['revoked_at' => $finishedAt, 'updated_at' => $finishedAt]);
@@ -428,9 +428,9 @@ class UnitProductionService
         $this->refreshProgress($unit->workOrder, $unit->batch);
     }
 
-    public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null): array
+    public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null, bool $includeIdentifiers = false): array
     {
-        return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder));
+        return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder), $includeIdentifiers);
     }
 
     public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null): array
@@ -488,6 +488,7 @@ class UnitProductionService
             ! DB::table('execution_ipqc')->where($key)->latest('id')->value('passed')) {
             $blockers[] = '等待质量员完成本台必检巡检。';
         }
+
         return $blockers;
     }
 
@@ -558,7 +559,7 @@ class UnitProductionService
             ? $this->substitutes->line($plan, $next['number'], $approval->primary_material_id, $approval->primary_revision)
             : $this->substitutes->line($plan, $next['number'], (int) $actual, $revision);
         Execution::require((bool) $item, '实物料号或版本与当前锁定工序不符。存在差异时请注明原因，交工艺按原渠道办理。');
-        app(RouteRequirements::class)->assertFeedersReady($card,$next);
+        app(RouteRequirements::class)->assertFeedersReady($card, $next);
         $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true, shiftSupport: $shiftSupport);
         $qty = (float) ($context['quantity'] ?? 1);
         Execution::require($qty > 0 && is_finite($qty) && round($qty, 3) === $qty, '绑定数量无效。');

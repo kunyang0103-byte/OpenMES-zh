@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\LabelTemplate;
+use App\Models\ProcessTemplatePhoto;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -11,6 +12,7 @@ use App\Services\Execution\Testing\TestReportService;
 use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Query\Builder as Query;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -53,7 +55,7 @@ class StationTerminalWork
             }
             $focused ??= $this->forUnit($unit, $station, $actor, session: $session);
             if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
-                return ['job' => $focused, 'waiting' => null];
+                return $this->deskJob($focused);
             }
         }
 
@@ -70,12 +72,12 @@ class StationTerminalWork
             $unit = SerialUnit::find($run->serial_unit_id);
             if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))
                 && ($job['mine'] || ! $focused)) {
-                return ['job' => $job, 'waiting' => null];
+                return $this->deskJob($job);
             }
         }
 
         if ($focused) {
-            return ['job' => $focused, 'waiting' => null];
+            return $this->deskJob($focused);
         }
 
         $waiting = null;
@@ -90,18 +92,48 @@ class StationTerminalWork
                 $unit->setRelation('workOrder', $order);
                 $job = $this->forUnit($unit, $station, $actor, session: $session);
                 if ($job && ! $job['waiting']) {
-                    return ['job' => $job, 'waiting' => $waiting];
+                    return $this->deskJob($job, $waiting);
                 }
                 $waiting ??= $job['waiting'] ?? null;
             }
             $job = $this->orderJob($order, $station, $actor);
             if ($job && ! $job['waiting']) {
-                return ['job' => $job, 'waiting' => $waiting];
+                return $this->deskJob($job, $waiting);
             }
             $waiting ??= $job['waiting'] ?? null;
         }
 
         return ['job' => null, 'waiting' => $waiting ?? '当前没有分配到本工位的可执行作业。'];
+    }
+
+    private function deskJob(array $job, ?string $waiting = null): array
+    {
+        $job['reference_photos'] = $this->referencePhotos($job)->map(fn (ProcessTemplatePhoto $photo) => [
+            'id' => $photo->id, 'caption' => $photo->caption,
+            'url' => route('station-terminal.reference-photo', [
+                'order' => $job['order_id'], 'step' => $job['step'], 'photo' => $photo->id, 'unit' => $job['unit'],
+            ], false),
+        ])->all();
+
+        return compact('job', 'waiting');
+    }
+
+    public function referencePhotos(array $job): Collection
+    {
+        $template = DB::table('execution_releases as r')->join('product_revisions as v', 'v.id', '=', 'r.product_revision_id')
+            ->join('work_orders as o', 'o.id', '=', 'r.work_order_id')
+            ->join('process_templates as t', 't.id', '=', 'v.process_template_id')
+            ->where('r.id', $job['release'])->where('r.work_order_id', $job['order_id'])
+            ->where(fn ($query) => $query->whereColumn('t.tenant_id', 'o.tenant_id')
+                ->orWhere(fn ($unassigned) => $unassigned->whereNull('t.tenant_id')->whereNull('o.tenant_id')))
+            ->whereColumn('t.product_type_id', 'o.product_type_id')->value('t.id');
+        if ($template === null) {
+            return collect();
+        }
+
+        return ProcessTemplatePhoto::where('process_template_id', $template)
+            ->whereHas('templateStep', fn ($step) => $step->where('process_template_id', $template)->where('step_number', $job['step']))
+            ->orderBy('sort_order')->orderBy('id')->get();
     }
 
     public function orderJob(WorkOrder $order, Workstation $station, User $actor): ?array
@@ -284,7 +316,8 @@ class StationTerminalWork
         if (! $job['active']) {
             return $job + ['mode' => 'start'];
         }
-        $materials = $this->production->materialProgress($unit, $plan, $step['number']);
+        $materials = $this->production->materialProgress($unit, $plan, $step['number'], includeIdentifiers: true);
+        $job['materials'] = $materials;
         $rows = $this->sequence->progress($unit, $card, $step, $materials);
         $routeTasks = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => Execution::stepCycle($card, $step['number'])])->get();
@@ -340,8 +373,11 @@ class StationTerminalWork
             $reviewPending = ($test['can_review'] ?? false) && (int) $test['station'] === $station->id && $test['task']
                 && $test['reports']->contains(fn ($report) => $report->status === 'review' && $report->task_id === $test['task']);
 
+            $policy = $step['test_report'] ?? [];
+
             return ['kind' => 'test', 'name' => '本台设备测试', 'test' => $test, 'review_pending' => $reviewPending,
-                'mode' => $step['test_report']['mode'] ?? null];
+                'mode' => $policy['mode'] ?? null,
+                'measurement_definitions' => ($policy['mode'] ?? null) === 'manual' ? ($policy['measurements'] ?? []) : []];
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
             && ! DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'],

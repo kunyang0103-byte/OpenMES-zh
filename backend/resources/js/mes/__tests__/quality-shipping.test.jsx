@@ -253,14 +253,9 @@ describe('同屏装车与发运', () => {
             }
             if (requested === `${path}/31/confirm`) {
                 expect(shipment.totals.missing).toBe(0);
-                shipment = { ...shipment, status: 'confirmed', confirmed_at: '2026-12-06T10:01:00Z' };
-                return { shipment, packing_list: { shipment_no: 'SHIP-31', items: [{ serial: 'SN-1' }, { serial: 'SN-2' }] } };
-            }
-            if (requested === `${base}/after-sales/unit`) return { shipment: { shipment_no: 'SHIP-31', issue_document_no: 'PI-81' } };
-            if (requested === `${base}/warehouse/erp/reconciliation`) {
-                expect(query.get('type')).toBe('product_issue');
-                expect(query.get('q')).toBe('PI-81');
-                return { stock_documents: [{ document_no: 'PI-81', posted_at: '2026-12-06T10:01:01Z' }] };
+                const issue_documents = [{ document_no: 'PI-81', posted_at: '2026-12-06T10:01:01Z' }];
+                shipment = { ...shipment, status: 'confirmed', confirmed_at: '2026-12-06T10:01:00Z', issue_documents };
+                return { shipment, issue_documents, packing_list: { shipment_no: 'SHIP-31', items: [{ serial: 'SN-1' }, { serial: 'SN-2' }] } };
             }
             throw new Error(`意外请求 ${method} ${requested}`);
         });
@@ -295,5 +290,6 @@ describe('同屏装车与发运', () => {
         expect(container.textContent).toContain('确认时间 2026-12-06T10:01:00Z');
         expect(field('物理容器回扫')).toBeFalsy();
         expect(requests.filter((request) => request.path === `${path}/31/confirm`)).toHaveLength(1);
+        expect(requests.some((request) => request.path.includes('/after-sales/') || request.path.includes('/erp/'))).toBe(false);
     });
 });

@@ -32,7 +32,9 @@ function EvidenceZoom({ selected, sessionId, close }) {
 function MobileQrModal({ grant, photos, refresh, label, close }) {
     const remaining = useCountdown(grant.expires_at);
     const received = photos.some((photo) => !grant.existing.includes(photo.id));
-    const url = new URL(grant.upload_url, window.location.origin);
+    const grantUrl = new URL(grant.upload_url, window.location.origin);
+    const url = new URL('/mes/mobile-upload', window.location.origin);
+    url.hash = grantUrl.hash;
     const polling = !received && remaining !== 0;
     useEffect(() => {
         if (!polling) return;

@@ -11,6 +11,7 @@ const roleHomes = {
     pmc: ['/mes/planning', '计划员'],
     receiving: ['/mes/warehouse/issues', '收货员'],
     warehouse: ['/mes/warehouse/issues', '仓管员'],
+    'warehouse-manager': ['/mes/warehouse/inventory', '仓库主管'],
     quality: ['/mes/quality', '质检员'],
     fqc: ['/mes/quality', '终检员'],
     shipping: ['/mes/shipping', '发货员'],
@@ -51,17 +52,23 @@ function normalizeSession(response) {
     if (!user?.id) return { status: 'guest', user: null };
 
     const roles = data.roles ?? user.roles ?? data.role ?? user.role;
+    const afterSales = data.is_after_sales || user.is_after_sales || (Array.isArray(roles) ? roles : [roles]).some((role) => roleName(role) === 'after-sales');
+    const role = afterSales ? 'after-sales' : resolvePrimaryRole(roles);
+    const serverHome = data.default_home ?? data.default_path ?? user.default_home ?? user.default_path;
+    // Production accounts can share the Operator role with distinct functional grants.
+    const home = role === 'operator' && typeof serverHome === 'string' && serverHome.startsWith('/mes/')
+        ? serverHome : resolveRoleHome(role);
     const permissions = data.permissions ?? user.permissions ?? [];
     return {
         status: data.force_password_change || user.force_password_change ? 'password-change' : 'authenticated',
         user,
-        role: resolvePrimaryRole(roles),
-        home: resolveRoleHome(roles),
+        role,
+        home,
         org: data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
             ?? (data.tenant_id ? `组织 #${data.tenant_id}` : null),
         permissions: new Set(permissions.map((permission) => (
             typeof permission === 'string' ? permission : permission?.key ?? permission?.name
-        )).filter(Boolean)),
+        )).filter((permission) => permission && (!afterSales || permission === 'trace.after-sales'))),
     };
 }
 

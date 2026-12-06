@@ -11,7 +11,7 @@ import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
 import MaterialBindChecklist from './MaterialBindChecklist.jsx';
 import { inspectionModel, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
-import { CredentialForm, PhotoPreview, Pulse, StationModal } from './TerminalUI.jsx';
+import { CredentialForm, PhotoPreview, Pulse, StationModal, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 import { quick } from './terminalApi.js';
 
 const steps = [
@@ -33,20 +33,35 @@ function instructionParts(text) {
     return { images, wording };
 }
 
-function Sop({ job }) {
+function ReferencePhoto({ photo, sessionId, onZoom }) {
+    const stream = useStationDocument(photo.url, sessionId, 'image');
+    const url = useObjectUrl(stream?.data);
+    const title = photo.caption || '作业参考图';
+    if (!url) return <p role="status">{stream?.error?.message ?? '正在读取参考图…'}</p>;
+
+    return <button type="button" className="st-thumbnail" onClick={() => onZoom({ url, title })}>
+        <img src={url} alt={title} />
+    </button>;
+}
+
+function Sop({ job, sessionId }) {
     const [zoom, setZoom] = useState(null);
     const instructions = job.actions?.filter((row) => ['instruction', 'check_item'].includes(row.kind)) ?? [];
+    const photos = job.reference_photos ?? [];
     const parts = [job.sop, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters.text)]
         .filter(Boolean).filter((text, index, all) => all.indexOf(text) === index).map(instructionParts);
     return <div className="st-stack">
         <h3>作业指导（SOP）</h3>
-        {parts.length === 0 && instructions.length === 0 && <p className="mes-muted">本工序未配置作业指导。</p>}
+        {parts.length === 0 && instructions.length === 0 && photos.length === 0 && <p className="mes-muted">本工序未配置作业指导。</p>}
         {parts.map(({ images, wording }, index) => <div key={index} className="st-stack">
             {wording.trim() && <ul className="st-sop-list">{wording.split('\n').map((line) => line.trim()).filter(Boolean)
                 .map((line, lineIndex) => <li key={lineIndex}>{line.replace(/^[-*]\s+/, '')}</li>)}</ul>}
             <div className="mes-button-row">{images.map((photo) => <button key={photo.url} type="button" className="st-thumbnail"
                 onClick={() => setZoom(photo)}><img src={photo.url} alt={photo.title} /></button>)}</div>
         </div>)}
+        {photos.length > 0 && <div className="mes-button-row">
+            {photos.map((photo) => <ReferencePhoto key={photo.id} photo={photo} sessionId={sessionId} onZoom={setZoom} />)}
+        </div>}
         {instructions.length > 0 && <ul className="st-materials">
             {instructions.map((row) => <li key={row.id}><span>{row.parameters.label || row.name}</span>
                 <Badge tone={row.recorded ? 'ok' : 'info'}>{row.recorded ? '✓ 已确认' : '待确认'}</Badge></li>)}
@@ -259,7 +274,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         <AnimatePresence mode="wait" initial={false}>
             <motion.div className="st-step-content st-stack" key={step} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -5 }} transition={quick}>
-                {step === 1 && <><Sop job={job} /><Button className="st-next" onClick={() => setStep(2)}>进入本站作业</Button></>}
+                {step === 1 && <><Sop job={job} sessionId={worker.session_id} /><Button className="st-next" onClick={() => setStep(2)}>进入本站作业</Button></>}
                 {step === 2 && <>
                     {job.waiting && <InlineAlert tone="warning" title="作业等待">{job.waiting}</InlineAlert>}
                     {job.mode === 'start' && <InlineAlert tone="info" title="回扫整机 SN 开工"><Button onClick={focusScanner}>恢复扫码</Button></InlineAlert>}

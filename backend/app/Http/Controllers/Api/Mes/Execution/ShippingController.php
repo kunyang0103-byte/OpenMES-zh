@@ -2,10 +2,12 @@
 
 namespace App\Http\Controllers\Api\Mes\Execution;
 
+use App\Enums\ShipmentStatus;
 use App\Http\Controllers\Concerns\RespondsWithShipmentScans;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\Shipment;
+use App\Models\StockDocument;
 use App\Models\Workstation;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Logistics\ShipmentLoadingService;
@@ -77,7 +79,11 @@ class ShippingController
                 ->where('d.shipment_id', $row->id)->where('u.tenant_id', $actor->tenant_id)
                 ->orderBy('u.id')->get(['u.serial_no as serial', 'b.carton_no as carton', 'p.pallet_no as pallet', 'l.line_no as sales_line']);
 
-            return ExecutionJson::success(['shipment' => $this->shipment($row), 'packing_list' => ['shipment_no' => $row->shipment_no, 'items' => $units]]);
+            return ExecutionJson::success([
+                'shipment' => $this->shipment($row),
+                'packing_list' => ['shipment_no' => $row->shipment_no, 'items' => $units],
+                'issue_documents' => $this->issueDocuments($row),
+            ]);
         }
         $station = $data['workstation_id'] ?? $request->session()->get('selected_workstation_id') ?? $actor->workstation_id;
         if ($station) {
@@ -107,8 +113,26 @@ class ShippingController
         ];
         if ($scans) {
             $data['recent_scans'] = $shipment->scans()->reorder()->latest('id')->limit(200)->get();
+            $data['issue_documents'] = $this->issueDocuments($shipment);
         }
 
         return $data;
+    }
+
+    private function issueDocuments(Shipment $shipment): array
+    {
+        if ($shipment->status !== ShipmentStatus::Confirmed) {
+            return [];
+        }
+        $dispatch = DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id);
+        $pallets = $shipment->items()->where('tenant_id', $shipment->tenant_id)->whereNotNull('loaded_at')->select('pallet_id');
+
+        return StockDocument::where('tenant_id', $shipment->tenant_id)->where('type', StockDocument::TYPE_PRODUCT_ISSUE)
+            ->where('status', StockDocument::STATUS_POSTED)->whereNotNull('posted_at')
+            ->where(fn ($q) => $q->whereIn('id', $dispatch->select('issue_document_id'))->orWhereIn('pallet_id', $pallets))
+            ->orderBy('id')->get(['document_no', 'posted_at'])
+            ->map(fn (StockDocument $document) => [
+                'document_no' => $document->document_no, 'posted_at' => $document->posted_at->toIso8601String(),
+            ])->all();
     }
 }

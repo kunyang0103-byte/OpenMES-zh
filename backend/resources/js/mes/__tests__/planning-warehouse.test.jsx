@@ -349,7 +349,7 @@ describe('生产计划与仓库', () => {
             if (url.pathname.endsWith('/bins')) return json([{
                 id: 19, code: 'Q-01', name: '异常暂存', warehouse_id: 99, is_quarantine: true, is_active: true,
                 warehouse: { id: 99, code: 'RM', name: '原料仓', kind: 'raw_material' },
-            }], listMeta(1));
+            }], { ...listMeta(1), warehouses: [{ id: 99, code: 'RM', name: '原料仓' }, { id: 100, code: 'FG', name: '成品仓' }] });
             if (url.pathname.endsWith('/reconciliation')) return json({
                 erp_sync: { sources: [{ source: 'purchase', condition: 'stale', snapshot_at: '2026-12-01T01:00:00Z' }] },
                 stock_documents: [stockDocument],
@@ -366,6 +366,10 @@ describe('生产计划与仓库', () => {
 
         await click('库位管理');
         expect(container.querySelector('.mes-badge--danger').textContent).toBe('待处理隔离区 (Quarantine)');
+        await click('新建库位');
+        const createDrawer = container.querySelector('dialog[open]');
+        expect([...field('所属仓库', createDrawer).options].map((option) => option.value)).toEqual(['', '99', '100']);
+        await act(async () => createDrawer.querySelector('[aria-label="关闭"]').click());
         await click('编辑库位');
         const drawer = container.querySelector('dialog[open]');
         expect(drawer.textContent).toContain('所属仓库创建后不可变更');

@@ -2,8 +2,8 @@
 
 namespace App\Services\Execution;
 
-use App\Models\MaterialLot;
 use App\Models\Material;
+use App\Models\MaterialLot;
 use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
 use App\Models\WorkOrder;
@@ -27,15 +27,16 @@ class StepMaterials
         $signed = $this->handoff->signedLots($order->id);
         $substituteReceipts = $this->handoff->signedSubstitutes($order->id);
         $lots = MaterialLot::whereIn('id', $signed->keys()->merge($substituteReceipts->pluck('material_lot_id'))->merge($components->pluck('material_lot_id')->filter())->unique())
-            ->get(['id', 'material_id', 'status', 'inspection_id', 'extra_data'])->keyBy('id');
+            ->get(['id', 'material_id', 'status', 'inspection_id', 'extra_data', 'lot_number'])->keyBy('id');
         $revisions = PurchaseReceipt::whereIn('inspection_id', $lots->pluck('inspection_id')->filter()->unique())->pluck('material_revision', 'inspection_id');
         $stoppedLots = MaterialLotStopService::stoppedLots()->whereIn('l.material_lot_id', $lots->keys())->pluck('l.material_lot_id')->flip();
         $lotInfo = $lots->map(fn ($lot) => [
             'key' => $this->key($lot->material_id, $revisions->get($lot->inspection_id) ?? ($lot->extra_data['revision'] ?? null)),
             'qualified' => $this->qualified($lot) && ! $stoppedLots->has($lot->id),
+            'identifier' => $lot->lot_number,
         ]);
         $serials = SerialUnit::whereIn('id', $components->whereNull('material_lot_id')->pluck('component_serial_unit_id')->filter()->unique())
-            ->get(['id', 'extra_data'])->keyBy('id');
+            ->get(['id', 'serial_no', 'psn', 'extra_data'])->keyBy('id');
         $used = $components->whereNull('substitute_approval_id')->whereNotNull('material_lot_id')->groupBy('material_lot_id')->map->sum('quantity');
         $available = [];
         foreach ($signed as $lotId => $quantity) {
@@ -156,7 +157,7 @@ class StepMaterials
             '这批余量已占用于其他在制件，请核对本台使用的发料或替代记录。');
     }
 
-    public function progress(array $plan, int $number, ?int $unitId, array $inventory): array
+    public function progress(array $plan, int $number, ?int $unitId, array $inventory, bool $includeIdentifiers = false): array
     {
         $bom = Execution::directBom($plan);
         $installed = $unitId === null ? collect() : $inventory['installed']->get($unitId, collect());
@@ -179,8 +180,15 @@ class StepMaterials
 
                 return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
             });
-            $items[] = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 3),
+            $row = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 3),
                 'installed' => round($quantity, 3), 'invalid' => $matches->count() - $valid->count()];
+            if ($includeIdentifiers) {
+                $row['bound_identifiers'] = $matches->map(fn ($part) => $part->material_lot_id
+                    ? ($inventory['lotInfo']->get($part->material_lot_id)['identifier'] ?? null)
+                    : $inventory['serials']->get($part->component_serial_unit_id)?->display_id)
+                    ->filter(fn ($identifier) => $identifier !== null && $identifier !== '')->unique()->values()->all();
+            }
+            $items[] = $row;
         }
 
         return $items;

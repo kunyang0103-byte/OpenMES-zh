@@ -698,8 +698,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                 notify: false, refresh: false,
                 onSuccess: (result) => {
                     const grant = new URL(result.upload_url ?? result.url, globalThis.location.origin);
-                    // This capture page and the execution API use the same inspection token service.
-                    const capture = new URL('/inspection-photo', globalThis.location.origin);
+                    const capture = new URL('/mes/mobile-upload', globalThis.location.origin);
                     capture.hash = grant.hash;
                     setPreview({ title: `${item.label} · 手机拍照`, token: capture.href, expires: result.expires_at });
                 },

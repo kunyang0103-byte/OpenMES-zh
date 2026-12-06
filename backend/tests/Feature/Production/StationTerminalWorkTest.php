@@ -21,6 +21,7 @@ use App\Services\Execution\UnitProductionService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Tests\Support\SerialExecutionFixture;
@@ -57,14 +58,27 @@ class StationTerminalWorkTest extends TestCase
         $unit = $this->unit('TERMINAL-SN-01', true);
         $other = $this->unit('TERMINAL-SN-02');
         $card = Execution::card($unit);
+        $template = $this->fixture['revisions']['A']->processTemplate;
+        $step = $template->steps()->where('step_number', 1)->sole();
+        Storage::fake();
+        $photo = $template->photos()->create([
+            'template_step_id' => $step->id, 'original_name' => 'fixture.png', 'storage_path' => 'process-template-photos/fixture.png',
+            'mime_type' => 'image/png', 'file_size' => 5, 'width' => 1, 'height' => 1, 'caption' => 'Fixture orientation',
+        ]);
+        Storage::put($photo->storage_path, 'photo');
         app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
             (string) Str::uuid(), $this->station->id, $worker);
         $this->getJson('/station-terminal/work')->assertForbidden();
         $this->pair();
         $badge = $this->badge('70000001', 0)->assertOk()->assertJsonPath('status', 'entered');
         $session = $badge->json('worker.session_id');
-        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
-            ->assertJsonPath('job.mode', 'confirm_label')->assertJsonPath('job.sop', '核对夹具。');
+        $photoUrl = $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
+            ->assertJsonPath('job.mode', 'confirm_label')->assertJsonPath('job.sop', '核对夹具。')
+            ->assertJsonPath('job.reference_photos.0.caption', 'Fixture orientation')->json('job.reference_photos.0.url');
+        $this->get($photoUrl, ['X-Station-Session' => $session])->assertOk()->assertHeader('Content-Type', 'image/png')
+            ->assertStreamedContent('photo');
+        $this->getJson($photoUrl, ['X-Station-Session' => 'stale-session'])->assertConflict();
+        $this->getJson(str_replace('/1/'.$photo->id.'?', '/2/'.$photo->id.'?', $photoUrl), ['X-Station-Session' => $session])->assertNotFound();
 
         $operation = (string) Str::uuid();
         $this->scan('TERMINAL-SN-01', $session, $operation)->assertOk()->assertJsonPath('status', 'started')
@@ -166,7 +180,8 @@ class StationTerminalWorkTest extends TestCase
         $session = $this->badge('70000003', 0)->assertOk()->json('worker.session_id');
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $ready->id);
         $this->scan($shortage->serial_no, $session)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.next.kind', 'material');
+        $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.next.kind', 'material')
+            ->assertJsonPath('job.next.materials.0.bound_identifiers', []);
         $this->travel(2)->seconds();
         $pending = $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'pending');
         $job = $pending->json('job');

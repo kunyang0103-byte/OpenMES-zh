@@ -10,34 +10,37 @@ const supervise = 'execution.supervise';
 const quality = 'execution.quality';
 const fqc = 'execution.fqc';
 const receive = 'receiving.receive';
+const disposition = 'inspections.disposition';
 const warehouse = 'tab:warehouse';
 const planning = 'create work orders';
+const ship = 'execution.ship';
 
 export const tracePermissions = {
-    internal: ['trace.internal', 'tab:materials'],
+    internal: ['view work orders'],
     'after-sales': ['trace.after-sales'],
 };
 
-/** @typedef {{path: string, title: string, icon: React.ComponentType, permissions: string[], pattern?: string}} MesPage */
+/** @typedef {{path: string, title: string, icon: React.ComponentType, permissions: string[], pattern?: string, roles?: string[]}} MesPage */
 
 /** @type {Record<string, MesPage>} */
 export const pages = {
-    home: { path: '/', title: '生产总览', icon: LayoutDashboard, permissions: [supervise, 'manage system settings'] },
+    home: { path: '/', title: '生产总览', icon: LayoutDashboard, permissions: [supervise, 'manage system settings'], roles: ['supervisor'] },
     products: { path: '/engineering/products', title: '产品主数据', icon: Boxes, permissions: [engineer] },
     routes: { path: '/engineering/routes', pattern: '/engineering/routes/:revisionId?', title: '工艺路线', icon: GitBranch, permissions: [engineer, quality] },
     lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
     planning: { path: '/planning', title: '生产计划', icon: ClipboardList, permissions: [planning, 'edit work orders'] },
-    receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close'] },
-    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive] },
-    inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse, permissions: [warehouse, 'warehouse.inventory', receive] },
-    orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning] },
-    order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning] },
+    receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close', disposition, quality] },
+    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive, operate] },
+    inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse,
+        permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
+    orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
+    order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: ['preassembly.manage', supervise] },
-    quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', 'inspections.disposition'] },
-    shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: ['execution.ship'] },
+    quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
+    shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
-    terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, 'execution.device', supervise] },
-    wallboard: { path: '/wallboard', title: '电视大屏', icon: LayoutDashboard, permissions: [supervise] },
+    terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, 'execution.device', supervise], roles: ['operator'] },
+    wallboard: { path: '/wallboard', title: '电视大屏', icon: LayoutDashboard, permissions: [supervise], roles: ['supervisor'] },
     settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings'] },
 };
 
@@ -54,6 +57,10 @@ export function matchesPage(page, pathname) {
 
 export function currentPage(pathname) {
     return Object.values(pages).find((page) => matchesPage(page, pathname));
+}
+
+export function canAccessPage(page, { hasAny, role }) {
+    return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }
 
 export function toMesRoute(path) {
