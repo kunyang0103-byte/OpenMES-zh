@@ -6,6 +6,8 @@ use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Support\Facades\Route;
 
 require __DIR__.'/mes-api-core.php';
+require __DIR__.'/mes-api-engineering.php';
+require __DIR__.'/mes-api-warehouse.php';
 
 // The SPA host serves the same HTML to guests and signed-in users. Data
 // endpoints still apply their own session, password and scope restrictions.
@@ -14,4 +16,3 @@ Route::get('/mes/{any?}', fn () => view('mes'))
     ->withoutMiddleware([EnsurePasswordChanged::class, EnsureAfterSalesScope::class, HandleInertiaRequests::class])
     ->where('any', '.*')
     ->name('mes.shell');
-require __DIR__.'/mes-api-engineering.php';

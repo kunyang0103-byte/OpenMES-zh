@@ -1,0 +1,100 @@
+<?php
+
+namespace App\Http\Requests\Api\Mes\Warehouse;
+
+use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Services\Execution\Execution;
+use App\Support\InspectionPermissions as Permissions;
+
+class VoucherRequest extends WarehouseRequest
+{
+    public const STATUSES = [Voucher::REQUESTED, Voucher::PICKING, Voucher::ISSUED, Voucher::PARTIAL_RECEIVED,
+        Voucher::RECEIVED, Voucher::DISCREPANCY, Voucher::CLOSED, Voucher::CANCELLED];
+
+    public function authorize(): bool
+    {
+        $permissions = match ($this->route()->getActionMethod()) {
+            'index', 'show' => [Permissions::RECEIVE, Execution::OPERATE],
+            'store', 'receive', 'supplement', 'createExtra' => [Execution::OPERATE],
+            'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],
+            'approveExtra', 'revokeSubstitute' => [Execution::ENGINEER, Execution::QUALITY],
+            'createSubstitute' => [Execution::ENGINEER],
+            'confirmSubstitute' => [Execution::QUALITY],
+            default => [Permissions::RECEIVE],
+        };
+
+        return collect($permissions)->contains(fn ($permission) => Execution::can($this->user(), $permission));
+    }
+
+    public function rules(): array
+    {
+        $reference = 'required|string|max:100';
+        $reason = 'required|string|max:1500';
+        $movement = ['lot' => 'required|string|max:100', 'quantity' => 'required|'.self::QUANTITY, 'reference' => $reference, 'reason' => $reason];
+        $order = 'required|'.self::ID;
+
+        return match ($this->route()->getActionMethod()) {
+            'index' => [
+                ...self::LIST, 'status' => 'nullable|in:'.implode(',', self::STATUSES),
+                'voucher_type' => 'nullable|in:auto_on_release,production_request,emergency_reissue',
+                'priority' => 'nullable|in:normal,urgent',
+                'work_order_id' => 'nullable|'.self::ID, 'warehouse_id' => 'nullable|'.self::ID,
+            ],
+            'show' => [],
+            'store' => [
+                'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID,
+                'warehouse_id' => 'nullable|'.self::ID, 'source' => 'sometimes|in:production_request',
+                'notes' => 'nullable|string|max:1500|prohibits:reason', 'reason' => 'nullable|string|max:1500',
+                'priority' => 'sometimes|required|in:normal,urgent',
+                'lines' => 'required|array|list|max:100',
+                'lines.*' => 'required|array:material_id,revision,material_revision,step,step_no,quantity,qty_requested,notes',
+                'lines.*.material_id' => 'required|'.self::ID,
+                'lines.*.revision' => 'nullable|string|max:80',
+                'lines.*.material_revision' => 'nullable|string|max:80',
+                'lines.*.step' => 'nullable|'.self::ID,
+                'lines.*.step_no' => 'nullable|'.self::ID,
+                'lines.*.quantity' => 'required_without:lines.*.qty_requested|prohibits:lines.*.qty_requested|'.self::QUANTITY,
+                'lines.*.qty_requested' => 'required_without:lines.*.quantity|'.self::QUANTITY,
+                'lines.*.notes' => 'nullable|string|max:1500',
+            ],
+            'issue' => [
+                'lot' => 'required|string|max:100', 'quantity' => 'required|'.self::QUANTITY,
+                'reference' => 'sometimes|'.$reference, 'substitute_approval_id' => 'nullable|'.self::ID,
+            ],
+            'receive' => [
+                'lot' => 'required|string|max:100', 'quantity' => 'required|'.self::NONNEGATIVE_QUANTITY,
+                'transfer_id' => 'nullable|'.self::ID, 'discrepancy_reason' => 'nullable|string|max:1500',
+            ],
+            'stampErp' => [
+                'erp_voucher_no' => 'required_unless:erp_sync_status,pending,discrepancy,not_required|nullable|string|max:128',
+                'erp_sync_status' => 'sometimes|required|in:pending,posted,discrepancy,not_required',
+                'erp_notes' => 'nullable|string|max:1500',
+            ],
+            'close' => ['exception_reason' => 'nullable|string|max:1500'],
+            'cancel' => ['reason' => $reason],
+            'supplement', 'writeOff' => $movement,
+            'returnStock' => [...$movement, 'transfer_id' => $order, 'voucher_id' => 'nullable|'.self::ID],
+            'extraRequests' => [...self::LIST, 'work_order_id' => 'nullable|'.self::ID, 'status' => 'nullable|in:pending,approved'],
+            'createExtra' => [
+                'work_order_id' => $order, 'material_id' => $order, 'material_revision' => 'nullable|string|max:80',
+                'quantity' => 'required|'.self::QUANTITY, 'reason' => $reason,
+            ],
+            'approveExtra' => ['side' => 'required|in:engineering,quality'],
+            'substitutes' => [...self::LIST, 'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID, 'include_inactive' => 'sometimes|boolean'],
+            'createSubstitute' => [
+                'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID,
+                'bom_line' => 'required|array:step,material_id,revision',
+                'bom_line.step' => $order, 'bom_line.material_id' => $order, 'bom_line.revision' => 'nullable|string|max:80',
+                'scope' => 'required|in:long,order',
+                'actual_material_code' => 'required|string|max:100', 'actual_revision' => 'nullable|string|max:80',
+                'primary_quantity' => 'required|'.self::QUANTITY, 'actual_quantity' => 'required|'.self::QUANTITY,
+                'valid_from' => 'required|date_format:Y-m-d',
+                'valid_until' => 'required_if:scope,order|nullable|date_format:Y-m-d|after_or_equal:valid_from',
+                'engineering_reference' => 'required|string|max:150', 'requires_quality' => 'required|boolean',
+                'reason' => $reason,
+            ],
+            'confirmSubstitute' => ['work_order_id' => 'nullable|'.self::ID, 'quality_reference' => 'required|string|max:150'],
+            'revokeSubstitute' => ['work_order_id' => 'nullable|'.self::ID, 'reason' => $reason],
+        };
+    }
+}

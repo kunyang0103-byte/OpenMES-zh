@@ -282,7 +282,7 @@ class MaterialVoucherService
         return DB::transaction(function () use ($voucher, $actor, $reason) {
             [, $voucher] = $this->lockVoucher($voucher, $actor);
             if ($voucher->status !== Voucher::CANCELLED) {
-                Execution::require(! $this->transfers($voucher)->exists() && ! $voucher->lines()->withTrashed()->where('qty_issued', '>', 0)->exists(),
+                Execution::require(! $this->hasIssuedMaterial($voucher),
                     'Material has already been issued for this voucher.');
                 $voucher->update(['status' => Voucher::CANCELLED, 'cancelled_reason' => trim($reason)]);
                 $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
@@ -292,6 +292,27 @@ class MaterialVoucherService
 
             return $voucher;
         });
+    }
+
+    /** The caller holds the work order lock in the plan cancellation transaction. */
+    public function cancelUnissuedReleaseVouchers(WorkOrder $order, string $reason): void
+    {
+        $vouchers = Voucher::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->where('voucher_type', Voucher::AUTO_ON_RELEASE)->whereIn('status', [Voucher::REQUESTED, Voucher::PICKING])
+            ->orderBy('id')->lockForUpdate()->get();
+        foreach ($vouchers as $voucher) {
+            if (! $this->hasIssuedMaterial($voucher)) {
+                $voucher->update([
+                    'status' => Voucher::CANCELLED,
+                    'cancelled_reason' => 'Cancelled with the work order plan. '.$reason,
+                ]);
+            }
+        }
+    }
+
+    private function hasIssuedMaterial(Voucher $voucher): bool
+    {
+        return $this->transfers($voucher)->exists() || $voucher->lines()->withTrashed()->where('qty_issued', '>', 0)->exists();
     }
 
     public function listQueue(int $tenantId, array $filters): array
