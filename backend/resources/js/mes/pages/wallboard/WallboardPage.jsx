@@ -204,8 +204,10 @@ export default function WallboardPage() {
         {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}
         {snapshot.data && <>
             <BoardKpis lines={snapshot.data.lines} />
-            {snapshot.data.lines.length ? <StaggerList className="mes-tv__grid">
-                {snapshot.data.lines.map((row) => <StaggerItem key={row.line.id}><LineCard row={row} /></StaggerItem>)}
+            {snapshot.data.lines.length ? <StaggerList className="mes-tv__grid" stagger={0}>
+                {snapshot.data.lines.map((row, index) => <StaggerItem key={row.line.id} delay={Math.min(index * 0.03, 0.18)}>
+                    <LineCard row={row} />
+                </StaggerItem>)}
             </StaggerList> : <EmptyState title="当前筛选无产线" />}
         </>}
         {modal === 'staffing' && <StaffingDrawer open lines={lineOptions} businessDate={businessDate} lineId={lineId} shift={shift} onClose={() => setModal(null)} onSaved={snapshot.refresh} />}

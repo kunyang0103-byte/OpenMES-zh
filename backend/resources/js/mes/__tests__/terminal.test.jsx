@@ -369,6 +369,8 @@ describe('label document preview', () => {
         await expect(fetchDocument('https://other.test/station-terminal/label/7', 'worker', null, 'pdf')).rejects.toThrow();
         await expect(fetchDocument('/station-terminal/work', 'worker', null, 'pdf')).rejects.toThrow();
         await expect(fetchDocument('/station-terminal/label/packing%2Fcarton%2F7', 'worker', null, 'pdf')).rejects.toThrow();
+        await expect(fetchDocument('/operator/receiving/7', 'worker', null, 'pdf')).rejects.toThrow();
+        await expect(fetchDocument('/operator/receiving/7/label/preview', 'worker', null, 'pdf')).rejects.toThrow();
         expect(fetcher).not.toHaveBeenCalled();
     });
 
@@ -382,5 +384,12 @@ describe('label document preview', () => {
         const pdf = await fetchDocument('/station-terminal/inline/packaging/labels/carton/7/pdf', 'worker', null, 'pdf');
         expect(pdf.type).toBe('application/pdf');
         expect(fetcher.mock.calls[0][0]).toBe('/station-terminal/label/packing/carton/7');
+    });
+
+    it('allows a receiving label with a query string', async () => {
+        stub(() => new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }));
+        const path = '/operator/receiving/7/label?format=pdf';
+        expect((await fetchDocument(path, 'worker', null, 'pdf')).type).toBe('application/pdf');
+        expect(fetcher.mock.calls[0][0]).toBe(path);
     });
 });

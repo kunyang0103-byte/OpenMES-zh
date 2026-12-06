@@ -42,10 +42,11 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-async function mountEditor(fetchDraft, readDraft = () => draftView) {
+async function mountEditor(fetchDraft, readDraft = () => draftView, readPreset) {
     const fetcher = vi.fn(async (path, options) => {
         if (path === '/api/mes/v1/me') return ok(session);
-        if (path === url && !options.method) return ok(readDraft());
+        if (path === url && !options.method) return ok(await readDraft());
+        if (path === '/api/mes/v1/engineering/inspection-presets') return ok(await readPreset());
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
         throw new Error('Unexpected request ' + path);
     });
@@ -165,6 +166,32 @@ describe('inspection sheet builder', () => {
 });
 
 describe('draft save governance', () => {
+    it.each(['preset-first', 'refresh-first'])('keeps a pending preset when %s starts the request', async (ordering) => {
+        const action = { id: 'water', action_version_id: 4 };
+        const local = { ...design, steps: [{ ...design.steps[0], actions: [action] }] };
+        const view = { ...draftView, design: local, actions: [{ id: 4, kind: 'inspection_sheet', parameters: { title: '初始检验表' } }] };
+        let refreshDone;
+        let presetDone;
+        const refresh = new Promise((resolve) => { refreshDone = resolve; });
+        const preset = new Promise((resolve) => { presetDone = resolve; });
+        let reads = 0;
+        await mountEditor(undefined, () => reads++ === 0 ? view : refresh, () => preset);
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        const startPreset = () => button('载入「补水单元安装」样板').click();
+        const startRefresh = () => window.dispatchEvent(new Event('focus'));
+        await act(async () => ordering === 'preset-first' ? startPreset() : startRefresh());
+        await act(async () => ordering === 'preset-first' ? startRefresh() : startPreset());
+        expect(reads).toBe(2);
+
+        const finishPreset = () => presetDone([{ id: 'water_refill_unit', parameters: { title: '补水单元安装', items: [] } }]);
+        const finishRefresh = () => refreshDone({ ...view, draft_token: newerToken, design: { ...local, title: '远端草稿' } });
+        await act(async () => ordering === 'preset-first' ? finishRefresh() : finishPreset());
+        await act(async () => ordering === 'preset-first' ? finishPreset() : finishRefresh());
+        expect(field('检验表标题').value).toBe('补水单元安装');
+        expect(field('路线名称').value).toBe(design.title);
+        expect(container.textContent).toContain('未保存修改');
+    });
+
     it('preserves unsaved changes after a 409 STALE_DRAFT', async () => {
         const save = vi.fn(async () => Response.json({
             ok: false, code: 'STALE_DRAFT', message: 'The route draft has changed.', details: { current_token: newerToken },

@@ -385,18 +385,18 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     }
 
     const lineColumns = [
-        { key: 'line_no', label: '行号', numeric: true },
+        { key: 'line_no', label: '行号', numeric: true, nowrap: true },
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
             <br />{line.material_revision ?? '无版本'} · 工序 {line.step_no ?? '—'}</> },
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>
             <span>{qty(line.qty_requested)} / {qty(line.qty_issued)} / {qty(line.qty_received)} / </span>
-            <strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}
+            <span className="whitespace-nowrap"><strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}</span>
             <AnimatedProgressBar label="发料进度" value={Number(line.qty_issued)} max={Number(line.qty_requested)} />
             <AnimatedProgressBar label="签收进度" value={Number(line.qty_received)} max={Number(line.qty_requested)} />
             {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">{line.discrepancy_reason}</div>}
         </div> },
         { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => <div className="mes-numeric" key={row.id}>{row.lot} · {qty(row.quantity)}</div>) },
-        { key: 'actions', label: '扫码', sortable: false, render: (line) => <div className="mes-button-row">
+        { key: 'actions', label: '扫码', sortable: false, nowrap: true, render: (line) => <div className="mes-button-row">
             {receive && !closed && Number(line.qty_requested) > Number(line.qty_issued)
                 - (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
@@ -407,13 +407,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const transferColumns = [
         { key: 'reference', label: '原发料凭据', render: (row) => row.reference ?? `#${row.id}` },
         { key: 'lot', label: '批次' },
-        { key: 'quantity', label: '原发数量', numeric: true, render: (row) => qty(row.quantity) },
-        { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true,
+        { key: 'quantity', label: '原发数量', numeric: true, nowrap: true, render: (row) => qty(row.quantity) },
+        { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true, nowrap: true,
             render: (row) => qty(tab === 'differences' ? transferShortage(row) : transferRemaining(row)) },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {tab === 'differences' && operate && !closed && String(row.issued_by) !== String(user?.id) &&
                 <Button variant="secondary" onClick={() => action('supplement', { transfer: row })}>补签</Button>}
-            {tab === 'differences' && receive && !closed && <Button variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
+            {tab === 'differences' && receive && !closed && <Button className="whitespace-nowrap" variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
             {tab === 'returns' && receive && <Button variant="secondary" onClick={() => action('return', { transfer: row })}>登记退料</Button>}
         </div> },
     ];

@@ -13,8 +13,8 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
-use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\EngineeringChangeService;
+use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialReadiness;
@@ -27,9 +27,10 @@ use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\WorkOrderPlanService;
-use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Production\OperatorWorkspace;
+use App\Services\Production\OperatorWorkstationSelection;
 use App\Support\InspectionPermissions;
+use App\Support\UnitSerialisation;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -105,6 +106,7 @@ class ExecutionController extends Controller
                 'quality' => '质量与返工', 'shipping', 'inventory' => '物料与入库', 'trace' => '生产记录', default => '工艺流程',
             };
             $admin = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR;
+
             return redirect()->route($admin ? 'admin.work-orders.traveler' : 'operator.work-order.traveler',
                 array_filter(['workOrder' => $order->id, 'unit' => $unit?->id, 'tab' => $tab,
                     'workstation' => $request->integer('workstation') ?: null]));
@@ -315,6 +317,7 @@ class ExecutionController extends Controller
     private function stockedUnits($orders, Request $request)
     {
         $term = mb_substr(trim((string) $request->query('stock', '')), 0, 100);
+
         return DB::table('execution_stock_units as f')->join('execution_cards as c', 'c.id', '=', 'f.card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
             ->join('stock_documents as d', 'd.id', '=', 'f.stock_document_id')->join('receiving_locations as l', 'l.id', '=', 'f.location_id')
@@ -327,7 +330,7 @@ class ExecutionController extends Controller
 
     public function dispatchScan(Request $request, SalesDispatchService $service): JsonResponse
     {
-        $input = $request->validate(['barcode' => 'required|string|max:100', 'sales_order' => 'nullable|string|max:80']);
+        $input = $request->validate(['barcode' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'sales_order' => 'nullable|string|max:80']);
 
         return response()->json($service->scanPackage($input['barcode'], $request->user(), $input['sales_order'] ?? null));
     }

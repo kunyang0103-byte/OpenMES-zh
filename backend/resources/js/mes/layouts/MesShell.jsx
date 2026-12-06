@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
-import { canAccessPage, currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
+import { canAccessPage, canAccessRoute, currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
 import { AnimatedDrawer } from '../components/MotionPrimitives.jsx';
 import Badge from '../components/ui/Badge.jsx';
 import Button from '../components/ui/Button.jsx';
@@ -122,13 +122,14 @@ function Shortcut({ page }) {
 
 export default function MesShell() {
     const { user, role, org, hasAny, logout } = useAuth();
-    const { pathname } = useLocation();
+    const { pathname, search } = useLocation();
     const navigate = useNavigate();
     const { toast } = useToast();
     const [collapsed, setCollapsed] = useState(false);
     const [mobileOpen, setMobileOpen] = useState(false);
     const [signingOut, setSigningOut] = useState(false);
     const page = currentPage(pathname);
+    const denied = page && !canAccessRoute(page, { hasAny, role }, search);
     const group = navigationGroups.find(({ items }) => items.includes(page === pages.order ? pages.orders : page));
     const orgName = (typeof org === 'string' ? org : org?.name ?? org?.code) || '默认组织';
 
@@ -166,11 +167,11 @@ export default function MesShell() {
                         <Menu size={21} aria-hidden="true" />
                     </Button>
                     <nav className="mes-breadcrumb" aria-label="页面位置">
-                        {group && <><span>{group.title}</span><ChevronRight size={14} aria-hidden="true" /></>}
-                        {page === pages.order && canAccessPage(pages.orders, { hasAny, role }) && <>
+                        {!denied && group && <><span>{group.title}</span><ChevronRight size={14} aria-hidden="true" /></>}
+                        {!denied && page === pages.order && canAccessPage(pages.orders, { hasAny, role }) && <>
                             <Link to={pages.orders.path}>{pages.orders.title}</Link><ChevronRight size={14} aria-hidden="true" />
                         </>}
-                        <span aria-current="page">{page?.title ?? '页面不存在'}</span>
+                        <span aria-current="page">{denied ? '访问受限' : page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
                         {canAccessPage(pages.terminal, { hasAny, role }) && <Shortcut page={pages.terminal} />}

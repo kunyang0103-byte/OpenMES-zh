@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, Factory, KeyRound, ScanBarcode } from 'lucide-react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import { Brand } from '../layouts/MesShell.jsx';
@@ -30,14 +30,21 @@ export default function LoginPage() {
     const mode = auth.status === 'password-change' ? 'changePassword' : twoFactor ? 'twoFactor' : method;
     const credential = credentials[mode];
     const choosingMethod = mode === 'password' || mode === 'pin';
+    const resume = auth.status === 'authenticated' ? auth.resumePath : null;
+    const mesDestination = /^\/mes(?:[/?#]|$)/.test(resume ?? '');
+    useEffect(() => {
+        if (resume && !mesDestination) window.location.replace(resume);
+    }, [resume, mesDestination]);
 
     if (auth.status === 'authenticated') {
-        return <Navigate to={location.state?.from ?? toMesRoute(auth.home)} replace />;
+        if (resume && !mesDestination) return <p role="status" className="mes-loading">正在打开目标页面…</p>;
+        return <Navigate to={toMesRoute(mesDestination ? resume : auth.home)} replace />;
     }
 
     async function submit(event) {
         event.preventDefault();
         const body = Object.fromEntries(new FormData(event.currentTarget));
+        if (choosingMethod && location.state?.from) body.intended = '/mes' + location.state.from;
         setPending(true);
         setError(null);
 

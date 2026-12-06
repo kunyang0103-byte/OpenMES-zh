@@ -15,8 +15,8 @@ const roleHomes = {
     quality: ['/mes/quality', '质检员'],
     fqc: ['/mes/quality', '终检员'],
     shipping: ['/mes/shipping', '发货员'],
-    operator: ['/mes/terminal', '操作员'],
-    tester: ['/mes/terminal', '测试员'],
+    operator: ['/mes/orders', '操作员'],
+    tester: ['/mes/orders', '测试员'],
 };
 
 function roleName(role) {
@@ -56,7 +56,7 @@ function normalizeSession(response) {
     const role = afterSales ? 'after-sales' : resolvePrimaryRole(roles);
     const serverHome = data.default_home ?? data.default_path ?? user.default_home ?? user.default_path;
     // Production accounts can share the Operator role with distinct functional grants.
-    const home = role === 'operator' && typeof serverHome === 'string' && serverHome.startsWith('/mes/')
+    const home = ['operator', 'tester'].includes(role) && typeof serverHome === 'string' && serverHome.startsWith('/mes/')
         ? serverHome : resolveRoleHome(role);
     const permissions = data.permissions ?? user.permissions ?? [];
     return {
@@ -64,6 +64,7 @@ function normalizeSession(response) {
         user,
         role,
         home,
+        resumePath: data.resume_path,
         org: data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
             ?? (data.tenant_id ? `组织 #${data.tenant_id}` : null),
         permissions: new Set(permissions.map((permission) => (

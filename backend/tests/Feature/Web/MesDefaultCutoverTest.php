@@ -101,5 +101,12 @@ class MesDefaultCutoverTest extends TestCase
         $this->assertSame($tenant->id, $bin->tenant_id);
         $this->assertSame($tenant->id, $bin->warehouse->tenant_id);
         $this->assertTrue($bin->is_quarantine);
+        $bin->update(['is_active' => false]);
+        $this->artisan('execution:seed-hydration-sample', $options)
+            ->expectsOutput('QUAR-01 must be active and belong to an active warehouse in the selected installation.')->assertFailed();
+        $bin->update(['is_active' => true]);
+        $bin->warehouse->update(['is_active' => false]);
+        $this->artisan('execution:seed-hydration-sample', $options)
+            ->expectsOutput('QUAR-01 must be active and belong to an active warehouse in the selected installation.')->assertFailed();
     }
 }

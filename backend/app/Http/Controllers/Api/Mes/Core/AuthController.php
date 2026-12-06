@@ -8,6 +8,7 @@ use App\Http\Requests\Api\Mes\Core\AuthRequest;
 use App\Models\User;
 use App\Scopes\TenantScope;
 use App\Services\Auth\AuthService;
+use App\Services\Auth\MesLoginDestination;
 use App\Services\Execution\EngineeringWorkspace;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
@@ -56,6 +57,8 @@ class AuthController extends Controller
             $user->update(['password' => Hash::make($data['password'])]);
         }
 
+        $this->rememberIntended($request);
+
         return $this->startLogin($request, $user, $badges, (bool) ($data['remember'] ?? false));
     }
 
@@ -66,6 +69,8 @@ class AuthController extends Controller
         $data = $request->validated();
         $user = User::where('username', $data['username'])->first();
         abort_unless($user?->pin && Hash::check($data['pin'], $user->pin), 401);
+
+        $this->rememberIntended($request);
 
         return $this->startLogin($request, $user, $badges, false);
     }
@@ -122,7 +127,9 @@ class AuthController extends Controller
 
         $request->session()->regenerate(true);
 
-        return $this->ok([...$this->session($request, $actor, $badges), 'csrf_token' => $request->session()->token()]);
+        return $this->ok([...$this->session($request, $actor, $badges),
+            'resume_path' => app(MesLoginDestination::class)->resolve($request, $actor),
+            'csrf_token' => $request->session()->token()]);
     }
 
     public function logout(AuthRequest $request): JsonResponse
@@ -144,6 +151,14 @@ class AuthController extends Controller
     private function pinEnabled(): bool
     {
         return json_decode(DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false', true) === true;
+    }
+
+    private function rememberIntended(AuthRequest $request): void
+    {
+        // A legacy auth redirect has already recorded the original URL.
+        if (! $request->session()->has('url.intended') && $request->validated('intended') !== null) {
+            $request->session()->put('url.intended', $request->validated('intended'));
+        }
     }
 
     private function startLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
@@ -171,6 +186,9 @@ class AuthController extends Controller
         $request->session()->regenerate(true);
         $user->update(['last_login_at' => now()]);
         $session = $this->session($request, $user, $badges);
+        if (! $user->force_password_change) {
+            $session['resume_path'] = app(MesLoginDestination::class)->resolve($request, $user);
+        }
 
         return $this->ok([
             'state' => $user->force_password_change ? 'password_change_required' : 'authenticated',
@@ -193,7 +211,8 @@ class AuthController extends Controller
             Execution::can($user, Execution::QUALITY), Execution::can($user, Execution::FINAL),
             $user->checkPermissionTo(InspectionPermissions::PERFORM), $user->checkPermissionTo(InspectionPermissions::DISPOSITION) => '/mes/quality',
             Execution::can($user, Execution::ENGINEER) => '/mes/engineering/products',
-            $user->isWorkstationAccount(), $user->hasRole('Operator') => '/mes/terminal',
+            $user->isWorkstationAccount() => '/mes/terminal',
+            $user->hasAnyRole(['Operator', 'Tester']), Execution::can($user, Execution::DEVICE) => '/mes/orders',
             default => '/mes',
         };
         $terminal = $badges->binding($request->cookie(StationBadgeAccess::COOKIE))->where('tenant_id', $user->tenant_id)->first();

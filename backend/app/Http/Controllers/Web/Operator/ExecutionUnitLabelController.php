@@ -9,6 +9,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Production\OperatorWorkstationSelection;
+use App\Support\UnitSerialisation;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -32,7 +33,7 @@ class ExecutionUnitLabelController extends Controller
 
     public function confirm(Request $request, SerialUnit $serialUnit): RedirectResponse
     {
-        $data = $request->validate(['station_id' => 'required|integer|min:1', 'scan' => 'required|string|max:100']);
+        $data = $request->validate(['station_id' => 'required|integer|min:1', 'scan' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]);
         $actor = $request->user();
         $station = $this->station($request, (int) $data['station_id']);
         DB::transaction(function () use ($serialUnit, $actor, $station, $data) {
@@ -50,7 +51,7 @@ class ExecutionUnitLabelController extends Controller
         $data = $request->validate([
             'station_id' => 'required|integer|min:1',
             'mode' => 'required|in:readable,unreadable',
-            'scan' => 'required_if:mode,readable|nullable|string|max:100',
+            'scan' => 'required_if:mode,readable|nullable|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH,
             'reason' => 'required|string|max:500',
             'evidence' => 'required_if:mode,unreadable|nullable|string|max:500',
             'request_key' => 'required|uuid',

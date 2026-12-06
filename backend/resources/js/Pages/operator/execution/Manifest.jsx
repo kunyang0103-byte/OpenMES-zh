@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { useForm } from '@inertiajs/react';
 import { Button } from '@openmes/ui';
 import { apiGet } from '../../../lib/http';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { input, panel, url } from './ActionForm';
 
 function matchingOrders(packages) {
@@ -102,7 +103,7 @@ export default function Manifest({ shipmentNumber }) {
                         ref={scan}
                         className={input}
                         autoComplete="off"
-                        maxLength={100}
+                        maxLength={UNIT_IDENTIFIER_MAX_LENGTH}
                         required
                         readOnly={form.processing}
                         value={barcode}

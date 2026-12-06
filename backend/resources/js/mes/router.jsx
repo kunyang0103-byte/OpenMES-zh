@@ -1,7 +1,7 @@
 import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './lib/auth.jsx';
-import { canAccessPage, currentPage, pages, toMesRoute, tracePermissions } from './lib/navigation.js';
+import { canAccessRoute, currentPage, pages, toMesRoute } from './lib/navigation.js';
 import { PageTransition } from './components/MotionPrimitives.jsx';
 import AccessDenied from './components/ui/AccessDenied.jsx';
 import Button from './components/ui/Button.jsx';
@@ -61,7 +61,7 @@ function RequirePermission({ page, children, allowGuest = false }) {
     const { search } = useLocation();
     const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
     if (allowGuest && auth.status === 'guest') return children;
-    if (canAccessPage(page, auth) && (!Object.hasOwn(tracePermissions, view) || auth.hasAny(tracePermissions[view]))) return children;
+    if (canAccessRoute(page, auth, search)) return children;
     const title = view === 'internal' ? '内部追溯' : page.title;
     return (
         <PageTransition className="mes-stack">

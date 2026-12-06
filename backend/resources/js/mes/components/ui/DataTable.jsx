@@ -59,7 +59,8 @@ export default function DataTable({
                                 const direction = sort?.key === column.key ? sort.direction : undefined;
                                 const Icon = direction === 'ascending' ? ArrowUp : direction === 'descending' ? ArrowDown : ArrowDownUp;
                                 return (
-                                    <th key={column.key} scope="col" aria-sort={direction} className={column.numeric ? 'mes-table__number' : ''}>
+                                    <th key={column.key} scope="col" aria-sort={direction}
+                                        className={[column.numeric && 'mes-table__number', column.nowrap && 'whitespace-nowrap'].filter(Boolean).join(' ')}>
                                         {column.sortable === false ? column.label : (
                                             <button type="button" onClick={() => sortBy(column.key)}>{column.label}<Icon size={14} aria-hidden="true" /></button>
                                         )}

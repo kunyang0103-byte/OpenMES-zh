@@ -93,10 +93,13 @@ describe('MES navigation', () => {
         expect(container.querySelector('main h2')).toBeNull();
     });
 
-    it('hides the orders breadcrumb on a denied After Sales order route', async () => {
-        await mount('/mes/orders/123', ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
+    it.each(['/mes/orders', '/mes/orders/123'])('shows a generic denied breadcrumb on %s for After Sales', async (path) => {
+        await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
         expect((await find('main .mes-alert')).textContent).toContain('无权访问');
-        expect(container.querySelector('.mes-breadcrumb a[href="/mes/orders"]')).toBeNull();
+        const breadcrumb = container.querySelector('.mes-breadcrumb');
+        expect(breadcrumb.textContent).toBe('访问受限');
+        expect(breadcrumb.textContent).not.toContain('生产工单');
+        expect(breadcrumb.querySelector('a')).toBeNull();
     });
 
     it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings'])('keeps After Sales out of %s with overlapping grants', async (path) => {

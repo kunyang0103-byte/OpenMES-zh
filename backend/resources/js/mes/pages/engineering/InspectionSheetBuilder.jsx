@@ -74,7 +74,7 @@ function SheetPreview({ sheet }) {
     </section>;
 }
 
-export default function InspectionSheetBuilder({ value = {}, onChange, readOnly = false, crafts = [] }) {
+export default function InspectionSheetBuilder({ value = {}, onChange, readOnly = false, crafts = [], onPresetStart }) {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const request = useRef(null);
@@ -88,6 +88,7 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
         request.current?.abort();
         const controller = new AbortController();
         request.current = controller;
+        const finish = onPresetStart?.();
         setLoading(true);
         setError('');
         try {
@@ -99,6 +100,7 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
         } catch (failure) {
             if (!controller.signal.aborted) setError(failure.message);
         } finally {
+            finish?.();
             if (!controller.signal.aborted) setLoading(false);
         }
     }
@@ -162,9 +164,9 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
     </div>;
 }
 
-export function ActionParameters({ kind, value = {}, onChange, crafts, readOnly }) {
+export function ActionParameters({ kind, value = {}, onChange, crafts, readOnly, onPresetStart }) {
     const update = (key, field) => onChange({ ...value, [key]: field });
-    if (kind === 'inspection_sheet') return <InspectionSheetBuilder {...{ value, onChange, crafts, readOnly }} />;
+    if (kind === 'inspection_sheet') return <InspectionSheetBuilder {...{ value, onChange, crafts, readOnly, onPresetStart }} />;
     if (kind === 'bind_final_sn') return <label className="rd-check">
         <input type="checkbox" disabled={readOnly} checked={value.rescan ?? false} onChange={(event) => update('rescan', event.target.checked)} />要求回扫最终 SN
     </label>;

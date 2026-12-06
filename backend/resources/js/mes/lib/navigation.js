@@ -35,7 +35,7 @@ export const pages = {
         permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
-    preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: ['preassembly.manage', supervise] },
+    preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
     quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
     shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
@@ -63,6 +63,12 @@ export function canAccessPage(page, { hasAny, role }) {
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }
 
+export function canAccessRoute(page, auth, search) {
+    const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
+    return canAccessPage(page, auth) && (!Object.hasOwn(tracePermissions, view) || auth.hasAny(tracePermissions[view]));
+}
+
 export function toMesRoute(path) {
-    return path.slice('/mes'.length) || '/';
+    const route = path.slice('/mes'.length);
+    return route.startsWith('/') ? route : '/' + route;
 }

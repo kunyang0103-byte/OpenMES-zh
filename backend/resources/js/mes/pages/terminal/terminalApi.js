@@ -51,7 +51,8 @@ export function isUncertain(error) {
         || (error.code === 'unexpected_response' && error.status >= 200 && error.status < 300);
 }
 
-const labelPaths = ['/station-terminal/label/', '/packaging/labels/', '/operator/receiving/'];
+const labelPaths = ['/station-terminal/label/', '/packaging/labels/'];
+const receivingLabel = /^\/operator\/receiving\/\d+\/label(?:$|\?)/;
 
 export async function fetchDocument(path, workerSession, signal, type) {
     const url = new URL(path, window.location.origin);
@@ -62,7 +63,8 @@ export async function fetchDocument(path, workerSession, signal, type) {
             /^\/station-terminal\/inline\/packaging\/labels\/(carton|pallet)\/([1-9][0-9]{0,15})\/pdf$/,
             '/station-terminal/label/packing/$1/$2',
         );
-        if (/%2f|%5c/i.test(url.pathname) || !labelPaths.some((prefix) => url.pathname.startsWith(prefix))) {
+        const allowed = labelPaths.some((prefix) => url.pathname.startsWith(prefix)) || receivingLabel.test(url.pathname + url.search);
+        if (/%2f|%5c/i.test(url.pathname) || !allowed) {
             throw new Error('标签地址无效。');
         }
     }

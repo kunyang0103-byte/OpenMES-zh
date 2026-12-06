@@ -48,6 +48,10 @@ class SeedHydrationSampleCommand extends Command
 
                 $bin = ReceivingLocation::where('tenant_id', $tenantId)->where('code', 'QUAR-01')->first();
                 Execution::require(! $bin || $bin->is_quarantine, 'The QUAR-01 code already belongs to a bin without quarantine enabled.');
+                if ($bin) {
+                    Execution::require($bin->is_active && $bin->warehouse()->where('tenant_id', $tenantId)->active()->exists(),
+                        'QUAR-01 must be active and belong to an active warehouse in the selected installation.');
+                }
                 if (! $bin) {
                     $warehouse = Warehouse::where('tenant_id', $tenantId)->active()->forMaterials()
                         ->orderByDesc('is_default')->orderBy('id')->first()

@@ -58,10 +58,10 @@ export default function HomeOverviewPage() {
             </StaggerItem>)}
         </StaggerList>
         {stages.length > 0 && <Card title="端到端业务流程" className="grid gap-3">
-            <nav aria-label="端到端业务流程"><ol className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-2 rounded-lg bg-[#10283f] p-3">
+            <nav aria-label="端到端业务流程"><ol className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2 rounded-lg bg-[#10283f] p-3">
                 {stages.map(({ icon: Icon, path, title }) => <li key={path}>
                     <Link to={path} className="flex h-full min-h-13 items-center gap-2 rounded-md border border-[#345468] bg-[#17374d] px-3 py-2 text-sm font-semibold text-white hover:border-teal-300 hover:bg-[#1c4758]">
-                        <Icon size={19} className="shrink-0 text-teal-300" aria-hidden="true" /><span className="flex-1">{title}</span><ArrowRight size={14} className="shrink-0 text-teal-300" aria-hidden="true" />
+                        <Icon size={19} className="shrink-0 text-teal-300" aria-hidden="true" /><span className="flex-1 whitespace-nowrap">{title}</span><ArrowRight size={14} className="shrink-0 text-teal-300" aria-hidden="true" />
                     </Link>
                 </li>)}
             </ol></nav>

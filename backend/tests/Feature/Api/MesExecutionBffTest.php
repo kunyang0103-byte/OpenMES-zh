@@ -317,6 +317,12 @@ class MesExecutionBffTest extends TestCase
         $this->postJson(self::API.'/orders/execution/finish', [...$assembly, 'checks' => []])->assertOk();
         $task = $this->postJson(self::API.'/orders/testing/tasks', ['unit_id' => $id, 'sn' => $serial, 'step' => 2,
             'station_id' => $stations[1]->id])->assertCreated()->json('data.id');
+        $traveler = self::API."/orders/$order->id/traveler?unit_id=$id&step=2";
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.current.test_report.measurements.0.id', 'pressure');
+        $operator->revokePermissionTo(Execution::DEVICE);
+        $this->getJson($traveler)->assertOk()->assertJsonMissingPath('data.current.test_report.measurements')
+            ->assertJsonMissingPath('data.route.steps.1.test_report.measurements')->assertJsonMissingPath('data.graph.nodes.1.test_report.measurements');
+        $operator->givePermissionTo(Execution::DEVICE);
         $badge = $this->badge('operator', 1);
         $focus = ['unit' => $id, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
         $this->postJson('/station-terminal/scan', ['code' => $serial, 'operation' => (string) Str::uuid()], $badge)
@@ -411,6 +417,11 @@ class MesExecutionBffTest extends TestCase
         $trace = $this->get(self::API."/after-sales/unit?serial=$serial")->assertOk()
             ->assertJsonPath('data.shipment.packing_list_available', true)->assertJsonPath('data.product_revision', 'A')->json('data');
         $this->get($trace['tests'][0]['evidence'])->assertOk()->assertContent('Pressure 1.2 MPa');
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+        $evidence = $trace['tests'][0]['evidence'];
+        $this->withSession(['url.intended' => $evidence])->postJson(self::API.'/auth/login', [
+            'username' => $afterSales->username, 'password' => 'password',
+        ])->assertOk()->assertJsonPath('data.session.resume_path', str_replace(url('/'), '', $evidence));
         $pdf = $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $digest = hash('sha256', $pdf->getContent());
         $pdf->assertHeader('X-Content-SHA256', $digest);

@@ -44,6 +44,7 @@ export default function RouteFlowCanvas({
     design, data, problems, selected, focusRequest, readOnly, onSelect, onMove, onConnect, onRemoveEdge, onInsert,
 }) {
     const flow = useRef(null);
+    const canvas = useRef(null);
     const { steps, graph, bom } = design;
     const defaultPositions = useMemo(() => layoutRoute(steps, graph.edges), [steps, graph.edges]);
     const catalog = useMemo(() => new Map((data.actions ?? []).map((action) => [action.id, action])), [data.actions]);
@@ -80,10 +81,24 @@ export default function RouteFlowCanvas({
         setFlowNodes(nodes);
     }, [nodes, setFlowNodes]);
     useEffect(() => {
-        if (!focusRequest) return;
-        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-        flow.current?.fitView({ nodes: focusRequest.id ? [{ id: focusRequest.id }] : undefined, maxZoom: 1, duration: reduced ? 0 : 220 });
-    }, [focusRequest]);
+        if (!focusRequest && !selected) return;
+        const id = focusRequest?.id ?? selected;
+        let frame;
+        const fit = () => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(() => {
+                const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                flow.current?.fitView({ nodes: id ? [{ id }] : undefined, padding: 0.2, maxZoom: 1, duration: reduced ? 0 : 220 });
+            });
+        };
+        const resize = new ResizeObserver(fit);
+        if (selected && canvas.current) resize.observe(canvas.current);
+        fit();
+        return () => {
+            resize.disconnect();
+            cancelAnimationFrame(frame);
+        };
+    }, [focusRequest, selected]);
 
     const edges = graph.edges.map((edge) => ({
         id: edgeKey(edge), source: edge.from, target: edge.to, type: 'smoothstep',
@@ -92,7 +107,7 @@ export default function RouteFlowCanvas({
         ariaLabel: edge.from + ' → ' + edge.to,
     }));
 
-    return <div className="rd-canvas" aria-label="工艺路线画布"
+    return <div ref={canvas} className="rd-canvas" aria-label="工艺路线画布"
         onDragOver={(event) => {
             if (!readOnly && event.dataTransfer.types.includes(routePaletteType)) {
                 event.preventDefault();

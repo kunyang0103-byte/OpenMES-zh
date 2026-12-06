@@ -47,7 +47,7 @@ class OrderTravelerController
     public function index(ExecutionRequest $request)
     {
         $actor = $request->user();
-        abort_unless($actor->can('viewAny', WorkOrder::class) && $actor->can('view work orders'), 403);
+        abort_unless($actor->can('view work orders') && ($actor->can('viewAny', WorkOrder::class) || Execution::can($actor, Execution::DEVICE)), 403);
         $data = $request->validated();
         $line = $data['line_id'] ?? $data['line'] ?? null;
         $search = $data['search'] ?? $data['q'] ?? null;
@@ -87,6 +87,8 @@ class OrderTravelerController
         $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
         $inspections = $testReports = $progress = [];
+        $canReadTestDefinitions = $actor->hasRole('Admin')
+            || $actor->hasAnyPermission(Execution::DEVICE, Execution::QUALITY, Execution::FINAL, Execution::ENGINEER);
         $assignments = app(StationAssignments::class);
         foreach ($steps as $step) {
             $stepNumber = $step['number'];
@@ -96,7 +98,13 @@ class OrderTravelerController
                 $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle)];
             }
             if ($card && ($report = $this->reports->traveler($card, $step, $actor)) !== null) {
-                $report['reports']->each(fn ($row) => $row->original_url = route('mes-execution.test-original', ['report' => $row->id], false));
+                $report['reports']->each(function ($row) use ($canReadTestDefinitions) {
+                    if ($canReadTestDefinitions) {
+                        $row->original_url = route('mes-execution.test-original', ['report' => $row->id], false);
+                    } else {
+                        unset($row->comparison);
+                    }
+                });
                 $testReports[] = ['step' => $stepNumber, 'cycle' => $cycle, ...$report];
             }
             $pass = $passes->where('step_no', $stepNumber)->where('cycle', $cycle)->whereNull('invalidated_at')->last();
@@ -112,6 +120,15 @@ class OrderTravelerController
             ];
         }
         $unitLabel = $unit ? $this->labels->forTraveler($unit, $card, $plan, $selected, $actor, $request->integer('station_id') ?: null) : null;
+        $materials = $unit && $selected ? $this->production->materialProgress($unit, $plan, $selected['number']) : [];
+        if (! $canReadTestDefinitions) {
+            $plan['steps'] = array_map(function (array $step): array {
+                unset($step['test_report']['measurements'], $step['measurement_definitions']);
+
+                return $step;
+            }, $plan['steps']);
+            $selected = $number === null ? null : collect(Execution::unitSteps($plan))->firstWhere('number', $number);
+        }
 
         return ExecutionJson::success([
             'order' => $order->load('productType:id,code,name', 'line:id,code,name')->only([
@@ -122,7 +139,7 @@ class OrderTravelerController
             'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
             'materials' => $unit?->components()->with('material:id,code,name')->orderBy('id')->get() ?? [],
-            'remaining_bom' => $unit && $selected ? $this->production->materialProgress($unit, $plan, $selected['number']) : [],
+            'remaining_bom' => $materials,
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
             'test_tasks' => $card ? DB::table('execution_test_tasks')->where('card_id', $card->id)->orderBy('opened_at')->get() : [],
             'test_reports' => $testReports,

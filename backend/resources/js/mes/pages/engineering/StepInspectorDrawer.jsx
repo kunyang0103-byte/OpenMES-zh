@@ -86,7 +86,7 @@ function TestReportConfig({ value, onChange, readOnly }) {
     </fieldset>;
 }
 
-function ActionEntry({ action, version, frozen, testReport, step, index, readOnly, stations, data, onChange, onMove, onDelete }) {
+function ActionEntry({ action, version, frozen, testReport, step, index, readOnly, stations, data, onChange, onMove, onDelete, onPresetStart }) {
     const kind = frozen?.kind ?? version?.kind;
     const parameters = frozen?.parameters ?? { ...version?.parameters, ...action.parameters };
     const patch = (changes) => onChange(changes);
@@ -102,7 +102,8 @@ function ActionEntry({ action, version, frozen, testReport, step, index, readOnl
             {!readOnly && <OrderButtons index={index} length={step.actions.length} label={'动作 ' + (index + 1)}
                 onMove={onMove} onDelete={onDelete} />}
         </header>
-        <ActionParameters kind={kind} value={parameters} onChange={(params) => patch({ parameters: params })} crafts={data.crafts} readOnly={readOnly} />
+        <ActionParameters kind={kind} value={parameters} onChange={(params) => patch({ parameters: params })} crafts={data.crafts}
+            readOnly={readOnly} onPresetStart={onPresetStart} />
         {kind === 'device_test' && <TestReportConfig value={testReport ?? action.test_report}
             onChange={(test_report) => patch({ test_report })} readOnly={readOnly} />}
         {action.depends_on?.length > 0 && <small>前置动作 {action.depends_on.join('、')}</small>}
@@ -119,7 +120,7 @@ function ActionEntry({ action, version, frozen, testReport, step, index, readOnl
     </section>;
 }
 
-function Inspector({ step, data, design, problems, readOnly, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate }) {
+function Inspector({ step, data, design, problems, readOnly, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate, onPresetStart }) {
     const reduced = useReducedMotion();
     const [binding, setBinding] = useState(step.station_id ? 'station' : 'capability');
     const [actionId, setActionId] = useState('');
@@ -192,6 +193,7 @@ function Inspector({ step, data, design, problems, readOnly, onClose, onChange, 
             </fieldset>
             <h3>动作列表</h3>
             {step.actions.map((action, index) => <ActionEntry key={action.id} {...{ action, index, step, readOnly, data, stations }}
+                onPresetStart={onPresetStart}
                 version={actions.find(({ id }) => id === action.action_version_id)}
                 frozen={frozen?.actions?.find(({ id }) => id === action.id)}
                 testReport={frozen?.test_report}
@@ -215,5 +217,5 @@ function Inspector({ step, data, design, problems, readOnly, onClose, onChange, 
 }
 
 export default function StepInspectorDrawer({ step, ...props }) {
-    return <AnimatePresence>{step && <Inspector key={step.id} step={step} {...props} />}</AnimatePresence>;
+    return <AnimatePresence mode="wait">{step && <Inspector key={step.id} step={step} {...props} />}</AnimatePresence>;
 }

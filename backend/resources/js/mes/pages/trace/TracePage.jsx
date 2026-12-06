@@ -13,6 +13,7 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import MaterialTreeView from './MaterialTreeView.jsx';
@@ -159,12 +160,13 @@ function InspectionPhoto({ photo, serial, onOpen }) {
 const inspectionColumns = [
     { key: 'item_label', label: '检验项', value: (row) => row.item_label ?? row.item_id },
     { key: 'value', label: '记录值', numeric: true, render: (row) => {
-        const value = row.numeric_value ?? row.text_value;
+        const value = displayInspectionDecimal(row.numeric_value, row.precision) ?? row.text_value;
         const answer = row.item_type === 'boolean' && ['false', 'true', '0', '1'].includes(String(value).toLowerCase())
             ? ['true', '1'].includes(String(value).toLowerCase()) : value;
         return `${displayValue(answer)}${row.unit ? ` ${row.unit}` : ''}`;
     } },
-    { key: 'spec', label: '规格下限 / 上限', numeric: true, render: (row) => `${row.spec_min ?? '—'} / ${row.spec_max ?? '—'}` },
+    { key: 'spec', label: '规格下限 / 上限', numeric: true, render: (row) =>
+        `${displayInspectionDecimal(row.spec_min, row.precision) ?? '—'} / ${displayInspectionDecimal(row.spec_max, row.precision) ?? '—'}` },
     { key: 'verdict', label: '判定', render: (row) => <Verdict value={row.verdict} /> },
     { key: 'recorded_at', label: '记录时间', value: (row) => dateTime(row.recorded_at) },
     { key: 'note', label: '备注', render: (row) => <>{row.note ?? '—'} {row.invalidated_at && <Badge tone="warning">已失效</Badge>}</> },

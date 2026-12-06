@@ -13,10 +13,12 @@ class AuthRequest extends CoreRequest
                 'username' => 'required|string|max:255',
                 'password' => 'required|string|max:512',
                 'remember' => 'sometimes|boolean',
+                'intended' => 'sometimes|nullable|string|max:4096',
             ],
             'mes.core.auth.pin' => [
                 'username' => 'required|string|max:255',
                 'pin' => 'required|string|regex:/\A[0-9]{6}\z/',
+                'intended' => 'sometimes|nullable|string|max:4096',
             ],
             'mes.core.auth.2fa' => [
                 'code' => 'required_without:recovery_code|prohibits:recovery_code|string|regex:/\A[0-9]{6}\z/',

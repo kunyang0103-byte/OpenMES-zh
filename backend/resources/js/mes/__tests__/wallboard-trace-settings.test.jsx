@@ -240,7 +240,7 @@ describe('整机追溯', () => {
         await change(field('出厂 SN'), serial);
         await click('查询');
         expect(container.textContent).toContain('已发运');
-        expect(container.textContent).toContain('1.200 Nm');
+        expect(container.textContent).toContain('1.2 Nm');
         expect(container.textContent).not.toContain('连接器');
         await click('预装模组');
         expect(container.textContent).toContain('连接器');

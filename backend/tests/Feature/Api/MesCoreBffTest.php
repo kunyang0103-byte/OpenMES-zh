@@ -101,6 +101,64 @@ class MesCoreBffTest extends TestCase
             ])->assertHeaderMissing('Location');
     }
 
+    public function test_personal_operators_and_testers_can_open_their_order_workspace(): void
+    {
+        $viewOrders = Permission::findOrCreate('view work orders', 'web');
+        foreach (['Operator', 'Tester'] as $role) {
+            $actor = $this->actor($role);
+            $actor->givePermissionTo($viewOrders);
+            if ($role === 'Tester') {
+                $actor->givePermissionTo(Permission::findOrCreate(Execution::DEVICE, 'web'));
+            }
+
+            $this->postJson(self::API.'/auth/login', ['username' => $actor->username, 'password' => 'password'])
+                ->assertOk()->assertJsonPath('data.session.default_path', '/mes/orders');
+            $this->getJson(self::API.'/orders')->assertOk();
+            $this->postJson(self::API.'/auth/logout')->assertOk();
+        }
+    }
+
+    public function test_spa_login_resumes_the_saved_browser_url_and_prioritizes_first_admin_onboarding(): void
+    {
+        DB::table('system_settings')->updateOrInsert(['key' => 'onboarding_completed'], ['value' => 'true']);
+        $admin = $this->actor('Admin');
+        $login = ['username' => $admin->username, 'password' => 'password', 'intended' => '/mes'];
+        $this->get('/settings/api-tokens?tab=all')->assertRedirect('/login')
+            ->assertSessionHas('url.intended', url('/settings/api-tokens?tab=all'));
+        $this->get('/login')->assertRedirect('/mes/login')->assertSessionHas('url.intended');
+        $this->postJson(self::API.'/auth/login', $login)->assertOk()
+            ->assertJsonPath('data.session.resume_path', '/settings/api-tokens?tab=all')->assertSessionMissing('url.intended');
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+
+        DB::table('system_settings')->updateOrInsert(['key' => 'onboarding_completed'], ['value' => 'false']);
+        $this->withSession(['url.intended' => url('/settings/api-tokens')])
+            ->postJson(self::API.'/auth/login', $login)->assertOk()
+            ->assertJsonPath('data.session.resume_path', '/onboarding')->assertSessionMissing('url.intended');
+    }
+
+    public function test_spa_login_only_resumes_allowed_same_origin_destinations_for_after_sales(): void
+    {
+        $actor = $this->actor(ShippedUnitTrace::ROLE);
+        $actor->givePermissionTo(Permission::findOrCreate(ShippedUnitTrace::PERMISSION, 'web'));
+        $actor->assignRole(Role::findOrCreate('Admin', 'web'));
+        $login = ['username' => $actor->username, 'password' => 'password'];
+        foreach ([
+            [url('/mes/trace?serial=SN-100#record'), '/mes/trace?serial=SN-100#record'],
+            ['/after-sales?serial=SN-100', '/after-sales?serial=SN-100'],
+            ['/mes/orders', null],
+            ['/mes/trace?view=internal', null],
+            ['/after-sales/evidence/1?serial=UNKNOWN', null],
+            ['https://foreign.example/mes/trace', null],
+            ['//foreign.example/mes/trace', null],
+            ['/%2Fforeign.example/mes/trace', null],
+            ['/mes/trace/%2e%2e/orders', null],
+        ] as [$intended, $destination]) {
+            $this->postJson(self::API.'/auth/login', [...$login, 'intended' => $intended])->assertOk()
+                ->assertJsonPath('data.session.resume_path', $destination)->assertSessionMissing('url.intended');
+            $this->postJson(self::API.'/auth/logout')->assertOk();
+        }
+    }
+
     public function test_after_sales_recovery_login_preserves_scope_and_consumes_the_code(): void
     {
         $secret = (new Google2FA)->generateSecretKey();
@@ -109,14 +167,18 @@ class MesCoreBffTest extends TestCase
             'two_factor_recovery_codes' => Crypt::encryptString(json_encode([Hash::make('one-time-code')], JSON_THROW_ON_ERROR)),
         ]);
         $actor->assignRole(Role::findOrCreate(ShippedUnitTrace::ROLE, 'web'));
+        $actor->givePermissionTo(Permission::findOrCreate(ShippedUnitTrace::PERMISSION, 'web'));
 
         $csrf = $this->get(self::API.'/csrf-token')->json('data.csrf_token');
-        $login = $this->postJson(self::API.'/auth/login', ['username' => $actor->email, 'password' => 'password'])
+        $login = $this->postJson(self::API.'/auth/login', [
+            'username' => $actor->email, 'password' => 'password', 'intended' => '/mes/trace?serial=SN-100',
+        ])
             ->assertOk()->assertJsonPath('data.state', 'two_factor_required')->assertJsonPath('data.session', null);
         $this->assertNotSame($csrf, $login->json('data.csrf_token'));
         $this->get(self::API.'/me')->assertUnauthorized();
         $this->postJson(self::API.'/auth/2fa', ['recovery_code' => 'one-time-code'])->assertOk()
-            ->assertJsonPath('data.session.default_path', '/mes/trace?view=after-sales');
+            ->assertJsonPath('data.session.default_path', '/mes/trace?view=after-sales')
+            ->assertJsonPath('data.session.resume_path', '/mes/trace?serial=SN-100');
         $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.user.id', $actor->id)->assertJsonPath('data.is_after_sales', true);
         $this->get(self::API.'/csrf-token')->assertOk();
         foreach (['home', 'engineering/products', 'planning/options', 'warehouse/bins', 'orders', 'quality/summary',

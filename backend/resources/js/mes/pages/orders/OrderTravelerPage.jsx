@@ -5,6 +5,7 @@ import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import {
     AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition,
 } from '../../components/MotionPrimitives.jsx';
@@ -602,7 +603,7 @@ function Verdict({ value }) {
     return <Badge tone={tone}>{label}</Badge>;
 }
 
-const recordedValue = (row) => row?.numeric_value ?? row?.text_value ?? '';
+const recordedValue = (row, item) => displayInspectionDecimal(row?.numeric_value, item?.precision) ?? row?.text_value ?? '';
 const roleLabel = (role) => role === 'self' ? '自检签名' : '互检签名';
 
 function PhotoThumbnails({ photos, setPreview, onInvalidate }) {
@@ -649,7 +650,7 @@ function InspectionHistory({ state, setPreview }) {
                                                 const rows = (snapshot.items ?? []).filter(matches);
                                                 return <td key={snapshot.cycle}>
                                                     {rows.length ? rows.map((row, index) => <div key={row.id ?? index} className="mb-1 flex flex-wrap items-center gap-2">
-                                                        <span>{recordedValue(row) || '—'} {item.unit}</span><Verdict value={row.verdict} />
+                                                        <span>{recordedValue(row, item) || '—'} {item.unit}</span><Verdict value={row.verdict} />
                                                         {row.note && <span>{row.note}</span>}
                                                     </div>) : '—'}
                                                     <PhotoThumbnails photos={(snapshot.evidences ?? []).filter(matches)} setPreview={setPreview} />
@@ -713,11 +714,9 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                 {params.items.map((item) => {
                     const row = state.items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
                     const edited = Object.hasOwn(draft, item.id);
-                    let value = edited ? draft[item.id] : String(recordedValue(row));
-                    if (!edited && item.type === 'numeric' && item.precision != null && value.includes('.')) {
-                        const [whole, fractional] = value.split('.');
-                        value = item.precision ? `${whole}.${fractional.slice(0, item.precision)}` : whole;
-                    }
+                    const value = edited ? draft[item.id] : String(recordedValue(row, item));
+                    const min = displayInspectionDecimal(item.min, item.precision);
+                    const max = displayInspectionDecimal(item.max, item.precision);
                     const verdict = edited ? inspectVerdict(item, value) : row?.verdict;
                     const choices = item.type === 'enum' ? item.options : item.type === 'boolean' ? ['true', 'false'] : null;
                     const photos = (state.evidences ?? []).filter((photo) => photo.action_id === sheet.id && photo.item_id === item.id);
@@ -726,7 +725,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                         <div key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
                             <div className="mes-button-row"><strong>{item.label}</strong><Verdict value={verdict} />{item.required && <Badge>必检</Badge>}</div>
                             {item.type === 'numeric' && (
-                                <p className="mes-muted text-sm">{item.unit && `${item.unit} · `}{item.min != null || item.max != null ? `限值 ${item.min ?? '不限'} 至 ${item.max ?? '不限'} · ` : ''}最多 {item.precision ?? 6} 位小数</p>
+                                <p className="mes-muted text-sm">{item.unit && `${item.unit} · `}{min != null || max != null ? `限值 ${min ?? '不限'} 至 ${max ?? '不限'} · ` : ''}最多 {item.precision ?? 6} 位小数</p>
                             )}
                             {working && choices && <div className="mes-button-row" role="group" aria-label={item.label}>
                                 {choices.map((choice) => <Button key={choice} variant={choice === value ? 'primary' : 'secondary'} aria-pressed={choice === value}
@@ -737,7 +736,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                             {working && !choices && <Input aria-label={item.label} value={value} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
                                 maxLength={item.type === 'numeric' ? 20 : 2000} aria-invalid={verdict === 'invalid'}
                                 onChange={(event) => setDraft((old) => ({ ...old, [item.id]: event.target.value }))} />}
-                            {!working && <p>{recordedValue(row) || '—'}</p>}
+                            {!working && <p>{value || '—'}</p>}
                             {row?.note && <p className="mes-muted">{row.note}</p>}
                             <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={working ? (photo) => setAction(actionConfig(
                                 `evidence/${photo.id}`, '作废检验照片', <>{stationField}<Input name="reason" label="作废原因" required maxLength={1500} /></>,

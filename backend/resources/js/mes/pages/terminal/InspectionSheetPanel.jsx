@@ -7,6 +7,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import MutualSignModal from './MutualSignModal.jsx';
 import { inspectionModel, inspectionRoles, inspectionRowId, itemKey, roleName } from './inspectionState.js';
+import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, multipart } from './terminalApi.js';
 import { countdownText, Pulse, StationModal, useCountdown, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 
@@ -54,7 +55,7 @@ function MobileQrModal({ grant, photos, refresh, label, close }) {
     </AnimatedModal>;
 }
 
-function InspectionInput({ item, row, editable, update }) {
+function InspectionInput({ item, row, edited, editable, update }) {
     if (item.type === 'boolean' || item.type === 'enum') {
         const options = item.type === 'boolean' ? [[true, 'OK'], [false, 'NG']] : item.options.map((option) => [option, option]);
         return <div role="group" aria-label={item.label} className="mes-button-row">
@@ -66,7 +67,8 @@ function InspectionInput({ item, row, editable, update }) {
     return <input type="text" inputMode={item.type === 'numeric' ? 'decimal' : undefined}
         maxLength={item.type === 'numeric' ? 20 : 2000} autoComplete="off"
         aria-label={item.label} aria-invalid={row.verdict === 'invalid'} disabled={!editable}
-        value={row.value} onChange={(event) => update(event.target.value, row.note)} />;
+        value={item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value}
+        onChange={(event) => update(event.target.value, row.note)} />;
 }
 
 export function InspectionSheetPanel({ inspection, actionId, model: givenModel, drafts, onDraft, onSaved, busy, editable, signable,
@@ -108,7 +110,10 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                     const row = model.items[key];
                     const rowId = inspectionRowId(id, item.id);
                     const missingPhoto = model.missing_photos.some((ref) => ref.action_id === id && ref.item_id === item.id);
+                    const edited = Object.hasOwn(drafts ?? {}, key);
                     const update = (value, note) => onDraft(key, { value, note });
+                    const min = displayInspectionDecimal(item.min, item.precision);
+                    const max = displayInspectionDecimal(item.max, item.precision);
                     return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1} data-highlighted={highlight?.id === rowId || undefined}>
                         <Pulse key={rowId + (highlight?.id === rowId ? highlight.sequence : '') + row.verdict}
                             className="st-inspection-body" active={highlight?.id === rowId || row.verdict === 'ng'}
@@ -122,14 +127,17 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                             <div className="st-inspection-fields">
                                 <div className="st-field">
                                     {item.type === 'numeric' && <span className="st-spec">
-                                        {item.min != null && item.max != null ? item.min + '–' + item.max
-                                            : item.min != null ? '≥ ' + item.min : item.max != null ? '≤ ' + item.max : '实测值'} {item.unit}
+                                        {min != null && max != null ? min + '–' + max
+                                            : min != null ? '≥ ' + min : max != null ? '≤ ' + max : '实测值'} {item.unit}
                                     </span>}
-                                    <InspectionInput item={item} row={row} editable={editable && !busy} update={update} />
+                                    <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} />
                                 </div>
                                 <label className="st-field">备注
                                     <input type="text" aria-label={item.label + '备注'} maxLength={2000} value={row.note}
-                                        disabled={!editable || busy} onChange={(event) => update(row.value, event.target.value)} />
+                                        disabled={!editable || busy} onChange={(event) => update(
+                                            item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value,
+                                            event.target.value,
+                                        )} />
                                 </label>
                             </div>
                             {item.photo_policy !== 'none' && <div className="st-photo-slot">
@@ -215,12 +223,13 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
 
 function CycleHistory({ cycle, sheets, sessionId, onZoom }) {
     const [expanded, setExpanded] = useState(false);
-    const label = (action, item) => sheets.find((sheet) => sheet.id === action)?.parameters.items.find((row) => row.id === item)?.label ?? item;
+    const itemDefinition = (row) => sheets.find((sheet) => sheet.id === row.action_id)?.parameters.items.find((item) => item.id === row.item_id);
+    const label = (action, item) => itemDefinition({ action_id: action, item_id: item })?.label ?? item;
     return <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
         <summary>第 {cycle.cycle} 轮</summary>
         {expanded && <div className="st-stack">
             {cycle.items.map((row) => <div key={row.id} className="st-heading">
-                <span>{label(row.action_id, row.item_id)} · {row.numeric_value ?? row.text_value ?? '未填写'}</span>
+                <span>{label(row.action_id, row.item_id)} · {displayInspectionDecimal(row.numeric_value, itemDefinition(row)?.precision) ?? row.text_value ?? '未填写'}</span>
                 <Badge tone={row.verdict === 'ng' ? 'danger' : 'neutral'}>
                     {row.verdict === 'pending' ? '待填写' : row.verdict.toUpperCase()}{row.invalidated_at ? ' · 已作废' : ''}
                 </Badge>

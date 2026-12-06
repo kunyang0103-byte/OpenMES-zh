@@ -12,6 +12,8 @@ import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import { useAuth } from '../../lib/auth.jsx';
+import { canAccessPage, pages } from '../../lib/navigation.js';
 
 const statuses = {
     pending: ['待接单', 'warning'],
@@ -53,6 +55,7 @@ function TravelerLink({ order }) {
 }
 
 export default function OrdersListPage() {
+    const auth = useAuth();
     const [draft, setDraft] = useState('');
     const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
@@ -128,7 +131,13 @@ export default function OrdersListPage() {
     const product = (row) => row.product_type ?? row.productType;
     return (
         <PageTransition className="mes-stack">
-            <header className="mes-page-heading"><h1>生产工单</h1></header>
+            <header className="mes-page-heading mes-page-heading--row">
+                <h1>生产工单</h1>
+                <div className="mes-button-row">
+                    {canAccessPage(pages.issues, auth) && <Link className="mes-button mes-button--secondary" to="/warehouse/issues">领退料签收</Link>}
+                    {canAccessPage(pages.preassembly, auth) && <Link className="mes-button mes-button--secondary" to="/preassembly">预装作业</Link>}
+                </div>
+            </header>
             <Card>
                 <form className="flex flex-wrap items-end gap-3" role="search" onSubmit={(event) => {
                     event.preventDefault();

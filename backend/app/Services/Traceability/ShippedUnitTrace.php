@@ -9,6 +9,8 @@ use App\Models\ShipmentItem;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Services\Execution\Execution;
+use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\StationActionSequence;
 use App\Support\UnitSerialisation;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
@@ -44,7 +46,8 @@ class ShippedUnitTrace
         $card = $this->card($unit);
         $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
             ->where('work_order_id', $card->work_order_id)->value('plan') : null;
-        $revision = $releasePlan === null ? null : (json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR)['revision'] ?? null);
+        $plan = $releasePlan === null ? [] : json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR);
+        $revision = $plan['revision'] ?? null;
         [$materials, $tree] = $this->materialGraph($unit);
 
         return [
@@ -55,7 +58,7 @@ class ShippedUnitTrace
                 ?? $unit->workOrder?->productRevision?->revision_code,
             'materials' => $materials,
             'material_tree' => $tree,
-            'process_inspections' => $this->inspections($unit, $card),
+            'process_inspections' => $this->inspections($unit, $card, $plan),
             'tests' => $this->tests($unit, $card),
             'reworks' => $card ? $this->reworks($unit, $card->id) : [],
             'shipment' => $this->shipment($unit, $card),
@@ -193,8 +196,16 @@ class ShippedUnitTrace
             ->values()->all() ?: array_values($parameters['measurements'] ?? []);
     }
 
-    private function inspections(SerialUnit $unit, ?object $card): array
+    private function inspections(SerialUnit $unit, ?object $card, array $plan): array
     {
+        $precision = [];
+        foreach ($plan['steps'] ?? [] as $step) {
+            foreach (ProcessInspectionService::sheets(StationActionSequence::actions($step)) as $sheet) {
+                foreach ($sheet['parameters']['items'] as $item) {
+                    $precision[$step['number']][$sheet['id']][$item['id']] = $item['precision'] ?? null;
+                }
+            }
+        }
         $actors = $this->actors($unit);
         $passes = $card ? DB::table('execution_passes as p')
             ->leftJoinSub(clone $actors, 'starter', 'starter.id', '=', 'p.started_by')
@@ -221,7 +232,7 @@ class ShippedUnitTrace
             'inspection_results' => $card ? $this->inspectionQuery('execution_inspection_results', $unit, $card->id)?->get([
                 'id', 'step_no', 'cycle', 'action_id', 'item_id', 'item_label', 'item_type', 'numeric_value', 'text_value', 'unit',
                 'spec_min', 'spec_max', 'required', 'verdict', 'note', 'recorded_at', 'invalidated_at',
-            ])->all() ?? [] : [],
+            ])->map(fn ($row) => (object) [...(array) $row, 'precision' => $precision[$row->step_no][$row->action_id][$row->item_id] ?? null])->all() ?? [] : [],
             'inspection_evidences' => $card ? $this->inspectionQuery('execution_inspection_evidences', $unit, $card->id)?->get([
                 'id', 'step_no', 'cycle', 'action_id', 'item_id', 'mime_type', 'size_bytes', 'sha256', 'original_name', 'source', 'uploaded_at', 'invalidated_at',
             ])->map(fn ($row) => [...(array) $row, 'download_url' => route('after-sales.inspection-evidence', [

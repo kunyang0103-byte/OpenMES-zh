@@ -29,8 +29,8 @@ export function StaggerList({ children, className = '', stagger = 0.035 }) {
     );
 }
 
-export function StaggerItem({ children, className = '' }) {
-    return <motion.div className={className} variants={entrance} transition={quick}>{children}</motion.div>;
+export function StaggerItem({ children, className = '', delay }) {
+    return <motion.div className={className} variants={entrance} transition={delay === undefined ? quick : { ...quick, delay }}>{children}</motion.div>;
 }
 
 export function ScanFeedbackBanner({ status, message, feedbackId }) {

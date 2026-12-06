@@ -241,6 +241,7 @@ function RouteEditor({ revisionId }) {
     const quality = can('execution.quality');
     const [data, setData] = useState(null);
     const [pendingView, setPendingView] = useState(false);
+    const [refreshing, setRefreshing] = useState(false);
     const [history, setHistory] = useState(emptyHistory);
     const [baseline, setBaseline] = useState('');
     const [selected, setSelected] = useState(null);
@@ -256,6 +257,8 @@ function RouteEditor({ revisionId }) {
     const [simulate, setSimulate] = useState(false);
     const lastSave = useRef(null);
     const viewRequest = useRef(null);
+    const editRevisionRef = useRef(0);
+    const pendingPresets = useRef(0);
     const design = history.present;
     const serialized = JSON.stringify(design);
     const dirty = Boolean(design && serialized !== baseline);
@@ -269,11 +272,15 @@ function RouteEditor({ revisionId }) {
         viewRequest.current?.abort();
         const controller = new AbortController();
         viewRequest.current = controller;
-        setPendingView(true);
+        const revision = editRevisionRef.current;
+        const refresh = currentDraftToken != null;
+        const stale = () => controller.signal.aborted || (refresh && (revision !== editRevisionRef.current || pendingPresets.current > 0));
+        setRefreshing(refresh);
+        setPendingView(!refresh);
         setError('');
         try {
             const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
-            if (controller.signal.aborted) return;
+            if (stale()) return;
             const next = view.design ? normalizeDesign(view.design) : null;
             if (currentDraftToken && view.selected_version === 0 && (view.draft_token ?? view.draft?.token) === currentDraftToken) {
                 setData(view);
@@ -291,9 +298,12 @@ function RouteEditor({ revisionId }) {
             setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
             setConflict(false);
         } catch (failure) {
-            if (!controller.signal.aborted) setError(failure.message);
+            if (!stale()) setError(failure.message);
         } finally {
-            if (!controller.signal.aborted) setPendingView(false);
+            if (!controller.signal.aborted) {
+                setPendingView(false);
+                setRefreshing(false);
+            }
         }
     }, [endpoint]);
 
@@ -305,7 +315,7 @@ function RouteEditor({ revisionId }) {
         };
     }, [load]);
 
-    const canRefresh = draft && !dirty && !busy && !saving && !confirmation;
+    const canRefresh = draft && !dirty && !busy && !refreshing && !saving && !confirmation;
     const refreshDraft = useCallback(() => {
         if (canRefresh) load(undefined, token);
     }, [canRefresh, load, token]);
@@ -318,6 +328,7 @@ function RouteEditor({ revisionId }) {
 
     const update = useCallback((transform) => {
         if (readOnly || busy) return;
+        editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
             const next = transform(present);
             if (JSON.stringify(next) === JSON.stringify(present)) return { past, present, future };
@@ -329,6 +340,7 @@ function RouteEditor({ revisionId }) {
 
     const travel = useCallback((forward) => {
         if (readOnly || busy) return;
+        editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
             if (forward && future.length) return { past: [...past, present], present: future[0], future: future.slice(1) };
             if (!forward && past.length) return { past: past.slice(0, -1), present: past.at(-1), future: [present, ...future] };
@@ -336,6 +348,12 @@ function RouteEditor({ revisionId }) {
         });
         setErrors([]);
     }, [readOnly, busy]);
+
+    const beginPreset = useCallback(() => {
+        editRevisionRef.current++;
+        pendingPresets.current++;
+        return () => { pendingPresets.current--; };
+    }, []);
 
     useEffect(() => {
         function keydown(event) {
@@ -631,11 +649,17 @@ function RouteEditor({ revisionId }) {
         {design && <div className="rd-workbench">
             <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep} onUpdate={update} />
             <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
-                readOnly={readOnly || busy} onSelect={setSelected} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
+                readOnly={readOnly || busy} onSelect={(id) => {
+                    if (id !== selected) {
+                        setSelected(id);
+                        setFocus(null);
+                    }
+                }} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
                 onRemoveEdge={(id) => update((current) => ({
                     ...current, graph: { ...current.graph, edges: current.graph.edges.filter((edge) => edgeKey(edge) !== id) },
                 }))} />
             <StepInspectorDrawer step={step} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
+                onPresetStart={beginPreset}
                 onClose={() => setSelected(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
                 onCondition={(rule) => update((current) => ({
                     ...current, graph: { ...current.graph, conditions: [
@@ -717,7 +741,12 @@ const styles = `
     .rd-node-counters span { display: inline-flex; align-items: center; gap: .2rem; font-size: .71rem; color: #365570; }
     @media (max-width: 840px) {
         .rd-workbench { min-height: 42rem; }
-        .rd-inspector { position: absolute; right: 0; top: 0; bottom: 0; width: min(390px, 78%); }
+        .rd-workbench:has(.rd-inspector) {
+            display: grid; grid-template-columns: minmax(54px, 32%) minmax(0, 1fr);
+            grid-template-rows: minmax(16rem, 1fr) minmax(14rem, 1fr);
+        }
+        .rd-workbench:has(.rd-inspector) .rd-palette { width: 100%; min-height: 0; }
+        .rd-inspector { grid-column: 1 / -1; width: 100%; min-height: 0; border-left: 0; border-top: 1px solid #d6e1eb; }
         .rd-palette:not(.rd-palette--collapsed) { width: min(235px, 40%); }
         .rd-canvas .react-flow__minimap { display: none; }
     }
@@ -725,7 +754,6 @@ const styles = `
         .rd-grid { grid-template-columns: 1fr; }
         .rd-workbench { height: 70vh; }
         .rd-palette:not(.rd-palette--collapsed) { width: 45%; }
-        .rd-inspector { width: 90%; }
     }
 `;
 

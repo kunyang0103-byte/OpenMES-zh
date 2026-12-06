@@ -12,8 +12,8 @@ describe('MES role destinations', () => {
         ['fqc', '/mes/quality'],
         ['shipping', '/mes/shipping'],
         ['supervisor', '/mes/wallboard'],
-        ['operator', '/mes/terminal'],
-        ['tester', '/mes/terminal'],
+        ['operator', '/mes/orders'],
+        ['tester', '/mes/orders'],
         ['admin', '/mes'],
     ])('resolves %s to %s', (role, destination) => {
         expect(resolveRoleHome(role)).toBe(destination);
