@@ -1,0 +1,299 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
+import { MotionConfig } from 'motion/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import BadPartClosedLoopTab from '../pages/quality/BadPartClosedLoopTab.jsx';
+import IqcTab from '../pages/quality/IqcTab.jsx';
+import SecondaryAuthModal from '../pages/quality/SecondaryAuthModal.jsx';
+import ShippingPage from '../pages/shipping/ShippingPage.jsx';
+
+let root;
+let container;
+let requests;
+const base = '/api/mes/v1';
+const quality = `${base}/quality`;
+const shipping = `${base}/shipping`;
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    if (!HTMLDialogElement.prototype.showModal) {
+        HTMLDialogElement.prototype.showModal = function showModal() { this.setAttribute('open', ''); };
+        HTMLDialogElement.prototype.close = function close() { this.removeAttribute('open'); };
+    }
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    requests = [];
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+});
+
+function mockApi(respond) {
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        const request = {
+            path: new URL(url, 'https://mes.test').pathname,
+            query: new URL(url, 'https://mes.test').searchParams,
+            method: init.method ?? 'GET',
+            body: init.body == null ? null : JSON.parse(init.body),
+        };
+        requests.push(request);
+        const response = respond(request);
+        if (response instanceof Response) return response;
+        return Response.json({ ok: true, data: response });
+    }));
+}
+
+async function mount(element) {
+    await act(async () => root.render(<MemoryRouter><MotionConfig reducedMotion="never">{element}</MotionConfig></MemoryRouter>));
+}
+
+function button(text) {
+    return [...container.querySelectorAll('button')].find((element) => element.textContent.trim() === text);
+}
+
+function field(label) {
+    const element = [...container.querySelectorAll('label')].find((node) => node.textContent.trim() === label);
+    return element && document.getElementById(element.htmlFor);
+}
+
+async function change(input, value) {
+    const prototype = input.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, value);
+        input.dispatchEvent(new Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    });
+}
+
+async function click(element) {
+    expect(element).toBeTruthy();
+    await act(async () => element.click());
+}
+
+async function submit(input) {
+    expect(input?.form).toBeTruthy();
+    await act(async () => input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+}
+
+async function waitFor(find) {
+    for (let attempts = 0; attempts < 40; attempts++) {
+        const value = find();
+        if (value) return value;
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw new Error(`找不到预期界面。当前内容 ${container.textContent}`);
+}
+
+describe('质量工作台', () => {
+    it('显示六步流程，隔离扫码成功后发起紧急补发', async () => {
+        const path = `${quality}/bad-parts`;
+        let row = { id: 7, case_no: 'BP-007', status: 'registered', serial_unit_id: 15, quantity: '2', defect_reason: '接口破损' };
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === path && method === 'GET') return [row];
+            if (requested === `${path}/7/quarantine-scan`) {
+                expect(body).toEqual({ bin_code: 'Q-02' });
+                row = { ...row, status: 'quarantined', quarantine_bin_code: body.bin_code };
+                return row;
+            }
+            if (requested === `${path}/7/emergency-reissue`) {
+                expect(body).toEqual({});
+                row = { ...row, status: 'reissue_requested', emergency_voucher_id: 30 };
+                return { case: row, voucher: { id: 30, voucher_no: 'V-030' } };
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<BadPartClosedLoopTab />);
+        const pipeline = container.querySelector('ol[aria-label="坏件闭环六步流程"]');
+        expect([...pipeline.children].map((step) => step.querySelector('span:last-child').textContent)).toEqual([
+            '坏件登记', '扫待处理隔离库位', '发起紧急补发单', '仓库发料/产线签收', '复装绑定新件', '复检关闭',
+        ]);
+        expect(pipeline.querySelector('[aria-current="step"]').textContent).toContain('扫待处理隔离库位');
+
+        await change(field('待处理隔离库位'), 'Q-02');
+        await submit(field('待处理隔离库位'));
+        expect(pipeline.querySelector('[aria-current="step"]').textContent).toContain('发起紧急补发单');
+        await click(button('发起紧急补发单'));
+        expect(pipeline.querySelector('[aria-current="step"]').textContent).toContain('仓库发料/产线签收');
+        expect(container.querySelector('a[href="/warehouse/issues?voucher=30"]').textContent).toContain('V-030');
+        expect(requests.filter((request) => request.method === 'POST').map((request) => request.path)).toEqual([
+            `${path}/7/quarantine-scan`, `${path}/7/emergency-reissue`,
+        ]);
+    });
+
+    it('走完 120 秒倒计时，过期拦截后重新获取挑战并提交个人凭据', async () => {
+        vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+        vi.setSystemTime(new Date('2026-12-06T10:00:00Z'));
+        const endpoint = `${quality}/fqc`;
+        const payload = { unit_id: 22, checks: ['核对铭牌'] };
+        const onVerified = vi.fn();
+        let challenges = 0;
+        let submitted = 0;
+        mockApi(({ path, body }) => {
+            if (path === `${endpoint}/signature`) {
+                expect(body).toEqual(payload);
+                return { challenge: `challenge-${++challenges}`, expires_at: new Date(Date.now() + 120_000).toISOString(), methods: ['password', 'pin'] };
+            }
+            if (path === endpoint) {
+                submitted++;
+                expect(body).toMatchObject({ ...payload, quality_challenge: 'challenge-2' });
+                if (submitted === 1) {
+                    expect(body).toMatchObject({ quality_method: 'password', quality_credential: 'wrong' });
+                    return Response.json({ message: '验证失败', errors: { quality_credential: ['个人凭据核验未通过。'] } }, { status: 422 });
+                }
+                expect(body).toMatchObject({ quality_method: 'pin', quality_credential: '1234' });
+                return { receipt: { verified: true, id: 'signed' } };
+            }
+            throw new Error(`意外请求 ${path}`);
+        });
+
+        await mount(<SecondaryAuthModal open title="终检放行" summary="SN FQC-22 · 核对铭牌" endpoint={endpoint}
+            payload={payload} onClose={vi.fn()} onVerified={onVerified} />);
+        const timer = () => container.querySelector('[role="timer"]').textContent;
+        expect(timer()).toBe('剩余 120 秒');
+        await change(field('个人密码'), 'wrong');
+        await act(async () => vi.advanceTimersByTime(1_000));
+        expect(timer()).toBe('剩余 119 秒');
+        await act(async () => vi.advanceTimersByTime(119_000));
+        expect(timer()).toBe('挑战已过期');
+        expect(button('确认签署').disabled).toBe(true);
+        await submit(field('个人密码'));
+        expect(submitted).toBe(0);
+
+        await click(button('重新获取挑战'));
+        expect(timer()).toBe('剩余 120 秒');
+        await change(field('个人密码'), 'wrong');
+        await submit(field('个人密码'));
+        expect(container.textContent).toContain('个人凭据核验未通过。');
+        expect(container.textContent).toContain('SN FQC-22 · 核对铭牌');
+        expect(challenges).toBe(2);
+        await click(button('PIN'));
+        await change(field('个人PIN'), '1234');
+        await submit(field('个人PIN'));
+        expect(onVerified).toHaveBeenCalledWith({ receipt: { verified: true, id: 'signed' } });
+        expect(submitted).toBe(2);
+    });
+
+    it('根据闭区间规格和布尔检验值即时判定 OK / NG', async () => {
+        const path = `${quality}/iqc`;
+        const row = { id: 4, status: 'pending', lot_number: 'LOT-4', quantity_received: 20, material: { code: 'M-1', name: '安装片' } };
+        const diameter = { id: 8, criterion_name: '孔径', criterion_type: 'measurement', required: true, unit: 'mm', spec_min: '4.0', spec_max: '6.0', is_passed: null };
+        const surface = { id: 9, criterion_name: '外观', criterion_type: 'visual', required: true, is_passed: null };
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === path) return [row];
+            if (requested === `${path}/4`) return { ...row, results: [diameter, surface] };
+            if (method === 'PATCH' && requested === `${path}/4/results/8`) {
+                expect(body).toEqual({ value_numeric: 4 });
+                return { ...diameter, is_passed: true, value_numeric: '4.0000' };
+            }
+            if (method === 'PATCH' && requested === `${path}/4/results/9`) {
+                expect(body).toEqual({ value_boolean: false });
+                return { ...surface, is_passed: false, value_boolean: false };
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<IqcTab />);
+        await click(button('打开检验'));
+        const measure = field('孔径 实测值');
+        const visual = field('外观 判定');
+        expect(button('完成检验').disabled).toBe(true);
+        expect(measure.form.textContent).toContain('规格 4.0 ～ 6.0 mm');
+        await change(measure, '6.1');
+        expect(measure.form.textContent).toContain('NG 不合格');
+        await change(measure, '4');
+        expect(measure.form.textContent).toContain('OK 合格');
+        await submit(measure);
+        await change(visual, 'false');
+        expect(visual.form.textContent).toContain('NG 不合格');
+        expect(button('完成检验').disabled).toBe(true);
+        await submit(visual);
+        expect(button('完成检验').disabled).toBe(false);
+    });
+});
+
+describe('同屏装车与发运', () => {
+    it('从创建清单到回扫装车，只在所有容器均回扫后允许发运过账', async () => {
+        const path = `${shipping}/shipments`;
+        let shipment;
+        let scanId = 0;
+        const scans = [];
+        mockApi(({ path: requested, query, body, method }) => {
+            if (requested === `${shipping}/dispatch-scan`) {
+                const first = query.get('barcode') === 'BOX-001';
+                return {
+                    unit_type: first ? 'pallet' : 'carton', identifier: first ? 'PAL-001' : 'BOX-002',
+                    rows: [{ serial: first ? 'SN-1' : 'SN-2', choices: [{ order_no: 'SO-1', line_no: '10', customer_code: 'CUSTOMER', remaining_qty: 4 }] }],
+                };
+            }
+            if (requested === path && method === 'GET') return shipment ? [shipment] : [];
+            if (requested === path && method === 'POST') {
+                expect(body).toMatchObject({ sales_order: 'SO-1', rows: [{ serial: 'SN-1', line: '10' }, { serial: 'SN-2', line: '10' }] });
+                shipment = { id: 31, shipment_no: 'SHIP-31', sales_order: 'SO-1', status: 'planned', totals: { expected: 2, loaded: 0, missing: 2 },
+                    items: [{ id: 1, identifier: 'PAL-001', unit_type: 'pallet', loaded_at: null, unit_count: 1 },
+                        { id: 2, identifier: 'BOX-002', unit_type: 'carton', loaded_at: null, unit_count: 1 }] };
+                return shipment;
+            }
+            if (requested === `${path}/31`) return { ...shipment, recent_scans: scans };
+            if (requested === `${path}/31/scan`) {
+                const item = shipment.items.find((row) => row.identifier === body.code);
+                const duplicate = Boolean(item.loaded_at);
+                const timestamp = '2026-12-06T10:00:30Z';
+                const scan = { id: ++scanId, scanned_code: body.code, result: duplicate ? 'duplicate' : 'loaded', scanned_at: timestamp, user_id: 1 };
+                const scanned = { ...item, loaded_at: timestamp, loaded_by_id: 1 };
+                scans.unshift(scan);
+                const items = shipment.items.map((row) => row.id === scanned.id ? scanned : row);
+                const count = items.filter((row) => row.loaded_at).length;
+                shipment = { ...shipment, items, status: 'loading', totals: { expected: 2, loaded: count, missing: 2 - count } };
+                return { scan, item: scanned, status: shipment.status, totals: shipment.totals };
+            }
+            if (requested === `${path}/31/confirm`) {
+                expect(shipment.totals.missing).toBe(0);
+                shipment = { ...shipment, status: 'confirmed', confirmed_at: '2026-12-06T10:01:00Z' };
+                return { shipment, packing_list: { shipment_no: 'SHIP-31', items: [{ serial: 'SN-1' }, { serial: 'SN-2' }] } };
+            }
+            if (requested === `${base}/after-sales/unit`) return { shipment: { shipment_no: 'SHIP-31', issue_document_no: 'PI-81' } };
+            if (requested === `${base}/warehouse/erp/reconciliation`) {
+                expect(query.get('type')).toBe('product_issue');
+                expect(query.get('q')).toBe('PI-81');
+                return { stock_documents: [{ document_no: 'PI-81', posted_at: '2026-12-06T10:01:01Z' }] };
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+
+        await mount(<ShippingPage />);
+        const dispatch = field('清单扫描');
+        await change(dispatch, 'BOX-001');
+        await submit(dispatch);
+        expect(container.textContent).toContain('已归入整托 PAL-001');
+        expect(container.textContent).toContain('销售行 · SN-1');
+        await change(dispatch, 'BOX-002');
+        await submit(dispatch);
+        await click(button('创建装车单'));
+        const physical = await waitFor(() => field('物理容器回扫'));
+        const confirm = button('确认装车并发运过账');
+        expect(confirm.disabled).toBe(true);
+        await change(physical, 'PAL-001');
+        await submit(physical);
+        expect(confirm.disabled).toBe(true);
+        expect(container.textContent).toContain('已扫 1 / 总 2 容器');
+        await change(physical, 'PAL-001');
+        await submit(physical);
+        expect(container.querySelector('[role="alert"]').textContent).toContain('重复回扫');
+        expect(confirm.disabled).toBe(true);
+        await change(physical, 'BOX-002');
+        await submit(physical);
+        expect(confirm.disabled).toBe(false);
+        await click(confirm);
+        expect(container.textContent).toContain('装车已确认，发运已过账');
+        expect(container.textContent).toContain('成品出库单 PI-81');
+        expect(container.textContent).toContain('成品出库过账时间 2026-12-06T10:01:01Z');
+        expect(container.textContent).toContain('确认时间 2026-12-06T10:01:00Z');
+        expect(field('物理容器回扫')).toBeFalsy();
+        expect(requests.filter((request) => request.path === `${path}/31/confirm`)).toHaveLength(1);
+    });
+});
