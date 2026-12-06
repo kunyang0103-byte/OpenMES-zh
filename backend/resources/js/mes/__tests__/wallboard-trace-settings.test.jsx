@@ -1,0 +1,318 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import HomeOverviewPage from '../pages/home/HomeOverviewPage.jsx';
+import SettingsPage from '../pages/settings/SettingsPage.jsx';
+import ShiftTimeReportTab from '../pages/settings/ShiftTimeReportTab.jsx';
+import TracePage from '../pages/trace/TracePage.jsx';
+import JsonImportModal from '../pages/wallboard/JsonImportModal.jsx';
+import StaffingDrawer from '../pages/wallboard/StaffingDrawer.jsx';
+import WallboardPage from '../pages/wallboard/WallboardPage.jsx';
+
+const date = '2026-12-06';
+const stamp = `${date}T17:26:00+08:00`;
+const apiRoot = '/api/mes/v1';
+const line = { id: 7, name: '整机装配', code: 'L07' };
+const shift = { id: 3, name: '白班', start: `${date}T08:00:00+08:00`, end: `${date}T20:00:00+08:00` };
+const staffing = { line_id: 7, shift_id: 3, business_date: date, planned_headcount: 12, actual_headcount: 10, crew_multiplier: 3, target_output: 500, notes: '', version: 528021321 };
+const lineSnapshot = {
+    line, shift, staffing, status: 'running', planned_headcount: 12, actual_headcount: 10, crew_multiplier: 3,
+    evaluated_units: 40, first_pass_units: 39, planned_output: 500, good_output_today: 380, wip_units_count: 54,
+    open_holds: 2, ng_or_held_count: 3, active_stations_count: 4, total_stations_count: 6,
+    recorded_man_hours: 21, crew_adjusted_man_hours: 63, active_work_orders: [{ id: 1, order_no: 'WO-8801' }],
+    bottlenecks: [{ work_order_id: 1, step_no: 2, name: '主板扭矩', waiting_units: 5, open_units: 2, held_units: 1, longest_elapsed_seconds: 720 }],
+};
+const board = { business_date: date, as_of: stamp, lines: [lineSnapshot] };
+const ok = (data, meta) => Response.json({ ok: true, data, meta });
+
+let container;
+let root;
+let restoreProperties;
+
+function setProperty(object, property, descriptor) {
+    const previous = Object.getOwnPropertyDescriptor(object, property);
+    Object.defineProperty(object, property, { configurable: true, ...descriptor });
+    restoreProperties.push(() => {
+        if (previous) Object.defineProperty(object, property, previous);
+        else delete object[property];
+    });
+}
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    restoreProperties = [];
+    setProperty(HTMLDialogElement.prototype, 'showModal', { value() { this.setAttribute('open', ''); } });
+    setProperty(HTMLDialogElement.prototype, 'close', { value() { this.removeAttribute('open'); } });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    restoreProperties.reverse().forEach((restore) => restore());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+function TestLocation() {
+    const location = useLocation();
+    return <output aria-label="路由">{location.pathname}{location.search}</output>;
+}
+
+async function mount(children, fetcher, { path = '/wallboard', roles = ['Supervisor'], permissions = ['execution.supervise'], user = {} } = {}) {
+    const requests = vi.fn(async (url, options) => {
+        if (url === `${apiRoot}/me`) return ok({ user: { id: 4, tenant_id: 9, name: '测试主管', ...user }, roles, permissions });
+        return fetcher(String(url), options);
+    });
+    vi.stubGlobal('fetch', requests);
+    await act(async () => root.render(<MotionConfig reducedMotion="never"><MemoryRouter initialEntries={[path]}>
+        <AuthProvider>{children}<TestLocation /></AuthProvider>
+    </MemoryRouter></MotionConfig>));
+    return requests;
+}
+
+function button(label, scope = container) {
+    const found = [...scope.querySelectorAll('button')].find((element) => element.textContent.trim() === label || element.getAttribute('aria-label') === label);
+    expect(found, `button ${label}`).toBeDefined();
+    return found;
+}
+
+function field(label, scope = container) {
+    const found = [...scope.querySelectorAll('label')].find((element) => element.textContent.trim() === label)?.control;
+    expect(found, `field ${label}`).toBeTruthy();
+    return found;
+}
+
+async function click(label, scope) {
+    await act(async () => { button(label, scope).click(); });
+}
+
+async function change(element, value) {
+    const { set } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value');
+    await act(async () => {
+        set.call(element, value);
+        element.dispatchEvent(new Event(element.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    });
+}
+
+describe('生产电视大屏与出勤', () => {
+    it('renders the dark TV KPIs and changes native fullscreen without navigating', async () => {
+        let fullscreenElement = null;
+        setProperty(document, 'fullscreenElement', { get: () => fullscreenElement });
+        const enter = vi.fn(async () => {
+            fullscreenElement = document.documentElement;
+            document.dispatchEvent(new Event('fullscreenchange'));
+        });
+        const exit = vi.fn(async () => {
+            fullscreenElement = null;
+            document.dispatchEvent(new Event('fullscreenchange'));
+        });
+        setProperty(document.documentElement, 'requestFullscreen', { value: enter });
+        setProperty(document, 'exitFullscreen', { value: exit });
+        const requests = await mount(<WallboardPage />, (url) => {
+            expect(url).toBe(`${apiRoot}/wallboard`);
+            return ok(board);
+        });
+        const wall = container.querySelector('main');
+        expect(wall.dataset.theme).toBe('dark');
+        expect(wall.textContent).toContain('当日合格产量');
+        expect(wall.querySelector('[aria-label="380"]')).toBeTruthy();
+        expect(wall.querySelector('[aria-label="97.5%"]')).toBeTruthy();
+        expect(wall.textContent).toContain('实到 10 / 应到 12 人 · 定编 ×3.000');
+        expect(wall.textContent).toContain('最长 12 分');
+        expect(wall.querySelector('a[href="/"]').textContent).toBe('返回工作台');
+        await click('深色 TV 大屏');
+        expect(wall.dataset.theme).toBe('light');
+        await click('进入全屏');
+        expect(enter).toHaveBeenCalledOnce();
+        expect(wall.dataset.fullscreen).toBe('true');
+        await click('退出全屏');
+        expect(exit).toHaveBeenCalledOnce();
+        expect(wall.dataset.fullscreen).toBe('false');
+        expect(container.querySelector('main')).toBe(wall);
+        expect(container.querySelector('output').textContent).toBe('/wallboard');
+        expect(requests.mock.calls.filter(([url]) => url === `${apiRoot}/wallboard`)).toHaveLength(1);
+    });
+
+    it('previews valid and invalid rows, then commits a fresh all-valid preview', async () => {
+        const token = '423254fe-ba3d-49c2-987c-97ed30aa8aaa';
+        const imported = vi.fn();
+        const entry = { line_code: 'L07', shift_code: 'D', headcount: 10, crew_multiplier: 3 };
+        const requests = await mount(<JsonImportModal open onClose={vi.fn()} onImported={imported} />, (url, options) => {
+            if (url.endsWith('/import-preview')) {
+                const bad = JSON.parse(options.body).行.length > 1;
+                const rows = [{ row: 1, action: 'insert', entry, errors: {} }];
+                if (bad) rows.push({ row: 2, action: 'error', entry: null, errors: { line_code: ['无此产线'] } });
+                return ok({ can_import: !bad, token: bad ? null : token, rows });
+            }
+            expect(url).toBe(`${apiRoot}/wallboard/staffing/import`);
+            return ok({ inserted: 1, updated: 0, unchanged: 0, rows: [] });
+        });
+        const template = { 模板: 'execution_shift_staffing', 版本: 1, 行: [{ 产线编码: 'L07' }, { 产线编码: 'UNKNOWN' }] };
+        await change(field('粘贴 JSON'), JSON.stringify(template));
+        await click('预览校验');
+        expect(container.querySelector('.mes-badge--ok').textContent).toContain('有效');
+        expect(container.querySelector('.mes-badge--danger').textContent).toBe('错误');
+        expect(container.textContent).toContain('无此产线');
+        expect(button('确认原子导入').disabled).toBe(true);
+        await change(field('粘贴 JSON'), JSON.stringify({ ...template, 行: template.行.slice(0, 1) }));
+        await click('预览校验');
+        await click('确认原子导入');
+        const [, options] = requests.mock.calls.find(([url]) => url.endsWith('/staffing/import'));
+        expect(options.method).toBe('POST');
+        expect(JSON.parse(options.body)).toEqual({ token });
+        expect(options.headers.get('Idempotency-Key')).toMatch(/^[a-f0-9-]{36}$/);
+        expect(imported).toHaveBeenCalledWith(expect.objectContaining({ inserted: 1 }));
+        expect(container.textContent).toContain('导入完成');
+    });
+
+    it('uses the displayed staffing version and an idempotency key, then reloads a conflict before saving', async () => {
+        const saved = vi.fn();
+        const latest = { ...staffing, version: 528021322, actual_headcount: 9 };
+        let conflict = false;
+        const requests = await mount(<StaffingDrawer open businessDate={date} lines={[line]} onClose={vi.fn()} onSaved={saved} />, (url, options) => {
+            if (url.includes('/wallboard?')) return ok({ ...board, lines: [{ ...lineSnapshot, staffing: conflict ? latest : staffing }] });
+            expect(url).toBe(`${apiRoot}/wallboard/staffing`);
+            if (!conflict) {
+                conflict = true;
+                return Response.json({ code: 'STATE_CONFLICT', message: 'Reload before saving.' }, { status: 409 });
+            }
+            return ok(latest);
+        });
+        expect(field('定编系数').value).toBe('3.000');
+        await change(field('实到人数'), '11');
+        await click('保存出勤');
+        expect(container.textContent).toContain('出勤记录已更新');
+        expect(button('保存出勤').disabled).toBe(true);
+        await click('重新载入出勤记录');
+        expect(field('实到人数').value).toBe('9');
+        await click('保存出勤');
+        const writes = requests.mock.calls.filter(([url]) => url.endsWith('/staffing')).map(([, options]) => options);
+        expect(writes.map(({ body }) => JSON.parse(body))).toEqual([
+            expect.objectContaining({ line_id: 7, shift_id: 3, business_date: date, version: staffing.version, actual_headcount: 11, crew_multiplier: '3.000' }),
+            expect.objectContaining({ version: latest.version, actual_headcount: 9 }),
+        ]);
+        const keys = writes.map(({ headers }) => headers.get('Idempotency-Key'));
+        expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+        expect(writes[0].headers.get('X-Idempotency-Key')).toBe(keys[0]);
+        expect(keys[0]).not.toBe(keys[1]);
+        expect(saved).toHaveBeenCalledWith(latest);
+    });
+});
+
+describe('整机追溯', () => {
+    it('keeps an after-sales user on SN lookup even with an internal URL and permission', async () => {
+        const requests = await mount(<TracePage />, () => { throw new Error('unexpected request'); }, {
+            path: '/trace?view=internal&q=WO-12&type=work_order', user: { is_after_sales: true },
+            permissions: ['trace.after-sales', 'view work orders'],
+        });
+        expect(container.querySelector('h1').textContent).toBe('售后整机出厂追溯（只读）');
+        expect(container.querySelector('[role="tablist"]')).toBeNull();
+        expect(field('出厂 SN').value).toBe('');
+        expect(requests).toHaveBeenCalledTimes(1);
+    });
+
+    it('expands nested materials and opens original inspection photos in the lightbox', async () => {
+        const serial = 'SN-001/现场';
+        const child = { id: 2, name: '连接器', identifier: 'CN01', component_sn: 'COMP-2', lot_number: 'L-33', supplier_lot: 'S-55', quantity: 2, bound_at: stamp, detached: true };
+        const parent = { id: 'preassembly-1', name: '预装模组', identifier: 'PM05', component_sn: 'COMP-1', quantity: 1, children: [child] };
+        setProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:inspection-7') });
+        const revoke = vi.fn();
+        setProperty(URL, 'revokeObjectURL', { value: revoke });
+        const requests = await mount(<TracePage />, (url) => {
+            if (url.includes('/after-sales/unit?')) return ok({
+                serial, product: '样机', order: 'WO-001', shipped_at: stamp, material_tree: [parent], materials: [parent, child],
+                packing_list_available: true, process_inspections: { fqc_at: stamp, fqc_by_name: '终检员',
+                    inspection_results: [{ id: 1, step_no: 3, cycle: 2, item_label: '主板扭矩', numeric_value: '1.200', spec_min: 1, spec_max: 1.5, unit: 'Nm', verdict: 'ok' }],
+                    inspection_evidences: [{ id: 7, step_no: 3, cycle: 2, original_name: '扭矩原图.jpg', mime_type: 'image/jpeg' }],
+                },
+            });
+            expect(url).toBe(`${apiRoot}/after-sales/inspection-evidence/7?${new URLSearchParams({ serial })}`);
+            return new Response(new Uint8Array([255, 216, 255]), { headers: { 'Content-Type': 'application/octet-stream' } });
+        }, { path: '/trace', roles: ['After Sales'], permissions: ['trace.after-sales'] });
+        await change(field('出厂 SN'), serial);
+        await click('查询');
+        expect(container.textContent).toContain('已发运');
+        expect(container.textContent).toContain('1.200 Nm');
+        expect(container.textContent).not.toContain('连接器');
+        await click('预装模组');
+        expect(container.textContent).toContain('连接器');
+        expect(container.textContent).toContain('已解绑');
+        await click('预装模组');
+        expect(container.textContent).not.toContain('连接器');
+        await click('平铺清单');
+        expect(container.textContent).toContain('S-55');
+        await click('查看原图 扭矩原图.jpg');
+        const lightbox = container.querySelector('dialog[open]');
+        expect(lightbox.querySelector('img').getAttribute('src')).toBe('blob:inspection-7');
+        await click('放大原图', lightbox);
+        expect(lightbox.querySelector('img').style.width).toBe('200%');
+        expect(requests.mock.calls.some(([url]) => url.includes('/trace/search'))).toBe(false);
+        expect(container.querySelector(`a[href^="${apiRoot}/after-sales/packing-list?"]`)).toBeTruthy();
+        await act(async () => root.render(null));
+        expect(revoke).toHaveBeenCalledWith('blob:inspection-7');
+    });
+
+    it('searches with internal query parameters and links the result to its order', async () => {
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=WO-12&type=work_order`);
+            return ok({ type: 'work_order', order: { id: 12, order_no: 'WO-12', status: 'IN_PROGRESS' }, units: [] });
+        }, { path: '/trace?q=WO-12&type=work_order', permissions: ['view work orders'] });
+        expect(container.querySelector('button[role="tab"][aria-selected="true"]').textContent).toBe('内部全链路追溯');
+        expect(container.querySelector('a[href="/orders/12"]').textContent).toBe('打开生产工单');
+    });
+});
+
+describe('系统设置与总览', () => {
+    it('shows recorded and crew-adjusted shift hours and only allows independent approvals', async () => {
+        await mount(<ShiftTimeReportTab />, (url) => {
+            if (url === `${apiRoot}/wallboard`) return ok(board);
+            expect(url).toBe(`${apiRoot}/reports/shift-time?line_id=7&business_date=${date}`);
+            return ok({ line, recorded_man_hours: 7.25, crew_adjusted_man_hours: 21.75,
+                shifts: [{ shift, crew_multiplier: 3, recorded_man_hours: 7.25, crew_adjusted_man_hours: 21.75, segments: [] }],
+                pending_corrections: [{ id: 1, requested_by: 4, user_id: 8 }, { id: 2, requested_by: 5, user_id: 4 }, { id: 3, requested_by: 5, user_id: 8 }],
+            });
+        }, { path: '/settings' });
+        expect(container.textContent).toContain('记录工时（扫码人）');
+        expect(container.textContent).toContain('折算班组人时（× 定编系数）');
+        expect(container.textContent).toContain('7.25 h');
+        expect(container.textContent).toContain('21.75 h');
+        expect(container.textContent).toContain('3.000');
+        expect([...container.querySelectorAll('button')].filter((item) => item.textContent === '审核通过')).toHaveLength(1);
+    });
+
+    it('binds a terminal with a confirmation and navigates client-side', async () => {
+        const requests = await mount(<Routes><Route path="/settings" element={<SettingsPage />} /><Route path="/terminal" element={<h1>终端入口</h1>} /></Routes>, (url) => {
+            if (url.endsWith('/settings/terminals')) return ok({ lines: [line], stations: [{ station: { id: 6, name: '终检', code: 'ST-6', line_id: 7 }, bound: false }], workers: [] });
+            expect(url).toBe(`${apiRoot}/settings/terminals/6/bind`);
+            return ok({ terminal_url: '/mes/terminal', station: { id: 6 } });
+        }, { path: '/settings', roles: ['Admin'], permissions: ['manage system settings'] });
+        await click('绑定当前浏览器为此工位');
+        expect(container.querySelector('dialog[open]').textContent).toContain('当前管理员会话将退出');
+        await click('绑定并进入终端');
+        expect(container.querySelector('output').textContent).toBe('/terminal');
+        expect(container.querySelector('h1').textContent).toBe('终端入口');
+        expect(requests.mock.calls.filter(([url]) => url.endsWith('/bind'))).toHaveLength(1);
+    });
+
+    it('loads the home overview and links directly to a permitted workflow stage', async () => {
+        await mount(<HomeOverviewPage />, (url) => {
+            expect(url).toBe(`${apiRoot}/home`);
+            return ok({ active_work_orders_count: 2, good_output_today: 420, pending_material_vouchers_count: 3,
+                urgent_bad_part_cases_count: 1, open_quality_holds_count: 2, pending_iqc_inspections_count: 4,
+                recent_active_work_orders: [{ id: 88, order_no: 'WO-88', status: 'IN_PROGRESS', planned_qty: 50, produced_qty: 31 }],
+            });
+        }, { path: '/', user: { tenant_name: '一号工厂' } });
+        expect(container.textContent).toContain('一号工厂');
+        expect(container.querySelector('[aria-label="420"]')).toBeTruthy();
+        expect(container.querySelector('nav a[href="/orders"]').textContent).toBe('生产工单');
+        expect(container.querySelector('a[href="/orders/88"]').textContent).toBe('WO-88');
+    });
+});
