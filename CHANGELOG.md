@@ -9,10 +9,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- OpenMES v2 has an opt-in React workspace at `/mes` with sign-in, station terminal, wallboard, and mobile photo upload screens. Set `MES_UI_DEFAULT=mes` to make it the default entry point.
 - Published routes can require structured process inspections with item tolerances, photo evidence, and independent signatures. Failed inspections can enter rework and retain their original records and photos for review.
 - Routes can launch units on a process serial number and bind the final serial at a configured operation while preserving unit genealogy.
 - Controlled work-order release creates a warehouse material issue voucher from the locked BOM. Production can request materials, sign for the quantities received, and track shortages while warehouse staff record the ERP voucher number.
 - Bad-part cases track removed components through quarantine, urgent replacement issue, and passing quality verification. Production can install replacements from multiple received lots, and the warehouse can redeliver quantities written off after a short receipt.
+- Production wallboard metrics and shift staffing with JSON import, template export, and crew-adjusted man-hours.
+- Shipped-unit traces include component trees, inspection and test records, rework details, and shipment documents.
 
 ### Fixed
 

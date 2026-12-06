@@ -22,14 +22,27 @@ final class PalletPackingList
      *   totals: array{cartons: int, units: int, scrapped: int}
      * }
      */
-    public static function data(Pallet $pallet): array
+    public static function data(Pallet $pallet, ?SerialUnit $shippedUnit = null): array
     {
-        $pallet->loadMissing(['workOrder:id,order_no,customer_order_no,product_type_id', 'workOrder.productType:id,name,code']);
+        if ($shippedUnit) {
+            $shippedUnit->load([
+                'workOrder' => fn ($q) => $q->where('tenant_id', $pallet->tenant_id)->select('id', 'order_no', 'customer_order_no', 'product_type_id'),
+                'workOrder.productType' => fn ($q) => $q->where('tenant_id', $pallet->tenant_id)->select('id', 'name', 'code'),
+            ]);
+            $order = $shippedUnit->workOrder;
+        } else {
+            $pallet->loadMissing(['workOrder:id,order_no,customer_order_no,product_type_id', 'workOrder.productType:id,name,code']);
+            $order = $pallet->workOrder;
+        }
 
         $units = SerialUnit::where('pallet_id', $pallet->id)
+            ->when($shippedUnit, fn ($q) => $q->whereKey($shippedUnit->id)->where('tenant_id', $pallet->tenant_id)
+                ->where('status', SerialUnit::STATUS_SHIPPED)->whereNotNull('shipped_at'))
             ->orderBy('carton_id')->orderBy('serial_no')
             ->get(['id', 'serial_no', 'psn', 'status', 'carton_id', 'packed_at']);
-        $cartons = UnitCarton::where('pallet_id', $pallet->id)->orderBy('carton_no')->get();
+        $cartons = UnitCarton::where('pallet_id', $pallet->id)->when($shippedUnit, fn ($q) => $q
+            ->where('tenant_id', $pallet->tenant_id)->whereIn('id', $units->pluck('carton_id')->filter()->unique()))
+            ->orderBy('carton_no')->get();
 
         $row = fn (SerialUnit $u) => [
             'serial_no' => $u->serial_no,
@@ -45,14 +58,14 @@ final class PalletPackingList
                 'pallet_no' => $pallet->pallet_no,
                 'status' => $pallet->status instanceof PalletStatus ? $pallet->status->value : $pallet->status,
                 'quality_status' => $pallet->quality_status,
-                'qty' => (int) $pallet->qty,
+                'qty' => $shippedUnit ? $units->count() : (int) $pallet->qty,
                 'location' => $pallet->location,
                 'destination' => $pallet->destination,
                 'erp_reference' => $pallet->erp_reference,
-                'order_no' => $pallet->workOrder?->order_no,
-                'customer_order_no' => $pallet->workOrder?->customer_order_no,
-                'product' => $pallet->workOrder?->productType?->name,
-                'product_code' => $pallet->workOrder?->productType?->code,
+                'order_no' => $order?->order_no,
+                'customer_order_no' => $order?->customer_order_no,
+                'product' => $order?->productType?->name,
+                'product_code' => $order?->productType?->code,
                 'created_at' => $pallet->created_at?->format('Y-m-d H:i'),
                 'shipped_at' => $pallet->shipped_at?->format('Y-m-d H:i'),
             ],

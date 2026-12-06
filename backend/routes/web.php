@@ -197,6 +197,10 @@ Route::middleware('auth')->group(function () {
     Route::get('/after-sales', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'index'])->name('after-sales.index');
     Route::get('/after-sales/evidence/{test}', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'evidence'])
         ->whereNumber('test')->name('after-sales.evidence');
+    Route::get('/api/mes/v1/after-sales/inspection-evidence/{id}', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'inspectionEvidence'])
+        ->whereNumber('id')->name('after-sales.inspection-evidence');
+    Route::get('/after-sales/packing-list', [\App\Http\Controllers\Web\Packaging\PackingListController::class, 'afterSales'])
+        ->name('after-sales.packing-list');
 
     Route::prefix('production-containment')->name('containment.')->controller(\App\Http\Controllers\Web\ProductionContainmentController::class)->group(function () {
         Route::get('/', 'index')->name('index');
