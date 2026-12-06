@@ -6,6 +6,7 @@ use App\Models\MaterialLot;
 use App\Models\StockDocument;
 use App\Services\Execution\Execution;
 use App\Support\InspectionPermissions as Permissions;
+use App\Support\UnitSerialisation;
 
 class InventoryRequest extends WarehouseRequest
 {
@@ -31,7 +32,8 @@ class InventoryRequest extends WarehouseRequest
         return match ($this->route()->getActionMethod()) {
             'materials' => [...self::LIST, ...$warehouseStock, 'material_id' => 'nullable|'.self::ID,
                 'status' => 'nullable|in:'.implode(',', [...MaterialLot::STATUSES, 'held', 'quarantined'])],
-            'finishedGoods' => [...self::LIST, ...$warehouseStock, 'product_id' => 'nullable|'.self::ID, 'serial' => 'nullable|string|max:100'],
+            'finishedGoods' => [...self::LIST, ...$warehouseStock, 'product_id' => 'nullable|'.self::ID,
+                'serial' => 'nullable|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
             'bins' => [...self::LIST, 'warehouse_id' => 'nullable|'.self::ID, 'is_active' => 'sometimes|boolean',
                 'is_quarantine' => 'sometimes|boolean'],
             'storeBin' => ['warehouse_id' => 'required|'.self::ID, ...$bin],

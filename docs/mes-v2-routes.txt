@@ -99,10 +99,18 @@ GET|HEAD /api/mes/v1/warehouse/receiving/receipts App\Http\Controllers\Api\Mes\W
 GET|HEAD /api/mes/v1/warehouse/substitutes App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@substitutes
 GET|HEAD /api/mes/v1/warehouse/vouchers App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@index
 GET|HEAD /api/mes/v1/warehouse/vouchers/{voucher} App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@show
+GET|HEAD /station-terminal App\Http\Controllers\Web\Operator\StationTerminalWorkController@page
+GET|HEAD /station-terminal/csrf-token App\Http\Controllers\Web\Operator\StationBadgeController@csrfToken
 GET|HEAD /station-terminal/inline/bins App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@bins
 GET|HEAD /station-terminal/inline/inspection/evidence/{evidence} App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@evidence
 GET|HEAD /station-terminal/inline/packaging App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@packaging
 GET|HEAD /station-terminal/inline/packaging/labels/{type}/{container}/{format} App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@printLabel
+GET|HEAD /station-terminal/inspection-photos/{evidence} App\Http\Controllers\Web\Operator\StationTerminalWorkController@inspectionPhoto
+GET|HEAD /station-terminal/label/packing/{type}/{container} App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@printLabel
+GET|HEAD /station-terminal/label/{unit} App\Http\Controllers\Web\Operator\StationTerminalWorkController@label
+GET|HEAD /station-terminal/reference-photos/{order}/{step}/{photo} App\Http\Controllers\Web\Operator\StationTerminalWorkController@referencePhoto
+GET|HEAD /station-terminal/session App\Http\Controllers\Web\Operator\StationBadgeController@session
+GET|HEAD /station-terminal/work App\Http\Controllers\Web\Operator\StationTerminalWorkController@work
 PATCH /api/mes/v1/quality/iqc/{inspection}/results/{result} App\Http\Controllers\Api\Mes\Execution\QualityController@inspect
 POST /api/mes/v1/auth/2fa App\Http\Controllers\Api\Mes\Core\AuthController@twoFactor
 POST /api/mes/v1/auth/change-password App\Http\Controllers\Api\Mes\Core\AuthController@changePassword
@@ -152,6 +160,7 @@ POST /api/mes/v1/orders/execution/remove App\Http\Controllers\Api\Mes\Execution\
 POST /api/mes/v1/orders/execution/return-station App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@execute
 POST /api/mes/v1/orders/execution/route-task App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@execute
 POST /api/mes/v1/orders/execution/start App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@execute
+POST /api/mes/v1/orders/execution/station-actions App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@execute
 POST /api/mes/v1/orders/execution/store-product App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@execute
 POST /api/mes/v1/orders/testing/reports/{report}/review App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@review
 POST /api/mes/v1/orders/testing/tasks App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@testing
@@ -247,6 +256,8 @@ POST /api/mes/v1/warehouse/vouchers/{voucher}/close App\Http\Controllers\Api\Mes
 POST /api/mes/v1/warehouse/vouchers/{voucher}/erp-voucher App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@stampErp
 POST /api/mes/v1/warehouse/vouchers/{voucher}/lines/{line}/issue App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@issue
 POST /api/mes/v1/warehouse/vouchers/{voucher}/lines/{line}/receive App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController@receive
+POST /station-terminal/action App\Http\Controllers\Web\Operator\StationTerminalWorkController@action
+POST /station-terminal/badge App\Http\Controllers\Web\Operator\StationBadgeController@scan
 POST /station-terminal/inline/bad-part App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@badPart
 POST /station-terminal/inline/inspection/evidence App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@inspect
 POST /station-terminal/inline/inspection/mobile-token App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@inspect
@@ -265,6 +276,7 @@ POST /station-terminal/inline/packaging/scan-unit App\Http\Controllers\Api\Mes\E
 POST /station-terminal/inline/test/interrupt App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test
 POST /station-terminal/inline/test/manual App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test
 POST /station-terminal/inline/test/upload App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test
+POST /station-terminal/scan App\Http\Controllers\Web\Operator\StationTerminalWorkController@scan
 PUT /api/mes/v1/engineering/revisions/{revision}/route/draft App\Http\Controllers\Api\Mes\Engineering\RouteVersionController@save
 PUT /api/mes/v1/engineering/routes/{revision}/draft App\Http\Controllers\Api\Mes\Engineering\RouteVersionController@save
 PUT /api/mes/v1/quality/iqc/plans/{plan} App\Http\Controllers\Api\Mes\Execution\QualityController@plan

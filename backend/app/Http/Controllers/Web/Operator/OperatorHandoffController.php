@@ -91,7 +91,7 @@ class OperatorHandoffController extends Controller
 
     public function takeOver(Request $request, OperatorHandoff $handoff, ShiftSupport $support): RedirectResponse
     {
-        $data = $request->validate(['serial' => 'required|string|max:100']);
+        $data = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]);
         $context = $handoff->context($request);
         $actor = $request->user();
         Execution::authorize($actor, Execution::OPERATE);

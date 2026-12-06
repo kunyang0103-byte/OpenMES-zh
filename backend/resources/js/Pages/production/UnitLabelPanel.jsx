@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useForm } from '@inertiajs/react';
 import axios from 'axios';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../lib/unitSerialisation.js';
 
 function requestKey() {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -74,7 +75,7 @@ export function PrepareUnitLabel({ order, stations, node }) {
             <StationField stations={stations} form={form} />
             <label className="tr-input">
                 <span>已分配的最终 SN（留空按规则发号）</span>
-                <input value={form.data.sn} onChange={(e) => form.setData('sn', e.target.value)} maxLength={100} autoComplete="off" />
+                <input value={form.data.sn} onChange={(e) => form.setData('sn', e.target.value)} maxLength={UNIT_IDENTIFIER_MAX_LENGTH} autoComplete="off" />
             </label>
             <button className="tr-button" disabled={form.processing || !form.data.station_id}>确定最终 SN</button>
             {form.hasErrors && <p role="alert">{errorText(form.errors)}</p>}
@@ -213,7 +214,7 @@ function Reprint({ endpoint, label, printUrl }) {
                     <>
                         <label className="tr-input">
                             <span>扫描原标签 SN</span>
-                            <input value={scan} onChange={(event) => setScan(event.target.value)} required maxLength={100} autoComplete="off" />
+                            <input value={scan} onChange={(event) => setScan(event.target.value)} required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} autoComplete="off" />
                         </label>
                         {!label.can_verify && <p className="tr-note">原标签不可识读时，请主管核实本台原 SN。</p>}
                     </>
@@ -253,7 +254,7 @@ export default function UnitLabelPanel({ unit, label, formatTime }) {
                 <form className="tr-action" onSubmit={confirm}>
                     <label className="tr-input">
                         <span>回扫实物标签 SN</span>
-                        <input value={form.data.scan} onChange={(e) => form.setData('scan', e.target.value)} required maxLength={100} autoComplete="off" />
+                        <input value={form.data.scan} onChange={(e) => form.setData('scan', e.target.value)} required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} autoComplete="off" />
                     </label>
                     <button className="tr-button" disabled={form.processing}>确认实物标签</button>
                     {form.hasErrors && <p role="alert">{errorText(form.errors)}</p>}

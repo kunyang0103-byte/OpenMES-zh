@@ -16,13 +16,13 @@ export function PageTransition({ children, className = '' }) {
     );
 }
 
-export function StaggerList({ children, className = '' }) {
+export function StaggerList({ children, className = '', stagger = 0.035 }) {
     return (
         <motion.div
             className={className}
             initial="hidden"
             animate="visible"
-            variants={{ visible: { transition: { staggerChildren: 0.035 } } }}
+            variants={{ visible: { transition: { staggerChildren: stagger } } }}
         >
             {children}
         </motion.div>
@@ -155,11 +155,11 @@ function OverlayContent({ title, children, onClose, drawer }) {
 }
 
 export function AnimatedDrawer({ open, ...props }) {
-    return <AnimatePresence>{open && <OverlayContent drawer {...props} />}</AnimatePresence>;
+    return <AnimatePresence>{open && <OverlayContent key="drawer" drawer {...props} />}</AnimatePresence>;
 }
 
 export function AnimatedModal({ open, ...props }) {
-    return <AnimatePresence>{open && <OverlayContent {...props} />}</AnimatePresence>;
+    return <AnimatePresence>{open && <OverlayContent key="modal" {...props} />}</AnimatePresence>;
 }
 
 const formatInteger = new Intl.NumberFormat('zh-CN');

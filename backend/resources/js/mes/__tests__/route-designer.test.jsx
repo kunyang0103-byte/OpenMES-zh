@@ -42,10 +42,10 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-async function mountEditor(fetchDraft) {
+async function mountEditor(fetchDraft, readDraft = () => draftView) {
     const fetcher = vi.fn(async (path, options) => {
         if (path === '/api/mes/v1/me') return ok(session);
-        if (path === url && !options.method) return ok(draftView);
+        if (path === url && !options.method) return ok(readDraft());
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
         throw new Error('Unexpected request ' + path);
     });
@@ -84,6 +84,31 @@ function receipt(body, token) {
         inspection: { valid: true, requires_quality: false, may_publish: true },
     });
 }
+
+it('refreshes quality approval on focus or by button while the draft is clean', async () => {
+    let reviewed = false;
+    const fetcher = await mountEditor(undefined, () => ({
+        ...draftView, inspection: { ...draftView.inspection, may_publish: reviewed },
+    }));
+    const reads = () => fetcher.mock.calls.filter(([path]) => path === url).length;
+    expect(button('发布新版本').disabled).toBe(true);
+
+    reviewed = true;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    expect(button('发布新版本').disabled).toBe(false);
+    expect(reads()).toBe(2);
+
+    reviewed = false;
+    await act(async () => button('刷新状态').click());
+    expect(button('发布新版本').disabled).toBe(true);
+    expect(reads()).toBe(3);
+
+    await enter(field('路线名称'), '未保存的工艺路线');
+    expect(button('刷新状态').disabled).toBe(true);
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    expect(reads()).toBe(3);
+    expect(field('路线名称').value).toBe('未保存的工艺路线');
+});
 
 describe('route graph', () => {
     it('normalizes legacy dependencies and array-shaped empty positions', () => {

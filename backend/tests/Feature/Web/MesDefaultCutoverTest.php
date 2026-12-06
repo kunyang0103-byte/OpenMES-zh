@@ -90,6 +90,7 @@ class MesDefaultCutoverTest extends TestCase
         $definition = json_decode($action->definition, true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame(InspectionDefinition::KIND, $definition['kind']);
         $sheet = $definition['parameters'];
+        $this->assertTrue($sheet['mutual_reauth']);
         $this->assertSame(['self', 'mutual'], InspectionDefinition::roles($sheet));
         foreach (array_slice($sheet['items'], 0, 4) as $torque) {
             $this->assertSame(['18.000000', '22.000000', 'N·m', 1], [$torque['min'], $torque['max'], $torque['unit'], $torque['precision']]);

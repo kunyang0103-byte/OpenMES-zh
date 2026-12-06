@@ -1,5 +1,6 @@
 import { useRef } from 'react';
 import { router, useForm } from '@inertiajs/react';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 
 const root = '/operator/execution/test-reports';
 const labels = { pending: '待核对', review: '待质量复核', recorded: '已登记' };
@@ -40,7 +41,7 @@ function Claim({ step, station, unit }) {
     const form = useForm({ sn: '', unit_id: unit.serial_unit_id, number: step.number, station_id: station });
     return (
         <ReportForm action="/tasks" title="核对 SN 并领取测试任务" form={form}>
-            <Field label="回扫本台出厂 SN" required maxLength={100} value={form.data.sn}
+            <Field label="回扫本台出厂 SN" required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} value={form.data.sn}
                 onChange={(event) => form.setData('sn', event.target.value)} />
             <p className="tr-note">当前整机 {unit.serial_no}</p>
         </ReportForm>

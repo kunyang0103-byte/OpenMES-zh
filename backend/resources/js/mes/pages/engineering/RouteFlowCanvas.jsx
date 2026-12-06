@@ -81,7 +81,8 @@ export default function RouteFlowCanvas({
     }, [nodes, setFlowNodes]);
     useEffect(() => {
         if (!focusRequest) return;
-        flow.current?.fitView({ nodes: focusRequest.id ? [{ id: focusRequest.id }] : undefined, maxZoom: 1, duration: 220 });
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        flow.current?.fitView({ nodes: focusRequest.id ? [{ id: focusRequest.id }] : undefined, maxZoom: 1, duration: reduced ? 0 : 220 });
     }, [focusRequest]);
 
     const edges = graph.edges.map((edge) => ({

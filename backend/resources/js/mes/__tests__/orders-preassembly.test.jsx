@@ -143,6 +143,28 @@ async function submit(fields = {}) {
 }
 
 describe('电子流转卡', () => {
+    it('saves a station action group through the focused MES JSON endpoint', async () => {
+        const saveGroup = vi.fn(() => json({ unit: units[0], result: null }));
+        await mount('/mes/orders/18?unit=101&step=20&tab=steps', async (url, options) => {
+            if (url.pathname === `${base}/orders/execution/station-actions`) return saveGroup(options);
+            const response = await traveler(url).json();
+            response.data.steps.find(({ number }) => number === 20).actions = [
+                { id: 'setting', kind: 'record_field', name: '工位设定' },
+            ];
+            return Response.json(response);
+        });
+        await find(() => button('保存本组作业记录'));
+        await click('保存本组作业记录');
+        await submit({ 'record-setting': 'SYN-GAUGE' });
+        expect(saveGroup).toHaveBeenCalledTimes(1);
+        const request = saveGroup.mock.calls[0][0];
+        expect(request.method).toBe('POST');
+        expect(request.headers.get('Idempotency-Key')).toMatch(/^[0-9a-f-]{36}$/i);
+        expect(JSON.parse(request.body)).toEqual({
+            unit_id: 101, step: 20, cycle: 2, release: 92, station_id: '8', checks: [], records: { setting: 'SYN-GAUGE' },
+        });
+    });
+
     it('preserves tab=testing, step and unrelated query parameters on unit switches and browser Back', async () => {
         await mount('/mes/orders/18?unit=101&step=30&tab=testing&origin=scan', traveler);
         const tab = await find(() => button('测试与报告'));

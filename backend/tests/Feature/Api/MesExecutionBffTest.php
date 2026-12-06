@@ -25,6 +25,7 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Quality\InboundInspectionService;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\UnitSerialisation;
 use Database\Seeders\LabelTemplatesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
@@ -94,6 +95,7 @@ class MesExecutionBffTest extends TestCase
         ProcessInspectionFixture::qualify($this->fixture);
         $sheet = InspectionSampleTemplates::waterRefillUnit();
         $sheet['items'][0]['precision'] = 6;
+        $sheet['mutual_reauth'] = false;
         ProcessInspectionFixture::publish($this->fixture, ProcessInspectionFixture::design($this->fixture, [
             ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
             ['station' => 1, 'actions' => [['water', 'inspection_sheet', $sheet], ['finish', 'finish_step', []]]],
@@ -235,9 +237,10 @@ class MesExecutionBffTest extends TestCase
         app(UnitQualityService::class)->certify(DB::table('execution_qualifications')->latest('id')->value('id'), $this->fixture['users']['engineer']);
 
         $station = $this->fixture['stations'][0]->id;
-        $serial = 'API-BAD-PART';
+        $serial = str_pad('API-BAD-PART-', UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'R');
+        $this->assertSame(128, strlen($serial));
         $id = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", ['psn' => $serial, 'station_id' => $station])
-            ->assertCreated()->json('data.id');
+            ->assertCreated()->assertJsonPath('data.psn', $serial)->json('data.id');
         $unit = SerialUnit::findOrFail($id);
         $assembly = ['serial' => $serial, 'number' => 1, 'station_id' => $station];
         $this->postJson(self::API.'/orders/execution/bind', [...$assembly, 'lot' => $original->lot_number, 'quantity' => '1'])->assertOk();
@@ -245,7 +248,8 @@ class MesExecutionBffTest extends TestCase
         $this->completeTest($unit, 'API-FAIL', 'fail');
         $base = self::API.'/quality';
         $this->useFixtureRole('quality')->postJson($base.'/rework', [...$assembly, 'test_step' => 2, 'reason' => 'Failed leak test.'])->assertCreated();
-        $this->useFixtureRole('operator')->postJson($base.'/rework/claim', [...$assembly, 'scanned_unit' => $serial])->assertOk();
+        $this->useFixtureRole('operator')->postJson($base.'/rework/claim', [...$assembly, 'scanned_unit' => $serial])->assertOk()
+            ->assertJsonPath('data.status', 'claimed');
         $url = $base.'/bad-parts';
         $case = $this->postJson($url, ['serial_unit_id' => $id, 'step_no' => 1, 'component_id' => $component->id,
             'station_id' => $station, 'defect_reason' => 'Housing leaked under pressure.'])->assertCreated()
@@ -282,7 +286,8 @@ class MesExecutionBffTest extends TestCase
             'workstation_id' => $stations[1]->id, 'assigned_by' => $this->fixture['users']['supervisor']->id,
             'approved_by' => $this->fixture['users']['engineer']->id, 'valid_until' => today()->addMonth()]);
         $design = ProcessInspectionFixture::design($this->fixture, [
-            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []],
+                ['orientation', 'check_item', ['label' => 'Check orientation']]]],
             ['station' => 1, 'actions' => [['test', 'device_test', []], ['tested', 'finish_step', []]]],
             ['station' => 1, 'actions' => [['pack', 'pack_to_stock', []]]],
         ]);
@@ -293,13 +298,22 @@ class MesExecutionBffTest extends TestCase
         [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'API-PACK');
         $bin = ReceivingLocation::create(['warehouse_id' => Warehouse::where('code', 'CDU-FG')->sole()->id,
             'code' => 'API-FG', 'name' => 'Finished goods', 'is_active' => true]);
-        $serial = 'PACK-SN';
+        $serial = str_pad('PACK-SN-', UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'S');
         $id = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
             'station_id' => $stations[0]->id, 'sn' => $serial, 'request_key' => (string) Str::uuid(),
         ])->assertCreated()->json('data.id');
         $this->postJson(self::API."/orders/units/$id/label-confirm", ['station_id' => $stations[0]->id, 'scan' => $serial])->assertOk();
         $assembly = ['serial' => $serial, 'station_id' => $stations[0]->id, 'step' => 1];
         $this->postJson(self::API.'/orders/execution/bind', [...$assembly, 'lot' => $lot->lot_number, 'quantity' => '1'])->assertOk();
+        $actionsUrl = self::API.'/orders/execution/station-actions';
+        $checks = [...$assembly, 'checks' => ['orientation']];
+        $this->postJson($actionsUrl, $checks)->assertUnprocessable()->assertJsonValidationErrors(['cycle', 'release']);
+        $checks += ['cycle' => 1, 'release' => $order->execution_release_id];
+        $this->postJson($actionsUrl, [...$checks, 'cycle' => 2])->assertConflict()->assertHeaderMissing('Location');
+        $operation = ['Idempotency-Key' => (string) Str::uuid()];
+        $receipt = $this->postJson($actionsUrl, $checks, $operation)->assertOk()->assertHeaderMissing('Location')
+            ->assertJsonPath('data.unit.sn', $serial);
+        $this->postJson($actionsUrl, $checks, $operation)->assertOk()->assertExactJson($receipt->json());
         $this->postJson(self::API.'/orders/execution/finish', [...$assembly, 'checks' => []])->assertOk();
         $task = $this->postJson(self::API.'/orders/testing/tasks', ['unit_id' => $id, 'sn' => $serial, 'step' => 2,
             'station_id' => $stations[1]->id])->assertCreated()->json('data.id');

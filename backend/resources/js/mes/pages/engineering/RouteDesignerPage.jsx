@@ -265,7 +265,7 @@ function RouteEditor({ revisionId }) {
     const inspection = data?.inspection;
     const busy = Boolean(command || pendingView);
 
-    const load = useCallback(async (version) => {
+    const load = useCallback(async (version, currentDraftToken) => {
         viewRequest.current?.abort();
         const controller = new AbortController();
         viewRequest.current = controller;
@@ -275,6 +275,12 @@ function RouteEditor({ revisionId }) {
             const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
             if (controller.signal.aborted) return;
             const next = view.design ? normalizeDesign(view.design) : null;
+            if (currentDraftToken && view.selected_version === 0 && (view.draft_token ?? view.draft?.token) === currentDraftToken) {
+                setData(view);
+                setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
+                setConflict(false);
+                return;
+            }
             lastSave.current = null;
             setSaving(null);
             setHistory({ ...emptyHistory, present: next });
@@ -298,6 +304,17 @@ function RouteEditor({ revisionId }) {
             lastSave.current = null;
         };
     }, [load]);
+
+    const canRefresh = draft && !dirty && !busy && !saving && !confirmation;
+    const refreshDraft = useCallback(() => {
+        if (canRefresh) load(undefined, token);
+    }, [canRefresh, load, token]);
+
+    useEffect(() => {
+        if (!canRefresh) return;
+        window.addEventListener('focus', refreshDraft);
+        return () => window.removeEventListener('focus', refreshDraft);
+    }, [canRefresh, refreshDraft]);
 
     const update = useCallback((transform) => {
         if (readOnly || busy) return;
@@ -571,6 +588,7 @@ function RouteEditor({ revisionId }) {
             </div>
             {data && <div className="mes-button-row">
                 {engineer && !data.draft && <Button disabled={busy || data.template?.is_active === false} onClick={() => mutate('start')}>新建草稿</Button>}
+                {draft && <Button variant="secondary" disabled={!canRefresh} onClick={refreshDraft}>刷新状态</Button>}
                 {engineer && draft && <>
                     <Button variant="secondary" title="Ctrl+Z" disabled={busy || !history.past.length} onClick={() => travel(false)}><Undo2 size={16} />撤销</Button>
                     <Button variant="secondary" title="Ctrl+Y" disabled={busy || !history.future.length} onClick={() => travel(true)}><Redo2 size={16} />重做</Button>

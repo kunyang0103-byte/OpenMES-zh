@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Operator;
 use App\Http\Controllers\Controller;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportService;
+use App\Support\UnitSerialisation;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\HeaderUtils;
@@ -16,7 +17,7 @@ class TestReportController extends Controller
 
     public function open(Request $request): RedirectResponse
     {
-        $data = $request->validate(['sn' => 'required|string|max:100', 'unit_id' => 'required|integer|min:1',
+        $data = $request->validate(['sn' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'unit_id' => 'required|integer|min:1',
             'number' => 'required|integer|min:1', 'station_id' => 'required|integer|min:1']);
         $this->reports->open($data['sn'], (int) $data['unit_id'], (int) $data['number'], (int) $data['station_id'], $request->user());
 

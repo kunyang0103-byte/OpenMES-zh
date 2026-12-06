@@ -537,7 +537,11 @@ class ProcessInspectionWorkflowTest extends TestCase
 
     private function check(string $role, string $account = 'operator'): TestResponse
     {
-        return $this->action('inspection_sign', ['action_id' => self::ACTION, 'role' => $role], $account);
+        $credentials = $role === 'mutual' && $account === 'quality'
+            ? ['quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD]
+            : [];
+
+        return $this->action('inspection_sign', ['action_id' => self::ACTION, 'role' => $role, ...$credentials], $account);
     }
 
     private function photo(string $item): TestResponse

@@ -7,6 +7,7 @@ use App\Models\ReceivingLocation;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory as Inventory;
+use App\Support\UnitSerialisation;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -61,7 +62,7 @@ class PreassemblyController extends Controller
 
     public function receive(Request $request, int $batch): RedirectResponse
     {
-        $data = $request->validate(['serial' => 'required|string|max:100']);
+        $data = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]);
         $this->inventory->receive($batch, $data['serial'], $request->user());
 
         return back()->with('success', '已记录预装件交接。');
@@ -90,7 +91,7 @@ class PreassemblyController extends Controller
 
     public function detach(Request $request, int $binding): RedirectResponse
     {
-        $data = $request->validate(['serial' => 'required|string|max:100', 'code' => 'required|string|max:32',
+        $data = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'code' => 'required|string|max:32',
             'station' => 'required|integer|min:1', 'reason' => 'required|string|max:1000']);
         $actor = $request->user();
         Execution::authorize($actor, Execution::OPERATE);

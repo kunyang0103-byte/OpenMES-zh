@@ -12,6 +12,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 
 const shipping = `${MES_API}/shipping`;
 const shipments = `${shipping}/shipments`;
@@ -215,7 +216,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
         <Card title="新建受控销售发运清单" className="grid gap-3">
             <form className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
-                    placeholder="托盘码 / 箱码 / 成品 SN" maxLength={100} disabled={busy || scanning} required />
+                    placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
                 <Button type="submit" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
                     <ScanLine size={18} aria-hidden="true" /> 加入清单
                 </Button>
@@ -387,7 +388,7 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken
                     write('scan', { code: value });
                 }}>
                     <Input label="物理容器回扫" ref={scanner} scanner value={code} onChange={(event) => setCode(event.target.value)}
-                        placeholder="扫描托盘或箱标签，回车确认" maxLength={100} disabled={busy} required />
+                        placeholder="扫描托盘或箱标签，回车确认" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy} required />
                     <Button type="submit" disabled={busy || !code.trim()}><ScanLine size={18} aria-hidden="true" /> 回扫码</Button>
                 </form>}
                 {feedback && <ScanFeedbackBanner {...feedback} />}

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, List } from 'lucide-react';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 
 export default function WaitingQueue({ job, waiting, busy, action, focusScanner, previewUnit, issue }) {
     const [expanded, setExpanded] = useState(true);
@@ -34,7 +35,7 @@ export default function WaitingQueue({ job, waiting, busy, action, focusScanner,
             }}>
                 <h3>{job.mode === 'issue_label' ? '签发整机 SN' : '登记过程码'}</h3>
                 <label className="st-field">{job.mode === 'issue_label' ? '整机 SN（可由系统生成）' : '过程码（选填）'}
-                    <input name="code" autoComplete="off" maxLength={128} />
+                    <input name="code" autoComplete="off" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                 </label>
                 <Button type="submit" disabled={busy || Boolean(job.waiting)}>
                     {job.mode === 'issue_label' ? '签发 SN 并打开标签' : '登记过程码'}
@@ -57,7 +58,7 @@ export default function WaitingQueue({ job, waiting, busy, action, focusScanner,
                     const code = new FormData(event.currentTarget).get('code').trim();
                     if (code) action('bind_final_sn', { code });
                 }}>
-                    <label className="st-field">扫描最终 SN<input name="code" required autoComplete="off" maxLength={128} /></label>
+                    <label className="st-field">扫描最终 SN<input name="code" required autoComplete="off" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></label>
                     <Button type="submit" disabled={busy || !job.mine}>{next.rescan ? '登记最终 SN' : '绑定最终 SN'}</Button>
                 </form>}
             </div>}

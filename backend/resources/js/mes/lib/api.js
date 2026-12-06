@@ -205,18 +205,6 @@ export async function api(path, { body, headers, stationSession, ...options } = 
     return readJson(await send(refreshed));
 }
 
-export async function mobilePhotoRequest(token, { body, signal } = {}) {
-    const response = await request(`${MES_API}/mobile-photo`, {
-        credentials: 'omit',
-        cache: 'no-store',
-        method: body ? 'POST' : 'GET',
-        headers: jsonHeaders({ Authorization: `MesPhoto ${token}` }),
-        body,
-        signal,
-    });
-    return readJson(response);
-}
-
 export function newOperationId() {
     if (globalThis.crypto.randomUUID) return globalThis.crypto.randomUUID();
 

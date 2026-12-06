@@ -17,9 +17,11 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MobilePhotoTokenService;
+use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\Testing\TestReportService;
@@ -176,24 +178,24 @@ class OrderTravelerController
             ->first(['d.id', 'd.document_no', 'd.status', 'd.posted_at', 'l.code as bin_code']);
     }
 
-    public static function unit(User $actor, int $id, bool $lock = false): SerialUnit
+    public static function unit(User $actor, int $id, bool $lock = false, bool $shiftSupport = false): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($id);
-        Execution::order((int) $unit->work_order_id, $actor, lock: $lock);
+        Execution::order((int) $unit->work_order_id, $actor, lock: $lock, shiftSupport: $shiftSupport);
 
         return $lock ? SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id) : $unit;
     }
 
-    public static function resolveUnit(User $actor, array $data): SerialUnit
+    public static function resolveUnit(User $actor, array $data, bool $shiftSupport = false): SerialUnit
     {
         if (isset($data['serial'])) {
-            $unit = Execution::unit($data['serial'], $actor);
+            $unit = Execution::unit($data['serial'], $actor, shiftSupport: $shiftSupport);
             abort_if(isset($data['unit_id']) && (int) $data['unit_id'] !== $unit->id, 404);
 
             return $unit;
         }
 
-        return self::unit($actor, (int) $data['unit_id'], lock: true);
+        return self::unit($actor, (int) $data['unit_id'], lock: true, shiftSupport: $shiftSupport);
     }
 
     public static function checkFocus(object $card, array $data): void
@@ -281,7 +283,9 @@ class OrderTravelerController
         $actor = $request->user();
 
         return DB::transaction(function () use ($request, $data, $actor) {
-            $unit = self::resolveUnit($actor, $data);
+            $command = $request->command();
+            $stationActions = $command === 'station-actions';
+            $unit = self::resolveUnit($actor, $data, shiftSupport: $stationActions);
             self::checkFocus(Execution::card($unit), $data);
             if (($data['time_mode'] ?? null) === 'scan') {
                 abort_unless(app(UnitSerialisation::class)->normalize($data['serial']) === ($unit->serial_no ?? $unit->psn),
@@ -291,16 +295,21 @@ class OrderTravelerController
             if ($station !== null) {
                 self::workstation($actor, $station);
             }
-            if ($request->command() === 'store-product') {
+            if ($command === 'store-product') {
                 self::finishedBin($actor, $data['bin']);
             }
             $number = $data['step'] ?? null;
+            if ($stationActions) {
+                self::authorizeStationActions($request, $unit, $number, $station);
+            }
             $trace = app(SerialTraceService::class);
-            $result = match ($request->command()) {
+            $result = match ($command) {
                 'start' => $this->production->start($unit, $number, $station, $actor, $data['time_mode'] ?? 'manual'),
                 'route-task' => app(RouteRequirements::class)->record($unit, $number, $data['kind'], $data['key'], $station, $data['reference'] ?? null, $data['notes'] ?? null, $actor),
                 'finish' => $this->production->finish($unit, $number, $station, $data['checks'], $actor, $data['feeders'] ?? [],
                     $data['records'] ?? [], stockScans: $data['stock_feeders'] ?? []),
+                'station-actions' => $this->production->recordStationActions($unit, $number, $station, $data['checks'],
+                    $data['records'] ?? [], $actor, shiftSupport: true),
                 'return-station' => $this->production->returnStation($unit, $number, $station, $actor, $data['reason']),
                 'store-product' => app(FinishedGoodsService::class)->store($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
                 'bind' => $trace->bindComponent($unit, $data['lot'], $actor, ['workstation_id' => (int) $station, 'step_number' => $number,
@@ -310,6 +319,19 @@ class OrderTravelerController
 
             return ExecutionJson::success(['unit' => self::unitData($unit->refresh()), 'result' => $result]);
         }, 3);
+    }
+
+    public static function authorizeStationActions(Request $request, SerialUnit $unit, int $step, int $station): void
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::OPERATE);
+        app(ShiftSupport::class)->guardStation($actor, (int) $unit->workOrder->line_id, $station);
+        $handoff = app(OperatorHandoff::class);
+        $pending = $handoff->context($request);
+        if ($pending && $pending['unit_id'] === $unit->id && $pending['step'] === $step) {
+            $work = $handoff->step($unit, $pending['station_id'], $step);
+            Execution::require(! $work || $work[1]['number'] !== $step, '请先在流转卡扫描当前整机码接手。');
+        }
     }
 
     private function remove(SerialUnit $unit, array $data, User $actor, SerialTraceService $trace)

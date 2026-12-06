@@ -8,11 +8,12 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 
 const reason = { name: 'reason', label: '原因 / 说明', maxLength: 1000 };
-const serialField = { name: 'serial', label: '整机 SN / PSN', scanner: true, maxLength: 100 };
+const serialField = { name: 'serial', label: '整机 SN / PSN', scanner: true, maxLength: UNIT_IDENTIFIER_MAX_LENGTH };
 const orderField = { name: 'order_id', label: '工单 ID', type: 'number' };
 const stepField = { name: 'step', label: '工序号', type: 'number' };
 const stationField = { name: 'station_id', label: '实际工位 ID', type: 'number', required: false };
@@ -109,7 +110,7 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
                     if (lookup === serial.trim()) refresh();
                     else setLookup(serial.trim());
                 }}>
-                    <Input label="查询整机 SN / PSN" scanner required maxLength={100} value={serial} onChange={(event) => setSerial(event.target.value)} />
+                    <Input label="查询整机 SN / PSN" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} value={serial} onChange={(event) => setSerial(event.target.value)} />
                     <Button type="submit" variant="secondary">查看返工记录</Button>
                 </form>
                 {(trace.error || traveler.error) && <InlineAlert tone="danger">{qualityError(trace.error ?? traveler.error)}</InlineAlert>}

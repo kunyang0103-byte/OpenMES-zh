@@ -9,6 +9,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionShiftReport;
 use App\Services\Execution\ProductionTimeCorrections;
 use App\Services\Execution\ProductionTimeService;
+use App\Support\UnitSerialisation;
 use Carbon\Carbon;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -23,7 +24,7 @@ class ProductionTimeController extends Controller
         $actor = $request->user();
         $review = $corrections->canReview($actor);
         abort_unless($review || Execution::can($actor, Execution::OPERATE), 403);
-        $d = $request->validate(['date' => 'nullable|date_format:Y-m-d', 'line' => 'nullable|integer|min:1', 'serial' => 'nullable|string|max:100']);
+        $d = $request->validate(['date' => 'nullable|date_format:Y-m-d', 'line' => 'nullable|integer|min:1', 'serial' => 'nullable|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]);
         $lines = Line::where('tenant_id', $actor->tenant_id)
             ->when(! $actor->hasAnyRole(['Admin', 'Supervisor']), fn ($query) => $query->whereIn('id', $actor->lines()->select('lines.id')))
             ->orderBy('name')->get(['id', 'name']);
@@ -71,7 +72,7 @@ class ProductionTimeController extends Controller
 
     public function stop(Request $request, ProductionTimeService $time): RedirectResponse
     {
-        $d = $request->validate(['serial' => 'required|string|max:100', 'run_id' => 'required|integer|min:1',
+        $d = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'run_id' => 'required|integer|min:1',
             'revision' => 'required|integer|min:0', 'action' => 'required|in:leave,paused,handoff',
             'note' => 'required_if:action,handoff|nullable|string|max:500']);
         DB::transaction(function () use ($request, $d, $time) {
@@ -84,7 +85,7 @@ class ProductionTimeController extends Controller
 
     public function store(Request $request, ProductionTimeCorrections $corrections): RedirectResponse
     {
-        $d = $request->validate(['serial' => 'required|string|max:100', 'pass_id' => 'required|integer|min:1',
+        $d = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'pass_id' => 'required|integer|min:1',
             'kind' => 'required|in:person,equipment', 'user_id' => 'nullable|integer|min:1', 'segment_id' => 'nullable|integer|min:1',
             'started_at' => 'required|date_format:Y-m-d\TH:i,Y-m-d\TH:i:s', 'ended_at' => 'required|date_format:Y-m-d\TH:i,Y-m-d\TH:i:s',
             'reason' => 'required|string|max:1000']);
@@ -99,7 +100,7 @@ class ProductionTimeController extends Controller
     public function review(Request $request, int $correction, ProductionTimeCorrections $corrections): RedirectResponse
     {
         $corrections->authorizeSupervisor($request->user());
-        $d = $request->validate(['serial' => 'required|string|max:100', 'decision' => 'required|in:approve,reject', 'note' => 'required|string|max:1000']);
+        $d = $request->validate(['serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH, 'decision' => 'required|in:approve,reject', 'note' => 'required|string|max:1000']);
         DB::transaction(function () use ($request, $d, $correction, $corrections) {
             $unit = Execution::unit($d['serial'], $request->user());
             $corrections->review($unit, $correction, $request->user(), $d['decision'] === 'approve', $d['note']);

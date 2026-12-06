@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Plus, Printer } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { AnimatedDrawer, AnimatedProgressBar, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -186,7 +187,7 @@ function BatchForm({ action, onDone, setBusy }) {
                         {catalog && blocked && <InlineAlert tone="warning">请确认已有预装工艺和启用的交接库位。</InlineAlert>}
                     </>
                 )}
-                {kind === 'receive' && <Input autoFocus label="完工 SN / PSN" name="serial" maxLength={100} scanner required />}
+                {kind === 'receive' && <Input autoFocus label="完工 SN / PSN" name="serial" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} scanner required />}
                 {kind === 'inspect' && (
                     <>
                         <Select label="检验结论" name="passed" defaultValue="" required>
@@ -217,7 +218,7 @@ function BatchForm({ action, onDone, setBusy }) {
                             <option value="" disabled>{lookup ? '请选择安装记录' : '正在查询安装记录…'}</option>
                             {bindings.map((row) => <option key={row.id} value={row.id}>记录 #{row.id} · 工序 {row.step_no}</option>)}
                         </Select>
-                        <Input label="主机 SN / PSN" name="serial" scanner required maxLength={100} />
+                        <Input label="主机 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                         <Input label="拆除工位 ID" name="station" type="number" min="1" required />
                     </>
                 )}
@@ -308,7 +309,7 @@ export default function PreassemblyPage() {
                     setPage(1);
                 }} />
                 <div className="flex flex-wrap gap-3">
-                    <Input label={tab === 'batches' ? '搜索批次号' : tab === 'parts' ? '搜索 PA-U / SN / PSN' : '搜索批次、下达号或需求项'} type="search" value={search} maxLength={120}
+                    <Input label={tab === 'batches' ? '搜索批次号' : tab === 'parts' ? '搜索 PA-U / SN / PSN' : '搜索批次、下达号或需求项'} type="search" value={search} maxLength={tab === 'parts' ? UNIT_IDENTIFIER_MAX_LENGTH : 120}
                         onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
                     <Select label="批次状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
                         <option value="">全部状态</option>

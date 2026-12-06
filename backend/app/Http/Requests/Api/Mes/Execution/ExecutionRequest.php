@@ -5,6 +5,7 @@ namespace App\Http\Requests\Api\Mes\Execution;
 use App\Http\Requests\Execution\InspectionActionRequest;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
+use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
 class ExecutionRequest extends FormRequest
@@ -64,9 +65,10 @@ class ExecutionRequest extends FormRequest
         $requiredId = 'required|'.$id;
         $optionalId = 'sometimes|nullable|'.$id;
         $text = 'required|string|max:100';
+        $identifier = 'string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH;
         $reason = 'required|string|max:1500';
         $decimal = 'required|numeric|decimal:0,3|min:0.001|max:999999999';
-        $serial = ['serial' => 'required_without:unit_id|string|max:100', 'unit_id' => $optionalId];
+        $serial = ['serial' => 'required_without:unit_id|'.$identifier, 'unit_id' => $optionalId];
         $page = ['page' => 'sometimes|integer|min:1', 'per_page' => 'sometimes|integer|between:1,100', 'q' => 'sometimes|nullable|string|max:120'];
         $focus = ['step' => $requiredId, 'cycle' => $requiredId, 'release' => $requiredId];
         $station = ['station_id' => $this->routeIs('mes-inline.*') ? $optionalId : $requiredId];
@@ -105,22 +107,24 @@ class ExecutionRequest extends FormRequest
         $qualityUnit = [...$serial, 'station_id' => $optionalId];
 
         $rules = match ($this->command()) {
-            'orders' => [...$page, 'line' => $optionalId, 'line_id' => $optionalId, 'status' => 'sometimes|string|max:32', 'search' => 'sometimes|string|max:120'],
+            'orders' => [...$page, 'line' => $optionalId, 'line_id' => $optionalId, 'status' => 'sometimes|string|max:32', 'search' => 'sometimes|'.$identifier],
             'traveler' => ['unit_id' => $optionalId, 'step' => 'required_with:cycle|'.$id, 'station_id' => $optionalId,
                 'tab' => 'sometimes|in:steps,materials,inspection,tests,rework,packing'],
-            'launch' => [...$station, 'psn' => 'nullable|string|max:100', 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
-            'label-confirm' => [...$station, 'scan' => $text],
-            'label-reprint' => [...$station, 'mode' => 'required|in:readable,unreadable', 'scan' => 'required_if:mode,readable|nullable|string|max:100',
+            'launch' => [...$station, 'psn' => 'nullable|'.$identifier, 'sn' => 'nullable|'.$identifier, 'request_key' => 'nullable|uuid'],
+            'label-confirm' => [...$station, 'scan' => 'required|'.$identifier],
+            'label-reprint' => [...$station, 'mode' => 'required|in:readable,unreadable', 'scan' => 'required_if:mode,readable|nullable|'.$identifier,
                 'reason' => 'required|string|max:500', 'evidence' => 'required_if:mode,unreadable|nullable|string|max:500', 'request_key' => 'required|uuid'],
-            'bind-final-sn' => [...$work, 'serial' => 'nullable|string|max:100', 'code' => $text, 'rescan' => 'nullable|string|max:100',
-                'psn' => 'nullable|string|max:100', 'action_id' => 'sometimes|string|max:40'],
-            'start' => [...$work, 'serial' => 'required_if:time_mode,scan|required_without:unit_id|string|max:100',
+            'bind-final-sn' => [...$work, 'serial' => 'nullable|'.$identifier, 'code' => 'required|'.$identifier, 'rescan' => 'nullable|'.$identifier,
+                'psn' => 'nullable|'.$identifier, 'action_id' => 'sometimes|string|max:40'],
+            'start' => [...$work, 'serial' => 'required_if:time_mode,scan|required_without:unit_id|'.$identifier,
                 'unit_id' => 'required_if:time_mode,scan|'.$id, 'time_mode' => 'sometimes|in:manual,scan'],
-            'bind' => [...$work, 'step' => $optionalId, 'lot' => $text, 'quantity' => $decimal, 'substitute_approval_id' => $optionalId],
+            'bind' => [...$work, 'step' => $optionalId, 'lot' => 'required|'.$identifier, 'quantity' => $decimal, 'substitute_approval_id' => $optionalId],
             'remove' => [...$work, 'step' => $optionalId, 'component_id' => $requiredId, 'reason' => $reason],
             'route-task' => [...$work, 'kind' => 'required|in:feeder,signer', 'key' => 'required|string|max:48', 'reference' => 'nullable|string|max:100',
                 'notes' => 'nullable|string|max:500'],
             'finish' => [...$work, ...$checks, ...$entries],
+            'station-actions' => [...$serial, ...$station, ...$focus, ...$checks,
+                'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
             'return-station' => [...$work, 'reason' => $reason],
             'store-product' => [...$serial, 'station_id' => $optionalId, 'bin' => $text, ...$entries,
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200'],
@@ -140,7 +144,7 @@ class ExecutionRequest extends FormRequest
             'sign-prepare' => [...$action, 'role' => 'required|in:mutual', 'badge_code' => $text, 'signer_id' => $optionalId],
             'ng-hold' => [...$inspection, 'reason' => 'sometimes|string|max:1500'],
             'mobile-upload' => ['photo' => ProcessInspectionService::PHOTO_RULE],
-            'test-tasks' => [...$work, 'unit_id' => $requiredId, 'sn' => $text, 'serial' => 'nullable|string|max:100'],
+            'test-tasks' => [...$work, 'unit_id' => $requiredId, 'sn' => 'required|'.$identifier, 'serial' => 'nullable|'.$identifier],
             'test-start' => [],
             'test-interrupt' => $interrupt,
             'test-match' => ['run_key' => 'required|string|max:120', 'confirmed' => 'accepted'],
@@ -153,7 +157,7 @@ class ExecutionRequest extends FormRequest
             'packaging' => $packing,
             'cartons', 'pallets' => [...$packing, 'code' => ['nullable', 'string', 'max:30', 'regex:/\A[A-Za-z0-9][A-Za-z0-9_.\/-]*\z/'],
                 'pallet_id' => $optionalId],
-            'scan-unit' => [...$packing, 'serial' => $text, 'carton_id' => $optionalId, 'pallet_id' => $optionalId],
+            'scan-unit' => [...$packing, 'serial' => 'required|'.$identifier, 'carton_id' => $optionalId, 'pallet_id' => $optionalId],
             'carton-pallet' => [...$packing, 'pallet_id' => $requiredId],
             'carton-close', 'pallet-close' => $packing,
             'put-away' => [...$packing, 'bin' => $text, 'carton_id' => $optionalId, 'pallet_id' => $optionalId,
@@ -177,21 +181,21 @@ class ExecutionRequest extends FormRequest
                 'status' => 'sometimes|string|max:32', 'revision_id' => $optionalId],
             'batch-create' => [...$target, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
                 'location' => $requiredId, 'option' => 'required_without:target_order|nullable|string|size:64'],
-            'batch-receive' => ['serial' => $text],
+            'batch-receive' => ['serial' => 'required|'.$identifier],
             'batch-inspect' => ['passed' => 'required|boolean', 'note' => $reason],
             'allocation' => [...$target, 'batch' => $requiredId, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
                 'reason' => $reason, 'from' => 'required_without:target_order|nullable|'.$id],
-            'detach' => ['serial' => $text, 'code' => 'required|string|max:32', 'station' => $requiredId, 'reason' => 'required|string|max:1000'],
+            'detach' => ['serial' => 'required|'.$identifier, 'code' => 'required|string|max:32', 'station' => $requiredId, 'reason' => 'required|string|max:1000'],
             'shipments' => [...$page, 'status' => 'sometimes|in:planned,loading,confirmed,cancelled', 'sales_order' => 'sometimes|string|max:80'],
-            'dispatch-scan' => ['barcode' => $text, 'sales_order' => 'nullable|string|max:80'],
+            'dispatch-scan' => ['barcode' => 'required|'.$identifier, 'sales_order' => 'nullable|string|max:80'],
             'shipment-create' => ['shipment_no' => ['nullable', 'string', 'max:64', 'regex:/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/D'],
                 'sales_order' => 'required|string|max:80', 'rows' => 'required|array|list|min:1|max:500', 'rows.*' => 'array:line,serial',
-                'rows.*.line' => $text, 'rows.*.serial' => $text.'|distinct:strict'],
-            'shipment-scan' => ['code' => $text, 'workstation_id' => $optionalId],
+                'rows.*.line' => $text, 'rows.*.serial' => 'required|'.$identifier.'|distinct:strict'],
+            'shipment-scan' => ['code' => 'required|'.$identifier, 'workstation_id' => $optionalId],
             'shipment-unload' => ['workstation_id' => $optionalId],
             'shipment-confirm' => ['short_reason' => 'nullable|string|max:1000'],
             'trace-search' => ['q' => 'required|string|max:255', 'type' => 'sometimes|in:serial,unit,lot,wo,order,work_order,pallet,preassembly'],
-            'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|string|max:255'],
+            'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|'.$identifier],
             'iqc', 'plans' => [...$page, 'material_id' => $optionalId, 'status' => 'sometimes|string|max:32',
                 'lot_number' => 'sometimes|string|max:100', 'date_from' => 'sometimes|date_format:Y-m-d', 'date_to' => 'sometimes|date_format:Y-m-d'],
             'iqc-result' => ['value_numeric' => 'nullable|numeric|required_without_all:value_boolean,value_text', 'value_boolean' => 'nullable|boolean',
@@ -217,11 +221,11 @@ class ExecutionRequest extends FormRequest
             'holds' => [...$page, 'unit_id' => $optionalId, 'batch_id' => $optionalId, 'active' => 'sometimes|boolean'],
             'lot-stop' => ['lot_id' => $requiredId, 'reason' => 'required|string|max:1000'],
             'hold-impact' => ['lot_id' => $requiredId],
-            'clear-hold-prepare', 'clear-hold' => [...$qualityUnit, 'serial' => 'required_without_all:unit_id,stop_id|string|max:100',
+            'clear-hold-prepare', 'clear-hold' => [...$qualityUnit, 'serial' => 'required_without_all:unit_id,stop_id|'.$identifier,
                 'stop_id' => 'sometimes|prohibits:hold_id,serial,unit_id|'.$id, 'hold_id' => 'required_without:stop_id|'.$id, 'reason' => $reason,
                 ...($this->command() === 'clear-hold' ? $credentials : [])],
             'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason],
-            'claim' => [...$qualityUnit, 'scanned_unit' => $text],
+            'claim' => [...$qualityUnit, 'scanned_unit' => 'required|'.$identifier],
             'repair' => [...$qualityUnit, 'reason' => $reason],
             'authorize-retest-prepare', 'authorize-retest' => [...$qualityUnit, 'step' => $requiredId, 'report_id' => $requiredId, 'reason' => $reason,
                 ...($this->command() === 'authorize-retest' ? $credentials : [])],

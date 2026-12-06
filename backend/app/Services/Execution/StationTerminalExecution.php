@@ -132,7 +132,7 @@ class StationTerminalExecution
         if ($current['mode'] === 'inspection_hold') {
             $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
-            return $this->result('inspection_held', 'The unit is on hold for process inspection.', $unit, $current);
+            return $this->result('inspection_held', __('The unit is on hold for process inspection.'), $unit, $current);
         }
         if ($current['mode'] === 'confirm_label') {
             $this->labels->confirm($unit, $station->id, $scan, $actor, shiftSupport: true);
@@ -299,7 +299,7 @@ class StationTerminalExecution
         if ($data['kind'] === 'inspection_ng_hold') {
             $id = $this->inspection->triggerNgHold($unit, $step, $cycle, $station->id, $actor, shiftSupport: true);
 
-            return $this->result('inspection_held', 'The unit is on hold for process inspection.', $unit, $job) + ['hold_id' => $id];
+            return $this->result('inspection_held', __('The unit is on hold for process inspection.'), $unit, $job) + ['hold_id' => $id];
         }
         $action = $data['action_id'];
         $extra = [];

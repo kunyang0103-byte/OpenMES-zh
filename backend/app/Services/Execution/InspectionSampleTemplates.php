@@ -27,6 +27,7 @@ class InspectionSampleTemplates
             ],
             'sign_policy' => 'both', 'self_role' => __('Assembly operator', [], $locale),
             'mutual_role' => __('Peer checker / quality inspector', [], $locale),
+            'mutual_reauth' => true,
         ];
     }
 }

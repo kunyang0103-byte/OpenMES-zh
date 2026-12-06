@@ -21,7 +21,7 @@ class ScanUnitRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'psn' => ['required', 'string', 'max:100'],
+            'psn' => ['required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
             'expected_unit' => ['nullable', 'integer', 'min:1'],
             // Where the unit goes: the carton being filled and/or the pallet it lands on.
             'carton_id' => ['nullable', 'integer', 'exists:unit_cartons,id'],

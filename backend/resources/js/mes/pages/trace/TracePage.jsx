@@ -11,6 +11,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -27,6 +28,11 @@ const dateTime = (value) => {
     return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
 };
 const fileUrl = (route, serial) => `${MES_API}/after-sales/${route}?${new URLSearchParams({ serial })}`;
+const reworkStatuses = { open: '待认领', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
+const badPartStatuses = {
+    registered: '已登记', quarantined: '已入待处理区', reissue_requested: '待紧急补发',
+    reissued: '已补发待复装', reinstalled: '已复装待复检', closed: '已关闭', cancelled: '已取消',
+};
 
 function displayValue(value) {
     if (value == null || value === '') return '—';
@@ -270,13 +276,13 @@ function ReworkHistory({ rows }) {
         {rows.map((row) => {
             const cases = row.bad_part_cases?.length ? row.bad_part_cases : row.bad_part_case ? [row.bad_part_case] : [];
             return <section key={row.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
-                <h3 className="font-semibold">返工工序 {row.target_step ?? '—'} · 复测工序 {row.test_step ?? '—'} <Badge>{row.status}</Badge></h3>
+                <h3 className="font-semibold">返工工序 {row.target_step ?? '—'} · 复测工序 {row.test_step ?? '—'} <Badge>{reworkStatuses[row.status] ?? '状态未知'}</Badge></h3>
                 <Facts fields={[
                     ['开启时间', dateTime(row.created_at ?? row.opened_at)], ['修复时间', dateTime(row.repaired_at)], ['关闭时间', dateTime(row.closed_at)],
                     ['处理人员', row.actor_name ?? row.claimed_by_name ?? row.opened_by_name], ['返工原因', row.reason], ['修复备注', row.repair_notes],
                 ]} />
                 {cases.map((item, index) => <div className="rounded border-l-4 border-amber-400 bg-amber-50 p-2" key={`${item.id}:${index}`}>
-                    <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{item.status}</Badge>
+                    <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{badPartStatuses[item.status] ?? '状态未知'}</Badge>
                     <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
                 </div>)}
             </section>;
@@ -318,7 +324,7 @@ function SearchForm({ internal, term, type, onSearch, busy }) {
     return <Card>
         <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (input.trim()) onSearch(input.trim(), searchType); }}>
             {internal && <Select label="标识类型" options={types} value={searchType} onChange={(event) => setSearchType(event.target.value)} />}
-            <div className="min-w-52 flex-1"><Input scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={255} required autoComplete="off"
+            <div className="min-w-52 flex-1"><Input scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={internal ? 255 : UNIT_IDENTIFIER_MAX_LENGTH} required autoComplete="off"
                 value={input} onChange={(event) => setInput(event.target.value)} placeholder={internal ? '扫描或输入标识' : '扫描或输入整机出厂 SN'} /></div>
             <Button type="submit" disabled={busy}><Search size={17} />{busy ? '查询中…' : '查询'}</Button>
         </form>

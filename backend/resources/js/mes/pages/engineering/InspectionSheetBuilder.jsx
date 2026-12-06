@@ -155,7 +155,8 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
             <Select label="互检工艺资质" options={[{ value: '', label: '无' }, ...referenceChoices(crafts)]}
                 value={value.mutual_craft ?? ''} onChange={(event) => patch({ mutual_craft: numberOrNull(event.target.value) })} />
             <label className="rd-check"><input type="checkbox" checked={value.mutual_reauth ?? false}
-                onChange={(event) => patch({ mutual_reauth: event.target.checked })} />互检时重新认证</label>
+                onChange={(event) => patch({ mutual_reauth: event.target.checked })} />个人登录页面互检时重新认证</label>
+            <p className="mes-muted">共享固定工位互检始终核验第二人工牌与个人 PIN/密码</p>
         </fieldset>
         <SheetPreview sheet={value} />
     </div>;

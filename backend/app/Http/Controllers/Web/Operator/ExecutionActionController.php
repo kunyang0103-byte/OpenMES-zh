@@ -7,10 +7,10 @@ use App\Models\ProductRevision;
 use App\Models\PurchaseReceipt;
 use App\Models\User;
 use App\Models\Workstation;
-use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\ReleaseService;
 use App\Services\Execution\SalesDispatchService;
@@ -21,14 +21,15 @@ use App\Services\Execution\StationOperation;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportPolicy;
 use App\Services\Execution\UnitProductionService;
-use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
 use App\Support\InspectionPermissions;
+use App\Support\UnitSerialisation;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -66,14 +67,15 @@ class ExecutionActionController extends Controller
         $actor = $request->user();
         $id = 'required|integer|min:1';
         $text = 'required|string|max:100';
+        $identifier = 'string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH;
         $qty = 'required|numeric|decimal:0,3|gt:0|max:999999999';
         $reason = 'required|string|max:1500';
         $planQty = 'integer|min:1|max:999999';
         $checks = ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict'];
         $order = ['order_id' => $id];
-        $unit = ['serial' => $text];
+        $unit = ['serial' => 'required|'.$identifier];
         $station = ['number' => $id, 'station_id' => $id];
-        $entries = ['records'=>'sometimes|array|max:16','records.*'=>'required|string|max:250','feeders'=>'sometimes|array|max:16','feeders.*'=>'required|string|max:100'];
+        $entries = ['records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250', 'feeders' => 'sometimes|array|max:16', 'feeders.*' => 'required|string|max:100'];
         $rules = match ($action) {
             'configure' => ['revision_id' => $id, 'rules' => 'required|array|min:1', 'rules.*.number' => $id, 'rules.*.timed' => 'required|boolean',
                 'rules.*.critical' => 'required|boolean', 'rules.*.test' => 'required|boolean', 'rules.*.ipqc_every' => 'required|integer|min:0|max:999999',
@@ -109,12 +111,12 @@ class ExecutionActionController extends Controller
                 'engineering_reference' => 'required|string|max:150', 'requires_quality' => 'required|boolean', 'reason' => $reason],
             'confirm-substitute-quality' => [...$order, 'substitute_approval_id' => $id, 'quality_reference' => 'required|string|max:150'],
             'revoke-substitute' => [...$order, 'substitute_approval_id' => $id, 'reason' => $reason],
-            'launch' => [...$order, 'psn' => 'nullable|string|max:100', 'station_id' => $id, 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
-            'label' => [...$unit, 'sn' => $text, 'station_id' => $id],
+            'launch' => [...$order, 'psn' => 'nullable|'.$identifier, 'station_id' => $id, 'sn' => 'nullable|'.$identifier, 'request_key' => 'nullable|uuid'],
+            'label' => [...$unit, 'sn' => 'required|'.$identifier, 'station_id' => $id],
             'start' => [...$unit, ...$station, 'unit_id' => 'required_if:time_mode,scan|integer|min:1', 'time_mode' => 'sometimes|in:scan,manual'],
             'return-station' => [...$unit, ...$station, 'reason' => $reason],
-            'training-test'=>[...$unit,'number'=>$id,'verdict'=>'required|in:pass,fail'],
-            'route-task' => [...$unit,...$station,'kind'=>'required|in:feeder,signer','key'=>'required|string|max:48','reference'=>'nullable|string|max:100','notes'=>'nullable|string|max:500'],
+            'training-test' => [...$unit, 'number' => $id, 'verdict' => 'required|in:pass,fail'],
+            'route-task' => [...$unit, ...$station, 'kind' => 'required|in:feeder,signer', 'key' => 'required|string|max:48', 'reference' => 'nullable|string|max:100', 'notes' => 'nullable|string|max:500'],
             'station-actions' => [...$unit, ...$station, ...$checks, ...$entries],
             'install-preassembly' => [...$unit, ...$station, 'stock_feeders' => 'required|array|max:16',
                 'stock_feeders.*' => 'required|array|max:20', 'stock_feeders.*.*' => 'required|string|max:32'],
@@ -124,10 +126,10 @@ class ExecutionActionController extends Controller
             'remove' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'component_id' => $id, 'reason' => $reason],
             'ipqc' => [...$unit, 'number' => $id, 'station_id' => 'sometimes|integer|min:1', 'passed' => 'required|boolean', 'scope' => 'required|in:unit,batch', 'reason' => $reason],
             'rework' => [...$unit, 'number' => $id, 'test_step' => $id, 'reason' => $reason],
-            'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'scanned_unit' => 'sometimes|string|max:100'],
+            'claim' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'scanned_unit' => 'sometimes|'.$identifier],
             'repair' => [...$unit, 'station_id' => 'sometimes|integer|min:1', 'reason' => $reason],
             'supplement' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
-            'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks'=>'sometimes|array','checks.*'=>'string|max:200',...$entries],
+            'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks' => 'sometimes|array', 'checks.*' => 'string|max:200', ...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
             'resolution' => ['receipt_id' => $id, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
                 'batches' => 'sometimes|array|list|max:100', 'batches.*' => 'array:reference,accepted_qty',
@@ -135,7 +137,8 @@ class ExecutionActionController extends Controller
                 'deviation' => 'required|boolean', 'reason' => $reason],
             'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
             'approve-resolution' => ['receipt_id' => $id, 'side' => 'required|in:engineering,purchasing'],
-            'shipment' => ['shipment_no' => $text, 'sales_order' => $text, 'rows' => 'required|array|min:1|max:500', 'rows.*.line' => $text, 'rows.*.serial' => $text],
+            'shipment' => ['shipment_no' => $text, 'sales_order' => $text, 'rows' => 'required|array|min:1|max:500', 'rows.*.line' => $text,
+                'rows.*.serial' => 'required|'.$identifier],
             default => abort(404),
         };
         $d = $request->validate([...$rules, 'operation_release' => 'sometimes|integer|min:1', 'operation_cycle' => 'sometimes|integer|min:1']);
@@ -266,8 +269,9 @@ class ExecutionActionController extends Controller
                         break;
                     case 'return-station': $production->returnStation($unit, (int) $d['number'], (int) $d['station_id'], $actor, $d['reason'], shiftSupport: true);
                         break;
-                    case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit,(int)$d['number'],$d['verdict'],$actor); break;
-                    case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit,(int)$d['number'],$d['kind'],$d['key'],(int)$d['station_id'],$d['reference']??null,$d['notes']??null,$actor);
+                    case 'training-test': app(\App\Services\Execution\LocalTrainingTester::class)->record($unit, (int) $d['number'], $d['verdict'], $actor);
+                        break;
+                    case 'route-task': app(\App\Services\Execution\RouteRequirements::class)->record($unit, (int) $d['number'], $d['kind'], $d['key'], (int) $d['station_id'], $d['reference'] ?? null, $d['notes'] ?? null, $actor);
                         break;
                     case 'station-actions':
                         $production->recordStationActions($unit, (int) $d['number'], (int) $d['station_id'], $d['checks'], $d['records'] ?? [], $actor, shiftSupport: true);
@@ -356,17 +360,19 @@ class ExecutionActionController extends Controller
     private function redirectAfterAction(Request $request, string $action, ?string $unitCode, ?string $resultOrder = null, ?string $warning = null): RedirectResponse
     {
         $actor = $request->user();
-        if ($request->boolean('return_traveler') && $unitCode && ($performed = Execution::lookup($unitCode,$actor))) {
+        if ($request->boolean('return_traveler') && $unitCode && ($performed = Execution::lookup($unitCode, $actor))) {
             $name = $actor->hasRole('Admin') && \App\Support\ViewAs::current($request) !== \App\Support\ViewAs::OPERATOR
                 ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
-            return redirect()->route($name,['workOrder'=>$performed->work_order_id,'unit'=>$performed->id,
-                'node'=>$action === 'finish' ? null : $request->string('traveler_node')->limit(70)->toString(),
-                'tab'=>$request->string('traveler_tab')->limit(20)->toString(),
-                'workstation'=>$request->integer('traveler_workstation') ?: null])
-                ->with('success','作业记录已保存。');
+
+            return redirect()->route($name, ['workOrder' => $performed->work_order_id, 'unit' => $performed->id,
+                'node' => $action === 'finish' ? null : $request->string('traveler_node')->limit(70)->toString(),
+                'tab' => $request->string('traveler_tab')->limit(20)->toString(),
+                'workstation' => $request->integer('traveler_workstation') ?: null])
+                ->with('success', '作业记录已保存。');
         }
         $area = in_array($action, ['create-order', 'adjust-plan', 'register-scrap', 'authorize-replacement', 'create-craft', 'qualification-crafts'], true)
             ? 'setup' : $request->input('area', 'production');
+
         return redirect()->route('operator.execution.index', array_filter(['order' => $resultOrder, 'serial' => $unitCode, 'area' => $area]))
             ->with($warning ? 'warning' : 'success', $warning ?? '操作已登记。');
     }

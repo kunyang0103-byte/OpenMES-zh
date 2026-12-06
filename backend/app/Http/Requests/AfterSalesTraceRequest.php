@@ -4,6 +4,7 @@ namespace App\Http\Requests;
 
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
 class AfterSalesTraceRequest extends FormRequest
@@ -15,6 +16,6 @@ class AfterSalesTraceRequest extends FormRequest
 
     public function rules(): array
     {
-        return ['serial' => [$this->routeIs('after-sales.index') ? 'nullable' : 'required', 'string', 'max:255']];
+        return ['serial' => [$this->routeIs('after-sales.index') ? 'nullable' : 'required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]];
     }
 }

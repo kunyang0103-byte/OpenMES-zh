@@ -9,6 +9,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
 
@@ -69,7 +70,7 @@ function CorrectionForm({ onSaved, canReview }) {
     return <Card title="提交工时补正">
         <form onSubmit={submit} className="grid gap-3">
             <fieldset disabled={busy} className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-3">
-                <Input label="整机序列号" autoComplete="off" required maxLength={100} name="serial" />
+                <Input label="整机序列号" autoComplete="off" required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} name="serial" />
                 <Input label="工序执行记录 ID" name="pass_id" type="number" min="1" required />
                 <Select label="工时类别" name="kind" value={kind} onChange={(event) => setKind(event.target.value)}>
                     <option value="person">人员工时</option><option value="equipment">设备时段</option>

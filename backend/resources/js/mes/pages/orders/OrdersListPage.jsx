@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { LayoutGrid, List, Search } from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -137,7 +138,7 @@ export default function OrdersListPage() {
                     <Input label="工单、产品或 SN" value={draft} onChange={(event) => {
                         setDraft(event.target.value);
                         if (!event.target.value) { setSearch(''); setPage(1); }
-                    }} type="search" maxLength={120} placeholder="工单号、产品名称或完整 SN / PSN" />
+                    }} type="search" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} placeholder="工单号、产品名称或完整 SN / PSN" />
                     <Button type="submit"><Search size={17} />搜索</Button>
                     <Select label="产线" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}>
                         <option value="">全部产线</option>

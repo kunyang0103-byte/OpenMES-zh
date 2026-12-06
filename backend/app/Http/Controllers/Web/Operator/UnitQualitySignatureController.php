@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Services\Execution\Execution;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\UnitQualityService;
+use App\Support\UnitSerialisation;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -44,7 +45,7 @@ class UnitQualitySignatureController
             default => abort(404),
         };
         $data = Validator::make($request->isJson() ? $request->json()->all() : $request->request->all(), [
-            'serial' => 'required|string|max:100',
+            'serial' => 'required|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH,
             ...$rules,
         ])->validate();
 

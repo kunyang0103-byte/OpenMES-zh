@@ -8,6 +8,7 @@ import Card from '../../components/ui/Card.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { useAuth } from '../../lib/auth.jsx';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import LabelPrintQueueDrawer, { useLabelQueue } from './LabelPrintQueueDrawer.jsx';
 import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
 import { materialKey } from './MaterialBindChecklist.jsx';
@@ -292,7 +293,7 @@ function StationCockpit({ model }) {
                 </div>
                 <form className="st-scan-form" onSubmit={scan}>
                     <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
-                        maxLength={128} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
+                        maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
                         onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
                     <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
                     <Button type="submit" disabled={locked}>确认</Button>

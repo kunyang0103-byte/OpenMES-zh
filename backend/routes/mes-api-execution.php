@@ -40,6 +40,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('orders/execution/remove', 'execute')->name('remove');
             Route::post('orders/execution/route-task', 'execute')->name('route-task');
             Route::post('orders/execution/finish', 'execute')->name('finish');
+            Route::post('orders/execution/station-actions', 'execute')->name('station-actions');
             Route::post('orders/execution/store-product', 'execute')->name('store-product');
             Route::post('orders/execution/return-station', 'execute')->name('return-station');
             Route::get('orders/units/{serialUnit}/inspection', 'inspection')->name('inspection');

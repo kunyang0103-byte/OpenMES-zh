@@ -3,6 +3,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
 import {
     AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition,
@@ -211,13 +212,13 @@ function ActionDialog({ action, onClose, onDone }) {
                 ...challenge.body, quality_challenge: challenge.challenge,
                 quality_method: fields.quality_method, quality_credential: fields.quality_credential,
             } : action.body?.(fields, form) ?? {};
-            if (action.idempotent || action.legacy) {
+            if (action.idempotent || action.receipt) {
                 const payload = JSON.stringify(body);
                 if (operation.current?.payload !== payload) operation.current = { payload, id: newOperationId() };
                 if (action.idempotent) body.request_key = operation.current.id;
             }
             if (action.verify) await action.verify(body);
-            const headers = action.legacy ? { 'Idempotency-Key': operation.current.id } : undefined;
+            const headers = action.receipt ? { 'Idempotency-Key': operation.current.id } : undefined;
             const result = await post(action.path, body, action.method, headers);
             onDone(action, result);
         } catch (failure) {
@@ -292,7 +293,7 @@ function ReprintFields({ label, station }) {
                 {label?.can_verify && <option value="unreadable">损坏 · 主管核验</option>}
             </Select>
             <StationField key={mode} choices={label?.reprint_stations?.[mode]} station={station} />
-            {mode === 'readable' ? <Input label="回扫旧标签" name="scan" scanner required maxLength={100} />
+            {mode === 'readable' ? <Input label="回扫旧标签" name="scan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                 : <Input label="核验凭据 / 证据编号" name="evidence" required maxLength={500} />}
             <Input label="重打原因" name="reason" required maxLength={500} />
         </>
@@ -371,14 +372,14 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
-                                <Input name={labelStep ? 'sn' : 'psn'} label={labelStep ? '最终 SN' : '过程码 PSN'} scanner maxLength={100} placeholder="留空按发号规则生成" />
+                                <Input name={labelStep ? 'sn' : 'psn'} label={labelStep ? '最终 SN' : '过程码 PSN'} scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} placeholder="留空按发号规则生成" />
                             </>,
                             body: (fields) => ({ station_id: fields.station_id, psn: optional(fields.psn), sn: optional(fields.sn) }),
                             onSuccess: (result) => selectUnit(result.id),
                         })}><ScanLine size={17} />首站发号/建台</Button>}
                         {label?.can_print && <a className="mes-button mes-button--secondary" href={`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
                         {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
-                            'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={100} /></>,
+                            'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             (fields) => fields,
                         )}>贴码回扫确认</Button>}
                         {(label?.can_reprint || label?.can_verify) && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
@@ -386,8 +387,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             (fields) => fields, { idempotent: true, onSuccess: (result) => setPreview({ title: '已授权重打标签', links: [['下载 PDF 标签', result.pdf], ['下载 ZPL 标签', result.zpl]] }) },
                         )}>授权重打标签</Button>}
                         {operate && unit && !unit.sn && !unit.serial_no && bind && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
-                            'bind-final-sn', '中途绑最终 SN', <>{stationField}<Input label="实物 PSN" name="psn" scanner required maxLength={100} />
-                                <Input label="最终 SN" name="code" scanner required maxLength={100} /><Input label="最终 SN 回扫" name="rescan" scanner required maxLength={100} /></>,
+                            'bind-final-sn', '中途绑最终 SN', <>{stationField}<Input label="实物 PSN" name="psn" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
+                                <Input label="最终 SN" name="code" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
+                                <Input label="最终 SN 回扫" name="rescan" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             (fields) => ({ ...identity, ...fields, action_id: bind.id }),
                         )}>中途绑最终 SN</Button>}
                     </div>
@@ -500,11 +502,11 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
         const checks = fields.checks.filter((field) => manualGroup.some((row) => row.id === field.key));
         const records = fields.fields.filter((field) => manualGroup.some((row) => row.id === field.key));
         setAction({
-            title: '保存本组作业记录', path: '/operator/execution/station-actions', legacy: true,
+            title: '保存本组作业记录', path: `${orders}/execution/station-actions`, receipt: true,
             context: `${serial(data.unit)} · 工序 ${step.number}`,
             fields: <>{stationField}<CheckList checks={checks} /><RecordFields fields={records} /></>,
             body: (values, form) => ({
-                serial: serial(data.unit), number: step.number, station_id: values.station_id,
+                ...identity, station_id: values.station_id,
                 checks: form.getAll('checks'), records: enteredRecords(values, records),
             }),
         });
@@ -533,7 +535,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                     </ul>}
                     <div className="mes-button-row">
                         {working && progress?.state === 'ready' && <Button onClick={() => actionTitle('开工', 'start', {
-                            fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={100} /></>,
+                            fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
                             body: (values) => ({ ...identity, ...values, time_mode: 'scan' }),
                         })}>开工</Button>}
                         {working && manualGroup.length > 0 && <Button variant="secondary" onClick={saveOperationGroup}>保存本组作业记录</Button>}
@@ -895,7 +897,7 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                     ))}
                     <div className="mes-button-row">
                         {inWork && <Button onClick={() => materialAction('bind', '绑定组件', <>
-                            {stationField}<Input name="lot" label="实际批次码 / 组件 SN" scanner required maxLength={100} />
+                            {stationField}<Input name="lot" label="实际批次码 / 组件 SN" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
                             <Input name="quantity" label="实装数量" type="number" min="0.001" max="999999999" step="0.001" defaultValue="1" required />
                             <Input name="substitute_approval_id" label="已批准代料单 ID（选填）" type="number" min="1" />
                         </>)}>绑定组件</Button>}
@@ -1113,7 +1115,7 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                         </>, (values) => ({ ...values, unit_id: unitId }))}>开返工单</Button>}
                         {operate && rework?.status === 'open' && <Button variant="secondary" onClick={() => command('rework/claim', '签收返工', <>
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
-                            <Input name="scanned_unit" label="扫描需返工的 SN / PSN" scanner maxLength={100} required />
+                            <Input name="scanned_unit" label="扫描需返工的 SN / PSN" scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} required />
                         </>, (values) => ({ ...values, unit_id: unitId }))}>签收返工</Button>}
                         {operate && rework?.status === 'claimed' && <Button variant="secondary" onClick={() => command('rework/repair', '登记返工处理', <>
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />

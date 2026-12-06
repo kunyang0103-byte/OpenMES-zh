@@ -2,13 +2,15 @@
 
 namespace App\Http\Requests\Api\Mes\Core;
 
+use App\Support\UnitSerialisation;
+
 class ShiftReportRequest extends CoreRequest
 {
     public function rules(): array
     {
         return match ($this->route()->getName()) {
             'mes.core.corrections.store' => [
-                'serial' => 'required_without:serial_unit_id|string|max:100|prohibits:serial_unit_id',
+                'serial' => 'required_without:serial_unit_id|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH.'|prohibits:serial_unit_id',
                 'serial_unit_id' => 'required_without:serial|integer|min:1',
                 'pass_id' => 'required|integer|min:1',
                 'kind' => 'required|in:person,equipment',

@@ -32,7 +32,7 @@ class BindUnitComponentRequest extends FormRequest
         return [
             // The unit by its SN or its PSN (a lookup, not a registration: the
             // formats were checked when the numbers were given).
-            'serial_no' => ['required', 'string', 'max:100'],
+            'serial_no' => ['required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
             'identifier' => ['required', 'string', 'max:100'],
             'material_id' => ['nullable', 'integer', Rule::exists('materials', 'id')->whereNull('deleted_at')],
             'quantity' => ['nullable', 'numeric', 'gt:0', 'max:999999'],

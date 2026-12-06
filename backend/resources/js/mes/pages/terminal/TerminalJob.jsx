@@ -232,7 +232,8 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
         if (!highlight || step !== 2) return;
         const timer = setTimeout(() => {
             const row = document.getElementById(highlight.id);
-            row?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+            row?.scrollIntoView?.({ block: 'nearest', behavior: reduced ? 'instant' : 'smooth' });
             row?.focus({ preventScroll: true });
         }, 210);
         return () => clearTimeout(timer);

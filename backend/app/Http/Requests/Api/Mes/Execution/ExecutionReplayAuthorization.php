@@ -83,18 +83,24 @@ class ExecutionReplayAuthorization
         }
         if ($unit !== null) {
             $row = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($unit);
-            $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: $terminal);
+            $stationActions = $request->command() === 'station-actions';
+            $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: $terminal || $stationActions);
             if (! $terminal && isset($data['station_id'], $data['step']) && in_array($request->command(), [
-                'start', 'bind', 'remove', 'finish', 'return-station', 'bind-final-sn',
+                'start', 'bind', 'remove', 'finish', 'return-station', 'bind-final-sn', 'station-actions',
                 'record', 'evidence-upload', 'evidence-delete', 'mobile-token', 'sign', 'ng-hold',
             ], true)) {
                 $card = Execution::card($row);
+                if ($stationActions) {
+                    OrderTravelerController::checkFocus($card, $data);
+                    OrderTravelerController::authorizeStationActions($request, $row, (int) $data['step'], (int) $data['station_id']);
+                }
                 $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
                 $assignments = app(StationAssignments::class);
                 $cycle = (int) ($data['cycle'] ?? Execution::stepCycle($card, $step['number']));
                 $actual = $assignments->atCycle($card, $step, $cycle);
                 abort_unless($actual === (int) $data['station_id'] || ($actual === null && $request->command() === 'return-station'), 403);
                 $assignments->qualify($order, $step, (int) $data['station_id'], $actor,
+                    shiftSupport: $stationActions,
                     requireCraft: ! ($request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'));
             }
         }

@@ -27,6 +27,7 @@ const boardStyle = `
     .mes-tv__title svg,.mes-tv__live { color:var(--tv-accent); }
     .mes-tv__controls { align-items:flex-end; padding:.85rem; background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; }
     .mes-tv .mes-tv__controls .mes-button,.mes-tv .mes-tv__controls .mes-input,.mes-tv__header .mes-button { color:var(--tv-text); background:var(--tv-panel); border:1px solid var(--tv-border); }
+    .mes-tv .mes-tv__controls .mes-input::placeholder { color:var(--tv-muted); opacity:1; }
     .mes-tv .mes-button:hover { border-color:var(--tv-accent); }
     .mes-tv__meta { color:var(--tv-muted); }
     .mes-tv__kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,9.2rem),1fr)); gap:.65rem; }
@@ -79,7 +80,7 @@ function BoardKpis({ lines }) {
         ['当前冻结/异常', <><AnimatedNumber value={sum('open_holds')} /> / <AnimatedNumber value={sum('ng_or_held_count')} /></>],
         ['折算班组人时', <AnimatedNumber value={sum('crew_adjusted_man_hours')} format={decimal} />],
     ];
-    return <StaggerList className="mes-tv__kpis">
+    return <StaggerList className="mes-tv__kpis" stagger={0.012}>
         {tiles.map(([label, value]) => <StaggerItem key={label}><section className="mes-tv__tile"><p>{label}</p><strong>{value}</strong></section></StaggerItem>)}
     </StaggerList>;
 }
@@ -109,7 +110,7 @@ function LineCard({ row }) {
         </div>
         <p className="mes-tv__meta">记录工时 {decimal(Number(row.recorded_man_hours ?? 0))} h → 班组人时 {decimal(Number(row.crew_adjusted_man_hours ?? 0))} h</p>
         <section className="mes-tv__rank">
-            <h3>Top 卡点工序排行</h3>
+            <h3>主要卡点工序排行</h3>
             {bottlenecks.length ? bottlenecks.map((step) => <div className="mes-tv__step" key={`${step.work_order_id}:${step.step_no}`}>
                 <div className="mes-tv__line-head"><strong>{step.name ?? `工序 ${step.step_no}`}</strong><span className="mes-tv__meta">等待 {step.waiting_units} · 在做 {step.open_units} · 冻结 {step.held_units} · 最长 {Math.floor(step.longest_elapsed_seconds / 60)} 分</span></div>
                 <Progress value={stepUnits(step)} max={max} label={`${step.name ?? step.step_no}卡点数量`} />
