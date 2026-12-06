@@ -287,7 +287,8 @@ class EngineeringChangeService
         $graphPlans = $plans->filter(fn (array $prior) => Execution::hasGraph($prior) || Execution::hasGraph($target));
         $graphCards = $cards->whereIn('release_id', $graphPlans->keys());
         $legacyCards = $cards->whereNotIn('release_id', $graphPlans->keys());
-        $sources = ['execution_passes', 'execution_ipqc', 'execution_tests', 'execution_route_tasks'];
+        $inspectionSources = [ProcessInspectionService::RESULTS, ProcessInspectionService::EVIDENCE, ProcessInspectionService::SIGNATURES];
+        $sources = ['execution_passes', 'execution_ipqc', 'execution_tests', 'execution_route_tasks', MobilePhotoTokenService::TABLE, ...$inspectionSources];
         foreach (['execution_test_tasks', 'execution_preassembly_bindings', 'execution_station_claims'] as $table) {
             if (Schema::hasTable($table)) {
                 $sources[] = $table;
@@ -303,7 +304,7 @@ class EngineeringChangeService
         $graphFacts = $graphCards->isEmpty() ? [] : $this->graphEvidence($graphCards, $sources);
         $graphChanges = $graphPlans->map(fn (array $prior) => $this->graphChanges($prior, $target));
 
-        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels, $graphFacts, $graphChanges) {
+        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels, $graphFacts, $graphChanges, $inspectionSources) {
             $prior = $plans[$card->release_id];
             if ($graphChanges->has($card->release_id)) {
                 return $this->graphImpact($card, $prior, $target, $graphChanges[$card->release_id], $graphFacts, $labels->has($card->id));
@@ -313,8 +314,8 @@ class EngineeringChangeService
             $stage = $stages[0] ?? null;
             $last = max((int) ($bindings[$card->serial_unit_id] ?? 0), $facts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)));
             $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
-            $signed = $card->fqc_at || ($boundary !== null && max($facts['execution_ipqc'][$card->id] ?? 0,
-                $facts['execution_tests'][$card->id] ?? 0, $facts->get('execution_test_tasks')?->get($card->id) ?? 0) >= $boundary);
+            $qualityFacts = $facts->only(['execution_ipqc', 'execution_tests', 'execution_test_tasks', ...$inspectionSources]);
+            $signed = $card->fqc_at || ($boundary !== null && $qualityFacts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)) >= $boundary);
             $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card);
             $affected = $boundary !== null && ($last >= $boundary || $restricted || $signed);
             $canMigrate = ! $disposed && ! $restricted && ! $signed && ! $affected;
@@ -334,7 +335,8 @@ class EngineeringChangeService
         foreach ($sources as $table) {
             foreach (DB::table($table)->whereIn('card_id', $cardIds)->distinct()->get(['card_id', 'step_no']) as $row) {
                 $evidence[$row->card_id][$row->step_no] = true;
-                if (in_array($table, ['execution_ipqc', 'execution_tests', 'execution_test_tasks'], true)) {
+                if (in_array($table, ['execution_ipqc', 'execution_tests', 'execution_test_tasks',
+                    ProcessInspectionService::RESULTS, ProcessInspectionService::EVIDENCE, ProcessInspectionService::SIGNATURES], true)) {
                     $quality[$row->card_id][$row->step_no] = true;
                 }
             }

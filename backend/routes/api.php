@@ -68,7 +68,9 @@ use App\Http\Controllers\Api\V1\WorkOrderController;
 use App\Http\Controllers\Api\V1\WorkOrderStopController;
 use App\Http\Controllers\Api\V1\WorkstationController;
 use App\Http\Controllers\Api\V1\WorkstationTypeController;
+use App\Http\Controllers\Web\Operator\MobileInspectionPhotoController;
 use Illuminate\Support\Facades\Route;
+use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 use Spatie\Permission\Models\Role;
 
 /*
@@ -87,6 +89,10 @@ Route::get('/health', function () {
         'timestamp' => now()->toIso8601String(),
     ]);
 });
+
+Route::post('/v1/inspection-photos', [MobileInspectionPhotoController::class, 'upload'])
+    ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+    ->middleware('throttle:30,1')->name('inspection-photo.upload');
 
 // Workstation client self-registration + heartbeat (no auth: a freshly
 // installed station only knows the MAIN IP; trusted-LAN, rate limited). The

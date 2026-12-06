@@ -26,6 +26,8 @@ class StationTerminalExecution
         private UnitLabelService $labels,
         private TestReportService $tests,
         private UnitQualityService $quality,
+        private ProcessInspectionService $inspection,
+        private MobilePhotoTokenService $photoTokens,
     ) {}
 
     public function codeMayBeWork(string $code, User $actor): bool
@@ -45,6 +47,20 @@ class StationTerminalExecution
     public function scan(Workstation $station, User $actor, array $data, string $session): array
     {
         $scan = $data['code'];
+        if (isset($data['unit'], $data['step'], $data['cycle'], $data['release'])) {
+            $record = DB::table('execution_passes as p')->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+                ->where(['c.serial_unit_id' => $data['unit'], 'p.step_no' => $data['step'], 'p.cycle' => $data['cycle'], 'c.release_id' => $data['release']])
+                ->whereNull('p.finished_at')->whereNull('p.invalidated_at')->value('p.production_record');
+            $pending = json_decode($record ?? '{}', true, flags: JSON_THROW_ON_ERROR)['pending_final_sn'] ?? null;
+            if ($pending !== null && app(UnitSerialisation::class)->normalize($scan) === $pending) {
+                $unit = $this->lockUnit($data['unit'], $station, $actor);
+                $job = $this->requireStep($unit, $station, $actor, $data, $session);
+                Execution::require($job['mine'] && ($job['next']['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN,
+                    'Scan the unit before confirming the prepared final serial number.');
+
+                return $this->bindFinalSn($unit, $job, $station, $actor, $pending, $scan, $session);
+            }
+        }
         $found = Execution::lookup($scan, $actor);
         if (! $found || ! $found->workOrder?->execution_release_id) {
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), '未找到匹配的设备。请扫描本工位实物编号。');
@@ -100,11 +116,17 @@ class StationTerminalExecution
 
             return $this->result('quality', '设备已核对，请逐项确认成品检验。', $unit, $current);
         }
+        if ($current['mode'] === 'inspection_hold') {
+            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
+
+            return $this->result('inspection_held', 'The unit is on hold for process inspection.', $unit, $current);
+        }
         if ($current['mode'] === 'confirm_label') {
             $this->labels->confirm($unit, $station->id, $scan, $actor, shiftSupport: true);
         }
         if (! $current['mine']) {
             if (in_array($current['next']['kind'] ?? null, ['sign', 'ipqc'], true)
+                || ($current['next']['mutual_available'] ?? false)
                 || ($current['next']['review_pending'] ?? false)) {
                 $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
@@ -129,9 +151,17 @@ class StationTerminalExecution
             return $this->orderAction($station, $actor, $data);
         }
         $unit = $this->lockUnit($data['unit'], $station, $actor);
+        if ($data['kind'] === 'inspection_revoke_token') {
+            $this->photoTokens->revokeToken($data['token_id'], $unit, $data['step'], $data['cycle'], $actor, shiftSupport: true);
+
+            return $this->result('recorded', 'Inspection photo upload link revoked.', $unit);
+        }
         $job = $this->requireStep($unit, $station, $actor, $data, $session);
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
+        if (str_starts_with($data['kind'], 'inspection_')) {
+            return $this->inspectionAction($unit, $job, $station, $actor, $data, $session);
+        }
         if ($data['kind'] === 'cancel_finish') {
             Execution::require($job['finish_requested'], '当前工序没有本人的待完工请求。');
             StationTerminalWork::stepState($station, $card, $step)
@@ -179,6 +209,8 @@ class StationTerminalExecution
             case 'timed':
                 $this->production->start($unit, $job['step'], $station->id, $actor, 'scan', shiftSupport: true);
                 break;
+            case UnitProductionService::BIND_FINAL_SN:
+                return $this->bindFinalSn($unit, $job, $station, $actor, $data['code'], $data['rescan'] ?? null, $session);
             case 'sign':
                 Execution::require($job['presented'], '请先在本工位回扫对应的设备。');
                 app(RouteRequirements::class)->record($unit, $job['step'], 'signer', $next['key'], $station->id, null, null, $actor, shiftSupport: true);
@@ -223,6 +255,52 @@ class StationTerminalExecution
 
         return $this->completeIfReady($unit, $station, $actor, $job['step'], $session)
             ?? $this->result('recorded', $message, $unit, $job);
+    }
+
+    private function bindFinalSn(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, ?string $rescan, string $session): array
+    {
+        $binding = $this->production->bindFinalSn($unit, $job['step'], $station->id, $code, $actor, $rescan, shiftSupport: true);
+        $result = $binding['pending_rescan']
+            ? $this->result('rescan_final_sn', 'Rescan the final serial label to confirm binding.', $unit, $job)
+            : ($this->completeIfReady($unit, $station, $actor, $job['step'], $session)
+                ?? $this->result('recorded', 'Final serial number bound.', $unit, $job));
+
+        return $result + ['binding' => $binding];
+    }
+
+    private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session): array
+    {
+        $mutualCheck = $data['kind'] === 'inspection_sign' && $data['role'] === 'mutual';
+        $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'], ['inspection_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
+        Execution::require($job['mine'] || (($mutualCheck || $heldPhoto) && $job['presented']), 'Scan the unit before changing or signing its inspection.');
+        $step = $job['step'];
+        $cycle = $job['cycle'];
+        if ($data['kind'] === 'inspection_ng_hold') {
+            $id = $this->inspection->triggerNgHold($unit, $step, $cycle, $station->id, $actor, shiftSupport: true);
+
+            return $this->result('inspection_held', 'The unit is on hold for process inspection.', $unit, $job) + ['hold_id' => $id];
+        }
+        $action = $data['action_id'];
+        $extra = [];
+        switch ($data['kind']) {
+            case 'inspection_record':
+                $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station->id, $actor, shiftSupport: true);
+                break;
+            case 'inspection_photo':
+                $extra['evidence'] = $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['photo'],
+                    $station->id, $actor, 'terminal', shiftSupport: true);
+                break;
+            case 'inspection_issue_token':
+                $token = $this->photoTokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station->id, $actor, shiftSupport: true);
+
+                return $this->result('inspection_token_issued', 'Mobile photo upload link created.', $unit, $job) + ['photo_token' => $token];
+            case 'inspection_sign':
+                $this->inspection->signInspection($unit, $step, $cycle, $action, $data['role'], $station->id, $actor, $data, shiftSupport: true);
+                break;
+        }
+
+        return ($this->completeIfReady($unit, $station, $actor, $step, $session)
+            ?? $this->result('recorded', 'Process inspection updated.', $unit, $job)) + $extra;
     }
 
     private function orderAction(Workstation $station, User $actor, array $data): array

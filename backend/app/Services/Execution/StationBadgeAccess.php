@@ -168,7 +168,7 @@ class StationBadgeAccess
                 }
 
                 $current = $this->currentUser($terminal);
-                $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+                $actor = $badge ? $this->badgeUser($badge, $terminal->tenant_id) : null;
                 $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
                 if ($accessEnd <= now()->timestamp) {
                     $actor = null;
@@ -232,7 +232,7 @@ class StationBadgeAccess
         }
         $badge = StationBadge::where('user_id', $terminal->active_user_id)
             ->where('tenant_id', $terminal->tenant_id)->whereNotNull('fingerprint')->first();
-        $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+        $actor = $badge ? $this->badgeUser($badge, $terminal->tenant_id) : null;
         $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
         if ($accessEnd === 0) {
             $reason = $terminal->expires_at <= now()->timestamp ? 'badge_expired' : 'badge_invalidated';
@@ -300,9 +300,15 @@ class StationBadgeAccess
             }, 3));
     }
 
-    private function badgeUser(StationBadge $badge, StationTerminal $terminal): ?User
+    public function signingUser(?int $tenantId, string $code): ?User
     {
-        $actor = User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id);
+        $badge = StationBadge::where('tenant_id', $tenantId)->where('fingerprint', $this->fingerprint($tenantId, $code))->first();
+        return $badge ? $this->badgeUser($badge, $tenantId) : null;
+    }
+
+    private function badgeUser(StationBadge $badge, ?int $tenantId): ?User
+    {
+        $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
         return $actor && $this->eligible($actor) ? $actor : null;
     }

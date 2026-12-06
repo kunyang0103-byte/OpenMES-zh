@@ -7,6 +7,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Published routes can require structured process inspections with item tolerances, photo evidence, and independent signatures. Failed inspections can enter rework and retain their original records and photos for review.
+- Routes can launch units on a process serial number and bind the final serial at a configured operation while preserving unit genealogy.
+
 ### Fixed
 
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.

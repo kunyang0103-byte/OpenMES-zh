@@ -27,6 +27,11 @@ class RouteCompiler
         $graph = isset($design['graph']) ? RouteGraph::compile($design['graph'], $design['steps']) : null;
         $designSteps = $graph?->steps ?? $design['steps'];
         $versions = $this->actions->versions($actor)->keyBy('id');
+        $finalBindings = collect($designSteps)->flatMap(fn ($step) => $step['actions'] ?? [])
+            ->filter(fn ($action) => ($versions->get($action['action_version_id'] ?? 0)['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN)
+            ->count();
+        Execution::require($finalBindings <= 1, 'A route can bind the final serial number only once.');
+        $startsWithPsn = $finalBindings === 1;
         $seenSteps = [];
         $seenNumbers = [];
         $seenActions = [];
@@ -46,9 +51,9 @@ class RouteCompiler
             Execution::require(filled($step['name'] ?? null) && filled($step['responsible'] ?? null) && ! empty($step['actions']), '每道工序需要名称、责任岗位和动作。');
             $previous = $number;
             $seenSteps[$step['id']] = $number;
-            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($designSteps), $graph !== null);
+            $steps[] = $this->step($step, $actor, $lineId, $index, $versions, $seenActions, $hasLabel, $hasPack, count($designSteps), $graph !== null, $startsWithPsn);
         }
-        Execution::require($hasLabel, '请在路线中指定一次首次贴码并回扫。');
+        Execution::require($hasLabel || $startsWithPsn, '请在路线中指定一次首次贴码并回扫。');
         $graph?->validate($steps);
         $steps = QualityDispositionRule::freeze($designSteps, $steps, $graph?->design['conditions']);
         $fqc = array_values($design['fqc'] ?? []);
@@ -88,7 +93,7 @@ class RouteCompiler
         return $frozen;
     }
 
-    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total, bool $graph): array
+    private function step(array $step, User $actor, int $lineId, int $index, Collection $versions, array &$seenActions, bool &$hasLabel, bool &$hasPack, int $total, bool $graph, bool $startsWithPsn): array
     {
         $station = $this->station($step, $actor, $lineId);
         $traveler = ['class' => $step['class'] ?? 'general', 'responsible' => $step['responsible']];
@@ -124,12 +129,18 @@ class RouteCompiler
             $signers = array_values($entry['dual_sign'] ?? []);
             Execution::require($signers === [] || count($signers) === 2, '双签需要两个责任岗位。');
             if ($kind === UnitLabelService::KIND) {
-                Execution::require(! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
+                Execution::require(! $startsWithPsn && ! $hasLabel && ! $feeders && ! $signers && empty($entry['test_report']), '首次贴码并回扫只可设置一次，请单独设置该动作。');
                 $hasLabel = true;
             } elseif ($kind === WorkOrderPreparation::KIND) {
-                Execution::require(($graph || ! $hasLabel) && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
+                Execution::require(! $startsWithPsn && ($graph || ! $hasLabel) && ! $feeders && ! $signers && empty($entry['test_report']), '工单级准备须排在首次贴码回扫前，按工单确认。');
             } else {
-                Execution::require($graph || $hasLabel, '首次贴码回扫须先于逐台追溯动作。');
+                Execution::require($startsWithPsn || $graph || $hasLabel, '首次贴码回扫须先于逐台追溯动作。');
+            }
+            if ($kind === InspectionDefinition::KIND && isset($parameters['mutual_craft'])) {
+                StationCrafts::definition($actor, $parameters['mutual_craft']);
+            }
+            if ($kind === UnitProductionService::BIND_FINAL_SN) {
+                Execution::require(! $hasPack, 'Bind the final serial number before packaging.');
             }
             $dependencies = array_values(array_unique($entry['depends_on'] ?? []));
             if ($graph) {
@@ -164,7 +175,7 @@ class RouteCompiler
                     $traveler['fields'][] = ['key' => $entry['id'], 'label' => $parameters['label']];
                     break;
                 case 'pack_to_stock':
-                    Execution::require(! $hasPack && ($graph || ($labelInEarlierStep && $index === $total - 1)), '包装入库须安排在贴标之后独立的最后一道工序。');
+                    Execution::require(! $hasPack && ($graph || (($labelInEarlierStep || $startsWithPsn) && $index === $total - 1)), '包装入库须安排在贴标之后独立的最后一道工序。');
                     $hasPack = true;
                     $traveler['pack_to_stock'] = true;
                     break;
@@ -185,7 +196,7 @@ class RouteCompiler
                 $traveler['signers'][] = ['key' => $entry['id'].'_'.($i + 1), ...$task, 'station' => $station];
             }
         }
-        Execution::require($graph || $hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
+        Execution::require($startsWithPsn || $graph || $hasLabel || $frozen['ipqc_every'] === 0, '逐台巡检须安排在首次贴码回扫后。');
         if ($traveler['pack_to_stock'] ?? false) {
             Execution::require(! $frozen['timed'] && ! $frozen['test'] && ! isset($used['material_bind']), '包装入库工序不能要求计时、设备测试或装料。');
         }
@@ -293,12 +304,14 @@ class RouteCompiler
 
     public static function hasQualityControls(array $plan): bool
     {
-        return ! empty($plan['fqc']) || collect(RouteGraph::applicable($plan)['steps'])->contains(self::hasStepControl(...));
+        return ! empty($plan['fqc']) || collect(RouteGraph::applicable($plan)['steps'])->contains(self::hasStepControl(...))
+            || collect($plan['steps'])->contains(fn ($step) => ProcessInspectionService::sheets($step['actions'] ?? []) !== []);
     }
 
     private static function hasStepControl(array $step): bool
     {
         return ! empty($step['test']) || ! empty($step['test_report']) || ! empty($step['checks'])
+            || in_array(InspectionDefinition::KIND, array_column($step['actions'] ?? [], 'kind'), true)
             || ! empty($step['ipqc_every']) || ! empty($step['critical'])
             || ! empty($step['traveler']['pack_to_stock']) || ! empty($step['traveler']['signers'])
             || collect($step['traveler']['stock_feeders'] ?? [])->contains(fn ($task) => ! empty($task['requires_quality']));
@@ -309,8 +322,20 @@ class RouteCompiler
         $steps = collect($frozen['steps']);
         if (isset($frozen['graph'])) {
             $frozen = self::graphQualityConditions($frozen);
+            $retained = array_flip(array_column($frozen['steps'] ?? [], 'id'));
+            $remaining = [];
+            foreach ($steps as $step) {
+                if (! isset($retained[$step['id']])) {
+                    foreach (ProcessInspectionService::sheets($step['actions']) as $action) {
+                        $remaining[$step['id']][$action['id']] = $action['parameters'];
+                    }
+                }
+            }
             if ($frozen === []) {
-                return [];
+                return $remaining === [] ? [] : ['inspection_sheets' => $remaining];
+            }
+            if ($remaining !== []) {
+                $frozen['inspection_sheets'] = $remaining;
             }
         } elseif (empty($frozen['fqc'])) {
             $last = $steps->last(self::hasStepControl(...));
@@ -331,7 +356,9 @@ class RouteCompiler
             unset($step['name'], $step['craft_name']);
             foreach ($step['actions'] as &$action) {
                 unset($action['action_version_id'], $action['version'], $action['name']);
-                $action['parameters'] = array_map(self::normalizeText(...), $action['parameters']);
+                if (! in_array($action['kind'], [InspectionDefinition::KIND, UnitProductionService::BIND_FINAL_SN], true)) {
+                    $action['parameters'] = array_map(self::normalizeText(...), $action['parameters']);
+                }
                 foreach (['parallel_preassembly', 'dual_sign'] as $type) {
                     foreach ($action[$type] as &$task) {
                         unset($task['label']);

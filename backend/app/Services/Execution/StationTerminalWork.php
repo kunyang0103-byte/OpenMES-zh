@@ -22,6 +22,7 @@ class StationTerminalWork
         private UnitProductionService $production,
         private ProductionTimeService $time,
         private UnitLabelService $labels,
+        private ProcessInspectionService $inspection,
     ) {}
 
     public function orders(Workstation $station, User $actor): Builder
@@ -139,15 +140,20 @@ class StationTerminalWork
     {
         $order = $unit->workOrder;
         if (! $order?->execution_release_id || (int) $order->line_id !== (int) $station->line_id || $order->tenant_id !== $actor->tenant_id
-            || Execution::orderBlocker($order) || in_array($unit->status, [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES], true)
+            || Execution::orderBlocker($order) || in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
             || MaterialLotStopService::holds($unit)) {
             return null;
         }
         $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
-        if (! $card || Execution::holds($card)->exists() || Execution::openRework($card)) {
+        if (! $card) {
             return null;
         }
+        $rework = Execution::openRework($card);
+        $reinspection = $rework?->inspection_hold_id && $rework->status === 'awaiting_retest';
         $plan = Execution::plan($card->release_id);
+        if (! $reinspection && ($unit->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || $rework)) {
+            return $this->heldInspection($unit, $card, $plan, $station, $actor, $preferred, $session);
+        }
         $needsLabel = UnitLabelService::required($plan);
         $label = $needsLabel ? $this->labels->record($card) : null;
         if ($needsLabel && ! $label?->confirmed_at) {
@@ -164,7 +170,7 @@ class StationTerminalWork
         }
 
         $steps = $this->assignments->eligibleSteps($unit, $card, $plan, $actor, $station->id, shiftSupport: true);
-        $final = $this->finalQuality($unit, $card, $plan, $station, $actor, $session);
+        $final = $reinspection ? null : $this->finalQuality($unit, $card, $plan, $station, $actor, $session);
         if ($final && (! $preferred || $preferred === $final['step'])) {
             return $final;
         }
@@ -195,7 +201,8 @@ class StationTerminalWork
                 $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
                 $kind = $job['next']['kind'] ?? null;
                 $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor);
-                if ($kind === 'sign' || ($quality && ($kind === 'ipqc' || ($job['next']['review_pending'] ?? false)))) {
+                if ($kind === 'sign' || ($kind === InspectionDefinition::KIND && ($job['next']['mutual_available'] ?? false))
+                    || ($quality && ($kind === 'ipqc' || ($job['next']['review_pending'] ?? false)))) {
                     $available[] = $job;
                 }
             }
@@ -207,6 +214,34 @@ class StationTerminalWork
         }
 
         return $available[0] ?? $waiting;
+    }
+
+    private function heldInspection(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?int $preferred, ?string $session): ?array
+    {
+        if (! Execution::can($actor, Execution::OPERATE)) {
+            return null;
+        }
+        foreach (Execution::readySteps($card, $plan) as $step) {
+            $number = $step['number'];
+            if (($preferred !== null && $preferred !== $number) || $this->assignments->actual($card, $step) !== $station->id
+                || ! $this->qualified($unit->workOrder, $step, $station, $actor)) {
+                continue;
+            }
+            $cycle = Execution::stepCycle($card, $number);
+            $hold = ProcessInspectionService::activeHold($card, $number, $cycle);
+            if ($hold) {
+                $state = self::stepState($station, $card, $step)->first();
+
+                return $this->job($unit->workOrder, $step, $unit, $card) + [
+                    'mode' => 'inspection_hold', 'hold_id' => $hold->id,
+                    'next' => ['kind' => 'inspection_hold', 'name' => 'Process inspection hold'],
+                    'presented' => $session !== null && $state?->presented_session === $session && $state->presented_by === $actor->id,
+                    'inspection' => $this->inspection->getSheetState($card, $number, $cycle),
+                ];
+            }
+        }
+
+        return null;
     }
 
     private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?string $session): ?array
@@ -242,6 +277,9 @@ class StationTerminalWork
         $job['finish_requested'] = $job['mine'] && $session !== null && $state?->finish_session === $session && $state->finish_requested_by === $actor->id;
         $job['presented'] = $job['mine'] || ($session !== null && $state?->presented_session === $session && $state->presented_by === $actor->id);
         $job['inputs'] = $state ? json_decode($state->inputs ?? '{}', true, 512, JSON_THROW_ON_ERROR) : [];
+        if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
+            $job['inspection'] = $this->inspection->getSheetState($card, $step['number'], $job['cycle']);
+        }
 
         if (! $job['active']) {
             return $job + ['mode' => 'start'];
@@ -274,6 +312,20 @@ class StationTerminalWork
         }
         if (($row['kind'] ?? null) === 'timed_operation') {
             return ['kind' => 'timed', 'name' => $row['name']];
+        }
+        if (($row['kind'] ?? null) === InspectionDefinition::KIND) {
+            $sheet = $row['parameters'];
+            $canMutual = $this->assignments->actual($card, $step) === $station->id
+                && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor)
+                && in_array('mutual', InspectionDefinition::roles($sheet), true)
+                && (Execution::can($actor, Execution::QUALITY) || (isset($sheet['mutual_craft']) && Execution::can($actor, Execution::OPERATE)))
+                && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft']], $station->id));
+
+            return ['kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'action_id' => $row['id'], 'mutual_available' => $canMutual];
+        }
+        if (($row['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN) {
+            return ['kind' => UnitProductionService::BIND_FINAL_SN, 'name' => $row['name'], 'action_id' => $row['id'],
+                'rescan' => $row['parameters']['rescan'], 'pending_final_sn' => $this->sequence->record($card, $step)['pending_final_sn'] ?? null];
         }
         if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($missing = array_values(array_filter($materials,
             fn (array $material) => $material['installed'] !== $material['required'] || $material['invalid'])))) {

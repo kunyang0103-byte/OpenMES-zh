@@ -13,6 +13,7 @@ use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\RouteRequirements;
@@ -156,6 +157,13 @@ class WorkOrderTravelerController extends Controller
                 $progress['actions'] = $sequence->progress($unit, $card, $current, $progress['materials'], $record);
                 $progress['manual_actions'] = $sequence->manualGroup($progress['actions']);
                 $progress['preassembly_installed'] = ! empty($record['stock_feeders']);
+                if (ProcessInspectionService::sheets(StationActionSequence::actions($current)) !== []) {
+                    $progress['inspection'] = app(ProcessInspectionService::class)->getSheetState($card, $current['number'],
+                        Execution::stepCycle($card, $current['number']));
+                }
+                if (isset($record['pending_final_sn'])) {
+                    $progress['pending_final_sn'] = $record['pending_final_sn'];
+                }
                 if (($claim = $assignments->record($card, $current)) && ! $claim->released_at && ! Execution::openRework($card)
                     && ((int) $claim->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE))) {
                     $stationReturn = ['blocker' => $assignments->returnBlocker($unit, $card, $current, $claim)];
@@ -164,7 +172,9 @@ class WorkOrderTravelerController extends Controller
             if ($graph && ($repair = $reworks->firstWhere('closed_at', null))) {
                 $progress['rework_materials'] = app(UnitProductionService::class)->materialProgress($unit, $plan, $repair->target_step);
                 if ($repair->status === 'awaiting_retest' && empty($unit->extra_data['hold'])
-                    && ! $holds->contains(fn ($hold) => ! $hold->cleared_at && $hold->kind !== 'test')) {
+                    && ! $holds->contains(fn ($hold) => ! $hold->cleared_at && $hold->kind !== 'test'
+                        && ! ($repair->inspection_hold_id && (int) $hold->card_id === (int) $card->id
+                            && $hold->kind === ProcessInspectionService::HOLD_KIND && $hold->step_no === $repair->test_step))) {
                     $retestOperations = array_column(array_filter(Execution::unitSteps($plan),
                         fn ($step) => Execution::allowsRetestStep($plan, $repair, $step['number'])), 'number');
                 }

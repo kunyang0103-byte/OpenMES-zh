@@ -14,6 +14,7 @@ use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Support\UnitSerialisation;
 use Illuminate\Http\Request;
@@ -348,6 +349,13 @@ class SerialTraceService
         $psn = $settings->normalize($psn);
 
         return DB::transaction(function () use ($serialNo, $psn, $operator, $context, $settings) {
+            $started = $psn === null ? null : SerialUnit::where('tenant_id', $operator->tenant_id)->where('psn', $psn)
+                ->whereExists(fn ($query) => $query->from('execution_cards')->whereColumn('serial_unit_id', 'serial_units.id'))->first();
+            if ($started) {
+                $plan = Execution::plan(Execution::card($started)->release_id);
+                Execution::require(UnitProductionService::finalBindingStep($plan) === null,
+                    'Bind the final serial number at the configured route operation.');
+            }
             $lockedLabel = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
                 ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('u.tenant_id', $operator->tenant_id)
                 ->whereIn('l.serial_no', array_filter([$serialNo, $psn]))->exists();
@@ -366,6 +374,8 @@ class SerialTraceService
                     && (! $unit || $unit->id===$managedUnit->id), '成品编号必须与本台已上线过程码一对一绑定。');
                 $card=\App\Services\Execution\Execution::card($managedUnit);
                 $plan=\App\Services\Execution\Execution::plan($card->release_id);
+                Execution::require(UnitProductionService::finalBindingStep($plan) === null,
+                    'Bind the final serial number at the configured route operation.');
                 \App\Services\Execution\Execution::require(! \App\Services\Execution\UnitLabelService::required($plan), '本台最终 SN 已在贴标工序锁定，请到工位回扫或办理原号补打。');
                 $last=collect($plan['steps'])->last();
                 $pending=\App\Services\Execution\Execution::pendingSteps($card,$plan);
