@@ -10,7 +10,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 
 - Controlled work-order release creates a warehouse material issue voucher from the locked BOM. Production can request materials, sign for the quantities received, and track shortages while warehouse staff record the ERP voucher number.
-- Bad-part cases track removed components through a quarantine bin scan, urgent replacement issue, reinstallation, and passing quality verification.
+- Bad-part cases track removed components through quarantine, urgent replacement issue, and passing quality verification. Production can install replacements from multiple received lots, and the warehouse can redeliver quantities written off after a short receipt.
 
 ### Fixed
 

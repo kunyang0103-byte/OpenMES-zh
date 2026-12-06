@@ -29,6 +29,7 @@ trait MaterialVoucherFixture
         config(['execution.erp_snapshot_url' => 'https://erp.example.test/snapshot']);
         $snapshot = SerialExecutionFixture::snapshot();
         $snapshot['locations'][] = ['warehouse_code' => 'CDU-RAW', 'code' => 'QUAR-01', 'name' => 'Pending disposition', 'is_quarantine' => true];
+        $snapshot['locations'][] = ['warehouse_code' => 'CDU-RAW', 'code' => str_repeat('Q', 128), 'name' => 'Long quarantine barcode', 'is_quarantine' => true];
         Http::fake(['erp.example.test/*' => Http::response($snapshot)]);
         $exit = Artisan::call('execution:sync-erp', ['--tenant' => (string) $tenant->id]);
         $this->assertSame(0, $exit, Artisan::output());
@@ -68,7 +69,7 @@ trait MaterialVoucherFixture
         return $this->actingAs($this->fixture['users'][$role], 'web');
     }
 
-    private function stockLot(string $code, ?Material $material = null, string $revision = 'A'): MaterialLot
+    private function stockLot(string $code, ?Material $material = null, string $revision = 'A', int $stockQuantity = 10): MaterialLot
     {
         $material ??= $this->fixture['material'];
         $warehouse = $this->fixture['line']->warehouse_id;
@@ -76,7 +77,7 @@ trait MaterialVoucherFixture
             'material_id' => $material->id,
             'lot_number' => $code,
             'warehouse_id' => $warehouse,
-            'quantity_received' => 10,
+            'quantity_received' => $stockQuantity,
             'quantity_available' => 0,
             'extra_data' => ['revision' => $revision],
         ]);
@@ -89,7 +90,7 @@ trait MaterialVoucherFixture
             'lines' => [[
                 'material_id' => $material->id,
                 'material_lot_id' => $lot->id,
-                'quantity' => 10,
+                'quantity' => $stockQuantity,
             ]],
         ], $actor), $actor);
 

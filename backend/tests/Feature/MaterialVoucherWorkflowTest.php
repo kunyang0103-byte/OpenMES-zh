@@ -8,7 +8,9 @@ use App\Models\StockDocument;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\SubstituteApprovals;
+use App\Services\Warehouse\StockDocumentService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -198,5 +200,58 @@ class MaterialVoucherWorkflowTest extends TestCase
         $this->assertSame('1.0000', $line->qty_received);
         $this->assertSame('received', $voucher->fresh()->status);
         $this->assertSame(8.0, (float) $lot->fresh()->quantity_available);
+    }
+
+    public function test_erp_stamp_uses_transfer_foreign_keys_and_preserves_independent_references(): void
+    {
+        $order = $this->releaseOrder(3);
+        $service = app(MaterialVoucherService::class);
+        $warehouse = $this->fixture['users']['receiving'];
+        $operator = $this->fixture['users']['operator'];
+        $lot = $this->stockLot('PROVENANCE-LOT');
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $line = $voucher->lines()->sole();
+        $other = $service->createProductionRequest($order, [['material_id' => $lot->material_id, 'quantity' => 1]], $operator);
+        $dispatch = ['lot' => $lot->lot_number, 'quantity' => 1];
+        $service->issueLine($voucher, $line, [...$dispatch, 'reference' => 'INDEPENDENT'], $warehouse);
+        $line = $service->issueLine($voucher, $line, [...$dispatch, 'reference' => 'OWNED'], $warehouse);
+        $otherLine = $service->issueLine($other, $other->lines()->sole(), $dispatch, $warehouse);
+        [$independent, $owned] = $line->linked_stock_document_ids;
+        $unrelated = $otherLine->linked_stock_document_ids[0];
+        StockDocument::findOrFail($independent)->update(['erp_reference' => 'SAME-NUMBER']);
+        $line->update(['linked_stock_document_ids' => [$unrelated, $independent], 'linked_transfer_ids' => []]);
+
+        $service->stampErpVoucher($voucher, ['erp_voucher_no' => 'SAME-NUMBER'], $warehouse);
+        $this->assertSame('SAME-NUMBER', StockDocument::findOrFail($owned)->erp_reference);
+        $service->stampErpVoucher($voucher, ['erp_voucher_no' => 'OWNED-CORRECTION'], $warehouse);
+        $this->assertSame('OWNED-CORRECTION', StockDocument::findOrFail($owned)->erp_reference);
+        $this->assertSame('SAME-NUMBER', StockDocument::findOrFail($independent)->erp_reference);
+        $this->assertNull(StockDocument::findOrFail($unrelated)->erp_reference);
+
+        DB::table('execution_transfers')->where('stock_document_id', $owned)->update(['voucher_line_id' => $otherLine->id]);
+        $service->stampErpVoucher($other, ['erp_voucher_no' => 'OTHER-VOUCHER'], $warehouse);
+        $this->assertSame('OWNED-CORRECTION', StockDocument::findOrFail($owned)->erp_reference);
+        DB::table('execution_transfers')->where('stock_document_id', $owned)->update(['voucher_line_id' => $line->id]);
+        app(StockDocumentService::class)->acknowledge(StockDocument::findOrFail($owned), 'OWNED-CORRECTION');
+        $service->stampErpVoucher($voucher, ['erp_voucher_no' => 'AFTER-INDEPENDENT-ACK'], $warehouse);
+        $this->assertSame('OWNED-CORRECTION', StockDocument::findOrFail($owned)->erp_reference);
+        $this->assertNull(StockDocument::findOrFail($owned)->voucher_erp_stamp);
+    }
+
+    public function test_line_numbers_are_unique_among_live_lines_only(): void
+    {
+        $voucher = Voucher::where('work_order_id', $this->releaseOrder(1)->id)->sole();
+        $line = $voucher->lines()->sole();
+        try {
+            DB::transaction(fn () => $line->replicate()->save());
+            $this->fail('The voucher accepted a duplicate active line number.');
+        } catch (UniqueConstraintViolationException) {
+            $this->assertCount(1, $voucher->lines()->get());
+        }
+        $line->delete();
+        $this->assertSoftDeleted($line);
+        $replacement = $line->replicate(['deleted_at', 'deleted_by_id']);
+        $replacement->save();
+        $this->assertSame($line->line_no, $voucher->lines()->sole()->line_no);
     }
 }

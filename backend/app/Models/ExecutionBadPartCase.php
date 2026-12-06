@@ -31,6 +31,7 @@ class ExecutionBadPartCase extends Model
     {
         return [
             'quantity' => 'decimal:4',
+            'replacement_binding_ids' => 'array',
             'quarantine_scanned_at' => 'datetime',
             'reported_at' => 'datetime',
             'reinstalled_at' => 'datetime',
@@ -56,6 +57,11 @@ class ExecutionBadPartCase extends Model
     public function replacementBinding(): BelongsTo
     {
         return $this->belongsTo(SerialUnitComponent::class, 'replacement_binding_id');
+    }
+
+    public function installedReplacementIds(): array
+    {
+        return $this->replacement_binding_ids ?? ($this->replacement_binding_id ? [$this->replacement_binding_id] : []);
     }
 
     public function quarantineLocation(): BelongsTo

@@ -13,8 +13,9 @@ return new class extends Migration
             $table->boolean('is_quarantine')->default(false);
         });
         Schema::table('stock_documents', function (Blueprint $table) {
-            $table->string('erp_reference', 128)->nullable()->change();
+            $table->jsonb('voucher_erp_stamp')->nullable();
         });
+        $this->setReferenceLengths(128);
 
         Schema::create('execution_bad_part_cases', function (Blueprint $table) {
             $table->id();
@@ -35,11 +36,12 @@ return new class extends Migration
             $table->text('defect_reason');
             $table->enum('status', ['registered', 'quarantined', 'reissue_requested', 'reissued', 'reinstalled', 'retested', 'closed', 'cancelled'])->default('registered');
             $table->foreignId('quarantine_location_id')->nullable()->constrained('receiving_locations')->restrictOnDelete();
-            $table->string('quarantine_bin_code', 64)->nullable();
+            $table->string('quarantine_bin_code', 128)->nullable();
             $table->foreignId('quarantine_scanned_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamp('quarantine_scanned_at')->nullable();
             $table->string('replacement_identifier', 128)->nullable();
             $table->foreignId('replacement_binding_id')->nullable()->constrained('serial_unit_components')->restrictOnDelete();
+            $table->jsonb('replacement_binding_ids')->nullable();
             $table->unsignedBigInteger('replacement_binding_after_id')->default(0);
             $table->foreignId('rework_id')->nullable()->constrained('execution_reworks')->restrictOnDelete();
             $table->timestamp('reinstalled_at')->nullable();
@@ -47,6 +49,8 @@ return new class extends Migration
             $table->unsignedBigInteger('reinspection_after_id')->default(0);
             $table->foreignId('retest_id')->nullable()->constrained('execution_tests')->restrictOnDelete();
             $table->foreignId('reinspection_id')->nullable()->constrained('execution_ipqc')->restrictOnDelete();
+            $table->foreignId('structured_reinspection_hold_id')->nullable()
+                ->constrained('execution_holds', indexName: 'bad_part_structured_reinspection_fk')->restrictOnDelete();
             $table->foreignId('reported_by')->constrained('users')->restrictOnDelete();
             $table->timestamp('reported_at');
             $table->foreignId('closed_by')->nullable()->constrained('users')->nullOnDelete();
@@ -84,6 +88,7 @@ return new class extends Migration
             $table->text('erp_notes')->nullable();
             $table->text('notes')->nullable();
             $table->text('cancelled_reason')->nullable();
+            $table->text('exception_reason')->nullable();
             $table->softDeletes();
             $table->foreignId('deleted_by_id')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
@@ -119,7 +124,6 @@ return new class extends Migration
             $table->softDeletes();
             $table->foreignId('deleted_by_id')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
-            $table->index(['voucher_id', 'line_no'], 'material_voucher_line_order_idx');
         });
 
         Schema::table('execution_transfers', function (Blueprint $table) {
@@ -131,6 +135,7 @@ return new class extends Migration
 
         DB::statement('CREATE UNIQUE INDEX material_voucher_number_live_unique ON execution_material_vouchers (tenant_id, voucher_no) WHERE deleted_at IS NULL');
         DB::statement('CREATE UNIQUE INDEX material_voucher_source_live_unique ON execution_material_vouchers (tenant_id, source_key) WHERE deleted_at IS NULL AND source_key IS NOT NULL');
+        DB::statement('CREATE UNIQUE INDEX material_voucher_line_live_unique ON execution_material_voucher_lines (voucher_id, line_no) WHERE deleted_at IS NULL');
         DB::statement('CREATE UNIQUE INDEX bad_part_number_live_unique ON execution_bad_part_cases (tenant_id, case_no) WHERE deleted_at IS NULL');
         DB::statement('CREATE UNIQUE INDEX material_voucher_number_standalone_live_unique ON execution_material_vouchers (voucher_no) WHERE deleted_at IS NULL AND tenant_id IS NULL');
         DB::statement('CREATE UNIQUE INDEX material_voucher_source_standalone_live_unique ON execution_material_vouchers (source_key) WHERE deleted_at IS NULL AND tenant_id IS NULL AND source_key IS NOT NULL');
@@ -155,7 +160,17 @@ return new class extends Migration
             $table->dropColumn('is_quarantine');
         });
         Schema::table('stock_documents', function (Blueprint $table) {
-            $table->string('erp_reference', 100)->nullable()->change();
+            $table->dropColumn('voucher_erp_stamp');
         });
+        $this->setReferenceLengths(100);
+    }
+
+    private function setReferenceLengths(int $length): void
+    {
+        // SQLite ignores varchar lengths and its table rebuild drops predicates from partial indexes.
+        if (DB::getDriverName() !== 'sqlite') {
+            Schema::table('receiving_locations', fn (Blueprint $table) => $table->string('code', $length)->change());
+            Schema::table('stock_documents', fn (Blueprint $table) => $table->string('erp_reference', $length)->nullable()->change());
+        }
     }
 };

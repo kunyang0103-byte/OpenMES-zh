@@ -15,13 +15,28 @@ use Illuminate\Support\Facades\DB;
 
 class UnitQualityService
 {
-    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId): void
+    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId, ?int $structuredHoldId = null): void
     {
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         $rework = $case->rework_id ? DB::table('execution_reworks')->where('card_id', $card->id)->where('id', $case->rework_id)->firstOrFail() : null;
-        Execution::require($card->id === $case->card_id && (! $rework || ($rework->status === 'closed' && $testId !== null)),
-            'Close the linked rework with a passing retest before closing this case.');
+        Execution::require($card->id === $case->card_id && (! $rework || ($rework->status === 'closed' && $rework->closed_at
+            && Carbon::parse($rework->closed_at)->gte($case->reinstalled_at))),
+            'Close the linked rework after reinstallation before closing this case.');
+
+        if ($structuredHoldId !== null) {
+            // Structured inspection release signs off the entire sheet, including its photos and signatures.
+            $hold = DB::table('execution_holds')->where([
+                'id' => $structuredHoldId, 'card_id' => $card->id, 'kind' => 'process_inspection',
+            ])->whereNotNull('cleared_at')->firstOrFail();
+            Execution::require(($rework->inspection_hold_id ?? null) === $hold->id && $rework->test_step === $hold->step_no
+                && ! Execution::unitStep($plan, $hold->step_no)['test']
+                && $hold->inspection_cycle !== null && Execution::stepCycle($card, $hold->step_no) > $hold->inspection_cycle
+                && Carbon::parse($hold->cleared_at)->gte($case->reinstalled_at),
+                'Select the signed structured re-inspection release for this replacement and rework cycle.');
+
+            return;
+        }
 
         if ($testId !== null) {
             $tests = DB::table('execution_tests')->where('card_id', $card->id);
@@ -38,8 +53,11 @@ class UnitQualityService
             return;
         }
 
-        $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $case->step_no)
-            ->where('cycle', Execution::stepCycle($card, $case->step_no));
+        $number = $rework?->test_step ?? $case->step_no;
+        Execution::require(! $rework || (empty($rework->inspection_hold_id) && ! Execution::unitStep($plan, $number)['test']),
+            'Select the device retest or signed structured inspection release required by this rework.');
+        $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $number)
+            ->where('cycle', Execution::stepCycle($card, $number));
         $inspection = $inspections->latest('id')->first();
         Execution::require($inspection && $inspection->id === $inspectionId && $inspection->id > $case->reinspection_after_id
             && $inspection->passed && Carbon::parse($inspection->created_at)->gte($case->reinstalled_at),

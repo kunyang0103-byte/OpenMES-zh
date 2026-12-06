@@ -82,7 +82,7 @@ class ImportPurchaseReceivingSnapshot extends Command
             'locations' => ['sometimes', 'array'],
             'locations.*' => ['array:warehouse_code,code,name,is_quarantine'],
             'locations.*.warehouse_code' => ['required', 'string', 'max:100'],
-            'locations.*.code' => ['required', 'string', 'max:100', 'distinct:strict'],
+            'locations.*.code' => ['required', 'string', 'max:128', 'distinct:strict'],
             'locations.*.name' => ['required', 'string', 'max:160'],
             'locations.*.is_quarantine' => ['sometimes', 'boolean'],
         ])->validate();
