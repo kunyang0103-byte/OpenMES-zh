@@ -1,0 +1,157 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Execution;
+
+use App\Http\Controllers\Web\PreassemblyController;
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
+use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Models\ReceivingLocation;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\PreassemblyInventory as Inventory;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class PreassemblyApiController
+{
+    public function __construct(private Inventory $inventory) {}
+
+    private function guard(User $actor): void
+    {
+        abort_unless(Inventory::canPlan($actor) || Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
+    }
+
+    public function index(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        $this->guard($actor);
+        $data = $request->validated();
+        if (isset($data['batch'])) {
+            return $this->show($request, $data['batch']);
+        }
+        $query = $this->inventory->batches($actor)
+            ->when($data['work_order'] ?? null, fn ($q, $id) => $q->where('work_order_id', $id))
+            ->when($data['revision_id'] ?? null, fn ($q, $id) => $q->where('product_revision_id', $id))
+            ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->when($data['q'] ?? null, fn ($q, $code) => $q->whereLike('code', "%$code%"));
+
+        return ExecutionJson::page($query->latest('id')->paginate($request->perPage())->through($this->batchData(...)));
+    }
+
+    public function show(Request $request, int $batch)
+    {
+        $actor = $request->user();
+        $this->guard($actor);
+        $row = $this->inventory->batches($actor)->where('id', $batch)->firstOrFail();
+        $parts = DB::table(Inventory::PARTS.' as p')->join('execution_cards as c', 'c.id', '=', 'p.source_card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->leftJoin(Inventory::BINDINGS.' as b', 'b.preassembly_part_id', '=', 'p.id')
+            ->where('u.tenant_id', $actor->tenant_id)->where('p.preassembly_batch_id', $batch)->orderBy('p.id')
+            ->get(['p.id', 'p.code', 'p.recorded_at', 'b.bound_at', 'b.detached_at', 'u.id as unit_id', 'u.psn', 'u.serial_no'])
+            ->map($this->partData(...));
+
+        return ExecutionJson::success([...$this->batchData($row), 'parts' => $parts, 'reservations' => $this->reservations($batch, $actor)]);
+    }
+
+    public function catalog(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        abort_unless(Inventory::canPlan($actor), 403);
+        $id = $request->validated('target_order');
+        $order = $id ? Execution::order($id, $actor, lock: false) : null;
+        $demands = [];
+        if ($order?->execution_release_id) {
+            foreach (Execution::plan($order->execution_release_id)['steps'] as $step) {
+                foreach ($step['traveler']['stock_feeders'] ?? [] as $feeder) {
+                    $demands[] = [...$feeder, 'target_order' => $order->id, 'release' => $order->execution_release_id, 'step' => $step['number']];
+                }
+            }
+        }
+
+        return ExecutionJson::success(['options' => $this->inventory->catalog($actor), 'demands' => $demands,
+            'locations' => ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+                ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+                ->orderBy('code')->get(['id', 'code', 'name'])]);
+    }
+
+    public function create(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $row = $this->inventory->create($data, $actor);
+
+        return ExecutionJson::success($this->batchData($row), 201);
+    }
+
+    public function updateBatch(ExecutionRequest $request, int $batch)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        if ($request->command() === 'batch-receive') {
+            $this->inventory->receive($batch, $data['serial'], $actor);
+            $unit = Execution::lookup($data['serial'], $actor);
+            $card = Execution::card($unit);
+            $part = DB::table(Inventory::PARTS)->where('preassembly_batch_id', $batch)->where('source_card_id', $card->id)->firstOrFail();
+            $row = $this->inventory->batches($actor)->where('id', $batch)->firstOrFail();
+
+            return ExecutionJson::success(['batch' => $this->batchData($row), 'part' => $this->partData($part)]);
+        }
+        $this->inventory->inspect($batch, (bool) $data['passed'], $data['note'], $actor);
+
+        return ExecutionJson::success($this->batchData($this->inventory->batches($actor)->where('id', $batch)->firstOrFail()));
+    }
+
+    public function allocate(ExecutionRequest $request)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+        $this->inventory->allocate($data['batch'], $data, $actor);
+
+        return ExecutionJson::success([
+            'batch' => $this->batchData($this->inventory->batches($actor)->where('id', $data['batch'])->firstOrFail()),
+            'reservations' => $this->reservations($data['batch'], $actor),
+        ]);
+    }
+
+    public function detach(ExecutionRequest $request, int $binding)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+
+        return DB::transaction(function () use ($binding, $data, $actor) {
+            $unit = Execution::unit($data['serial'], $actor);
+            $this->inventory->detach($unit, $binding, $data['code'], $data['station'], $data['reason'], $actor);
+            $part = $this->inventory->unitBindings(Execution::card($unit)->id)->firstWhere('id', $binding);
+
+            return ExecutionJson::success(['binding_id' => $binding, 'detached_at' => $part->detached_at, 'part' => $this->partData($part)]);
+        }, 3);
+    }
+
+    public function label(Request $request, string $code)
+    {
+        return app(PreassemblyController::class)->label($request, $code);
+    }
+
+    private function batchData(object $row): array
+    {
+        $revision = DB::table('product_revisions as r')->join('product_types as p', 'p.id', '=', 'r.product_type_id')
+            ->where('r.id', $row->product_revision_id)->first(['p.code as item', 'r.revision_code as revision']);
+
+        return [...(array) $row, ...((array) $revision), 'revision_id' => $row->product_revision_id, 'location' => $row->location_id,
+            'quantity' => $row->planned_qty, 'received' => $this->inventory->physical($row->id), 'available' => $this->inventory->available($row)];
+    }
+
+    private function partData(object $row): array
+    {
+        return [...(array) $row, 'label_url' => route('mes-execution.preassembly-label', ['code' => $row->code], false)];
+    }
+
+    private function reservations(int $batch, User $actor)
+    {
+        return $this->inventory->reservations($batch)
+            ->whereIn('release_id', DB::table('execution_releases')->whereIn('work_order_id',
+                WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id'))->select('id'))
+            ->orderBy('id')->get();
+    }
+}

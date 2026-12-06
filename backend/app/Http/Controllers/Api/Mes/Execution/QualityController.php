@@ -1,0 +1,472 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Execution;
+
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
+use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Models\Inspection;
+use App\Models\InspectionPlan;
+use App\Models\InspectionResult;
+use App\Models\Material;
+use App\Models\MaterialLot;
+use App\Models\MaterialType;
+use App\Models\PurchaseReceipt;
+use App\Models\SerialUnit;
+use App\Models\SerialUnitComponent;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\QualityDispositionService;
+use App\Services\Execution\ReceivingResolutionService;
+use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\UnitQualitySignature;
+use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Quality\ComponentRecoveryService;
+use App\Services\Quality\DispositionService;
+use App\Services\Quality\InboundInspectionService;
+use App\Services\Quality\InspectionPlanVersionService;
+use App\Services\Quality\MaterialLotStopService;
+use App\Services\Quality\ReceivingSamplingService;
+use App\Services\Traceability\LotWhereUsedService;
+use App\Services\Traceability\SerialTraceService;
+use App\Support\UnitSerialisation;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
+
+class QualityController
+{
+    private const IQC_RELATIONS = ['results', 'material:id,code,name', 'plan', 'inspector:id,name'];
+
+    public function __construct(
+        private UnitQualityService $quality,
+        private InboundInspectionService $iqcService,
+        private ReceivingSamplingService $sampling,
+    ) {}
+
+    private function orders(User $actor)
+    {
+        return WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
+    }
+
+    private function cards(User $actor)
+    {
+        return DB::table('execution_cards')->whereIn('execution_cards.work_order_id', $this->orders($actor)->select('id'));
+    }
+
+    private function holdRows(User $actor)
+    {
+        return DB::table('execution_holds')->whereIn('batch_id', DB::table('batches')
+            ->whereIn('work_order_id', $this->orders($actor)->select('id'))->select('id'));
+    }
+
+    private function pendingFqc(User $actor)
+    {
+        $query = $this->cards($actor)->whereNull('fqc_at')->whereIn('serial_unit_id',
+            SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
+                ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
+                ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id'))
+            ->whereNotExists(fn ($q) => $q->from('execution_reworks as r')->whereColumn('r.card_id', 'execution_cards.id')->whereNull('r.closed_at'))
+            ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'execution_cards.batch_id')
+                ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'execution_cards.id'))->whereNull('h.cleared_at'))
+            ->whereExists(fn ($q) => $q->from('execution_passes as p')->whereColumn('p.card_id', 'execution_cards.id')
+                ->whereNull('p.invalidated_at')->whereNotNull('p.finished_at'));
+        $plans = [];
+        $ready = (clone $query)->lazyById()->filter(function ($card) use (&$plans) {
+            $plan = $plans[$card->release_id] ??= Execution::plan($card->release_id);
+            $pending = array_column(Execution::pendingSteps($card, $plan), 'number');
+            $pack = RouteRequirements::packStep($plan);
+
+            return ($card->completed_at && $pending === [])
+                || ($pack !== null && $pending === [$pack['number']]);
+        })->pluck('id')->all();
+
+        return $query->whereIn('execution_cards.id', $ready);
+    }
+
+    public function summary(Request $request)
+    {
+        $actor = $request->user();
+        abort_unless(Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL), 403);
+        $routes = DB::table('execution_route_versions as v')->join('product_revisions as r', 'r.id', '=', 'v.product_revision_id')
+            ->join('product_types as p', 'p.id', '=', 'r.product_type_id')->where('p.tenant_id', $actor->tenant_id)
+            ->where('v.version', 0)->whereNull('v.quality_fingerprint');
+        $cards = $this->cards($actor)->select('id');
+
+        return ExecutionJson::success([
+            'pending_iqc' => Inspection::where('tenant_id', $actor->tenant_id)->where('status', Inspection::STATUS_PENDING)->count(),
+            'route_approvals' => $routes->count(),
+            'open_holds' => $this->holdRows($actor)->whereNull('cleared_at')->count(),
+            'active_bad_parts' => BadPartController::visible($actor)->whereNotIn('status', ['closed', 'cancelled'])->count(),
+            'pending_fqc' => $this->pendingFqc($actor)->count(),
+            'rework_queue' => DB::table('execution_reworks')->whereIn('card_id', $cards)->whereNull('closed_at')->count(),
+        ]);
+    }
+
+    public function iqc(ExecutionRequest $request)
+    {
+        Gate::authorize('viewAny', Inspection::class);
+        $data = $request->validated();
+        $page = Inspection::where('tenant_id', $request->user()->tenant_id)->with('material:id,code,name', 'inspector:id,name')
+            ->when($data['material_id'] ?? null, fn ($q, $id) => $q->where('material_id', $id))
+            ->when($data['lot_number'] ?? null, fn ($q, $lot) => $q->where('lot_number', $lot))
+            ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->when($data['date_from'] ?? null, fn ($q, $date) => $q->whereDate('started_at', '>=', $date))
+            ->when($data['date_to'] ?? null, fn ($q, $date) => $q->whereDate('started_at', '<=', $date))
+            ->when($data['q'] ?? null, fn ($q, $text) => $q->whereLike('lot_number', "%$text%"))
+            ->latest('started_at')->latest('id')->paginate($request->perPage());
+
+        return ExecutionJson::page($page);
+    }
+
+    public function inspection(Request $request, int $inspection)
+    {
+        $row = $this->inspectionRow($request, $inspection);
+        Gate::authorize('view', $row);
+
+        return ExecutionJson::success($this->inspectionData($row));
+    }
+
+    public function inspect(ExecutionRequest $request, int $inspection, ?int $result = null)
+    {
+        $row = $this->inspectionRow($request, $inspection);
+        $actor = $request->user();
+        $data = $request->validated();
+        switch ($request->command()) {
+            case 'iqc-result':
+                Gate::authorize('recordResult', $row);
+                $criterion = $row->results()->findOrFail($result);
+                $key = $criterion->criterion_type === InspectionResult::TYPE_MEASUREMENT ? 'value_numeric' : 'value_boolean';
+                if (! isset($data[$key])) {
+                    throw ValidationException::withMessages([$key => 'Enter the value required by this inspection criterion.']);
+                }
+
+                return ExecutionJson::success($this->iqcService->recordResult($criterion, $data));
+            case 'iqc-complete':
+                Gate::authorize('complete', $row);
+                $row = $this->iqcService->complete($row, $data['notes'] ?? null, $actor);
+                break;
+            case 'iqc-disposition':
+                Gate::authorize('disposition', $row);
+                $row = app(DispositionService::class)->apply($row, $data['disposition'], $data['notes'] ?? null, $actor);
+                break;
+            case 'iqc-sampling':
+                Gate::authorize('recordResult', $row);
+                $this->sampling->record($row, $data, $request->file('photo'), $actor);
+
+                return ExecutionJson::success($this->sampleData($row->id), 201);
+        }
+
+        return ExecutionJson::success($this->inspectionData($row));
+    }
+
+    private function inspectionRow(Request $request, int $id): Inspection
+    {
+        return Inspection::where('tenant_id', $request->user()->tenant_id)->findOrFail($id);
+    }
+
+    private function inspectionData(Inspection $row): array
+    {
+        return [...$row->load(self::IQC_RELATIONS)->toArray(), 'sample' => $this->sampleData($row->id)];
+    }
+
+    private function sampleData(int $id): ?array
+    {
+        $sample = $this->sampling->sample($id);
+        if (! $sample) {
+            return null;
+        }
+        $photo = $sample->evidence_path ? ['sha256' => $sample->evidence_sha256,
+            'url' => route('mes-execution.iqc-photo', ['inspection' => $id], false)] : null;
+        unset($sample->evidence_path);
+
+        return [...(array) $sample, 'photo' => $photo];
+    }
+
+    public function samplingPhoto(Request $request, int $inspection)
+    {
+        Gate::authorize('view', $this->inspectionRow($request, $inspection));
+        $sample = $this->sampling->sample($inspection);
+        abort_unless($sample?->evidence_path && Storage::disk('local')->exists($sample->evidence_path), 404);
+        $bytes = Storage::disk('local')->get($sample->evidence_path);
+        abort_unless(is_string($bytes) && hash_equals($sample->evidence_sha256, hash('sha256', $bytes)), 409);
+        $type = (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
+        abort_unless(in_array($type, ['image/jpeg', 'image/png', 'image/webp'], true), 409);
+
+        return response($bytes, 200, ['Content-Type' => $type, 'X-Content-Type-Options' => 'nosniff']);
+    }
+
+    public function plans(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $query = InspectionPlan::where('tenant_id', $actor->tenant_id)
+            ->when($request->validated('material_id'), fn ($q, $id) => $q->where('material_id', $id))
+            ->when($request->validated('q'), fn ($q, $text) => $q->whereLike('name', "%$text%"));
+        match ($request->validated('status')) {
+            'draft' => $query->whereNull('published_at'), 'published' => $query->whereNotNull('published_at')->where('is_active', true),
+            'superseded' => $query->whereNotNull('published_at')->where('is_active', false), default => null,
+        };
+
+        return ExecutionJson::page($query->latest('id')->paginate($request->perPage()));
+    }
+
+    public function plan(ExecutionRequest $request, ?int $plan = null)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $data = $request->validated();
+        unset($data['operation'], $data['focus']);
+        if (isset($data['material_id'])) {
+            Material::where('tenant_id', $actor->tenant_id)->active()->findOrFail($data['material_id']);
+        }
+        if (isset($data['material_type_id'])) {
+            MaterialType::where('tenant_id', $actor->tenant_id)->findOrFail($data['material_type_id']);
+        }
+        if ($plan === null) {
+            return ExecutionJson::success(InspectionPlan::create([...$data, 'tenant_id' => $actor->tenant_id,
+                'version' => 1, 'is_active' => false]), 201);
+        }
+        $row = DB::transaction(function () use ($actor, $data, $plan, $request) {
+            $query = InspectionPlan::where('tenant_id', $actor->tenant_id);
+            $row = (clone $query)->findOrFail($plan);
+            (clone $query)->lockForUpdate()->findOrFail($row->rootId());
+            $row = $query->lockForUpdate()->findOrFail($plan);
+            $versions = app(InspectionPlanVersionService::class);
+            if ($request->command() === 'plan-publish') {
+                if (! collect(InspectionPlan::normalizeCriteria($row->criteria))->contains(fn ($criterion) => $criterion['required'] ?? true)) {
+                    throw ValidationException::withMessages(['criteria' => 'A published plan must have a required criterion.']);
+                }
+
+                return $versions->publish($row);
+            }
+            foreach (['material_id', 'material_type_id'] as $field) {
+                abort_if(array_key_exists($field, $data) && (int) $data[$field] !== (int) $row->$field, 409,
+                    'Keep the material scope associated with this plan.');
+                $data[$field] = $row->$field;
+            }
+            if ($row->isPublished()) {
+                return $versions->createNewVersion($row, $data);
+            }
+            $row->update($data);
+
+            return $row;
+        }, 3);
+
+        return ExecutionJson::success($row);
+    }
+
+    public function receiving(ExecutionRequest $request, ReceivingResolutionService $service)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+
+        return DB::transaction(function () use ($actor, $data, $request, $service) {
+            $receipt = PurchaseReceipt::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($data['receipt_id']);
+            match ($request->command()) {
+                'resolution' => $service->propose($receipt, isset($data['quantity']) ? (float) $data['quantity'] : null, (bool) $data['deviation'],
+                    $data['reason'], $actor, $data['batches'] ?? null),
+                'approve-resolution' => $service->approve($receipt, $data['side'], $actor),
+                'allow-return' => $service->allowReturn($receipt, $actor),
+                'supplier-return' => $service->returnToSupplier($receipt, $data['reference'], (float) $data['quantity'], $data['reason'],
+                    $actor, $data['supplier_batch'] ?? null),
+            };
+
+            return ExecutionJson::success(['receipt_id' => $receipt->id, 'resolution' => $receipt->resolution()]);
+        }, 3);
+    }
+
+    public function holds(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $data = $request->validated();
+        $query = $this->holdRows($actor)
+            ->when($data['batch_id'] ?? null, fn ($q, $id) => $q->where('batch_id', $id))
+            ->when($data['unit_id'] ?? null, function ($q, $id) use ($actor) {
+                $card = Execution::card(OrderTravelerController::unit($actor, $id));
+
+                return $q->where('batch_id', $card->batch_id)->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id));
+            });
+        if (isset($data['active'])) {
+            $data['active'] ? $query->whereNull('cleared_at') : $query->whereNotNull('cleared_at');
+        }
+
+        return ExecutionJson::page($query->latest('id')->paginate($request->perPage()));
+    }
+
+    public function lotStop(ExecutionRequest $request, MaterialLotStopService $service)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $lot = MaterialLot::where('tenant_id', $actor->tenant_id)->findOrFail($request->validated('lot_id'));
+        $id = $service->stop($lot, $request->validated('reason'), $actor);
+
+        return ExecutionJson::success(DB::table('execution_lot_stops')->where('id', $id)->firstOrFail(), 201);
+    }
+
+    public function holdImpact(ExecutionRequest $request, LotWhereUsedService $trace)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $lot = MaterialLot::where('tenant_id', $actor->tenant_id)->findOrFail($request->validated('lot_id'));
+        $impact = $trace->whereUsed($lot, exactBindings: true);
+        $ids = collect([...$impact['direct_units'], ...$impact['parent_units']])->pluck('id');
+        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->orders($actor)->select('id'))
+            ->whereIn('id', $ids)->orderBy('id')->get()->map(OrderTravelerController::unitData(...));
+
+        return ExecutionJson::success(['lot' => $lot, 'affected_units' => $units, 'active_stop' => MaterialLotStopService::open($lot->id)->first(),
+            'history' => DB::table('execution_lot_stops')->where('material_lot_id', $lot->id)->latest('id')->get()]);
+    }
+
+    public function signature(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $action = str($request->command())->before('-prepare')->toString();
+        $prepare = str_ends_with($request->command(), '-prepare');
+        Execution::authorize($actor, $action === 'fqc' ? Execution::FINAL : Execution::QUALITY);
+        if (isset($data['station_id'])) {
+            OrderTravelerController::workstation($actor, $data['station_id']);
+        }
+
+        return DB::transaction(function () use ($actor, $action, $prepare, $request, $data) {
+            if (isset($data['stop_id'])) {
+                return $this->releaseLot($request, $data, $prepare);
+            }
+            $unit = OrderTravelerController::resolveUnit($actor, $data);
+            $challenge = $action === 'authorize-retest'
+                ? app(QualityDispositionService::class)->finishSignature($request, $unit, [...$data, 'number' => $data['step']], $actor, $prepare)
+                : $this->quality->finishSignature($request, $action, $unit, $data, $actor, $prepare);
+            if ($prepare) {
+                return ExecutionJson::success($challenge);
+            }
+            $card = Execution::card($unit);
+            if ($action === 'fqc') {
+                $signature = DB::table('execution_signatures')->where(['action' => 'fqc', 'card_id' => $card->id, 'user_id' => $actor->id])
+                    ->latest('verified_at')->first(['id', 'method', 'verified_at']);
+                abort_unless($signature && $card->fqc_at, 409);
+
+                return ExecutionJson::success(['unit' => OrderTravelerController::unitData($unit->refresh()),
+                    'signature' => $signature, 'receipt' => ['verified' => true, 'id' => $signature->id, 'verified_at' => $signature->verified_at]]);
+            }
+
+            return ExecutionJson::success(['unit' => OrderTravelerController::unitData($unit->refresh()),
+                'hold' => isset($data['hold_id']) ? $this->holdRows($actor)->find($data['hold_id']) : null, 'rework' => Execution::openRework($card)]);
+        }, 3);
+    }
+
+    private function releaseLot(ExecutionRequest $request, array $data, bool $prepare)
+    {
+        $actor = $request->user();
+        $query = DB::table('execution_lot_stops')->whereIn('material_lot_id',
+            MaterialLot::where('tenant_id', $actor->tenant_id)->select('id'));
+        $stop = (clone $query)->find($data['stop_id']);
+        abort_unless($stop, 404);
+        $lot = MaterialLot::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($stop->material_lot_id);
+        $stop = $query->lockForUpdate()->find($stop->id);
+        $signatures = app(UnitQualitySignature::class);
+        $subject = ['action' => 'lot-release', 'subject_type' => 'material_lot_stop', 'subject_id' => $stop->id];
+        $payload = ['reason' => $data['reason']];
+        if ($prepare) {
+            abort_if($stop->released_at, 409);
+
+            return ExecutionJson::success($signatures->prepare($request, $actor, $subject, $payload));
+        }
+        if ($signatures->record($request, $actor, $subject, $payload, allowNew: ! $stop->released_at) !== null) {
+            app(MaterialLotStopService::class)->release($lot, $stop, $data['reason'], $actor);
+        }
+
+        return ExecutionJson::success($query->find($stop->id));
+    }
+
+    public function rework(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $command = $request->command();
+
+        return DB::transaction(function () use ($actor, $data, $command) {
+            $unit = OrderTravelerController::resolveUnit($actor, $data);
+            if ($command === 'rework') {
+                $this->quality->openRework($unit, $data['step'], $data['test_step'], $data['reason'], $actor);
+            } else {
+                $this->quality->repair($unit, $command, $data['reason'] ?? '', $actor, $data['station_id'] ?? null, $data['scanned_unit'] ?? null);
+            }
+
+            return ExecutionJson::success(Execution::openRework(Execution::card($unit)), $command === 'rework' ? 201 : 200);
+        });
+    }
+
+    public function scrap(ExecutionRequest $request, WorkOrderPlanService $planning)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+
+        return DB::transaction(function () use ($request, $planning, $data, $actor) {
+            $order = Execution::order($data['order_id'], $actor);
+            $unit = OrderTravelerController::resolveUnit($actor, $data);
+            abort_unless($unit->work_order_id === $order->id, 404);
+            if ($request->command() === 'scrap') {
+                $planning->recordScrap($order, $unit, $data, $actor);
+            } else {
+                $planning->requestReplacement($order, $unit, $actor);
+            }
+
+            return ExecutionJson::success(['unit' => OrderTravelerController::unitData($unit->refresh()), 'order_id' => $order->id], 201);
+        }, 3);
+    }
+
+    public function salvage(ExecutionRequest $request, ?int $binding = null)
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $binding ??= $data['binding_id'];
+        $command = $request->command();
+        $removing = $command === 'salvage' && isset($data['part']);
+        Execution::authorize($actor, $removing ? Execution::OPERATE : Execution::QUALITY);
+
+        return DB::transaction(function () use ($actor, $data, $binding, $command, $removing, $request) {
+            $row = SerialUnitComponent::where('tenant_id', $actor->tenant_id)->findOrFail($binding);
+            $unit = OrderTravelerController::unit($actor, $row->serial_unit_id, lock: true);
+            $row = SerialUnitComponent::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($binding)->setRelation('unit', $unit);
+            $recovery = app(ComponentRecoveryService::class);
+            if ($removing) {
+                abort_unless($unit->status === SerialUnit::STATUS_SCRAPPED && app(UnitSerialisation::class)->normalize($data['part'])
+                    === app(UnitSerialisation::class)->normalize($row->identifier), 409);
+                app(SerialTraceService::class)->unbindComponent($row, $actor, $data['reason'], approvedScrapRemoval: true);
+            } elseif ($command === 'salvage') {
+                $recovery->approve($row, $data['reason'], $actor);
+            } else {
+                $passes = str_starts_with($command, 'salvage-release');
+                $signatures = app(UnitQualitySignature::class);
+                $subject = ['action' => 'recovery-decide', 'subject_type' => 'removed_component', 'subject_id' => $row->id, 'serial_unit_id' => $unit->id];
+                $payload = ['passed' => $passes, 'reason' => $data['reason'], 'location' => $data['location'] ?? null];
+                if (str_ends_with($command, '-prepare')) {
+                    return ExecutionJson::success($signatures->prepare($request, $actor, $subject, $payload));
+                }
+                if ($signatures->record($request, $actor, $subject, $payload) !== null) {
+                    $recovery->decide($row, $passes, $payload['location'], $payload['reason'], $actor);
+                }
+            }
+
+            return ExecutionJson::success(DB::table('execution_component_recoveries')->where('binding_id', $row->id)->first());
+        }, 3);
+    }
+
+    public function fqcQueue(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::FINAL);
+        $page = $this->pendingFqc($actor)->join('serial_units as u', 'u.id', '=', 'execution_cards.serial_unit_id')
+            ->when($request->validated('q'), fn ($q, $value) => $q->whereLike('u.serial_no', "%$value%"))
+            ->orderBy('execution_cards.id')->paginate($request->perPage(), [
+                'execution_cards.id as card_id', 'u.id as unit_id', 'u.serial_no as sn', 'u.psn', 'u.work_order_id', 'execution_cards.release_id',
+            ]);
+
+        return ExecutionJson::page($page);
+    }
+}

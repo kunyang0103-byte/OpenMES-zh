@@ -1,0 +1,100 @@
+<?php
+
+namespace App\Http\Requests\Api\Mes\Execution;
+
+use Closure;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class ExecutionReceipt
+{
+    public function handle(Request $request, Closure $next): mixed
+    {
+        if ($request->isMethodSafe()) {
+            return $next($request);
+        }
+        $key = $request->header('Idempotency-Key') ?? $request->input('operation');
+        if ($key === null) {
+            return $this->commitSuccess(fn () => $next($request));
+        }
+        if (! is_string($key) || ! Str::isUuid($key)) {
+            return ExecutionJson::error('VALIDATION_FAILED', 'Enter a valid command UUID.', 422, [
+                'errors' => ['operation' => ['Enter a valid command UUID.']],
+            ]);
+        }
+
+        $actor = $request->user();
+        $scope = implode(':', [$request->method(), $request->path(), $request->attributes->get('stationTerminal')?->session_id, strtolower($key)]);
+        $uuid = substr(hash('sha256', $scope), 0, 32);
+        $identity = [
+            'tenant_key' => $actor->tenant_id ?? 0, 'actor_id' => $actor->id,
+            'operation_id' => vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split($uuid, 4)),
+        ];
+        $digest = hash_hmac('sha256', json_encode($this->canonicalize($request->all()), JSON_THROW_ON_ERROR), (string) config('app.key'));
+
+        return $this->commitSuccess(function () use ($identity, $digest, $request, $next) {
+            DB::table('station_operations')->insertOrIgnore([...$identity, 'fingerprint' => $digest]);
+            $receipt = DB::table('station_operations')->where($identity)->lockForUpdate()->firstOrFail();
+            if (! hash_equals($receipt->fingerprint, $digest)) {
+                return ExecutionJson::error('IDEMPOTENCY_MISMATCH', 'This command UUID was used for different input.', 409);
+            }
+            if ($receipt->recorded_at) {
+                $saved = json_decode(Crypt::decryptString($receipt->destination), true, flags: JSON_THROW_ON_ERROR);
+
+                return response()->json($saved['body'], $saved['status']);
+            }
+
+            $response = $next($request);
+            if ($response instanceof JsonResponse && $response->isSuccessful()) {
+                DB::table('station_operations')->where($identity)->update([
+                    'destination' => Crypt::encryptString(json_encode([
+                        'body' => $response->getData(true), 'status' => $response->getStatusCode(),
+                    ], JSON_THROW_ON_ERROR)),
+                    'recorded_at' => now(),
+                ]);
+            }
+
+            return $response;
+        });
+    }
+
+    private function commitSuccess(Closure $operation): mixed
+    {
+        $depth = DB::transactionLevel();
+        DB::beginTransaction();
+        try {
+            $response = $operation();
+            // Laravel may render an exception into a response inside the
+            // routing pipeline. A failed response must roll back its writes.
+            if ($response->isSuccessful()) {
+                DB::commit();
+            } else {
+                DB::rollBack($depth);
+            }
+
+            return $response;
+        } catch (\Throwable $exception) {
+            DB::rollBack($depth);
+
+            throw $exception;
+        }
+    }
+
+    private function canonicalize(array $values): array
+    {
+        if (! array_is_list($values)) {
+            ksort($values);
+        }
+
+        return array_map(function ($value) {
+            if ($value instanceof \Illuminate\Http\UploadedFile) {
+                return ['name' => $value->getClientOriginalName(), 'sha256' => $value->isValid() ? hash_file('sha256', $value->getRealPath()) : null];
+            }
+
+            return is_array($value) ? $this->canonicalize($value) : $value;
+        }, $values);
+    }
+}
