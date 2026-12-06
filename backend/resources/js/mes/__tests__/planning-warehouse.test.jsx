@@ -1,0 +1,389 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider, useAuth } from '../lib/auth.jsx';
+import PlanningPage from '../pages/planning/PlanningPage.jsx';
+import ReceivingPage from '../pages/warehouse/ReceivingPage.jsx';
+import MaterialVouchersPage from '../pages/warehouse/MaterialVouchersPage.jsx';
+import InventoryErpPage from '../pages/warehouse/InventoryErpPage.jsx';
+
+let container;
+let root;
+let fetcher;
+let restoreDialog;
+const json = (data, meta) => Response.json({ ok: true, data, ...(meta && { meta }) });
+const listMeta = (total) => ({ page: 1, per_page: 25, last_page: 1, total });
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const prototype = HTMLDialogElement.prototype;
+    const methods = Object.fromEntries(['showModal', 'close'].map((name) => [name, Object.getOwnPropertyDescriptor(prototype, name)]));
+    Object.defineProperties(prototype, {
+        showModal: { configurable: true, value() { this.setAttribute('open', ''); } },
+        close: { configurable: true, value() { this.removeAttribute('open'); } },
+    });
+    restoreDialog = () => Object.entries(methods).forEach(([name, descriptor]) => {
+        if (descriptor) Object.defineProperty(prototype, name, descriptor);
+        else delete prototype[name];
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    restoreDialog();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+function SessionReady({ children }) {
+    return useAuth().status === 'authenticated' ? children : null;
+}
+
+async function mount(Page, permissions, handler, { path = '/planning', roles = [] } = {}) {
+    fetcher = vi.fn((request, options) => {
+        const url = new URL(request, 'http://test.mes');
+        if (url.pathname === '/api/mes/v1/me') return Promise.resolve(json({ id: 7, name: '产线测试员', tenant_id: 12, permissions, roles }));
+        const response = handler(url, options);
+        if (!response) throw new Error(`Unexpected ${options.method ?? 'GET'} ${url.pathname}${url.search}`);
+        return Promise.resolve(response);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    await act(async () => root.render(
+        <MotionConfig reducedMotion="never">
+            <MemoryRouter initialEntries={[path]}>
+                <AuthProvider><SessionReady><Page /></SessionReady></AuthProvider>
+            </MemoryRouter>
+        </MotionConfig>,
+    ));
+}
+
+function button(label, scope = container) {
+    const element = [...scope.querySelectorAll('button')].find((node) => node.textContent.trim() === label);
+    if (!element) throw new Error(`Missing button ${label}`);
+    return element;
+}
+
+function field(label, scope = container) {
+    const element = [...scope.querySelectorAll('label')].find((node) => {
+        const text = node.querySelector('textarea') ? node.querySelector('span').textContent : node.textContent;
+        return text.trim() === label;
+    })?.control
+        ?? scope.querySelector(`[aria-label="${label}"]`);
+    if (!element) throw new Error(`Missing field ${label}`);
+    return element;
+}
+
+async function click(label, scope = container) {
+    await act(async () => button(label, scope).click());
+}
+
+async function change(label, value, scope = container) {
+    const element = field(label, scope);
+    const prototype = Object.getPrototypeOf(element);
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, value);
+        element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+    });
+}
+
+describe('生产计划与仓库', () => {
+    it('超销售余量时仍能下达，并链接自动发料单', async () => {
+        const auto = { id: 81, voucher_no: 'ISS-202612-RELEASE', status: 'requested' };
+        const order = {
+            id: 21, order_no: 'WO-21', status: 'ACCEPTED', planned_qty: 10, launched_qty: 0, completed_qty: 0, unlaunched_qty: 10,
+            product: { code: 'CDU', name: '冷却机组' }, revision: { revision_code: 'B' }, line: { id: 5, code: 'L-5', name: '装配线' },
+            sales_line_id: 15, sales_order: 'SO-15', vouchers: [auto],
+        };
+        let released = false;
+        await mount(PlanningPage, ['create work orders'], (url, options) => {
+            if (url.pathname.endsWith('/options')) return json({
+                lines: [order.line],
+                revisions: [{ id: 42, label: 'CDU / B', bom_status: 'published', line_ids: [5], product: order.product }],
+            });
+            if (url.pathname.endsWith('/sales-lines')) {
+                expect(url.searchParams.get('order_no')).toBe('SO-15');
+                expect(url.searchParams.get('revision_id')).toBe('42');
+                return json([{ id: 15, order_no: 'SO-15', line_no: '10', remaining: 4, customer_code: 'BUYER' }]);
+            }
+            if (url.pathname.endsWith('/orders') && options.method === 'POST') {
+                expect(JSON.parse(options.body)).toEqual({ revision_id: 42, line_id: 5, plan_ref: 'WO-21', quantity: 10, sales_line_id: 15, sales_order: 'SO-15' });
+                released = true;
+                return json({ orders: [order], vouchers: [auto], warning: '销售行 SO-15/10 计划余量 4 台，工单已下达。' });
+            }
+            if (url.pathname.endsWith('/orders')) return json(released ? [order] : [], listMeta(Number(released)));
+        });
+
+        await click('下达生产工单');
+        const drawer = container.querySelector('dialog[open]');
+        await change('工单号 / 计划编号', 'WO-21', drawer);
+        await change('已发布产品版本', '42', drawer);
+        expect(field('生产线', drawer).value).toBe('5');
+        await change('计划数量', '10', drawer);
+        await change('ERP 销售单号（选填）', 'SO-15', drawer);
+        await click('查询销售行', drawer);
+        expect(drawer.textContent).toContain('超销售余量提醒');
+        expect(button('确认下达', drawer).disabled).toBe(false);
+
+        await click('确认下达', drawer);
+        const banner = [...container.querySelectorAll('[role="status"]')].find((node) => node.textContent.includes('已下达 1 张生产工单'));
+        expect(banner.textContent).toContain('自动生成的仓库待备料发料单');
+        const link = banner.querySelector('a[href="/warehouse/issues?voucher=81"]');
+        expect(link.textContent).toBe('ISS-202612-RELEASE');
+        expect(container.textContent).toContain('计划余量 4 台，工单已下达');
+        expect(container.querySelector('a[href="/orders/21"]').textContent).toBe('WO-21');
+    });
+
+    it('锁定有草稿或暂存行的抬头，整单回滚时标记服务端指定的行', async () => {
+        const scanHeader = { supplier_code: 'SUP-1', delivery_no: 'DN-24', delivery_date: '2026-12-04' };
+        const row = {
+            order_no: 'PO-9', material_code: 'PUMP', material_revision: 'A', purchase_line_no: '20',
+            organization_code: 'CN', received_qty: '2.000', expected_qty: '2.000',
+        };
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (!url.pathname.endsWith('/intake-delivery')) return;
+            const input = JSON.parse(options.body);
+            expect(input.header).toEqual(scanHeader);
+            expect(input.rows.map(({ delivery_line_no }) => delivery_line_no)).toEqual(['10', '20']);
+            expect(input.rows.every((item) => !('id' in item))).toBe(true);
+            return Response.json({ ok: false, code: 'VALIDATION_FAILED', message: 'Invalid', errors: {
+                'rows.1.supplier_lots': ['供应商批次数量合计与实收不符。'],
+            } }, { status: 422 });
+        });
+
+        for (const delivery_line_no of ['10', '20']) {
+            await change('扫描条码或送货 JSON', JSON.stringify({ header: scanHeader, row: { ...row, delivery_line_no } }));
+            await click('读取扫码');
+            expect(field('供应商编码').disabled).toBe(true);
+            expect(field('送货日期').disabled).toBe(true);
+            expect(container.textContent).toContain('送货单抬头已锁定');
+            await click('暂存该行');
+        }
+
+        await click('移除');
+        await click('撤销移除');
+        expect(field('送货单号').value).toBe('DN-24');
+        await click('整单原子提交');
+        expect(container.querySelector('[role="alert"]').textContent).toContain('已回滚。请修正第 2 行');
+        const failed = container.querySelector('tr[aria-invalid="true"]');
+        expect(failed.cells[0].textContent).toBe('2');
+        expect(failed.cells[1].textContent).toBe('20');
+        expect(failed.textContent).toContain('供应商批次数量合计与实收不符');
+        expect(field('送货单号').disabled).toBe(true);
+        await click('清空暂存换单');
+        expect(field('送货单号').disabled).toBe(false);
+        expect(field('送货单号').value).toBe('');
+    });
+
+    it('显示队列计数，发料后锁定取消，并登记短收差异', async () => {
+        const base = {
+            id: 31, voucher_no: 'ISS-202612-31', voucher_type: 'auto_on_release', priority: 'urgent', status: 'requested',
+            work_order_id: 21, work_order: { id: 21, order_no: 'WO-21' }, release_id: 82,
+            requested_by: 3, requested_at: '2026-12-04T00:15:00Z',
+        };
+        const line = {
+            id: 51, line_no: 1, material_code: 'PUMP', material_name: '循环泵', material_id: 3, material_revision: 'A', step_no: 2,
+            qty_requested: '10.0000', qty_issued: '0.0000', qty_received: '0.0000', qty_discrepancy: '0.0000', uom: '件',
+            available_lots: [{ id: 11, lot_number: 'LOT-9', material_id: 3, revision: 'A', quantity_available: 12, substitute_approval_ids: [] }],
+            execution_transfers: [],
+        };
+        let voucher = { ...base, lines: [line], execution_transfers: [] };
+        const movement = { id: 66, voucher_line_id: 51, lot: 'LOT-9', quantity: '10.000', issued_by: 8, signed_at: null };
+        await mount(MaterialVouchersPage, ['receiving.receive', 'execution.operate'], (url, options) => {
+            if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
+            if (url.pathname.endsWith('/vouchers')) return json({
+                vouchers: [{ ...base, status: voucher.status }],
+                counts: { urgent: 2, requested: voucher.status === 'requested' ? 3 : 2, issued: voucher.status === 'issued' ? 1 : 0,
+                    discrepancy: voucher.status === 'discrepancy' ? 1 : 0, closed: 1 },
+            }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/lines/51/issue')) {
+                expect(JSON.parse(options.body)).toEqual({ lot: 'LOT-9', quantity: '10', reference: expect.any(String) });
+                voucher = { ...base, status: 'issued', lines: [{ ...line, qty_issued: '10.0000', execution_transfers: [movement] }], execution_transfers: [movement] };
+                return json(voucher);
+            }
+            if (url.pathname.endsWith('/lines/51/receive')) {
+                expect(JSON.parse(options.body)).toEqual({ lot: 'LOT-9', quantity: '9', transfer_id: 66, discrepancy_reason: '少一件' });
+                const signed = { ...movement, signed_at: '2026-12-04T00:20:00Z', received_qty: '9.000' };
+                voucher = { ...base, status: 'discrepancy', execution_transfers: [signed],
+                    lines: [{ ...line, qty_issued: '10.0000', qty_received: '9.0000', qty_discrepancy: '1.0000', discrepancy_reason: '少一件', execution_transfers: [signed] }] };
+                return json(voucher);
+            }
+        }, { path: '/warehouse/issues?voucher=31' });
+
+        expect(button('全部 4')).toBeTruthy();
+        expect(button('紧急补发 2')).toBeTruthy();
+        expect(button('待备料 3')).toBeTruthy();
+        expect(button('取消').disabled).toBe(false);
+        await click('仓库扫码发料');
+        const issue = container.querySelector('dialog[open]');
+        await click('LOT-9 · 12.000', issue);
+        await change('本次发料数量', '10', issue);
+        await click('确认仓库发料', issue);
+        expect(button('取消').disabled).toBe(true);
+        expect(button('待产线签收 1')).toBeTruthy();
+
+        await click('产线扫码核量签收');
+        const receive = [...container.querySelectorAll('dialog[open]')].find((node) => node.textContent.includes('产线签收员'));
+        await change('扫描批次条码', 'LOT-9', receive);
+        await change('实点签收数量', '9', receive);
+        expect(receive.textContent).toContain('发 10.000 / 实收 9.000 / 差异 1.000');
+        expect(field('差异原因', receive).required).toBe(true);
+        await change('差异原因', '少一件', receive);
+        await click('确认产线签收', receive);
+        expect(container.querySelector('.mes-voucher-document').textContent).toContain('少一件');
+        expect(button('差异待核 1')).toBeTruthy();
+        expect(button('取消').disabled).toBe(true);
+    });
+
+    it('以已下达工单锁版的 BOM 行发起紧急生产领料', async () => {
+        const created = {
+            id: 71, voucher_no: 'ISS-202612-PROD', voucher_type: 'production_request', status: 'requested',
+            priority: 'urgent', work_order_id: 22, work_order: { id: 22, order_no: 'WO-22' }, release_id: 38, lines: [],
+        };
+        await mount(MaterialVouchersPage, ['execution.operate', 'view work orders'], (url, options) => {
+            if (url.pathname.endsWith('/planning/orders')) return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38 }], listMeta(1));
+            if (url.pathname.endsWith('/orders/22/traveler')) return json({
+                route: { bom: [{ id: 99, code: 'PREASSEMBLY', step: 1 }], direct_bom: [{ id: 18, code: 'PUMP', revision: 'B', step: 2 }] },
+            });
+            if (url.pathname.endsWith('/vouchers') && options.method === 'POST') {
+                expect(JSON.parse(options.body)).toEqual({
+                    source: 'production_request', work_order_id: 22, release_id: 38, priority: 'urgent', notes: '试产补料',
+                    lines: [{ material_id: 18, material_revision: 'B', step_no: 2, quantity: '3.125' }],
+                });
+                return json(created);
+            }
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [], counts: {} }, listMeta(0));
+            if (url.pathname.endsWith('/vouchers/71')) return json(created);
+        }, { path: '/warehouse/issues', roles: ['Operator'] });
+
+        await click('生产发起领料单');
+        const modal = container.querySelector('dialog[open]');
+        await change('领料工单', '22', modal);
+        expect(modal.textContent).toContain('PUMP');
+        expect(modal.textContent).not.toContain('PREASSEMBLY');
+        await change('PUMP 工序 2 请领数量', '3.125', modal);
+        await change('领料优先级', 'urgent', modal);
+        await change('领料备注（选填）', '试产补料', modal);
+        await click('确认发起领料', modal);
+        expect(container.querySelector('.mes-voucher-document').textContent).toContain('ISS-202612-PROD');
+        expect(button('取消').disabled).toBe(true);
+    });
+
+    it('扫码上架时按供应商批次校验序列号并只提交到有效库位', async () => {
+        let putAway = false;
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json(putAway ? [] : [{
+                id: 95, supplier_code: 'SUP-1', delivery_no: 'DN-12', delivery_line_no: '1', received_qty: '2.000',
+                row: { material_code: 'SERIAL-PUMP', supplier_lots: [{ reference: 'A' }, { reference: 'B' }] },
+                putaway_batches: [{ reference: 'A', quantity: '1.000' }, { reference: 'B', quantity: '1.000' }],
+                status: 'pending_putaway', can_put_away: true, lot_code: 'RCV-95', label_url: '/operator/receiving/95/label',
+            }], listMeta(putAway ? 0 : 1));
+            if (url.pathname.endsWith('/opening-stock')) return json({
+                bins: [{ id: 12, code: 'RM-01' }], materials: [{ code: 'SERIAL-PUMP', tracking_type: 'serial' }],
+            });
+            if (url.pathname.endsWith('/receipts/95/put-away')) {
+                expect(JSON.parse(options.body)).toEqual({ lot_code: 'RCV-95', location_code: 'RM-01', serials_by_lot: [['PUMP-A'], ['PUMP-B']] });
+                putAway = true;
+                return json({ receipt: { id: 95, status: 'put_away' } });
+            }
+        }, { path: '/warehouse/receiving' });
+
+        await click('待核与扫码上架');
+        expect(container.querySelector('a[href="/operator/receiving/95/label"]').rel).toBe('noopener noreferrer');
+        await click('扫码上架');
+        const modal = container.querySelector('dialog[open]');
+        await change('扫描上架批次条码', 'RCV-95', modal);
+        await change('扫描库位条码', 'RM-01', modal);
+        await change('A · 扫描 1.000 个零件序列号', 'PUMP-A', modal);
+        await change('B · 扫描 1.000 个零件序列号', 'PUMP-A', modal);
+        await click('确认', modal);
+        expect(modal.textContent).toContain('全部序列号须唯一');
+        expect(putAway).toBe(false);
+
+        await change('B · 扫描 1.000 个零件序列号', 'PUMP-B', modal);
+        await click('确认', modal);
+        expect(putAway).toBe(true);
+        expect(container.textContent).toContain('扫码上架已完成');
+    });
+
+    it('凭预览票据确认期初盘点并刷新最近登记', async () => {
+        let counts = [];
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/opening-stock/preview')) {
+                expect(JSON.parse(options.body)).toEqual({ source_reference: 'DEC-COUNT', source_row: '3', quality_state: 'pending', no_revision: false });
+                return json({ token: 'opening-preview', expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+                    normalized: { source_reference: 'DEC-COUNT', source_row: '3', quality_state: 'pending' } });
+            }
+            if (url.pathname.endsWith('/opening-stock/confirm')) {
+                expect(JSON.parse(options.body)).toEqual({ token: 'opening-preview' });
+                const count = { id: 91, source_reference: 'DEC-COUNT', source_row: '3', quality_state: 'pending' };
+                counts = [count];
+                return json(count);
+            }
+            if (url.pathname.endsWith('/opening-stock')) return json({ counts, bins: [], materials: [] }, listMeta(counts.length));
+        }, { path: '/warehouse/receiving' });
+
+        await click('期初库存登记');
+        await change('盘点来源编号', 'DEC-COUNT');
+        await change('来源行号', '3');
+        await click('预览并生成 30 分钟凭据');
+        expect(container.textContent).toMatch(/剩余 (30:00|29:59)/);
+        await click('采购扫码收货');
+        await click('期初库存登记');
+        await click('确认过账');
+        expect(container.querySelector('table[aria-label="期初盘点"]').textContent).toContain('DEC-COUNT / 3');
+    });
+
+    it('标明隔离区，并保存人工对账，同时库存单继续等待 ERP 回执', async () => {
+        let stockDocument = { id: 16, document_no: 'STK-16', type: 'material_issue', erp_status: 'pending', posted_at: '2026-12-04T04:00:00Z' };
+        await mount(InventoryErpPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/inventory/materials')) return json([], listMeta(0));
+            if (url.pathname.endsWith('/bins')) return json([{
+                id: 19, code: 'Q-01', name: '异常暂存', warehouse_id: 99, is_quarantine: true, is_active: true,
+                warehouse: { id: 99, code: 'RM', name: '原料仓', kind: 'raw_material' },
+            }], listMeta(1));
+            if (url.pathname.endsWith('/reconciliation')) return json({
+                erp_sync: { sources: [{ source: 'purchase', condition: 'stale', snapshot_at: '2026-12-01T01:00:00Z' }] },
+                stock_documents: [stockDocument],
+            }, listMeta(1));
+            if (url.pathname.endsWith('/stock-documents/16/reconcile')) {
+                expect(JSON.parse(options.body)).toEqual({ erp_reference: 'MANUAL-18', erp_notes: '采购核对' });
+                stockDocument = {
+                    ...stockDocument,
+                    manual_reconcile: { erp_reference: 'MANUAL-18', erp_notes: '采购核对', recorded_at: '2026-12-04T12:00:00Z', recorded_by: 7 },
+                };
+                return json(stockDocument);
+            }
+        }, { path: '/warehouse/inventory', roles: ['Warehouse Manager'] });
+
+        await click('库位管理');
+        expect(container.querySelector('.mes-badge--danger').textContent).toBe('待处理隔离区 (Quarantine)');
+        await click('编辑库位');
+        const drawer = container.querySelector('dialog[open]');
+        expect(drawer.textContent).toContain('所属仓库创建后不可变更');
+        expect(field('所属仓库', drawer).readOnly).toBe(true);
+        await act(async () => drawer.querySelector('[aria-label="关闭"]').click());
+
+        await click('ERP 同步与凭证对账');
+        expect(container.textContent).toContain('快照已过期');
+        await act(async () => field('仅看未回执').click());
+        expect(fetcher.mock.calls.some(([url]) => url.includes('unsynced_only=true'))).toBe(true);
+        await click('人工对账');
+        const dialog = [...container.querySelectorAll('dialog[open]')].find((node) => node.textContent.includes('登记人工对账依据'));
+        expect(dialog.textContent).toContain('正式 ERP 回执到达后才会更新库存单据的导出状态');
+        await change('ERP 对账凭证号', 'MANUAL-18', dialog);
+        await change('对账备注', '采购核对', dialog);
+        await click('保存人工对账', dialog);
+        const documentTable = container.querySelector('table[aria-label="库存单据对账"]');
+        expect(documentTable.textContent).toContain('MANUAL-18');
+        expect(documentTable.textContent).toContain('待 ERP 回执');
+    });
+});
