@@ -1,0 +1,352 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import { TerminalPage } from '../pages/terminal/TerminalPage.jsx';
+import { MobileUploadPage } from '../pages/terminal/MobileUploadPage.jsx';
+
+const worker = { id: 12, user_id: 4, name: '王师傅', session_id: 'worker-session', expires_at: '2099-01-01T00:00:00Z' };
+const session = { station: { id: 3, code: 'S03', name: '补水单元工位', line_name: '组装一线' }, worker, revision: 19, personal_login: false };
+const next = { kind: 'inspection_sheet', name: '补水单元安装', action_id: 'sheet' };
+const jobBase = { unit: 7, order_id: 20, order_no: 'WO-20', serial: 'SN-1234', step: 4, step_name: '安装补水单元',
+    cycle: 2, release: 41, mode: 'work', mine: true, presented: true, next };
+const photoToken = 'f'.repeat(64);
+const expiry = '2099-01-01T00:00:00Z';
+
+function sheet({ photo = 'none', signs = 'none', rows = [], gate = {} } = {}) {
+    return {
+        cycle: 2, items: rows, evidences: [], signatures: [], previous_cycles: [],
+        gate: { ready: false, missing_items: [], missing_photos: [], invalid_evidence: [], ng_items: [],
+            missing_signatures: [], stale_signatures: [], ...gate },
+        sheets: [{
+            kind: 'inspection_sheet', id: 'sheet',
+            parameters: { title: '补水单元安装', sign_policy: signs, items: [
+                { id: 'torque', label: '螺钉 1 扭矩', type: 'numeric', min: '18.000000', max: '22.000000', precision: 6,
+                    required: true, unit: 'N·m', photo_policy: photo, sign_policy: 'none' },
+            ] },
+        }],
+    };
+}
+
+function measurement(value, verdict) {
+    return { id: 11, action_id: 'sheet', item_id: 'torque', numeric_value: value, recorded_by: worker.user_id, verdict };
+}
+
+const reference = { action_id: 'sheet', item_id: 'torque' };
+const data = (value) => Response.json({ ok: true, data: value });
+let root;
+let container;
+let fetcher;
+
+const dialog = HTMLDialogElement.prototype;
+const nativeShow = Object.getOwnPropertyDescriptor(dialog, 'showModal');
+const nativeClose = Object.getOwnPropertyDescriptor(dialog, 'close');
+
+beforeAll(() => {
+    Object.defineProperty(dialog, 'showModal', { configurable: true, value() { this.setAttribute('open', ''); } });
+    Object.defineProperty(dialog, 'close', { configurable: true, value() { this.removeAttribute('open'); } });
+});
+
+afterAll(() => {
+    if (nativeShow) Object.defineProperty(dialog, 'showModal', nativeShow);
+    else delete dialog.showModal;
+    if (nativeClose) Object.defineProperty(dialog, 'close', nativeClose);
+    else delete dialog.close;
+});
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('URL', class extends URL {
+        static createObjectURL() { return 'blob:http://localhost/photo'; }
+        static revokeObjectURL() {}
+    });
+    localStorage.clear();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+function stub(handler) {
+    fetcher = vi.fn(async (url, options) => {
+        const path = new URL(url, location.origin).pathname;
+        const response = handler(path, options);
+        if (!response) throw Error('Unexpected request ' + path);
+        return response;
+    });
+    vi.stubGlobal('fetch', fetcher);
+}
+
+async function mountTerminal(state, extra, stationSession = session) {
+    stub((path, options) => {
+        if (path === '/station-terminal/session') return Response.json(stationSession);
+        if (path === '/station-terminal/work') return Response.json({ job: state.job, waiting: null });
+        return extra?.(path, options);
+    });
+    await act(async () => root.render(<MemoryRouter initialEntries={['/terminal']}>
+        <AuthProvider enabled={false}><TerminalPage /></AuthProvider>
+    </MemoryRouter>));
+}
+
+async function until(read) {
+    for (let index = 0; index < 45; index++) {
+        const result = read();
+        if (result) return result;
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw Error('Element or request did not appear.');
+}
+
+async function button(label) {
+    return until(() => [...container.querySelectorAll('button')].find((element) => element.textContent.trim() === label));
+}
+
+async function click(label) {
+    const element = await button(label);
+    expect(element.disabled).toBe(false);
+    await act(async () => element.click());
+}
+
+async function write(selector, value) {
+    const element = await until(() => container.querySelector(selector));
+    await act(async () => {
+        const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, value);
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return element;
+}
+
+async function scan(code) {
+    await write('#st-scan', code);
+    await act(async () => container.querySelector('.st-scan-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+}
+
+function calls(path) {
+    return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
+}
+
+describe('fixed station terminal', () => {
+    it('accepts a 128-character scan and uses a receipt UUID for work scans', async () => {
+        await mountTerminal({ job: { ...jobBase, mine: false, mode: 'start', next: null } }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/scan')) return Response.json({ status: 'started', message: '已开工' });
+        });
+        const scanner = await until(() => container.querySelector('#st-scan'));
+        expect(scanner.maxLength).toBe(128);
+        expect(document.activeElement).toBe(scanner);
+        const code = 'S'.repeat(128);
+        await scan(code);
+        const [call] = calls('/station-terminal/scan');
+        expect(JSON.parse(call[1].body)).toMatchObject({ code, operation: expect.stringMatching(/^[a-f0-9-]{36}$/), unit: 7 });
+        expect(call[1].headers.get('X-Station-Session')).toBe(worker.session_id);
+        expect(document.activeElement).toBe(scanner);
+    });
+
+    it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
+        const state = { job: { ...jobBase, inspection: sheet({ gate: { missing_items: [reference] } }) } };
+        await mountTerminal(state, (path, options) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/inspection/record')) {
+                const entry = JSON.parse(options.body).items[0];
+                state.job.inspection = sheet({ rows: [measurement(entry.value, 'ng')], gate: { ng_items: [reference] } });
+                return data(state.job.inspection);
+            }
+            if (path.endsWith('/inspection/ng-hold')) {
+                state.job = { ...state.job, mode: 'inspection_hold', mine: false, next: { kind: 'inspection_hold' } };
+                return data({ hold_id: 1 });
+            }
+        });
+        const field = await write('input[aria-label="螺钉 1 扭矩"]', '17.999999');
+        expect(field.type).toBe('text');
+        expect(field.inputMode).toBe('decimal');
+        expect(container.querySelector('.st-inspection-row .mes-badge').textContent).toBe('NG');
+        await click('保存检验记录');
+        expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body)).toMatchObject({
+            unit_id: 7, step: 4, cycle: 2, release: 41, action_id: 'sheet',
+            items: [{ item_id: 'torque', value: '17.999999', note: null }],
+        });
+        await click('检查完工条件');
+        await until(() => container.textContent.includes('存在 NG，完工已阻止'));
+        await scan('SN-1234');
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        await click('提交 NG 冻结并登记异常');
+        expect(calls('/station-terminal/inline/inspection/ng-hold')).toHaveLength(1);
+    });
+
+    it('highlights the exact inspection row when a required photo gap is selected', async () => {
+        await mountTerminal({ job: { ...jobBase, inspection: sheet({
+            photo: 'required', rows: [measurement('20.000000', 'ok')], gate: { missing_photos: [reference] },
+        }) } });
+        await click('检查完工条件');
+        await click('螺钉 1 扭矩 · 缺少照片');
+        const row = await until(() => container.querySelector('#st-inspection-sheet-torque[data-highlighted]'));
+        expect(row.textContent).toContain('必拍照片');
+    });
+
+    it('creates a mobile grant and renders its fragment URL as a QR code', async () => {
+        await mountTerminal({ job: { ...jobBase, inspection: sheet({ photo: 'required' }) } }, (path) => {
+            if (path.endsWith('/inspection/mobile-token')) return data({
+                id: 30, upload_url: '/mes/mobile-upload#token=' + photoToken, expires_at: expiry, max_uploads: 5,
+            });
+        });
+        await click('手机扫码传图');
+        const modal = await until(() => container.querySelector('dialog[open]'));
+        const url = new URL(modal.querySelector('a').href);
+        expect(url.pathname + url.hash).toBe('/mes/mobile-upload#token=' + photoToken);
+        expect(url.search).toBe('');
+        expect(modal.querySelector('svg[role="img"]')).toBeTruthy();
+        expect(JSON.parse(calls('/station-terminal/inline/inspection/mobile-token')[0][1].body)).toMatchObject({ item_id: 'torque' });
+    });
+
+    it('uses badge plus challenge for a second signer and preserves the active worker session', async () => {
+        await mountTerminal({ job: { ...jobBase, inspection: sheet({
+            signs: 'mutual', rows: [measurement('20.000000', 'ok')],
+        }) } }, (path) => {
+            if (path.endsWith('/sign/challenge')) return data({ challenge: 'proof', methods: ['pin', 'password'], expires_at: expiry });
+            if (path.endsWith('/inspection/sign')) return data({ signatures: [] });
+        });
+        await click('互检签认');
+        await write('dialog input[type="password"]', 'inspector-badge');
+        await click('核验工牌');
+        await write('dialog input[type="password"]', '123456');
+        await click('核验并签认');
+        const challenge = calls('/station-terminal/inline/inspection/sign/challenge')[0][1];
+        const sign = calls('/station-terminal/inline/inspection/sign')[0][1];
+        expect(JSON.parse(challenge.body)).toMatchObject({ role: 'mutual', badge_code: 'inspector-badge' });
+        expect(JSON.parse(sign.body)).toMatchObject({ role: 'mutual', badge_code: 'inspector-badge',
+            quality_challenge: 'proof', quality_method: 'pin', quality_credential: '123456' });
+        expect(challenge.headers.get('X-Station-Session')).toBe(worker.session_id);
+        expect(sign.headers.get('X-Station-Session')).toBe(worker.session_id);
+        expect(calls('/station-terminal/badge')).toHaveLength(0);
+        expect(container.querySelector('.st-operator').textContent).toContain(worker.name);
+    });
+
+    it('renders only the inline test tools for a manual device-test task and posts multipart evidence', async () => {
+        await mountTerminal({ job: { ...jobBase, next: { kind: 'test', mode: 'manual', test: {
+            task: 'a1c4c432-cd79-4a6a-ad16-9fb400da58c8', can_test: true, mine: true, started: true, reports: [],
+        } } } }, (path) => {
+            if (path.endsWith('/test/manual')) return data({ id: 99 });
+        });
+        expect(container.textContent).toContain('获准手录');
+        expect(container.textContent).not.toContain('包装入库');
+        const form = container.querySelector('input[name="run_key"]').form;
+        form.elements.run_key.value = 'RUN-123';
+        form.elements.ended_at.value = '2026-12-06T20:15';
+        form.elements.measurements.value = '18.000000\n19.000000';
+        form.elements.reason.value = '获准手录';
+        const original = new File(['Torque 18, 19'], 'measurements.txt', { type: 'text/plain' });
+        Object.defineProperty(form.elements.original, 'files', { value: [original] });
+        await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        const body = calls('/station-terminal/inline/test/manual')[0][1].body;
+        expect(body).toBeInstanceOf(FormData);
+        expect(body.get('original').name).toBe('measurements.txt');
+        expect(body.get('measurements')).toBe('["18.000000","19.000000"]');
+        expect(body.get('unit_id')).toBe('7');
+    });
+
+    it('shows packaging actions in place and routes an SN scan to the packing endpoint', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'wait', name: '等待本台完成包装封装' }, actions: [
+            { id: 'pack', kind: 'pack_to_stock', state: 'ready' },
+        ] } };
+        await mountTerminal(state, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/packaging')) return data({ unit: { serial_no: 'SN-1234' }, package: { state: 'unassigned' },
+                pallets: [], cartons: [], print_jobs: [] });
+            if (path.endsWith('/scan-unit')) return data({ print_jobs: [] });
+        });
+        await button('开新箱');
+        expect(container.textContent).not.toContain('本台设备测试');
+        await scan('SN-1234');
+        expect(JSON.parse(calls('/station-terminal/inline/packaging/scan-unit')[0][1].body)).toMatchObject({ serial: 'SN-1234', unit_id: 7 });
+    });
+
+    it('reuses the operation UUID after an uncertain write', async () => {
+        let writes = 0;
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/scan') && ++writes > 1) return Response.json({ status: 'started', message: '已开工' });
+        });
+        await scan('SN-1234');
+        await click('重试原请求');
+        const requests = calls('/station-terminal/scan');
+        expect(requests).toHaveLength(2);
+        expect(requests[1][1].body).toBe(requests[0][1].body);
+    });
+
+    it('continues an ambiguous work scan with the chosen frozen step, cycle and release', async () => {
+        await mountTerminal({ job: null }, (path, options) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/scan')) return JSON.parse(options.body).selected_step
+                ? Response.json({ status: 'started', message: '已开工' })
+                : Response.json({ status: 'choose', choices: [{ step: 4, cycle: 2, name: '安装' }, { step: 5, cycle: 1, name: '测试' }], release: 41 });
+        });
+        await scan('SN-1234');
+        await click('测试 · 第 1 轮');
+        const [first, second] = calls('/station-terminal/scan').map((request) => JSON.parse(request[1].body));
+        expect(second).toMatchObject({ code: 'SN-1234', selected_step: 5, selected_cycle: 1, selected_release: 41 });
+        expect(second.operation).not.toBe(first.operation);
+    });
+
+    it('obtains a fresh CSRF token and verifies the station session before replaying a 419', async () => {
+        let attempts = 0;
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/csrf-token')) return data({ csrf_token: 'refreshed-terminal-csrf' });
+            if (path.endsWith('/scan')) return ++attempts === 1
+                ? Response.json({ message: 'expired' }, { status: 419 }) : Response.json({ status: 'started', message: '已开工' });
+        });
+        await scan('SN-1234');
+        const scans = calls('/station-terminal/scan');
+        expect(scans).toHaveLength(2);
+        expect(scans[1][1].body).toBe(scans[0][1].body);
+        expect(scans[1][1].headers.get('X-CSRF-TOKEN')).toBe('refreshed-terminal-csrf');
+        const paths = fetcher.mock.calls.map(([url]) => new URL(url, location.origin).pathname);
+        expect(paths.slice(paths.indexOf('/station-terminal/scan'), paths.lastIndexOf('/station-terminal/scan') + 1)).toEqual([
+            '/station-terminal/scan', '/api/mes/v1/csrf-token', '/station-terminal/session', '/station-terminal/scan',
+        ]);
+    });
+});
+
+describe('mobile photo grant', () => {
+    it.each([['/mes/mobile-upload#token=' + photoToken, '/mobile-upload'],
+        ['/mes/mobile-upload/' + photoToken, '/mobile-upload/' + photoToken]])(
+        'removes the credential from %s and sends it only in the inspection header', async (url, route) => {
+            window.history.replaceState(null, '', url);
+            stub((path) => {
+                if (path.endsWith('/info')) return data({ step_label: '补水单元安装', item_label: '螺钉 1 扭矩',
+                    masked_ref: '••••1234', remaining_uploads: 4, expires_at: expiry });
+                if (path.endsWith('/upload')) return data({ evidence: { id: 3, filename: 'camera.jpg' } });
+            });
+            await act(async () => root.render(<MemoryRouter initialEntries={[route]}>
+                <Routes><Route path="/mobile-upload/:token?" element={<MobileUploadPage />} /></Routes>
+            </MemoryRouter>));
+            expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
+            const camera = await until(() => container.querySelector('input[type="file"]'));
+            expect(camera.getAttribute('accept')).toBe('image/*');
+            expect(camera.getAttribute('capture')).toBe('environment');
+            expect(container.textContent).toContain('••••1234');
+            const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
+            Object.defineProperty(camera, 'files', { value: [picture] });
+            await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
+            await click('上传照片');
+            for (const [path, options] of fetcher.mock.calls) {
+                expect(path).not.toContain(photoToken);
+                expect(options.headers).toEqual({ Accept: 'application/json', 'X-Inspection-Token': photoToken });
+                expect(options.credentials).toBe('omit');
+            }
+            const multipart = calls('/api/mes/v1/mobile-upload/upload')[0][1].body;
+            expect([...multipart.keys()]).toEqual(['photo']);
+            expect(multipart.get('photo').name).toBe('camera.jpg');
+            expect(container.textContent).toContain('照片已上传');
+        },
+    );
+});

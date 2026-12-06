@@ -1,0 +1,75 @@
+import { api, ApiError, newOperationId } from '../../lib/api.js';
+
+export const stationRoot = '/station-terminal';
+export const inlineRoot = stationRoot + '/inline';
+export const payload = (response) => response?.data ?? response;
+export const quick = { duration: 0.18, ease: 'easeOut' };
+
+export function focusOf(job) {
+    return job?.unit ? { unit: job.unit, step: job.step, cycle: job.cycle, release: job.release } : {};
+}
+
+export function inlineFocus(job) {
+    const { unit, ...rest } = focusOf(job);
+    return { unit_id: unit, ...rest };
+}
+
+export function stationHeaders(session) {
+    return { 'X-Station-Session': session.worker.session_id };
+}
+
+export function sessionKey(session) {
+    return JSON.stringify([session?.station?.id, session?.revision, session?.worker?.session_id, session?.personal_login]);
+}
+
+export function multipart(values) {
+    const data = new FormData();
+    for (const [key, value] of Object.entries(values)) {
+        if (value == null) continue;
+        data.append(key, value instanceof Blob || typeof value !== 'object' ? value : JSON.stringify(value));
+    }
+    return data;
+}
+
+export async function readDesk(session, focus, signal) {
+    const query = new URLSearchParams(focus);
+    return api(stationRoot + '/work?' + query, { headers: stationHeaders(session), cache: 'no-store', signal });
+}
+
+export function stationWrite(session, path, body, method = 'POST') {
+    const operation = newOperationId();
+    const inline = path.startsWith('/inline/');
+    const badge = path === '/badge';
+    const headers = badge ? {} : stationHeaders(session);
+    if (inline) headers['Idempotency-Key'] = operation;
+    const requestBody = inline || badge ? body : { ...body, operation };
+    return () => api(stationRoot + path, { method, stationSession: session, headers, body: requestBody });
+}
+
+export function isUncertain(error) {
+    return error.code === 'network_error' || error.code === 'invalid_json' || error.status >= 500
+        || (error.code === 'unexpected_response' && error.status >= 200 && error.status < 300);
+}
+
+export async function fetchDocument(path, workerSession, signal, type) {
+    const url = new URL(path, window.location.origin);
+    if (url.origin !== window.location.origin) throw new Error('文件地址无效。');
+    const response = await fetch(url.pathname + url.search, {
+        headers: { 'X-Station-Session': workerSession }, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+    });
+    if (!response.ok) throw new Error('文件无法打开，请确认工位会话。');
+    const blob = await response.blob();
+    if (type === 'image' && !blob.type.startsWith('image/')) throw new Error('无法预览此图片。');
+    return type === 'zpl' ? blob.text() : blob;
+}
+
+export async function mobileRequest(token, { photo, signal } = {}) {
+    const response = await fetch('/api/mes/v1/mobile-upload/' + (photo ? 'upload' : 'info'), {
+        method: photo ? 'POST' : 'GET', credentials: 'omit', cache: 'no-store', redirect: 'error',
+        headers: { Accept: 'application/json', 'X-Inspection-Token': token },
+        body: photo ? multipart({ photo }) : undefined, signal,
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data) throw new ApiError(data?.message || '无法读取上传服务，请重试。', { status: response.status });
+    return payload(data);
+}
