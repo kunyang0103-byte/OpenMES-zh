@@ -1,0 +1,61 @@
+import {
+    Boxes, ClipboardList, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
+    Search, Settings, ShieldCheck, Truck, Warehouse, Workflow, Wrench,
+} from 'lucide-react';
+import { matchPath } from 'react-router-dom';
+
+const operate = 'execution.operate';
+const engineer = 'execution.engineer';
+const supervise = 'execution.supervise';
+const quality = 'execution.quality';
+const fqc = 'execution.fqc';
+const receive = 'receiving.receive';
+const warehouse = 'tab:warehouse';
+const planning = 'create work orders';
+
+export const tracePermissions = {
+    internal: ['trace.internal', 'tab:materials'],
+    'after-sales': ['trace.after-sales'],
+};
+
+/** @typedef {{path: string, title: string, icon: React.ComponentType, permissions: string[], pattern?: string}} MesPage */
+
+/** @type {Record<string, MesPage>} */
+export const pages = {
+    home: { path: '/', title: '生产总览', icon: LayoutDashboard, permissions: [supervise, 'manage system settings'] },
+    products: { path: '/engineering/products', title: '产品主数据', icon: Boxes, permissions: [engineer] },
+    routes: { path: '/engineering/routes', pattern: '/engineering/routes/:revisionId?', title: '工艺路线', icon: GitBranch, permissions: [engineer, quality] },
+    lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
+    planning: { path: '/planning', title: '生产计划', icon: ClipboardList, permissions: [planning, 'edit work orders'] },
+    receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close'] },
+    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive] },
+    inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse, permissions: [warehouse, 'warehouse.inventory', receive] },
+    orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning] },
+    order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning] },
+    preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: ['preassembly.manage', supervise] },
+    quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', 'inspections.disposition'] },
+    shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: ['execution.ship'] },
+    trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
+    terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, 'execution.device', supervise] },
+    wallboard: { path: '/wallboard', title: '电视大屏', icon: LayoutDashboard, permissions: [supervise] },
+    settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings'] },
+};
+
+export const navigationGroups = [
+    { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines] },
+    { id: 'planning', title: '计划与物料', icon: Boxes, items: [pages.planning, pages.receiving, pages.issues, pages.inventory] },
+    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly] },
+    { id: 'delivery', title: '质量与交付', icon: ShieldCheck, items: [pages.quality, pages.shipping, pages.trace] },
+];
+
+export function matchesPage(page, pathname) {
+    return Boolean(matchPath(page.pattern ?? page.path, pathname));
+}
+
+export function currentPage(pathname) {
+    return Object.values(pages).find((page) => matchesPage(page, pathname));
+}
+
+export function toMesRoute(path) {
+    return path.slice('/mes'.length) || '/';
+}

@@ -1,0 +1,150 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { api, MES_API, setApiSession } from './api.js';
+
+const AuthContext = createContext(null);
+
+const roleHomes = {
+    admin: ['/mes', '管理员'],
+    supervisor: ['/mes/wallboard', '生产主管'],
+    'after-sales': ['/mes/trace', '售后'],
+    engineer: ['/mes/engineering/products', '工艺工程师'],
+    pmc: ['/mes/planning', '计划员'],
+    receiving: ['/mes/warehouse/issues', '收货员'],
+    warehouse: ['/mes/warehouse/issues', '仓管员'],
+    quality: ['/mes/quality', '质检员'],
+    fqc: ['/mes/quality', '终检员'],
+    shipping: ['/mes/shipping', '发货员'],
+    operator: ['/mes/terminal', '操作员'],
+    tester: ['/mes/terminal', '测试员'],
+};
+
+function roleName(role) {
+    return (typeof role === 'string' ? role : role?.key ?? role?.slug ?? role?.name ?? '')
+        .trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+export function resolvePrimaryRole(roles) {
+    const names = (Array.isArray(roles) ? roles : [roles]).map(roleName);
+    return Object.keys(roleHomes).find((role) => names.includes(role)) ?? names.find(Boolean) ?? '';
+}
+
+export function resolveRoleHome(roles) {
+    const role = resolvePrimaryRole(roles);
+    return Object.hasOwn(roleHomes, role) ? roleHomes[role][0] : '/mes';
+}
+
+export function roleLabel(role) {
+    return Object.hasOwn(roleHomes, role) ? roleHomes[role][1] : role || '已登录';
+}
+
+export function can(permission, permissions) {
+    return Boolean(permission && (permissions?.has(permission) || permissions?.has('*')));
+}
+
+export function hasAny(perms, permissions) {
+    return perms.some((permission) => can(permission, permissions));
+}
+
+function normalizeSession(response) {
+    const data = response?.data ?? response;
+    const user = data?.user ?? data;
+    if (!user?.id) return { status: 'guest', user: null };
+
+    const roles = data.roles ?? user.roles ?? data.role ?? user.role;
+    const permissions = data.permissions ?? user.permissions ?? [];
+    return {
+        status: data.force_password_change || user.force_password_change ? 'password-change' : 'authenticated',
+        user,
+        role: resolvePrimaryRole(roles),
+        home: resolveRoleHome(roles),
+        org: data.organization ?? data.org ?? data.tenant ?? user.organization ?? user.org ?? user.tenant
+            ?? (data.tenant_id ? `组织 #${data.tenant_id}` : null),
+        permissions: new Set(permissions.map((permission) => (
+            typeof permission === 'string' ? permission : permission?.key ?? permission?.name
+        )).filter(Boolean)),
+    };
+}
+
+const guestSession = { status: 'guest', user: null };
+
+export function AuthProvider({ children, enabled = true }) {
+    const [session, setSession] = useState({ status: 'loading', user: null });
+    const request = useRef(null);
+
+    const acceptSession = useCallback((response) => {
+        request.current?.abort();
+        const result = normalizeSession(response);
+        setApiSession(response);
+        setSession(result);
+        return result;
+    }, []);
+
+    const refresh = useCallback(async () => {
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        try {
+            const response = await api(`${MES_API}/me`, { signal: controller.signal });
+            const result = normalizeSession(response);
+            if (!controller.signal.aborted) {
+                setApiSession(response);
+                setSession(result);
+            }
+            return result;
+        } catch (error) {
+            if (controller.signal.aborted) return null;
+            setApiSession(error.status === 401 ? null : undefined);
+            if (error.status === 401) {
+                setSession(guestSession);
+                return guestSession;
+            }
+            if (error.details?.force_password_change || error.details?.data?.force_password_change) {
+                const result = { status: 'password-change', user: null };
+                setSession(result);
+                return result;
+            }
+            setSession({ status: 'error', error, user: null });
+            throw error;
+        }
+    }, []);
+
+    useEffect(() => {
+        if (enabled) refresh().catch(() => {});
+        return () => request.current?.abort();
+    }, [enabled, refresh]);
+
+    const requirePasswordChange = useCallback(() => {
+        request.current?.abort();
+        setApiSession();
+        setSession({ status: 'password-change', user: null });
+    }, []);
+
+    const logout = useCallback(async () => {
+        try {
+            await api(`${MES_API}/auth/logout`, { method: 'POST', body: {} });
+        } catch (error) {
+            if (error.status !== 401) throw error;
+        }
+        request.current?.abort();
+        setApiSession(null);
+        setSession(guestSession);
+    }, []);
+
+    const value = useMemo(() => ({
+        ...session,
+        can: (permission) => can(permission, session.permissions),
+        hasAny: (perms) => hasAny(perms, session.permissions),
+        refresh,
+        acceptSession,
+        requirePasswordChange,
+        logout,
+    }), [session, refresh, acceptSession, requirePasswordChange, logout]);
+
+    return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+    const context = useContext(AuthContext);
+    if (!context) throw new Error('useAuth requires AuthProvider');
+    return context;
+}

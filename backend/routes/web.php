@@ -114,6 +114,10 @@ Route::prefix('install')->name('install.')->middleware(\App\Http\Middleware\Chec
 
 // Redirect root to installer, login, or dashboard depending on auth state.
 Route::get('/', function () {
+    if (config('execution.default_ui') === 'mes') {
+        return redirect()->to('/mes');
+    }
+
     if (! file_exists(storage_path('installed'))) {
         return redirect()->route('install.index');
     }
@@ -168,6 +172,7 @@ Route::get('/locale/{locale}', function (string $locale) {
 })->name('locale.switch');
 
 require __DIR__.'/station-terminal.php';
+require __DIR__.'/mes-v2.php';
 
 // Guest routes (unauthenticated)
 Route::middleware('guest')->group(function () {
