@@ -12,3 +12,4 @@ Route::get('/mes/{any?}', fn () => view('mes'))
     ->withoutMiddleware([EnsurePasswordChanged::class, EnsureAfterSalesScope::class, HandleInertiaRequests::class])
     ->where('any', '.*')
     ->name('mes.shell');
+require __DIR__.'/mes-api-engineering.php';

@@ -1,0 +1,181 @@
+<?php
+
+namespace App\Http\Requests\Api\Mes\Engineering;
+
+use App\Models\BomItem;
+use App\Models\Line;
+use App\Models\ProcessSegment;
+use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
+use App\Models\ProductType;
+use App\Models\Workstation;
+use App\Models\WorkstationType;
+use App\Services\Execution\Execution;
+use App\Services\Traceability\ShippedUnitTrace;
+use Closure;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Auth\AuthenticationException;
+use Illuminate\Cache\Repository;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\RecordNotFoundException;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Session\Middleware\AuthenticateSession;
+use Illuminate\Session\TokenMismatchException;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
+
+/** The engineering endpoints use the web session and always answer in JSON. */
+class EngineeringEndpoint
+{
+    public function handle(Request $request, Closure $next, string $grant = 'engineer'): JsonResponse
+    {
+        $request->headers->set('Accept', 'application/json');
+
+        try {
+            $actor = $request->user('web');
+            if (! $actor) {
+                return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
+            }
+
+            $response = app(AuthenticateSession::class)->handle($request, function (Request $request) use ($actor, $grant, $next) {
+                abort_if($actor->force_password_change, 403, 'Change your password before continuing.');
+                abort_if($actor->isWorkstationAccount() || $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+                $engineer = Execution::can($actor, Execution::ENGINEER);
+                $quality = Execution::can($actor, Execution::QUALITY);
+                $production = $actor->can('administerProduction', Line::class);
+                $allowed = match ($grant) {
+                    'read' => $engineer || $quality || $production,
+                    'route' => $engineer || $quality,
+                    'quality' => $quality,
+                    'production' => $production,
+                    'configure' => $engineer || $production,
+                    'capability' => $engineer || $actor->can('administerDirectory', WorkstationType::class),
+                    default => $engineer,
+                };
+                if (! $allowed) {
+                    $required = match ($grant) {
+                        'read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production'],
+                        'route' => [Execution::ENGINEER, Execution::QUALITY],
+                        'quality' => [Execution::QUALITY],
+                        'production' => ['tab:production'],
+                        'configure' => [Execution::ENGINEER, 'tab:production'],
+                        'capability' => [Execution::ENGINEER, 'tab:structure'],
+                        default => [Execution::ENGINEER],
+                    };
+
+                    return self::error(403, 'FORBIDDEN', 'Permission denied.', ['required_permissions' => $required]);
+                }
+
+                return app(ValidateCsrfToken::class)->handle($request, function (Request $request) use ($actor, $next) {
+                    $this->bind($request, $actor->tenant_id);
+
+                    return $next($request);
+                });
+            });
+            // Laravel may render a controller exception inside the routing
+            // pipeline before returning to middleware. Normalize that exception
+            // alongside failures thrown by session, CSRF and scoped binding.
+            if (($response->exception ?? null) instanceof Throwable) {
+                return $this->renderFailure($response->exception);
+            }
+
+            return $response;
+        } catch (Throwable $exception) {
+            return $this->renderFailure($exception, reportUnexpected: true);
+        }
+    }
+
+    private function renderFailure(Throwable $exception, bool $reportUnexpected = false): JsonResponse
+    {
+        try {
+            throw $exception;
+        } catch (AuthenticationException) {
+            return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
+        } catch (TokenMismatchException) {
+            return self::error(419, 'CSRF_MISMATCH', 'The session token expired. Refresh it and retry.');
+        } catch (ValidationException $exception) {
+            return self::error(422, 'VALIDATION_FAILED', $exception->getMessage(), ['errors' => $exception->errors()]);
+        } catch (ModelNotFoundException|RecordNotFoundException) {
+            return self::error(404, 'NOT_FOUND', 'Resource not found.');
+        } catch (AuthorizationException) {
+            return self::error(403, 'FORBIDDEN', 'Permission denied.', ['required_permissions' => []]);
+        } catch (UniqueConstraintViolationException) {
+            return self::error(409, 'STATE_CONFLICT', 'A resource with that identifier already exists.');
+        } catch (HttpExceptionInterface $exception) {
+            return match ($exception->getStatusCode()) {
+                403 => self::error(403, 'FORBIDDEN', $exception->getMessage() ?: 'Permission denied.', ['required_permissions' => []]),
+                404 => self::error(404, 'NOT_FOUND', 'Resource not found.'),
+                default => self::error($exception->getStatusCode(), 'REQUEST_FAILED', 'The request could not be completed.'),
+            };
+        } catch (Throwable $exception) {
+            if ($reportUnexpected) {
+                report($exception);
+            }
+
+            return self::error(500, 'SERVER_ERROR', 'The request could not be completed.');
+        }
+    }
+
+    private function bind(Request $request, ?int $tenantId): void
+    {
+        $route = $request->route();
+        foreach ($route->parameters() as $name => $value) {
+            if ($name === 'requestId' || $name === 'unmatched') {
+                continue;
+            }
+            $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            abort_if($id === false, 404);
+            $query = match ($name) {
+                'product' => ProductType::where('tenant_id', $tenantId),
+                'revision' => ProductRevision::whereHas('productType', fn ($products) => $products->where('tenant_id', $tenantId)),
+                'template' => ProcessTemplate::where('tenant_id', $tenantId)
+                    ->whereHas('productType', fn ($products) => $products->where('tenant_id', $tenantId)),
+                'item' => BomItem::where('process_template_id', $route->parameter('template')->id),
+                'line' => Line::where('tenant_id', $tenantId),
+                'workstation' => Workstation::whereHas('line', fn ($lines) => $lines->where('tenant_id', $tenantId)),
+                'capability' => WorkstationType::availableTo($tenantId),
+                'segment' => ProcessSegment::where('tenant_id', $tenantId),
+            };
+            $route->setParameter($name, $query->findOrFail($id));
+        }
+    }
+
+    public static function ok(mixed $data = null, int $status = 200, array $extra = []): JsonResponse
+    {
+        return response()->json(['ok' => true, 'data' => $data, ...$extra], $status)
+            ->header('Cache-Control', 'private, no-store');
+    }
+
+    public static function page(LengthAwarePaginator $page, ?callable $map = null): JsonResponse
+    {
+        return self::ok($map ? $page->getCollection()->map($map) : $page->items(), extra: ['meta' => self::pagination($page)]);
+    }
+
+    public static function pagination(LengthAwarePaginator $page): array
+    {
+        return [
+            'page' => $page->currentPage(), 'per_page' => $page->perPage(),
+            'total' => $page->total(), 'last_page' => $page->lastPage(),
+        ];
+    }
+
+    public static function receipts(): Repository
+    {
+        return Cache::build([
+            'driver' => 'database', 'connection' => DB::getDefaultConnection(), 'table' => 'cache',
+        ]);
+    }
+
+    public static function error(int $status, string $code, string $message, array $extra = []): JsonResponse
+    {
+        return response()->json(['ok' => false, 'code' => $code, 'message' => $message, ...$extra], $status)
+            ->header('Cache-Control', 'private, no-store');
+    }
+}

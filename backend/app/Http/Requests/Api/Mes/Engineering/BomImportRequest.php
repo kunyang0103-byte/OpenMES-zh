@@ -1,0 +1,113 @@
+<?php
+
+namespace App\Http\Requests\Api\Mes\Engineering;
+
+use App\Models\BomItem;
+use App\Services\Import\SpreadsheetReader;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use PhpOffice\PhpSpreadsheet\Reader\Exception as SpreadsheetException;
+use RuntimeException;
+
+class BomImportRequest extends EngineeringRequest
+{
+    private const LIMIT = 1000;
+
+    protected function prepareForValidation(): void
+    {
+        if ($this->route()->getActionMethod() === 'commitImport') {
+            $this->merge(['idempotency_key' => $this->header('Idempotency-Key')]);
+        }
+    }
+
+    public function rules(): array
+    {
+        $nested = $this->route('template') !== null;
+        $template = $nested ? 'missing' : 'required|integer|min:1';
+
+        return $this->route()->getActionMethod() === 'previewImport'
+            ? ['template_id' => $template, 'file' => 'required|file|max:10240|mimes:csv,txt,xlsx,xls|extensions:csv,xlsx,xls']
+            : [
+                'template_id' => $nested ? 'missing' : 'sometimes|integer|min:1',
+                'token' => ['required', 'string', 'regex:/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i'],
+                'idempotency_key' => ($nested ? 'required' : 'nullable').'|uuid',
+            ];
+    }
+
+    public function parsedRows(SpreadsheetReader $reader): array
+    {
+        $file = $this->file('file');
+        $extension = strtolower($file->getClientOriginalExtension());
+        $path = $file->getPathname();
+        // SpreadsheetReader selects the parser by extension. PHP uploads use
+        // generated filenames, so only spreadsheet inputs need a temporary copy.
+        $temporary = $extension === 'csv' ? null : tempnam(sys_get_temp_dir(), 'mes-bom-');
+        $spreadsheet = $temporary ? $temporary.'.'.$extension : null;
+        try {
+            if ($extension !== 'csv') {
+                if (! $spreadsheet || ! copy($path, $spreadsheet)) {
+                    throw new RuntimeException('Could not stage spreadsheet.');
+                }
+                $path = $spreadsheet;
+            }
+            $parsed = $reader->read($path, limit: self::LIMIT);
+        } catch (RuntimeException|SpreadsheetException) {
+            throw ValidationException::withMessages(['file' => 'The BOM import file could not be read.']);
+        } finally {
+            if ($spreadsheet && is_file($spreadsheet)) {
+                unlink($spreadsheet);
+            }
+            if ($temporary) {
+                unlink($temporary);
+            }
+        }
+        if ($parsed['total'] === 0 || $parsed['total'] > self::LIMIT) {
+            throw ValidationException::withMessages(['file' => 'The BOM import must have between 1 and 1000 rows.']);
+        }
+
+        $columns = [];
+        $rowRules = [
+            ...BomItemRequest::AMOUNTS,
+            'material_code' => 'required|string|max:50',
+            'product_type_code' => 'nullable|string|max:50',
+            'process_template_version' => 'nullable|integer|between:1,2147483647',
+            'template_step_id' => 'nullable|integer|min:1',
+            'per' => ['nullable', Rule::in(BomItem::PER)],
+            'consumed_at' => 'nullable|in:start,during,end',
+        ];
+        foreach ($parsed['headers'] as $header) {
+            $column = str_replace(' ', '_', mb_strtolower($header));
+            $column = match ($column) {
+                'qty', 'quantity' => 'quantity_per_unit',
+                'component_code' => 'material_code',
+                'product_code' => 'product_type_code',
+                default => $column,
+            };
+            if (! array_key_exists($column, $rowRules) || in_array($column, $columns, true)) {
+                throw ValidationException::withMessages(['file' => 'The import contains an unsupported or duplicated column: '.$header]);
+            }
+            $columns[$header] = $column;
+        }
+        if (array_diff(['material_code', 'quantity_per_unit'], $columns) !== []) {
+            throw ValidationException::withMessages(['file' => 'Include material_code and quantity_per_unit columns.']);
+        }
+
+        return array_map(function (array $row) use ($columns, $rowRules) {
+            $input = [];
+            foreach ($columns as $header => $column) {
+                if ($row[$header] !== '') {
+                    $input[$column] = $row[$header];
+                }
+            }
+            $validator = Validator::make($input, $rowRules);
+            $errors = $validator->errors()->toArray();
+
+            return [
+                'row' => $row[SpreadsheetReader::ROW_KEY],
+                'values' => $errors === [] ? $validator->validated() : [],
+                'errors' => $errors,
+            ];
+        }, $parsed['rows']);
+    }
+}
