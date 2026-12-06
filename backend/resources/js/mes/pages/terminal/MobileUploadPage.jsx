@@ -1,6 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Camera } from 'lucide-react';
-import { useParams } from 'react-router-dom';
 import { PageTransition } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -18,8 +17,7 @@ function closedMessage(error) {
 }
 
 export function MobileUploadPage() {
-    const { token: pathToken } = useParams();
-    const [token] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('token') || pathToken);
+    const [token] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('token'));
     const [photo, setPhoto] = useState(null);
     const [receipt, setReceipt] = useState(null);
     const [failure, setFailure] = useState(null);
@@ -35,10 +33,10 @@ export function MobileUploadPage() {
         || (remaining === 0 ? '上传链接已过期。' : data?.remaining_uploads === 0 ? '上传次数已用完。' : '');
 
     useLayoutEffect(() => {
-        if (window.location.hash || window.location.pathname !== '/mes/mobile-upload') {
+        if (window.location.hash || window.location.search) {
             window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
         }
-    }, [pathToken]);
+    }, []);
     useEffect(() => () => upload.current?.abort(), []);
 
     async function submit(event) {

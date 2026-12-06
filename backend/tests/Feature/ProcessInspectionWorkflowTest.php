@@ -467,7 +467,15 @@ class ProcessInspectionWorkflowTest extends TestCase
             'operation' => (string) Str::uuid()], ['Accept' => 'application/json', ...$headers])->assertOk();
         $send('inspection_sign', ['role' => 'self'])->assertOk();
         $send('inspection_sign', ['role' => 'mutual'])->assertUnprocessable();
-        $credentials = ['role' => 'mutual', 'quality_method' => 'password', 'signer_id' => $this->fixture['users']['quality']->id];
+        $checker = $this->fixture['users']['quality'];
+        $checker->update(['worker_id' => Worker::factory()->create()->id]);
+        $checker->givePermissionTo(Execution::OPERATE);
+        app(StationBadgeAccess::class)->assign($admin, $checker->id, '70000534');
+        $badge = ['role' => 'mutual', 'badge_code' => '70000534'];
+        $send('inspection_sign', [...$badge, 'quality_method' => 'badge'])->assertUnprocessable()->assertJsonValidationErrors('quality_challenge');
+        $challenge = $this->postJson('/station-terminal/inline/inspection/sign/challenge', [...$common, ...$badge], $headers)
+            ->assertOk()->json('data.challenge');
+        $credentials = [...$badge, 'quality_method' => 'password', 'signer_id' => $checker->id, 'quality_challenge' => $challenge];
         $send('inspection_sign', [...$credentials, 'quality_credential' => 'invalid'])->assertUnprocessable();
         $send('inspection_sign', [...$credentials, 'quality_credential' => ProcessInspectionFixture::PASSWORD])
             ->assertOk()->assertJsonPath('status', 'completed');

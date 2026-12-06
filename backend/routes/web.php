@@ -65,6 +65,7 @@ use App\Http\Controllers\Web\Packaging\UnitCartonController;
 use App\Http\Controllers\Web\QualityControlTaskController;
 use App\Http\Controllers\Web\RegisterController;
 use App\Http\Controllers\Web\Supervisor\DashboardController as SupervisorDashboardController;
+use App\Http\Middleware\RedirectMesBrowserEntry;
 use Illuminate\Support\Facades\Route;
 
 // Installation routes (blocked after installation)
@@ -114,10 +115,6 @@ Route::prefix('install')->name('install.')->middleware(\App\Http\Middleware\Chec
 
 // Redirect root to installer, login, or dashboard depending on auth state.
 Route::get('/', function () {
-    if (config('execution.default_ui') === 'mes') {
-        return redirect()->to('/mes');
-    }
-
     if (! file_exists(storage_path('installed'))) {
         return redirect()->route('install.index');
     }
@@ -156,6 +153,8 @@ Route::get('/', function () {
 
     return redirect()->route('login');
 });
+
+Route::get('/{mesEntry}', fn () => abort(404))->whereIn('mesEntry', array_keys(RedirectMesBrowserEntry::ALIASES));
 
 Route::get('/offline', function () {
     return view('offline');

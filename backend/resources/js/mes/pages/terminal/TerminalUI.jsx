@@ -58,11 +58,11 @@ export function useStationDocument(path, sessionId, type) {
         if (!path || !sessionId) return;
         const controller = new AbortController();
         fetchDocument(path, sessionId, controller.signal, type)
-            .then((data) => { if (!controller.signal.aborted) setResult({ path, sessionId, data }); })
-            .catch((error) => { if (!controller.signal.aborted) setResult({ path, sessionId, error }); });
+            .then((data) => { if (!controller.signal.aborted) setResult({ path, sessionId, type, data }); })
+            .catch((error) => { if (!controller.signal.aborted) setResult({ path, sessionId, type, error }); });
         return () => controller.abort();
     }, [path, sessionId, type]);
-    return result?.path === path && result?.sessionId === sessionId ? result : null;
+    return result?.path === path && result?.sessionId === sessionId && result?.type === type ? result : null;
 }
 
 export function Pulse({ active, danger, children, ...props }) {

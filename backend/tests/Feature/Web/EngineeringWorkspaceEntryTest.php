@@ -125,6 +125,7 @@ class EngineeringWorkspaceEntryTest extends TestCase
 
     public function test_engineer_uses_the_product_types_home_when_returning_to_root(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         $installed = storage_path('installed');
         $created = ! is_file($installed);
         if ($created) {

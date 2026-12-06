@@ -55,7 +55,12 @@ class ShippingController
         $row = $this->find($request, $shipment);
         Gate::authorize('view', $row);
 
-        return ExecutionJson::success($this->shipment($row, true));
+        $data = $this->shipment($row) + ['recent_scans' => $row->scans()->reorder()->latest('id')->limit(200)->get()];
+        if (Gate::allows('viewIssueDocuments', $row)) {
+            $data['issue_documents'] = $this->issueDocuments($row);
+        }
+
+        return ExecutionJson::success($data);
     }
 
     public function change(ExecutionRequest $request, int $shipment, ?int $item = null)
@@ -79,11 +84,15 @@ class ShippingController
                 ->where('d.shipment_id', $row->id)->where('u.tenant_id', $actor->tenant_id)
                 ->orderBy('u.id')->get(['u.serial_no as serial', 'b.carton_no as carton', 'p.pallet_no as pallet', 'l.line_no as sales_line']);
 
-            return ExecutionJson::success([
+            $result = [
                 'shipment' => $this->shipment($row),
                 'packing_list' => ['shipment_no' => $row->shipment_no, 'items' => $units],
-                'issue_documents' => $this->issueDocuments($row),
-            ]);
+            ];
+            if (Gate::allows('viewIssueDocuments', $row)) {
+                $result['issue_documents'] = $this->issueDocuments($row);
+            }
+
+            return ExecutionJson::success($result);
         }
         $station = $data['workstation_id'] ?? $request->session()->get('selected_workstation_id') ?? $actor->workstation_id;
         if ($station) {
@@ -101,22 +110,17 @@ class ShippingController
         return Shipment::where('tenant_id', $request->user()->tenant_id)->findOrFail($id);
     }
 
-    private function shipment(Shipment $shipment, bool $scans = false): array
+    private function shipment(Shipment $shipment): array
     {
         $items = $shipment->items()->where('tenant_id', $shipment->tenant_id)->with('pallet', 'carton', 'loadedBy:id,name')->orderBy('id')->get();
         $counts = $this->loading->unitCounts($items);
-        $data = ShipmentPresenter::header($shipment) + [
+
+        return ShipmentPresenter::header($shipment) + [
             'sales_order' => $shipment->erp_reference,
             'items' => $items->map(fn ($item) => [...$item->only('id', 'unit_type', 'identifier', 'loaded_at'),
                 'unit_count' => $counts[$item->id] ?? 0, 'loaded_by' => $item->loadedBy?->only('id', 'name')]),
             'totals' => $this->loading->totals($shipment),
         ];
-        if ($scans) {
-            $data['recent_scans'] = $shipment->scans()->reorder()->latest('id')->limit(200)->get();
-            $data['issue_documents'] = $this->issueDocuments($shipment);
-        }
-
-        return $data;
     }
 
     private function issueDocuments(Shipment $shipment): array

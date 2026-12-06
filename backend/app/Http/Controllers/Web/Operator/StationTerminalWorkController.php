@@ -76,7 +76,7 @@ class StationTerminalWorkController
             $job = $this->work->orderJob($order, $station, $actor);
         }
         abort_unless($job && (int) $job['step'] === $step, 404);
-        $reference = $this->work->referencePhotos($job)->firstWhere('id', $photo);
+        $reference = $this->work->referencePhotos($job, $station, $actor)->firstWhere('id', $photo);
         abort_unless($reference && Storage::exists($reference->storage_path), 404);
 
         return Storage::response($reference->storage_path, null, [

@@ -167,7 +167,9 @@ export default function MesShell() {
                     </Button>
                     <nav className="mes-breadcrumb" aria-label="页面位置">
                         {group && <><span>{group.title}</span><ChevronRight size={14} aria-hidden="true" /></>}
-                        {page === pages.order && <><Link to={pages.orders.path}>{pages.orders.title}</Link><ChevronRight size={14} aria-hidden="true" /></>}
+                        {page === pages.order && canAccessPage(pages.orders, { hasAny, role }) && <>
+                            <Link to={pages.orders.path}>{pages.orders.title}</Link><ChevronRight size={14} aria-hidden="true" />
+                        </>}
                         <span aria-current="page">{page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">

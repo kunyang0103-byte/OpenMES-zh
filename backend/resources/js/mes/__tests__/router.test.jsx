@@ -93,6 +93,12 @@ describe('MES navigation', () => {
         expect(container.querySelector('main h2')).toBeNull();
     });
 
+    it('hides the orders breadcrumb on a denied After Sales order route', async () => {
+        await mount('/mes/orders/123', ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
+        expect((await find('main .mes-alert')).textContent).toContain('无权访问');
+        expect(container.querySelector('.mes-breadcrumb a[href="/mes/orders"]')).toBeNull();
+    });
+
     it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings'])('keeps After Sales out of %s with overlapping grants', async (path) => {
         await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
         expect((await find('.mes-alert')).textContent).toContain('无权访问');
@@ -164,16 +170,11 @@ describe('MES forced password change', () => {
 });
 
 describe('MES mobile upload grant', () => {
-    it.each([
-        ['/mes/mobile-upload#token=fragment-grant', 'fragment-grant'],
-        ['/mes/mobile-upload/path-grant#token=fragment-grant', 'fragment-grant'],
-        ['/mes/mobile-upload/path-grant', 'path-grant'],
-        ['/mes/mobile-photo#token=old-qr-grant', 'old-qr-grant'],
-    ])('clears the URL before requesting upload metadata from %s', async (url, token) => {
-        await mount(url, [], { fetcher: async (path, options) => {
+    it('clears the fragment before requesting upload metadata', async () => {
+        await mount('/mes/mobile-upload#token=fragment-grant', [], { fetcher: async (path, options) => {
             expect(window.location.pathname + window.location.hash).toBe('/mes/mobile-upload');
             expect(path).toBe('/api/mes/v1/mobile-upload/info');
-            expect(options.headers['X-Inspection-Token']).toBe(token);
+            expect(options.headers['X-Inspection-Token']).toBe('fragment-grant');
             expect(options.credentials).toBe('omit');
             return Response.json({ data: { item_label: '接线照片', remaining_uploads: 5 } });
         } });
@@ -181,4 +182,13 @@ describe('MES mobile upload grant', () => {
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['/mes/mobile-upload/path-grant', '/mes/mobile-upload/path-grant#token=fragment-grant', '/mes/mobile-photo#token=old-grant'])(
+        'rejects the obsolete grant URL %s',
+        async (path) => {
+            await mount(path, [], { authenticated: false });
+            expect((await find('h1')).textContent).toBe('页面不存在');
+            expect(fetch.mock.calls.map(([url]) => url)).toEqual(['/api/mes/v1/me']);
+        },
+    );
 });

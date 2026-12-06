@@ -266,6 +266,7 @@ class PinLoginTest extends TestCase
 
     public function test_login_page_shows_pin_tab_when_enabled(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         $this->enablePinLogin();
 
         // The "Quick PIN" tab is rendered client-side from the pinEnabled prop.
@@ -278,6 +279,7 @@ class PinLoginTest extends TestCase
 
     public function test_login_page_hides_pin_tab_when_disabled(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         $this->get('/login')
             ->assertStatus(200)
             ->assertInertia(fn (AssertableInertia $page) => $page

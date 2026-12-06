@@ -183,7 +183,7 @@ class SystemSettingsLanguageTest extends TestCase
     {
         // Under Octane the boot-time locale is reused for every request of a
         // worker; config('app.locale') stands in for that stale value here.
-        config(['app.locale' => 'en']);
+        config(['app.locale' => 'en', 'execution.default_ui' => 'legacy']);
         app()->setLocale('en');
         DB::table('system_settings')->updateOrInsert(['key' => 'language'], ['value' => json_encode('pl')]);
 
@@ -194,6 +194,7 @@ class SystemSettingsLanguageTest extends TestCase
 
     public function test_a_session_choice_still_wins_over_the_system_language(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         DB::table('system_settings')->updateOrInsert(['key' => 'language'], ['value' => json_encode('pl')]);
 
         $this->withSession(['locale' => 'en'])->get('/login')->assertOk();

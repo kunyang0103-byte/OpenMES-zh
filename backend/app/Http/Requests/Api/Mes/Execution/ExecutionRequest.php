@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Execution;
 
+use App\Http\Requests\Execution\InspectionActionRequest;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use Illuminate\Foundation\Http\FormRequest;
@@ -73,6 +74,7 @@ class ExecutionRequest extends FormRequest
         $inspection = [...$focus, ...$station, 'unit_id' => $optionalId];
         $key = ['required', 'string', 'regex:/^[a-z][a-z0-9_]{0,39}$/'];
         $action = [...$inspection, 'action_id' => $key];
+        $terminalMutual = $this->routeIs('mes-inline.sign') && $this->input('role') === 'mutual';
         $file = ['original' => 'required|file|max:10240'];
         $task = ['task' => 'required|uuid'];
         $inlineTest = [...$focus, 'unit_id' => $requiredId, ...$task];
@@ -129,10 +131,12 @@ class ExecutionRequest extends FormRequest
             'evidence-upload' => [...$action, 'item_id' => $key, 'photo' => ProcessInspectionService::PHOTO_RULE],
             'evidence-delete' => [...$inspection, 'action_id' => 'sometimes|string|max:40', 'item_id' => 'sometimes|string|max:40', 'reason' => $reason],
             'mobile-token' => [...$action, 'item_id' => $key],
-            'sign' => [...$action, 'role' => 'required|in:self,mutual', 'quality_method' => 'sometimes|in:session,badge,password,pin',
+            'sign' => [...$action, 'role' => 'required|in:self,mutual',
+                'quality_method' => 'sometimes|in:session,badge,password,pin',
                 'signer_id' => $optionalId, 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
                 'quality_challenge' => 'sometimes|string|max:4096',
-                'badge_code' => 'required_if:quality_method,badge|'.($this->routeIs('mes-inline.*') ? 'required_if:role,mutual|' : '').'string|max:100'],
+                'badge_code' => 'required_if:quality_method,badge|string|max:100',
+                ...($terminalMutual ? InspectionActionRequest::terminalMutualRules() : [])],
             'sign-prepare' => [...$action, 'role' => 'required|in:mutual', 'badge_code' => $text, 'signer_id' => $optionalId],
             'ng-hold' => [...$inspection, 'reason' => 'sometimes|string|max:1500'],
             'mobile-upload' => ['photo' => ProcessInspectionService::PHOTO_RULE],

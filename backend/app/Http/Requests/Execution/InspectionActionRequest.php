@@ -10,6 +10,16 @@ use Illuminate\Foundation\Http\FormRequest;
 
 class InspectionActionRequest extends FormRequest
 {
+    public static function terminalMutualRules(): array
+    {
+        return [
+            'quality_method' => 'required|in:pin,password',
+            'quality_credential' => 'required|string|max:512',
+            'quality_challenge' => 'required|string|max:4096',
+            'badge_code' => 'required|string|max:100',
+        ];
+    }
+
     public static function actionRules(string $kind): ?array
     {
         $id = 'required|integer|min:1';

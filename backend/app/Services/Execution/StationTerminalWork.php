@@ -55,7 +55,7 @@ class StationTerminalWork
             }
             $focused ??= $this->forUnit($unit, $station, $actor, session: $session);
             if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
-                return $this->deskJob($focused);
+                return $this->deskJob($focused, $station, $actor);
             }
         }
 
@@ -72,12 +72,12 @@ class StationTerminalWork
             $unit = SerialUnit::find($run->serial_unit_id);
             if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))
                 && ($job['mine'] || ! $focused)) {
-                return $this->deskJob($job);
+                return $this->deskJob($job, $station, $actor);
             }
         }
 
         if ($focused) {
-            return $this->deskJob($focused);
+            return $this->deskJob($focused, $station, $actor);
         }
 
         $waiting = null;
@@ -92,13 +92,13 @@ class StationTerminalWork
                 $unit->setRelation('workOrder', $order);
                 $job = $this->forUnit($unit, $station, $actor, session: $session);
                 if ($job && ! $job['waiting']) {
-                    return $this->deskJob($job, $waiting);
+                    return $this->deskJob($job, $station, $actor, $waiting);
                 }
                 $waiting ??= $job['waiting'] ?? null;
             }
             $job = $this->orderJob($order, $station, $actor);
             if ($job && ! $job['waiting']) {
-                return $this->deskJob($job, $waiting);
+                return $this->deskJob($job, $station, $actor, $waiting);
             }
             $waiting ??= $job['waiting'] ?? null;
         }
@@ -106,9 +106,9 @@ class StationTerminalWork
         return ['job' => null, 'waiting' => $waiting ?? '当前没有分配到本工位的可执行作业。'];
     }
 
-    private function deskJob(array $job, ?string $waiting = null): array
+    private function deskJob(array $job, Workstation $station, User $actor, ?string $waiting = null): array
     {
-        $job['reference_photos'] = $this->referencePhotos($job)->map(fn (ProcessTemplatePhoto $photo) => [
+        $job['reference_photos'] = $this->referencePhotos($job, $station, $actor)->map(fn (ProcessTemplatePhoto $photo) => [
             'id' => $photo->id, 'caption' => $photo->caption,
             'url' => route('station-terminal.reference-photo', [
                 'order' => $job['order_id'], 'step' => $job['step'], 'photo' => $photo->id, 'unit' => $job['unit'],
@@ -118,8 +118,24 @@ class StationTerminalWork
         return compact('job', 'waiting');
     }
 
-    public function referencePhotos(array $job): Collection
+    public function referencePhotos(array $job, Workstation $station, User $actor): Collection
     {
+        $order = $this->orders($station, $actor)->find($job['order_id']);
+        if (! $order) {
+            return collect();
+        }
+        $step = Execution::step(Execution::plan($job['release']), $job['step']);
+        if (! $this->qualified($order, $step, $station, $actor)) {
+            return collect();
+        }
+        if ($job['unit'] !== null) {
+            $card = DB::table('execution_cards')->where('serial_unit_id', $job['unit'])
+                ->where('work_order_id', $order->id)->where('release_id', $job['release'])->first();
+            if (! $card || (($assigned = $this->assignments->actual($card, $step)) !== null && $assigned !== $station->id)) {
+                return collect();
+            }
+        }
+
         $template = DB::table('execution_releases as r')->join('product_revisions as v', 'v.id', '=', 'r.product_revision_id')
             ->join('work_orders as o', 'o.id', '=', 'r.work_order_id')
             ->join('process_templates as t', 't.id', '=', 'v.process_template_id')
@@ -374,10 +390,13 @@ class StationTerminalWork
                 && $test['reports']->contains(fn ($report) => $report->status === 'review' && $report->task_id === $test['task']);
 
             $policy = $step['test_report'] ?? [];
+            $canEnterManually = ($policy['mode'] ?? null) === 'manual' && $job['mine']
+                && ($test['can_test'] ?? false) && $test['mine'] && (int) $test['station'] === $station->id
+                && $this->qualified($unit->workOrder, $step, $station, $actor, critical: true);
 
             return ['kind' => 'test', 'name' => '本台设备测试', 'test' => $test, 'review_pending' => $reviewPending,
                 'mode' => $policy['mode'] ?? null,
-                'measurement_definitions' => ($policy['mode'] ?? null) === 'manual' ? ($policy['measurements'] ?? []) : []];
+                'measurement_definitions' => $canEnterManually ? $policy['measurements'] : []];
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
             && ! DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'],

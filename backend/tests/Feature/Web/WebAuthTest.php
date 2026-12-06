@@ -22,6 +22,7 @@ class WebAuthTest extends TestCase
 
     public function test_login_page_is_accessible(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         $response = $this->get('/login');
 
         $response->assertStatus(200);

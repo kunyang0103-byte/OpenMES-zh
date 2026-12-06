@@ -53,6 +53,7 @@ class OperatorHandoffTest extends TestCase
 
     public function test_shared_station_discards_prior_session_and_only_restores_an_authorized_account(): void
     {
+        config(['execution.default_ui' => 'legacy']);
         $incoming = User::factory()->operator()->create();
         $incoming->lines()->attach($this->line);
         $this->leaveStation();
@@ -86,7 +87,7 @@ class OperatorHandoffTest extends TestCase
 
     public function test_handoff_keeps_the_unit_and_equipment_time_and_requires_a_new_qualified_person_to_scan(): void
     {
-        $this->travelTo(now()->setTime(9, 15));
+        $this->travelTo(now()->setDate(2026, 12, 3)->setTime(9, 15));
         $incoming = User::factory()->operator()->create()->givePermissionTo(Execution::OPERATE);
         $this->outgoing->givePermissionTo(Execution::OPERATE);
         $manager = User::factory()->supervisor()->create()->givePermissionTo(Execution::SUPERVISE);

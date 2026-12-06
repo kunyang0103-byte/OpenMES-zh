@@ -337,7 +337,7 @@ class TerminalInlineController
         $type = $row instanceof Pallet ? 'pallet' : 'carton';
         $status = $row->status instanceof PalletStatus ? $row->status->value : $row->status;
         $params = ['type' => $type, 'container' => $row->id];
-        $pdf = $status === 'closed' ? route('mes-inline.packing-label', [...$params, 'format' => 'pdf'], false) : null;
+        $pdf = $status === 'closed' ? route('mes-inline.packing-label-pdf', $params, false) : null;
         $zpl = $status === 'closed' ? route('mes-inline.packing-label', [...$params, 'format' => 'zpl'], false) : null;
 
         return ['id' => $row->id, 'type' => $type, 'code' => $row->pallet_no ?? $row->carton_no, 'status' => $status,

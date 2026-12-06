@@ -25,6 +25,7 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Quality\InboundInspectionService;
 use App\Services\Traceability\ShippedUnitTrace;
+use Database\Seeders\LabelTemplatesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -93,7 +94,6 @@ class MesExecutionBffTest extends TestCase
         ProcessInspectionFixture::qualify($this->fixture);
         $sheet = InspectionSampleTemplates::waterRefillUnit();
         $sheet['items'][0]['precision'] = 6;
-        $sheet['mutual_reauth'] = true;
         ProcessInspectionFixture::publish($this->fixture, ProcessInspectionFixture::design($this->fixture, [
             ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
             ['station' => 1, 'actions' => [['water', 'inspection_sheet', $sheet], ['finish', 'finish_step', []]]],
@@ -160,8 +160,11 @@ class MesExecutionBffTest extends TestCase
         $this->assignBadge('quality', '70000534');
         $signature = self::INLINE.'/inspection/sign';
         $mutual = ['focus' => $focus, 'action_id' => 'water', 'role' => 'mutual', 'badge_code' => '70000534'];
-        $this->postJson($signature, [...$mutual, 'badge_code' => '70000533'], $headers)->assertForbidden();
-        $this->postJson($signature, $mutual, $headers)->assertUnprocessable()->assertJsonValidationErrors('quality_method');
+        $this->postJson($signature.'/challenge', [...$mutual, 'badge_code' => '70000533'], $headers)->assertForbidden();
+        $this->postJson($signature, $mutual, $headers)->assertUnprocessable()->assertJsonValidationErrors(['quality_method', 'quality_challenge']);
+        $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'inspection_sign', 'action_id' => 'water',
+            'role' => 'mutual', 'badge_code' => '70000534', 'quality_method' => 'badge', 'operation' => (string) Str::uuid()], $headers)
+            ->assertUnprocessable()->assertJsonValidationErrors(['quality_method', 'quality_challenge']);
         $challenge = $this->postJson($signature.'/challenge', $mutual, $headers)->assertOk()->json('data.challenge');
         $credentials = [...$mutual, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
         unset($credentials['badge_code']);
@@ -306,6 +309,10 @@ class MesExecutionBffTest extends TestCase
             ->assertOk()->assertJsonPath('status', 'started');
         $this->getJson('/station-terminal/work?'.http_build_query($focus), $badge)->assertOk()
             ->assertJsonPath('job.next.measurement_definitions.0', ['id' => 'pressure', 'unit' => 'MPa', 'min' => 1, 'max' => 1.5]);
+        $operator->revokePermissionTo(Execution::DEVICE);
+        $this->getJson('/station-terminal/work?'.http_build_query($focus), $badge)->assertOk()
+            ->assertJsonPath('job.next.measurement_definitions', []);
+        $operator->givePermissionTo(Execution::DEVICE);
         $body = ['focus' => json_encode($focus), 'task' => $task, 'run_key' => 'MANUAL-API', 'verdict' => 'pass',
             'ended_at' => now()->toIso8601String(), 'reason' => 'Manual readings recorded.',
             'measurements' => json_encode([['id' => 'pressure', 'value' => '1.2', 'unit' => 'MPa']])];
@@ -354,6 +361,8 @@ class MesExecutionBffTest extends TestCase
             ->assertJsonPath('data.print_jobs.0.status', 'queued')->assertJsonStructure(['data' => ['container' => ['label_url', 'label_zpl_url']]]);
         $this->get("$packing?unit=$id", $badge)->assertOk()->assertJsonCount(2, 'data.print_jobs');
         $this->get("$packing/labels/carton/$carton/zpl", $badge)->assertOk()->assertHeader('Content-Type', 'application/zpl');
+        $this->seed(LabelTemplatesSeeder::class);
+        $this->get("/station-terminal/label/packing/carton/$carton", $badge)->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $this->postJson("$packing/labels/carton/$carton/result", ['status' => 'printed'], $badge)->assertOk()->assertJsonPath('data.status', 'printed');
         $this->postJson("$packing/put-away", [...$focus, 'bin' => $bin->code, 'pallet_id' => $pallet], $badge)->assertOk()
             ->assertJsonPath('data.stock_document.status', 'posted');
@@ -376,6 +385,8 @@ class MesExecutionBffTest extends TestCase
             ->assertJsonPath('data.packing_list.items.0.serial', $serial)->assertJsonCount(1, 'data.issue_documents')
             ->assertJsonStructure(['data' => ['issue_documents' => [['document_no', 'posted_at']]]])->json('data.issue_documents');
         $this->getJson($url)->assertOk()->assertJsonPath('data.issue_documents', $issueDocuments);
+        $this->useFixtureRole('operator')->withCookie(config('session.cookie'), Str::random(40))
+            ->get($url)->assertOk()->assertJsonMissingPath('data.issue_documents');
         $this->assertDatabaseHas('serial_units', ['id' => $id, 'status' => SerialUnit::STATUS_SHIPPED]);
 
         $afterSales = User::factory()->create(['tenant_id' => $operator->tenant_id, 'force_password_change' => false]);

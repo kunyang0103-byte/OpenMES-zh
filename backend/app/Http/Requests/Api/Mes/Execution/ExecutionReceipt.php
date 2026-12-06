@@ -45,9 +45,9 @@ class ExecutionReceipt
             }
             if ($receipt->recorded_at) {
                 $saved = json_decode(Crypt::decryptString($receipt->destination), true, flags: JSON_THROW_ON_ERROR);
-                $this->authorization->authorize(app(ExecutionRequest::class), $saved);
+                $body = $this->authorization->authorize(app(ExecutionRequest::class), $saved);
 
-                return response()->json($saved['body'], $saved['status']);
+                return response()->json($body, $saved['status']);
             }
 
             $response = $next($request);

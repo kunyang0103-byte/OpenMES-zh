@@ -36,7 +36,7 @@ export default function LabelPrintQueueDrawer({ open, close, queue, preview, sho
     const current = preview && (queue.jobs.find((job) => job.id === preview.id) ?? preview);
     const path = current && (zpl ? current.zpl_url : current.document_url);
     const document = useStationDocument(path, sessionId, zpl ? 'zpl' : 'pdf');
-    const pdf = useObjectUrl(!zpl ? document?.data : null);
+    const pdf = useObjectUrl(document?.type === 'pdf' ? document.data : null);
     const closePreview = () => { show(null); setZpl(false); };
     return <>
         <AnimatedDrawer open={open} onClose={close} title="待打标签">

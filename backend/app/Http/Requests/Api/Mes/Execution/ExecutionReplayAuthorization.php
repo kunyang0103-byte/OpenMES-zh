@@ -43,7 +43,7 @@ class ExecutionReplayAuthorization
         ]));
     }
 
-    public function authorize(ExecutionRequest $request, array $saved): void
+    public function authorize(ExecutionRequest $request, array $saved): array
     {
         $actor = $request->user();
         abort_unless(isset($saved['access']) && hash_equals($saved['access'], $this->accessStamp($actor)), 403,
@@ -64,8 +64,13 @@ class ExecutionReplayAuthorization
         if ($command === 'shipment-create') {
             $this->authorizeShipment($request, (int) $saved['body']['data']['id']);
         } elseif ($shipment = $request->route('shipment')) {
-            $this->authorizeShipment($request, (int) $shipment);
+            $row = $this->authorizeShipment($request, (int) $shipment);
+            if ($command === 'shipment-confirm' && Gate::denies('viewIssueDocuments', $row)) {
+                unset($saved['body']['data']['issue_documents']);
+            }
         }
+
+        return $saved['body'];
     }
 
     private function authorizeOrders(ExecutionRequest $request, array $data, bool $terminal): void
@@ -153,7 +158,7 @@ class ExecutionReplayAuthorization
         }
     }
 
-    private function authorizeShipment(ExecutionRequest $request, int $id): void
+    private function authorizeShipment(ExecutionRequest $request, int $id): Shipment
     {
         $actor = $request->user();
         $shipment = Shipment::where('tenant_id', $actor->tenant_id)->findOrFail($id);
@@ -175,5 +180,7 @@ class ExecutionReplayAuthorization
         foreach ($orders as $order) {
             Execution::order($order, $actor, lock: false);
         }
+
+        return $shipment;
     }
 }

@@ -51,13 +51,28 @@ export function isUncertain(error) {
         || (error.code === 'unexpected_response' && error.status >= 200 && error.status < 300);
 }
 
+const labelPaths = ['/station-terminal/label/', '/packaging/labels/', '/operator/receiving/'];
+
 export async function fetchDocument(path, workerSession, signal, type) {
     const url = new URL(path, window.location.origin);
     if (url.origin !== window.location.origin) throw new Error('文件地址无效。');
+    if (type === 'pdf') {
+        // Translate PDF links already saved in existing station print queues.
+        url.pathname = url.pathname.replace(
+            /^\/station-terminal\/inline\/packaging\/labels\/(carton|pallet)\/([1-9][0-9]{0,15})\/pdf$/,
+            '/station-terminal/label/packing/$1/$2',
+        );
+        if (/%2f|%5c/i.test(url.pathname) || !labelPaths.some((prefix) => url.pathname.startsWith(prefix))) {
+            throw new Error('标签地址无效。');
+        }
+    }
     const response = await fetch(url.pathname + url.search, {
         headers: { 'X-Station-Session': workerSession }, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
     });
     if (!response.ok) throw new Error('文件无法打开，请确认工位会话。');
+    if (type === 'pdf' && response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/pdf') {
+        throw new Error('无法预览此 PDF。');
+    }
     const blob = await response.blob();
     if (type === 'image' && !blob.type.startsWith('image/')) throw new Error('无法预览此图片。');
     return type === 'zpl' ? blob.text() : blob;

@@ -16,6 +16,12 @@ class SignInHookTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['execution.default_ui' => 'legacy']);
+    }
+
     /** @return array<string, mixed> */
     private function props(TestResponse $response): array
     {

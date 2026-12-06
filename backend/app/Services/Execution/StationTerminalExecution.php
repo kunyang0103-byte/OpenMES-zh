@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\MaterialLot;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportService;
@@ -172,7 +173,8 @@ class StationTerminalExecution
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
         if (str_starts_with($data['kind'], 'inspection_')) {
-            return $this->inspectionAction($unit, $job, $station, $actor, $data, $session, $request->attributes->get('inspectionPhotoUpload'));
+            return $this->inspectionAction($unit, $job, $station, $actor, $data, $session, $request->attributes->get('stationTerminal'),
+                $request->attributes->get('inspectionPhotoUpload'));
         }
         if ($data['kind'] === 'cancel_finish') {
             Execution::require($job['finish_requested'], '当前工序没有本人的待完工请求。');
@@ -286,7 +288,7 @@ class StationTerminalExecution
         return $result + ['binding' => $binding];
     }
 
-    private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, ?InspectionPhotoUpload $photo): array
+    private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, StationTerminal $terminal, ?InspectionPhotoUpload $photo): array
     {
         $mutualCheck = $data['kind'] === 'inspection_sign' && $data['role'] === 'mutual';
         $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
@@ -320,7 +322,8 @@ class StationTerminalExecution
 
                 return $this->result('inspection_token_issued', 'Mobile photo upload link created.', $unit, $job) + ['photo_token' => $token];
             case 'inspection_sign':
-                $this->inspection->signInspection($unit, $step, $cycle, $action, $data['role'], $station->id, $actor, $data, shiftSupport: true);
+                $this->inspection->signInspection($unit, $step, $cycle, $action, $data['role'], $station->id, $actor, $data,
+                    shiftSupport: true, terminal: $terminal);
                 break;
         }
 

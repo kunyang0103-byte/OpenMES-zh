@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\EnsureMesJsonResponse;
+use App\Http\Middleware\RedirectMesBrowserEntry;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -41,7 +42,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
 
         // Append request logging at the end of the web stack so $request->user()
         // is populated by SubstituteBindings/StartSession/Authenticate before us.
-        $middleware->web(append: [
+        $middleware->web(prepend: [RedirectMesBrowserEntry::class], append: [
             // Plant timezone before anything renders a date: on Octane the
             // provider that applies it boots once per worker, so a zone changed
             // in Settings only reaches this worker via this middleware.
@@ -109,8 +110,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) =>
-            EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
+        $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
         $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line

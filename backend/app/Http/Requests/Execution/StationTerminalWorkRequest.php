@@ -29,6 +29,9 @@ class StationTerminalWorkRequest extends FormRequest
         $checks = ['checks' => 'present|array|list|max:100', 'checks.*' => 'required|string|max:200|distinct:strict'];
         $reason = 'required|string|max:1500';
         $inspection = InspectionActionRequest::actionRules($kind);
+        if ($kind === 'inspection_sign' && $this->input('role') === 'mutual') {
+            $inspection = [...$inspection, ...InspectionActionRequest::terminalMutualRules()];
+        }
         $rules = $inspection !== null ? [...$context, ...$inspection] : match ($kind) {
             'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
             'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id,

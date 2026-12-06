@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { AuthProvider } from '../lib/auth.jsx';
 import { TerminalPage } from '../pages/terminal/TerminalPage.jsx';
 import { MobileUploadPage } from '../pages/terminal/MobileUploadPage.jsx';
+import { fetchDocument } from '../pages/terminal/terminalApi.js';
 
 const worker = { id: 12, user_id: 4, name: '王师傅', session_id: 'worker-session', expires_at: '2099-01-01T00:00:00Z' };
 const session = { station: { id: 3, code: 'S03', name: '补水单元工位', line_name: '组装一线' }, worker, revision: 19, personal_login: false };
@@ -317,36 +318,69 @@ describe('fixed station terminal', () => {
 });
 
 describe('mobile photo grant', () => {
-    it.each([['/mes/mobile-upload#token=' + photoToken, '/mobile-upload'],
-        ['/mes/mobile-upload/' + photoToken, '/mobile-upload/' + photoToken]])(
-        'removes the credential from %s and sends it only in the inspection header', async (url, route) => {
-            window.history.replaceState(null, '', url);
-            stub((path) => {
-                if (path.endsWith('/info')) return data({ step_label: '补水单元安装', item_label: '螺钉 1 扭矩',
-                    masked_ref: '••••1234', remaining_uploads: 4, expires_at: expiry });
-                if (path.endsWith('/upload')) return data({ evidence: { id: 3, filename: 'camera.jpg' } });
-            });
-            await act(async () => root.render(<MemoryRouter initialEntries={[route]}>
-                <Routes><Route path="/mobile-upload/:token?" element={<MobileUploadPage />} /></Routes>
+    it('removes the fragment credential and sends it only in the inspection header', async () => {
+        window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
+        stub((path) => {
+            if (path.endsWith('/info')) return data({ step_label: '补水单元安装', item_label: '螺钉 1 扭矩',
+                masked_ref: '••••1234', remaining_uploads: 4, expires_at: expiry });
+            if (path.endsWith('/upload')) return data({ evidence: { id: 3, filename: 'camera.jpg' } });
+        });
+        await act(async () => root.render(<MemoryRouter initialEntries={['/mobile-upload']}>
+            <Routes><Route path="/mobile-upload" element={<MobileUploadPage />} /></Routes>
+        </MemoryRouter>));
+        expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
+        const camera = await until(() => container.querySelector('input[type="file"]'));
+        expect(camera.getAttribute('accept')).toBe('image/*');
+        expect(camera.getAttribute('capture')).toBe('environment');
+        expect(container.textContent).toContain('••••1234');
+        const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(camera, 'files', { value: [picture] });
+        await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
+        await click('上传照片');
+        for (const [path, options] of fetcher.mock.calls) {
+            expect(path).not.toContain(photoToken);
+            expect(options.headers).toEqual({ Accept: 'application/json', 'X-Inspection-Token': photoToken });
+            expect(options.credentials).toBe('omit');
+        }
+        const multipart = calls('/api/mes/v1/mobile-upload/upload')[0][1].body;
+        expect([...multipart.keys()]).toEqual(['photo']);
+        expect(multipart.get('photo').name).toBe('camera.jpg');
+        expect(container.textContent).toContain('照片已上传');
+    });
+
+    it.each([['/' + photoToken, '/mobile-upload/:token'], ['?token=' + photoToken, '/mobile-upload']])(
+        'ignores a token supplied outside the fragment (%s)',
+        async (suffix, pattern) => {
+            const path = '/mobile-upload' + suffix;
+            window.history.replaceState(null, '', '/mes' + path);
+            stub(() => { throw new Error('unexpected upload request'); });
+            await act(async () => root.render(<MemoryRouter initialEntries={[path]}>
+                <Routes><Route path={pattern} element={<MobileUploadPage />} /></Routes>
             </MemoryRouter>));
-            expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
-            const camera = await until(() => container.querySelector('input[type="file"]'));
-            expect(camera.getAttribute('accept')).toBe('image/*');
-            expect(camera.getAttribute('capture')).toBe('environment');
-            expect(container.textContent).toContain('••••1234');
-            const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
-            Object.defineProperty(camera, 'files', { value: [picture] });
-            await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
-            await click('上传照片');
-            for (const [path, options] of fetcher.mock.calls) {
-                expect(path).not.toContain(photoToken);
-                expect(options.headers).toEqual({ Accept: 'application/json', 'X-Inspection-Token': photoToken });
-                expect(options.credentials).toBe('omit');
-            }
-            const multipart = calls('/api/mes/v1/mobile-upload/upload')[0][1].body;
-            expect([...multipart.keys()]).toEqual(['photo']);
-            expect(multipart.get('photo').name).toBe('camera.jpg');
-            expect(container.textContent).toContain('照片已上传');
+            expect(container.textContent).toContain('缺少上传凭证');
+            expect(fetcher).not.toHaveBeenCalled();
         },
     );
+});
+
+describe('label document preview', () => {
+    it('rejects cross-origin and unlisted label URLs before fetching', async () => {
+        stub(() => { throw new Error('unexpected label request'); });
+        await expect(fetchDocument('https://other.test/station-terminal/label/7', 'worker', null, 'pdf')).rejects.toThrow();
+        await expect(fetchDocument('/station-terminal/work', 'worker', null, 'pdf')).rejects.toThrow();
+        await expect(fetchDocument('/station-terminal/label/packing%2Fcarton%2F7', 'worker', null, 'pdf')).rejects.toThrow();
+        expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('rejects an HTML response from a label endpoint', async () => {
+        stub(() => new Response('<html>label</html>', { headers: { 'Content-Type': 'text/html' } }));
+        await expect(fetchDocument('/station-terminal/label/7', 'worker', null, 'pdf')).rejects.toThrow('无法预览此 PDF');
+    });
+
+    it('loads a saved packing label through the allowlisted PDF endpoint', async () => {
+        stub(() => new Response('%PDF-1.7', { headers: { 'Content-Type': 'application/pdf' } }));
+        const pdf = await fetchDocument('/station-terminal/inline/packaging/labels/carton/7/pdf', 'worker', null, 'pdf');
+        expect(pdf.type).toBe('application/pdf');
+        expect(fetcher.mock.calls[0][0]).toBe('/station-terminal/label/packing/carton/7');
+    });
 });

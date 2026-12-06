@@ -4,6 +4,8 @@ namespace App\Policies;
 
 use App\Models\Shipment;
 use App\Models\User;
+use App\Services\Execution\Execution;
+use App\Support\InspectionPermissions;
 
 /**
  * Shipments (#400): supervisors plan and manage loads; the dock (operators)
@@ -24,6 +26,13 @@ class ShipmentPolicy
     public function view(User $user, Shipment $shipment): bool
     {
         return $user->hasAnyRole(self::DOCK);
+    }
+
+    public function viewIssueDocuments(User $user, Shipment $shipment): bool
+    {
+        return $user->tenant_id === $shipment->tenant_id
+            && ($user->hasAnyRole(['Admin', 'Warehouse Manager'])
+                || Execution::can($user, Execution::SHIP) || Execution::can($user, InspectionPermissions::RECEIVE));
     }
 
     public function create(User $user): bool

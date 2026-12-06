@@ -105,6 +105,42 @@ class StationTerminalWorkTest extends TestCase
         $this->scan('TERMINAL-SN-01', $session)->assertOk()->assertJsonPath('status', 'duplicate');
     }
 
+    public function test_remote_noncritical_signer_cannot_list_or_stream_reference_photos(): void
+    {
+        $worker = $this->worker('70000001');
+        $unit = $this->unit('REMOTE-SIGNER');
+        $card = Execution::card($unit);
+        $remote = Workstation::factory()->create(['line_id' => $this->station->line_id, 'is_active' => true]);
+        $plan = Execution::plan($card->release_id);
+        $plan['steps'][0]['station'] = $remote->id;
+        $plan['steps'][0]['stations'] = [$remote->id];
+        $plan['steps'][0]['traveler']['signers'] = [
+            ['key' => 'peer', 'station' => $this->station->id, 'label' => 'Peer check', 'responsible' => 'Peer'],
+        ];
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        DB::table('execution_qualifications')->insert(['user_id' => $worker->id, 'workstation_id' => $remote->id,
+            'assigned_by' => $this->admin->id, 'valid_until' => today()->addDay()]);
+        app(UnitProductionService::class)->startTerminal($unit, 1, $remote->id, $worker);
+
+        $template = $this->fixture['revisions']['A']->processTemplate;
+        $step = $template->steps()->where('step_number', 1)->sole();
+        Storage::fake();
+        $photo = $template->photos()->create([
+            'template_step_id' => $step->id, 'original_name' => 'reference.png', 'storage_path' => 'process-template-photos/reference.png',
+            'mime_type' => 'image/png', 'file_size' => 5, 'width' => 1, 'height' => 1,
+        ]);
+        Storage::put($photo->storage_path, 'photo');
+        $this->pair();
+        $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer')
+            ->assertJsonPath('job.next.kind', 'sign')->assertJsonPath('job.reference_photos', []);
+
+        $url = route('station-terminal.reference-photo', [
+            'order' => $unit->work_order_id, 'step' => 1, 'photo' => $photo->id, 'unit' => $unit->id,
+        ], false);
+        $this->getJson($url, ['X-Station-Session' => $session])->assertNotFound();
+    }
+
     public function test_direct_badges_handover_and_leave_keep_machine_and_unit_open(): void
     {
         $first = $this->worker('70000001');

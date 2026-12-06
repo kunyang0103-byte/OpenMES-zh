@@ -177,6 +177,12 @@ Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddlewar
         });
     });
 
+Route::get('station-terminal/label/packing/{type}/{container}', [TerminalInlineController::class, 'printLabel'])
+    ->where($executionIds)->whereIn('type', ['carton', 'pallet'])->defaults('format', 'pdf')
+    ->withoutMiddleware($executionWeb)
+    ->middleware([ExecutionJson::class.':terminal', ExecutionCsrf::class, 'station.badge'])
+    ->name('mes-inline.packing-label-pdf');
+
 Route::prefix('api/mes/v1/mobile-upload')->withoutMiddleware(['web'])
     ->middleware([ExecutionJson::class.':mobile', 'throttle:20,1'])->name('mes-mobile.')->controller(MobilePhotoApiController::class)->group(function () {
         Route::get('info', 'info')->name('mobile-info');

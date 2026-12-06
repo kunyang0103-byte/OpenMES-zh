@@ -265,12 +265,8 @@ class ProcessInspectionService
                 Execution::require($method === 'session' && $recorders === [$actor->id], 'The inspector who recorded the sheet must sign the self-check.');
             } elseif ($terminal) {
                 $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
-                if ($sheet['mutual_reauth'] || in_array($method, ['pin', 'password'], true)) {
-                    app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
-                        $this->mutualSubject($card, $step, $cycle, $actionId, $digest), $credentials);
-                } else {
-                    $method = 'badge';
-                }
+                app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
+                    $this->mutualSubject($card, $step, $cycle, $actionId, $digest), $credentials);
             } else {
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
             }

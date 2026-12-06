@@ -1,0 +1,27 @@
+{
+  "template": "execution_shift_staffing",
+  "version": 1,
+  "template_name": "Hydration assembly staffing / 补水单元装配班组出勤",
+  "rows": [
+    {
+      "business_date": "2026-12-07",
+      "line_code": "A01",
+      "shift_code": "DAY",
+      "planned_headcount": 8,
+      "actual_headcount": 8,
+      "crew_multiplier": 1.25,
+      "target_output": 24,
+      "notes": "Hydration assembly with shift support"
+    },
+    {
+      "生产日期": "2026-12-08",
+      "产线编码": "A01",
+      "班次编码": "DAY",
+      "计划人数": 8,
+      "实到人数": 7,
+      "工时系数": 1.0,
+      "计划产量": 21,
+      "备注": "补水单元装配"
+    }
+  ]
+}

@@ -23,7 +23,7 @@ This contract defines the React 19 SPA and its Laravel browser-facing API. The r
 | 13 | Fixed terminal | `/mes/terminal` · fullscreen badge-authenticated station work |
 | 14 | Wallboard | `/mes/wallboard` · fullscreen shift and line display with staffing |
 
-Account entry is `/mes/login`, with 2FA and forced password change as states of that page. Administration is `/mes/settings`. A delegated photo upload opens `/mes/mobile-photo#token=<token>` on the mobile browser. These are auxiliary screens outside the core page count.
+Account entry is `/mes/login`, with 2FA and forced password change as states of that page. Administration is `/mes/settings`. A delegated photo upload opens `/mes/mobile-upload#token=<token>` on the mobile browser. These are auxiliary screens outside the core page count.
 
 ### Five Zero-Jump Laws
 

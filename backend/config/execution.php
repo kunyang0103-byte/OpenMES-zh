@@ -1,7 +1,7 @@
 <?php
 
 return [
-    'default_ui' => env('MES_UI_DEFAULT', 'legacy'),
+    'default_ui' => env('MES_UI_DEFAULT', 'mes'),
     'erp_snapshot_url' => env('MES_ERP_READ_URL'),
     'erp_read_token' => env('MES_ERP_READ_TOKEN'),
     'erp_read_tenant' => env('MES_ERP_READ_TENANT'),
