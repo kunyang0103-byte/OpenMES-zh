@@ -48,7 +48,7 @@ class ShiftMonitorController extends Controller
         }
 
         return Inertia::render('production/shift-monitor/Index', [
-            'stations' => $this->stations(),
+            'stations' => $this->stations($request->user()->tenant_id),
             'selected' => [
                 'workstationId' => $workstation->id,
                 'shiftId' => $window->shift?->id,
@@ -170,16 +170,11 @@ class ShiftMonitorController extends Controller
      */
     private function resolveTarget(Request $request): array
     {
-        $workstation = $request->integer('workstation')
-            ? Workstation::with('line')->find($request->integer('workstation'))
-            : null;
-
-        $workstation ??= Workstation::with('line')
-            ->where('is_active', true)
-            ->whereHas('states')
-            ->orderBy('code')
-            ->first()
-            ?? Workstation::with('line')->where('is_active', true)->orderBy('code')->first();
+        $stations = Workstation::with('line')->active()->onActiveLine($request->user()->tenant_id)->orderBy('code');
+        $workstationId = $request->integer('workstation');
+        $workstation = ($workstationId ? (clone $stations)->find($workstationId) : null)
+            ?? (clone $stations)->whereHas('states')->first()
+            ?? $stations->first();
 
         if (! $workstation) {
             return [null, null];
@@ -241,9 +236,9 @@ class ShiftMonitorController extends Controller
      *
      * @return array<int, array<string, mixed>>
      */
-    private function stations(): array
+    private function stations(?int $tenantId): array
     {
-        return Workstation::where('is_active', true)
+        return Workstation::active()->onActiveLine($tenantId)
             ->orderBy('code')
             ->get(['id', 'code', 'name'])
             ->all();

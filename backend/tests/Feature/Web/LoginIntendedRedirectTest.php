@@ -3,6 +3,7 @@
 namespace Tests\Feature\Web;
 
 use App\Models\User;
+use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -102,5 +103,23 @@ class LoginIntendedRedirectTest extends TestCase
         $this->post('/2fa/challenge', ['recovery_code' => 'recover-me'])
             ->assertRedirect('/supervisor/issues');
         $this->assertAuthenticatedAs($supervisor);
+    }
+
+    public function test_two_factor_after_sales_login_uses_the_after_sales_fallback(): void
+    {
+        $this->withoutVite();
+        $user = $this->user(ShippedUnitTrace::ROLE, [
+            'two_factor_enabled' => true,
+            'two_factor_secret' => Crypt::encryptString('JBSWY3DPEHPK3PXP'),
+            'two_factor_recovery_codes' => Crypt::encryptString(json_encode([Hash::make('recover-me')])),
+        ]);
+
+        $this->post('/login', ['username' => $user->username, 'password' => 'password123'])
+            ->assertRedirect(route('two-factor.challenge'));
+        $this->assertGuest();
+        $this->post('/2fa/challenge', ['recovery_code' => 'recover-me'])->assertRedirect('/after-sales');
+        $this->assertAuthenticatedAs($user);
+        $this->get('/after-sales')->assertOk();
+        $this->get(route('operator.select-line'))->assertForbidden();
     }
 }

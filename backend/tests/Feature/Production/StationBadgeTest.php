@@ -319,6 +319,29 @@ class StationBadgeTest extends TestCase
         $this->scan(' 00000123 ', 2, 'auto')->assertOk()->assertJsonPath('status', 'debounced')->assertJsonPath('worker', null);
     }
 
+    public function test_waiting_terminal_badge_guesses_are_throttled(): void
+    {
+        $this->usingTerminal($this->bind($this->station));
+        $this->scan(str_repeat('x', 129), 0)->assertUnprocessable()->assertJsonValidationErrors('code');
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $this->scan('INVALID-'.$attempt, 0, 'auto')->assertOk()->assertJsonPath('status', 'not_badge');
+        }
+
+        $this->scan('INVALID-20', 0, 'auto')->assertTooManyRequests()->assertHeader('Retry-After');
+    }
+
+    public function test_csrf_token_can_be_recovered_without_a_badge_session(): void
+    {
+        $this->withSession(['_token' => 'current-session-token'])
+            ->getJson('/station-terminal/csrf-token')->assertOk()
+            ->assertExactJson(['csrf_token' => 'current-session-token'])
+            ->assertHeader('Cache-Control', 'no-store, private');
+
+        $this->withSession(['_token' => 'regenerated-session-token'])
+            ->getJson('/station-terminal/csrf-token')->assertOk()
+            ->assertExactJson(['csrf_token' => 'regenerated-session-token']);
+    }
+
     private function operator(Line $line): User
     {
         $worker = Worker::factory()->create(['tenant_id' => $line->tenant_id]);

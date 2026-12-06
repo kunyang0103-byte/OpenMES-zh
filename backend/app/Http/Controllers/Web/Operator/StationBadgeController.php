@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Web\Operator\StationBadgeScanRequest;
 use App\Models\User;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationTerminalExecution;
@@ -29,19 +30,18 @@ class StationBadgeController extends Controller
         return $this->respond([...$state, 'personal_login' => $personal]);
     }
 
-    public function scan(Request $request): JsonResponse
+    public function csrfToken(): JsonResponse
     {
-        if ($request->user()) {
-            return $this->respond(['message' => '请先退出个人登录，然后在工位刷卡。'], 403);
-        }
-        $data = $request->validate([
-            'code' => ['required', ...StationBadgeAccess::CODE_RULES],
-            'intent' => ['required', 'in:auto,enter,leave'],
-            'revision' => ['required', 'integer', 'min:0', 'max:2147483647'],
-        ]);
+        return $this->respond(['csrf_token' => csrf_token()]);
+    }
+
+    public function scan(StationBadgeScanRequest $request): JsonResponse
+    {
+        $data = $request->validated();
         [$status, $state] = $this->badges->scan(
             $request->cookie(StationBadgeAccess::COOKIE), $data['code'], $data['intent'], (int) $data['revision'],
             fn (string $code, User $actor) => app(StationTerminalExecution::class)->codeMayBeWork($code, $actor),
+            (string) $request->ip(),
         );
 
         return $this->respond($state, $status);

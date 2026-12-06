@@ -11,7 +11,9 @@ use App\Scopes\TenantScope;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -24,6 +26,8 @@ class StationBadgeAccess
     public const BINDING_DAYS = 90;
 
     private const SCAN_DEBOUNCE_MS = 1500;
+
+    private const BADGE_ATTEMPTS_PER_MINUTE = 20;
 
     public const CODE_RULES = ['string', 'min:1', 'max:128', 'regex:/\A[^\p{C}]+\z/u'];
 
@@ -145,15 +149,18 @@ class StationBadgeAccess
         }, 3);
     }
 
-    public function scan(mixed $token, string $code, string $intent, int $revision, ?Closure $isWorkCode = null): array
+    public function scan(mixed $token, string $code, string $intent, int $revision, ?Closure $isWorkCode = null, ?string $clientIp = null): array
     {
         $binding = $this->binding($token)->first();
+        $rateKey = $clientIp === null ? null : 'station-badge:'.($binding?->token_hash ?? $clientIp);
         if (! $binding) {
+            $this->countUnboundScan($rateKey);
+
             return [403, ['message' => '此浏览器尚未绑定工位。']];
         }
 
         try {
-            return DB::transaction(function () use ($binding, $token, $code, $intent, $revision, $isWorkCode) {
+            return DB::transaction(function () use ($binding, $token, $code, $intent, $revision, $isWorkCode, $rateKey) {
                 // Lock badge before terminals for assignment and transfer. Lock the destination and
                 // any previous terminal in id order so two workers may switch in opposite directions.
                 $badge = StationBadge::where('fingerprint', $this->fingerprint($binding->tenant_id, $code))
@@ -164,6 +171,8 @@ class StationBadgeAccess
                 $terminal = $terminals->find($binding->id);
                 $station = $terminal?->token_hash === $this->tokenHash($token) ? $this->station($terminal) : null;
                 if (! $station) {
+                    $this->countUnboundScan($rateKey);
+
                     return [403, ['message' => '此浏览器的工位绑定已失效。']];
                 }
 
@@ -172,6 +181,18 @@ class StationBadgeAccess
                 $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
                 if ($accessEnd <= now()->timestamp) {
                     $actor = null;
+                }
+                $limited = $rateKey !== null && RateLimiter::tooManyAttempts($rateKey, self::BADGE_ATTEMPTS_PER_MINUTE);
+                // At the limit, give work codes the same response even when they also match a badge.
+                if ($current && $intent === 'auto' && $terminal->revision === $revision && (! $actor || $limited)
+                    && $isWorkCode && $isWorkCode($code, $current)) {
+                    return [200, ['status' => 'not_badge', ...$this->state($terminal, $current)]];
+                }
+                if ($limited) {
+                    $this->rejectScanLimit($rateKey);
+                }
+                if ($rateKey !== null && (! $current || ! $actor || ($intent === 'leave' && $current->id !== $actor->id))) {
+                    RateLimiter::hit($rateKey);
                 }
                 if ($intent === 'auto' && $actor && $terminal->last_badge_id === $badge->id
                     && now()->getTimestampMs() - $terminal->last_badge_at < self::SCAN_DEBOUNCE_MS) {
@@ -223,6 +244,22 @@ class StationBadgeAccess
         } catch (UniqueConstraintViolationException) {
             return [409, ['message' => '工位人员已变化，请刷新后重新刷卡。']];
         }
+    }
+
+    private function countUnboundScan(?string $key): void
+    {
+        if ($key === null) {
+            return;
+        }
+        if (RateLimiter::tooManyAttempts($key, self::BADGE_ATTEMPTS_PER_MINUTE)) {
+            $this->rejectScanLimit($key);
+        }
+        RateLimiter::hit($key);
+    }
+
+    private function rejectScanLimit(string $key): never
+    {
+        throw new ThrottleRequestsException('Too Many Attempts.', null, ['Retry-After' => (string) RateLimiter::availableIn($key)]);
     }
 
     public function currentUser(StationTerminal $terminal): ?User

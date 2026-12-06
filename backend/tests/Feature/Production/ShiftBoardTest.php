@@ -8,6 +8,7 @@ use App\Models\Line;
 use App\Models\MachineEvent;
 use App\Models\ProductionDowntime;
 use App\Models\Shift;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
@@ -338,6 +339,22 @@ class ShiftBoardTest extends TestCase
         $this->onOtherLine->update(['is_active' => false]);
 
         $this->assertNull($this->tile($this->board(), 'CCC-1'));
+    }
+
+    public function test_the_board_only_lists_stations_on_active_lines_in_the_current_tenant(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $this->lineA->update(['tenant_id' => $tenant->id]);
+        $this->lineB->update(['tenant_id' => $tenant->id, 'is_active' => false]);
+        $foreignLine = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        Workstation::factory()->create(['line_id' => $foreignLine->id]);
+        $supervisor = $this->supervisor();
+        $supervisor->update(['tenant_id' => $tenant->id]);
+
+        $this->actingAs($supervisor)->getJson(route('supervisor.shift-board.check'))->assertOk()
+            ->assertJsonPath('data.stationIds', [$this->running->id, $this->stopped->id]);
+        $this->getJson(route('supervisor.shift-board.check', ['lines' => "$foreignLine->id,{$this->lineB->id}"]))
+            ->assertOk()->assertJsonPath('data.stationIds', []);
     }
 
     public function test_a_guest_is_turned_away(): void

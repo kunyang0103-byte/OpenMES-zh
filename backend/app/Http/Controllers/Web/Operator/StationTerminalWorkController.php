@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Web\Operator;
 
+use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\Workstation;
@@ -41,12 +42,9 @@ class StationTerminalWorkController
             $request->integer('unit') ?: null, $this->session($request), isset($focus['step']) ? $focus : null));
     }
 
-    public function scan(Request $request): JsonResponse
+    public function scan(StationWorkScanRequest $request): JsonResponse
     {
-        $data = $request->validate(['code' => 'required|string|max:100', 'operation' => 'required|uuid',
-            'unit' => 'sometimes|integer|min:1', 'step' => 'required_with:unit|integer|min:1', 'cycle' => 'required_with:unit|integer|min:1',
-            'release' => 'required_with:unit|integer|min:1', 'selected_step' => 'sometimes|integer|min:1',
-            'selected_cycle' => 'required_with:selected_step|integer|min:1', 'selected_release' => 'required_with:selected_step|integer|min:1']);
+        $data = $request->validated();
 
         return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
     }

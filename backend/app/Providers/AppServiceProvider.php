@@ -4,7 +4,6 @@ namespace App\Providers;
 
 use App\Console\Commands\ResetPackagingShiftCommand;
 use App\Listeners\LogAuthEvent;
-use App\Services\Execution\StationBadgeAccess;
 use App\Services\MenuRegistry;
 use App\Services\ModuleManager;
 use App\Services\WidgetRegistry;
@@ -142,14 +141,6 @@ class AppServiceProvider extends ServiceProvider
             $id = $key?->id ?? $request->ip();
 
             return Limit::perMinute(120)->by('erp-read:'.$id);
-        });
-        RateLimiter::for('station-badge', function (Request $request) {
-            $token = $request->cookie(StationBadgeAccess::COOKIE);
-            $key = is_string($token) ? hash('sha256', $token) : $request->ip();
-            $working = is_string($token) && app(StationBadgeAccess::class)->binding($token)
-                ->where('expires_at', '>', now()->timestamp)->whereNotNull('active_user_id')->exists();
-
-            return Limit::perMinute($working ? 90 : 20)->by($key.($working ? ':working' : ':waiting'));
         });
 
         // Scramble API docs — only logged-in users can view /docs/api and /docs/api.json.

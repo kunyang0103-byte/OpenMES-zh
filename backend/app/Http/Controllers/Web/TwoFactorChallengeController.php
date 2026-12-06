@@ -5,8 +5,9 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Execution\EngineeringWorkspace;
-use App\Services\Production\OperatorWorkspace;
 use App\Services\Execution\OperatorHandoff;
+use App\Services\Production\OperatorWorkspace;
+use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
@@ -143,6 +144,10 @@ class TwoFactorChallengeController extends Controller
 
         if ($user->hasRole('Supervisor')) {
             return redirect()->intended(route('supervisor.dashboard'));
+        }
+
+        if ($user->hasRole(ShippedUnitTrace::ROLE)) {
+            return redirect()->intended(route('after-sales.index'));
         }
 
         if ($user->account_type === 'workstation' && $user->workstation_id) {

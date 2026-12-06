@@ -11,6 +11,7 @@ use App\Models\Line;
 use App\Models\MachineEvent;
 use App\Models\ProductionDowntime;
 use App\Models\Shift;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -22,6 +23,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
+use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -454,6 +456,33 @@ class ShiftMonitorTest extends TestCase
             ->assertJsonPath('data.station.code', $this->workstation->code)
             ->assertJsonPath('data.shift.quantity', 600)
             ->assertJsonPath('selected.workstationId', $this->workstation->id);
+    }
+
+    public function test_fallback_and_station_picker_only_use_active_lines_in_the_current_tenant(): void
+    {
+        $this->withoutVite();
+        $tenant = Tenant::factory()->create();
+        $this->line->update(['tenant_id' => $tenant->id]);
+        $inactiveLine = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
+        $foreignLine = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $inactiveStation = Workstation::factory()->create(['line_id' => $inactiveLine->id, 'code' => '000-INACTIVE']);
+        $foreignStation = Workstation::factory()->create(['line_id' => $foreignLine->id, 'code' => '001-FOREIGN']);
+        foreach ([$inactiveStation, $foreignStation] as $station) {
+            WorkstationState::create(['workstation_id' => $station->id, 'state' => WorkstationState::RUNNING, 'started_at' => $this->at(0)]);
+        }
+        $supervisor = $this->supervisor();
+        $supervisor->update(['tenant_id' => $tenant->id]);
+
+        $this->actingAs($supervisor)->get(route('supervisor.shift-monitor.index'))->assertOk()
+            ->assertInertia(fn (AssertableInertia $page) => $page->has('stations', 1)
+                ->where('stations.0.id', $this->workstation->id)->where('selected.workstationId', $this->workstation->id));
+        foreach ([$inactiveStation, $foreignStation] as $station) {
+            $this->getJson(route('supervisor.shift-monitor.check', ['workstation' => $station->id]))
+                ->assertOk()->assertJsonPath('selected.workstationId', $this->workstation->id);
+        }
+
+        $this->line->update(['is_active' => false]);
+        $this->getJson(route('supervisor.shift-monitor.check'))->assertOk()->assertJsonPath('data', null);
     }
 
     public function test_machine_writes_push_a_nudge_to_the_station_channel(): void
