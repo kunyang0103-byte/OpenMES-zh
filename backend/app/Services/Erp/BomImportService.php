@@ -2,12 +2,10 @@
 
 namespace App\Services\Erp;
 
-use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Services\Erp\Concerns\ReportsImportRows;
-use Illuminate\Support\Facades\DB;
 
 /**
  * ERP → OpenMES recipe (bill of materials) import (#212).
@@ -89,6 +87,7 @@ class BomImportService
                 }
 
                 $resolved[$material->id] = [
+                    'material_id' => $material->id,
                     'quantity_per_unit' => $quantity,
                     'scrap_percentage' => (float) ($component['scrap_percentage'] ?? 0),
                     'notes' => $component['notes'] ?? null,
@@ -96,27 +95,39 @@ class BomImportService
                 ];
             }
 
+            $template = ProcessTemplate::whereKey($template->id)->lockForUpdate()->firstOrFail();
             $hadItems = $template->bomItems()->exists();
-
-            DB::transaction(function () use ($template, $resolved, $mode) {
-                foreach ($resolved as $materialId => $attributes) {
-                    BomItem::updateOrCreate(
-                        ['process_template_id' => $template->id, 'material_id' => $materialId],
-                        $attributes,
-                    );
-                }
-
-                if ($mode === 'replace') {
-                    $template->bomItems()
-                        ->whereNotIn('material_id', array_keys($resolved))
-                        ->get()
-                        ->each
-                        ->delete();
-                }
-            });
+            $this->writeResolved($template, $resolved);
+            if ($mode === 'replace') {
+                $template->bomItems()->whereNotIn('material_id', array_keys($resolved))->get()->each->delete();
+            }
 
             return $hadItems ? $this->updated() : $this->created();
         });
+    }
+
+    /**
+     * Apply a validated, tenant-scoped preview. The caller holds the template
+     * lock while checking the preview and persisting the command receipt.
+     *
+     * @return list<int> Saved BOM item IDs
+     */
+    public function mergeResolved(ProcessTemplate $template, array $components): array
+    {
+        return $this->writeResolved($template, $components);
+    }
+
+    private function writeResolved(ProcessTemplate $template, array $components): array
+    {
+        $ids = [];
+        foreach ($components as $component) {
+            $identity = isset($component['material_id'])
+                ? ['material_id' => $component['material_id']]
+                : ['product_type_id' => $component['product_type_id']];
+            $ids[] = $template->bomItems()->updateOrCreate($identity, $component)->id;
+        }
+
+        return $ids;
     }
 
     /**

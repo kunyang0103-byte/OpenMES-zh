@@ -1,0 +1,320 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Engineering;
+
+use App\Enums\RevisionLifecycle;
+use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Engineering\EmptyRequest;
+use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
+use App\Http\Requests\Api\Mes\Engineering\ListRequest;
+use App\Http\Requests\Api\Mes\Engineering\ProductRequest;
+use App\Http\Requests\Api\Mes\Engineering\RevisionRequest;
+use App\Http\Requests\Api\Mes\Engineering\TemplateRequest;
+use App\Models\BomItem;
+use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
+use App\Models\ProductType;
+use App\Services\Execution\RouteDesignService;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class ProductController extends Controller
+{
+    public function index(ListRequest $request): JsonResponse
+    {
+        $query = $this->products($request)->orderBy('code')->orderBy('id');
+        $page = $request->paginate($request->filter($query));
+        $counts = ProductRevision::whereIn('product_type_id', $page->getCollection()->modelKeys())
+            ->pluck('product_type_id')->countBy();
+
+        return Api::page($page, fn (ProductType $product) => $this->product($product, $counts->get($product->id, 0)));
+    }
+
+    public function store(ProductRequest $request): JsonResponse
+    {
+        $product = ProductType::create([
+            ...$request->validated(), 'unit_of_measure' => $request->validated('unit_of_measure') ?? 'pcs',
+            'tenant_id' => $request->user()->tenant_id,
+        ]);
+
+        return Api::ok($this->product($this->products($request)->findOrFail($product->id)), 201);
+    }
+
+    public function show(Request $request, ProductType $product): JsonResponse
+    {
+        $row = $this->products($request)->findOrFail($product->id);
+
+        return Api::ok($this->product($row) + [
+            'revisions' => $this->revisions($product)->with('processTemplate')->get()->map($this->revision(...)),
+        ]);
+    }
+
+    public function update(ProductRequest $request, ProductType $product): JsonResponse
+    {
+        $data = $request->validated();
+        if (array_key_exists('unit_of_measure', $data) && $data['unit_of_measure'] === null) {
+            $data['unit_of_measure'] = 'pcs';
+        }
+        $product->update($data);
+
+        return Api::ok($this->product($this->products($request)->findOrFail($product->id)));
+    }
+
+    public function destroy(EmptyRequest $request, ProductType $product): JsonResponse
+    {
+        return DB::transaction(function () use ($product, $request) {
+            $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
+            if ($product->workOrders()->exists() || $product->processTemplates()->exists() || $this->revisions($product)->exists()
+                || BomItem::where('product_type_id', $product->id)->exists()) {
+                return Api::error(409, 'STATE_CONFLICT', 'This product is referenced by production or engineering data. Deactivate it to preserve its history.');
+            }
+            $product->delete();
+
+            return Api::ok(['id' => $product->id, 'deleted' => true]);
+        });
+    }
+
+    public function toggle(EmptyRequest $request, ProductType $product): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $product) {
+            $product = $this->products($request)->lockForUpdate()->findOrFail($product->id);
+            $product->update(['is_active' => ! $product->is_active]);
+
+            return Api::ok($this->product($product));
+        });
+    }
+
+    public function revisionIndex(ListRequest $request, ProductType $product): JsonResponse
+    {
+        $query = $this->revisions($product)->with('processTemplate')
+            ->when($request->filled('q'), fn ($rows) => $rows->whereLike('revision_code', '%'.$request->validated('q').'%'))
+            ->when($request->filled('lifecycle_status'), fn ($rows) => $rows->where('lifecycle_status', $request->validated('lifecycle_status')));
+
+        return Api::page($request->paginate($query), $this->revision(...));
+    }
+
+    public function revisionShow(ProductRevision $revision): JsonResponse
+    {
+        return Api::ok($this->revision($revision));
+    }
+
+    public function revisionStore(RevisionRequest $request, ProductType $product): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $product) {
+            $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
+            if (! $product->is_active) {
+                return Api::error(409, 'STATE_CONFLICT', 'Activate the product before creating a revision.');
+            }
+            $data = $request->validated();
+            $this->lockTemplateReference($product, $data['process_template_id'] ?? null);
+            $revision = ProductRevision::create([
+                ...$data, 'product_type_id' => $product->id, 'lifecycle_status' => RevisionLifecycle::Draft,
+            ]);
+
+            return Api::ok($this->revision($revision), 201);
+        });
+    }
+
+    public function revisionUpdate(RevisionRequest $request, ProductRevision $revision): JsonResponse
+    {
+        return $this->editRevision($request, $revision, false);
+    }
+
+    public function associate(RevisionRequest $request, ProductRevision $revision): JsonResponse
+    {
+        return $this->editRevision($request, $revision, true);
+    }
+
+    private function editRevision(RevisionRequest $request, ProductRevision $revision, bool $associate): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $revision, $associate) {
+            $data = $request->validated();
+            $this->lockTemplateReference($revision->productType, $data['process_template_id'] ?? null);
+            $revision = $this->lockRevision($request, $revision);
+            if (! $revision->isDraft() || ($associate && $revision->process_template_id !== null
+                && $revision->process_template_id !== (int) $data['process_template_id'])) {
+                return Api::error(409, 'STATE_CONFLICT', 'Only draft revisions can be edited, and association requires an unassigned draft.');
+            }
+            $revision->fill($data);
+            if ($revision->effective_from && $revision->effective_to && $revision->effective_from->gt($revision->effective_to)) {
+                throw ValidationException::withMessages(['effective_to' => 'The effective end date must be on or after the start date.']);
+            }
+            $revision->save();
+
+            return Api::ok($this->revision($revision));
+        });
+    }
+
+    public function release(EmptyRequest $request, ProductRevision $revision): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $revision) {
+            $revision = $this->lockRevision($request, $revision);
+            if (! $revision->isDraft()) {
+                return Api::error(409, 'STATE_CONFLICT', 'Only draft revisions can be released.');
+            }
+            if (! $revision->productType->is_active || ! $this->revisionTemplate($revision)?->is_active) {
+                throw ValidationException::withMessages(['process_template_id' => 'An active product and a matching active process template are required.']);
+            }
+            $revision->update([
+                'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now(), 'released_by_id' => $request->user()->id,
+            ]);
+
+            return Api::ok($this->revision($revision));
+        });
+    }
+
+    public function obsolete(EmptyRequest $request, ProductRevision $revision): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $revision) {
+            $revision = $this->lockRevision($request, $revision);
+            if (! $revision->isReleased()) {
+                return Api::error(409, 'STATE_CONFLICT', 'Only released revisions can be made obsolete.');
+            }
+            if (RouteDesignService::versions($revision->id)->where('version', 0)->exists()) {
+                return Api::error(409, 'STATE_CONFLICT', 'Discard or publish the current route draft before obsoleting the revision.');
+            }
+            $revision->update(['lifecycle_status' => RevisionLifecycle::Obsolete, 'obsolete_at' => now()]);
+
+            return Api::ok($this->revision($revision));
+        });
+    }
+
+    public function templateIndex(ListRequest $request, ProductType $product): JsonResponse
+    {
+        $query = $product->processTemplates()->getQuery()->where('tenant_id', $product->tenant_id)
+            ->with('steps')->orderByDesc('version')->orderBy('id')
+            ->when($request->filled('q'), fn ($rows) => $rows->whereLike('name', '%'.$request->validated('q').'%'));
+
+        return Api::page($request->paginate($request->filter($query, search: false)), $this->template(...));
+    }
+
+    public function templateStore(TemplateRequest $request, ProductType $product): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $product) {
+            $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
+            if (! $product->is_active) {
+                return Api::error(409, 'STATE_CONFLICT', 'Activate the product before creating a template.');
+            }
+            $latest = $product->processTemplates()->withTrashed()->max('version') ?? 0;
+            $data = $request->validated();
+            $version = $data['version'] ?? ($latest + 1);
+            if ($version <= $latest) {
+                return Api::error(409, 'STATE_CONFLICT', 'Use a template version greater than the existing versions.');
+            }
+
+            $template = $product->processTemplates()->create([
+                ...$data, 'version' => $version, 'tenant_id' => $product->tenant_id, 'is_active' => $data['is_active'] ?? true,
+            ]);
+
+            return Api::ok($this->template($template), 201);
+        });
+    }
+
+    public function templateShow(ProcessTemplate $template): JsonResponse
+    {
+        return Api::ok($this->template($template));
+    }
+
+    public function templateUpdate(TemplateRequest $request, ProcessTemplate $template): JsonResponse
+    {
+        $data = $request->validated();
+        if (isset($data['version']) && (int) $data['version'] !== $template->version) {
+            return Api::error(409, 'STATE_CONFLICT', 'A template version number cannot be changed.');
+        }
+        $template->update($data);
+
+        return Api::ok($this->template($template));
+    }
+
+    public function templateToggle(EmptyRequest $request, ProcessTemplate $template): JsonResponse
+    {
+        return DB::transaction(function () use ($template) {
+            $template = ProcessTemplate::where('tenant_id', $template->tenant_id)->lockForUpdate()->findOrFail($template->id);
+            $template->update(['is_active' => ! $template->is_active]);
+
+            return Api::ok($this->template($template));
+        });
+    }
+
+    private function products(Request $request): Builder
+    {
+        $tenant = $request->user()->tenant_id;
+
+        return ProductType::where('tenant_id', $tenant)
+            ->with(['processTemplates' => fn ($rows) => $rows->where('tenant_id', $tenant)->active()
+                ->orderByDesc('version')->orderBy('id')->select(['id', 'product_type_id', 'name', 'version', 'is_active'])])
+            ->addSelect([
+                'published_route_version' => DB::table('execution_route_versions as versions')->select('versions.version')
+                    ->join('product_revisions as revisions', 'revisions.id', '=', 'versions.product_revision_id')
+                    ->whereColumn('revisions.product_type_id', 'product_types.id')->whereNull('revisions.deleted_at')
+                    ->where('versions.version', '>', 0)->orderByDesc('versions.version')->limit(1),
+            ]);
+    }
+
+    private function revisions(ProductType $product): Builder
+    {
+        return ProductRevision::where('product_type_id', $product->id)->with('productType')->orderBy('revision_code')->orderBy('id');
+    }
+
+    private function lockRevision(Request $request, ProductRevision $revision): ProductRevision
+    {
+        return ProductRevision::whereHas('productType', fn ($p) => $p->where('tenant_id', $request->user()->tenant_id))
+            ->lockForUpdate()->findOrFail($revision->id);
+    }
+
+    private function lockTemplateReference(ProductType $product, ?int $templateId): void
+    {
+        if ($templateId !== null && ! $product->processTemplates()->where('tenant_id', $product->tenant_id)
+            ->active()->lockForUpdate()->find($templateId)) {
+            throw ValidationException::withMessages(['process_template_id' => 'Select an active process template for this product.']);
+        }
+    }
+
+    private function revisionTemplate(ProductRevision $revision): ?ProcessTemplate
+    {
+        $template = $revision->processTemplate;
+
+        return $template && $template->tenant_id === $revision->productType->tenant_id
+            && $template->product_type_id === $revision->product_type_id ? $template : null;
+    }
+
+    private function product(ProductType $product, ?int $revisionCount = null): array
+    {
+        return $product->only('id', 'code', 'name', 'description', 'unit_of_measure', 'is_active') + [
+            'revisions_count' => $revisionCount ?? $this->revisions($product)->count(),
+            'active_templates_count' => $product->processTemplates->count(),
+            'active_templates' => $product->processTemplates->map(fn ($template) => $template->only('id', 'name', 'version', 'is_active')),
+            'published_route_version' => $product->published_route_version === null ? null : (int) $product->published_route_version,
+            'has_published_route' => $product->published_route_version !== null,
+        ];
+    }
+
+    private function revision(ProductRevision $revision): array
+    {
+        return $revision->only('id', 'product_type_id', 'revision_code', 'description', 'change_reason', 'external_ref') + [
+            'process_template_id' => $this->revisionTemplate($revision)?->id,
+            'lifecycle_status' => $revision->lifecycle_status->value,
+            'effective_from' => $revision->effective_from?->toDateString(),
+            'effective_to' => $revision->effective_to?->toDateString(),
+            'released_at' => $revision->released_at?->toAtomString(),
+            'obsolete_at' => $revision->obsolete_at?->toAtomString(),
+        ];
+    }
+
+    private function template(ProcessTemplate $template): array
+    {
+        $template->loadMissing('steps.workstation.line');
+
+        return $template->only('id', 'product_type_id', 'name', 'version', 'is_active') + [
+            'steps' => $template->steps->map(fn ($step) => [
+                ...$step->only('id', 'name'),
+                'number' => $step->step_number,
+                'workstation_id' => $step->workstation?->line && $step->workstation->line->tenant_id === $template->tenant_id
+                    ? $step->workstation->id : null,
+            ]),
+        ];
+    }
+}

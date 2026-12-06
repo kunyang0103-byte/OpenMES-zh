@@ -62,7 +62,9 @@ class RouteDesignService
             DB::table('execution_route_versions')->insert([
                 'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
                 'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),
-                'edited_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                'edited_by' => $source?->edited_by ?? $actor->id,
+                'authored_quality_fingerprint' => $source?->quality_fingerprint,
+                'created_at' => now(), 'updated_at' => now(),
             ]);
         });
     }
@@ -108,6 +110,7 @@ class RouteDesignService
     {
         Execution::authorize($actor, Execution::ENGINEER);
         $design = RouteDesignInput::route($design, $actor->tenant_id);
+
         return DB::transaction(function () use ($revision, $design, $token, $actor): string {
             $this->lockRevision($revision, $actor);
             $draft = $this->lockDraft($revision, $token);
@@ -115,17 +118,46 @@ class RouteDesignService
             if ($original === $design) {
                 return $draft->edit_token;
             }
-            $semantic = $design;
-            unset($original['graph']['positions'], $semantic['graph']['positions']);
             $line = isset($design['line_id']) ? Line::where('tenant_id', $actor->tenant_id)->findOrFail($design['line_id']) : null;
             $savedToken = (string) Str::ulid();
+            $authorship = $this->qualityAuthorship($revision, $draft, $original, $design, $actor);
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'line_id' => $line?->id, 'source' => $design['source'], 'definition' => Execution::json($design),
-                'edit_token' => $savedToken, 'edited_by' => $semantic === $original ? $draft->edited_by : $actor->id, 'updated_at' => now(),
+                'edit_token' => $savedToken, 'updated_at' => now(), ...$authorship,
             ]);
 
             return $savedToken;
         });
+    }
+
+    private function qualityAuthorship(ProductRevision $revision, object $draft, array $original, array $design, User $actor): array
+    {
+        $before = $original;
+        $after = $design;
+        unset($before['title'], $before['notes'], $before['graph']['positions'], $after['title'], $after['notes'], $after['graph']['positions']);
+        if ($before === $after) {
+            return [];
+        }
+
+        // Keep the last compilable fingerprint through intermediate invalid
+        // edits so making and undoing an invalid change cannot change its author.
+        $baseline = $this->authoredFingerprint($revision, $original, $actor) ?? $draft->authored_quality_fingerprint;
+        $fingerprint = $this->authoredFingerprint($revision, $design, $actor);
+        $preserveAuthor = $baseline !== null && ($fingerprint === null || $baseline === $fingerprint);
+
+        return [
+            'edited_by' => $preserveAuthor ? $draft->edited_by : $actor->id,
+            'authored_quality_fingerprint' => $fingerprint ?? $baseline,
+        ];
+    }
+
+    private function authoredFingerprint(ProductRevision $revision, array $design, User $actor): ?string
+    {
+        try {
+            return RouteCompiler::qualityFingerprint($this->compiler->compile($revision, $design, $actor));
+        } catch (ValidationException) {
+            return null;
+        }
     }
 
     public function discard(ProductRevision $revision, string $token, User $actor): void
@@ -138,13 +170,13 @@ class RouteDesignService
         });
     }
 
-    public function inspection(ProductRevision $revision, object $draft, User $actor): array
+    public function inspection(ProductRevision $revision, object $draft, User $actor, bool $structuredErrors = false): array
     {
         try {
             $frozen = $this->compiler->compile($revision, self::definition($draft), $actor);
             $fingerprint = RouteCompiler::qualityFingerprint($frozen);
         } catch (ValidationException $exception) {
-            return ['errors' => collect($exception->errors())->flatten()->values()->all()];
+            return ['errors' => $structuredErrors ? $exception->errors() : collect($exception->errors())->flatten()->values()->all()];
         }
 
         $previous = self::latest($revision->id);

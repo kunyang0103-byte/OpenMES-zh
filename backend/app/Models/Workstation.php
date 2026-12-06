@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Concerns\HasCustomFields;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Scopes\TenantScope;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -37,6 +38,17 @@ class Workstation extends Model
             'unit_label_actions' => 'array',
             'execution_capacity' => 'integer',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        static::addGlobalScope(new TenantScope);
+
+        static::saving(function (self $workstation) {
+            if (! $workstation->exists || $workstation->isDirty('line_id')) {
+                $workstation->tenant_id = Line::withoutGlobalScopes()->whereKey($workstation->line_id)->value('tenant_id');
+            }
+        });
     }
 
     /**
