@@ -2,11 +2,14 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionShiftStaffing;
 use App\Models\Issue;
 use App\Models\Line;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Scopes\TenantScope;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -16,16 +19,34 @@ class ProductionShiftReport
 
     public function forDate(Line $line, User $actor, Carbon $date): array
     {
+        return $this->report($line, $date, $this->orders($line)->where('tenant_id', $actor->tenant_id)->forUser($actor));
+    }
+
+    /** Tenant-wide read for an already scoped wallboard line. */
+    public function forWallboard(Line $line, Carbon $date): array
+    {
+        return $this->report($line, $date, $this->orders($line), includeCardIds: true);
+    }
+
+    private function orders(Line $line): Builder
+    {
+        return WorkOrder::withoutGlobalScope(TenantScope::class)->where('tenant_id', $line->tenant_id)
+            ->where('line_id', $line->id)->whereNotNull('execution_release_id')->select('work_orders.id');
+    }
+
+    private function report(Line $line, Carbon $date, Builder $orders, bool $includeCardIds = false): array
+    {
+        $date = $date->copy()->startOfDay();
         $day = $date->toDateString();
-        $orders = WorkOrder::query()->where('tenant_id', $actor->tenant_id)->forUser($actor)->where('line_id', $line->id)
-            ->whereNotNull('execution_release_id')->select('work_orders.id');
-        $cards = DB::table('execution_cards as c')->whereIn('c.work_order_id', clone $orders);
+        $cards = DB::table('execution_cards as c')->join('serial_units as unit', 'unit.id', '=', 'c.serial_unit_id')
+            ->where('unit.tenant_id', $line->tenant_id)->whereIn('c.work_order_id', clone $orders);
         $passes = DB::table('execution_passes as p')->whereIn('p.card_id', (clone $cards)->select('c.id'));
         $rows = DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
             ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')->join('execution_cards as c', 'c.id', '=', 'p.card_id')
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
             ->join('workstations as w', 'w.id', '=', 'r.workstation_id')->leftJoin('users as a', 'a.id', '=', 's.user_id')
             ->whereIn('p.id', (clone $passes)->select('p.id'))->where('s.business_date', $day)->whereNull('s.superseded_at')
+            ->when($includeCardIds, fn ($query) => $query->where('w.line_id', $line->id)->where('w.is_active', true)->whereNull('w.deleted_at'))
             ->orderBy('s.started_at')->orderBy('s.id')->get([
                 's.id', 's.user_id', 'a.name as person', 'r.workstation_id', 'w.code as station_code', 'w.name as station',
                 's.started_at', 's.ended_at', 's.shift_started_at', 's.shift_ends_at', 's.shift_name', 's.source', 's.end_reason',
@@ -62,17 +83,33 @@ class ProductionShiftReport
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_steps']++;
                 $shifts[$key]['completed_units'] += (int) $countsUnit;
+                if ($countsUnit && $includeCardIds) {
+                    $shifts[$key]['completed_card_ids'][] = $pass->card_id;
+                }
             }
         }
         $otherCompletions = (clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at', 'c.id');
-        foreach ($otherCompletions->except(array_keys($countedUnits)) as $at) {
+        foreach ($otherCompletions->except(array_keys($countedUnits)) as $cardId => $at) {
             $snapshot = $this->time->shiftSnapshot($this->time->window($line->id, Carbon::parse($at)));
             if ($snapshot['business_date'] === $day) {
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_units']++;
+                if ($includeCardIds) {
+                    $shifts[$key]['completed_card_ids'][] = $cardId;
+                }
             }
         }
         ksort($shifts);
+        $multipliers = ExecutionShiftStaffing::withoutGlobalScope(TenantScope::class)
+            ->where(['tenant_id' => $line->tenant_id, 'line_id' => $line->id, 'business_date' => $day])
+            ->pluck('crew_multiplier', 'shift_name');
+        foreach ($shifts as &$shift) {
+            $seconds = collect($shift['workers'])->sum('seconds');
+            $shift['crew_multiplier'] = (float) ($multipliers[$shift['name']] ?? 1);
+            $shift['recorded_man_hours'] = round($seconds / 3600, 2);
+            $shift['crew_adjusted_man_hours'] = round($shift['recorded_man_hours'] * $shift['crew_multiplier'], 2);
+        }
+        unset($shift);
         $end = $shifts ? Carbon::parse(max(array_column($shifts, 'end'))) : $date->copy()->endOfDay();
         $start = $shifts ? Carbon::parse(array_key_first($shifts)) : $date;
         $issues = Issue::query()->whereIn('work_order_id', clone $orders)->where('reported_at', '<', $end)

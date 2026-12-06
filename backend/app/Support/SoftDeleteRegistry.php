@@ -84,6 +84,7 @@ class SoftDeleteRegistry
         'additional_costs' => Models\AdditionalCost::class,
         'scrap_entries' => Models\ScrapEntry::class,
         'work_order_shift_entries' => Models\WorkOrderShiftEntry::class,
+        'execution_shift_staffing' => Models\ExecutionShiftStaffing::class,
         'issues' => Models\Issue::class,
         'pallets' => Models\Pallet::class,
         // Scan-to-load verification (#400). Items and scans leave with their shipment.

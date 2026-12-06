@@ -3,12 +3,16 @@
 namespace App\Services\Traceability;
 
 use App\Enums\ShipmentStatus;
+use App\Models\Customer;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\ShipmentItem;
+use App\Models\StockDocument;
 use App\Models\User;
 use App\Services\Execution\Execution;
 use App\Support\UnitSerialisation;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
@@ -36,112 +40,307 @@ class ShippedUnitTrace
             'carton' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
             'pallet' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
         ]);
-        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
-        $manifest = $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
-            ->where('d.card_id', $card->id)->where('s.tenant_id', $unit->tenant_id)->where('s.status', ShipmentStatus::Confirmed->value)
-            ->first(['s.shipment_no', 's.erp_reference', 's.confirmed_at']) : null;
-        if (! $manifest && ($unit->pallet_id || $unit->carton_id)) {
-            $item = ShipmentItem::withTrashed()->where('tenant_id', $unit->tenant_id)->whereNotNull('loaded_at')
-                ->where(fn ($q) => $q->where('pallet_id', $unit->pallet_id ?: 0)->orWhere('carton_id', $unit->carton_id ?: 0))
-                ->whereHas('shipment', fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id)->where('status', ShipmentStatus::Confirmed->value))
-                ->with(['shipment' => fn ($q) => $q->withTrashed()])->latest('loaded_at')->first();
-            $manifest = $item?->shipment?->only(['shipment_no', 'erp_reference', 'confirmed_at']);
-        }
-
-        $tests = [];
-        if ($card) {
-            $runs = DB::table('execution_tests')->where('card_id', $card->id)->orderBy('tested_at')
-                ->get(['id', 'history_id', 'step_no', 'cycle', 'run_key', 'verdict', 'tested_at', 'source', 'evidence_sha256']);
-            $reports = Schema::hasTable('execution_test_reports')
-                ? DB::table('execution_test_reports')->where('tenant_key', $unit->tenant_id ?? 0)->where('status', 'recorded')
-                    ->whereIn('history_id', $runs->pluck('history_id'))->get(['history_id', 'filename', 'sha256'])->keyBy('history_id')
-                : collect();
-            $tests = $runs->map(function ($run) use ($reports, $unit) {
-                $report = $reports->get($run->history_id);
-
-                return [...(array) $run, 'filename' => $report?->filename, 'evidence_sha256' => $report?->sha256 ?? $run->evidence_sha256,
-                    'evidence' => ($report || $run->evidence_sha256)
-                        ? route('after-sales.evidence', ['serial' => $unit->serial_no, 'test' => $run->id]) : null];
-            });
-        }
-        if (! $card) {
-            $tests = $unit->history()->get()->filter(fn ($record) => ($record->parameters['event'] ?? '') === 'test')
-                ->map(fn ($record) => ['id' => $record->id, 'verdict' => $record->result, 'run_key' => $record->parameters['run_id'] ?? null,
-                    'tested_at' => $record->processed_at?->toIso8601String()])->values();
-        }
+        $card = $this->card($unit);
+        [$materials, $tree] = $this->materialGraph($unit);
 
         return [
             'serial' => $unit->serial_no,
             'order' => $unit->workOrder?->order_no,
             'product' => $unit->workOrder?->productType?->name,
-            'materials' => $this->materials($unit),
-            'tests' => $tests,
-            'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get([
-                'id', 'target_step', 'test_step', 'reason', 'repair_notes', 'status', 'created_at', 'repaired_at', 'closed_at',
-            ]) : [],
-            'shipment' => $manifest,
+            'materials' => $materials,
+            'material_tree' => $tree,
+            'process_inspections' => $this->inspections($unit, $card),
+            'tests' => $this->tests($unit, $card),
+            'reworks' => $card ? $this->reworks($unit, $card->id) : [],
+            'shipment' => $this->shipment($unit, $card),
             'packing' => ['carton' => $unit->carton?->carton_no, 'pallet' => $unit->pallet?->pallet_no],
             'shipped_at' => $unit->shipped_at->toIso8601String(),
         ];
     }
 
-    /** Breadth-first traversal of installed children; removed bindings remain visible as history. */
+    private function card(SerialUnit $unit): ?object
+    {
+        return DB::table('execution_cards as c')->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
+            ->where('o.tenant_id', $unit->tenant_id)->where('c.serial_unit_id', $unit->id)->first(['c.*']);
+    }
+
+    private function shipment(SerialUnit $unit, ?object $card): ?array
+    {
+        $manifest = $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
+            ->where('d.card_id', $card->id)->where('s.tenant_id', $unit->tenant_id)->where('s.status', ShipmentStatus::Confirmed->value)
+            ->first(['s.shipment_no', 's.erp_reference', 's.confirmed_at', 'd.sales_line_id', 'd.issue_document_id']) : null;
+        $sales = $manifest ? DB::table('execution_sales_lines')->where('tenant_key', $unit->tenant_id ?? 0)
+            ->where('id', $manifest->sales_line_id)->first(['order_no', 'line_no', 'customer_code']) : null;
+        $issueId = $manifest?->issue_document_id;
+        if ($manifest) {
+            $manifest = (array) $manifest;
+            unset($manifest['sales_line_id'], $manifest['issue_document_id']);
+        } elseif ($unit->pallet || $unit->carton) {
+            $item = ShipmentItem::withTrashed()->where('tenant_id', $unit->tenant_id)->whereNotNull('loaded_at')
+                ->where(fn ($q) => $q->where('pallet_id', $unit->pallet?->id ?? 0)->orWhere('carton_id', $unit->carton?->id ?? 0))
+                ->whereHas('shipment', fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id)->where('status', ShipmentStatus::Confirmed->value))
+                ->with(['shipment' => fn ($q) => $q->withTrashed()])->latest('loaded_at')->first();
+            $manifest = $item?->shipment?->only(['shipment_no', 'erp_reference', 'confirmed_at']);
+        }
+        if (! $manifest) {
+            return null;
+        }
+
+        $stock = $card ? DB::table('execution_stock_units as s')->leftJoin('receiving_locations as l', fn ($join) => $join
+            ->on('l.id', '=', 's.location_id')->where('l.tenant_id', $unit->tenant_id))
+            ->where('s.card_id', $card->id)->first(['s.stock_document_id', 'l.code']) : null;
+        $documents = StockDocument::withTrashed()->where('tenant_id', $unit->tenant_id);
+        $palletDocuments = $unit->pallet ? (clone $documents)->where('pallet_id', $unit->pallet->id)
+            ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
+        $customer = $sales ? Customer::withTrashed()->where('code', $sales->customer_code)->value('name') : null;
+        $customer ??= $unit->workOrder?->customer()->withTrashed()->value('name');
+
+        return [
+            ...$manifest,
+            'customer_name' => $customer ?? $sales?->customer_code,
+            'sales_order_ref' => $sales?->order_no ?? $unit->workOrder?->customer_order_no ?? $manifest['erp_reference'],
+            'sales_order_line' => $sales?->line_no,
+            'receipt_document_no' => $stock
+                ? (clone $documents)->whereKey($stock->stock_document_id)->value('document_no')
+                : $palletDocuments->firstWhere('type', StockDocument::TYPE_PRODUCT_RECEIPT)?->document_no,
+            'issue_document_no' => $issueId
+                ? (clone $documents)->whereKey($issueId)->value('document_no')
+                : $palletDocuments->firstWhere('type', StockDocument::TYPE_PRODUCT_ISSUE)?->document_no,
+            'fg_bin_code' => $stock?->code,
+            'pallet_code' => $unit->pallet?->pallet_no,
+            'carton_code' => $unit->carton?->carton_no,
+            'packing_list_available' => $unit->pallet !== null,
+            'packing_list_url' => $unit->pallet ? route('after-sales.packing-list', ['serial' => $unit->serial_no], false) : null,
+        ];
+    }
+
+    private function tests(SerialUnit $unit, ?object $card): Collection
+    {
+        $history = $unit->history();
+        if (! $card) {
+            return $history->get()->filter(fn ($record) => ($record->parameters['event'] ?? '') === 'test')
+                ->map(fn ($record) => [
+                    'id' => $record->id, 'verdict' => $record->result, 'run_key' => $record->parameters['run_id'] ?? null,
+                    'tested_at' => $record->processed_at?->toIso8601String(), 'cycle' => $record->parameters['cycle'] ?? null,
+                    'source' => $record->parameters['source'] ?? null, 'sha256' => $record->parameters['sha256'] ?? null,
+                    'measurements' => $this->measurements($record->parameters),
+                ])->values();
+        }
+
+        $runs = DB::table('execution_tests')->where('card_id', $card->id)->orderBy('tested_at')
+            ->get(['id', 'history_id', 'step_no', 'cycle', 'run_key', 'verdict', 'tested_at', 'source', 'evidence_sha256']);
+        $historyIds = $runs->pluck('history_id');
+        $records = $history->whereIn('id', $historyIds)->get(['id', 'parameters'])->keyBy('id');
+        $reports = Schema::hasTable('execution_test_reports')
+            ? DB::table('execution_test_reports')->where('tenant_key', $unit->tenant_id ?? 0)->where('status', 'recorded')
+                ->whereIn('history_id', $historyIds)->get(['history_id', 'filename', 'sha256', 'manual_record'])->keyBy('history_id')
+            : collect();
+
+        return $runs->map(function ($run) use ($reports, $records, $unit) {
+            $report = $reports->get($run->history_id);
+            $sha256 = $report?->sha256 ?? $run->evidence_sha256;
+            $measurements = $this->measurements($records->get($run->history_id)?->parameters ?? []);
+            $manual = json_decode($report?->manual_record ?? '{}', true);
+
+            return [
+                ...(array) $run, 'filename' => $report?->filename, 'evidence_sha256' => $sha256, 'sha256' => $sha256,
+                'measurements' => $measurements ?: ($manual['measurements'] ?? []),
+                'evidence' => ($report || $sha256) ? route('after-sales.evidence', ['serial' => $unit->serial_no, 'test' => $run->id]) : null,
+            ];
+        });
+    }
+
+    private function measurements(array $parameters): array
+    {
+        return collect($parameters['steps'] ?? [])->flatMap(fn ($step) => $step['measurements'] ?? [])
+            ->values()->all() ?: array_values($parameters['measurements'] ?? []);
+    }
+
+    private function inspections(SerialUnit $unit, ?object $card): array
+    {
+        $actors = $this->actors($unit);
+        $passes = $card ? DB::table('execution_passes as p')
+            ->leftJoinSub(clone $actors, 'starter', 'starter.id', '=', 'p.started_by')
+            ->leftJoinSub(clone $actors, 'finisher', 'finisher.id', '=', 'p.finished_by')
+            ->where('p.card_id', $card->id)->orderBy('p.step_no')->orderBy('p.cycle')
+            ->get(['p.step_no', 'p.cycle', 'p.started_at', 'p.finished_at', 'p.invalidated_at', 'p.checks', 'p.production_record',
+                'starter.name as started_by_name', 'finisher.name as finished_by_name'])
+            ->map(function ($pass) {
+                $record = json_decode($pass->production_record ?? '{}', true);
+
+                return [...(array) $pass, 'checks' => json_decode($pass->checks ?? '[]', true),
+                    'production_record' => $record, 'action_fields' => $record['fields'] ?? [], 'actions' => $record['action_records'] ?? []];
+            })->all() : [];
+        $ipqc = $card ? DB::table('execution_ipqc as i')->leftJoinSub(clone $actors, 'actor', 'actor.id', '=', 'i.inspector_id')
+            ->where('i.card_id', $card->id)->orderBy('i.step_no')->orderBy('i.cycle')->orderBy('i.id')
+            ->get(['i.id', 'i.step_no', 'i.cycle', 'i.passed', 'i.observations', 'i.created_at', 'actor.name as inspector_name'])->all() : [];
+
+        return [
+            'passes' => $passes,
+            'ipqc' => $ipqc,
+            'fqc_at' => $card?->fqc_at,
+            'fqc_by_name' => $card?->fqc_by ? (clone $actors)->where('id', $card->fqc_by)->first()?->name : null,
+            'fqc_results' => json_decode($card?->fqc_results ?? '[]', true),
+            'inspection_results' => $card ? $this->inspectionQuery('execution_inspection_results', $unit, $card->id)?->get([
+                'id', 'step_no', 'cycle', 'action_id', 'item_id', 'item_label', 'item_type', 'numeric_value', 'text_value', 'unit',
+                'spec_min', 'spec_max', 'required', 'verdict', 'note', 'recorded_at', 'invalidated_at',
+            ])->all() ?? [] : [],
+            'inspection_evidences' => $card ? $this->inspectionQuery('execution_inspection_evidences', $unit, $card->id)?->get([
+                'id', 'step_no', 'cycle', 'action_id', 'item_id', 'mime_type', 'size_bytes', 'sha256', 'original_name', 'source', 'uploaded_at', 'invalidated_at',
+            ])->map(fn ($row) => [...(array) $row, 'download_url' => route('after-sales.inspection-evidence', [
+                'id' => $row->id, 'serial' => $unit->serial_no,
+            ], false)])->all() ?? [] : [],
+            'inspection_signatures' => $card ? $this->inspectionQuery('execution_inspection_signatures', $unit, $card->id)
+                ?->leftJoinSub($actors, 'actor', 'actor.id', '=', 'execution_inspection_signatures.signer_id')->get([
+                    'execution_inspection_signatures.id', 'step_no', 'cycle', 'action_id', 'role_type', 'role_label', 'station_id',
+                    'method', 'payload_digest', 'signed_at', 'invalidated_at', 'actor.name as signer_name',
+                ])->all() ?? [] : [],
+        ];
+    }
+
+    public function inspectionEvidence(SerialUnit $unit, int $id): ?object
+    {
+        $card = $this->card($unit);
+
+        return $card ? $this->inspectionQuery('execution_inspection_evidences', $unit, $card->id)
+            ?->where('id', $id)->first(['disk', 'path', 'sha256']) : null;
+    }
+
+    private function inspectionQuery(string $table, SerialUnit $unit, int $cardId): ?Builder
+    {
+        return Schema::hasTable($table) ? DB::table($table)
+            ->where(['tenant_id' => $unit->tenant_id, 'serial_unit_id' => $unit->id, 'card_id' => $cardId])
+            ->orderBy('step_no')->orderBy('cycle')->orderBy($table.'.id') : null;
+    }
+
+    private function actors(SerialUnit $unit): Builder
+    {
+        return DB::table('users')->where('tenant_id', $unit->tenant_id)->select('id', 'name');
+    }
+
+    private function reworks(SerialUnit $unit, int $cardId): Collection
+    {
+        $actors = $this->actors($unit);
+        $reworks = DB::table('execution_reworks as r')
+            ->leftJoinSub(clone $actors, 'opener', 'opener.id', '=', 'r.opened_by')
+            ->leftJoinSub($actors, 'claimant', 'claimant.id', '=', 'r.claimed_by')
+            ->where('r.card_id', $cardId)->orderBy('r.id')->get(['r.id', 'r.target_step', 'r.test_step', 'r.reason', 'r.repair_notes',
+                'r.status', 'r.created_at', 'r.repaired_at', 'r.closed_at', 'opener.name as opened_by_name', 'claimant.name as claimed_by_name']);
+        $cases = $this->badPartCases($unit, $reworks->pluck('id'));
+
+        return $reworks->map(fn ($row) => [
+            ...(array) $row,
+            'actor_name' => $row->claimed_by_name ?? $row->opened_by_name,
+            'bad_part_case' => $cases->get($row->id),
+        ]);
+    }
+
+    private function badPartCases(SerialUnit $unit, Collection $reworkIds): Collection
+    {
+        foreach (['execution_bad_part_cases', 'bad_part_cases'] as $table) {
+            if (! Schema::hasTable($table)) {
+                continue;
+            }
+            $columns = Schema::getColumnListing($table);
+            $fields = array_intersect(['id', 'case_no', 'status', 'reason', 'disposition', 'closed_at'], $columns);
+            $cases = DB::table($table)->when(in_array('tenant_id', $columns, true), fn ($q) => $q->where($table.'.tenant_id', $unit->tenant_id));
+            if (in_array('rework_id', $columns, true)) {
+                return $cases->whereIn('rework_id', $reworkIds)->orderBy('id')->get(['rework_id', ...$fields])->keyBy('rework_id');
+            }
+            if (Schema::hasColumn('execution_reworks', 'bad_part_case_id')) {
+                return $cases->join('execution_reworks as r', 'r.bad_part_case_id', '=', $table.'.id')->whereIn('r.id', $reworkIds)
+                    ->get(['r.id as rework_id', ...array_map(fn ($field) => $table.'.'.$field, $fields)])->keyBy('rework_id');
+            }
+        }
+
+        return collect();
+    }
+
     public function materials(SerialUnit $unit): array
+    {
+        return $this->materialGraph($unit)[0];
+    }
+
+    /** Keep the legacy breadth-first list and build the nested tree from the same bindings. */
+    private function materialGraph(SerialUnit $unit): array
     {
         $seen = [$unit->id => true];
         $frontier = [$unit->id];
         $rows = [];
+        $children = [];
         $hasPreassembly = Schema::hasTable('execution_preassembly_bindings');
         $hasDetach = $hasPreassembly && Schema::hasColumn('execution_preassembly_bindings', 'detached_at');
         while ($frontier !== []) {
-            $parents = $frontier;
-            $bindings = SerialUnitComponent::where('tenant_id', $unit->tenant_id)->whereIntegerInRaw('serial_unit_id', $frontier)
+            $bindings = SerialUnitComponent::where('tenant_id', $unit->tenant_id)->whereIn('serial_unit_id', $frontier)
                 ->with([
                     'material' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
                     'materialLot' => fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id),
                     'componentUnit' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
                     'unit' => fn ($q) => $q->where('tenant_id', $unit->tenant_id),
                 ])->orderBy('id')->get();
-            $frontier = [];
+            $edges = [];
             foreach ($bindings as $binding) {
                 $child = $binding->componentUnit;
-                $rows[] = [
+                $edges[] = [$binding->serial_unit_id, $child?->id, [
                     'id' => $binding->id, 'parent' => $binding->unit?->display_id, 'identifier' => $binding->identifier,
-                    'component_serial' => $child?->serial_no, 'material' => $binding->material?->code,
+                    'component_serial' => $child?->serial_no, 'component_sn' => $child?->display_id, 'material' => $binding->material?->code,
                     'name' => $binding->material?->name, 'lot_number' => $binding->materialLot?->lot_number,
                     'supplier_lot' => $binding->materialLot?->supplier_lot_no, 'quantity' => $binding->quantity,
                     'bound_at' => $binding->bound_at?->toIso8601String(), 'unbound_at' => $binding->unbound_at?->toIso8601String(),
-                ];
-                if (! $binding->unbound_at && $child && ! isset($seen[$child->id])) {
-                    $seen[$child->id] = true;
-                    $frontier[] = $child->id;
-                }
+                    'removed' => $binding->unbound_at !== null, 'detached' => false,
+                ]];
             }
             if ($hasPreassembly) {
-                $moduleBindings = DB::table('execution_preassembly_bindings as binding')
+                $modules = DB::table('execution_preassembly_bindings as binding')
                     ->join('execution_preassembly_parts as part', 'part.id', '=', 'binding.preassembly_part_id')
                     ->join('execution_cards as source', 'source.id', '=', 'part.source_card_id')
                     ->join('execution_cards as destination', 'destination.id', '=', 'binding.card_id')
                     ->join('serial_units as child', 'child.id', '=', 'source.serial_unit_id')
                     ->join('serial_units as parent', 'parent.id', '=', 'destination.serial_unit_id')
                     ->where('parent.tenant_id', $unit->tenant_id)->where('child.tenant_id', $unit->tenant_id)
-                    ->whereIntegerInRaw('parent.id', $parents)
-                    ->select(['binding.id', 'binding.bound_at', 'part.code', 'child.id as child_id', 'child.serial_no',
-                        'parent.serial_no as parent_sn', 'parent.psn as parent_psn'])
-                    ->selectRaw($hasDetach ? 'binding.detached_at as unbound_at' : 'null as unbound_at')->orderBy('binding.id')->get();
-                foreach ($moduleBindings as $module) {
-                    $rows[] = ['id' => 'preassembly-'.$module->id, 'parent' => $module->parent_sn ?? $module->parent_psn,
-                        'identifier' => $module->code, 'component_serial' => $module->serial_no, 'material' => null, 'name' => '预装模组',
-                        'lot_number' => null, 'supplier_lot' => null, 'quantity' => 1,
-                        'bound_at' => $module->bound_at, 'unbound_at' => $module->unbound_at];
-                    if (! $module->unbound_at && ! isset($seen[$module->child_id])) {
-                        $seen[$module->child_id] = true;
-                        $frontier[] = $module->child_id;
-                    }
+                    ->whereIn('parent.id', $frontier)
+                    ->orderBy('binding.id')->get(array_filter([
+                        'binding.id', 'binding.bound_at', 'part.code', 'child.id as child_id', 'child.serial_no', 'child.psn',
+                        'parent.id as parent_id', 'parent.serial_no as parent_sn', 'parent.psn as parent_psn',
+                        $hasDetach ? 'binding.detached_at' : null,
+                    ]));
+                foreach ($modules as $module) {
+                    $detachedAt = $module->detached_at ?? null;
+                    $edges[] = [$module->parent_id, $module->child_id, [
+                        'id' => 'preassembly-'.$module->id, 'parent' => $module->parent_sn ?? $module->parent_psn,
+                        'identifier' => $module->code, 'component_serial' => $module->serial_no, 'component_sn' => $module->serial_no ?? $module->psn,
+                        'material' => null, 'name' => "\u{9884}\u{88C5}\u{6A21}\u{7EC4}", 'lot_number' => null, 'supplier_lot' => null, 'quantity' => 1,
+                        'bound_at' => $module->bound_at, 'unbound_at' => $detachedAt, 'removed' => false, 'detached' => $detachedAt !== null,
+                    ]];
+                }
+            }
+
+            $frontier = [];
+            foreach ($edges as [$parent, $child, $row]) {
+                $rows[] = $row;
+                $children[$parent][] = [$row, $child];
+                if ($child && ! $row['unbound_at'] && ! isset($seen[$child])) {
+                    $seen[$child] = true;
+                    $frontier[] = $child;
                 }
             }
         }
 
-        return $rows;
+        return [$rows, $this->materialChildren($children, $unit->id, [])];
+    }
+
+    private function materialChildren(array &$children, int $parentId, array $ancestors): array
+    {
+        $ancestors[$parentId] = true;
+        $result = [];
+        foreach ($children[$parentId] ?? [] as [$row, $child]) {
+            $result[] = [
+                ...$row,
+                'children' => $child && ! $row['unbound_at'] && ! isset($ancestors[$child])
+                    ? $this->materialChildren($children, $child, $ancestors) : [],
+            ];
+        }
+
+        return $result;
     }
 }

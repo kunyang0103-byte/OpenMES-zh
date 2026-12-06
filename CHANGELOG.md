@@ -7,6 +7,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Production wallboard metrics and shift staffing with JSON import, template export, and crew-adjusted man-hours.
+- Shipped-unit traces include component trees, inspection and test records, rework details, and shipment documents.
+
 ### Fixed
 
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.
