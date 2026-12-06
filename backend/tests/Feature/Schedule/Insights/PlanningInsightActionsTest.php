@@ -368,7 +368,9 @@ class PlanningInsightActionsTest extends TestCase
 
         auth()->logout();
         $this->undo(null, $ack)->assertUnauthorized();
-        $this->undo($this->planner('Operator'), $ack)->assertForbidden();
+        $this->undo($this->planner('Operator'), $ack)->assertNotFound();
+        $tenantOperator = User::factory()->create(['tenant_id' => $tenantA->id])->assignRole('Operator');
+        $this->undo($tenantOperator, $ack)->assertForbidden();
         // Another plant neither sees nor undoes it.
         $this->assertSame([], $this->drawer($adminB)['drawer']['resolved']);
         $this->undo($adminB, $ack)->assertNotFound();
