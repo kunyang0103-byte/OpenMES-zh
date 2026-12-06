@@ -11,6 +11,8 @@ use Illuminate\Support\Str;
 
 class ExecutionReceipt
 {
+    public function __construct(private ExecutionReplayAuthorization $authorization) {}
+
     public function handle(Request $request, Closure $next): mixed
     {
         if ($request->isMethodSafe()) {
@@ -43,6 +45,7 @@ class ExecutionReceipt
             }
             if ($receipt->recorded_at) {
                 $saved = json_decode(Crypt::decryptString($receipt->destination), true, flags: JSON_THROW_ON_ERROR);
+                $this->authorization->authorize(app(ExecutionRequest::class), $saved);
 
                 return response()->json($saved['body'], $saved['status']);
             }
@@ -52,6 +55,7 @@ class ExecutionReceipt
                 DB::table('station_operations')->where($identity)->update([
                     'destination' => Crypt::encryptString(json_encode([
                         'body' => $response->getData(true), 'status' => $response->getStatusCode(),
+                        'access' => $this->authorization->accessStamp($request->user()),
                     ], JSON_THROW_ON_ERROR)),
                     'recorded_at' => now(),
                 ]);

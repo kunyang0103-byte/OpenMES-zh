@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Api\Mes\Execution;
 
 use App\Http\Controllers\Web\AfterSalesTraceController;
-use App\Http\Controllers\Web\Packaging\PackingListController;
 use App\Http\Requests\AfterSalesTraceRequest;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
@@ -16,9 +15,9 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\Traceability\SerialTraceService;
+use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Support\Facades\DB;
 
 class TraceController
@@ -121,11 +120,6 @@ class TraceController
 
             return $row;
         });
-        $data['process_inspections']['inspection_evidences'] = array_map(function (array $row) use ($unit) {
-            $row['download_url'] = route('after-sales.mes.trace-photo', ['evidence' => $row['id'], 'serial' => $unit->serial_no], false);
-
-            return $row;
-        }, $data['process_inspections']['inspection_evidences']);
         $data['packing_list_available'] = $unit->pallet !== null || $unit->carton !== null;
         $data['packing_list_url'] = $data['packing_list_available'] ? route('after-sales.mes.packing-list', ['serial' => $unit->serial_no], false) : null;
         if ($data['shipment'] !== null) {
@@ -141,21 +135,16 @@ class TraceController
         return app(AfterSalesTraceController::class)->evidence($request, $this->trace, $test);
     }
 
-    public function photo(AfterSalesTraceRequest $request, int $evidence)
+    public function photo(AfterSalesTraceRequest $request, int $id)
     {
-        return app(AfterSalesTraceController::class)->inspectionEvidence($request, $this->trace, $evidence);
+        return app(AfterSalesTraceController::class)->inspectionEvidence($request, $this->trace, $id);
     }
 
-    public function packingList(AfterSalesTraceRequest $request)
+    public function packingList(AfterSalesTraceRequest $request, ShippedPackingList $packing)
     {
         $unit = $this->trace->find($request->validated('serial'), $request->user());
         abort_unless($unit, 404);
-        if ($unit->pallet()->withTrashed()->where('tenant_id', $unit->tenant_id)->exists()) {
-            return app(PackingListController::class)->afterSales($request, $this->trace);
-        }
-        $carton = $unit->carton()->where('tenant_id', $unit->tenant_id)->firstOrFail();
 
-        return Pdf::loadHTML('<h1>Packing list</h1><p>'.e($carton->carton_no).'</p><p>'.e($unit->serial_no).'</p>')
-            ->setPaper('a4')->stream('packing-list.pdf');
+        return $packing->download($unit);
     }
 }

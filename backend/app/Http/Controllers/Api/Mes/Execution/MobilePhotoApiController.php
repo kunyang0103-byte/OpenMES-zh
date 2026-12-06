@@ -27,10 +27,16 @@ class MobilePhotoApiController
         ])->whereNull('invalidated_at')->count();
 
         return ExecutionJson::success([
-            'sn' => $unit->serial_no, 'psn' => $unit->psn, 'step_label' => $step['name'], 'item_label' => $item['label'],
+            'masked_ref' => $this->maskedReference($unit->serial_no ?? $unit->psn),
+            'step_label' => $step['name'], 'item_label' => $item['label'],
             'remaining_uploads' => $token->max_uploads - $token->uploads_count, 'thumbnails_count' => $count,
             'expires_at' => Carbon::parse($token->expires_at)->toIso8601String(),
         ]);
+    }
+
+    private function maskedReference(?string $serial): string
+    {
+        return '••••'.($serial !== null && mb_strlen($serial) > 4 ? mb_substr($serial, -4) : '');
     }
 
     public function upload(ExecutionRequest $request)

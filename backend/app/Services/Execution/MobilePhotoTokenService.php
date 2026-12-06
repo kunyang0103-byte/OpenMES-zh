@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
@@ -14,9 +15,9 @@ class MobilePhotoTokenService
 
     public function __construct(private ProcessInspectionService $inspection) {}
 
-    public function issueToken(SerialUnit $unit, int $step, int $cycle, string $actionId, string $itemId, int $station, User $actor, bool $shiftSupport = false): array
+    public function issueToken(SerialUnit $unit, int $step, int $cycle, string $actionId, string $itemId, int $station, User $actor, bool $shiftSupport = false, ?string $workerSessionHash = null): array
     {
-        return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $station, $actor, $shiftSupport) {
+        return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $station, $actor, $shiftSupport, $workerSessionHash) {
             $unit = $this->inspection->lockUnit($unit->id, $actor, $shiftSupport);
             [, $sheet, $key] = $this->inspection->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
             $this->inspection->item($sheet, $itemId, photo: true);
@@ -24,6 +25,7 @@ class MobilePhotoTokenService
             $expires = now()->addMinutes(15);
             $id = DB::table(self::TABLE)->insertGetId([...$key, 'item_id' => $itemId, 'station_id' => $station,
                 'token_hash' => hash('sha256', $raw), 'created_by' => $actor->id, 'expires_at' => $expires,
+                'worker_session_hash' => $workerSessionHash,
                 'created_at' => now(), 'updated_at' => now()]);
 
             return ['id' => $id, 'token' => $raw, 'expires_at' => $expires->toIso8601String(), 'max_uploads' => 5,
@@ -36,6 +38,7 @@ class MobilePhotoTokenService
         abort_unless(preg_match('/\A[a-f0-9]{64}\z/', $rawToken), 404);
         $token = DB::table(self::TABLE)->where('token_hash', hash('sha256', $rawToken))->firstOrFail();
         $this->assertAvailable($token);
+        $this->assertWorkerSession($token);
 
         return $token;
     }
@@ -46,6 +49,9 @@ class MobilePhotoTokenService
         $photo = $this->inspection->preparePhoto($file);
 
         return $photo->transaction(function () use ($token, $photo) {
+            // Badge changes hold the same terminal lock. Take it before the
+            // order and unit so the upload and a handover cannot interleave.
+            $this->assertWorkerSession($token, lock: true);
             $creator = User::where('tenant_id', $token->tenant_id)->findOrFail($token->created_by);
             $unit = $this->inspection->lockUnit($token->serial_unit_id, $creator, shiftSupport: true);
             $locked = DB::table(self::TABLE)->where('id', $token->id)->lockForUpdate()->firstOrFail();
@@ -75,5 +81,19 @@ class MobilePhotoTokenService
     {
         abort_if($token->revoked_at || Carbon::parse($token->expires_at)->lte(now()), 410, 'The photo upload link has expired or been revoked.');
         abort_if($token->uploads_count >= $token->max_uploads, 429, 'This photo upload link has reached its upload limit.');
+    }
+
+    private function assertWorkerSession(object $token, bool $lock = false): void
+    {
+        if ($token->worker_session_hash === null) {
+            return;
+        }
+        $terminal = StationTerminal::where('tenant_id', $token->tenant_id)->where('workstation_id', $token->station_id)
+            ->whereNotNull('token_hash')->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))
+            ->when($lock, fn ($query) => $query->lockForUpdate())->first();
+        $badges = app(StationBadgeAccess::class);
+        abort_unless($terminal?->session_id && hash_equals($token->worker_session_hash, hash('sha256', $terminal->session_id))
+            && $badges->station($terminal) && (int) $badges->currentUser($terminal, persist: false)?->id === (int) $token->created_by,
+            410, 'The station session that shared this link has ended.');
     }
 }

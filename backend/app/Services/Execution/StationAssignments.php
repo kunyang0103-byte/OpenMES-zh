@@ -113,15 +113,27 @@ class StationAssignments
         return $claim ? (int) $claim->workstation_id : null;
     }
 
-    public function record(object $card, array $step): ?object
+    public function atCycle(object $card, array $step, int $cycle): ?int
+    {
+        if (! isset($step['stations'])) {
+            return (int) $step['station'];
+        }
+
+        $claim = $this->record($card, $step, $cycle);
+
+        return $claim === null ? null : (int) $claim->workstation_id;
+    }
+
+    public function record(object $card, array $step, ?int $cycle = null): ?object
     {
         if (! isset($step['stations'])) {
             return null;
         }
         $key = $this->key($card, $step);
         // A valid completed pass from a previous cycle stays on the bench that completed it.
-        $key['cycle'] = DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $step['number'])
+        $key['cycle'] = $cycle ?? DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $step['number'])
             ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle') ?? $key['cycle'];
+
         return DB::table('execution_station_claims')->where($key)
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
     }

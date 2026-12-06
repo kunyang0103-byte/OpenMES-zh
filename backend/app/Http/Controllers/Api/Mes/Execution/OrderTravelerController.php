@@ -10,6 +10,7 @@ use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -399,14 +400,19 @@ class OrderTravelerController
 
                     return ExecutionJson::success(['evidence' => self::photoData($row, $unit->id, $terminal)], 201);
                 case 'mobile-token':
-                    $token = app(MobilePhotoTokenService::class)->issueToken($unit, $step, $cycle, $action, $item, $station, $actor, $terminal);
+                    $workerSession = $request->attributes->get('stationTerminal')?->session_id;
+                    $token = app(MobilePhotoTokenService::class)->issueToken($unit, $step, $cycle, $action, $item, $station, $actor, $terminal,
+                        workerSessionHash: $workerSession === null ? null : hash('sha256', $workerSession));
                     $url = '/mes/mobile-upload#token='.$token['token'];
 
                     return ExecutionJson::success(['id' => $token['id'], 'url' => $url, 'upload_url' => $url,
                         'expires_at' => $token['expires_at'], 'max_uploads' => $token['max_uploads']], 201);
                 case 'sign':
-                    $this->signSheet($unit, $step, $cycle, $action, $station, $actor, $data, $terminal);
+                    $this->signSheet($unit, $step, $cycle, $action, $station, $actor, $data, $request->attributes->get('stationTerminal'));
                     break;
+                case 'sign-prepare':
+                    return ExecutionJson::success($this->sheets->prepareTerminalMutualSignature($unit, $step, $cycle, $action,
+                        $request->attributes->get('stationTerminal'), $actor, $data));
                 case 'ng-hold':
                     $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal);
 
@@ -419,7 +425,7 @@ class OrderTravelerController
         return $photo ? $photo->transaction($operation) : DB::transaction($operation);
     }
 
-    private function signSheet(SerialUnit $unit, int $step, int $cycle, string $action, int $station, User $actor, array $data, bool $terminal): void
+    private function signSheet(SerialUnit $unit, int $step, int $cycle, string $action, int $station, User $actor, array $data, ?StationTerminal $terminal): void
     {
         $verifier = app(UnitQualitySignature::class);
         $method = $data['quality_method'] ?? (isset($data['badge_code']) ? 'badge' : 'session');
@@ -433,12 +439,12 @@ class OrderTravelerController
             Execution::event($unit, $actor, 'inspection_self_reauthenticated', [
                 'step' => $step, 'cycle' => $cycle, 'action_id' => $action, 'method' => $method,
             ], $station);
-        } elseif ($data['role'] === 'mutual' && isset($data['badge_code']) && in_array($method, ['pin', 'password'], true)) {
+        } elseif (! $terminal && $data['role'] === 'mutual' && isset($data['badge_code']) && in_array($method, ['pin', 'password'], true)) {
             $signer = $verifier->verifyBadge($actor, $data['badge_code']);
             abort_if(isset($data['signer_id']) && (int) $data['signer_id'] !== $signer->id, 403);
             $data['signer_id'] = $signer->id;
         }
-        $this->sheets->signInspection($unit, $step, $cycle, $action, $data['role'], $station, $actor, $data, $terminal);
+        $this->sheets->signInspection($unit, $step, $cycle, $action, $data['role'], $station, $actor, $data, $terminal !== null, $terminal);
     }
 
     public function evidence(Request $request, int $serialUnit, int $evidence)

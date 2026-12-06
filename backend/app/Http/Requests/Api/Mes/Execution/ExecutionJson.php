@@ -24,7 +24,7 @@ class ExecutionJson
                     return self::error('UNAUTHENTICATED', 'Authentication is required.', 401)->header('Cache-Control', 'private, no-store');
                 }
                 if ($actor->isWorkstationAccount() || $actor->force_password_change
-                    || ($actor->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) && ! $request->routeIs('after-sales.mes.*'))) {
+                    || ($actor->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) && ! $request->routeIs('after-sales.*'))) {
                     return self::error('FORBIDDEN', 'You are not authorized to perform this action.', 403, ['required_permissions' => []])
                         ->header('Cache-Control', 'private, no-store');
                 }

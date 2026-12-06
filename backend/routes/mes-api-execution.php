@@ -18,7 +18,7 @@ use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Support\Facades\Route;
 
-foreach (['workOrder', 'serialUnit', 'evidence', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
+foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
     // Parameter constraints are applied to the route groups below.
     $executionIds[$key] = '[1-9][0-9]{0,15}';
 }
@@ -139,12 +139,12 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
     });
 
 Route::prefix('api/mes/v1/after-sales')->where($executionIds)->withoutMiddleware($executionWeb)
-    ->middleware(ExecutionJson::class.':personal')->name('after-sales.mes.')->group(function () {
+    ->middleware(ExecutionJson::class.':personal')->name('after-sales.')->group(function () {
         Route::controller(TraceController::class)->group(function () {
-            Route::get('unit', 'unit')->name('trace-unit');
-            Route::get('evidence/{test}', 'test')->name('trace-test');
-            Route::get('inspection-evidence/{evidence}', 'photo')->name('trace-photo');
-            Route::get('packing-list', 'packingList')->name('packing-list');
+            Route::get('unit', 'unit')->name('mes.trace-unit');
+            Route::get('evidence/{test}', 'test')->name('mes.trace-test');
+            Route::get('inspection-evidence/{id}', 'photo')->name('inspection-evidence');
+            Route::get('packing-list', 'packingList')->name('mes.packing-list');
         });
     });
 
@@ -155,6 +155,7 @@ Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddlewar
             Route::post('inspection/evidence', 'inspect')->name('evidence-upload');
             Route::post('inspection/mobile-token', 'inspect')->name('mobile-token');
             Route::post('inspection/sign', 'inspect')->name('sign');
+            Route::post('inspection/sign/challenge', 'inspect')->name('sign-prepare');
             Route::post('inspection/ng-hold', 'inspect')->name('ng-hold');
             Route::delete('inspection/evidence/{evidence}', 'inspect')->name('evidence-delete');
             Route::get('inspection/evidence/{evidence}', 'evidence')->name('evidence');

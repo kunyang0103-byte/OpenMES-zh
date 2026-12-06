@@ -16,6 +16,7 @@ use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Packaging\UnitPackingService;
 use App\Support\UnitSerialisation;
@@ -39,6 +40,13 @@ class TerminalInlineController
 
     public function inspect(ExecutionRequest $request, ?int $evidence = null)
     {
+        [$unit, $station] = $this->inspectionFocus($request, $evidence);
+
+        return $this->orders->inspect($request, $unit->id, $evidence, $station->id);
+    }
+
+    public function inspectionFocus(ExecutionRequest $request, ?int $evidence): array
+    {
         $station = $this->station($request);
         $data = $request->validated();
         abort_if(isset($data['station_id']) && (int) $data['station_id'] !== $station->id, 403);
@@ -48,22 +56,42 @@ class TerminalInlineController
                 ->firstOrFail(['serial_unit_id'])->serial_unit_id;
         }
         abort_unless($id, 422, 'Select the unit at this station.');
+        $unit = app(ProcessInspectionService::class)->lockUnit((int) $id, $request->user(), shiftSupport: true);
+        $command = $request->command();
+        app(StationTerminalExecution::class)->authorizeInspection($unit, $station, $request->user(), $data,
+            hash('sha256', $request->attributes->get('stationTerminal')->session_id),
+            in_array($command, ['sign', 'sign-prepare'], true) && ($data['role'] ?? null) === 'mutual',
+            in_array($command, ['evidence-upload', 'evidence-delete', 'mobile-token', 'ng-hold'], true));
 
-        return $this->orders->inspect($request, (int) $id, $evidence, $station->id);
+        return [$unit, $station];
     }
 
     public function evidence(Request $request, int $evidence)
     {
         $station = $this->station($request);
         $actor = $request->user();
-        DB::table(ProcessInspectionService::EVIDENCE)->where(['id' => $evidence, 'tenant_id' => $actor->tenant_id])->firstOrFail(['id']);
 
-        return app(ProcessInspectionService::class)->streamEvidence($evidence, $actor, (int) $station->line_id);
+        return app(ProcessInspectionService::class)->streamEvidence($evidence, $actor, $station);
     }
 
     public function test(ExecutionRequest $request)
     {
         $station = $this->station($request);
+        $actor = $request->user();
+        $data = $request->validated();
+        $task = $this->testContext($request, $station);
+        $file = $request->file('original');
+        $result = match ($request->command()) {
+            'inline-manual' => $this->orders->manualReport($task->id, $data, $request),
+            'inline-upload' => $this->orders->uploadReport($request, $station->id, $task->id),
+            'inline-interrupt' => app(TestReportService::class)->interrupt($task->id, $data['reason'], $actor, $file?->get(), $file?->getClientOriginalName()),
+        };
+
+        return ExecutionJson::success($result, $request->command() === 'inline-interrupt' ? 200 : 201);
+    }
+
+    private function testContext(ExecutionRequest $request, Workstation $station): object
+    {
         $actor = $request->user();
         $data = $request->validated();
         Execution::authorize($actor, Execution::DEVICE);
@@ -76,14 +104,8 @@ class TerminalInlineController
         abort_unless((int) $task->tester_id === $actor->id, 403);
         $step = Execution::unitStep(Execution::plan($card->release_id), (int) $task->step_no);
         app(StationAssignments::class)->at($unit, $card, $step, $actor, $station->id, critical: true);
-        $file = $request->file('original');
-        $result = match ($request->command()) {
-            'inline-manual' => $this->orders->manualReport($task->id, $data, $request),
-            'inline-upload' => $this->orders->uploadReport($request, $station->id, $task->id),
-            'inline-interrupt' => app(TestReportService::class)->interrupt($task->id, $data['reason'], $actor, $file?->get(), $file?->getClientOriginalName()),
-        };
 
-        return ExecutionJson::success($result, $request->command() === 'inline-interrupt' ? 200 : 201);
+        return $task;
     }
 
     public function packaging(ExecutionRequest $request)
@@ -95,8 +117,9 @@ class TerminalInlineController
             'unit' => OrderTravelerController::unitData($unit), 'package' => $this->goods->packageStatus($unit),
             'putaway' => OrderTravelerController::putawayState($unit, Execution::card($unit)),
             'cartons' => UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
-                ->where('status', UnitCarton::STATUS_OPEN)->orderBy('id')->limit(100)->get(),
+                ->where('active_workstation_id', $station->id)->where('status', UnitCarton::STATUS_OPEN)->orderBy('id')->limit(100)->get(),
             'pallets' => Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+                ->where('active_workstation_id', $station->id)->where('batch_id', $unit->batch_id)
                 ->where('status', PalletStatus::Open)->orderBy('id')->limit(100)->get(),
             'print_jobs' => $this->printQueue($request)->whereJsonContains('result->order_id', $unit->work_order_id)
                 ->latest('created_at')->orderBy('operation_id')->limit(100)->pluck('result')
@@ -110,16 +133,12 @@ class TerminalInlineController
         $actor = $request->user();
         $data = $request->validated();
         $unit = $this->packTarget($request, $station, lock: true);
+        $this->goods->assertPackable($unit);
         $command = $request->command();
-        $cartonId = $data['carton_id'] ?? (in_array($command, ['carton-pallet', 'carton-close'], true) ? $container : null);
-        $palletId = $data['pallet_id'] ?? ($command === 'pallet-close' ? $container : null);
-        $carton = $cartonId ? UnitCarton::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)->lockForUpdate()->findOrFail($cartonId) : null;
-        $pallet = $palletId ? Pallet::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)->lockForUpdate()->findOrFail($palletId) : null;
+        [$carton, $pallet] = $this->packingContainers($request, $unit, $station, $container);
         $result = match ($command) {
             'cartons' => $this->openCarton($request, $unit, $pallet, $station),
-            'pallets' => Pallet::create(['tenant_id' => $actor->tenant_id, 'work_order_id' => $unit->work_order_id, 'batch_id' => $unit->batch_id,
-                'pallet_no' => $data['code'] ?? null, 'qty' => 0, 'status' => PalletStatus::Open,
-                'active_by_id' => $actor->id, 'active_workstation_id' => $station->id, 'activated_at' => now()]),
+            'pallets' => $this->openPallet($unit, $station, $request, $data['code'] ?? null),
             'scan-unit' => $this->scanUnit($unit, $data['serial'], $carton, $pallet, $station, $request),
             'carton-pallet' => $this->packing->assignCartonToPallet($carton, $pallet, $actor, $station->id),
             'carton-close' => $this->packing->closeCarton($carton, $actor),
@@ -143,6 +162,105 @@ class TerminalInlineController
             ->map(fn ($row) => $this->queueLabel($request, $unit, $row))->values();
 
         return ExecutionJson::success([...$body, 'print_jobs' => $jobs], in_array($command, ['cartons', 'pallets'], true) ? 201 : 200);
+    }
+
+    private function packingContainers(ExecutionRequest $request, SerialUnit $unit, Workstation $station, ?int $target): array
+    {
+        $data = $request->validated();
+        $command = $request->command();
+        $cartonId = match ($command) {
+            'carton-pallet', 'carton-close' => $target,
+            'put-away', 'scan-unit' => $data['carton_id'] ?? $unit->carton_id,
+            default => null,
+        };
+        $carton = $cartonId ? UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+            ->lockForUpdate()->findOrFail($cartonId) : null;
+        if ($carton) {
+            $this->assertPackingBench($request, $unit, $station, $carton);
+            abort_if(in_array($command, ['carton-pallet', 'carton-close', 'put-away'], true) && (int) $unit->carton_id !== $carton->id,
+                409, 'The carton does not contain the focused unit.');
+        }
+        $palletId = match ($command) {
+            'pallet-close' => $target,
+            'put-away', 'scan-unit' => $data['pallet_id'] ?? $carton?->pallet_id ?? $unit->pallet_id,
+            default => $data['pallet_id'] ?? null,
+        };
+        $pallets = Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+            ->where('batch_id', $unit->batch_id);
+        $pallet = $palletId ? (clone $pallets)->lockForUpdate()->findOrFail($palletId) : null;
+        if ($pallet) {
+            $this->assertPackingBench($request, $unit, $station, $pallet);
+            abort_if(in_array($command, ['pallet-close', 'put-away'], true)
+                && (int) ($unit->pallet_id ?? $carton?->pallet_id) !== $pallet->id, 409, 'The pallet does not contain the focused unit.');
+        }
+        if ($carton?->pallet_id && $carton->pallet_id !== $pallet?->id) {
+            $parent = (clone $pallets)->lockForUpdate()->findOrFail($carton->pallet_id);
+            $this->assertPackingBench($request, $unit, $station, $parent);
+        }
+        if ($command === 'scan-unit' && ! $carton && ! $pallet) {
+            $pallet = $pallets->where('status', PalletStatus::Open)->where('active_workstation_id', $station->id)
+                ->where('active_by_id', $request->user()->id)->latest('id')->lockForUpdate()->first();
+        }
+
+        return [$carton, $pallet];
+    }
+
+    private function assertPackingBench(ExecutionRequest $request, SerialUnit $unit, Workstation $station, UnitCarton|Pallet $container): void
+    {
+        if ($container->active_workstation_id !== null) {
+            abort_unless((int) $container->active_workstation_id === $station->id, 404);
+
+            return;
+        }
+        $pallet = $container instanceof Pallet;
+        $type = $pallet ? 'pallet' : 'carton';
+        $code = $pallet ? $container->pallet_no : $container->carton_no;
+        $handledHere = $this->printQueue($request)->where('operation_id', $this->printJobId($type, $container->id))->exists()
+            || $unit->history()->where('workstation_id', $station->id)->where('parameters->'.$type.'_no', $code)
+                ->whereIn('parameters->event', ['packed', 'palletised'])->exists();
+        abort_unless($handledHere, 404);
+    }
+
+    public function authorizeReplay(ExecutionRequest $request, array $saved): void
+    {
+        $station = $this->station($request);
+        $command = $request->command();
+        $data = $request->validated();
+        if (in_array($command, ['record', 'evidence-upload', 'evidence-delete', 'mobile-token', 'ng-hold', 'sign', 'sign-prepare'], true)) {
+            [$unit] = $this->inspectionFocus($request, $request->route('evidence'));
+            if (($data['role'] ?? null) === 'mutual') {
+                app(ProcessInspectionService::class)->authorizeTerminalMutualReplay($unit, (int) $data['step'], $data['action_id'],
+                    $request->attributes->get('stationTerminal'), $request->user(), $data);
+            }
+
+            return;
+        }
+        if (in_array($command, ['inline-manual', 'inline-upload', 'inline-interrupt'], true)) {
+            $this->testContext($request, $station);
+
+            return;
+        }
+        if ($command === 'print-result') {
+            $this->printContext($request, $station, $request->route('type'), (int) $request->route('container'));
+
+            return;
+        }
+        if ($command === 'bad-part-inline') {
+            $unit = OrderTravelerController::unit($request->user(), (int) $data['unit_id']);
+            $card = Execution::card($unit);
+            $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
+            app(StationAssignments::class)->at($unit, $card, $step, $request->user(), $station->id);
+
+            return;
+        }
+        $unit = $this->packTarget($request, $station, lock: true);
+        $this->packingContainers($request, $unit, $station, $request->route('carton') ?? $request->route('pallet'));
+        if (in_array($command, ['cartons', 'pallets'], true)) {
+            $model = $command === 'cartons' ? UnitCarton::class : Pallet::class;
+            $container = $model::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+                ->lockForUpdate()->findOrFail($saved['container']['id']);
+            $this->assertPackingBench($request, $unit, $station, $container);
+        }
     }
 
     private function openCarton(ExecutionRequest $request, SerialUnit $unit, ?Pallet $pallet, Workstation $station): UnitCarton
@@ -169,9 +287,6 @@ class TerminalInlineController
         $pack = RouteRequirements::packStep(Execution::plan($card->release_id));
         abort_unless($pack && (! isset($data['step']) || (int) $data['step'] === $pack['number']), 409);
         app(StationAssignments::class)->at($unit, $card, $pack, $actor, $station->id);
-        if ($lock) {
-            $this->goods->assertPackable($unit);
-        }
 
         return $unit;
     }
@@ -179,8 +294,18 @@ class TerminalInlineController
     private function scanUnit(SerialUnit $unit, string $serial, ?UnitCarton $carton, ?Pallet $pallet, Workstation $station, Request $request): SerialUnit
     {
         abort_unless($unit->serial_no !== null && app(UnitSerialisation::class)->normalize($serial) === $unit->serial_no, 409);
+        if (! $carton && ! $pallet) {
+            $pallet = $this->openPallet($unit, $station, $request);
+        }
 
         return $this->packing->packUnit($unit, $request->user(), $carton, $pallet, $station->id);
+    }
+
+    private function openPallet(SerialUnit $unit, Workstation $station, Request $request, ?string $code = null): Pallet
+    {
+        return Pallet::create(['tenant_id' => $unit->tenant_id, 'work_order_id' => $unit->work_order_id, 'batch_id' => $unit->batch_id,
+            'pallet_no' => $code, 'qty' => 0, 'status' => PalletStatus::Open, 'active_by_id' => $request->user()->id,
+            'active_workstation_id' => $station->id, 'activated_at' => now()]);
     }
 
     private function closePallet(Pallet $pallet): Pallet
@@ -257,18 +382,25 @@ class TerminalInlineController
     public function printResult(ExecutionRequest $request, string $type, int $container)
     {
         $station = $this->station($request);
-        Execution::authorize($request->user(), Execution::OPERATE);
-        $queue = $this->printQueue($request)->where('operation_id', $this->printJobId($type, $container));
-        $row = (clone $queue)->lockForUpdate()->firstOrFail();
-        $job = json_decode($row->result, true, flags: JSON_THROW_ON_ERROR);
-        $unit = OrderTravelerController::unit($request->user(), $job['unit_id']);
-        $this->qualifyPacking($unit, $station, $request);
+        [$queue, $job] = $this->printContext($request, $station, $type, $container);
         abort_if($job['status'] === 'printed' && $request->validated('status') !== 'printed', 409);
         $job = [...$job, 'status' => $request->validated('status'), 'message' => $request->validated('message'),
             'reported_at' => now()->toIso8601String(), 'reported_by' => $request->user()->id];
         $queue->update(['result' => Execution::json($job)]);
 
         return ExecutionJson::success($job);
+    }
+
+    private function printContext(Request $request, Workstation $station, string $type, int $container): array
+    {
+        Execution::authorize($request->user(), Execution::OPERATE);
+        $queue = $this->printQueue($request)->where('operation_id', $this->printJobId($type, $container));
+        $row = (clone $queue)->lockForUpdate()->firstOrFail();
+        $job = json_decode($row->result, true, flags: JSON_THROW_ON_ERROR);
+        $unit = OrderTravelerController::unit($request->user(), $job['unit_id']);
+        $this->qualifyPacking($unit, $station, $request);
+
+        return [$queue, $job];
     }
 
     private function qualifyPacking(SerialUnit $unit, Workstation $station, Request $request): void

@@ -4,10 +4,15 @@ namespace Tests\Feature\Api;
 
 use App\Models\ExecutionMaterialVoucher;
 use App\Models\InspectionPlan;
+use App\Models\Line;
+use App\Models\Pallet;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\Shipment;
+use App\Models\ShipmentItem;
 use App\Models\StationTerminal;
 use App\Models\Tenant;
+use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\Worker;
@@ -84,6 +89,7 @@ class MesExecutionBffTest extends TestCase
         ProcessInspectionFixture::qualify($this->fixture);
         $sheet = InspectionSampleTemplates::waterRefillUnit();
         $sheet['items'][0]['precision'] = 6;
+        $sheet['mutual_reauth'] = true;
         ProcessInspectionFixture::publish($this->fixture, ProcessInspectionFixture::design($this->fixture, [
             ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
             ['station' => 1, 'actions' => [['water', 'inspection_sheet', $sheet], ['finish', 'finish_step', []]]],
@@ -104,14 +110,29 @@ class MesExecutionBffTest extends TestCase
         $headers = $this->badge('operator', 1);
         $focus = ['unit' => $unit, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
         $record = ['focus' => $focus, 'action_id' => 'water', 'operation' => (string) Str::uuid(),
-            'values' => ['screw_1_torque' => '20.000001', 'sensor_seated' => true]];
+            'values' => ['screw_1_torque' => '20.000001', 'screw_2_torque' => '20.0', 'screw_3_torque' => '20.0', 'screw_4_torque' => '20.0',
+                'sensor_seated' => true, 'sensor_orientation' => $sheet['items'][5]['ok_values'][0], 'visual_check' => true]];
         $recordUrl = self::INLINE.'/inspection/record';
         $this->postJson($recordUrl, $record, ['X-Station-Session' => 'stale'])->assertConflict()->assertJsonPath('code', 'STALE_STATION');
+        $this->postJson($recordUrl, $record, $headers)->assertForbidden();
+        $this->assertDatabaseCount(ProcessInspectionService::RESULTS, 0);
+        $this->postJson('/station-terminal/scan', ['code' => $serial, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'started');
         $firstResponse = $this->postJson($recordUrl, $record, $headers)->assertOk();
         $this->postJson($recordUrl, $record, $headers)->assertExactJson($firstResponse->json());
         $this->postJson($recordUrl, [...$record, 'values' => ['sensor_seated' => false]], $headers)
             ->assertConflict()->assertJsonPath('code', 'IDEMPOTENCY_MISMATCH');
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'screw_1_torque', 'numeric_value_scaled' => 20000001]);
+        $permit = DB::table('execution_qualifications')->where('user_id', $this->fixture['users']['operator']->id)
+            ->where('workstation_id', $this->fixture['stations'][1]->id);
+        $originalExpiry = $permit->value('valid_until');
+        $permit->update(['valid_until' => today()->subDay()]);
+        $this->postJson($recordUrl, $record, $headers)->assertForbidden();
+        $permit->update(['valid_until' => $originalExpiry]);
+        $otherLine = Line::factory()->create();
+        DB::table('work_orders')->where('id', $order->id)->update(['line_id' => $otherLine->id]);
+        $this->postJson($recordUrl, $record, $headers)->assertNotFound();
+        DB::table('work_orders')->where('id', $order->id)->update(['line_id' => $this->fixture['line']->id]);
 
         $grant = $this->postJson(self::INLINE.'/inspection/mobile-token', ['focus' => $focus, 'action_id' => 'water', 'item_id' => 'sensor_seated'], $headers)
             ->assertCreated()->json('data.url');
@@ -120,16 +141,50 @@ class MesExecutionBffTest extends TestCase
         $mobile = self::API.'/mobile-upload';
         $this->get($mobile.'/info?token='.$token)->assertUnauthorized()->assertJsonPath('code', 'UNAUTHENTICATED');
         $this->post($mobile.'/upload', ['token' => $token, 'photo' => UploadedFile::fake()->image('wrong.png')])->assertUnauthorized();
-        $this->get($mobile.'/info', ['X-Inspection-Token' => $token])->assertOk()->assertJsonPath('data.sn', $serial)->assertJsonPath('data.thumbnails_count', 0);
+        $this->get($mobile.'/info', ['X-Inspection-Token' => $token])->assertOk()->assertJsonPath('data.masked_ref', '••••I-SN')
+            ->assertJsonMissingPath('data.sn')->assertJsonMissingPath('data.psn')->assertJsonPath('data.thumbnails_count', 0);
         $photo = $this->post($mobile.'/upload', ['photo' => UploadedFile::fake()->image('mobile.png')], ['X-Inspection-Token' => $token])
             ->assertCreated()->json('data.evidence.id');
         $this->get($mobile.'/info', ['X-Inspection-Token' => $token])->assertOk()->assertJsonPath('data.remaining_uploads', 4)
             ->assertJsonPath('data.thumbnails_count', 1);
         $this->get(self::INLINE."/inspection/evidence/$photo", $headers)->assertOk()->assertHeader('Content-Type', 'image/png');
         $evidence = DB::table(ProcessInspectionService::EVIDENCE)->find($photo);
+        $visual = $this->post(self::INLINE.'/inspection/evidence', ['focus' => json_encode($focus), 'action_id' => 'water',
+            'item_id' => 'visual_check', 'photo' => UploadedFile::fake()->image('visual.png')], $headers)->assertCreated()->json('data.evidence.id');
+        $checker = $this->fixture['users']['quality'];
+        $checker->givePermissionTo(Execution::OPERATE);
+        $this->assignBadge('quality', '70000534');
+        $signature = self::INLINE.'/inspection/sign';
+        $mutual = ['focus' => $focus, 'action_id' => 'water', 'role' => 'mutual', 'badge_code' => '70000534'];
+        $this->postJson($signature, [...$mutual, 'badge_code' => '70000533'], $headers)->assertForbidden();
+        $this->postJson($signature, $mutual, $headers)->assertUnprocessable()->assertJsonValidationErrors('quality_method');
+        $challenge = $this->postJson($signature.'/challenge', $mutual, $headers)->assertOk()->json('data.challenge');
+        $credentials = [...$mutual, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
+        unset($credentials['badge_code']);
+        $this->postJson($signature, [...$credentials, 'signer_id' => $checker->id, 'quality_challenge' => $challenge], $headers)
+            ->assertUnprocessable()->assertJsonValidationErrors('badge_code');
+        $credentials['badge_code'] = '70000534';
+        $this->postJson($recordUrl, ['focus' => $focus, 'action_id' => 'water', 'values' => ['screw_1_torque' => '20.000002']], $headers)->assertOk();
+        $this->postJson($signature, [...$credentials, 'quality_challenge' => $challenge], $headers)->assertConflict();
+        $challenge = $this->postJson($signature.'/challenge', $mutual, $headers)->assertOk()->json('data.challenge');
+        $this->postJson($signature, [...$credentials, 'quality_challenge' => $challenge, 'quality_credential' => 'wrong'], $headers)->assertUnauthorized();
+        $this->postJson($signature, [...$credentials, 'quality_challenge' => $challenge], $headers)->assertOk();
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, ['signer_id' => $checker->id, 'role_type' => 'mutual', 'method' => 'password']);
+        $this->assertDatabaseHas('station_terminals', ['session_id' => $headers['X-Station-Session'], 'active_user_id' => $this->fixture['users']['operator']->id]);
         $this->deleteJson(self::INLINE."/inspection/evidence/$photo", ['focus' => $focus, 'reason' => 'Replace the blurred photo.'], $headers)->assertOk();
         $this->assertNotNull(DB::table(ProcessInspectionService::EVIDENCE)->find($photo)->invalidated_at);
         Storage::disk('local')->assertExists($evidence->path);
+
+        $this->travel(2)->seconds();
+        $terminal = StationTerminal::where('workstation_id', $this->fixture['stations'][1]->id)->firstOrFail();
+        $this->postJson('/station-terminal/badge', ['code' => '70000533', 'revision' => $terminal->revision, 'intent' => 'leave'])
+            ->assertOk()->assertJsonPath('status', 'left');
+        $this->get($mobile.'/info', ['X-Inspection-Token' => $token])->assertGone();
+        $this->post($mobile.'/upload', ['photo' => UploadedFile::fake()->image('late.png')], ['X-Inspection-Token' => $token])->assertGone();
+        $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 2);
+
+        $otherBench = $this->badge('quality', 0, '70000534', assign: false);
+        $this->get(self::INLINE."/inspection/evidence/$visual", $otherBench)->assertNotFound();
     }
 
     public function test_iqc_plan_result_and_disposition_stay_in_json(): void
@@ -274,8 +329,17 @@ class MesExecutionBffTest extends TestCase
         $this->get("$packing?unit=$id", $badge)->assertOk()->assertJsonPath('data.package.state', 'unassigned');
         $pallet = $this->postJson("$packing/pallets", $focus, $badge)->assertCreated()->json('data.container.id');
         $carton = $this->postJson("$packing/cartons", $focus, $badge)->assertCreated()->json('data.container.id');
+        $otherPallet = Pallet::factory()->create(['work_order_id' => $order->id, 'batch_id' => SerialUnit::findOrFail($id)->batch_id,
+            'active_workstation_id' => $stations[0]->id, 'status' => 'open']);
+        $otherCarton = UnitCarton::factory()->create(['work_order_id' => $order->id, 'active_workstation_id' => $stations[1]->id]);
+        $this->postJson("$packing/cartons/$otherCarton->id/close", $focus, $badge)->assertConflict();
         $this->postJson("$packing/scan-unit", [...$focus, 'serial' => $serial, 'carton_id' => $carton], $badge)->assertOk()
             ->assertJsonPath('data.package.carton_id', $carton);
+        $this->postJson("$packing/cartons/$carton/pallet", [...$focus, 'pallet_id' => $otherPallet->id], $badge)->assertNotFound();
+        $cartonRow = UnitCarton::findOrFail($carton);
+        $cartonRow->update(['active_workstation_id' => $stations[0]->id]);
+        $this->postJson("$packing/cartons/$carton/close", $focus, $badge)->assertNotFound();
+        $cartonRow->update(['active_workstation_id' => $stations[1]->id]);
         $this->postJson("$packing/cartons/$carton/pallet", [...$focus, 'pallet_id' => $pallet], $badge)->assertOk();
         $this->postJson("$packing/cartons/$carton/close", $focus, $badge)->assertOk()->assertJsonPath('data.container.status', 'closed');
         $this->postJson("$packing/pallets/$pallet/close", $focus, $badge)->assertOk()->assertJsonPath('data.container.status', 'closed')
@@ -311,7 +375,43 @@ class MesExecutionBffTest extends TestCase
         $trace = $this->get(self::API."/after-sales/unit?serial=$serial")->assertOk()
             ->assertJsonPath('data.shipment.packing_list_available', true)->json('data');
         $this->get($trace['tests'][0]['evidence'])->assertOk()->assertContent('Pressure 1.2 MPa');
-        $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $pdf = $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $digest = hash('sha256', $pdf->getContent());
+        $pdf->assertHeader('X-Content-SHA256', $digest);
+        $this->assertDatabaseHas('execution_dispatch_units', ['shipment_id' => $shipment, 'packing_list_pdf_sha256' => $digest]);
+        $this->travel(2)->seconds();
+        $this->get($trace['packing_list_url'])->assertOk()->assertHeader('X-Content-SHA256', $digest);
+        DB::table('execution_dispatch_units')->where('shipment_id', $shipment)->update(['packing_list_pdf_sha256' => str_repeat('0', 64)]);
+        $this->get($trace['packing_list_url'])->assertConflict();
+        DB::table('execution_dispatch_units')->where('shipment_id', $shipment)->update(['packing_list_snapshot' => '{}']);
+        $this->get($trace['packing_list_url'])->assertConflict();
+    }
+
+    public function test_legacy_packing_list_digest_uses_confirmed_item_and_one_shipped_unit(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $tenant = Tenant::factory()->create();
+        $actor = User::factory()->create(['tenant_id' => $tenant->id, 'force_password_change' => false]);
+        $actor->assignRole(ShippedUnitTrace::ROLE);
+        $pallet = Pallet::factory()->shipped()->create(['tenant_id' => $tenant->id, 'pallet_no' => 'LEGACY-PALLET']);
+        $shipment = Shipment::factory()->confirmed()->create(['tenant_id' => $tenant->id]);
+        ShipmentItem::create(['tenant_id' => $tenant->id, 'shipment_id' => $shipment->id, 'unit_type' => ShipmentItem::TYPE_PALLET,
+            'identifier' => $pallet->pallet_no, 'pallet_id' => $pallet->id, 'loaded_at' => $shipment->confirmed_at->copy()->subMinute()]);
+        $unit = SerialUnit::factory()->create(['tenant_id' => $tenant->id, 'serial_no' => 'SIM125-REF-U0001',
+            'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => $shipment->confirmed_at, 'pallet_id' => $pallet->id]);
+        $other = SerialUnit::factory()->create(['tenant_id' => $tenant->id, 'status' => SerialUnit::STATUS_SHIPPED,
+            'shipped_at' => $shipment->confirmed_at, 'pallet_id' => $pallet->id]);
+        $url = self::API.'/after-sales/packing-list?serial='.$unit->serial_no;
+        $pdf = $this->actingAs($actor)->get($url)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $digest = hash('sha256', $pdf->getContent());
+        $pdf->assertHeader('X-Content-SHA256', $digest);
+        $other->update(['serial_no' => 'OTHER-SHIPPED-UNIT']);
+        $pallet->update(['pallet_no' => 'RENAMED-PALLET']);
+        $this->travel(2)->seconds();
+        $this->get($url)->assertOk()->assertHeader('X-Content-SHA256', $digest);
+        $routes = collect(app('router')->getRoutes()->getRoutes())->filter(fn ($route) => str_starts_with($route->uri(), 'api/mes/v1/after-sales/inspection-evidence/'));
+        $this->assertCount(1, $routes);
+        $this->assertSame('after-sales.inspection-evidence', $routes->first()->getName());
     }
 
     private function completeTest(SerialUnit $unit, string $run, string $verdict): void
@@ -329,12 +429,20 @@ class MesExecutionBffTest extends TestCase
                 'unit' => 'MPa', 'low' => 1.0]]]]])->assertCreated();
     }
 
-    private function badge(string $role, int $station): array
+    private function assignBadge(string $role, string $code): void
     {
         $operator = $this->fixture['users'][$role];
         $admin = User::factory()->admin()->create(['tenant_id' => $operator->tenant_id]);
         $operator->update(['worker_id' => Worker::factory()->create(['tenant_id' => $operator->tenant_id])->id]);
-        app(StationBadgeAccess::class)->assign($admin, $operator->id, '70000533');
+        app(StationBadgeAccess::class)->assign($admin, $operator->id, $code);
+    }
+
+    private function badge(string $role, int $station, string $code = '70000533', bool $assign = true): array
+    {
+        if ($assign) {
+            $this->assignBadge($role, $code);
+        }
+        $operator = $this->fixture['users'][$role];
         $pairing = bin2hex(random_bytes(32));
         StationTerminal::create(['tenant_id' => $operator->tenant_id, 'workstation_id' => $this->fixture['stations'][$station]->id,
             'token_hash' => hash('sha256', $pairing), 'bound_at' => now()]);
@@ -342,7 +450,7 @@ class MesExecutionBffTest extends TestCase
         $this->app['auth']->forgetGuards();
         $this->actingAsGuest('web')->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $pairing);
 
-        return ['X-Station-Session' => $this->postJson('/station-terminal/badge', ['code' => '70000533', 'revision' => 0, 'intent' => 'auto'])
+        return ['X-Station-Session' => $this->postJson('/station-terminal/badge', ['code' => $code, 'revision' => 0, 'intent' => 'auto'])
             ->assertOk()->json('worker.session_id')];
     }
 }
