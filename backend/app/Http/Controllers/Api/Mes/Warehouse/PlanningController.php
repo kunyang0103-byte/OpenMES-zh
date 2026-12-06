@@ -1,0 +1,226 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Warehouse;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Warehouse\PlanningRequest;
+use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
+use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\ProductRevision;
+use App\Models\SerialUnit;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\ReleaseService;
+use App\Services\Execution\WorkOrderPlanService;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class PlanningController extends Controller
+{
+    public function __construct(private WorkOrderPlanService $planning) {}
+
+    public function options(PlanningRequest $request, ReleaseService $release): JsonResponse
+    {
+        $actor = $request->user();
+        $lines = $this->planning->availableLines($actor)->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
+        $compatible = collect($this->planning->options($actor, $lines))->keyBy('id');
+        $revisions = $this->planning->revisions($actor)->with('productType:id,code,name', 'processTemplate.steps.workstation')
+            ->orderBy('product_type_id')->orderBy('revision_code')->orderBy('id')->get();
+
+        return Json::success(['lines' => $lines, 'revisions' => $revisions->map(function ($revision) use ($release, $compatible) {
+            $bomStatus = 'missing';
+            $sourceType = null;
+            try {
+                $source = $release->preparationSource($revision);
+                $sourceType = $source['frozen']['source'] ?? 'erp';
+                $bomStatus = 'published';
+            } catch (ValidationException) {
+                // This revision still needs a usable BOM and approved route setup.
+            }
+
+            return [
+                'id' => $revision->id, 'revision_code' => $revision->revision_code, 'product' => $revision->productType,
+                'line_ids' => $compatible->get($revision->id)['line_ids'] ?? [],
+                'label' => $revision->productType->code.' / '.$revision->revision_code,
+                'bom_status' => $bomStatus, 'bom_source' => $sourceType,
+            ];
+        })]);
+    }
+
+    public function salesLines(PlanningRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $revisions = $this->planning->revisions($actor);
+        if ($id = $request->validated('revision_id')) {
+            $this->tenantRevision($actor)->findOrFail($id);
+            $revisions->whereKey($id);
+        }
+
+        $sales = DB::table('execution_sales_lines as s')->joinSub(
+            $revisions->select('id', 'product_type_id', 'revision_code'), 'r',
+            fn ($join) => $join->on('r.product_type_id', '=', 's.product_type_id')->on('r.revision_code', '=', 's.revision'),
+        )->where('s.tenant_key', $actor->tenant_id ?? 0)->where('s.active', true)
+            ->where('s.order_no', $request->validated('order_no'))->orderBy('s.line_no')->orderBy('s.id')
+            ->get(['s.id', 's.order_no', 's.line_no', 's.customer_code', 's.quantity', 's.product_type_id', 'r.id as revision_id']);
+
+        return Json::success($sales->map(fn ($line) => [...(array) $line, 'remaining' => $this->planning->salesRemaining($line)]));
+    }
+
+    public function orders(PlanningRequest $request): JsonResponse
+    {
+        $query = $this->visibleOrders($request->user());
+        $filters = $request->validated();
+        foreach (['line_id' => 'line_id', 'revision_id' => 'product_revision_id', 'sales_line_id' => 'execution_sales_line_id', 'status' => 'status'] as $filter => $field) {
+            $query->when(isset($filters[$filter]), fn ($q) => $q->where($field, $filters[$filter]));
+        }
+        $query->when($filters['q'] ?? null, function ($query, $term) {
+            $term = '%'.$term.'%';
+            $query->where(fn ($q) => $q->whereLike('order_no', $term)->orWhereLike('customer_order_no', $term)
+                ->orWhereHas('productType', fn ($p) => $p->whereLike('code', $term)->orWhereLike('name', $term)));
+        });
+
+        $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
+        $vouchers = $this->releaseVouchers($request->user(), $page->getCollection()->modelKeys());
+
+        return Json::page($page, fn ($order) => $this->present($order, $vouchers->get($order->id, collect())));
+    }
+
+    public function store(PlanningRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $input = $request->validated();
+        $input['order_no'] ??= $input['plan_ref'];
+        $start = isset($input['planned_start_at']) ? Carbon::parse($input['planned_start_at'])->setTimezone(config('app.timezone')) : null;
+        $revision = $this->tenantRevision($actor)->findOrFail($input['revision_id']);
+        $lineIds = array_column($input['splits'] ?? [['line_id' => $input['line_id']]], 'line_id');
+
+        abort_unless($this->planning->availableLines($actor)->whereKey($lineIds)->count() === count($lineIds), 403);
+        if (isset($input['sales_line_id'])) {
+            DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('id', $input['sales_line_id'])->firstOrFail();
+        }
+
+        return DB::transaction(function () use ($actor, $input, $start, $revision) {
+            try {
+                $result = $this->planning->create($input, $revision, $actor);
+            } catch (ValidationException $error) {
+                if (DB::table('execution_order_groups')->where('tenant_key', $actor->tenant_id ?? 0)
+                    ->where('reference', $input['order_no'])->exists()) {
+                    return Json::error(409, 'IDEMPOTENCY_MISMATCH', 'The plan reference belongs to another work order plan.');
+                }
+                throw $error;
+            }
+
+            $first = $result['order'];
+            $created = $first->wasRecentlyCreated;
+            $orders = $this->visibleOrders($actor)->where('execution_order_group_id', $first->execution_order_group_id)
+                ->orderBy('id')->lockForUpdate()->get();
+            if ($created && $start) {
+                foreach ($orders as $order) {
+                    $order->forceFill(['planned_start_at' => $start])->save();
+                }
+            } elseif (! $created && $orders->contains(fn ($order) => $start?->format('Y-m-d H:i:s') !== $order->planned_start_at?->format('Y-m-d H:i:s'))) {
+                return Json::error(409, 'IDEMPOTENCY_MISMATCH', 'The plan reference has a different planned start time.');
+            }
+
+            $vouchers = $this->releaseVouchers($actor, $orders->modelKeys());
+
+            return Json::success([
+                'group_id' => $first->execution_order_group_id,
+                'orders' => $orders->map(fn ($order) => $this->present($order, $vouchers->get($order->id, collect()))),
+                'warning' => $result['warning'],
+                'voucher_ids' => $vouchers->flatten(1)->pluck('id')->values(),
+                'vouchers' => $vouchers->flatten(1)->values(),
+            ], $created ? 201 : 200);
+        });
+    }
+
+    public function reduce(PlanningRequest $request, string $workOrder): JsonResponse
+    {
+        return $this->adjust($request, $workOrder, false);
+    }
+
+    public function cancel(PlanningRequest $request, string $workOrder): JsonResponse
+    {
+        return $this->adjust($request, $workOrder, true);
+    }
+
+    private function adjust(PlanningRequest $request, string $id, bool $cancel): JsonResponse
+    {
+        $actor = $request->user();
+        $order = Execution::order((int) $id, $actor, lock: false);
+        $input = $request->validated() + ['cancel_remaining' => $cancel];
+
+        $adjustment = DB::transaction(function () use ($order, $input, $actor) {
+            $query = DB::table('execution_plan_adjustments')->where('work_order_id', $order->id)->where('request_key', $input['request_key']);
+            try {
+                $this->planning->adjust($order, $input, $actor);
+            } catch (ValidationException $error) {
+                if ($query->exists()) {
+                    return null;
+                }
+                throw $error;
+            }
+
+            return $query->firstOrFail();
+        });
+        if ($adjustment === null) {
+            return Json::error(409, 'IDEMPOTENCY_MISMATCH', 'The request key belongs to another plan adjustment.');
+        }
+        $order->refresh();
+        $vouchers = $this->releaseVouchers($actor, [$order->id])->get($order->id, collect());
+
+        return Json::success([
+            'order' => $this->present($order, $vouchers), 'previous_target' => $adjustment->prior_target,
+            'new_target' => $adjustment->new_target, 'removed_qty' => $adjustment->prior_target - $adjustment->new_target,
+            'request_key' => $adjustment->request_key, 'voucher_ids' => $vouchers->pluck('id'),
+        ]);
+    }
+
+    private function tenantRevision(User $actor): Builder
+    {
+        return ProductRevision::whereHas('productType', fn ($q) => $q->where('tenant_id', $actor->tenant_id));
+    }
+
+    private function visibleOrders(User $actor): Builder
+    {
+        return WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->whereNotNull('execution_release_id')
+            ->with('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
+    }
+
+    private function releaseVouchers(User $actor, array $orderIds)
+    {
+        return Voucher::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $orderIds)
+            ->where('voucher_type', Voucher::AUTO_ON_RELEASE)
+            ->select('id', 'work_order_id', 'voucher_no', 'voucher_type', 'status', 'priority', 'warehouse_id')
+            ->withCount('lines')->orderBy('id')->get()
+            ->groupBy('work_order_id');
+    }
+
+    private function present(WorkOrder $order, $vouchers): array
+    {
+        $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
+        $launched = $this->planning->launchedSlots($order);
+        $held = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('c.work_order_id', $order->id)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
+            ->where(fn ($q) => $q->where('u.status', SerialUnit::STATUS_BLOCKED)
+                ->orWhereIn('u.id', \App\Services\Quality\MaterialLotStopService::heldUnits()->select('u.serial_unit_id'))
+                ->orWhereExists(fn ($h) => $h->from('execution_holds as h')->whereNull('h.cleared_at')->whereColumn('h.batch_id', 'c.batch_id')
+                    ->where(fn ($m) => $m->whereNull('h.card_id')->orWhereColumn('h.card_id', 'c.id'))))->count();
+
+        return [
+            ...$order->only('id', 'order_no', 'status', 'line_id', 'due_date'),
+            'planned_qty' => (int) $order->planned_qty,
+            'product' => $order->productType, 'revision' => $order->productRevision,
+            'revision_id' => $order->product_revision_id, 'line' => $order->line,
+            'release_id' => $order->execution_release_id, 'group_id' => $order->execution_order_group_id,
+            'sales_line_id' => $order->execution_sales_line_id, 'sales_order' => $order->customer_order_no,
+            'launched_qty' => $launched, 'unlaunched_qty' => max(0, $order->planned_qty - $launched),
+            'completed_qty' => WorkOrderPlanService::completedCards($order)->count(), 'held_qty' => $held,
+            'vouchers' => $vouchers, 'planned_start_at' => $order->planned_start_at?->toIso8601String(),
+        ];
+    }
+}

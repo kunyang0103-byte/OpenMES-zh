@@ -1,0 +1,280 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Warehouse;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Warehouse\InventoryRequest;
+use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
+use App\Models\MaterialLot;
+use App\Models\ReceivingLocation;
+use App\Models\SerialUnit;
+use App\Models\StockDocument;
+use App\Models\User;
+use App\Models\Warehouse;
+use App\Services\Execution\ErpSnapshotStatus;
+use App\Services\Quality\MaterialLotStopService;
+use App\Services\Warehouse\StockDocumentService;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class InventoryErpController extends Controller
+{
+    public function materials(InventoryRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $tenant = $actor->tenant_id;
+        $filters = $request->validated();
+        $receiptBins = $this->receivingBins($actor);
+        $stopped = MaterialLotStopService::stoppedLots();
+        $query = MaterialLot::where('tenant_id', $tenant)
+            ->with(['material' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name'),
+                'warehouse' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name'),
+                'warehouseStocks' => fn ($q) => $q->where('tenant_id', $tenant)->orderBy('warehouse_id')->orderBy('id')]);
+        foreach (['warehouse_id', 'material_id'] as $field) {
+            $query->when(isset($filters[$field]), fn ($q) => $q->where($field, $filters[$field]));
+        }
+        match ($filters['status'] ?? null) {
+            'held' => $query->whereIn('id', $stopped),
+            'quarantined', MaterialLot::STATUS_QUARANTINE => $query->where('status', MaterialLot::STATUS_QUARANTINE),
+            MaterialLot::STATUS_RELEASED => $query->where('status', MaterialLot::STATUS_RELEASED)->whereNotIn('id', $stopped),
+            null => $query->where(fn ($q) => $q->whereIn('status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_QUARANTINE])
+                ->orWhereIn('id', $stopped)),
+            default => $query->where('status', $filters['status']),
+        };
+        $query->when($filters['bin_id'] ?? null, fn ($q, $bin) => $q->where(fn ($w) => $w
+            ->whereJsonContains('extra_data->receiving_location_id', (int) $bin)
+            ->orWhereIn('id', (clone $receiptBins)->where('r.receiving_location_id', $bin)->select('l.material_lot_id'))))
+            ->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($w) => $w
+                ->whereLike('lot_number', '%'.$term.'%')->orWhereLike('supplier_lot_no', '%'.$term.'%')
+                ->orWhereHas('material', fn ($m) => $m->whereLike('code', '%'.$term.'%')->orWhereLike('name', '%'.$term.'%'))));
+
+        $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
+        $lots = $page->getCollection();
+        $stockedBins = $receiptBins->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('r.receiving_location_id', 'l.material_lot_id');
+        $bins = $this->binQuery($actor)->whereKey($stockedBins->merge($lots->map(fn ($lot) => $lot->extra_data['receiving_location_id'] ?? null))
+            ->filter()->values()->all())->get(['id', 'code', 'name', 'warehouse_id', 'is_active', 'is_quarantine'])->keyBy('id');
+        $held = $stopped->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('l.material_lot_id')->flip();
+
+        return Json::page($page, function (MaterialLot $lot) use ($stockedBins, $bins, $held) {
+            $binId = $lot->extra_data['receiving_location_id'] ?? $stockedBins->get($lot->id);
+            $isHeld = $held->has($lot->id);
+            $stocked = $lot->warehouseStocks->firstWhere('warehouse_id', $lot->warehouse_id);
+
+            return [
+                ...$lot->only('id', 'lot_number', 'status', 'material_id', 'warehouse_id', 'quantity_received',
+                    'quantity_available', 'supplier_lot_no', 'unit_of_measure', 'held_at', 'hold_reason'),
+                'material' => $lot->material, 'warehouse' => $lot->warehouse, 'stock_balances' => $lot->warehouseStocks->map->only(
+                    ['id', 'warehouse_id', 'quantity', 'unit_of_measure', 'erp_synced_at']),
+                'revision' => $lot->extra_data['revision'] ?? null, 'bin_id' => $binId, 'bin' => $bins->get($binId),
+                'is_held' => $isHeld, 'on_hand_qty' => $stocked?->quantity,
+            ];
+        });
+    }
+
+    public function finishedGoods(InventoryRequest $request): JsonResponse
+    {
+        $tenant = $request->user()->tenant_id;
+        $filters = $request->validated();
+        $query = DB::table('execution_stock_units as s')
+            ->join('execution_cards as c', 'c.id', '=', 's.card_id')
+            ->join('work_orders as o', 'o.id', '=', 'c.work_order_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->join('receiving_locations as b', 'b.id', '=', 's.location_id')
+            ->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')
+            ->where('o.tenant_id', $tenant)->where('b.tenant_id', $tenant)->where('d.tenant_id', $tenant)->where('u.tenant_id', $tenant)
+            ->whereNull('o.deleted_at')->whereNull('d.deleted_at')
+            ->where('d.status', StockDocument::STATUS_POSTED)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES);
+        foreach (['warehouse_id' => 'b.warehouse_id', 'bin_id' => 'b.id', 'product_id' => 'o.product_type_id', 'serial' => 'u.serial_no'] as $filter => $column) {
+            $query->when(isset($filters[$filter]), fn ($q) => $q->where($column, $filters[$filter]));
+        }
+        $query->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($s) => $s->whereLike('u.serial_no', '%'.$term.'%')
+            ->orWhereLike('o.order_no', '%'.$term.'%')->orWhereLike('b.code', '%'.$term.'%')));
+
+        $page = $query->select(['s.id', 'u.id as unit_id', 'u.serial_no', 'u.status', 'u.packed_at', 'u.carton_id', 'u.pallet_id',
+            'c.fqc_at', 'o.id as work_order_id', 'o.order_no', 'b.id as bin_id', 'b.code as bin_code',
+            'b.warehouse_id', 'd.id as stock_document_id', 'd.document_no', 'd.posted_at'])
+            ->orderByDesc('d.posted_at')->orderByDesc('s.id')->paginate($request->perPage(), page: $request->pageNumber());
+
+        return Json::page($page, fn ($row) => [
+            ...((array) $row), 'serial' => $row->serial_no,
+            'package_status' => $row->packed_at ? 'packed' : 'unpacked',
+            'fqc_at' => $row->fqc_at ? Carbon::parse($row->fqc_at)->toIso8601String() : null,
+        ]);
+    }
+
+    public function bins(InventoryRequest $request): JsonResponse
+    {
+        $filters = $request->validated();
+        $query = $this->binQuery($request->user())->with('warehouse:id,code,name,kind')
+            ->where('is_active', $filters['is_active'] ?? true)
+            ->when(isset($filters['is_quarantine']), fn ($q) => $q->where('is_quarantine', $filters['is_quarantine']))
+            ->when($filters['warehouse_id'] ?? null, fn ($q, $id) => $q->where('warehouse_id', $id))
+            ->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($t) => $t
+                ->whereLike('code', '%'.$term.'%')->orWhereLike('name', '%'.$term.'%')));
+
+        return Json::page($query->orderBy('code')->orderBy('id')->paginate($request->perPage(), page: $request->pageNumber()), $this->presentBin(...));
+    }
+
+    public function storeBin(InventoryRequest $request): JsonResponse
+    {
+        return $this->saveBin($request);
+    }
+
+    public function updateBin(InventoryRequest $request, string $bin): JsonResponse
+    {
+        return $this->saveBin($request, (int) $bin);
+    }
+
+    private function saveBin(InventoryRequest $request, ?int $id = null): JsonResponse
+    {
+        $actor = $request->user();
+        $input = $request->validated();
+
+        try {
+            $bin = DB::transaction(function () use ($actor, $input, $id) {
+                $bins = $this->binQuery($actor);
+                $bin = $id === null ? new ReceivingLocation(['tenant_id' => $actor->tenant_id, 'is_active' => true, 'is_quarantine' => false])
+                    : (clone $bins)->lockForUpdate()->findOrFail($id);
+                $warehouse = Warehouse::where('tenant_id', $actor->tenant_id)->findOrFail($input['warehouse_id'] ?? $bin->warehouse_id);
+                if (($input['is_quarantine'] ?? $bin->is_quarantine) && ! $warehouse->acceptsMaterials()) {
+                    throw ValidationException::withMessages(['is_quarantine' => 'Quarantine bins require a warehouse that holds materials.']);
+                }
+                $code = $input['code'] ?? $bin->code;
+                if ((clone $bins)->where('code', $code)->when($id !== null, fn ($q) => $q->whereKeyNot($id))->exists()) {
+                    throw ValidationException::withMessages(['code' => 'This bin code is already in use.']);
+                }
+                if ($id !== null && $warehouse->id !== $bin->warehouse_id && $this->binInUse($bin)) {
+                    throw ValidationException::withMessages(['warehouse_id' => 'A bin with stock history cannot move to another warehouse.']);
+                }
+                $bin->fill($input)->save();
+
+                return $bin;
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages(['code' => 'This bin code is already in use.']);
+        }
+
+        return Json::success($this->presentBin($bin), $id === null ? 201 : 200);
+    }
+
+    private function binInUse(ReceivingLocation $bin): bool
+    {
+        return DB::table('purchase_receipts')->where('receiving_location_id', $bin->id)->exists()
+            || DB::table('execution_stock_units')->where('location_id', $bin->id)->exists()
+            || DB::table('execution_bad_part_cases')->where('quarantine_location_id', $bin->id)->exists()
+            || DB::table('execution_component_recoveries')->where('location_id', $bin->id)->exists()
+            || DB::table('execution_preassembly_batches')->where('location_id', $bin->id)->exists()
+            || MaterialLot::withTrashed()->where('tenant_id', $bin->tenant_id)->whereJsonContains('extra_data->receiving_location_id', $bin->id)->exists();
+    }
+
+    private function binQuery(User $actor): Builder
+    {
+        return ReceivingLocation::where('tenant_id', $actor->tenant_id)
+            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id));
+    }
+
+    private function presentBin(ReceivingLocation $bin): array
+    {
+        $bin->loadMissing('warehouse:id,code,name,kind');
+        $type = $bin->is_quarantine ? 'quarantine' : $bin->warehouse?->kind;
+
+        return [
+            ...$bin->only('id', 'code', 'name', 'warehouse_id', 'is_active', 'is_quarantine'),
+            'warehouse' => $bin->warehouse, 'type' => $type,
+        ];
+    }
+
+    private function receivingBins(User $actor)
+    {
+        return DB::table('stock_document_lines as l')->join('purchase_receipts as r', 'r.stock_document_id', '=', 'l.stock_document_id')
+            ->where('r.tenant_id', $actor->tenant_id)->whereNull('l.deleted_at')
+            ->whereNotNull('l.material_lot_id')->whereNotNull('r.receiving_location_id');
+    }
+
+    public function reconciliation(InventoryRequest $request, ErpSnapshotStatus $status): JsonResponse
+    {
+        $actor = $request->user();
+        $filters = $request->validated();
+        $query = StockDocument::where('tenant_id', $actor->tenant_id)->posted()->with('workOrder:id,order_no');
+        foreach (['warehouse_id', 'work_order_id', 'type'] as $field) {
+            $query->when(isset($filters[$field]), fn ($q) => $q->where($field, $filters[$field]));
+        }
+        $page = $query->when($filters['unsynced_only'] ?? false, fn ($q) => $q->notSynced())
+            ->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($c) => $c
+                ->whereLike('document_no', '%'.$term.'%')->orWhereLike('erp_reference', '%'.$term.'%')))
+            ->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
+        $vouchers = $this->documentVouchers($actor, $page->getCollection()->modelKeys());
+        $sync = DB::table('execution_erp_sync_states')->where('tenant_key', $actor->tenant_id ?? 0)->first();
+
+        return Json::success([
+            'erp_sync' => [
+                'last_success_at' => $sync?->last_success_at ? Carbon::parse($sync->last_success_at, 'UTC')->toIso8601String() : null,
+                'failed_at' => $sync?->failed_at ? Carbon::parse($sync->failed_at, 'UTC')->toIso8601String() : null,
+                'sources' => collect(['purchase', 'bom', 'sales'])->map(function ($kind) use ($actor, $status, $sync) {
+                    $warning = $status->warning($actor->tenant_id, $kind);
+                    $column = $kind.'_at';
+                    $date = $sync?->$column;
+
+                    return ['source' => $kind, 'condition' => $warning['condition'] ?? 'current',
+                        'snapshot_at' => $warning['snapshotAt'] ?? ($date ? Carbon::parse($date, 'UTC')->toIso8601String() : null)];
+                }),
+            ],
+            'stock_documents' => $page->getCollection()->map(fn ($doc) => $this->presentDocument($doc, $vouchers->get($doc->id))),
+        ], meta: ['page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(), 'last_page' => $page->lastPage()]);
+    }
+
+    public function reconcile(InventoryRequest $request, string $document, StockDocumentService $service): JsonResponse
+    {
+        $actor = $request->user();
+        $reference = $request->validated('erp_reference');
+
+        return DB::transaction(function () use ($actor, $reference, $document, $service) {
+            $doc = StockDocument::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($document);
+            if (! $doc->isPosted()) {
+                return Json::error(409, 'STATE_CONFLICT', 'Only posted stock documents can be reconciled.');
+            }
+            $stamp = $doc->voucher_erp_stamp;
+            $provisional = $doc->erp_synced_at === null && isset($stamp['voucher_id']) && $doc->erp_reference === ($stamp['reference'] ?? null);
+            if (filled($doc->erp_reference) && $doc->erp_reference !== $reference && ! $provisional) {
+                return Json::error(409, 'STATE_CONFLICT', 'The stock document already has an independent ERP reference.');
+            }
+            if (! $doc->erp_synced_at || $doc->erp_reference !== $reference) {
+                $doc = $service->acknowledge($doc, $reference);
+            }
+            $vouchers = $this->documentVouchers($actor, [$doc->id]);
+
+            return Json::success($this->presentDocument($doc, $vouchers->get($doc->id)));
+        });
+    }
+
+    private function documentVouchers(User $actor, array $ids): Collection
+    {
+        $transfers = DB::table('execution_transfers as t')
+            ->join('execution_material_voucher_lines as l', 'l.id', '=', 't.voucher_line_id')
+            ->join('execution_material_vouchers as v', 'v.id', '=', 'l.voucher_id')
+            ->where('v.tenant_id', $actor->tenant_id)->where('l.tenant_id', $actor->tenant_id)
+            ->whereColumn('v.work_order_id', 't.work_order_id')->whereNull('l.deleted_at')->whereNull('v.deleted_at');
+        $issues = (clone $transfers)->whereIn('t.stock_document_id', $ids)->get(['t.stock_document_id', 'v.id', 'v.voucher_no']);
+        $returns = $transfers->join('execution_returns as r', 'r.transfer_id', '=', 't.id')
+            ->whereIn('r.stock_document_id', $ids)->get(['r.stock_document_id', 'v.id', 'v.voucher_no']);
+
+        return $issues->merge($returns)->keyBy('stock_document_id');
+    }
+
+    private function presentDocument(StockDocument $doc, ?object $voucher): array
+    {
+        $doc->loadMissing('workOrder:id,order_no');
+
+        return [
+            ...$doc->only('id', 'document_no', 'type', 'status', 'warehouse_id', 'work_order_id', 'posted_at', 'erp_reference', 'erp_synced_at'),
+            'erp_status' => $doc->erp_synced_at ? 'acknowledged' : 'pending',
+            'work_order' => $doc->workOrder?->only('id', 'order_no'),
+            'voucher' => $voucher ? ['id' => $voucher->id, 'voucher_no' => $voucher->voucher_no] : null,
+        ];
+    }
+}
