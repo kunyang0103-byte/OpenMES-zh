@@ -76,6 +76,10 @@ class MesExecutionBffTest extends TestCase
         $actor = User::factory()->create(['force_password_change' => false]);
         $url = self::API.'/orders/1/units/launch';
         $token = Str::random(40);
+        $this->withSession(['_token' => $token])->post(self::INLINE.'/test/upload', headers: ['Accept' => 'text/html'])
+            ->assertStatus(419)->assertJsonPath('code', 'CSRF_MISMATCH')->assertHeaderMissing('Location');
+        $this->get(self::INLINE.'/bins', ['Accept' => 'text/html'])
+            ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertHeaderMissing('Location');
         $this->actingAs($actor)->withSession(['_token' => $token])->post($url, ['station_id' => 1])
             ->assertStatus(419)->assertJsonPath('code', 'CSRF_MISMATCH')->assertHeaderMissing('Location');
         $this->post($url, ['station_id' => 1], ['X-CSRF-TOKEN' => $token])->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');

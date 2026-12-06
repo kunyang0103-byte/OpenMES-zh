@@ -79,6 +79,4 @@ Route::prefix('api/mes/v1')
                 Route::post('erp/stock-documents/{document}/reconcile', 'reconcile');
             });
         });
-
-        Route::any('{area}/{unmatched?}', fn () => abort(404))->where(['area' => 'planning|warehouse', 'unmatched' => '.*']);
     });

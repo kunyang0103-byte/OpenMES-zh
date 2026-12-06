@@ -42,9 +42,18 @@ class MesCoreBffTest extends TestCase
             ->assertUnauthorized()->assertJsonPath('code', 'UNAUTHENTICATED')->assertHeaderMissing('Location');
         $this->get(self::API.'/missing', ['Accept' => 'text/html'])
             ->assertNotFound()->assertJsonPath('code', 'NOT_FOUND')->assertHeaderMissing('Location');
-        $this->post(self::API.'/me')->assertStatus(405)->assertJsonPath('code', 'METHOD_NOT_ALLOWED');
-        $this->call('POST', self::API.'/auth/login', server: ['CONTENT_LENGTH' => PHP_INT_MAX, 'HTTP_ACCEPT' => 'text/html'])
-            ->assertStatus(413)->assertJsonPath('code', 'PAYLOAD_TOO_LARGE')->assertHeaderMissing('Location');
+        foreach (['me', 'engineering/inspection-presets', 'planning/options', 'warehouse/inventory/materials'] as $path) {
+            $this->post(self::API.'/'.$path, headers: ['Accept' => 'text/html'])
+                ->assertStatus(405)->assertJsonPath('code', 'METHOD_NOT_ALLOWED')->assertHeaderMissing('Location');
+        }
+        foreach ([self::API.'/auth/login', '/station-terminal/inline/test/upload'] as $url) {
+            $this->call('POST', $url, server: ['CONTENT_LENGTH' => PHP_INT_MAX, 'HTTP_ACCEPT' => 'text/html'])
+                ->assertStatus(413)->assertJsonPath('code', 'PAYLOAD_TOO_LARGE')->assertHeaderMissing('Location');
+        }
+        $this->get('/station-terminal/inline/missing', ['Accept' => 'text/html'])
+            ->assertNotFound()->assertJsonPath('code', 'NOT_FOUND')->assertHeaderMissing('Location');
+        $this->get('/station-terminal/inline/test/upload', ['Accept' => 'text/html'])
+            ->assertStatus(405)->assertJsonPath('code', 'METHOD_NOT_ALLOWED')->assertHeader('Allow', 'POST')->assertHeaderMissing('Location');
         $this->get(self::API.'/csrf-token')->assertOk()->assertJsonStructure(['data' => ['csrf_token', 'pin_enabled']])
             ->assertHeader('Cache-Control', 'no-store, private');
         $this->post(self::API.'/auth/login', ['username' => 'unknown'])->assertUnprocessable()
@@ -110,7 +119,11 @@ class MesCoreBffTest extends TestCase
             ->assertJsonPath('data.session.default_path', '/mes/trace?view=after-sales');
         $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.user.id', $actor->id)->assertJsonPath('data.is_after_sales', true);
         $this->get(self::API.'/csrf-token')->assertOk();
-        $this->get(self::API.'/home')->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+        foreach (['home', 'engineering/products', 'planning/options', 'warehouse/bins', 'orders', 'quality/summary',
+            'shipping/shipments', 'trace/search', 'wallboard', 'settings/terminals'] as $path) {
+            $this->get(self::API.'/'.$path, ['Accept' => 'text/html'])
+                ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertHeaderMissing('Location');
+        }
         $this->get(self::API.'/after-sales/inspection-evidence/1?serial=UNKNOWN')
             ->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
         $this->assertSame('[]', Crypt::decryptString($actor->fresh()->two_factor_recovery_codes));
@@ -128,6 +141,10 @@ class MesCoreBffTest extends TestCase
         $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.force_password_change', true);
         $this->get(self::API.'/home', ['Accept' => 'text/html'])->assertForbidden()
             ->assertJsonPath('code', 'FORBIDDEN')->assertJsonPath('force_password_change', true);
+        foreach (['engineering/products', 'planning/orders', 'orders', 'after-sales/unit'] as $path) {
+            $this->get(self::API.'/'.$path, ['Accept' => 'text/html'])
+                ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertHeaderMissing('Location');
+        }
         $newPassword = [
             'new_password' => 'A-different-password-12', 'new_password_confirmation' => 'A-different-password-12',
         ];

@@ -11,9 +11,14 @@ class EnsureMesJsonResponse
 {
     use RespondsWithMesJson;
 
+    public static function appliesTo(Request $request): bool
+    {
+        return $request->is('api/mes/v1', 'api/mes/v1/*', 'station-terminal/inline', 'station-terminal/inline/*');
+    }
+
     public function handle(Request $request, Closure $next): Response
     {
-        if (! $request->is('api/mes/v1', 'api/mes/v1/*')) {
+        if (! self::appliesTo($request)) {
             return $next($request);
         }
 

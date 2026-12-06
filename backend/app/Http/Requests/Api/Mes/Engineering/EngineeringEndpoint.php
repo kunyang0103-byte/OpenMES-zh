@@ -133,7 +133,7 @@ class EngineeringEndpoint
     {
         $route = $request->route();
         foreach ($route->parameters() as $name => $value) {
-            if ($name === 'requestId' || $name === 'unmatched') {
+            if ($name === 'requestId') {
                 continue;
             }
             $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);

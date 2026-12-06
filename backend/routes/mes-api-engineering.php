@@ -16,7 +16,7 @@ use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Support\Facades\Route;
 
-Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
+Route::prefix('api/mes/v1/engineering')
     ->withoutMiddleware([
         EnsureAfterSalesScope::class, EnsurePasswordChanged::class, HandleInertiaRequests::class,
         ValidateCsrfToken::class, AuthenticateSession::class, SubstituteBindings::class, RejectMalformedModelKeys::class,
@@ -41,7 +41,7 @@ Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
             Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
                 Route::post('products/{product}/revisions', 'revisionStore');
                 Route::match(['put', 'patch'], 'revisions/{revision}', 'revisionUpdate');
-                Route::post('revisions/{revision}/associate-template', 'associate')->name('revisions.associate');
+                Route::post('revisions/{revision}/associate-template', 'associate')->name('mes.engineering.revisions.associate');
                 Route::post('revisions/{revision}/release', 'release');
                 Route::post('revisions/{revision}/obsolete', 'obsolete');
             });
@@ -77,9 +77,9 @@ Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
                 Route::post('lines', 'store');
                 Route::match(['put', 'patch'], 'lines/{line}', 'update');
                 Route::post('lines/{line}/toggle-active', 'toggle');
-                Route::post('lines/{line}/product-types', 'syncProducts')->name('lines.product-types');
+                Route::post('lines/{line}/product-types', 'syncProducts')->name('mes.engineering.lines.product-types');
                 Route::post('lines/{line}/workstations', 'stationStore');
-                Route::post('workstations', 'stationStore')->name('workstations.store');
+                Route::post('workstations', 'stationStore')->name('mes.engineering.workstations.store');
                 Route::match(['put', 'patch'], 'workstations/{workstation}', 'stationUpdate');
                 Route::post('workstations/{workstation}/toggle-active', 'stationToggle');
             });
@@ -128,7 +128,4 @@ Route::prefix('api/mes/v1/engineering')->name('mes.engineering.')
                 Route::post($path.'/approve', 'approve')->middleware(EngineeringEndpoint::class.':quality');
             }
         });
-
-        Route::any('{unmatched?}', fn () => EngineeringEndpoint::error(404, 'NOT_FOUND', 'Endpoint not found.'))
-            ->where('unmatched', '.*');
     });

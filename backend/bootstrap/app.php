@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Middleware\EnsureMesJsonResponse;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -32,7 +33,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // so DynamicCors never sees them. Running first lets us own preflight.
         $middleware->prepend(\App\Http\Middleware\DynamicCors::class);
         // Run even for errors that occur before the router or web session.
-        $middleware->prepend(\App\Http\Middleware\EnsureMesJsonResponse::class);
+        $middleware->prepend(EnsureMesJsonResponse::class);
         $middleware->validateCsrfTokens(except: [
             'install/*',
             'broadcasting/auth',
@@ -109,7 +110,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) =>
-            $request->is('api/mes/v1', 'api/mes/v1/*') || $request->expectsJson());
+            EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
         $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line
@@ -124,6 +125,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         });
 
         $exceptions->render(function (\Illuminate\Session\TokenMismatchException $e, \Illuminate\Http\Request $request) {
+            if (EnsureMesJsonResponse::appliesTo($request)) {
+                return;
+            }
+
             if ($request->is('station-terminal/*') && $request->expectsJson()) {
                 return response()->json(['message' => '工位页面会话已过期，请刷新页面后重新扫描。'], 419);
             }
@@ -138,7 +143,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $exceptions->render(function (\Illuminate\Http\Exceptions\PostTooLargeException $e, \Illuminate\Http\Request $request) {
             $message = __('The uploaded data is too large (limit :limit).', ['limit' => ini_get('post_max_size') ?: '']);
 
-            if ($request->expectsJson()) {
+            if (EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson()) {
                 return response()->json(['message' => $message], 413);
             }
 
@@ -186,7 +191,8 @@ $app = Application::configure(basePath: dirname(__DIR__))
                 return $response;
             }
 
-            if ($request->is('api/*') || ($request->expectsJson() && ! $request->header('X-Inertia'))) {
+            if (EnsureMesJsonResponse::appliesTo($request) || $request->is('api/*')
+                || ($request->expectsJson() && ! $request->header('X-Inertia'))) {
                 return $response;
             }
 
