@@ -34,9 +34,12 @@ class EnsureMesJsonResponse
                 ? json_decode((string) $response->getContent(), true)
                 : null;
             if ($redirected || ($body['ok'] ?? null) !== false) {
+                $passwordChangeRequired = $status === 403 && ($redirected
+                    || ($body['force_password_change'] ?? false) === true
+                    || ($body['requires_password_change'] ?? false) === true);
                 $normalized = match ($status) {
                     401 => $this->fail('UNAUTHENTICATED', 'Authentication is required or the credentials are invalid.', 401),
-                    403 => $this->fail('FORBIDDEN', ($body['force_password_change'] ?? false)
+                    403 => $this->fail('FORBIDDEN', $passwordChangeRequired
                         ? 'You must change your password before continuing.' : 'You do not have access to this resource.', 403),
                     404 => $this->fail('NOT_FOUND', 'Resource not found.', 404),
                     405 => $this->fail('METHOD_NOT_ALLOWED', 'The method is not allowed.', 405),
@@ -57,6 +60,9 @@ class EnsureMesJsonResponse
                 }
                 if ($status === 429) {
                     $normalized->setData([...$normalized->getData(true), 'retry_after' => (int) $response->headers->get('Retry-After', 60)]);
+                }
+                if ($passwordChangeRequired) {
+                    $normalized->setData([...$normalized->getData(true), 'force_password_change' => true]);
                 }
                 $response = $normalized;
             }

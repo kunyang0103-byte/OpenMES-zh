@@ -23,7 +23,7 @@ class AuthRequest extends CoreRequest
                 'recovery_code' => 'required_without:code|prohibits:code|string|max:255',
             ],
             'mes.core.auth.change-password' => [
-                'current_password' => 'sometimes|required|string|max:512',
+                'current_password' => 'required|string|max:512',
                 'new_password' => ['required', 'string', 'max:512', 'confirmed', Password::defaults()],
                 'new_password_confirmation' => 'required|string|max:512',
             ],

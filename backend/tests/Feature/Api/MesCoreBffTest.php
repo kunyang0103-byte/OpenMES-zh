@@ -63,6 +63,18 @@ class MesCoreBffTest extends TestCase
             ->assertHeader('Retry-After')->assertHeaderMissing('Location');
     }
 
+    public function test_password_login_prefers_an_exact_username_and_only_falls_back_to_email_addresses(): void
+    {
+        $emailOwner = User::factory()->create(['email' => 'shared@example.test', 'password' => Hash::make('Email-pass-123')]);
+        $usernameOwner = User::factory()->create(['username' => $emailOwner->email]);
+        $legacy = User::factory()->create(['email' => 'legacy-identifier']);
+
+        $this->postJson(self::API.'/auth/login', ['username' => $emailOwner->email, 'password' => 'Email-pass-123'])->assertUnauthorized();
+        $this->postJson(self::API.'/auth/login', ['username' => $legacy->email, 'password' => 'password'])->assertUnauthorized();
+        $this->postJson(self::API.'/auth/login', ['username' => $usernameOwner->username, 'password' => 'password'])
+            ->assertOk()->assertJsonPath('data.user.id', $usernameOwner->id);
+    }
+
     public function test_csrf_mismatch_has_a_json_envelope(): void
     {
         $this->withMiddleware(ValidateCsrfToken::class);
@@ -114,7 +126,17 @@ class MesCoreBffTest extends TestCase
         $before = $this->postJson(self::API.'/auth/login', ['username' => $actor->username, 'password' => 'password'])
             ->assertOk()->assertJsonPath('data.state', 'password_change_required')->json('data.csrf_token');
         $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.force_password_change', true);
-        $this->get(self::API.'/home')->assertForbidden();
+        $this->get(self::API.'/home', ['Accept' => 'text/html'])->assertForbidden()
+            ->assertJsonPath('code', 'FORBIDDEN')->assertJsonPath('force_password_change', true);
+        $newPassword = [
+            'new_password' => 'A-different-password-12', 'new_password_confirmation' => 'A-different-password-12',
+        ];
+        $this->postJson(self::API.'/auth/change-password', $newPassword)->assertUnprocessable()
+            ->assertJsonValidationErrors('current_password')->assertSessionMissing('_old_input.new_password');
+        $this->postJson(self::API.'/auth/change-password', [...$newPassword, 'current_password' => 'incorrect'])
+            ->assertUnprocessable()->assertJsonValidationErrors('current_password')->assertSessionMissing('_old_input.new_password');
+        $this->assertTrue(Hash::check('password', $actor->fresh()->password));
+        $this->assertTrue($actor->fresh()->force_password_change);
         $this->postJson(self::API.'/auth/change-password', [
             'current_password' => 'password', 'new_password' => 'A-different-password-12', 'new_password_confirmation' => 'mismatch',
         ])->assertUnprocessable()->assertJsonValidationErrors('new_password');
@@ -139,6 +161,7 @@ class MesCoreBffTest extends TestCase
     public function test_manual_staffing_is_scoped_versioned_and_replayable(): void
     {
         $actor = $this->actor('Supervisor');
+        $actor->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
         [$line, $shift] = $this->schedule($actor);
         $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
         $this->actingAs($actor);
@@ -169,9 +192,51 @@ class MesCoreBffTest extends TestCase
             ->assertJsonPath('data.shifts.0.crew_multiplier', 1.25)->assertJsonPath('data.pending_corrections', []);
     }
 
+    public function test_admin_and_supervisor_roles_alone_cannot_write_staffing(): void
+    {
+        $base = self::API.'/wallboard/staffing';
+        foreach (['Admin', 'Supervisor'] as $role) {
+            $actor = $this->actor($role);
+            $this->assertFalse(Execution::can($actor, Execution::SUPERVISE));
+            $this->actingAs($actor)->putJson($base)->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+            $this->postJson($base)->assertForbidden();
+            $this->postJson($base.'/import-preview')->assertForbidden();
+            $this->postJson($base.'/import')->assertForbidden();
+        }
+    }
+
+    public function test_flat_staffing_requires_a_key_and_the_current_version_under_lock(): void
+    {
+        $actor = $this->actor('Supervisor');
+        $actor->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        [$line, $shift] = $this->schedule($actor);
+        $this->actingAs($actor);
+        $path = self::API.'/wallboard/staffing';
+        $input = ['line_id' => $line->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 1];
+        $headers = fn () => ['Idempotency-Key' => (string) Str::uuid()];
+        $this->putJson($path, $input)->assertUnprocessable()->assertJsonValidationErrors('request_key');
+        $this->postJson($path, $input, ['Idempotency-Key' => 'invalid'])->assertUnprocessable()->assertJsonValidationErrors('request_key');
+        $this->postJson($path, [...$input, 'version' => 567], $headers())->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
+        $createHeaders = $headers();
+        $create = [...$input, 'version' => 0];
+        $created = $this->putJson($path, $create, $createHeaders)->assertCreated();
+        $this->putJson($path, $create, $createHeaders)->assertCreated()->assertExactJson($created->json());
+        $this->postJson($path, [...$input, 'business_date' => '2026-12-07', 'version' => null], $headers())->assertCreated();
+
+        $this->postJson($path, [...$input, 'crew_multiplier' => 3], $headers())->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
+        $this->postJson($path, [...$input, 'crew_multiplier' => 3, 'version' => null], $headers())->assertConflict();
+        $version = $created->json('data.version');
+        $this->postJson($path, [...$input, 'crew_multiplier' => 2, 'version' => $version], $headers())
+            ->assertOk()->assertJsonPath('data.crew_multiplier', 2);
+        $this->postJson($path, [...$input, 'crew_multiplier' => 3, 'version' => $version], $headers())
+            ->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
+        $this->assertDatabaseHas('execution_shift_staffing', ['line_id' => $line->id, 'business_date' => '2026-12-06', 'crew_multiplier' => 2]);
+    }
+
     public function test_staffing_upload_preview_and_import_are_atomic_on_a_stale_row(): void
     {
         $actor = $this->actor('Admin');
+        $actor->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
         [$first, $shift] = $this->schedule($actor);
         $second = Line::factory()->create(['tenant_id' => $actor->tenant_id]);
         $this->actingAs($actor);
@@ -185,7 +250,7 @@ class MesCoreBffTest extends TestCase
         $this->assertDatabaseCount('execution_shift_staffing', 0);
         $this->postJson($base, [
             'line_id' => $first->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 3,
-        ])->assertCreated();
+        ], ['Idempotency-Key' => (string) Str::uuid()])->assertCreated();
         $this->postJson($base.'/import', ['token' => $preview->json('data.token')], ['Idempotency-Key' => (string) Str::uuid()])
             ->assertConflict()->assertJsonPath('code', 'STALE_PREVIEW');
         $this->assertDatabaseMissing('execution_shift_staffing', ['line_id' => $second->id]);
@@ -195,6 +260,41 @@ class MesCoreBffTest extends TestCase
         $result = $this->postJson($base.'/import', $payload, $headers)->assertOk()
             ->assertJsonPath('data.inserted', 1)->assertJsonPath('data.updated', 1);
         $this->postJson($base.'/import', $payload, $headers)->assertOk()->assertExactJson($result->json());
+    }
+
+    public function test_staffing_replays_check_each_line_and_denied_preview_rows_hide_internal_ids(): void
+    {
+        $actor = $this->actor('Operator');
+        $actor->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        [$first, $shift] = $this->schedule($actor);
+        $second = Line::factory()->create(['tenant_id' => $actor->tenant_id]);
+        $actor->lines()->attach([$first->id, $second->id]);
+        $this->actingAs($actor);
+        $base = self::API.'/wallboard/staffing';
+        $manualHeaders = ['Idempotency-Key' => (string) Str::uuid()];
+        $manual = ['line_id' => $second->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 3];
+        $manualResponse = $this->postJson($base, $manual, $manualHeaders)->assertCreated();
+
+        $row = ['business_date' => '2026-12-06', 'shift_code' => $shift->code, 'crew_multiplier' => 4];
+        $template = ['template' => 'execution_shift_staffing', 'version' => 1, 'rows' => [
+            [...$row, 'line_code' => $first->code], [...$row, 'line_code' => $second->code],
+        ]];
+        $token = $this->postJson($base.'/import-preview', $template)->assertOk()->assertJsonPath('data.can_import', true)->json('data.token');
+        $importHeaders = ['Idempotency-Key' => (string) Str::uuid()];
+        $import = $this->postJson($base.'/import', ['token' => $token], $importHeaders)
+            ->assertOk()->assertJsonPath('data.rows.1.line_id', $second->id);
+
+        $actor->lines()->detach($second->id);
+        $this->postJson($base, $manual, $manualHeaders)->assertForbidden()->assertJsonMissingPath('data');
+        $this->postJson($base.'/import', ['token' => $token], $importHeaders)->assertForbidden()->assertJsonMissingPath('data');
+        $this->postJson($base.'/import-preview', $template)->assertOk()->assertJsonPath('data.can_import', false)
+            ->assertJsonPath('data.rows.0.line_id', $first->id)->assertJsonPath('data.rows.0.shift_id', $shift->id)
+            ->assertJsonPath('data.rows.1.action', 'error')->assertJsonPath('data.rows.1.entry', null)
+            ->assertJsonPath('data.rows.1.line_id', null)->assertJsonPath('data.rows.1.shift_id', null);
+
+        $actor->lines()->attach($second->id);
+        $this->postJson($base, $manual, $manualHeaders)->assertCreated()->assertExactJson($manualResponse->json());
+        $this->postJson($base.'/import', ['token' => $token], $importHeaders)->assertOk()->assertExactJson($import->json());
     }
 
     public function test_shift_correction_requires_a_distinct_reviewer_and_updates_recorded_time(): void
@@ -225,7 +325,7 @@ class MesCoreBffTest extends TestCase
         $base = self::API.'/reports/shift-time';
         $this->actingAs($actor)->postJson(self::API.'/wallboard/staffing', [
             'line_id' => $line->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 1.5,
-        ])->assertCreated();
+        ], ['Idempotency-Key' => (string) Str::uuid()])->assertCreated();
         $id = $this->postJson($base.'/corrections', [
             'serial_unit_id' => $unit->id, 'pass_id' => $pass, 'kind' => 'person',
             'started_at' => '2026-12-06T08:00:00', 'ended_at' => '2026-12-06T10:00:00', 'reason' => 'Missed clock-in',

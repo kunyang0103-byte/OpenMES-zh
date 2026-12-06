@@ -142,9 +142,8 @@ class WallboardController extends Controller
             }
             $pk = ['business_date' => $day, 'line_id' => $line->id, 'shift_name' => $name];
             $row = $this->staffing($actor)->where($pk)->lockForUpdate()->first();
-            $expected = $input['version'] ?? null;
-            if (($canonical || $expected !== null)
-                && ($expected === null ? null : (int) $expected) !== ($row ? self::version($row) : null)) {
+            $expected = (int) ($input['version'] ?? 0);
+            if ($row ? ($expected === 0 || $expected !== self::version($row)) : $expected !== 0) {
                 $this->conflict('STATE_CONFLICT', 'The staffing entry has changed. Reload before saving.');
             }
             $fields = $input['entry'] ?? $input;
@@ -171,14 +170,14 @@ class WallboardController extends Controller
         $rows = [];
         foreach ($result['rows'] as $row) {
             if ($row['line'] && ! $visible->contains($row['line']['id'])) {
-                $row['errors']['line_code'][] = 'This line is unavailable.';
+                $row['errors'] = ['line_code' => ['This line is unavailable.']];
             }
             $keys = ['line_id' => $row['line']['id'] ?? null, ...Arr::only($row['data'], ['business_date', 'shift_id', 'shift_name'])];
             $record = $row['errors'] ? null : $this->staffing($actor)->where(Arr::except($keys, 'shift_id'))->first();
             $entry = $row['errors'] ? null : $this->normalizedImportRow($row);
             $rows[] = [
                 'row' => $row['index'] + 1, 'entry' => $entry, 'line_id' => $row['errors'] ? null : $keys['line_id'],
-                'shift_id' => $keys['shift_id'] ?? null,
+                'shift_id' => $row['errors'] ? null : ($keys['shift_id'] ?? null),
                 'action' => match (true) {
                     (bool) $row['errors'] => 'error',
                     ! $record => 'insert',
@@ -306,18 +305,14 @@ class WallboardController extends Controller
     {
         // The legacy writer has no revision column. Include all persisted state
         // so both legacy writes and changes inside one timestamp tick are seen.
-        return (int) hexdec(substr(hash('sha256', json_encode(Arr::sortRecursive($row->getAttributes()), JSON_THROW_ON_ERROR)), 0, 13));
+        return (int) hexdec(substr(hash('sha256', json_encode(Arr::sortRecursive($row->getAttributes()), JSON_THROW_ON_ERROR)), 0, 13)) ?: 1;
     }
 
     private function receipt(WallboardRequest $request, array $input, callable $commit): JsonResponse
     {
         return DB::transaction(function () use ($request, $input, $commit) {
-            $id = $input['request_key'] ?? null;
-            if ($id === null) {
-                return $commit();
-            }
             $actor = $request->user();
-            $key = 'mes-staffing-receipt:'.hash('sha256', implode('|', [$actor->tenant_id, $actor->id, $request->method(), $request->path(), strtolower($id)]));
+            $key = 'mes-staffing-receipt:'.hash('sha256', implode('|', [$actor->tenant_id, $actor->id, $request->method(), $request->path(), strtolower($input['request_key'])]));
             $digest = $this->receiptDigest(Arr::except($input, 'request_key'));
             // Use the existing database cache table on the domain connection so
             // the receipt and staffing rows commit, roll back, and retry together.
@@ -328,6 +323,11 @@ class WallboardController extends Controller
                 if (! hash_equals($previous, $digest)) {
                     $this->conflict('IDEMPOTENCY_MISMATCH', 'This idempotency key was used for different input.');
                 }
+                $lineIds = $request->routeIs('mes.core.staffing.import')
+                    ? array_unique(array_column($body['data']['rows'], 'line_id'))
+                    : [$body['data']['line_id']];
+                abort_unless(Line::where('tenant_id', $actor->tenant_id)->active()->whereKey($lineIds)->count() === count($lineIds), 404);
+                abort_unless($this->visibleLines($actor)->whereKey($lineIds)->count() === count($lineIds), 403);
 
                 return response()->json($body, $status);
             }

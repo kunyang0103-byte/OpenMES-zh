@@ -16,7 +16,8 @@ class WallboardRequest extends CoreRequest
         $actor = $this->user();
 
         return $actor && $actor->tenant_id !== null && ! $actor->isWorkstationAccount()
-            && ($actor->hasAnyRole(['Admin', 'Supervisor']) || Execution::can($actor, Execution::SUPERVISE));
+            && (Execution::can($actor, Execution::SUPERVISE)
+                || ($this->routeIs('mes.core.staffing.export') && $actor->hasAnyRole(['Admin', 'Supervisor'])));
     }
 
     protected function prepareForValidation(): void
@@ -51,10 +52,13 @@ class WallboardRequest extends CoreRequest
     private function manualRules(array $filters): array
     {
         $multiplier = 'numeric|decimal:0,3|between:0.001,100';
+        $concurrency = [
+            'request_key' => 'required|uuid',
+            'version' => 'sometimes|nullable|integer|between:0,9007199254740991',
+        ];
         if ($this->has('entry')) {
             return [
-                'request_key' => 'required|uuid',
-                'version' => 'sometimes|integer|between:0,9007199254740991',
+                ...$concurrency,
                 'entry' => 'required|array:business_date,line_code,shift_code,headcount,crew_multiplier,notes,target_output',
                 'entry.business_date' => 'required|date_format:Y-m-d',
                 'entry.line_code' => 'required|string|max:50',
@@ -68,10 +72,9 @@ class WallboardRequest extends CoreRequest
 
         return [
             ...$filters,
+            ...$concurrency,
             'line_id' => 'required|integer|min:1',
             'business_date' => 'required_without:date|date_format:Y-m-d',
-            'request_key' => 'nullable|uuid',
-            'version' => 'sometimes|integer|between:0,9007199254740991',
             'planned_headcount' => 'sometimes|integer|between:0,2147483647',
             'actual_headcount' => 'sometimes|integer|between:0,2147483647',
             'headcount' => 'sometimes|integer|between:0,9999|prohibits:actual_headcount',

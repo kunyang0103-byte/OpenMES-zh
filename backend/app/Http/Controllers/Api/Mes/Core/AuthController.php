@@ -21,7 +21,6 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
-use Illuminate\Validation\ValidationException;
 use PragmaRX\Google2FA\Google2FA;
 
 class AuthController extends Controller
@@ -29,8 +28,6 @@ class AuthController extends Controller
     use RespondsWithMesJson;
 
     private const CHALLENGE = 'mes_auth_challenge';
-
-    private const PASSWORD_PROOF = 'mes_password_proof';
 
     public function csrf(Request $request): JsonResponse
     {
@@ -49,14 +46,17 @@ class AuthController extends Controller
     {
         $this->requireGuest($request);
         $data = $request->validated();
-        $user = User::where('username', $data['username'])->first()
-            ?? User::where('email', $data['username'])->first();
+        $identifier = $data['username'];
+        $user = User::where('username', $identifier)->first();
+        if ($user === null && str_contains($identifier, '@')) {
+            $user = User::where('email', $identifier)->first();
+        }
         abort_unless($user && Hash::check($data['password'], $user->password), 401);
         if (Hash::needsRehash($user->password)) {
             $user->update(['password' => Hash::make($data['password'])]);
         }
 
-        return $this->startLogin($request, $user, $badges, (bool) ($data['remember'] ?? false), true);
+        return $this->startLogin($request, $user, $badges, (bool) ($data['remember'] ?? false));
     }
 
     public function pin(AuthRequest $request, StationBadgeAccess $badges): JsonResponse
@@ -67,7 +67,7 @@ class AuthController extends Controller
         $user = User::where('username', $data['username'])->first();
         abort_unless($user?->pin && Hash::check($data['pin'], $user->pin), 401);
 
-        return $this->startLogin($request, $user, $badges, false, false);
+        return $this->startLogin($request, $user, $badges, false);
     }
 
     public function twoFactor(AuthRequest $request, StationBadgeAccess $badges): JsonResponse
@@ -107,30 +107,19 @@ class AuthController extends Controller
             abort(401);
         }, 3);
 
-        return $this->completeLogin($request, $user, $badges, $pending['remember'], $pending['password_verified']);
+        return $this->completeLogin($request, $user, $badges, $pending['remember']);
     }
 
     public function changePassword(AuthRequest $request, AuthService $auth, StationBadgeAccess $badges): JsonResponse
     {
         $data = $request->validated();
         $actor = $request->user();
-        DB::transaction(function () use ($request, $data, $actor, $auth) {
+        DB::transaction(function () use ($data, $actor, $auth) {
             $user = User::whereKey($actor->id)->lockForUpdate()->firstOrFail();
-            if (isset($data['current_password'])) {
-                $auth->changePassword($user, $data['current_password'], $data['new_password']);
-            } else {
-                $proof = $request->session()->get(self::PASSWORD_PROOF);
-                if (! $user->force_password_change || ! $proof || $proof['expires'] <= now()->timestamp
-                    || ! hash_equals($proof['hash'], hash('sha256', $user->password))) {
-                    throw ValidationException::withMessages(['current_password' => 'Enter your current password.']);
-                }
-                $user->update(['password' => Hash::make($data['new_password']), 'force_password_change' => false]);
-                $user->tokens()->delete();
-            }
+            $auth->changePassword($user, $data['current_password'], $data['new_password']);
             $actor->setRawAttributes($user->getAttributes(), true);
         }, 3);
 
-        $request->session()->forget(self::PASSWORD_PROOF);
         $request->session()->regenerate(true);
 
         return $this->ok([...$this->session($request, $actor, $badges), 'csrf_token' => $request->session()->token()]);
@@ -157,15 +146,15 @@ class AuthController extends Controller
         return json_decode(DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false', true) === true;
     }
 
-    private function startLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember, bool $passwordVerified): JsonResponse
+    private function startLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
     {
         if (! $user->two_factor_enabled) {
-            return $this->completeLogin($request, $user, $badges, $remember, $passwordVerified);
+            return $this->completeLogin($request, $user, $badges, $remember);
         }
 
         $request->session()->regenerate(true);
         $request->session()->put(self::CHALLENGE, [
-            'user_id' => $user->id, 'remember' => $remember, 'password_verified' => $passwordVerified,
+            'user_id' => $user->id, 'remember' => $remember,
             'password_hash' => hash('sha256', $user->password), 'expires' => now()->addMinutes(5)->timestamp,
         ]);
 
@@ -175,17 +164,12 @@ class AuthController extends Controller
         ]);
     }
 
-    private function completeLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember, bool $passwordVerified): JsonResponse
+    private function completeLogin(Request $request, User $user, StationBadgeAccess $badges, bool $remember): JsonResponse
     {
-        $request->session()->forget([self::CHALLENGE, self::PASSWORD_PROOF, '2fa_user_id', '2fa_remember']);
+        $request->session()->forget([self::CHALLENGE, '2fa_user_id', '2fa_remember']);
         Auth::guard('web')->login($user, $remember);
         $request->session()->regenerate(true);
         $user->update(['last_login_at' => now()]);
-        if ($user->force_password_change && $passwordVerified) {
-            $request->session()->put(self::PASSWORD_PROOF, [
-                'hash' => hash('sha256', $user->password), 'expires' => now()->addMinutes(5)->timestamp,
-            ]);
-        }
         $session = $this->session($request, $user, $badges);
 
         return $this->ok([
