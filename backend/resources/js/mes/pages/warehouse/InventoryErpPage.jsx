@@ -1,0 +1,316 @@
+import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Plus, ShieldAlert } from 'lucide-react';
+import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { usePolledResource } from '../../lib/realtime.js';
+import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+
+const warehouseApi = `${MES_API}/warehouse`;
+const inventoryTabs = [
+    { value: 'materials', label: '原料批次库存' }, { value: 'finished', label: '成品整机库存' },
+    { value: 'bins', label: '库位管理' }, { value: 'erp', label: 'ERP 同步与凭证对账' },
+];
+const materialStates = {
+    released: '可用', received: '待核', quarantine: '隔离冻结', quarantined: '隔离冻结', held: '质量冻结',
+    consumed: '已用完', expired: '已过期', rejected: '已拒收',
+};
+const warehouseKinds = { raw_material: '原料库位', finished_goods: '成品库位', mixed: '混合库位' };
+const snapshotNames = { purchase: '采购', bom: 'BOM', sales: '销售' };
+const snapshotConditions = { current: '正常', stale: '快照已过期', missing: '未收到快照', unavailable: '同步失败' };
+const documentTypes = { material_issue: '原料出库', material_receipt: '原料入库', product_receipt: '成品入库', product_issue: '成品出库' };
+const qty = (value) => value == null ? '—' : Number(value).toFixed(3);
+const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
+const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+
+function useInventoryList(path, filters = {}) {
+    const [input, setInput] = useState('');
+    const [search, setSearch] = useState('');
+    const [page, setPage] = useState(1);
+    const params = new URLSearchParams({ page, ...filters, ...(search && { q: search }) }).toString();
+    const resource = usePolledResource(({ signal }) => api(`${warehouseApi}/${path}?${params}`, { signal }), { deps: [path, params], intervalMs: 0 });
+    return {
+        ...resource, input, setInput, page, setPage,
+        search(event) {
+            event.preventDefault();
+            const term = input.trim();
+            if (term === search && page === 1) resource.refresh();
+            setSearch(term);
+            setPage(1);
+        },
+    };
+}
+
+function FilterForm({ resource, label, placeholder, children }) {
+    return <form className="mes-button-row" style={{ alignItems: 'end' }} onSubmit={resource.search}>
+        <Input label={label} value={resource.input} placeholder={placeholder} type="search" maxLength={120} onChange={(event) => resource.setInput(event.target.value)} />
+        {children}
+        <Button variant="secondary" type="submit">查询</Button>
+    </form>;
+}
+
+function TableResult({ resource, rows, columns, label }) {
+    const meta = resource.data?.meta;
+    const page = resource.page;
+    return <>
+        {resource.error && <InlineAlert tone="danger" title={`无法读取${label}`} actions={<Button variant="secondary" onClick={resource.refresh}>重试</Button>}>
+            {errorText(resource.error)}
+        </InlineAlert>}
+        <DataTable label={label} rows={rows ?? []} columns={columns} loading={resource.loading && !resource.data} searchable={false} />
+        {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric">
+            <Button variant="secondary" disabled={page <= 1} onClick={() => resource.setPage(page - 1)}>上一页</Button>
+            <span>{page} / {meta?.last_page ?? '—'} 页{meta && ` · 共 ${meta.total} 条`}</span>
+            <Button variant="secondary" disabled={page >= (meta?.last_page ?? page)} onClick={() => resource.setPage(page + 1)}>下一页</Button>
+        </div>}
+    </>;
+}
+
+function MaterialInventory() {
+    const [status, setStatus] = useState('');
+    const resource = useInventoryList('inventory/materials', status ? { status } : {});
+    const columns = [
+        { key: 'lot_number', label: '批次号', render: (row) => <strong>{row.lot_number}</strong> },
+        { key: 'material', label: '物料 / 版本', value: (row) => row.material?.code, render: (row) => <>{row.material?.code} {row.material?.name}<br />{row.revision ?? '—'}</> },
+        { key: 'supplier_lot_no', label: '供应商批号' },
+        { key: 'bin', label: '仓库 / 库位', sortable: false, render: (row) => <>{row.warehouse?.code ?? '—'} / {row.bin?.code ?? '—'}</> },
+        { key: 'quantity_available', label: '批次可用量', numeric: true, render: (row) => `${qty(row.quantity_available)} ${row.unit_of_measure ?? ''}` },
+        { key: 'on_hand_qty', label: '在库量', numeric: true, render: (row) => qty(row.on_hand_qty) },
+        { key: 'expiry_date', label: '有效期至', render: (row) => <span className="mes-numeric">{row.expiry_date?.slice(0, 10) ?? '—'}</span> },
+        { key: 'status', label: '状态', render: (row) => <Badge tone={row.is_held || row.status === 'quarantine' ? 'danger' : row.status === 'released' ? 'ok' : 'warning'}>
+            {materialStates[row.is_held ? 'held' : row.status] ?? row.status}
+        </Badge> },
+    ];
+
+    return <div className="mes-form">
+        <FilterForm resource={resource} label="搜索原料批次" placeholder="批号、供应商批号或物料">
+            <Select label="批次状态" value={status} onChange={(event) => { setStatus(event.target.value); resource.setPage(1); }}>
+                <option value="">库存批次</option><option value="released">可用</option><option value="received">待核</option>
+                <option value="quarantined">隔离冻结</option><option value="held">质量冻结</option>
+            </Select>
+        </FilterForm>
+        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="原料批次库存" />
+    </div>;
+}
+
+function FinishedGoods() {
+    const resource = useInventoryList('inventory/finished-goods');
+    const columns = [
+        { key: 'serial', label: '整机 SN', render: (row) => <strong className="mes-numeric">{row.serial}</strong> },
+        { key: 'order_no', label: '工单', render: (row) => <Link to={`/orders/${row.work_order_id}`}>{row.order_no}</Link> },
+        { key: 'bin_code', label: '成品库位' },
+        { key: 'package_status', label: '包装状态', render: (row) => <Badge tone={row.package_status === 'packed' ? 'ok' : 'warning'}>{row.package_status === 'packed' ? '已包装' : '待包装'}</Badge> },
+        { key: 'fqc_at', label: 'FQC 时间', render: (row) => <span className="mes-numeric">{dateTime(row.fqc_at)}</span> },
+        { key: 'document_no', label: '入库单号', render: (row) => <span className="mes-numeric">{row.document_no ?? '—'}</span> },
+    ];
+    return <div className="mes-form">
+        <FilterForm resource={resource} label="搜索成品" placeholder="整机 SN、工单号或库位" />
+        <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="成品整机库存" />
+    </div>;
+}
+
+function BinForm({ bin, warehouses, onSaved }) {
+    const [code, setCode] = useState(bin?.code ?? '');
+    const [name, setName] = useState(bin?.name ?? '');
+    const [warehouseId, setWarehouseId] = useState(bin?.warehouse_id ?? '');
+    const [active, setActive] = useState(bin?.is_active ?? true);
+    const [quarantine, setQuarantine] = useState(bin?.is_quarantine ?? false);
+    const [error, setError] = useState('');
+    const [busy, setBusy] = useState(false);
+
+    async function save(event) {
+        event.preventDefault();
+        if (busy || !code.trim() || !name.trim()) return;
+        setBusy(true);
+        setError('');
+        try {
+            await api(`${warehouseApi}/bins${bin ? `/${bin.id}` : ''}`, {
+                method: bin ? 'PUT' : 'POST',
+                body: { code: code.trim(), name: name.trim(), is_active: active, is_quarantine: quarantine, ...(!bin && { warehouse_id: Number(warehouseId) }) },
+            });
+            onSaved(bin ? '库位已更新' : '库位已创建');
+        } catch (failure) {
+            setError(errorText(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <form className="mes-form" onSubmit={save}>
+        {bin ? <Input label="所属仓库" readOnly value={bin.warehouse ? `${bin.warehouse.code} · ${bin.warehouse.name}` : `#${bin.warehouse_id}`}
+            hint="所属仓库创建后不可变更。" />
+            : <>
+                <Input label="所属仓库 ID" type="text" inputMode="numeric" pattern="[1-9][0-9]*" required list="mes-warehouse-options" value={warehouseId}
+                    hint="可选已有仓库，或填写仓库主数据 ID。所属仓库创建后不可变更。" onChange={(event) => setWarehouseId(event.target.value)} />
+                <datalist id="mes-warehouse-options">{warehouses.map((item) => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}</datalist>
+            </>}
+        <Input label="库位编码" required maxLength={128} value={code} onChange={(event) => setCode(event.target.value)} />
+        <Input label="库位名称" required maxLength={160} value={name} onChange={(event) => setName(event.target.value)} />
+        <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用库位</label>
+        <label><input type="checkbox" checked={quarantine} onChange={(event) => setQuarantine(event.target.checked)} /> 待处理隔离区 (Quarantine)</label>
+        {error && <InlineAlert tone="danger" title="保存库位失败">{error}</InlineAlert>}
+        <Button type="submit" disabled={busy || !code.trim() || !name.trim()}>{busy ? '保存中…' : '保存库位'}</Button>
+    </form>;
+}
+
+function WarehouseBins({ canManage }) {
+    const [status, setStatus] = useState('true');
+    const [drawer, setDrawer] = useState(null);
+    const [notice, setNotice] = useState('');
+    const resource = useInventoryList('bins', { is_active: status });
+    const rows = resource.data?.data ?? [];
+    const warehouses = [...new Map(rows.filter((row) => row.warehouse).map((row) => [row.warehouse_id, row.warehouse])).values()];
+    const columns = [
+        { key: 'warehouse', label: '仓库', value: (row) => row.warehouse?.code, render: (row) => row.warehouse ? `${row.warehouse.code} · ${row.warehouse.name}` : `#${row.warehouse_id}` },
+        { key: 'code', label: '库位编码', render: (row) => <strong>{row.code}</strong> },
+        { key: 'name', label: '库位名称' },
+        { key: 'type', label: '库位类型', render: (row) => row.is_quarantine || row.type === 'quarantine'
+            ? <Badge tone="danger"><ShieldAlert size={16} aria-hidden="true" />待处理隔离区 (Quarantine)</Badge> : warehouseKinds[row.type] ?? '普通库位' },
+        { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
+        ...(canManage ? [{ key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setDrawer({ bin: row })}>编辑库位</Button> }] : []),
+    ];
+
+    return <div className="mes-form">
+        <div className="mes-page-heading--row">
+            <FilterForm resource={resource} label="搜索库位" placeholder="编码或名称">
+                <Select label="库位启用状态" value={status} onChange={(event) => { setStatus(event.target.value); resource.setPage(1); }}>
+                    <option value="true">已启用</option><option value="false">已停用</option>
+                </Select>
+            </FilterForm>
+            {canManage && <Button onClick={() => setDrawer({ bin: null })}><Plus size={17} aria-hidden="true" />新建库位</Button>}
+        </div>
+        {notice && <InlineAlert tone="ok" title={notice} />}
+        <TableResult resource={resource} rows={rows} columns={columns} label="库位" />
+        <AnimatedDrawer open={Boolean(drawer)} title={drawer?.bin ? '编辑库位' : '新建库位'} onClose={() => setDrawer(null)}>
+            {drawer && <BinForm bin={drawer.bin} warehouses={warehouses} onSaved={(message) => {
+                setDrawer(null); setNotice(message); resource.refresh();
+            }} />}
+        </AnimatedDrawer>
+    </div>;
+}
+
+export function ErpSnapshotStatus({ sync }) {
+    const sources = sync.sources ?? [];
+    const warning = sources.some((source) => source.condition !== 'current');
+    return <Card title="ERP 快照时效" actions={<Badge tone={warning ? 'warning' : 'ok'}>{warning ? '需要核对' : '同步正常'}</Badge>}>
+        <div className="mes-form">
+            {warning && <InlineAlert tone="warning" title="ERP 快照可能不是最新数据">请核对采购、BOM 或销售快照的时间与状态。</InlineAlert>}
+            <div className="mes-button-row mes-numeric">
+                <span>上次同步成功 {dateTime(sync.last_success_at)}</span>
+                {sync.failed_at && <Badge tone="danger">同步失败 {dateTime(sync.failed_at)}</Badge>}
+            </div>
+            <div className="mes-kpi-grid">
+                {sources.map((source) => <div key={source.source} className="mes-form" style={{ gap: '.35rem' }}>
+                    <strong>{snapshotNames[source.source] ?? source.source}</strong>
+                    <Badge tone={source.condition === 'current' ? 'ok' : 'warning'}>{snapshotConditions[source.condition] ?? source.condition}</Badge>
+                    <span className="mes-numeric">{dateTime(source.snapshot_at)}</span>
+                </div>)}
+            </div>
+        </div>
+    </Card>;
+}
+
+function ReconcileForm({ document, onSaved }) {
+    const [reference, setReference] = useState(document.manual_reconcile?.erp_reference ?? document.erp_reference ?? '');
+    const [notes, setNotes] = useState(document.manual_reconcile?.erp_notes ?? '');
+    const [error, setError] = useState('');
+    const [busy, setBusy] = useState(false);
+
+    async function save(event) {
+        event.preventDefault();
+        if (!reference.trim() || busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await api(`${warehouseApi}/erp/stock-documents/${document.id}/reconcile`, {
+                method: 'POST', body: { erp_reference: reference.trim(), erp_notes: notes.trim() || null },
+            });
+            onSaved(data);
+        } catch (failure) {
+            setError(errorText(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <form className="mes-form" onSubmit={save}>
+        <strong className="mes-numeric">{document.document_no}</strong>
+        <InlineAlert tone="info" title="登记人工对账依据">正式 ERP 回执到达后才会更新库存单据的导出状态。</InlineAlert>
+        <Input label="ERP 对账凭证号" required maxLength={128} value={reference} readOnly={Boolean(document.manual_reconcile)}
+            onChange={(event) => setReference(event.target.value)} />
+        <Input label="对账备注" maxLength={1500} value={notes} onChange={(event) => setNotes(event.target.value)} />
+        {error && <InlineAlert tone="danger" title="对账登记失败">{error}</InlineAlert>}
+        <Button type="submit" disabled={busy || !reference.trim()}>{busy ? '保存中…' : '保存人工对账'}</Button>
+    </form>;
+}
+
+function ErpReconciliation() {
+    const [unsynced, setUnsynced] = useState(false);
+    const [selected, setSelected] = useState(null);
+    const [saved, setSaved] = useState(null);
+    const resource = useInventoryList('erp/reconciliation', unsynced ? { unsynced_only: 'true' } : {});
+    const data = resource.data?.data;
+    const columns = [
+        { key: 'document_no', label: '已过账库存单据', render: (row) => <strong className="mes-numeric">{row.document_no}</strong> },
+        { key: 'type', label: '单据类型', render: (row) => documentTypes[row.type] ?? row.type },
+        { key: 'work_order', label: '关联单据', sortable: false, render: (row) => <div className="mes-button-row">
+            {row.work_order && <Link to={`/orders/${row.work_order.id}`}>{row.work_order.order_no}</Link>}
+            {row.voucher && <Link to={`/warehouse/issues?voucher=${encodeURIComponent(row.voucher.id)}`}>{row.voucher.voucher_no}</Link>}
+        </div> },
+        { key: 'posted_at', label: '过账时间', render: (row) => <time className="mes-numeric">{dateTime(row.posted_at)}</time> },
+        { key: 'erp_status', label: 'ERP 回执', render: (row) => <div>
+            <Badge tone={row.erp_status === 'acknowledged' ? 'ok' : 'warning'}>{row.erp_status === 'acknowledged' ? '已回执' : '待 ERP 回执'}</Badge>
+            {row.erp_reference && <p className="mes-numeric">{row.erp_reference}</p>}
+            {row.erp_synced_at && <time className="mes-numeric">{dateTime(row.erp_synced_at)}</time>}
+        </div> },
+        { key: 'manual_reconcile', label: '人工对账依据', sortable: false, render: (row) => row.manual_reconcile ? <>
+            <strong className="mes-numeric">{row.manual_reconcile.erp_reference}</strong>
+            {row.manual_reconcile.erp_notes && <p>{row.manual_reconcile.erp_notes}</p>}
+            <p className="mes-muted mes-numeric">{dateTime(row.manual_reconcile.recorded_at)} · #{row.manual_reconcile.recorded_by}</p>
+        </> : '—' },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => row.erp_status !== 'acknowledged' &&
+            <Button variant="secondary" onClick={() => setSelected(row)}>{row.manual_reconcile ? '编辑对账备注' : '人工对账'}</Button> },
+    ];
+
+    return <div className="mes-form">
+        {data?.erp_sync && <ErpSnapshotStatus sync={data.erp_sync} />}
+        <FilterForm resource={resource} label="搜索库存凭证" placeholder="库存单号或 ERP 凭证号">
+            <label style={{ alignSelf: 'center' }}><input type="checkbox" checked={unsynced} onChange={(event) => {
+                setUnsynced(event.target.checked); resource.setPage(1);
+            }} /> 仅看未回执</label>
+        </FilterForm>
+        {saved && <InlineAlert tone="ok" title={`已登记 ${saved.document_no} 的人工对账依据`} />}
+        <TableResult resource={resource} rows={data?.stock_documents} columns={columns} label="库存单据对账" />
+        <AnimatedModal open={Boolean(selected)} title="人工对账" onClose={() => setSelected(null)}>
+            {selected && <ReconcileForm document={selected} onSaved={(result) => {
+                setSelected(null); setSaved(result); resource.refresh();
+            }} />}
+        </AnimatedModal>
+    </div>;
+}
+
+export default function InventoryErpPage() {
+    const { can, role, user } = useAuth();
+    const roles = (user?.roles ?? []).map((item) => String(item).toLowerCase().replaceAll(' ', '-'));
+    const canManage = can('*') || role === 'admin' || role === 'warehouse-manager'
+        || roles.includes('admin') || roles.includes('warehouse-manager');
+    const [tab, setTab] = useState('materials');
+    const tabs = inventoryTabs.filter((item) => item.value !== 'erp' || canManage || can('receiving.receive'));
+
+    return <PageTransition className="mes-stack">
+        <header className="mes-page-heading"><h1>库存查询</h1></header>
+        <AnimatedTabs id="inventory" tabs={tabs} value={tab} onChange={setTab} label="库存与 ERP" />
+        <div role="tabpanel" id={`inventory-panel-${tab}`} aria-labelledby={`inventory-tab-${tab}`}>
+            {tab === 'materials' && <MaterialInventory />}
+            {tab === 'finished' && <FinishedGoods />}
+            {tab === 'bins' && <WarehouseBins canManage={canManage} />}
+            {tab === 'erp' && <ErpReconciliation />}
+        </div>
+    </PageTransition>;
+}
