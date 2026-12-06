@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Production;
 use App\Http\Controllers\Concerns\ServesBothSections;
 use App\Http\Controllers\Controller;
 use App\Models\Line;
+use App\Models\Shift;
 use App\Models\Workstation;
 use App\Services\Dashboard\PlantOverviewService;
 use App\Services\Production\ShiftMonitorService;
@@ -47,7 +48,7 @@ class ShiftBoardController extends Controller
     public function index(Request $request): Response
     {
         return Inertia::render('production/shift-board/Index', [
-            'lines' => $this->lines(),
+            'lines' => $this->lines($request->user()->tenant_id),
             'selected' => ['lineIds' => $this->requestedLineIds($request)],
             'snapshot' => $this->snapshot($request),
             'basePath' => $this->basePath('/shift-board'),
@@ -68,9 +69,9 @@ class ShiftBoardController extends Controller
     /** @return array<string, mixed> */
     private function snapshot(Request $request): array
     {
-        $window = ShiftWindow::current();
+        $window = ShiftWindow::current(shifts: Shift::forActiveTenantLines($request->user()->tenant_id));
         $lineIds = $this->requestedLineIds($request);
-        $stations = $this->stations($lineIds);
+        $stations = $this->stations($request->user()->tenant_id, $lineIds);
 
         return [
             'shift' => [
@@ -110,7 +111,7 @@ class ShiftBoardController extends Controller
             intdiv(now()->getTimestamp(), 60),
         );
 
-        return Cache::remember($key, 60, fn () => $this->overview->downtime()['total_minutes']);
+        return Cache::remember($key, 60, fn () => $this->overview->downtime($window)['total_minutes']);
     }
 
     /**
@@ -123,10 +124,9 @@ class ShiftBoardController extends Controller
      * @param  array<int, int>|null  $lineIds  null = the whole plant
      * @return Collection<int, Workstation>
      */
-    private function stations(?array $lineIds): Collection
+    private function stations(?int $tenantId, ?array $lineIds): Collection
     {
-        return Workstation::with('line')
-            ->where('is_active', true)
+        return Workstation::with('line')->active()->onActiveLine($tenantId)
             ->when($lineIds !== null, fn ($q) => $q->whereIn('line_id', $lineIds))
             ->orderBy('code')
             ->get();
@@ -155,13 +155,13 @@ class ShiftBoardController extends Controller
             ->filter()
             ->unique();
 
-        return $ids->isEmpty() ? [] : Line::whereIn('id', $ids)->pluck('id')->all();
+        return Line::active()->where('tenant_id', $request->user()->tenant_id)->whereIn('id', $ids)->pluck('id')->all();
     }
 
     /** @return array<int, array<string, mixed>> */
-    private function lines(): array
+    private function lines(?int $tenantId): array
     {
-        return Line::where('is_active', true)
+        return Line::active()->where('tenant_id', $tenantId)
             ->orderBy('name')
             ->get(['id', 'name'])
             ->all();

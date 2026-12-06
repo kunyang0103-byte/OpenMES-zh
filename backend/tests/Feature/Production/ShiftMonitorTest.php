@@ -4,24 +4,29 @@ namespace Tests\Feature\Production;
 
 use App\Enums\DowntimeKind;
 use App\Events\Machine\ShiftMonitorChanged;
+use App\Extension\FilterRegistry;
 use App\Models\Batch;
 use App\Models\DowntimeReason;
 use App\Models\Issue;
+use App\Models\IssueType;
 use App\Models\Line;
 use App\Models\MachineEvent;
 use App\Models\ProductionDowntime;
 use App\Models\Shift;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
 use App\Services\Production\ShiftMonitorService;
 use App\Support\ShiftWindow;
+use App\Support\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
+use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -47,6 +52,7 @@ class ShiftMonitorTest extends TestCase
         // live window whatever time the suite actually runs at.
         Carbon::setTestNow(Carbon::parse('2026-05-26 10:00:00'));
 
+        app(TenantContext::class)->set(Tenant::factory()->create()->id);
         $this->line = Line::factory()->create();
         $this->workstation = Workstation::factory()->create([
             'line_id' => $this->line->id,
@@ -124,7 +130,7 @@ class ShiftMonitorTest extends TestCase
     private function supervisor(): User
     {
         Role::findOrCreate('Supervisor', 'web');
-        $user = User::factory()->create();
+        $user = User::factory()->create(['tenant_id' => $this->line->tenant_id]);
         $user->assignRole('Supervisor');
 
         return $user;
@@ -398,7 +404,7 @@ class ShiftMonitorTest extends TestCase
             'started_at' => $this->at(0),
             'completed_at' => null,
         ]);
-        $this->seed(\Database\Seeders\IssueTypesSeeder::class);
+        IssueType::factory()->create();
 
         $downtime = $this->stop(10, 20);
         $supervisor = $this->supervisor();
@@ -454,6 +460,87 @@ class ShiftMonitorTest extends TestCase
             ->assertJsonPath('data.station.code', $this->workstation->code)
             ->assertJsonPath('data.shift.quantity', 600)
             ->assertJsonPath('selected.workstationId', $this->workstation->id);
+    }
+
+    public function test_fallback_and_station_picker_only_use_active_lines_in_the_current_tenant(): void
+    {
+        $this->withoutVite();
+        $tenant = Tenant::factory()->create();
+        $this->line->update(['tenant_id' => $tenant->id]);
+        $inactiveLine = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
+        $foreignLine = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $inactiveStation = Workstation::factory()->create(['line_id' => $inactiveLine->id, 'code' => '000-INACTIVE']);
+        $foreignStation = Workstation::factory()->create(['line_id' => $foreignLine->id, 'code' => '001-FOREIGN']);
+        foreach ([$inactiveStation, $foreignStation] as $station) {
+            WorkstationState::create(['workstation_id' => $station->id, 'state' => WorkstationState::RUNNING, 'started_at' => $this->at(0)]);
+        }
+        $supervisor = $this->supervisor();
+        $supervisor->update(['tenant_id' => $tenant->id]);
+
+        $this->actingAs($supervisor)->get(route('supervisor.shift-monitor.index'))->assertOk()
+            ->assertInertia(fn (AssertableInertia $page) => $page->has('stations', 1)
+                ->where('stations.0.id', $this->workstation->id)->where('selected.workstationId', $this->workstation->id));
+        foreach ([$inactiveStation, $foreignStation] as $station) {
+            $this->getJson(route('supervisor.shift-monitor.check', ['workstation' => $station->id]))
+                ->assertOk()->assertJsonPath('selected.workstationId', $this->workstation->id);
+        }
+
+        $this->line->update(['is_active' => false]);
+        $this->getJson(route('supervisor.shift-monitor.check'))->assertOk()->assertJsonPath('data', null);
+    }
+
+    public function test_explicit_shift_must_cover_the_station_and_belong_to_an_active_tenant_line(): void
+    {
+        $tenantId = $this->line->tenant_id;
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $inactive = Line::factory()->inactive()->create(['tenant_id' => $tenantId]);
+        $other = Line::factory()->create(['tenant_id' => $tenantId]);
+        $shiftFor = fn (string $code, ?int $lineId, bool $active = true) => Shift::create([
+            'name' => $code, 'code' => $code, 'start_time' => '02:00', 'end_time' => '11:00',
+            'line_id' => $lineId, 'is_active' => $active,
+        ]);
+        $group = $shiftFor('GROUP', null);
+        $shared = $shiftFor('SHARED', null);
+        app(FilterRegistry::class)->addFilter('shifts.coverage', fn (array $coverage, array $context) => $context['shift']->id === $group->id
+            ? ['key' => 'group:other', 'line_ids' => [$other->id]] : $coverage);
+
+        $this->actingAs($this->supervisor());
+        foreach ([$shiftFor('FOREIGN', $foreign->id), $shiftFor('OFF-LINE', $inactive->id), $shiftFor('OTHER', $other->id),
+            $shiftFor('OFF-SHIFT', $this->line->id, false), $group] as $shift) {
+            $this->getJson(route('supervisor.shift-monitor.check', ['shift' => $shift->id]))->assertOk()
+                ->assertJsonPath('selected.shiftId', $this->shift->id);
+        }
+        $this->getJson(route('supervisor.shift-monitor.check', ['shift' => $shared->id]))->assertOk()
+            ->assertJsonPath('selected.shiftId', $shared->id);
+    }
+
+    public function test_downtime_writes_refuse_stops_outside_the_stations_active_tenant_line(): void
+    {
+        $stop = $this->stop(0, 10);
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $inactive = Line::factory()->inactive()->create(['tenant_id' => $this->line->tenant_id]);
+        $foreignStation = Workstation::factory()->create(['line_id' => $foreign->id]);
+        $inactiveStation = Workstation::factory()->create(['line_id' => $inactive->id]);
+        $reason = $this->reason('breakdown', DowntimeKind::Unplanned);
+        $this->actingAs($this->supervisor());
+        $cases = [
+            ['workstation_id' => $foreignStation->id, 'line_id' => $foreign->id],
+            ['workstation_id' => $inactiveStation->id, 'line_id' => $inactive->id],
+            ['workstation_id' => null],
+            ['tenant_id' => null],
+            ['tenant_id' => $foreign->tenant_id],
+        ];
+        $attributes = $stop->getRawOriginal();
+        unset($attributes['id']);
+        foreach ($cases as $changes) {
+            $id = DB::table('production_downtimes')->insertGetId($changes + $attributes);
+            foreach (['classify', 'escalate'] as $action) {
+                $this->postJson(route('supervisor.shift-monitor.'.$action, $id), ['downtime_reason_id' => $reason->id])
+                    ->assertStatus(array_key_exists('tenant_id', $changes) ? 404 : 403);
+            }
+            $this->assertDatabaseHas('production_downtimes', ['id' => $id, 'classified_at' => null]);
+            $this->assertDatabaseMissing('issues', ['production_downtime_id' => $id]);
+        }
     }
 
     public function test_machine_writes_push_a_nudge_to_the_station_channel(): void
@@ -669,7 +756,7 @@ class ShiftMonitorTest extends TestCase
             'started_at' => $this->at(0),
             'completed_at' => null,
         ]);
-        $this->seed(\Database\Seeders\IssueTypesSeeder::class);
+        IssueType::factory()->create();
 
         $downtime = $this->stop(10, 20);
 

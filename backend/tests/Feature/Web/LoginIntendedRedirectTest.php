@@ -3,10 +3,12 @@
 namespace Tests\Feature\Web;
 
 use App\Models\User;
+use App\Services\Traceability\ShippedUnitTrace;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -102,5 +104,59 @@ class LoginIntendedRedirectTest extends TestCase
         $this->post('/2fa/challenge', ['recovery_code' => 'recover-me'])
             ->assertRedirect('/supervisor/issues');
         $this->assertAuthenticatedAs($supervisor);
+    }
+
+    public function test_two_factor_after_sales_login_uses_the_after_sales_fallback(): void
+    {
+        $this->withoutVite();
+        $user = $this->user(ShippedUnitTrace::ROLE, [
+            'two_factor_enabled' => true,
+            'two_factor_secret' => Crypt::encryptString('JBSWY3DPEHPK3PXP'),
+            'two_factor_recovery_codes' => Crypt::encryptString(json_encode([Hash::make('recover-me')])),
+        ]);
+
+        $this->post('/login', ['username' => $user->username, 'password' => 'password123'])
+            ->assertRedirect(route('two-factor.challenge'));
+        $this->assertGuest();
+        $this->post('/2fa/challenge', ['recovery_code' => 'recover-me'])->assertRedirect('/after-sales');
+        $this->assertAuthenticatedAs($user);
+        $this->get('/after-sales')->assertOk();
+        $this->get(route('operator.select-line'))->assertForbidden();
+    }
+
+    public static function afterSalesDestinations(): array
+    {
+        return [
+            'allowed absolute route' => ['http://localhost/after-sales?serial=A%2BB&view=full', '/after-sales?serial=A%2BB&view=full'],
+            'allowed relative route' => ['/after-sales/evidence/123?download=1', '/after-sales/evidence/123?download=1'],
+            'unknown route with allowed prefix' => ['/after-sales/unknown', '/after-sales'],
+            'external host' => ['https://outside.example/after-sales?serial=1', '/after-sales'],
+            'scheme-relative URL' => ['//outside.example/after-sales', '/after-sales'],
+            'different scheme' => ['https://localhost/after-sales', '/after-sales'],
+            'different port' => ['http://localhost:8080/after-sales', '/after-sales'],
+            'noncanonical path' => ['/after-sales/%2e%2e/supervisor/issues', '/after-sales'],
+            'guest supervisor deep link' => ['/supervisor/issues', '/after-sales'],
+        ];
+    }
+
+    #[DataProvider('afterSalesDestinations')]
+    public function test_after_sales_two_factor_filters_the_intended_route_before_other_role_homes(string $intended, string $destination): void
+    {
+        $user = $this->user(ShippedUnitTrace::ROLE, [
+            'two_factor_enabled' => true,
+            'two_factor_secret' => Crypt::encryptString('JBSWY3DPEHPK3PXP'),
+            'two_factor_recovery_codes' => Crypt::encryptString(json_encode([Hash::make('recover-me')])),
+        ]);
+        $user->assignRole('Supervisor');
+
+        if ($intended === '/supervisor/issues') {
+            $this->get($intended)->assertRedirect(route('login'));
+        } else {
+            $this->withSession(['url.intended' => $intended]);
+        }
+        $this->post('/login', ['username' => $user->username, 'password' => 'password123'])
+            ->assertRedirect(route('two-factor.challenge'));
+        $this->post('/2fa/challenge', ['recovery_code' => 'recover-me'])->assertRedirect($destination)
+            ->assertSessionMissing('url.intended');
     }
 }

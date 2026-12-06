@@ -22,7 +22,9 @@ class ClassifyDowntimeRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return $this->user()?->hasAnyRole(['Admin', 'Supervisor']) ?? false;
+        $downtime = $this->route('downtime');
+
+        return $downtime instanceof ProductionDowntime && $downtime->canAmendFromShiftMonitor($this->user());
     }
 
     public function rules(): array
@@ -48,15 +50,6 @@ class ClassifyDowntimeRequest extends FormRequest
             $downtime = $this->route('downtime');
 
             if (! $downtime instanceof ProductionDowntime) {
-                return;
-            }
-
-            // The monitor explains machine time. A stop with no station is a
-            // line-level record from somewhere else in the app, and this
-            // endpoint has no business rewriting it.
-            if (! $downtime->workstation_id) {
-                $validator->errors()->add('downtime', __('This stop is not attached to a workstation.'));
-
                 return;
             }
 

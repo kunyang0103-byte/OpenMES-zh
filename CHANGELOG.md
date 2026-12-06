@@ -12,6 +12,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.
 - Same-origin engineering document requests can use the existing browser session on preview deployments with custom ports.
 - Native serial-unit label PDFs render Chinese product names using an embedded font.
+- After-sales users return to a permitted after-sales page after two-factor sign-in, with the workspace as the fallback.
+- The shift board and shift monitor use the current tenant's active lines and applicable shifts. Downtime changes require a workstation on an active line in that tenant.
+- Supervisor throughput charts attribute completed units and recorded batch output to their production business dates.
+- Fixed station terminals preserve work scans during badge throttling, accept scan codes up to 128 characters, and debounce repeated scans within the same worker session and operation. Terminals can also refresh their CSRF token through the session.
 
 ## [0.30.0] - 2026-11-30
 

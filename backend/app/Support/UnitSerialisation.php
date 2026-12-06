@@ -34,6 +34,8 @@ use Illuminate\Support\Facades\DB;
  */
 final class UnitSerialisation
 {
+    public const IDENTIFIER_MAX_LENGTH = 128;
+
     public const KEYS = [
         'unit_identifier_normalize' => true,
         'unit_serial_pattern' => '',
@@ -121,14 +123,14 @@ final class UnitSerialisation
     /** Laravel validation rules for a unit serial number. */
     public function serialRules(): array
     {
-        return array_merge(['required', 'string', 'max:100'], $this->patternRule((string) $this->get('unit_serial_pattern')));
+        return array_merge(['required', 'string', 'max:'.self::IDENTIFIER_MAX_LENGTH], $this->patternRule((string) $this->get('unit_serial_pattern')));
     }
 
     /** Laravel validation rules for a process serial number. */
     public function psnRules(): array
     {
         return array_merge(
-            [$this->get('unit_psn_required') ? 'required' : 'nullable', 'string', 'max:100'],
+            [$this->get('unit_psn_required') ? 'required' : 'nullable', 'string', 'max:'.self::IDENTIFIER_MAX_LENGTH],
             $this->patternRule((string) $this->get('unit_psn_pattern')),
         );
     }

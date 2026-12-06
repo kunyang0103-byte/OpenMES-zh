@@ -6,7 +6,8 @@ use Illuminate\Support\Facades\Route;
 
 Route::prefix('station-terminal')->name('station-terminal.')->group(function () {
     Route::get('/session', [StationBadgeController::class, 'session'])->name('session');
-    Route::post('/badge', [StationBadgeController::class, 'scan'])->middleware('throttle:station-badge')->name('badge');
+    Route::get('/csrf-token', [StationBadgeController::class, 'csrfToken'])->name('csrf-token');
+    Route::post('/badge', [StationBadgeController::class, 'scan'])->middleware('throttle:station-badge-ingress')->name('badge');
 });
 
 Route::prefix('admin/station-terminals')->name('admin.station-terminals.')

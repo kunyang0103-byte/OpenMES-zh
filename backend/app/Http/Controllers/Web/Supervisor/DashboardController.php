@@ -6,11 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Models\Batch;
 use App\Models\Issue;
 use App\Models\Line;
+use App\Models\User;
 use App\Models\WorkOrder;
+use App\Services\Execution\ProductionShiftReport;
 use App\Services\Production\OperatorProductionRateService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Inertia\Inertia;
 
 class DashboardController extends Controller
@@ -38,7 +39,7 @@ class DashboardController extends Controller
             'lines' => $lines,
             'selectedLineId' => $lineId ? (int) $lineId : null,
             'stats' => $this->getOverviewStats($lineId),
-            'throughput' => $this->getThroughputData($lineId),
+            'throughput' => $this->getThroughputData($request->user(), $lineId ? (int) $lineId : null),
             'issueStats' => $this->getIssueStats($lineId),
             'recentIssues' => $recentIssues,
             'operatorRates' => $this->getOperatorRates($lineId),
@@ -82,22 +83,15 @@ class DashboardController extends Controller
         ];
     }
 
-    protected function getThroughputData($lineId, $days = 30)
+    protected function getThroughputData(User $actor, ?int $lineId, int $days = 30): array
     {
-        $startDate = Carbon::now()->subDays($days)->startOfDay();
-
-        $dailyProduction = WorkOrder::selectRaw('DATE(updated_at) as date, SUM(produced_qty) as total_produced')
-            ->when($lineId, fn ($q) => $q->where('line_id', $lineId))
-            ->whereBetween('updated_at', [$startDate, Carbon::now()->endOfDay()])
-            ->where('produced_qty', '>', 0)
-            ->groupBy(DB::raw('DATE(updated_at)'))
-            ->orderBy('date')
-            ->get();
+        $now = Carbon::now();
+        $dailyProduction = app(ProductionShiftReport::class)->dailyOutput($actor, $lineId, $now->copy()->subDays($days)->startOfDay(), $now);
 
         return [
-            'labels' => $dailyProduction->pluck('date')->map(fn ($d) => Carbon::parse($d)->format('M d'))->toArray(),
-            'values' => $dailyProduction->pluck('total_produced')->toArray(),
-            'average' => round($dailyProduction->avg('total_produced'), 2),
+            'labels' => $dailyProduction->keys()->map(fn ($date) => Carbon::parse($date)->format('M d'))->all(),
+            'values' => $dailyProduction->values()->all(),
+            'average' => round($dailyProduction->avg() ?? 0, 2),
         ];
     }
 

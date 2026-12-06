@@ -92,4 +92,9 @@ class Workstation extends Model
     {
         return $query->where('is_active', true);
     }
+
+    public function scopeOnActiveLine($query, ?int $tenantId)
+    {
+        return $query->whereHas('line', fn ($line) => $line->active()->where('tenant_id', $tenantId));
+    }
 }

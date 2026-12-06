@@ -769,7 +769,7 @@ class PlantOverviewService
      *
      * @return array{has_lines: bool, total_minutes: int, loss_minutes: int, planned_minutes: ?int, percent_of_planned: ?int, line_count: int, reasons: array<int, array<string, mixed>>, unclassified: ?array<string, mixed>}
      */
-    public function downtime(): array
+    public function downtime(?ShiftWindow $window = null): array
     {
         $lines = Line::active()->get(['id', 'name', 'code']);
 
@@ -786,7 +786,7 @@ class PlantOverviewService
             ];
         }
 
-        $window = ShiftWindow::current();
+        $window ??= ShiftWindow::current();
         $now = Carbon::now();
         $cap = $now->lessThan($window->end) ? $now : $window->end;
 

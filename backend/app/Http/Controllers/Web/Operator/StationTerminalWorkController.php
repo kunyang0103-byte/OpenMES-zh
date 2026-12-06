@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Web\Operator;
 
+use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\Workstation;
@@ -12,6 +13,7 @@ use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
 use App\Support\DownloadName;
+use App\Support\UnitSerialisation;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -41,12 +43,9 @@ class StationTerminalWorkController
             $request->integer('unit') ?: null, $this->session($request), isset($focus['step']) ? $focus : null));
     }
 
-    public function scan(Request $request): JsonResponse
+    public function scan(StationWorkScanRequest $request): JsonResponse
     {
-        $data = $request->validate(['code' => 'required|string|max:100', 'operation' => 'required|uuid',
-            'unit' => 'sometimes|integer|min:1', 'step' => 'required_with:unit|integer|min:1', 'cycle' => 'required_with:unit|integer|min:1',
-            'release' => 'required_with:unit|integer|min:1', 'selected_step' => 'sometimes|integer|min:1',
-            'selected_cycle' => 'required_with:selected_step|integer|min:1', 'selected_release' => 'required_with:selected_step|integer|min:1']);
+        $data = $request->validated();
 
         return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
     }
@@ -60,7 +59,8 @@ class StationTerminalWorkController
         $reason = 'required|string|max:1500';
         $rules = match ($kind) {
             'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
-            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id, 'code' => 'sometimes|nullable|string|max:100'],
+            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id,
+                'code' => ['sometimes', 'nullable', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]],
             'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,3|gt:0|max:999999999'],
             'store' => [...$context, 'code' => 'required|string|max:100'],
             'manual', 'legacy_manual' => [...$context, ...$checks, 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],

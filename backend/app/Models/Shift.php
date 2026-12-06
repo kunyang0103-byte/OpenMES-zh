@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Collection;
 
 class Shift extends Model
 {
@@ -306,11 +307,10 @@ class Shift extends Model
      *
      * @return \Illuminate\Support\Collection<int, self>
      */
-    public static function runningOn(?int $lineId): \Illuminate\Support\Collection
+    public static function runningOn(?int $lineId, ?Collection $shifts = null): Collection
     {
         $lineId = $lineId ?: null;
-        $shifts = static::active()
-            ->get()
+        $shifts = ($shifts ?? static::active()->get())
             ->filter(fn (self $shift) => $shift->runsOnLine($lineId));
 
         // Stable sorts: same specificity keeps the sort_order from active().
@@ -318,6 +318,15 @@ class Shift extends Model
             ? $shifts->sortBy(fn (self $shift) => $shift->specificity())
             : $shifts->sortByDesc(fn (self $shift) => $shift->specificity())
         )->values();
+    }
+
+    /** @return Collection<int, self> */
+    public static function forActiveTenantLines(?int $tenantId): Collection
+    {
+        $lineIds = Line::active()->where('tenant_id', $tenantId)->pluck('id');
+
+        return static::active()->where(fn ($query) => $query->whereNull('line_id')->orWhereIn('line_id', $lineIds))
+            ->get()->filter(fn (self $shift) => $shift->lineIds() === null || $lineIds->intersect($shift->lineIds())->isNotEmpty());
     }
 
     public function shiftEntries(): HasMany

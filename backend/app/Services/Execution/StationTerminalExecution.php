@@ -36,7 +36,9 @@ class StationTerminalExecution
         }
 
         return Execution::lookup($normalized, $actor) !== null
-            || PreassemblyInventory::isStockCode($normalized)
+            || (PreassemblyInventory::isStockCode($normalized) && DB::table(PreassemblyInventory::PARTS.' as p')
+                ->join(PreassemblyInventory::BATCHES.' as b', 'b.id', '=', 'p.preassembly_batch_id')
+                ->where('b.tenant_key', $actor->tenant_id ?? 0)->where('p.code', strtoupper($normalized))->exists())
             || MaterialLot::where('tenant_id', $actor->tenant_id)
                 ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $normalized))])->exists()
             || ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('code', $normalized)->exists();
@@ -71,12 +73,13 @@ class StationTerminalExecution
         $physical = app(UnitSerialisation::class)->normalize($scan);
         Execution::require($physical === ($unit->serial_no ?? $unit->psn), '请扫描本台实物标签上的编号。');
         $card = Execution::card($unit);
-        $previousScan = DB::table('station_terminal_step_state')->where('workstation_id', $station->id)
-            ->where('card_id', $card->id)->max('scanned_at');
-        if ($previousScan && Carbon::parse($previousScan)->addMilliseconds(self::SCAN_REPEAT_MS)->gt(now())) {
+        if ($this->repeatsPresentedContext($station, $unit, $card, $data, $session)) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit);
         }
         $current = $this->work->forUnit($unit, $station, $actor, session: $session);
+        if ($current === null && (int) ($data['unit'] ?? 0) !== $unit->id && $this->repeatsLastScan($station, $card, $data, $session)) {
+            return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit);
+        }
         Execution::require($current !== null, '该设备当前没有可在本工位办理的作业。');
         if (isset($current['choices'])) {
             $selection = collect($current['choices'])->first(fn (array $choice) => (int) ($data['selected_step'] ?? 0) === $choice['step']
@@ -93,8 +96,12 @@ class StationTerminalExecution
                 && $current['cycle'] === (int) $data['selected_cycle'] && $current['release'] === (int) $data['selected_release'],
                 '所选工序或轮次已变化，请重新扫描本台实物。');
         }
-        Execution::require($current['waiting'] === null, $current['waiting'] ?? '');
         $step = Execution::step(Execution::plan($card->release_id), $current['step']);
+        $previousScan = StationTerminalWork::stepState($station, $card, $step)->where('presented_session', $session)->value('scanned_at');
+        if ($this->recentScan($previousScan)) {
+            return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $current);
+        }
+        Execution::require($current['waiting'] === null, $current['waiting'] ?? '');
         if ($current['mode'] === 'fqc') {
             $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
@@ -328,6 +335,46 @@ class StationTerminalExecution
             'cycle' => Execution::stepCycle($card, $step['number']), 'scanned_at' => now()->format('Y-m-d H:i:s.u'),
             ...$values,
         ]], ['workstation_id', 'card_id', 'step_no', 'cycle'], ['scanned_at', ...array_keys($values)]);
+    }
+
+    private function repeatsLastScan(Workstation $station, object $card, array $data, string $session): bool
+    {
+        if (isset($data['selected_release']) && (int) $data['selected_release'] !== (int) $card->release_id) {
+            return false;
+        }
+
+        // The previous operation can still be scanned twice after work has moved off this station.
+        $previous = DB::table('station_terminal_step_state')->where([
+            'workstation_id' => $station->id, 'card_id' => $card->id, 'presented_session' => $session,
+        ])->when(isset($data['selected_step']), fn ($query) => $query->where('step_no', $data['selected_step'])->where('cycle', $data['selected_cycle']))
+            ->latest('scanned_at')->first(['step_no', 'cycle', 'scanned_at']);
+
+        return $previous && (int) $previous->cycle === Execution::stepCycle($card, $previous->step_no) && $this->recentScan($previous->scanned_at);
+    }
+
+    private function repeatsPresentedContext(Workstation $station, SerialUnit $unit, object $card, array $data, string $session): bool
+    {
+        if (! isset($data['unit'], $data['step'], $data['cycle'], $data['release']) || (int) $data['unit'] !== $unit->id) {
+            return false;
+        }
+
+        $prefix = isset($data['selected_step']) ? 'selected_' : '';
+        $release = (int) $data[$prefix.'release'];
+        if ($release !== (int) $card->release_id) {
+            return false;
+        }
+
+        $previousScan = DB::table('station_terminal_step_state')->where([
+            'workstation_id' => $station->id, 'card_id' => $card->id, 'presented_session' => $session,
+            'step_no' => (int) $data[$prefix.'step'], 'cycle' => (int) $data[$prefix.'cycle'],
+        ])->value('scanned_at');
+
+        return $this->recentScan($previousScan);
+    }
+
+    private function recentScan(?string $scannedAt): bool
+    {
+        return $scannedAt !== null && Carbon::parse($scannedAt)->addMilliseconds(self::SCAN_REPEAT_MS)->gt(now());
     }
 
     private function requireStep(SerialUnit $unit, Workstation $station, User $actor, array $data, string $session): array

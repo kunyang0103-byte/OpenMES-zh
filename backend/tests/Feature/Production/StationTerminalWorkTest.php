@@ -4,7 +4,6 @@ namespace Tests\Feature\Production;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
-use App\Models\Line;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\Shift;
@@ -43,9 +42,11 @@ class StationTerminalWorkTest extends TestCase
         $this->withoutVite();
         $this->travelTo(now()->setDate(2026, 12, 3)->setTime(10, 0));
         $this->seed(RolesAndPermissionsSeeder::class);
-        Line::factory()->create();
         $this->fixture = SerialExecutionFixture::install('synthetic-station-test');
         $this->station = Workstation::factory()->create(['line_id' => $this->fixture['line']->id, 'is_active' => true]);
+        if ($this->station->id === $this->station->line_id) {
+            $this->station = Workstation::factory()->create(['line_id' => $this->fixture['line']->id, 'is_active' => true]);
+        }
         $this->assertNotSame($this->station->id, $this->station->line_id);
         $this->admin = User::factory()->admin()->create();
     }
@@ -87,6 +88,7 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_by' => $worker->id]);
         $this->assertDatabaseHas('execution_time_runs', ['state' => 'completed']);
         $this->assertDatabaseCount('execution_passes', 1);
+        $this->scan('TERMINAL-SN-01', $session)->assertOk()->assertJsonPath('status', 'duplicate');
     }
 
     public function test_direct_badges_handover_and_leave_keep_machine_and_unit_open(): void
@@ -100,7 +102,6 @@ class StationTerminalWorkTest extends TestCase
         $firstSession = $badge->json('worker.session_id');
         $this->badge('70000001', 0)->assertOk()->assertJsonPath('status', 'debounced');
         $this->scan($unit->serial_no, $firstSession)->assertOk()->assertJsonPath('status', 'started');
-        $this->travel(3)->seconds();
         $secondBadge = $this->badge('70000002', 1)->assertOk()->assertJsonPath('worker.user_id', $second->id);
         $secondSession = $secondBadge->json('worker.session_id');
         $this->scan($unit->serial_no, $firstSession)->assertConflict();
@@ -110,6 +111,7 @@ class StationTerminalWorkTest extends TestCase
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $secondSession])->assertOk()
             ->assertJsonPath('job.unit', $unit->id)->assertJsonPath('job.mine', false);
         $this->scan($unit->serial_no, $secondSession)->assertOk()->assertJsonPath('status', 'started');
+        $this->scan($unit->serial_no, $secondSession)->assertOk()->assertJsonPath('status', 'duplicate');
         $this->travel(3)->seconds();
         $this->badge('70000002', $secondBadge->json('revision'))->assertOk()->assertJsonPath('status', 'left')->assertJsonPath('worker', null);
         $this->assertDatabaseHas('execution_time_segments', ['user_id' => $second->id, 'end_reason' => 'badge_leave']);
@@ -198,13 +200,94 @@ class StationTerminalWorkTest extends TestCase
             ->assertOk()->assertJsonPath('job.step', 2)->assertJsonPath('job.release', $choice->json('release'));
         $this->travel(2)->seconds();
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job.step', 1);
+        $this->postJson('/station-terminal/scan', $focus + ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()],
+            ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'duplicate');
+        $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
+        $this->postJson('/station-terminal/scan', ['step' => 1] + $focus + ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()],
+            ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.step', 1);
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'duplicate');
         $this->travel(2)->seconds();
         $this->postJson('/station-terminal/scan', $selection + ['operation' => (string) Str::uuid()],
             ['X-Station-Session' => $session])->assertUnprocessable();
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'step_no' => 2, 'finished_by' => $worker->id]);
-        $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'step_no' => 1, 'finished_at' => null]);
         $this->assertDatabaseHas('execution_cards', ['id' => $card->id, 'completed_at' => null]);
+    }
+
+    public function test_work_codes_do_not_spend_or_depend_on_the_badge_guess_quota(): void
+    {
+        $this->worker('70000009');
+        $unit = $this->unit('TERMINAL-WORK-CODE');
+        $this->pair();
+        $session = $this->badge('70000009', 0)->assertOk()->json('worker.session_id');
+        $this->travel(61)->seconds();
+
+        for ($scan = 0; $scan < 95; $scan++) {
+            $this->badge($unit->serial_no, 1)->assertOk()->assertJsonPath('status', 'not_badge');
+        }
+        for ($scan = 0; $scan < 21; $scan++) {
+            $this->badge($unit->serial_no, 0)->assertConflict()->assertJsonPath('revision', 1);
+        }
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $this->badge('PA-U-'.str_pad((string) $attempt, 26, '0', STR_PAD_LEFT), 1)
+                ->assertOk()->assertJsonPath('status', 'not_badge');
+        }
+        $this->badge('INVALID-20', 1)->assertTooManyRequests();
+        $this->badge('70000009', 1)->assertTooManyRequests();
+        $this->badge($unit->serial_no, 0)->assertConflict()->assertJsonPath('revision', 1);
+        $this->badge($unit->serial_no, 1)->assertOk()->assertJsonPath('status', 'not_badge')
+            ->assertJsonPath('worker.session_id', $session);
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
+    }
+
+    public function test_scan_validation_accepts_128_characters_and_rejects_129(): void
+    {
+        $worker = $this->worker('70000010');
+        $serial = str_pad('TERMINAL-LONG-', 128, '7');
+        $unit = $this->unit($serial, label: true);
+        $card = Execution::card($unit);
+        Execution::claim($unit, $serial);
+        app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
+            (string) Str::uuid(), $this->station->id, $worker);
+        $this->pair();
+        $session = $this->badge('70000010', 0)->assertOk()->json('worker.session_id');
+
+        $this->badge($serial, 1)->assertOk()->assertJsonPath('status', 'not_badge');
+        $this->scan($serial, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.unit', $unit->id);
+        $this->assertDatabaseHas('execution_unit_labels', ['card_id' => $card->id, 'serial_no' => $serial, 'confirmed_by' => $worker->id]);
+        $this->scan($serial.'7', $session)->assertUnprocessable()->assertJsonValidationErrors('code');
+    }
+
+    public function test_recent_scans_from_an_earlier_cycle_do_not_debounce_the_current_cycle(): void
+    {
+        $this->worker('70000011');
+        $unit = $this->unit('TERMINAL-CURRENT-CYCLE');
+        $this->pair();
+        $session = $this->badge('70000011', 0)->assertOk()->json('worker.session_id');
+        $card = Execution::card($unit);
+        DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2]);
+        DB::table('station_terminal_step_state')->insert([
+            'workstation_id' => $this->station->id, 'card_id' => $card->id, 'step_no' => 1, 'cycle' => 1,
+            'scanned_at' => now(), 'presented_session' => hash('sha256', $session),
+        ]);
+
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.cycle', 2);
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'duplicate');
+    }
+
+    public function test_the_finish_scan_is_debounced_when_remaining_work_is_at_another_station(): void
+    {
+        $this->worker('70000012');
+        $secondStation = Workstation::factory()->create(['line_id' => $this->station->line_id]);
+        $unit = $this->unit('TERMINAL-NEXT-STATION', secondStation: $secondStation);
+        $this->pair();
+        $session = $this->badge('70000012', 0)->assertOk()->json('worker.session_id');
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
+
+        $this->travel(2)->seconds();
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed');
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'duplicate');
+        $this->assertDatabaseHas('execution_cards', ['id' => Execution::card($unit)->id, 'completed_at' => null]);
     }
 
     public function test_temporary_shift_assignment_allows_station_work_until_its_original_expiry(): void
@@ -214,7 +297,7 @@ class StationTerminalWorkTest extends TestCase
         $unit = $this->unit('BORROWED-SN');
         $this->pair();
         $this->badge('70000005', 0)->assertOk()->assertJsonPath('status', 'not_badge');
-        Shift::create(['line_id' => $this->station->line_id, 'name' => 'Support shift', 'code' => 'TERM-SUPPORT',
+        Shift::create(['line_id' => $this->station->line_id, 'name' => 'Support shift', 'code' => 'TERM-SUP',
             'start_time' => '08:00', 'end_time' => '10:10', 'is_active' => true]);
         app(ShiftSupport::class)->grant($this->admin, $this->station->line_id, $worker->id, 'Synthetic temporary assignment');
         $session = $this->badge('70000005', 0)->assertOk()->json('worker.session_id');
@@ -260,7 +343,7 @@ class StationTerminalWorkTest extends TestCase
             ['X-Station-Session' => $session]);
     }
 
-    private function unit(string $serial, bool $label = false, bool $material = false, int $priority = 1, bool $parallel = false): SerialUnit
+    private function unit(string $serial, bool $label = false, bool $material = false, int $priority = 1, bool $parallel = false, ?Workstation $secondStation = null): SerialUnit
     {
         $revision = $this->fixture['revisions']['A'];
         $order = WorkOrder::factory()->inProgress()->create(['line_id' => $this->station->line_id,
@@ -279,17 +362,19 @@ class StationTerminalWorkTest extends TestCase
         $bom = $material ? [['id' => $this->fixture['material']->id, 'code' => $this->fixture['material']->code,
             'revision' => 'A', 'qty' => 1, 'step' => 1]] : [];
         $plan = ['steps' => [$step], 'bom' => $bom, 'fqc' => []];
-        if ($parallel) {
+        if ($parallel || $secondStation) {
+            $nextStation = $secondStation?->id ?? $this->station->id;
             $plan['graph'] = ['version' => 1];
             $plan['steps'] = [[...$step, 'id' => 'first', 'depends_on' => []],
-                [...$step, 'id' => 'second', 'depends_on' => [], 'number' => 2, 'name' => '平行工序二']];
+                [...$step, 'id' => 'second', 'depends_on' => [], 'number' => 2, 'name' => 'Second operation',
+                    'station' => $nextStation, 'stations' => [$nextStation]]];
         }
         $release = DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,
             'version' => 1, 'created_at' => now(), 'plan' => Execution::json($plan)]);
         $order->forceFill(['execution_release_id' => $release])->saveQuietly();
         $batch = Batch::factory()->inProgress()->create(['work_order_id' => $order->id, 'target_qty' => 1]);
         foreach ($plan['steps'] as $plannedStep) {
-            BatchStep::factory()->create(['batch_id' => $batch->id, 'step_number' => $plannedStep['number'], 'workstation_id' => $this->station->id]);
+            BatchStep::factory()->create(['batch_id' => $batch->id, 'step_number' => $plannedStep['number'], 'workstation_id' => $plannedStep['station']]);
         }
         $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $serial,
             'serial_no' => $serial, 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
