@@ -291,7 +291,7 @@ class StationTerminalExecution
         $mutualCheck = $data['kind'] === 'inspection_sign' && $data['role'] === 'mutual';
         $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
             ['inspection_photo', 'inspection_invalidate_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
-        Execution::require($job['mine'] || (($mutualCheck || $heldPhoto) && $job['presented']), 'Scan the unit before changing or signing its inspection.');
+        Execution::require($this->mayChangeInspection($job, $mutualCheck, $heldPhoto), 'Scan the unit before changing or signing its inspection.');
         $step = $job['step'];
         $cycle = $job['cycle'];
         if ($data['kind'] === 'inspection_ng_hold') {
@@ -315,7 +315,8 @@ class StationTerminalExecution
                     $station->id, $actor, shiftSupport: true);
                 break;
             case 'inspection_issue_token':
-                $token = $this->photoTokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station->id, $actor, shiftSupport: true);
+                $token = $this->photoTokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station->id, $actor,
+                    shiftSupport: true, workerSessionHash: $session);
 
                 return $this->result('inspection_token_issued', 'Mobile photo upload link created.', $unit, $job) + ['photo_token' => $token];
             case 'inspection_sign':
@@ -325,6 +326,20 @@ class StationTerminalExecution
 
         return ($this->completeIfReady($unit, $station, $actor, $step, $session)
             ?? $this->result('recorded', 'Process inspection updated.', $unit, $job)) + $extra;
+    }
+
+    public function authorizeInspection(SerialUnit $unit, Workstation $station, User $actor, array $focus, string $session, bool $mutual, bool $heldPhoto): void
+    {
+        $job = $this->work->forUnit($unit, $station, $actor, (int) $focus['step'], $session);
+        abort_unless($job && $job['step'] === (int) $focus['step'] && $job['cycle'] === (int) $focus['cycle']
+            && $job['release'] === (int) $focus['release'], 409, 'The unit or operation focus has changed.');
+        abort_unless($this->mayChangeInspection($job, $mutual, $heldPhoto && $job['mode'] === 'inspection_hold'),
+            403, 'Scan the unit before changing or signing its inspection.');
+    }
+
+    private function mayChangeInspection(array $job, bool $mutual, bool $heldPhoto): bool
+    {
+        return ($job['mine'] ?? false) || (($mutual || $heldPhoto) && ($job['presented'] ?? false));
     }
 
     private function orderAction(Workstation $station, User $actor, array $data): array

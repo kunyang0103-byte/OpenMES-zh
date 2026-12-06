@@ -3,7 +3,9 @@
 namespace App\Services\Execution;
 
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\User;
+use App\Models\Workstation;
 use App\Services\Media\ImageSanitizer;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -246,9 +248,9 @@ class ProcessInspectionService
         return max($dates);
     }
 
-    public function signInspection(SerialUnit $unit, int $step, int $cycle, string $actionId, string $role, int $station, User $actor, array $credentials = [], bool $shiftSupport = false): void
+    public function signInspection(SerialUnit $unit, int $step, int $cycle, string $actionId, string $role, int $station, User $actor, array $credentials = [], bool $shiftSupport = false, ?StationTerminal $terminal = null): void
     {
-        DB::transaction(function () use ($unit, $step, $cycle, $actionId, $role, $station, $actor, $credentials, $shiftSupport) {
+        DB::transaction(function () use ($unit, $step, $cycle, $actionId, $role, $station, $actor, $credentials, $shiftSupport, $terminal) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, mutual: $role === 'mutual');
             Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), 'This inspection does not require that signature.');
@@ -258,13 +260,23 @@ class ProcessInspectionService
             $recorders = $this->active(self::RESULTS, $key)->where('verdict', '!=', 'pending')->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
+            $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             if ($role === 'self') {
                 Execution::require($method === 'session' && $recorders === [$actor->id], 'The inspector who recorded the sheet must sign the self-check.');
+            } elseif ($terminal) {
+                $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
+                if ($sheet['mutual_reauth'] || in_array($method, ['pin', 'password'], true)) {
+                    app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
+                        $this->mutualSubject($card, $step, $cycle, $actionId, $digest), $credentials);
+                } else {
+                    $method = 'badge';
+                }
             } else {
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
+            }
+            if ($role === 'mutual') {
                 Execution::require($recorders !== [] && ! in_array($signer->id, $recorders, true), 'The mutual checker must be a different person from every recorder.');
             }
-            $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
             if ((clone $signature)->where(['signer_id' => $signer->id, 'payload_digest' => $digest])->exists()) {
                 return;
@@ -279,6 +291,40 @@ class ProcessInspectionService
         });
     }
 
+    public function prepareTerminalMutualSignature(SerialUnit $unit, int $step, int $cycle, string $action, StationTerminal $terminal, User $actor, array $credentials): array
+    {
+        [$card, $sheet] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
+        Execution::require(in_array('mutual', InspectionDefinition::roles($sheet), true), 'This inspection does not require a mutual signature.');
+        $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
+        $subject = $this->mutualSubject($card, $step, $cycle, $action, $this->computeDigest($card, $step, $cycle, $action));
+
+        return app(UnitQualitySignature::class)->prepareTerminalInspection($terminal, $actor, $signer, $subject);
+    }
+
+    public function authorizeTerminalMutualReplay(SerialUnit $unit, int $step, string $action, StationTerminal $terminal, User $actor, array $credentials): void
+    {
+        $card = Execution::card($unit);
+        $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
+        $sheet = collect(self::sheets(StationActionSequence::actions($frozen)))->firstWhere('id', $action);
+        abort_unless($sheet && in_array('mutual', InspectionDefinition::roles($sheet['parameters']), true), 403);
+        $this->terminalMutualSigner($unit, $card, $step, $sheet['parameters'], $terminal, $actor, $credentials);
+    }
+
+    private function mutualSubject(object $card, int $step, int $cycle, string $action, string $digest): array
+    {
+        return ['unit' => $card->serial_unit_id, 'card' => $card->id, 'release' => $card->release_id,
+            'step' => $step, 'cycle' => $cycle, 'action' => $action, 'role' => 'mutual', 'digest' => $digest];
+    }
+
+    private function terminalMutualSigner(SerialUnit $unit, object $card, int $step, array $sheet, StationTerminal $terminal, User $actor, array $credentials): User
+    {
+        $signer = app(UnitQualitySignature::class)->verifyBadge($actor, $credentials['badge_code'] ?? '');
+        abort_if($signer->id === $actor->id || (isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $signer->id), 403);
+        $this->qualifyMutualSigner($unit, $card, $step, $sheet, $terminal->workstation_id, $signer, shiftSupport: true);
+
+        return $signer;
+    }
+
     private function mutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $actor, string $method, array $credentials, bool $shiftSupport): User
     {
         $credential = $credentials['quality_credential'] ?? '';
@@ -290,6 +336,13 @@ class ProcessInspectionService
             'password', 'pin' => $verifier->verifyInspectionCredential($actor, (int) ($credentials['signer_id'] ?? $actor->id), $method, $credential),
             default => throw ValidationException::withMessages(['quality_method' => 'Select a supported signature method.']),
         };
+        $this->qualifyMutualSigner($unit, $card, $stepNo, $sheet, $station, $signer, $shiftSupport);
+
+        return $signer;
+    }
+
+    private function qualifyMutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $signer, bool $shiftSupport): void
+    {
         abort_unless($signer->isUserAccount() && ! $signer->force_password_change
             && (Execution::can($signer, Execution::QUALITY) || (isset($sheet['mutual_craft']) && Execution::can($signer, Execution::OPERATE))), 403);
         Execution::order($unit->work_order_id, $signer, lock: false, shiftSupport: $shiftSupport);
@@ -297,8 +350,6 @@ class ProcessInspectionService
         app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true, shiftSupport: $shiftSupport, requireCraft: false);
         Execution::require(! isset($sheet['mutual_craft']) || StationCrafts::permitted($signer, ['craft_id' => $sheet['mutual_craft']], $station),
             'The mutual checker lacks the configured craft qualification.');
-
-        return $signer;
     }
 
     public function evaluateGate(object $card, int $step, int $cycle, array $frozenActions): array
@@ -406,13 +457,26 @@ class ProcessInspectionService
             ->update(['revoked_at' => now(), 'updated_at' => now()]);
     }
 
-    public function streamEvidence(int $id, User $actor, ?int $lineId = null): Response
+    public function streamEvidence(int $id, User $actor, ?Workstation $station = null): Response
     {
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
         $evidence = DB::table(self::EVIDENCE)->where('tenant_id', $actor->tenant_id)->where('id', $id)->firstOrFail();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($evidence->serial_unit_id);
-        $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $lineId !== null);
-        abort_if($lineId !== null && (int) $order->line_id !== $lineId, 404);
+        $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $station !== null);
+        if ($station !== null) {
+            abort_unless((int) $order->line_id === (int) $station->line_id, 404);
+            $card = Execution::card($unit);
+            abort_unless((int) $card->id === (int) $evidence->card_id, 404);
+            $step = collect(Execution::unitSteps(Execution::plan($card->release_id)))->firstWhere('number', (int) $evidence->step_no);
+            $assignments = app(StationAssignments::class);
+            abort_unless($step && (int) $evidence->cycle > 0 && (int) $evidence->cycle <= Execution::stepCycle($card, $step['number'])
+                && $assignments->atCycle($card, $step, (int) $evidence->cycle) === $station->id, 404);
+            try {
+                $assignments->qualify($order, $step, $station->id, $actor, shiftSupport: true);
+            } catch (ValidationException) {
+                abort(403, 'This station qualification is no longer valid.');
+            }
+        }
         $file = $this->verifiedEvidence($evidence);
         abort_unless(is_resource($file), 404);
 

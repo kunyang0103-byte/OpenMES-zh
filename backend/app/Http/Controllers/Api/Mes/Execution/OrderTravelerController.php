@@ -1,0 +1,531 @@
+<?php
+
+namespace App\Http\Controllers\Api\Mes\Execution;
+
+use App\Http\Controllers\Web\Operator\TestReportController;
+use App\Http\Controllers\Web\Operator\WorkOrderTravelerController;
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
+use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Models\BatchStep;
+use App\Models\ExecutionBadPartCase;
+use App\Models\ReceivingLocation;
+use App\Models\SerialUnit;
+use App\Models\StationTerminal;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
+use App\Services\Execution\MobilePhotoTokenService;
+use App\Services\Execution\PreassemblyInventory;
+use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\StationActionSequence;
+use App\Services\Execution\StationAssignments;
+use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\UnitLabelService;
+use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualitySignature;
+use App\Services\Production\OperatorWorkstationSelection;
+use App\Services\Traceability\SerialTraceService;
+use App\Support\UnitSerialisation;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+
+class OrderTravelerController
+{
+    public function __construct(
+        private UnitProductionService $production,
+        private ProcessInspectionService $sheets,
+        private UnitLabelService $labels,
+        private TestReportService $reports,
+    ) {}
+
+    public function index(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        abort_unless($actor->can('viewAny', WorkOrder::class) && $actor->can('view work orders'), 403);
+        $data = $request->validated();
+        $line = $data['line_id'] ?? $data['line'] ?? null;
+        $search = $data['search'] ?? $data['q'] ?? null;
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)
+            ->with('productType:id,code,name', 'line:id,code,name')
+            ->when($line, fn ($q) => $q->where('line_id', $line))
+            ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->when($search !== null, fn ($q) => $q->where(fn ($q) => $q->whereLike('order_no', "%$search%")
+                ->orWhereLike('customer_order_no', "%$search%")->orWhereHas('productType', fn ($q) => $q->whereLike('name', "%$search%"))));
+
+        return ExecutionJson::page($orders->latest('id')->paginate($request->perPage(), [
+            'id', 'tenant_id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
+        ]));
+    }
+
+    public function traveler(ExecutionRequest $request, int $workOrder)
+    {
+        $actor = $request->user();
+        $order = Execution::order($workOrder, $actor, lock: false);
+        abort_unless($actor->can('view', $order), 403);
+        abort_unless($order->execution_release_id, 404);
+        $units = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $workOrder)
+            ->whereIn('id', DB::table('execution_cards')->where('work_order_id', $workOrder)->select('serial_unit_id'))
+            ->orderBy('id')->get();
+        $id = $request->validated('unit_id');
+        $unit = $id === null ? null : $units->firstWhere('id', $id);
+        abort_if($id !== null && ! $unit, 404);
+        abort_if($request->validated('step') && ! $unit, 422, 'Select a unit before selecting a step.');
+        $card = $unit ? Execution::card($unit) : null;
+        $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
+        $steps = Execution::unitSteps($plan);
+        $ready = $card ? Execution::readySteps($card, $plan) : [];
+        $number = $request->validated('step') ?? ($ready[0]['number'] ?? null);
+        $selected = $number !== null ? collect($steps)->firstWhere('number', $number) : null;
+        abort_if($number !== null && ! $selected, 404);
+        $passes = $card ? DB::table('execution_passes')->where('card_id', $card->id)->orderBy('id')->get() : collect();
+        $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
+            ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
+        $inspections = $testReports = $progress = [];
+        $assignments = app(StationAssignments::class);
+        foreach ($steps as $step) {
+            $stepNumber = $step['number'];
+            $actions = StationActionSequence::actions($step);
+            $cycle = $card ? Execution::stepCycle($card, $stepNumber) : 1;
+            if ($card && ProcessInspectionService::sheets($actions)) {
+                $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle)];
+            }
+            if ($card && ($report = $this->reports->traveler($card, $step, $actor)) !== null) {
+                $report['reports']->each(fn ($row) => $row->original_url = route('mes-execution.test-original', ['report' => $row->id], false));
+                $testReports[] = ['step' => $stepNumber, 'cycle' => $cycle, ...$report];
+            }
+            $pass = $passes->where('step_no', $stepNumber)->where('cycle', $cycle)->whereNull('invalidated_at')->last();
+            $held = $holds->whereNull('cleared_at')->contains(fn ($hold) => $hold->step_no === null || (int) $hold->step_no === $stepNumber);
+            $progress[] = [
+                'number' => $stepNumber, 'cycle' => $cycle, 'release' => $card?->release_id ?? $order->execution_release_id,
+                'state' => match (true) {
+                    $held => 'held', (bool) $pass?->finished_at => 'completed', (bool) $pass?->started_at => 'active',
+                    in_array($stepNumber, array_column($ready, 'number'), true) => 'ready', default => 'waiting',
+                },
+                'station_id' => $card ? $assignments->actual($card, $step) : null,
+                'station_choices' => StationAssignments::stationIds($step), 'actions' => $actions,
+            ];
+        }
+        $unitLabel = $unit ? $this->labels->forTraveler($unit, $card, $plan, $selected, $actor, $request->integer('station_id') ?: null) : null;
+
+        return ExecutionJson::success([
+            'order' => $order->load('productType:id,code,name', 'line:id,code,name')->only([
+                'id', 'order_no', 'line', 'productType', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
+            ]),
+            'unit' => $unit ? self::unitData($unit) : null, 'units' => $units->map(self::unitData(...)),
+            'tab' => $request->validated('tab', 'steps'), 'route' => $plan,
+            'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
+            'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
+            'materials' => $unit?->components()->with('material:id,code,name')->orderBy('id')->get() ?? [],
+            'remaining_bom' => $unit && $selected ? $this->production->materialProgress($unit, $plan, $selected['number']) : [],
+            'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
+            'test_tasks' => $card ? DB::table('execution_test_tasks')->where('card_id', $card->id)->orderBy('opened_at')->get() : [],
+            'test_reports' => $testReports,
+            'tests' => $card ? DB::table('execution_tests')->where('card_id', $card->id)->orderBy('id')
+                ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
+            'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
+            'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
+            'fqc' => $card ? ['passed' => $card->fqc_at !== null, 'at' => $card->fqc_at, 'by' => $card->fqc_by, 'checks' => json_decode($card->fqc_results ?? '[]', true)] : null,
+            'packing' => $unit ? app(FinishedGoodsService::class)->packageStatus($unit) : null,
+            'putaway' => $card ? self::putawayState($unit, $card) : null,
+            'unit_label' => $unitLabel,
+            'reference_url' => Storage::disk('local')->exists('work-order-travelers/'.$workOrder.'/reference.png')
+                ? route('mes-execution.reference', ['workOrder' => $workOrder], false) : null,
+        ]);
+    }
+
+    private function edges(array $plan): array
+    {
+        $edges = [];
+        $numbers = array_column($plan['steps'], 'number', 'id');
+        $previous = null;
+        foreach ($plan['steps'] as $step) {
+            $from = Execution::hasGraph($plan)
+                ? array_values(array_intersect_key($numbers, array_flip($step['depends_on'] ?? [])))
+                : ($previous === null ? [] : [$previous]);
+            foreach ($from as $number) {
+                $edges[] = ['from' => $number, 'to' => $step['number']];
+            }
+            $previous = $step['number'];
+        }
+
+        return $edges;
+    }
+
+    public function reference(Request $request, int $workOrder)
+    {
+        $order = Execution::order($workOrder, $request->user(), lock: false);
+
+        return app(WorkOrderTravelerController::class)->reference($request, $order);
+    }
+
+    public static function unitData(SerialUnit $unit): array
+    {
+        return ['id' => $unit->id, 'order_id' => $unit->work_order_id, 'psn' => $unit->psn, 'sn' => $unit->serial_no,
+            'serial_no' => $unit->serial_no, 'status' => $unit->status];
+    }
+
+    public static function putawayState(SerialUnit $unit, object $card): ?object
+    {
+        return DB::table('execution_stock_units as s')->join('stock_documents as d', 'd.id', '=', 's.stock_document_id')
+            ->join('receiving_locations as l', 'l.id', '=', 's.location_id')->where('s.card_id', $card->id)
+            ->where('d.tenant_id', $unit->tenant_id)->where('l.tenant_id', $unit->tenant_id)
+            ->first(['d.id', 'd.document_no', 'd.status', 'd.posted_at', 'l.code as bin_code']);
+    }
+
+    public static function unit(User $actor, int $id, bool $lock = false): SerialUnit
+    {
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($id);
+        Execution::order((int) $unit->work_order_id, $actor, lock: $lock);
+
+        return $lock ? SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id) : $unit;
+    }
+
+    public static function resolveUnit(User $actor, array $data): SerialUnit
+    {
+        if (isset($data['serial'])) {
+            $unit = Execution::unit($data['serial'], $actor);
+            abort_if(isset($data['unit_id']) && (int) $data['unit_id'] !== $unit->id, 404);
+
+            return $unit;
+        }
+
+        return self::unit($actor, (int) $data['unit_id'], lock: true);
+    }
+
+    public static function checkFocus(object $card, array $data): void
+    {
+        abort_if((isset($data['release']) && (int) $card->release_id !== (int) $data['release'])
+            || (isset($data['step'], $data['cycle']) && Execution::stepCycle($card, (int) $data['step']) !== (int) $data['cycle']),
+            409, 'The execution release or cycle has changed.');
+    }
+
+    public static function workstation(User $actor, int $id): Workstation
+    {
+        return Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->findOrFail($id);
+    }
+
+    public static function finishedBin(User $actor, string $code): void
+    {
+        ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $code)->where('is_active', true)
+            ->where('is_quarantine', false)
+            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true)->forProducts())
+            ->firstOrFail(['id']);
+    }
+
+    public function launch(ExecutionRequest $request, int $workOrder)
+    {
+        $actor = $request->user();
+        $order = Execution::order($workOrder, $actor, lock: false);
+        abort_unless($order->execution_release_id, 404);
+        $data = $request->validated();
+        $station = $this->selectedStation($request, (int) $data['station_id']);
+        $key = $data['request_key'] ?? $request->header('Idempotency-Key');
+        $unit = $this->production->launch($order, $data['psn'] ?? '', $actor, $station, $data['sn'] ?? null, $key);
+
+        return ExecutionJson::success(self::unitData($unit), 201);
+    }
+
+    public function label(ExecutionRequest $request, int $serialUnit)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+        $station = $this->selectedStation($request, (int) $data['station_id']);
+
+        return DB::transaction(function () use ($request, $serialUnit, $data, $actor, $station) {
+            $unit = self::unit($actor, $serialUnit, lock: true);
+            if ($request->command() === 'bind-final-sn') {
+                $card = Execution::card($unit);
+                self::checkFocus($card, $data);
+                $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
+                $action = collect(StationActionSequence::actions($step))->firstWhere('kind', UnitProductionService::BIND_FINAL_SN);
+                abort_if(isset($data['action_id']) && ($action['id'] ?? null) !== $data['action_id'], 404);
+                if (isset($data['psn'])) {
+                    abort_unless(app(UnitSerialisation::class)->normalize($data['psn']) === $unit->psn, 409,
+                        'The scanned PSN does not match the selected unit.');
+                }
+                $binding = $this->production->bindFinalSn($unit, (int) $data['step'], $station, $data['code'], $actor, $data['rescan'] ?? null);
+
+                return ExecutionJson::success(['unit' => self::unitData($unit->refresh()), 'old_psn' => $unit->psn, ...$binding]);
+            }
+            if ($request->command() === 'label-confirm') {
+                $this->labels->confirm($unit, $station, $data['scan'], $actor);
+
+                return ExecutionJson::success(self::unitData($unit->refresh()));
+            }
+
+            $receipt = $this->labels->authorizeReprint($unit, $station, $data['mode'], $data['scan'] ?? null,
+                $data['reason'], $data['evidence'] ?? null, $data['request_key'], $actor);
+            $parameters = ['serialUnit' => $unit->id, 'receipt' => $receipt, 'station_id' => $station];
+
+            return ExecutionJson::success(['receipt_id' => $receipt, 'pdf' => route('packaging.labels.serial-unit.pdf', $parameters, false),
+                'zpl' => route('packaging.labels.serial-unit.zpl', $parameters, false)]);
+        });
+    }
+
+    private function selectedStation(Request $request, int $station): int
+    {
+        self::workstation($request->user(), $station);
+        $selected = app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
+        abort_if($selected !== null && $selected !== $station, 403);
+
+        return $station;
+    }
+
+    public function execute(ExecutionRequest $request)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+
+        return DB::transaction(function () use ($request, $data, $actor) {
+            $unit = self::resolveUnit($actor, $data);
+            self::checkFocus(Execution::card($unit), $data);
+            if (($data['time_mode'] ?? null) === 'scan') {
+                abort_unless(app(UnitSerialisation::class)->normalize($data['serial']) === ($unit->serial_no ?? $unit->psn),
+                    409, 'Scan the current physical serial number.');
+            }
+            $station = $data['station_id'] ?? null;
+            if ($station !== null) {
+                self::workstation($actor, $station);
+            }
+            if ($request->command() === 'store-product') {
+                self::finishedBin($actor, $data['bin']);
+            }
+            $number = $data['step'] ?? null;
+            $trace = app(SerialTraceService::class);
+            $result = match ($request->command()) {
+                'start' => $this->production->start($unit, $number, $station, $actor, $data['time_mode'] ?? 'manual'),
+                'route-task' => app(RouteRequirements::class)->record($unit, $number, $data['kind'], $data['key'], $station, $data['reference'] ?? null, $data['notes'] ?? null, $actor),
+                'finish' => $this->production->finish($unit, $number, $station, $data['checks'], $actor, $data['feeders'] ?? [],
+                    $data['records'] ?? [], stockScans: $data['stock_feeders'] ?? []),
+                'return-station' => $this->production->returnStation($unit, $number, $station, $actor, $data['reason']),
+                'store-product' => app(FinishedGoodsService::class)->store($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
+                'bind' => $trace->bindComponent($unit, $data['lot'], $actor, ['workstation_id' => (int) $station, 'step_number' => $number,
+                    'quantity' => (float) $data['quantity'], 'substitute_approval_id' => $data['substitute_approval_id'] ?? null]),
+                'remove' => $this->remove($unit, $data, $actor, $trace),
+            };
+
+            return ExecutionJson::success(['unit' => self::unitData($unit->refresh()), 'result' => $result]);
+        }, 3);
+    }
+
+    private function remove(SerialUnit $unit, array $data, User $actor, SerialTraceService $trace)
+    {
+        $component = $unit->components()->where('tenant_id', $actor->tenant_id)->findOrFail($data['component_id']);
+        abort_if(isset($data['step']) && (int) BatchStep::whereKey($component->batch_step_id)->value('step_number') !== (int) $data['step'], 404);
+
+        return $trace->unbindComponent($component, $actor, $data['reason'], (int) $data['station_id']);
+    }
+
+    public function inspection(ExecutionRequest $request, int $serialUnit)
+    {
+        $actor = $request->user();
+        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
+        $unit = self::unit($actor, $serialUnit);
+        $card = Execution::card($unit);
+        $step = (int) $request->validated('step');
+        $cycle = (int) $request->validated('cycle', Execution::stepCycle($card, $step));
+        abort_if($cycle > Execution::stepCycle($card, $step), 404);
+
+        return ExecutionJson::success($this->sheetState($unit, $card, $step, $cycle, $request->validated('action_id')));
+    }
+
+    private function sheetState(SerialUnit $unit, object $card, int $step, int $cycle, ?string $action = null, bool $terminal = false): array
+    {
+        $state = $this->sheets->getSheetState($card, $step, $cycle);
+        if ($action !== null) {
+            $state['sheets'] = array_values(array_filter($state['sheets'], fn ($sheet) => $sheet['id'] === $action));
+            abort_if($state['sheets'] === [], 404);
+            $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
+        }
+        $present = function (array $state) use ($unit, $action, $terminal) {
+            foreach (['items', 'signatures', 'evidences'] as $key) {
+                $state[$key] = $state[$key]->filter(fn ($row) => $action === null || $row->action_id === $action)->values();
+            }
+            $state['evidences'] = $state['evidences']->map(fn ($row) => self::photoData($row, $unit->id, $terminal));
+
+            return $state;
+        };
+        $state['previous_cycles'] = array_map($present, $state['previous_cycles']);
+
+        return $present($state);
+    }
+
+    public static function photoData(object $row, int $unit, bool $terminal = false): array
+    {
+        $url = $terminal
+            ? route('mes-inline.evidence', ['evidence' => $row->id], false)
+            : route('mes-execution.evidence', ['serialUnit' => $unit, 'evidence' => $row->id], false);
+
+        return [...(array) $row, 'filename' => $row->original_name, 'media_type' => $row->mime_type,
+            'bytes' => $row->size_bytes, 'url' => $url];
+    }
+
+    public function inspect(ExecutionRequest $request, int $serialUnit, ?int $evidence = null, ?int $boundStation = null)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+        $terminal = $boundStation !== null;
+        $station = $boundStation ?? (int) $data['station_id'];
+        if (! $terminal) {
+            self::workstation($actor, $station);
+        }
+        $photo = $request->command() === 'evidence-upload' ? $this->sheets->preparePhoto($request->file('photo')) : null;
+        $operation = function () use ($request, $serialUnit, $evidence, $data, $actor, $terminal, $station, $photo) {
+            $unit = $this->sheets->lockUnit($serialUnit, $actor, shiftSupport: $terminal);
+            $card = Execution::card($unit);
+            self::checkFocus($card, $data);
+            $step = (int) $data['step'];
+            $cycle = (int) $data['cycle'];
+            $action = $data['action_id'] ?? null;
+            $item = $data['item_id'] ?? null;
+            if ($evidence !== null) {
+                $row = DB::table(ProcessInspectionService::EVIDENCE)->where(['id' => $evidence, 'tenant_id' => $actor->tenant_id,
+                    'card_id' => $card->id, 'serial_unit_id' => $unit->id, 'step_no' => $step, 'cycle' => $cycle])->firstOrFail();
+                abort_if(($action !== null && $action !== $row->action_id) || ($item !== null && $item !== $row->item_id), 404);
+                $this->sheets->invalidateEvidence($unit, $step, $cycle, $row->action_id, $row->item_id, $evidence, $data['reason'], $station, $actor, $terminal);
+
+                return ExecutionJson::success(['id' => $evidence, 'invalidated_at' => DB::table(ProcessInspectionService::EVIDENCE)->where('id', $evidence)->value('invalidated_at')]);
+            }
+            switch ($request->command()) {
+                case 'record':
+                    $this->sheets->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor, $terminal);
+                    break;
+                case 'evidence-upload':
+                    $row = $this->sheets->uploadEvidence($unit, $step, $cycle, $action, $item, $photo, $station, $actor,
+                        $terminal ? 'terminal' : 'web', $terminal);
+
+                    return ExecutionJson::success(['evidence' => self::photoData($row, $unit->id, $terminal)], 201);
+                case 'mobile-token':
+                    $workerSession = $request->attributes->get('stationTerminal')?->session_id;
+                    $token = app(MobilePhotoTokenService::class)->issueToken($unit, $step, $cycle, $action, $item, $station, $actor, $terminal,
+                        workerSessionHash: $workerSession === null ? null : hash('sha256', $workerSession));
+                    $url = '/mes/mobile-upload#token='.$token['token'];
+
+                    return ExecutionJson::success(['id' => $token['id'], 'url' => $url, 'upload_url' => $url,
+                        'expires_at' => $token['expires_at'], 'max_uploads' => $token['max_uploads']], 201);
+                case 'sign':
+                    $this->signSheet($unit, $step, $cycle, $action, $station, $actor, $data, $request->attributes->get('stationTerminal'));
+                    break;
+                case 'sign-prepare':
+                    return ExecutionJson::success($this->sheets->prepareTerminalMutualSignature($unit, $step, $cycle, $action,
+                        $request->attributes->get('stationTerminal'), $actor, $data));
+                case 'ng-hold':
+                    $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal);
+
+                    return ExecutionJson::success(['hold_id' => $hold]);
+            }
+
+            return ExecutionJson::success($this->sheetState($unit, $card, $step, $cycle, $action, $terminal));
+        };
+
+        return $photo ? $photo->transaction($operation) : DB::transaction($operation);
+    }
+
+    private function signSheet(SerialUnit $unit, int $step, int $cycle, string $action, int $station, User $actor, array $data, ?StationTerminal $terminal): void
+    {
+        $verifier = app(UnitQualitySignature::class);
+        $method = $data['quality_method'] ?? (isset($data['badge_code']) ? 'badge' : 'session');
+        $data['quality_method'] = $method;
+        if ($data['role'] === 'self' && $method !== 'session') {
+            $signer = $method === 'badge'
+                ? $verifier->verifyBadge($actor, $data['badge_code'])
+                : $verifier->verifyInspectionCredential($actor, $actor->id, $method, $data['quality_credential']);
+            abort_unless($signer->id === $actor->id, 403);
+            $data['quality_method'] = 'session';
+            Execution::event($unit, $actor, 'inspection_self_reauthenticated', [
+                'step' => $step, 'cycle' => $cycle, 'action_id' => $action, 'method' => $method,
+            ], $station);
+        } elseif (! $terminal && $data['role'] === 'mutual' && isset($data['badge_code']) && in_array($method, ['pin', 'password'], true)) {
+            $signer = $verifier->verifyBadge($actor, $data['badge_code']);
+            abort_if(isset($data['signer_id']) && (int) $data['signer_id'] !== $signer->id, 403);
+            $data['signer_id'] = $signer->id;
+        }
+        $this->sheets->signInspection($unit, $step, $cycle, $action, $data['role'], $station, $actor, $data, $terminal !== null, $terminal);
+    }
+
+    public function evidence(Request $request, int $serialUnit, int $evidence)
+    {
+        DB::table(ProcessInspectionService::EVIDENCE)->where(['id' => $evidence, 'serial_unit_id' => $serialUnit,
+            'tenant_id' => $request->user()->tenant_id])->firstOrFail(['id']);
+
+        return $this->sheets->streamEvidence($evidence, $request->user());
+    }
+
+    public function testing(ExecutionRequest $request, ?string $task = null)
+    {
+        $data = $request->validated();
+        $actor = $request->user();
+        $file = $request->file('original');
+        if (isset($data['station_id'])) {
+            self::workstation($actor, $data['station_id']);
+        }
+        $result = match ($request->command()) {
+            'test-tasks' => $this->reports->open($data['sn'], (int) $data['unit_id'], (int) $data['step'], (int) $data['station_id'], $actor),
+            'test-start' => $this->reports->start($task, $actor),
+            'test-interrupt' => $this->reports->interrupt($task, $data['reason'], $actor, $file?->get(), $file?->getClientOriginalName()),
+            'test-match' => self::reportData($this->reports->matchRun($task, $data['run_key'], $actor)),
+            'test-manual' => $this->manualReport($task, $data, $request),
+            'test-upload' => $this->uploadReport($request, (int) $data['station_id']),
+        };
+
+        return ExecutionJson::success($result, in_array($request->command(), ['test-tasks', 'test-manual', 'test-upload'], true) ? 201 : 200);
+    }
+
+    public function uploadReport(ExecutionRequest $request, int $station, ?string $task = null): array
+    {
+        $actor = $request->user();
+        $workstation = self::workstation($actor, $station);
+        $file = $request->file('original');
+        if ($task !== null) {
+            [, $hint] = app(\App\Services\Execution\Testing\DeviceTestReport::class)->decode($file->get());
+            abort_unless($hint === $task, 409, 'The report does not identify the selected task.');
+        }
+        [$report] = $this->reports->ingest($file->get(), $file->getClientOriginalName(), $workstation, $actor, 'upload');
+
+        return self::reportData($report);
+    }
+
+    public function manualReport(string $task, array $data, ExecutionRequest $request): array
+    {
+        $actor = $request->user();
+        $file = $request->file('original');
+        $measurements = $data['measurements'] ?? [];
+        if ($measurements !== [] && is_array($measurements[0])) {
+            $row = DB::table('execution_test_tasks as t')->join('execution_cards as c', 'c.id', '=', 't.card_id')
+                ->join('work_orders as o', 'o.id', '=', 'c.work_order_id')->where('t.id', $task)
+                ->where('o.tenant_id', $actor->tenant_id)->firstOrFail(['c.release_id', 't.step_no', 'c.work_order_id']);
+            Execution::order($row->work_order_id, $actor, lock: false);
+            $step = Execution::unitStep(Execution::plan($row->release_id), $row->step_no);
+            $byId = collect($measurements)->keyBy('id');
+            $expected = collect($step['test_report']['measurements'] ?? [])->pluck('id');
+            abort_unless($byId->count() === count($measurements) && $byId->count() === $expected->count()
+                && $expected->every(fn ($id) => $byId->has($id)), 422, 'Submit every configured measurement once.');
+            $measurements = $expected->map(fn ($id) => (string) $byId->get($id)['value'])->all();
+        }
+        $data['measurements'] = array_map(fn ($value) => (string) $value, $measurements);
+
+        return self::reportData($this->reports->manual($task, $data, $file->get(), $file->getClientOriginalName(), $actor));
+    }
+
+    public static function reportData(object $report): array
+    {
+        return ['id' => $report->id, 'task_id' => $report->task_id, 'run_key' => $report->run_key, 'status' => $report->status,
+            'source' => $report->source, 'filename' => $report->filename, 'sha256' => $report->sha256,
+            'original_url' => route('mes-execution.test-original', ['report' => $report->id], false),
+            'manual_record' => json_decode($report->manual_record ?? 'null', true)];
+    }
+
+    public function review(ExecutionRequest $request, int $report)
+    {
+        return ExecutionJson::success(self::reportData($this->reports->review($report, $request->validated('reason'), $request->user())));
+    }
+
+    public function original(Request $request, int $report)
+    {
+        return app(TestReportController::class)->original($request, $report);
+    }
+}

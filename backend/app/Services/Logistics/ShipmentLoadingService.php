@@ -91,7 +91,7 @@ class ShipmentLoadingService
                 ]));
             }
 
-            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id',$existing->id)->exists(),'逐台发运清单已锁定，如需调整请撤销并重新建单。');
+            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $existing->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $existing->update($attributes);
             $this->syncItems($existing, $items);
 
@@ -114,7 +114,7 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
 
-            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->exists(),'逐台发运清单已锁定，如需调整请撤销并重新建单。');
+            \App\Services\Execution\Execution::require(! DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists(), '逐台发运清单已锁定，如需调整请撤销并重新建单。');
             $shipment->update($attributes);
             if ($items !== null) {
                 $this->syncItems($shipment, $items);
@@ -198,8 +198,8 @@ class ShipmentLoadingService
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
 
-            if (DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->exists()) {
-                \App\Services\Execution\Execution::authorize($user,\App\Services\Execution\Execution::SHIP);
+            if (DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->exists()) {
+                \App\Services\Execution\Execution::authorize($user, \App\Services\Execution\Execution::SHIP);
             }
             $code = $this->normalise($code);
             [$pallet, $carton] = $this->lockUnitsFor($code);
@@ -395,7 +395,7 @@ class ShipmentLoadingService
                 ])]);
             }
 
-            app(\App\Services\Execution\SalesDispatchService::class)->issue($shipment,$loaded,$user);
+            app(\App\Services\Execution\SalesDispatchService::class)->issue($shipment, $loaded, $user);
             $now = now();
             foreach ($loaded as $item) {
                 if ($item->unit_type === ShipmentItem::TYPE_PALLET && $item->pallet) {
@@ -415,6 +415,7 @@ class ShipmentLoadingService
                 'confirmed_by_id' => $user->id,
                 'short_reason' => $missing > 0 ? $reason : null,
             ]);
+            app(\App\Services\Traceability\ShippedPackingList::class)->freeze($shipment, $loaded);
 
             return $shipment;
         });
@@ -426,7 +427,7 @@ class ShipmentLoadingService
         return DB::transaction(function () use ($shipment) {
             $shipment = $this->lock($shipment);
             $this->assertActive($shipment);
-            DB::table('execution_dispatch_units')->where('shipment_id',$shipment->id)->whereNull('issue_document_id')->delete();
+            DB::table('execution_dispatch_units')->where('shipment_id', $shipment->id)->whereNull('issue_document_id')->delete();
             $shipment->update(['status' => ShipmentStatus::Cancelled->value]);
 
             return $shipment;
@@ -598,7 +599,7 @@ class ShipmentLoadingService
      */
     private function blocker(Shipment $shipment, ?Pallet $pallet, ?UnitCarton $carton): ?string
     {
-        if ($reason = app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment,$pallet,$carton)) {
+        if ($reason = app(\App\Services\Execution\SalesDispatchService::class)->reason($shipment, $pallet, $carton)) {
             return $reason;
         }
         if ($pallet) {

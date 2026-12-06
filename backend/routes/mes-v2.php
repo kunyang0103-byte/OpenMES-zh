@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Route;
 require __DIR__.'/mes-api-core.php';
 require __DIR__.'/mes-api-engineering.php';
 require __DIR__.'/mes-api-warehouse.php';
+require __DIR__.'/mes-api-execution.php';
 
 // The SPA host serves the same HTML to guests and signed-in users. Data
 // endpoints still apply their own session, password and scope restrictions.

@@ -1,0 +1,265 @@
+<?php
+
+namespace App\Http\Requests\Api\Mes\Execution;
+
+use App\Services\Execution\InspectionDefinition;
+use App\Services\Execution\ProcessInspectionService;
+use Illuminate\Foundation\Http\FormRequest;
+
+class ExecutionRequest extends FormRequest
+{
+    public function command(): string
+    {
+        return (string) str($this->route()->getName())->afterLast('.');
+    }
+
+    protected function prepareForValidation(): void
+    {
+        $data = [];
+        foreach (['focus', 'items', 'values', 'measurements', 'checks', 'container', 'binding'] as $key) {
+            if (is_string($value = $this->input($key))) {
+                $data[$key] = json_decode($value, true) ?? $value;
+            }
+        }
+
+        $this->merge($data);
+        $focus = $this->input('focus');
+        $binding = $this->input('binding');
+        $container = $this->input('container');
+        $aliases = [
+            'request_key' => $this->command() === 'label-reprint' ? $this->header('Idempotency-Key') : null,
+            'unit_id' => $this->input('serial_unit_id', is_array($focus) ? ($focus['unit'] ?? null) : $this->input('unit')),
+            'step' => (is_array($focus) ? ($focus['step'] ?? null) : null) ?? $this->input('number', $this->input('step_no')),
+            'cycle' => (is_array($focus) ? ($focus['cycle'] ?? null) : null) ?? $this->input('operation_cycle'),
+            'release' => (is_array($focus) ? ($focus['release'] ?? null) : null) ?? $this->input('operation_release'),
+            'item_id' => $this->input('field_id'),
+            'badge_code' => $this->input('signer_badge'),
+            'photo' => $this->file('file'),
+            'component_id' => $this->input('removed_component_id', is_array($binding) && ($binding['kind'] ?? null) === 'component' ? ($binding['id'] ?? null) : null),
+            'carton_id' => $this->input('carton', is_array($container) && ($container['type'] ?? null) === 'carton' ? ($container['id'] ?? null) : null),
+            'pallet_id' => $this->input('pallet', is_array($container) && ($container['type'] ?? null) === 'pallet' ? ($container['id'] ?? null) : null),
+        ];
+
+        foreach ($aliases as $key => $value) {
+            if ($value !== null && ! $this->exists($key) && ! $this->hasFile($key)) {
+                if ($value instanceof \Illuminate\Http\UploadedFile) {
+                    $this->files->set($key, $value);
+                } else {
+                    $this->merge([$key => $value]);
+                }
+            }
+        }
+
+        $values = $this->input('values');
+        if (! $this->exists('items') && is_array($values) && ! array_is_list($values)) {
+            $this->merge(['items' => array_map(fn ($key, $value) => ['item_id' => $key, 'value' => $value, 'note' => $this->input('note')],
+                array_keys($values), array_values($values))]);
+        }
+    }
+
+    public function rules(): array
+    {
+        $id = 'integer|min:1|max:9007199254740991';
+        $requiredId = 'required|'.$id;
+        $optionalId = 'sometimes|nullable|'.$id;
+        $text = 'required|string|max:100';
+        $reason = 'required|string|max:1500';
+        $decimal = 'required|numeric|decimal:0,3|min:0.001|max:999999999';
+        $serial = ['serial' => 'required_without:unit_id|string|max:100', 'unit_id' => $optionalId];
+        $page = ['page' => 'sometimes|integer|min:1', 'per_page' => 'sometimes|integer|between:1,100', 'q' => 'sometimes|nullable|string|max:120'];
+        $focus = ['step' => $requiredId, 'cycle' => $requiredId, 'release' => $requiredId];
+        $station = ['station_id' => $this->routeIs('mes-inline.*') ? $optionalId : $requiredId];
+        $work = [...$serial, ...$station, 'step' => $requiredId, 'cycle' => $optionalId, 'release' => $optionalId];
+        $inspection = [...$focus, ...$station, 'unit_id' => $optionalId];
+        $key = ['required', 'string', 'regex:/^[a-z][a-z0-9_]{0,39}$/'];
+        $action = [...$inspection, 'action_id' => $key];
+        $file = ['original' => 'required|file|max:10240'];
+        $task = ['task' => 'required|uuid'];
+        $inlineTest = [...$focus, 'unit_id' => $requiredId, ...$task];
+        $manual = [...$file, 'run_key' => 'required|string|max:120', 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date',
+            'measurements' => 'nullable|array|list|max:50', 'measurements.*' => [function ($attribute, $value, $fail) {
+                if (is_array($value)) {
+                    if (array_diff(array_keys($value), ['id', 'value', 'unit']) || ! is_string($value['id'] ?? null)
+                        || mb_strlen($value['id']) > 100 || ! is_scalar($value['value'] ?? null)
+                        || mb_strlen((string) $value['value']) > 200) {
+                        $fail('Enter a valid measurement identifier and value.');
+                    }
+                } elseif (! is_scalar($value) || mb_strlen((string) $value) > 200) {
+                    $fail('Enter a valid measurement value.');
+                }
+            }], 'reason' => $reason];
+        $interrupt = ['reason' => $reason, 'original' => 'nullable|file|max:10240'];
+        $checks = ['checks' => 'present|array|list|max:100', 'checks.*' => 'required|string|max:200|distinct:strict'];
+        $entries = ['records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250', 'feeders' => 'sometimes|array|max:16',
+            'feeders.*' => $text, 'stock_feeders' => 'sometimes|array|max:16', 'stock_feeders.*' => 'required|array|max:20',
+            'stock_feeders.*.*' => 'required|string|max:32'];
+        $packing = ['unit_id' => $requiredId, 'step' => $optionalId, 'cycle' => $optionalId, 'release' => $optionalId];
+        $credentials = ['quality_challenge' => 'required|string|max:4096', 'quality_method' => 'required|in:pin,password',
+            'quality_credential' => 'required|string|max:512'];
+        $target = ['target_order' => 'nullable|'.$id, 'release' => 'required_with:target_order|nullable|'.$id,
+            'step' => 'required_with:target_order|nullable|'.$id, 'feeder' => 'required_with:target_order|nullable|string|max:48'];
+        $reinstall = ['replacement_binding_id' => $optionalId, 'replacement_identifier' => 'nullable|string|max:128',
+            'quantity' => 'sometimes|'.substr($decimal, 9), 'substitute_approval_id' => $optionalId];
+        $qualityUnit = [...$serial, 'station_id' => $optionalId];
+
+        $rules = match ($this->command()) {
+            'orders' => [...$page, 'line' => $optionalId, 'line_id' => $optionalId, 'status' => 'sometimes|string|max:32', 'search' => 'sometimes|string|max:120'],
+            'traveler' => ['unit_id' => $optionalId, 'step' => 'required_with:cycle|'.$id, 'station_id' => $optionalId,
+                'tab' => 'sometimes|in:steps,materials,inspection,tests,rework,packing'],
+            'launch' => [...$station, 'psn' => 'nullable|string|max:100', 'sn' => 'nullable|string|max:100', 'request_key' => 'nullable|uuid'],
+            'label-confirm' => [...$station, 'scan' => $text],
+            'label-reprint' => [...$station, 'mode' => 'required|in:readable,unreadable', 'scan' => 'required_if:mode,readable|nullable|string|max:100',
+                'reason' => 'required|string|max:500', 'evidence' => 'required_if:mode,unreadable|nullable|string|max:500', 'request_key' => 'required|uuid'],
+            'bind-final-sn' => [...$work, 'serial' => 'nullable|string|max:100', 'code' => $text, 'rescan' => 'nullable|string|max:100',
+                'psn' => 'nullable|string|max:100', 'action_id' => 'sometimes|string|max:40'],
+            'start' => [...$work, 'serial' => 'required_if:time_mode,scan|required_without:unit_id|string|max:100',
+                'unit_id' => 'required_if:time_mode,scan|'.$id, 'time_mode' => 'sometimes|in:manual,scan'],
+            'bind' => [...$work, 'step' => $optionalId, 'lot' => $text, 'quantity' => $decimal, 'substitute_approval_id' => $optionalId],
+            'remove' => [...$work, 'step' => $optionalId, 'component_id' => $requiredId, 'reason' => $reason],
+            'route-task' => [...$work, 'kind' => 'required|in:feeder,signer', 'key' => 'required|string|max:48', 'reference' => 'nullable|string|max:100',
+                'notes' => 'nullable|string|max:500'],
+            'finish' => [...$work, ...$checks, ...$entries],
+            'return-station' => [...$work, 'reason' => $reason],
+            'store-product' => [...$serial, 'station_id' => $optionalId, 'bin' => $text, ...$entries,
+                'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200'],
+            'inspection' => ['step' => $requiredId, 'cycle' => $optionalId, 'action_id' => 'sometimes|string|max:40'],
+            'record' => [...$action, 'items' => 'required|array|list|min:1|max:100', 'items.*' => 'array:item_id,value,note',
+                'items.*.item_id' => [...$key, 'distinct:strict'], 'items.*.value' => ['present', InspectionDefinition::exactDecimalRule(...)],
+                'items.*.note' => 'nullable|string|max:2000'],
+            'evidence-upload' => [...$action, 'item_id' => $key, 'photo' => ProcessInspectionService::PHOTO_RULE],
+            'evidence-delete' => [...$inspection, 'action_id' => 'sometimes|string|max:40', 'item_id' => 'sometimes|string|max:40', 'reason' => $reason],
+            'mobile-token' => [...$action, 'item_id' => $key],
+            'sign' => [...$action, 'role' => 'required|in:self,mutual', 'quality_method' => 'sometimes|in:session,badge,password,pin',
+                'signer_id' => $optionalId, 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
+                'quality_challenge' => 'sometimes|string|max:4096',
+                'badge_code' => 'required_if:quality_method,badge|'.($this->routeIs('mes-inline.*') ? 'required_if:role,mutual|' : '').'string|max:100'],
+            'sign-prepare' => [...$action, 'role' => 'required|in:mutual', 'badge_code' => $text, 'signer_id' => $optionalId],
+            'ng-hold' => [...$inspection, 'reason' => 'sometimes|string|max:1500'],
+            'mobile-upload' => ['photo' => ProcessInspectionService::PHOTO_RULE],
+            'test-tasks' => [...$work, 'unit_id' => $requiredId, 'sn' => $text, 'serial' => 'nullable|string|max:100'],
+            'test-start' => [],
+            'test-interrupt' => $interrupt,
+            'test-match' => ['run_key' => 'required|string|max:120', 'confirmed' => 'accepted'],
+            'test-manual' => $manual,
+            'test-upload' => [...$station, ...$file],
+            'test-review' => ['reason' => $reason],
+            'inline-manual' => [...$inlineTest, ...$manual],
+            'inline-interrupt' => [...$inlineTest, ...$interrupt],
+            'inline-upload' => [...$inlineTest, ...$file],
+            'packaging' => $packing,
+            'cartons', 'pallets' => [...$packing, 'code' => ['nullable', 'string', 'max:30', 'regex:/\A[A-Za-z0-9][A-Za-z0-9_.\/-]*\z/'],
+                'pallet_id' => $optionalId],
+            'scan-unit' => [...$packing, 'serial' => $text, 'carton_id' => $optionalId, 'pallet_id' => $optionalId],
+            'carton-pallet' => [...$packing, 'pallet_id' => $requiredId],
+            'carton-close', 'pallet-close' => $packing,
+            'put-away' => [...$packing, 'bin' => $text, 'carton_id' => $optionalId, 'pallet_id' => $optionalId,
+                'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200', ...$entries],
+            'print-result' => ['status' => 'required|in:printed,failed', 'message' => 'nullable|string|max:500'],
+            'bad-parts' => [...$page, 'status' => 'sometimes|string|max:32', 'work_order_id' => $optionalId, 'unit_id' => $optionalId],
+            'bad-part-register', 'bad-part-inline' => ['unit_id' => $requiredId, 'component_id' => $optionalId, 'material_id' => $optionalId,
+                'material_revision' => 'nullable|string|max:80', 'step' => $optionalId, 'cycle' => $optionalId, 'release' => $optionalId,
+                'quantity' => 'sometimes|'.substr($decimal, 9), 'station_id' => $optionalId, 'defect_category' => 'nullable|string|max:64',
+                'defective_identifier' => 'nullable|string|max:128', 'defect_reason' => 'required_without:reason|string|max:1500', 'reason' => 'sometimes|'.$reason,
+                'defect_code' => 'sometimes|string|max:64', 'raise_hold' => 'sometimes|boolean', 'retest_step_no' => $optionalId],
+            'quarantine-scan' => ['bin_code' => 'required_without:bin|string|max:128', 'bin' => 'sometimes|string|max:128', 'code' => 'sometimes|string|max:128'],
+            'emergency-reissue' => ['notes' => 'nullable|string|max:1500', 'reason' => 'nullable|string|max:1500'],
+            'reinstall' => [...$reinstall, 'station_id' => $optionalId, 'replacement_code' => 'sometimes|string|max:128',
+                'repair_notes' => 'sometimes|string|max:1500', 'rework_id' => $optionalId,
+                'replacement_binding_ids' => 'sometimes|array|list|min:1|max:50', 'replacement_binding_ids.*' => $requiredId.'|distinct',
+                'replacements' => 'sometimes|array|list|min:1|max:50', 'replacements.*' => 'required|array:replacement_binding_id,replacement_identifier,quantity,substitute_approval_id',
+                ...collect($reinstall)->mapWithKeys(fn ($rule, $field) => ["replacements.*.$field" => $rule])->all()],
+            'bad-part-close' => ['retest_id' => $optionalId, 'reinspection_id' => $optionalId, 'structured_reinspection_hold_id' => $optionalId],
+            'preassembly', 'batches', 'catalog' => [...$page, 'batch' => $optionalId, 'target_order' => $optionalId, 'work_order' => $optionalId,
+                'status' => 'sometimes|string|max:32', 'revision_id' => $optionalId],
+            'batch-create' => [...$target, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
+                'location' => $requiredId, 'option' => 'required_without:target_order|nullable|string|size:64'],
+            'batch-receive' => ['serial' => $text],
+            'batch-inspect' => ['passed' => 'required|boolean', 'note' => $reason],
+            'allocation' => [...$target, 'batch' => $requiredId, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
+                'reason' => $reason, 'from' => 'required_without:target_order|nullable|'.$id],
+            'detach' => ['serial' => $text, 'code' => 'required|string|max:32', 'station' => $requiredId, 'reason' => 'required|string|max:1000'],
+            'shipments' => [...$page, 'status' => 'sometimes|in:planned,loading,confirmed,cancelled', 'sales_order' => 'sometimes|string|max:80'],
+            'dispatch-scan' => ['barcode' => $text, 'sales_order' => 'nullable|string|max:80'],
+            'shipment-create' => ['shipment_no' => ['nullable', 'string', 'max:64', 'regex:/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/D'],
+                'sales_order' => 'required|string|max:80', 'rows' => 'required|array|list|min:1|max:500', 'rows.*' => 'array:line,serial',
+                'rows.*.line' => $text, 'rows.*.serial' => $text.'|distinct:strict'],
+            'shipment-scan' => ['code' => $text, 'workstation_id' => $optionalId],
+            'shipment-unload' => ['workstation_id' => $optionalId],
+            'shipment-confirm' => ['short_reason' => 'nullable|string|max:1000'],
+            'trace-search' => ['q' => 'required|string|max:255', 'type' => 'sometimes|in:serial,unit,lot,wo,order,work_order,pallet,preassembly'],
+            'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|string|max:255'],
+            'iqc', 'plans' => [...$page, 'material_id' => $optionalId, 'status' => 'sometimes|string|max:32',
+                'lot_number' => 'sometimes|string|max:100', 'date_from' => 'sometimes|date_format:Y-m-d', 'date_to' => 'sometimes|date_format:Y-m-d'],
+            'iqc-result' => ['value_numeric' => 'nullable|numeric|required_without_all:value_boolean,value_text', 'value_boolean' => 'nullable|boolean',
+                'value_text' => 'nullable|string|max:1000', 'notes' => 'nullable|string|max:1000'],
+            'iqc-complete' => ['notes' => 'nullable|string|max:2000'],
+            'iqc-disposition' => ['disposition' => 'required|in:accept,accept_with_deviation,rework,scrap,return_to_supplier,quarantine,reject', 'notes' => 'nullable|string|max:2000'],
+            'iqc-sampling' => ['sampled_qty' => $requiredId, 'defective_qty' => 'required|integer|min:0|lte:sampled_qty',
+                'defect_category' => 'nullable|string|max:100', 'notes' => 'nullable|string|max:1200',
+                'photo' => 'nullable|file|mimes:jpeg,jpg,png,webp|max:8192'],
+            'plan-create', 'plan-update' => ['material_id' => 'nullable|prohibits:material_type_id|'.$id,
+                'material_type_id' => 'nullable|prohibits:material_id|'.$id, 'name' => 'required|string|max:150', 'description' => 'nullable|string|max:2000',
+                'criteria' => 'present|array|list|max:100', 'criteria.*' => 'array:name,type,required,unit,spec_min,spec_max',
+                'criteria.*.name' => 'required|string|max:150', 'criteria.*.type' => 'required|in:visual,measurement,functional,pass_fail',
+                'criteria.*.required' => 'sometimes|boolean', 'criteria.*.unit' => 'nullable|string|max:30',
+                'criteria.*.spec_min' => 'nullable|numeric', 'criteria.*.spec_max' => 'nullable|numeric|gte:criteria.*.spec_min'],
+            'resolution' => ['receipt_id' => $requiredId, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
+                'deviation' => 'required|boolean', 'reason' => $reason, 'batches' => 'sometimes|array|list|max:100',
+                'batches.*' => 'array:reference,accepted_qty', 'batches.*.reference' => 'required|string|max:100|distinct:strict',
+                'batches.*.accepted_qty' => 'required|numeric|decimal:0,3|min:0|max:999999999999.999'],
+            'approve-resolution' => ['receipt_id' => $requiredId, 'side' => 'required|in:engineering,purchasing'],
+            'allow-return' => ['receipt_id' => $requiredId],
+            'supplier-return' => ['receipt_id' => $requiredId, 'reference' => $text, 'quantity' => $decimal, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
+            'holds' => [...$page, 'unit_id' => $optionalId, 'batch_id' => $optionalId, 'active' => 'sometimes|boolean'],
+            'lot-stop' => ['lot_id' => $requiredId, 'reason' => 'required|string|max:1000'],
+            'hold-impact' => ['lot_id' => $requiredId],
+            'clear-hold-prepare', 'clear-hold' => [...$qualityUnit, 'serial' => 'required_without_all:unit_id,stop_id|string|max:100',
+                'stop_id' => 'sometimes|prohibits:hold_id,serial,unit_id|'.$id, 'hold_id' => 'required_without:stop_id|'.$id, 'reason' => $reason,
+                ...($this->command() === 'clear-hold' ? $credentials : [])],
+            'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason],
+            'claim' => [...$qualityUnit, 'scanned_unit' => $text],
+            'repair' => [...$qualityUnit, 'reason' => $reason],
+            'authorize-retest-prepare', 'authorize-retest' => [...$qualityUnit, 'step' => $requiredId, 'report_id' => $requiredId, 'reason' => $reason,
+                ...($this->command() === 'authorize-retest' ? $credentials : [])],
+            'scrap' => [...$serial, 'order_id' => $requiredId, 'approval_reference' => 'required|string|max:150',
+                'approved_by_name' => $text, 'approved_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'reason' => $reason],
+            'replacement' => [...$serial, 'order_id' => $requiredId],
+            'salvage' => ['binding_id' => $requiredId, 'reason' => 'required|string|max:1000', 'part' => 'sometimes|string|max:255'],
+            'salvage-release', 'salvage-reject', 'salvage-release-prepare', 'salvage-reject-prepare' => [
+                'location' => (str_starts_with($this->command(), 'salvage-release') ? 'required' : 'nullable').'|string|max:100',
+                'reason' => 'required|string|max:1000', ...(str_ends_with($this->command(), '-prepare') ? [] : $credentials)],
+            'fqc-queue' => $page,
+            'fqc-prepare', 'fqc' => [...$qualityUnit, ...$checks, ...($this->command() === 'fqc' ? $credentials : [])],
+            default => [],
+        };
+
+        return [...$rules, 'operation' => 'sometimes|uuid', 'focus' => 'sometimes|array:unit,step,cycle,release'];
+    }
+
+    public function after(): array
+    {
+        return [
+            function ($validator) {
+                $focus = $this->input('focus');
+                if (is_array($focus)) {
+                    foreach (['unit' => 'unit_id', 'step' => 'step', 'cycle' => 'cycle', 'release' => 'release'] as $part => $field) {
+                        if (isset($focus[$part], $this[$field]) && (string) $focus[$part] !== (string) $this[$field]) {
+                            $validator->errors()->add("focus.$part", 'Use one consistent focus for this command.');
+                        }
+                    }
+                }
+                if ($this->command() === 'bad-part-close' && count(array_filter($this->only(['retest_id', 'reinspection_id', 'structured_reinspection_hold_id']))) !== 1) {
+                    $validator->errors()->add('retest_id', 'Select exactly one passing quality record.');
+                }
+                if ($this->command() === 'iqc-result' && count(array_filter($this->only(['value_numeric', 'value_boolean', 'value_text']), fn ($value) => $value !== null)) !== 1) {
+                    $validator->errors()->add('value_numeric', 'Enter exactly one inspection result.');
+                }
+            },
+        ];
+    }
+
+    public function perPage(): int
+    {
+        return (int) $this->validated('per_page', 25);
+    }
+}

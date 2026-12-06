@@ -1,0 +1,184 @@
+<?php
+
+use App\Http\Controllers\Api\Mes\Execution\BadPartController;
+use App\Http\Controllers\Api\Mes\Execution\MobilePhotoApiController;
+use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
+use App\Http\Controllers\Api\Mes\Execution\PreassemblyApiController;
+use App\Http\Controllers\Api\Mes\Execution\QualityController;
+use App\Http\Controllers\Api\Mes\Execution\ShippingController;
+use App\Http\Controllers\Api\Mes\Execution\TerminalInlineController;
+use App\Http\Controllers\Api\Mes\Execution\TraceController;
+use App\Http\Middleware\EnsureAfterSalesScope;
+use App\Http\Middleware\EnsurePasswordChanged;
+use App\Http\Middleware\HandleInertiaRequests;
+use App\Http\Requests\Api\Mes\Execution\ExecutionCsrf;
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
+use App\Http\Requests\Api\Mes\Execution\ExecutionReceipt;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Session\Middleware\AuthenticateSession;
+use Illuminate\Support\Facades\Route;
+
+foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
+    // Parameter constraints are applied to the route groups below.
+    $executionIds[$key] = '[1-9][0-9]{0,15}';
+}
+$executionIds['task'] = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}';
+$executionWeb = [EnsurePasswordChanged::class, EnsureAfterSalesScope::class, HandleInertiaRequests::class, ValidateCsrfToken::class, AuthenticateSession::class];
+
+Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionWeb)
+    ->middleware([ExecutionJson::class.':personal', ExecutionCsrf::class, ExecutionReceipt::class])->name('mes-execution.')->group(function () {
+        Route::controller(OrderTravelerController::class)->group(function () {
+            Route::get('orders', 'index')->name('orders');
+            Route::get('orders/{workOrder}/traveler', 'traveler')->name('traveler');
+            Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
+            Route::post('orders/{workOrder}/units/launch', 'launch')->name('launch');
+            Route::post('orders/units/{serialUnit}/label-confirm', 'label')->name('label-confirm');
+            Route::post('orders/units/{serialUnit}/label-reprint', 'label')->name('label-reprint');
+            Route::post('orders/units/{serialUnit}/bind-final-sn', 'label')->name('bind-final-sn');
+            Route::post('orders/execution/start', 'execute')->name('start');
+            Route::post('orders/execution/bind', 'execute')->name('bind');
+            Route::post('orders/execution/remove', 'execute')->name('remove');
+            Route::post('orders/execution/route-task', 'execute')->name('route-task');
+            Route::post('orders/execution/finish', 'execute')->name('finish');
+            Route::post('orders/execution/store-product', 'execute')->name('store-product');
+            Route::post('orders/execution/return-station', 'execute')->name('return-station');
+            Route::get('orders/units/{serialUnit}/inspection', 'inspection')->name('inspection');
+            Route::post('orders/units/{serialUnit}/inspection/record', 'inspect')->name('record');
+            Route::post('orders/units/{serialUnit}/inspection/evidence', 'inspect')->name('evidence-upload');
+            Route::post('orders/units/{serialUnit}/inspection/mobile-token', 'inspect')->name('mobile-token');
+            Route::post('orders/units/{serialUnit}/inspection/sign', 'inspect')->name('sign');
+            Route::post('orders/units/{serialUnit}/inspection/ng-hold', 'inspect')->name('ng-hold');
+            Route::delete('orders/units/{serialUnit}/inspection/evidence/{evidence}', 'inspect')->name('evidence-delete');
+            Route::get('orders/units/{serialUnit}/inspection/evidence/{evidence}', 'evidence')->name('evidence');
+            Route::post('orders/testing/tasks', 'testing')->name('test-tasks');
+            Route::post('orders/testing/tasks/{task}/start', 'testing')->name('test-start');
+            Route::post('orders/testing/tasks/{task}/interrupt', 'testing')->name('test-interrupt');
+            Route::post('orders/testing/tasks/{task}/match', 'testing')->name('test-match');
+            Route::post('orders/testing/tasks/{task}/manual', 'testing')->name('test-manual');
+            Route::post('orders/testing/upload', 'testing')->name('test-upload');
+            Route::post('orders/testing/reports/{report}/review', 'review')->name('test-review');
+            Route::get('orders/testing/reports/{report}/original', 'original')->name('test-original');
+        });
+
+        Route::controller(PreassemblyApiController::class)->group(function () {
+            Route::get('preassembly', 'index')->name('preassembly');
+            Route::get('preassembly/batches', 'index')->name('batches');
+            Route::get('preassembly/batches/{batch}', 'show')->name('batch');
+            Route::get('preassembly/catalog', 'catalog')->name('catalog');
+            Route::post('preassembly/batches', 'create')->name('batch-create');
+            Route::post('preassembly/batches/{batch}/receive', 'updateBatch')->name('batch-receive');
+            Route::post('preassembly/batches/{batch}/inspect', 'updateBatch')->name('batch-inspect');
+            Route::post('preassembly/allocations', 'allocate')->name('allocation');
+            Route::post('preassembly/bindings/{binding}/detach', 'detach')->name('detach');
+            Route::get('preassembly/labels/{code}', 'label')->name('preassembly-label');
+        });
+
+        Route::controller(QualityController::class)->group(function () {
+            Route::get('quality/summary', 'summary')->name('summary');
+            Route::get('quality/iqc', 'iqc')->name('iqc');
+            Route::get('quality/iqc/plans', 'plans')->name('plans');
+            Route::post('quality/iqc/plans', 'plan')->name('plan-create');
+            Route::put('quality/iqc/plans/{plan}', 'plan')->name('plan-update');
+            Route::post('quality/iqc/plans/{plan}/publish', 'plan')->name('plan-publish');
+            Route::get('quality/iqc/{inspection}', 'inspection')->name('iqc-show');
+            Route::patch('quality/iqc/{inspection}/results/{result}', 'inspect')->name('iqc-result');
+            Route::post('quality/iqc/{inspection}/complete', 'inspect')->name('iqc-complete');
+            Route::post('quality/iqc/{inspection}/disposition', 'inspect')->name('iqc-disposition');
+            Route::post('quality/iqc/{inspection}/sampling', 'inspect')->name('iqc-sampling');
+            Route::get('quality/iqc/{inspection}/sampling/photo', 'samplingPhoto')->name('iqc-photo');
+            Route::post('quality/receiving/resolution', 'receiving')->name('resolution');
+            Route::post('quality/receiving/approve-resolution', 'receiving')->name('approve-resolution');
+            Route::post('quality/receiving/allow-return', 'receiving')->name('allow-return');
+            Route::post('quality/receiving/supplier-return', 'receiving')->name('supplier-return');
+            Route::get('quality/holds', 'holds')->name('holds');
+            Route::post('quality/holds/lot-stop', 'lotStop')->name('lot-stop');
+            Route::get('quality/holds/impact', 'holdImpact')->name('hold-impact');
+            Route::post('quality/holds/clear/signature', 'signature')->name('clear-hold-prepare');
+            Route::post('quality/holds/clear', 'signature')->name('clear-hold');
+            Route::post('quality/rework', 'rework')->name('rework');
+            Route::post('quality/rework/claim', 'rework')->name('claim');
+            Route::post('quality/rework/repair', 'rework')->name('repair');
+            Route::post('quality/rework/authorize-retest/signature', 'signature')->name('authorize-retest-prepare');
+            Route::post('quality/rework/authorize-retest', 'signature')->name('authorize-retest');
+            Route::post('quality/scrap', 'scrap')->name('scrap');
+            Route::post('quality/scrap/replacement', 'scrap')->name('replacement');
+            Route::post('quality/salvage', 'salvage')->name('salvage');
+            Route::post('quality/salvage/{binding}/release/signature', 'salvage')->name('salvage-release-prepare');
+            Route::post('quality/salvage/{binding}/reject/signature', 'salvage')->name('salvage-reject-prepare');
+            Route::post('quality/salvage/{binding}/release', 'salvage')->name('salvage-release');
+            Route::post('quality/salvage/{binding}/reject', 'salvage')->name('salvage-reject');
+            Route::get('quality/fqc-queue', 'fqcQueue')->name('fqc-queue');
+            Route::post('quality/fqc/signature', 'signature')->name('fqc-prepare');
+            Route::post('quality/fqc', 'signature')->name('fqc');
+        });
+
+        Route::controller(BadPartController::class)->group(function () {
+            Route::get('quality/bad-parts', 'index')->name('bad-parts');
+            Route::get('quality/bad-parts/{case}', 'show')->name('bad-part');
+            Route::post('quality/bad-parts', 'register')->name('bad-part-register');
+            Route::post('quality/bad-parts/{case}/quarantine-scan', 'update')->name('quarantine-scan');
+            Route::post('quality/bad-parts/{case}/emergency-reissue', 'update')->name('emergency-reissue');
+            Route::post('quality/bad-parts/{case}/reinstall', 'update')->name('reinstall');
+            Route::post('quality/bad-parts/{case}/close', 'update')->name('bad-part-close');
+        });
+
+        Route::controller(ShippingController::class)->group(function () {
+            Route::get('shipping/shipments', 'index')->name('shipments');
+            Route::get('shipping/dispatch-scan', 'dispatch')->name('dispatch-scan');
+            Route::post('shipping/shipments', 'create')->name('shipment-create');
+            Route::get('shipping/shipments/{shipment}', 'show')->name('shipment');
+            Route::post('shipping/shipments/{shipment}/scan', 'change')->name('shipment-scan');
+            Route::post('shipping/shipments/{shipment}/items/{item}/unload', 'change')->name('shipment-unload');
+            Route::post('shipping/shipments/{shipment}/confirm', 'change')->name('shipment-confirm');
+            Route::post('shipping/shipments/{shipment}/cancel', 'change')->name('shipment-cancel');
+        });
+
+        Route::controller(TraceController::class)->group(function () {
+            Route::get('trace/search', 'search')->name('trace-search');
+        });
+    });
+
+Route::prefix('api/mes/v1/after-sales')->where($executionIds)->withoutMiddleware($executionWeb)
+    ->middleware(ExecutionJson::class.':personal')->name('after-sales.')->group(function () {
+        Route::controller(TraceController::class)->group(function () {
+            Route::get('unit', 'unit')->name('mes.trace-unit');
+            Route::get('evidence/{test}', 'test')->name('mes.trace-test');
+            Route::get('inspection-evidence/{id}', 'photo')->name('inspection-evidence');
+            Route::get('packing-list', 'packingList')->name('mes.packing-list');
+        });
+    });
+
+Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddleware($executionWeb)
+    ->middleware([ExecutionJson::class.':terminal', ExecutionCsrf::class, 'station.badge', ExecutionReceipt::class])->name('mes-inline.')->group(function () {
+        Route::controller(TerminalInlineController::class)->group(function () {
+            Route::post('inspection/record', 'inspect')->name('record');
+            Route::post('inspection/evidence', 'inspect')->name('evidence-upload');
+            Route::post('inspection/mobile-token', 'inspect')->name('mobile-token');
+            Route::post('inspection/sign', 'inspect')->name('sign');
+            Route::post('inspection/sign/challenge', 'inspect')->name('sign-prepare');
+            Route::post('inspection/ng-hold', 'inspect')->name('ng-hold');
+            Route::delete('inspection/evidence/{evidence}', 'inspect')->name('evidence-delete');
+            Route::get('inspection/evidence/{evidence}', 'evidence')->name('evidence');
+            Route::post('test/manual', 'test')->name('inline-manual');
+            Route::post('test/upload', 'test')->name('inline-upload');
+            Route::post('test/interrupt', 'test')->name('inline-interrupt');
+            Route::get('packaging', 'packaging')->name('packaging');
+            Route::post('packaging/cartons', 'pack')->name('cartons');
+            Route::post('packaging/pallets', 'pack')->name('pallets');
+            Route::post('packaging/scan-unit', 'pack')->name('scan-unit');
+            Route::post('packaging/cartons/{carton}/pallet', 'pack')->name('carton-pallet');
+            Route::post('packaging/cartons/{carton}/close', 'pack')->name('carton-close');
+            Route::post('packaging/pallets/{pallet}/close', 'pack')->name('pallet-close');
+            Route::post('packaging/put-away', 'pack')->name('put-away');
+            Route::get('packaging/labels/{type}/{container}/{format}', 'printLabel')->name('packing-label');
+            Route::post('packaging/labels/{type}/{container}/result', 'printResult')->name('print-result');
+            Route::post('bad-part', 'badPart')->name('bad-part-inline');
+            Route::get('bins', 'bins')->name('bins');
+        });
+    });
+
+Route::prefix('api/mes/v1/mobile-upload')->withoutMiddleware(['web'])
+    ->middleware([ExecutionJson::class.':mobile', 'throttle:20,1'])->name('mes-mobile.')->controller(MobilePhotoApiController::class)->group(function () {
+        Route::get('info', 'info')->name('mobile-info');
+        Route::post('upload', 'upload')->name('mobile-upload');
+    });

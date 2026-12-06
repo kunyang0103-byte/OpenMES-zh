@@ -197,8 +197,6 @@ Route::middleware('auth')->group(function () {
     Route::get('/after-sales', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'index'])->name('after-sales.index');
     Route::get('/after-sales/evidence/{test}', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'evidence'])
         ->whereNumber('test')->name('after-sales.evidence');
-    Route::get('/api/mes/v1/after-sales/inspection-evidence/{id}', [\App\Http\Controllers\Web\AfterSalesTraceController::class, 'inspectionEvidence'])
-        ->whereNumber('id')->name('after-sales.inspection-evidence');
     Route::get('/after-sales/packing-list', [\App\Http\Controllers\Web\Packaging\PackingListController::class, 'afterSales'])
         ->name('after-sales.packing-list');
 
@@ -322,9 +320,9 @@ Route::middleware('auth')->group(function () {
     // Operator routes (Operator, Supervisor, Admin)
     Route::prefix('operator')->name('operator.')->middleware('role:Operator|Supervisor|Admin')->group(function () {
         require __DIR__.'/operator-handoff.php';
-        Route::post('/execution/sampling-rule', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'publish']);
-        Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'record'])->whereNumber('inspection');
-        Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class,'photo'])->whereNumber('inspection');
+        Route::post('/execution/sampling-rule', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'publish']);
+        Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'record'])->whereNumber('inspection');
+        Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'photo'])->whereNumber('inspection');
         Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
         Route::prefix('production-time')->name('production-time.')->controller(\App\Http\Controllers\Web\Operator\ProductionTimeController::class)->group(function () {
             Route::get('/', 'index')->name('report');

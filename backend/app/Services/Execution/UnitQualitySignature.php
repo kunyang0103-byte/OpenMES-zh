@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\StationTerminal;
 use App\Models\User;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Request;
@@ -115,6 +116,47 @@ class UnitQualitySignature
         }
 
         return $signer;
+    }
+
+    public function prepareTerminalInspection(StationTerminal $terminal, User $operator, User $signer, array $subject): array
+    {
+        $expires = now()->addSeconds(self::LIFETIME_SECONDS);
+
+        return [
+            'challenge' => Crypt::encryptString(Execution::json([
+                'context' => $this->terminalInspectionContext($terminal, $operator, $signer, $subject),
+                'expires' => $expires->timestamp,
+            ])),
+            'expires_at' => $expires->toIso8601String(),
+            'methods' => $signer->pin ? ['pin', 'password'] : ['password'],
+        ];
+    }
+
+    public function verifyTerminalInspection(StationTerminal $terminal, User $operator, User $signer, array $subject, array $credentials): void
+    {
+        $method = $credentials['quality_method'] ?? null;
+        if (! in_array($method, ['pin', 'password'], true) || empty($credentials['quality_credential'])) {
+            throw ValidationException::withMessages(['quality_method' => 'Enter the mutual checker’s PIN or password.']);
+        }
+        $context = $this->terminalInspectionContext($terminal, $operator, $signer, $subject);
+        try {
+            $challenge = json_decode(Crypt::decryptString($credentials['quality_challenge'] ?? ''), true, flags: JSON_THROW_ON_ERROR);
+        } catch (DecryptException|\JsonException) {
+            $challenge = null;
+        }
+        abort_unless(($challenge['context'] ?? null) === $context && ($challenge['expires'] ?? 0) > now()->timestamp, 409,
+            'The signing challenge has expired or the inspection or station session has changed.');
+        $this->verifyInspectionCredential($operator, $signer->id, $method, $credentials['quality_credential']);
+    }
+
+    private function terminalInspectionContext(StationTerminal $terminal, User $operator, User $signer, array $subject): array
+    {
+        abort_unless($terminal->session_id && (int) $terminal->active_user_id === $operator->id
+            && $terminal->tenant_id === $operator->tenant_id && $signer->tenant_id === $operator->tenant_id
+            && $signer->id !== $operator->id, 403);
+
+        return ['terminal' => $terminal->id, 'session' => hash('sha256', $terminal->session_id),
+            'operator' => $operator->id, 'signer' => $signer->id, 'tenant' => $operator->tenant_id, 'subject' => $subject];
     }
 
     private function verifyCredential(User $actor, string $method, string $credential): void

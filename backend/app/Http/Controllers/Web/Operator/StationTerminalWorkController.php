@@ -60,7 +60,7 @@ class StationTerminalWorkController
 
     public function inspectionPhoto(Request $request, int $evidence, ProcessInspectionService $inspection)
     {
-        return $inspection->streamEvidence($evidence, $request->user(), $this->station($request)->line_id);
+        return $inspection->streamEvidence($evidence, $request->user(), $this->station($request));
     }
 
     public function label(Request $request, int $unit, UnitLabelService $labels, LabelGenerator $generator)
