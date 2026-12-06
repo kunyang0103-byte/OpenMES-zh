@@ -1,0 +1,118 @@
+import React, { useId, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { MES_API } from '../../lib/api.js';
+import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
+import SecondaryAuthModal from './SecondaryAuthModal.jsx';
+
+const travelerPath = (row) => `/orders/${row.work_order_id}?unit_id=${row.unit_id}`;
+
+export default function FqcQueueTab({ onChange = () => {} }) {
+    const [selected, setSelected] = useState(null);
+    const [page, setPage] = useState(1);
+    const [revision, setRevision] = useState(0);
+    const [receipt, setReceipt] = useState(null);
+    const queue = useQualityQuery(`${QUALITY_API}/fqc-queue?page=${page}&per_page=12`, revision);
+    const rows = (queue.data ?? []).filter((row) => !queue.loading || row.unit_id !== receipt?.unitId);
+
+    function record(result) {
+        setReceipt({ ...result, sn: selected.sn, unitId: selected.unit_id, orderId: selected.work_order_id });
+        setSelected(null);
+        setRevision((value) => value + 1);
+        onChange();
+    }
+
+    return (
+        <div className="grid gap-4">
+            {receipt?.receipt?.verified && <Card title="FQC 放行签名回执" actions={<Badge tone="ok">签名已验证</Badge>}>
+                <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm mes-numeric">
+                    <dt>成品 SN</dt><dd>{receipt.sn}</dd>
+                    <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
+                    <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
+                    <dt>核验时间</dt><dd>{receipt.receipt.verified_at}</dd>
+                </dl>
+            </Card>}
+            <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
+                {queue.loading && <p role="status">正在读取待放行整机…</p>}
+                {queue.error && <InlineAlert tone="danger">{qualityError(queue.error)}</InlineAlert>}
+                {!queue.loading && !queue.error && !rows.length && <EmptyState title="暂无待放行整机" />}
+                {rows.length > 0 && <div className="mes-table">
+                    <div className="mes-table__scroll">
+                        <table aria-label="待 FQC 放行">
+                            <thead><tr>{['工单', '成品 SN', '产品 / 版本', '已通过工序', '操作'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
+                            <tbody>{rows.map((row) => <QueueRow key={row.card_id} row={row} onSelect={setSelected} />)}</tbody>
+                        </table>
+                    </div>
+                </div>}
+                <QualityPager meta={queue.meta} onPage={setPage} />
+            </Card>
+            <AnimatedDrawer open={Boolean(selected)} title="FQC 放行检查" onClose={() => setSelected(null)}>
+                {selected && <FqcChecklist key={selected.unit_id} row={selected} onVerified={record} />}
+            </AnimatedDrawer>
+        </div>
+    );
+}
+
+function QueueRow({ row, onSelect }) {
+    const traveler = useQualityQuery(`${MES_API}/orders/${row.work_order_id}/traveler?unit_id=${row.unit_id}`);
+    const detail = traveler.data;
+    const product = detail?.order?.productType ?? detail?.order?.product_type;
+    const steps = detail?.steps ?? [];
+    return (
+        <tr className="mes-numeric">
+            <td><Link className="underline text-mes-teal-hover" to={travelerPath(row)}>{detail?.order?.order_no ?? `#${row.work_order_id}`}</Link></td>
+            <td>{row.sn}</td>
+            <td>{detail ? `${product?.name ?? product?.code ?? '—'} / ${detail.route?.revision ?? '—'}` : '—'}</td>
+            <td>{detail ? `${steps.filter((step) => step.state === 'completed').length} / ${steps.length}` : '—'}</td>
+            <td>
+                <Button variant="secondary" disabled={!detail} onClick={() => onSelect({ ...row, detail })}>签署 FQC 放行</Button>
+                {traveler.error && <p className="mes-muted text-sm">无法读取该台的检验要求</p>}
+            </td>
+        </tr>
+    );
+}
+
+function FqcChecklist({ row, onVerified }) {
+    const [checked, setChecked] = useState([]);
+    const [signing, setSigning] = useState(null);
+    const selectId = useId();
+    const checks = row.detail.route?.fqc ?? [];
+    const packingSteps = new Set(row.detail.route?.steps?.filter((step) => step.traveler?.pack_to_stock).map((step) => step.number));
+    const finalStep = row.detail.steps?.filter((step) => !packingSteps.has(step.number)).at(-1);
+    const stations = finalStep?.station_choices ?? [];
+    const [station, setStation] = useState(String(finalStep?.station_id ?? (stations.length === 1 ? stations[0] : '')));
+
+    return (
+        <div className="grid gap-4">
+            <p className="mes-numeric">工单 {row.detail.order?.order_no ?? row.work_order_id} · SN {row.sn}</p>
+            <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>查看整机流转卡</Link>
+            <fieldset className="grid gap-2">
+                <legend className="mb-2 font-semibold">逐项确认成品检验要求</legend>
+                {!checks.length && <p className="text-sm mes-muted">此版本没有额外的终检勾选项。</p>}
+                {checks.map((item) => (
+                    <label key={item} className="flex min-h-11 items-center gap-3 rounded-lg border border-mes-border p-2">
+                        <input type="checkbox" checked={checked.includes(item)} onChange={(event) => {
+                            setChecked(event.target.checked ? [...checked, item] : checked.filter((value) => value !== item));
+                        }} />
+                        {item}
+                    </label>
+                ))}
+            </fieldset>
+            {stations.length > 1 && <Select id={selectId} label="实际检验工位" value={station} onChange={(event) => setStation(event.target.value)}
+                options={[{ value: '', label: '选择工位' }, ...stations.map((id) => ({ value: id, label: `工位 #${id}` }))]} />}
+            <Button disabled={checked.length !== checks.length || (stations.length > 1 && !station)}
+                onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station && { station_id: Number(station) }) })}>
+                确认清单并进入签署
+            </Button>
+            <SecondaryAuthModal open={Boolean(signing)} title="签署 FQC 放行" endpoint={`${QUALITY_API}/fqc`} payload={signing}
+                summary={<div><p className="mes-numeric">成品 SN <strong>{row.sn}</strong></p><p>已确认 {checked.length} 项终检要求</p></div>}
+                onClose={() => setSigning(null)} onVerified={onVerified} />
+        </div>
+    );
+}

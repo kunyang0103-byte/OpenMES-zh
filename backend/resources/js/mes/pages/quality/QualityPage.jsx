@@ -1,0 +1,191 @@
+import React, { lazy, Suspense, useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { AnimatePresence, motion } from 'motion/react';
+import { AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+
+const tabs = [
+    { value: 'bad-parts', label: '坏件闭环', kpi: 'active_bad_parts', countLabel: '进行中坏件闭环', Component: lazy(() => import('./BadPartClosedLoopTab.jsx')) },
+    { value: 'fqc', label: 'FQC 终检放行', kpi: 'pending_fqc', countLabel: '待 FQC 放行', Component: lazy(() => import('./FqcQueueTab.jsx')) },
+    { value: 'holds', label: '冻结与返工', kpi: 'open_holds', countLabel: '冻结中', Component: lazy(() => import('./HoldsReworkTab.jsx')) },
+    { value: 'iqc', label: 'IQC 来料检验', kpi: 'pending_iqc', countLabel: '待 IQC 检验', Component: lazy(() => import('./IqcTab.jsx')) },
+    { value: 'routes', label: '工艺路线签核', kpi: 'route_approvals', countLabel: '待工艺路线签核', Component: RouteReviewTab },
+];
+
+export const QUALITY_API = `${MES_API}/quality`;
+const ROUTES_API = `${MES_API}/engineering/routes`;
+
+export function useQualityQuery(path, revision = 0) {
+    const [result, setResult] = useState(null);
+    useEffect(() => {
+        if (!path) return;
+        const controller = new AbortController();
+        api(path, { signal: controller.signal }).then((response) => {
+            if (!controller.signal.aborted) setResult({ path, revision, ...response });
+        }).catch((error) => {
+            if (!controller.signal.aborted) setResult({ path, revision, error });
+        });
+        return () => controller.abort();
+    }, [path, revision]);
+
+    if (!path) return {};
+    if (result?.path === path && result.revision === revision) return result;
+    return { loading: true, ...(result?.path === path && { data: result.data, meta: result.meta }) };
+}
+
+export function qualityError(error) {
+    return Object.values(error.details?.errors ?? {}).flat().join(' ') || error.message;
+}
+
+export function QualityPager({ meta, onPage }) {
+    if (!meta || meta.last_page < 2) return null;
+    return (
+        <nav className="mes-button-row mt-3 mes-numeric" aria-label="列表分页">
+            <Button variant="secondary" disabled={meta.page <= 1} onClick={() => onPage(meta.page - 1)}>上一页</Button>
+            <span className="mes-muted">{meta.page} / {meta.last_page} 页 · 共 {meta.total} 条</span>
+            <Button variant="secondary" disabled={meta.page >= meta.last_page} onClick={() => onPage(meta.page + 1)}>下一页</Button>
+        </nav>
+    );
+}
+
+export default function QualityPage() {
+    const { can, hasAny } = useAuth();
+    const [params, setParams] = useSearchParams();
+    const [revision, setRevision] = useState(0);
+    const refresh = () => setRevision((value) => value + 1);
+    const canSummary = hasAny(['execution.quality', 'execution.fqc']);
+    const summary = useQualityQuery(canSummary ? `${QUALITY_API}/summary` : null, revision);
+    const available = tabs.filter(({ value }) => ({
+        'bad-parts': hasAny(['execution.quality', 'execution.operate', 'receiving.receive']),
+        fqc: can('execution.fqc'),
+        holds: can('execution.quality'),
+        iqc: hasAny(['execution.quality', 'inspections.perform', 'inspections.disposition']),
+        routes: can('execution.quality'),
+    })[value]);
+    const selected = available.find(({ value }) => value === params.get('tab')) ?? available[0];
+
+    useEffect(() => {
+        if (!canSummary) return;
+        const timer = setInterval(() => setRevision((value) => value + 1), 30_000);
+        return () => clearInterval(timer);
+    }, [canSummary]);
+
+    function select(value) {
+        setParams((current) => {
+            const next = new URLSearchParams(current);
+            next.set('tab', value);
+            return next;
+        });
+    }
+
+    return (
+        <PageTransition className="mes-stack">
+            <header className="mes-page-heading mes-page-heading--row">
+                <h1>质量工作台</h1>
+                {canSummary && <Button variant="secondary" disabled={summary.loading} onClick={refresh}>刷新总览</Button>}
+            </header>
+            {canSummary && <div className="flex flex-wrap gap-2" aria-label="质量总览" aria-busy={summary.loading}>
+                {tabs.map(({ value, kpi, countLabel }) => (
+                    <Badge key={value} tone={value === 'holds' && summary.data?.[kpi] ? 'warning' : 'info'} className="mes-numeric">
+                        {countLabel} <strong className="ml-1">{summary.data?.[kpi] ?? '—'}</strong>
+                    </Badge>
+                ))}
+            </div>}
+            {summary.error && <InlineAlert tone="danger" title="质量总览读取失败">{qualityError(summary.error)}</InlineAlert>}
+            {selected ? <>
+                <AnimatedTabs tabs={available} value={selected.value} onChange={select} label="质量工作台" id="quality" />
+                <AnimatePresence initial={false} mode="wait">
+                    <motion.section key={selected.value} role="tabpanel" id={`quality-panel-${selected.value}`}
+                        aria-labelledby={`quality-tab-${selected.value}`} initial={{ opacity: 0, y: 5 }}
+                        animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
+                        <Suspense fallback={<p role="status" className="mes-loading">正在加载…</p>}>
+                            <selected.Component onChange={refresh} can={can} />
+                        </Suspense>
+                    </motion.section>
+                </AnimatePresence>
+            </> : <EmptyState title="当前账号没有可用的质量工作项" />}
+        </PageTransition>
+    );
+}
+
+function RouteReviewTab({ onChange }) {
+    const [page, setPage] = useState(1);
+    const [revision, setRevision] = useState(0);
+    const routes = useQualityQuery(`${ROUTES_API}?page=${page}&per_page=20`, revision);
+    const pending = routes.data?.filter((row) => row.quality_review_status === 'pending') ?? [];
+
+    return (
+        <Card title="待签核工艺路线" className="grid gap-3" actions={
+            <Button variant="secondary" disabled={routes.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>
+        }>
+            {routes.loading && <p role="status">正在读取工艺路线…</p>}
+            {routes.error && <InlineAlert tone="danger">{qualityError(routes.error)}</InlineAlert>}
+            {!routes.loading && !routes.error && !pending.length && <EmptyState title="本页暂无待签核草稿" />}
+            {pending.map((row) => <RouteReview key={row.id} row={row} revision={revision} onApproved={() => {
+                setRevision((value) => value + 1);
+                onChange();
+            }} />)}
+            <QualityPager meta={routes.meta} onPage={setPage} />
+        </Card>
+    );
+}
+
+function RouteReview({ row, revision, onApproved }) {
+    const path = `${ROUTES_API}/${row.id}`;
+    const route = useQualityQuery(path, revision);
+    const [confirm, setConfirm] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const info = route.data?.inspection;
+    const frozen = info?.frozen;
+    const author = route.data?.draft?.edited_by_name ?? route.data?.draft?.edited_by;
+
+    async function approve() {
+        if (busy || !info?.may_approve) return;
+        setBusy(true);
+        setError('');
+        try {
+            await api(`${path}/approve`, { method: 'POST', body: { token: route.data.draft_token, fingerprint: info.fingerprint } });
+            setConfirm(false);
+            onApproved();
+        } catch (failure) {
+            setError(qualityError(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return (
+        <article className="grid gap-2 rounded-lg border border-mes-border p-4">
+            <h3 className="font-semibold">{row.product.code} · {row.product.name} / {row.revision_code}</h3>
+            {route.loading && <p role="status">正在读取受控内容…</p>}
+            {route.error && <InlineAlert tone="danger">{qualityError(route.error)}</InlineAlert>}
+            <p className="text-sm mes-muted">编制人 {author ?? '接口未提供'}</p>
+            {info?.fingerprint && <p className="text-sm">SHA-256 <code className="break-all">{info.fingerprint}</code></p>}
+            {frozen && <div className="text-sm mes-muted">
+                <p>受控内容 · {frozen.steps.length} 道工序 · {frozen.bom.length} 项物料 · {frozen.fqc?.length ?? 0} 项终检</p>
+                {frozen.steps.filter((step) => step.test_report || step.quality_disposition).map((step) => (
+                    <p key={step.number}>工序 {step.number} · {step.name} {step.test_report && '· 测试报告'} {step.quality_disposition && '· 质量处置'}</p>
+                ))}
+            </div>}
+            {info?.valid && !info.may_approve && <p className="text-sm mes-muted">需由具备权限的独立质检员签核。</p>}
+            <div className="mes-button-row">
+                <Link className="mes-button mes-button--secondary" to={`/engineering/routes/${row.id}`}>打开画布查看</Link>
+                <Button disabled={!info?.may_approve || !route.data?.draft_token || route.loading} onClick={() => { setError(''); setConfirm(true); }}>独立签核通过</Button>
+            </div>
+            <ConfirmDialog open={confirm} title="确认工艺路线签核" onCancel={() => setConfirm(false)} onConfirm={approve}
+                confirmLabel="独立签核通过" busy={busy}>
+                <p>{row.product.code} / {row.revision_code}</p>
+                <code className="break-all text-sm">{info?.fingerprint}</code>
+                {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+            </ConfirmDialog>
+        </article>
+    );
+}
