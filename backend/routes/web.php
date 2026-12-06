@@ -331,6 +331,12 @@ Route::middleware('auth')->group(function () {
         });
         Route::get('/execution/dispatch-scan', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'dispatchScan'])->name('execution.dispatch-scan');
         Route::get('/execution/evidence/{test}', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'evidence'])->whereNumber('test');
+        Route::prefix('execution/process-inspection')->name('execution.process-inspection.')
+            ->controller(\App\Http\Controllers\Web\Operator\InspectionActionController::class)->group(function () {
+                Route::get('/photos/{evidence}', 'photo')->whereNumber('evidence')->name('photo');
+                Route::get('/{unit}/{step}', 'show')->whereNumber(['unit', 'step'])->name('show');
+                Route::post('/{unit}', 'store')->whereNumber('unit')->name('store');
+            });
         Route::post('/execution/{action}/signature', [\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class, 'prepare'])
             ->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1')->name('execution.signature');
         Route::post('/execution/work-orders/{workOrder}/preparation', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'prepareOrder'])->whereNumber('workOrder')->name('execution.order-preparation');

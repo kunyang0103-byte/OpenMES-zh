@@ -8450,5 +8450,20 @@
   "Could not save the badge.": "工牌保存失败。",
   "No badge receipt was received. The badge may have changed. Check the operator’s badge before trying again.": "未收到工牌保存回执，工牌可能已变更。请先核对该员工的工牌，再决定是否重试。",
   "Copy this code to make a badge. This code is shown once.": "请复制此工牌码用于制卡。此码仅显示一次。",
-  "Hide code": "隐藏工牌码"
+  "Hide code": "隐藏工牌码",
+    "Screw :number torque": "螺钉 :number 扭矩",
+    "Forward orientation": "正向",
+    "Reverse orientation": "反向",
+    "Water refill unit installation process inspection": "补水单元安装过程检验表",
+    "Sensor fully seated": "感应器安装到位",
+    "Sensor installation orientation": "感应器安装方向",
+    "Visual inspection of exterior and pipe connections": "外观与管接口目视检查",
+    "Assembly operator": "装配操作员",
+    "Peer checker / quality inspector": "班组互检/质检",
+    "Upload inspection photo": "上传检验照片",
+    "Choose an inspection photo": "选择检验照片",
+    "Uploading inspection photo…": "正在上传检验照片…",
+    "Inspection photo uploaded.": "检验照片已上传。",
+    "Inspection photo upload failed.": "检验照片上传失败。",
+    "Scan a new inspection photo QR code at the station.": "请在工位扫描新的检验照片上传二维码。"
 }

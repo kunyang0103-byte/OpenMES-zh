@@ -8066,5 +8066,20 @@
     "You cannot grant a permission you do not have.": "Nie możesz nadać uprawnienia, którego nie masz.",
     "This account has rights you do not have. Only an administrator can change it.": "To konto ma uprawnienia, których nie masz. Może je zmienić tylko administrator.",
     "You cannot change the type of your own account.": "Nie możesz zmienić typu własnego konta.",
-    "You cannot choose a workstation on a line you are not assigned to.": "Nie możesz wybrać stanowiska na linii, do której nie masz przypisania."
+    "You cannot choose a workstation on a line you are not assigned to.": "Nie możesz wybrać stanowiska na linii, do której nie masz przypisania.",
+    "Screw :number torque": "Dokręcenie śruby :number",
+    "Forward orientation": "Kierunek prawidłowy",
+    "Reverse orientation": "Kierunek odwrotny",
+    "Water refill unit installation process inspection": "Kontrola montażu modułu uzupełniania wody",
+    "Sensor fully seated": "Czujnik osadzony do końca",
+    "Sensor installation orientation": "Kierunek montażu czujnika",
+    "Visual inspection of exterior and pipe connections": "Kontrola wzrokowa obudowy i przyłączy rur",
+    "Assembly operator": "Operator montażu",
+    "Peer checker / quality inspector": "Kontroler zespołu / kontroler jakości",
+    "Upload inspection photo": "Prześlij zdjęcie z kontroli",
+    "Choose an inspection photo": "Wybierz zdjęcie z kontroli",
+    "Uploading inspection photo…": "Przesyłanie zdjęcia z kontroli…",
+    "Inspection photo uploaded.": "Przesłano zdjęcie z kontroli.",
+    "Inspection photo upload failed.": "Nie udało się przesłać zdjęcia z kontroli.",
+    "Scan a new inspection photo QR code at the station.": "Zeskanuj przy stanowisku nowy kod QR do przesyłania zdjęć z kontroli."
 }

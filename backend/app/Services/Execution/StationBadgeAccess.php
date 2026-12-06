@@ -177,7 +177,7 @@ class StationBadgeAccess
                 }
 
                 $current = $this->currentUser($terminal);
-                $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+                $actor = $badge ? $this->badgeUser($badge, $terminal->tenant_id) : null;
                 $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
                 if ($accessEnd <= now()->timestamp) {
                     $actor = null;
@@ -259,18 +259,20 @@ class StationBadgeAccess
         throw new ThrottleRequestsException('Too Many Attempts.', null, ['Retry-After' => (string) RateLimiter::availableIn($key)]);
     }
 
-    public function currentUser(StationTerminal $terminal): ?User
+    public function currentUser(StationTerminal $terminal, bool $persist = true): ?User
     {
         if ($terminal->active_user_id === null) {
             return null;
         }
         $badge = StationBadge::where('user_id', $terminal->active_user_id)
             ->where('tenant_id', $terminal->tenant_id)->whereNotNull('fingerprint')->first();
-        $actor = $badge ? $this->badgeUser($badge, $terminal) : null;
+        $actor = $badge ? $this->badgeUser($badge, $terminal->tenant_id) : null;
         $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
         if ($accessEnd === 0) {
             $reason = $terminal->expires_at <= now()->timestamp ? 'badge_expired' : 'badge_invalidated';
-            $this->close($terminal, $reason, $terminal->expires_at);
+            if ($persist) {
+                $this->close($terminal, $reason, $terminal->expires_at);
+            }
 
             return null;
         }
@@ -279,11 +281,13 @@ class StationBadgeAccess
         $terminal->last_activity_at ??= max($terminal->opened_at, $terminal->expires_at - self::IDLE_MINUTES * 60);
         $deadline = $this->deadline($actor, $terminal, $accessEnd);
         if ($deadline <= now()->timestamp) {
-            $this->close($terminal, 'badge_expired', $deadline);
+            if ($persist) {
+                $this->close($terminal, 'badge_expired', $deadline);
+            }
 
             return null;
         }
-        if ($deadline !== $terminal->expires_at || $terminal->isDirty('last_activity_at')) {
+        if ($persist && ($deadline !== $terminal->expires_at || $terminal->isDirty('last_activity_at'))) {
             $terminal->update(['expires_at' => $deadline]);
         }
 
@@ -334,9 +338,15 @@ class StationBadgeAccess
             }, 3));
     }
 
-    private function badgeUser(StationBadge $badge, StationTerminal $terminal): ?User
+    public function signingUser(?int $tenantId, string $code): ?User
     {
-        $actor = User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id);
+        $badge = StationBadge::where('tenant_id', $tenantId)->where('fingerprint', $this->fingerprint($tenantId, $code))->first();
+        return $badge ? $this->badgeUser($badge, $tenantId) : null;
+    }
+
+    private function badgeUser(StationBadge $badge, ?int $tenantId): ?User
+    {
+        $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
         return $actor && $this->eligible($actor) ? $actor : null;
     }

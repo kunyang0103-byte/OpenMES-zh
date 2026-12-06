@@ -70,17 +70,8 @@ class UnitQualitySignature
         }
         Execution::require($allowNew, '业务状态已变动，请重新核对。');
 
-        // Count against the actor across sessions and actions. Atomic increment also limits concurrent requests.
-        $key = 'quality-signature:'.$actor->id;
-        if (RateLimiter::hit($key, self::LIMIT_SECONDS) > self::ATTEMPTS) {
-            throw ValidationException::withMessages(['quality_credential' => '核验尝试次数过多，请稍后重试。'])->status(429);
-        }
         $method = $input['quality_method'];
-        $stored = $method === 'pin' ? $actor->pin : $actor->getAuthPassword();
-        if (! $stored || ! password_verify($input['quality_credential'], $stored)) {
-            throw ValidationException::withMessages(['quality_credential' => '个人凭据核验未通过。']);
-        }
-        RateLimiter::clear($key);
+        $this->verifyCredential($actor, $method, $input['quality_credential']);
 
         DB::table('execution_signatures')->insert([
             'id' => $id,
@@ -92,6 +83,56 @@ class UnitQualitySignature
         ]);
 
         return $id;
+    }
+
+    public function verifyBadge(User $actor, string $code): User
+    {
+        $key = 'inspection-badge:'.$actor->id;
+        $this->limitAttempts($key);
+        $signer = app(StationBadgeAccess::class)->signingUser($actor->tenant_id, $code);
+        if (! $signer) {
+            throw ValidationException::withMessages(['badge_code' => 'Badge verification failed.']);
+        }
+        RateLimiter::clear($key);
+
+        return $signer;
+    }
+
+    public function verifyInspectionCredential(User $actor, int $signerId, string $method, string $credential): User
+    {
+        $delegated = $signerId !== $actor->id;
+        $key = 'inspection-credential:'.$actor->id;
+        if ($delegated) {
+            $this->limitAttempts($key);
+        }
+        $signer = User::where('tenant_id', $actor->tenant_id)->find($signerId);
+        if (! $signer || ! $signer->isUserAccount() || $signer->force_password_change) {
+            throw ValidationException::withMessages(['quality_credential' => 'Signature credential verification failed.']);
+        }
+        $this->verifyCredential($signer, $method, $credential);
+        if ($delegated) {
+            RateLimiter::clear($key);
+        }
+
+        return $signer;
+    }
+
+    private function verifyCredential(User $actor, string $method, string $credential): void
+    {
+        $key = 'quality-signature:'.$actor->id;
+        $this->limitAttempts($key);
+        $stored = $method === 'pin' ? $actor->pin : $actor->getAuthPassword();
+        if (! $stored || ! password_verify($credential, $stored)) {
+            throw ValidationException::withMessages(['quality_credential' => '个人凭据核验未通过。']);
+        }
+        RateLimiter::clear($key);
+    }
+
+    private function limitAttempts(string $key): void
+    {
+        if (RateLimiter::hit($key, self::LIMIT_SECONDS) > self::ATTEMPTS) {
+            throw ValidationException::withMessages(['quality_credential' => '核验尝试次数过多，请稍后重试。'])->status(429);
+        }
     }
 
     private function context(Request $request, User $actor, array $subject, array $payload): array

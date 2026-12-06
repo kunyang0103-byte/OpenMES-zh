@@ -93,9 +93,9 @@ class RouteGraph
         foreach ($steps as $step) {
             $id = $step['id'];
             $name = '工序「'.$step['name'].'」';
-            $labelHere = $id === $label['id'];
+            $labelHere = $id === ($label['id'] ?? null);
             $parentsDominated = $step['depends_on'] !== [] && ! array_diff($step['depends_on'], array_keys($dominated));
-            $labelConfirmed = $parentsDominated;
+            $labelConfirmed = $label === null || $parentsDominated;
             foreach ($step['actions'] as $action) {
                 $kind = $action['kind'];
                 if ($kind === UnitLabelService::KIND) {
@@ -106,6 +106,9 @@ class RouteGraph
                         && ! isset($conditions[$id]), $name.'的工单准备须作为必作前置连入首次贴码回扫。');
                 } else {
                     Execution::require($labelConfirmed, $name.'的每条进入路径都须先完成首次贴码回扫。');
+                }
+                if ($kind === UnitProductionService::BIND_FINAL_SN) {
+                    Execution::require(! isset($conditions[$id]), 'The final serial binding operation must apply to every product option.');
                 }
                 foreach ($action['depends_on'] as $dependency) {
                     $owner = $actionSteps[$dependency];

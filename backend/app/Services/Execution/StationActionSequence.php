@@ -43,9 +43,12 @@ class StationActionSequence
         $record ??= json_decode($pass->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR);
         $signatures = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'signer'])->pluck('task_key')->all();
-        return $this->rows($step, $record, $signatures, function (string $kind) use ($unit, $card, $step, $record, $pass, $materials) {
+        return $this->rows($step, $record, $signatures, function (string $kind, array $action) use ($unit, $card, $step, $record, $pass, $materials) {
             return match ($kind) {
                 'unit_label_confirm' => (bool) app(UnitLabelService::class)->record($card)?->confirmed_at,
+                UnitProductionService::BIND_FINAL_SN => $unit->serial_no !== null,
+                InspectionDefinition::KIND => app(ProcessInspectionService::class)
+                    ->evaluateGate($card, $step['number'], Execution::stepCycle($card, $step['number']), [$action])['ready'],
                 'timed_operation' => (bool) self::timedActionAt($record, $pass?->started_at),
                 'device_test' => TestReportService::requirementsMet($card, $step),
                 'material_bind' => self::materialComplete($step, $record, $materials ??
@@ -76,7 +79,7 @@ class StationActionSequence
         foreach (self::actions($step) as $action) {
             $id = $action['id'];
             $kind = $action['kind'];
-            $recorded = in_array($kind, self::MANUAL, true) ? isset($record['action_records'][$id]) : $evidence($kind);
+            $recorded = in_array($kind, self::MANUAL, true) ? isset($record['action_records'][$id]) : $evidence($kind, $action);
             $pendingSigns = array_values(array_filter($signers, fn ($key) =>
                 in_array($key, [$id.'_1', $id.'_2'], true) && ! in_array($key, $signatures, true)));
             $state = $blocked ? 'waiting' : ($recorded && $pendingSigns === [] ? 'done' : 'ready');
@@ -90,7 +93,7 @@ class StationActionSequence
         return $rows;
     }
 
-    public function blocker(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null): ?string
+    public function blocker(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null, ?string $actionId = null): ?string
     {
         // Publish only permits dependencies pointing to earlier rows. The current-step
         // gate checks earlier steps, and this prefix checks every earlier action here.
@@ -99,7 +102,7 @@ class StationActionSequence
             return null;
         }
         foreach ($rows as $row) {
-            if ($row['kind'] === $kind) {
+            if ($row['kind'] === $kind && ($actionId === null || $row['id'] === $actionId)) {
                 break;
             }
             if ($row['state'] !== 'done') {
@@ -130,6 +133,13 @@ class StationActionSequence
         if ($kinds->contains('timed_operation')) {
             $dates->push(self::timedActionAt($record, self::pass($card, $step)->value('started_at')));
         }
+        if ($kinds->contains(UnitProductionService::BIND_FINAL_SN)) {
+            $dates->push($record['bound_final_sn_at'] ?? null);
+        }
+        $inspections = $prerequisites->where('kind', InspectionDefinition::KIND)->pluck('id')->all();
+        if ($inspections !== []) {
+            $dates->push(app(ProcessInspectionService::class)->latestRecordedAt($card, $step['number'], $inspections));
+        }
         if ($kinds->contains('material_bind')) {
             $components = $unit->components()->installed();
             if (Execution::hasGraph($plan)) {
@@ -150,9 +160,9 @@ class StationActionSequence
             '测试实际时间早于前序动作的完成时间。');
     }
 
-    public function assertReady(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null): void
+    public function assertReady(SerialUnit $unit, object $card, array $step, string $kind, ?array $record = null, ?string $actionId = null): void
     {
-        $blocker = $this->blocker($unit, $card, $step, $kind, $record);
+        $blocker = $this->blocker($unit, $card, $step, $kind, $record, $actionId);
         Execution::require($blocker === null, $blocker ?? '');
     }
 

@@ -20,6 +20,12 @@ class StandardActions
         'device_test' => ['label' => '接收设备测试结果', 'trace' => true, 'parameters' => []],
         'record_field' => ['label' => '录入逐台作业数据', 'trace' => true, 'parameters' => ['label' => '记录项']],
         'check_item' => ['label' => '工序检查项', 'trace' => true, 'parameters' => ['label' => '检查内容']],
+        InspectionDefinition::KIND => ['label' => 'Process inspection sheet', 'trace' => true, 'parameters' => [
+            'title' => 'Title', 'items' => 'Items', 'sign_policy' => 'Signature policy',
+            'self_role' => 'Self-check role', 'mutual_role' => 'Mutual-check role',
+            'mutual_craft' => 'Mutual-check craft', 'mutual_reauth' => 'Require mutual-check reauthentication',
+        ]],
+        UnitProductionService::BIND_FINAL_SN => ['label' => 'Bind final serial number', 'trace' => true, 'parameters' => ['rescan' => 'Require physical rescan']],
         'pack_to_stock' => ['label' => '包装入库', 'trace' => true, 'parameters' => []],
         'finish_step' => ['label' => '扫码完工', 'trace' => true, 'parameters' => []],
     ];
@@ -49,6 +55,9 @@ class StandardActions
             ...self::parameterRules('parameters'),
         ])->validate();
         $parameters = $this->parameters($data['kind'], $data['parameters'] ?? []);
+        if (isset($parameters['mutual_craft'])) {
+            StationCrafts::definition($actor, $parameters['mutual_craft']);
+        }
 
         return DB::transaction(function () use ($actor, $data, $parameters, $segmentId) {
             // A tenant-scoped code belongs to one reusable process segment.
@@ -88,9 +97,11 @@ class StandardActions
     public static function parameterRules(string $prefix): array
     {
         return [
-            $prefix => 'nullable|array:text,label',
+            $prefix => 'nullable|array:text,label,title,items,sign_policy,self_role,mutual_role,mutual_craft,mutual_reauth,rescan',
             $prefix.'.text' => 'nullable|string|max:1500',
             $prefix.'.label' => 'nullable|string|max:100',
+            $prefix.'.rescan' => 'sometimes|boolean',
+            ...InspectionDefinition::rules($prefix),
         ];
     }
 
@@ -98,6 +109,12 @@ class StandardActions
     {
         $keys = self::EXECUTORS[$kind]['parameters'];
         $params = array_intersect_key(array_filter($data, fn ($v) => filled($v)), $keys);
+        if ($kind === InspectionDefinition::KIND) {
+            return InspectionDefinition::freeze($params);
+        }
+        if ($kind === UnitProductionService::BIND_FINAL_SN) {
+            return ['rescan' => (bool) ($params['rescan'] ?? false)];
+        }
         foreach ($keys as $key => $label) {
             Execution::require(! $required || isset($params[$key]), self::EXECUTORS[$kind]['label'].'缺少'.$label.'。');
         }

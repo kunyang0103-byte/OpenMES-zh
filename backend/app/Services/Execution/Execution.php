@@ -274,6 +274,22 @@ class Execution
         $key = ['tenant_key' => $unit->tenant_id ?? 0, 'identifier' => $code];
         DB::table('execution_identifiers')->insertOrIgnore([...$key, 'serial_unit_id' => $unit->id]);
         self::require((int) DB::table('execution_identifiers')->where($key)->value('serial_unit_id') === $unit->id, '该号码已用于另一台设备或另一件零件。');
+        DB::table('execution_identifiers')->where($key)->where('serial_unit_id', $unit->id)->whereNotNull('reserved_step_no')
+            ->update(['reserved_step_no' => null]);
+    }
+
+    public static function reserveFinalSerial(SerialUnit $unit, string $code, int $step): void
+    {
+        self::require(! PreassemblyInventory::isStockCode($code), 'A stock preassembly code cannot be reserved as a final serial number.');
+        $reservation = ['tenant_key' => $unit->tenant_id ?? 0, 'identifier' => $code, 'serial_unit_id' => $unit->id, 'reserved_step_no' => $step];
+        DB::table('execution_identifiers')->insertOrIgnore($reservation);
+        self::require(DB::table('execution_identifiers')->where($reservation)->exists(), 'The final serial number is already reserved or assigned.');
+    }
+
+    public static function releaseSerialReservations(SerialUnit $unit, array $steps, ?string $code = null): void
+    {
+        DB::table('execution_identifiers')->where(['tenant_key' => $unit->tenant_id ?? 0, 'serial_unit_id' => $unit->id])
+            ->whereIn('reserved_step_no', $steps)->when($code !== null, fn ($query) => $query->where('identifier', $code))->delete();
     }
 
     public static function event(SerialUnit $unit, User $actor, string $event, array $details, ?int $station = null, ?BatchStep $step = null): void

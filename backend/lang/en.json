@@ -8066,5 +8066,20 @@
     "You cannot grant a permission you do not have.": "You cannot grant a permission you do not have.",
     "This account has rights you do not have. Only an administrator can change it.": "This account has rights you do not have. Only an administrator can change it.",
     "You cannot change the type of your own account.": "You cannot change the type of your own account.",
-    "You cannot choose a workstation on a line you are not assigned to.": "You cannot choose a workstation on a line you are not assigned to."
+    "You cannot choose a workstation on a line you are not assigned to.": "You cannot choose a workstation on a line you are not assigned to.",
+    "Screw :number torque": "Screw :number torque",
+    "Forward orientation": "Forward orientation",
+    "Reverse orientation": "Reverse orientation",
+    "Water refill unit installation process inspection": "Water refill unit installation process inspection",
+    "Sensor fully seated": "Sensor fully seated",
+    "Sensor installation orientation": "Sensor installation orientation",
+    "Visual inspection of exterior and pipe connections": "Visual inspection of exterior and pipe connections",
+    "Assembly operator": "Assembly operator",
+    "Peer checker / quality inspector": "Peer checker / quality inspector",
+    "Upload inspection photo": "Upload inspection photo",
+    "Choose an inspection photo": "Choose an inspection photo",
+    "Uploading inspection photo…": "Uploading inspection photo…",
+    "Inspection photo uploaded.": "Inspection photo uploaded.",
+    "Inspection photo upload failed.": "Inspection photo upload failed.",
+    "Scan a new inspection photo QR code at the station.": "Scan a new inspection photo QR code at the station."
 }

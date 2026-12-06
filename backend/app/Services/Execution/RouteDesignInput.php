@@ -5,6 +5,7 @@ namespace App\Services\Execution;
 use App\Models\WorkstationType;
 use App\Services\Execution\Testing\TestReportPolicy;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rule;
 
 class RouteDesignInput
 {
@@ -87,6 +88,9 @@ class RouteDesignInput
             $path.'.actions.*.depends_on' => 'nullable|array|max:24',
             $path.'.actions.*.depends_on.*' => ['required', self::KEY],
             ...StandardActions::parameterRules($path.'.actions.*.parameters'),
+            $path.'.actions.*.parameters.mutual_craft' => [
+                'nullable', 'integer', 'min:1', Rule::exists('execution_crafts', 'id')->where('tenant_key', $tenantId ?? 0),
+            ],
             ...TestReportPolicy::rules($path.'.actions.*.test_report'),
             ...self::tasks($path.'.actions.*.parallel_preassembly', 1, $tenantId, true),
             ...self::tasks($path.'.actions.*.dual_sign', 2, $tenantId),

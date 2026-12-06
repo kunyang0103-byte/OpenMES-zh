@@ -2,18 +2,19 @@
 
 namespace App\Http\Controllers\Web\Operator;
 
+use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
 use App\Support\DownloadName;
-use App\Support\UnitSerialisation;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -30,14 +31,9 @@ class StationTerminalWorkController
         return Inertia::render('operator/StationTerminal');
     }
 
-    public function work(Request $request): JsonResponse
+    public function work(StationTerminalWorkRequest $request): JsonResponse
     {
-        $focus = $request->validate([
-            'unit' => 'required_with:step,cycle,release|integer|min:1',
-            'step' => 'required_with:cycle,release|integer|min:1',
-            'cycle' => 'required_with:step,release|integer|min:1',
-            'release' => 'required_with:step,cycle|integer|min:1',
-        ]);
+        $focus = $request->validated();
 
         return $this->json($this->work->desk($this->station($request), $request->user(),
             $request->integer('unit') ?: null, $this->session($request), isset($focus['step']) ? $focus : null));
@@ -50,34 +46,21 @@ class StationTerminalWorkController
         return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
     }
 
-    public function action(Request $request): JsonResponse
+    public function action(StationTerminalWorkRequest $request): JsonResponse
     {
-        $kind = $request->input('kind');
-        $id = 'required|integer|min:1';
-        $context = ['unit' => $id, 'step' => $id, 'cycle' => $id, 'release' => $id];
-        $checks = ['checks' => 'present|array|list|max:100', 'checks.*' => 'required|string|max:200|distinct:strict'];
-        $reason = 'required|string|max:1500';
-        $rules = match ($kind) {
-            'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
-            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id,
-                'code' => ['sometimes', 'nullable', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]],
-            'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,3|gt:0|max:999999999'],
-            'store' => [...$context, 'code' => 'required|string|max:100'],
-            'manual', 'legacy_manual' => [...$context, ...$checks, 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
-            'legacy_feeders' => [...$context, 'feeders' => 'required|array|max:16', 'feeders.*' => 'required|string|max:100'],
-            'stock_feeders' => [...$context, 'stock_feeders' => 'required|array|max:16', 'stock_feeders.*' => 'required|array|max:20',
-                'stock_feeders.*.*' => 'required|string|max:32'],
-            'ipqc' => [...$context, 'passed' => 'required|boolean', 'reason' => $reason],
-            'test_match' => [...$context, 'run_key' => 'required|string|max:120'],
-            'test_review' => [...$context, 'report' => $id, 'reason' => $reason],
-            'fqc_prepare', 'fqc' => [...$context, ...$checks],
-            'timed', 'sign', 'test_open', 'test_start', 'continue', 'cancel_finish' => $context,
-            default => abort(404),
-        };
-        $data = $request->validate(['operation' => 'required|uuid', ...$rules]) + ['kind' => $kind];
+        $data = $request->validated();
         $perform = fn () => $this->execution->action($this->station($request), $request->user(), $request, $data, $this->session($request));
 
-        return $kind === 'fqc_prepare' ? $this->json($perform()) : $this->mutate($request, $data, $perform);
+        if ($data['kind'] === 'inspection_issue_token') {
+            return $this->deskResult($request, $perform());
+        }
+
+        return $data['kind'] === 'fqc_prepare' ? $this->json($perform()) : $this->mutate($request, $data, $perform);
+    }
+
+    public function inspectionPhoto(Request $request, int $evidence, ProcessInspectionService $inspection)
+    {
+        return $inspection->streamEvidence($evidence, $request->user(), $this->station($request)->line_id);
     }
 
     public function label(Request $request, int $unit, UnitLabelService $labels, LabelGenerator $generator)
@@ -108,6 +91,12 @@ class StationTerminalWorkController
     private function mutate(Request $request, array $data, Closure $perform): JsonResponse
     {
         $identity = ['worker_session' => $this->session($request), 'operation_id' => strtolower($data['operation'])];
+        if (isset($data['photo'])) {
+            $photo = $data['photo'];
+            $data['photo'] = [
+                'name' => $photo->getClientOriginalName(), 'sha256' => hash_file('sha256', $photo->getRealPath()),
+            ];
+        }
         $digest = hash_hmac('sha256', Execution::json([
             'path' => $request->path(), 'body' => $data,
         ]), (string) config('app.key'));
@@ -125,8 +114,13 @@ class StationTerminalWorkController
             return [$result, false];
         });
 
-        return $this->json($result + ['replayed' => $replayed, ...$this->work->desk(
-            $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request), $result['focus'] ?? null)]);
+        return $this->deskResult($request, $result + ['replayed' => $replayed]);
+    }
+
+    private function deskResult(Request $request, array $result): JsonResponse
+    {
+        return $this->json($result + $this->work->desk(
+            $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request), $result['focus'] ?? null));
     }
 
     private function session(Request $request): ?string

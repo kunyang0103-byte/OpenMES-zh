@@ -115,6 +115,32 @@ class ImageSanitizerTest extends TestCase
         $this->sanitizer->sanitize($this->makeImage('png', ImageSanitizer::MAX_DIMENSION + 1, 10));
     }
 
+    public function test_rejects_images_whose_reencoded_bytes_exceed_the_limit(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'img');
+        $this->tempFiles[] = $path;
+        $writeChunk = static function ($file, string $type, string $data): void {
+            $chunk = $type.$data;
+            fwrite($file, pack('N', strlen($data)).$chunk.pack('N', crc32($chunk)));
+        };
+        $file = fopen($path, 'wb');
+        fwrite($file, "\x89PNG\r\n\x1a\n");
+        $writeChunk($file, 'IHDR', pack('NNCCCCC', 4000, 1000, 8, 2, 0, 0, 0));
+        $compressed = deflate_init(ZLIB_ENCODING_DEFLATE);
+        for ($row = 0; $row < 1000; $row++) {
+            $data = deflate_add($compressed, "\0".random_bytes(12000), $row === 999 ? ZLIB_FINISH : ZLIB_NO_FLUSH);
+            if ($data !== '') {
+                $writeChunk($file, 'IDAT', $data);
+            }
+        }
+        $writeChunk($file, 'IEND', '');
+        fclose($file);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Encoded image exceeds the 10 MB limit.');
+        $this->sanitizer->sanitize($path);
+    }
+
     public function test_strips_exif_metadata(): void
     {
         // JPEG with an EXIF APP1 segment (camera/GPS metadata carrier).

@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StationBadgeAccess;
 use Closure;
 use Illuminate\Http\Request;
@@ -19,7 +20,17 @@ class AuthenticateStationBadge
             return response()->json(['message' => '请先退出个人登录，然后在工位刷卡。'], 403);
         }
 
-        return DB::transaction(function () use ($request, $next) {
+        $photo = null;
+        if ($request->routeIs('station-terminal.action') && $request->input('kind') === 'inspection_photo') {
+            $binding = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->first();
+            if ($binding?->active_user_id && $binding->session_id === $request->header('X-Station-Session')
+                && $this->badges->station($binding) && $this->badges->currentUser($binding, persist: false)) {
+                $photo = app(ProcessInspectionService::class)->preparePhoto($request->file('photo'));
+                $request->attributes->set('inspectionPhotoUpload', $photo);
+            }
+        }
+
+        $perform = function () use ($request, $next) {
             $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->lockForUpdate()->first();
             if (! $terminal || ! $this->badges->station($terminal)) {
                 return response()->json(['message' => '此浏览器尚未绑定有效工位。'], 403);
@@ -50,6 +61,8 @@ class AuthenticateStationBadge
                 Auth::guard('station-badge')->forgetUser();
                 Auth::shouldUse($defaultGuard);
             }
-        });
+        };
+
+        return $photo ? $photo->transaction($perform) : DB::transaction($perform);
     }
 }
