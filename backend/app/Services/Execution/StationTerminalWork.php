@@ -187,7 +187,8 @@ class StationTerminalWork
     public function forUnit(SerialUnit $unit, Workstation $station, User $actor, ?int $preferred = null, ?string $session = null): ?array
     {
         $order = $unit->workOrder;
-        if (! $order?->execution_release_id || (int) $order->line_id !== (int) $station->line_id || $order->tenant_id !== $actor->tenant_id
+        if (! $order?->execution_release_id || $unit->tenant_id !== $actor->tenant_id
+            || (int) $order->line_id !== (int) $station->line_id || $order->tenant_id !== $actor->tenant_id
             || Execution::orderBlocker($order) || in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
             || MaterialLotStopService::holds($unit)) {
             return null;

@@ -15,7 +15,7 @@ class WallboardRequest extends CoreRequest
         }
         $actor = $this->user();
 
-        return $actor && $actor->tenant_id !== null && ! $actor->isWorkstationAccount()
+        return $actor && ! $actor->isWorkstationAccount()
             && (Execution::can($actor, Execution::SUPERVISE)
                 || ($this->routeIs('mes.core.staffing.export') && $actor->hasAnyRole(['Admin', 'Supervisor'])));
     }

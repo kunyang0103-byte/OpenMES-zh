@@ -34,6 +34,8 @@ class ClassifyDowntimeRequest extends FormRequest
                 'required',
                 'integer',
                 Rule::exists('downtime_reasons', 'id')
+                    ->withoutTrashed()
+                    ->where(fn ($q) => $q->where('tenant_id', $this->user()->tenant_id))
                     ->where('is_active', true)
                     ->where(fn ($q) => $q->where('code', 'not like', 'AUTO-%')),
             ],

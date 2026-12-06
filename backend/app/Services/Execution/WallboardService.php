@@ -56,7 +56,7 @@ class WallboardService
 
     public function __construct(private ProductionShiftReport $report, private ProductionTimeService $time) {}
 
-    public function snapshot(int $tenantId, ?string $businessDate = null, ?string $shiftName = null, ?int $lineId = null): array
+    public function snapshot(?int $tenantId, ?string $businessDate = null, ?string $shiftName = null, ?int $lineId = null): array
     {
         $day = Carbon::parse($businessDate ?? today()->toDateString())->startOfDay();
         $lines = $this->lines($tenantId)->get();
@@ -250,7 +250,7 @@ class WallboardService
         ])->take(5)->values()->all();
     }
 
-    public function upsertStaffing(int $tenantId, array $data, User $actor): ExecutionShiftStaffing
+    public function upsertStaffing(?int $tenantId, array $data, User $actor): ExecutionShiftStaffing
     {
         abort_unless($actor->tenant_id === $tenantId, 403);
         $data = Validator::make(
@@ -266,7 +266,7 @@ class WallboardService
             }
             $shift = null;
             if (isset($data['shift_id'])) {
-                $shift = Shift::where('is_active', true)->find($data['shift_id']);
+                $shift = Shift::forActiveTenantLines($tenantId)->firstWhere('id', (int) $data['shift_id']);
                 if (! $shift || (isset($data['shift_name']) && $shift->name !== $data['shift_name']) || ! $shift->runsOnLine($line->id)) {
                     throw ValidationException::withMessages(['shift_id' => __('The selected shift is invalid.')]);
                 }
@@ -277,7 +277,7 @@ class WallboardService
         }, 3);
     }
 
-    public function previewJsonImport(int $tenantId, array $payload): array
+    public function previewJsonImport(?int $tenantId, array $payload): array
     {
         [$header, $errors] = $this->normalizeImportKeys($payload, self::HEADER_FIELDS);
         $listKey = array_key_exists('rows', $header) ? 'rows' : 'lines';
@@ -291,7 +291,7 @@ class WallboardService
             $errors['rows'][] = 'Provide a single list of staffing rows.';
         }
         $lines = $this->lines($tenantId)->get(['id', 'code', 'name']);
-        $shifts = Shift::active()->get();
+        $shifts = Shift::forActiveTenantLines($tenantId);
         $rows = [];
         $inputRows = $header[$listKey] ?? [];
         foreach (is_array($inputRows) ? array_slice($inputRows, 0, 1000, true) : [] as $index => $row) {
@@ -355,7 +355,7 @@ class WallboardService
         ];
     }
 
-    public function commitJsonImport(int $tenantId, array $payload, User $actor): array
+    public function commitJsonImport(?int $tenantId, array $payload, User $actor): array
     {
         abort_unless($actor->tenant_id === $tenantId, 403);
 
@@ -392,7 +392,7 @@ class WallboardService
         }, 3);
     }
 
-    public function exportTemplate(int $tenantId, ?string $businessDate = null): array
+    public function exportTemplate(?int $tenantId, ?string $businessDate = null): array
     {
         $day = $businessDate ?? today()->toDateString();
         Validator::make(['business_date' => $day], ['business_date' => 'required|date_format:Y-m-d'])->validate();
@@ -470,17 +470,17 @@ class WallboardService
         throw ValidationException::withMessages([$field => 'The shift could not be resolved uniquely for this line and business date.']);
     }
 
-    private function lines(int $tenantId): Builder
+    private function lines(?int $tenantId): Builder
     {
         return Line::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId)->active()->orderBy('code');
     }
 
-    private function staffing(int $tenantId): Builder
+    private function staffing(?int $tenantId): Builder
     {
         return ExecutionShiftStaffing::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId);
     }
 
-    private function saveStaffing(int $tenantId, array $data, User $actor, string $source): ExecutionShiftStaffing
+    private function saveStaffing(?int $tenantId, array $data, User $actor, string $source): ExecutionShiftStaffing
     {
         return $this->staffing($tenantId)->updateOrCreate([
             'tenant_id' => $tenantId, 'business_date' => $data['business_date'], 'line_id' => $data['line_id'], 'shift_name' => $data['shift_name'],

@@ -315,9 +315,10 @@ class MaterialVoucherService
         return $this->transfers($voucher)->exists() || $voucher->lines()->withTrashed()->where('qty_issued', '>', 0)->exists();
     }
 
-    public function listQueue(int $tenantId, array $filters): array
+    public function listQueue(?int $tenantId, array $filters): array
     {
-        $query = Voucher::where('tenant_id', $tenantId === 0 ? null : $tenantId);
+        $tenantId = $tenantId === 0 ? null : $tenantId;
+        $query = Voucher::where('tenant_id', $tenantId);
         foreach (['warehouse_id', 'line_id', 'work_order_id', 'voucher_type'] as $field) {
             if (isset($filters[$field])) {
                 $query->where($field, $filters[$field]);
@@ -332,7 +333,8 @@ class MaterialVoucherService
         $counts['urgent'] = (clone $pending)->where('priority', 'urgent')->count();
         $vouchers = $query->whereIn('status', (array) ($filters['status'] ?? $active))
             ->when(isset($filters['priority']), fn ($query) => $query->where('priority', $filters['priority']))
-            ->with('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')->get();
+            ->with(['lines' => fn ($lines) => $lines->where('tenant_id', $tenantId)])
+            ->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')->get();
 
         return ['vouchers' => $vouchers, 'counts' => $counts];
     }

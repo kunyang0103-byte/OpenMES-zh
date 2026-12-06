@@ -15,6 +15,7 @@ use App\Models\Workstation;
 use App\Models\WorkstationState;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
@@ -347,6 +348,7 @@ class ShiftBoardTest extends TestCase
         $tenant = Tenant::factory()->create();
         $this->lineA->update(['tenant_id' => $tenant->id]);
         $this->lineB->update(['tenant_id' => $tenant->id, 'is_active' => false]);
+        DB::table('workstations')->whereIn('line_id', [$this->lineA->id, $this->lineB->id])->update(['tenant_id' => $tenant->id]);
         $foreignLine = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
         Workstation::factory()->create(['line_id' => $foreignLine->id]);
         $supervisor = $this->supervisor();

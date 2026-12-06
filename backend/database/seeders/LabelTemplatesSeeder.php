@@ -4,6 +4,7 @@ namespace Database\Seeders;
 
 use App\Models\LabelTemplate;
 use App\Models\Tenant;
+use App\Models\User;
 use Illuminate\Database\Seeder;
 
 class LabelTemplatesSeeder extends Seeder
@@ -47,10 +48,8 @@ class LabelTemplatesSeeder extends Seeder
 
         $tenants = Tenant::query()->get();
 
-        if ($tenants->isEmpty()) {
+        if ($tenants->isEmpty() || User::withoutGlobalScopes()->whereNull('tenant_id')->whereNull('deleted_at')->exists()) {
             $this->seedFor(null, $defaults);
-
-            return;
         }
 
         foreach ($tenants as $tenant) {

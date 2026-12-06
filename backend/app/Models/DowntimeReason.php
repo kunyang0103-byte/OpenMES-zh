@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Enums\DowntimeKind;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
@@ -31,6 +32,11 @@ class DowntimeReason extends Model
     public function scopeActive($query)
     {
         return $query->where('is_active', true);
+    }
+
+    public function scopeAvailableTo(Builder $query, ?int $tenantId): Builder
+    {
+        return $query->where('tenant_id', $tenantId);
     }
 
     /** Downtime recorded against this reason. */

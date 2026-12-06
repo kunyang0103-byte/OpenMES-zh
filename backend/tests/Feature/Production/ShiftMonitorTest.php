@@ -121,10 +121,13 @@ class ShiftMonitorTest extends TestCase
 
     private function reason(string $code, DowntimeKind $kind): DowntimeReason
     {
-        return DowntimeReason::firstOrCreate(
+        $reason = DowntimeReason::firstOrCreate(
             ['code' => $code],
             ['name' => ucfirst($code), 'kind' => $kind->value, 'is_active' => true],
         );
+        $reason->update(['tenant_id' => $this->line->tenant_id]);
+
+        return $reason;
     }
 
     private function supervisor(): User
@@ -467,6 +470,7 @@ class ShiftMonitorTest extends TestCase
         $this->withoutVite();
         $tenant = Tenant::factory()->create();
         $this->line->update(['tenant_id' => $tenant->id]);
+        DB::table('workstations')->where('line_id', $this->line->id)->update(['tenant_id' => $tenant->id]);
         $inactiveLine = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
         $foreignLine = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
         $inactiveStation = Workstation::factory()->create(['line_id' => $inactiveLine->id, 'code' => '000-INACTIVE']);

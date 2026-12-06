@@ -57,7 +57,7 @@ class ShiftMonitorController extends Controller
             'snapshot' => $this->monitor->snapshot($workstation, $window),
             // Reference data for the cause picker: sent with the page, not with
             // every polled refresh.
-            'reasonGroups' => $this->monitor->reasonGroups(),
+            'reasonGroups' => $this->monitor->reasonGroups($request->user()),
             'basePath' => $this->basePath('/shift-monitor'),
         ]);
     }
@@ -87,7 +87,7 @@ class ShiftMonitorController extends Controller
      */
     public function classify(ClassifyDowntimeRequest $request, ProductionDowntime $downtime): JsonResponse
     {
-        $reason = DowntimeReason::findOrFail($request->validated()['downtime_reason_id']);
+        $reason = DowntimeReason::availableTo($request->user()->tenant_id)->findOrFail($request->validated()['downtime_reason_id']);
 
         $downtime->classify($reason, $request->user(), $request->validated()['notes'] ?? null);
 

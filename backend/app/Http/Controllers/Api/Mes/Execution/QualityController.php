@@ -108,7 +108,9 @@ class QualityController
 
     public function iqc(ExecutionRequest $request)
     {
-        Gate::authorize('viewAny', Inspection::class);
+        if (! Execution::can($request->user(), Execution::QUALITY)) {
+            Gate::authorize('viewAny', Inspection::class);
+        }
         $data = $request->validated();
         $page = Inspection::where('tenant_id', $request->user()->tenant_id)->with('material:id,code,name', 'inspector:id,name')
             ->when($data['material_id'] ?? null, fn ($q, $id) => $q->where('material_id', $id))
@@ -125,7 +127,7 @@ class QualityController
     public function inspection(Request $request, int $inspection)
     {
         $row = $this->inspectionRow($request, $inspection);
-        Gate::authorize('view', $row);
+        $this->authorizeInspectionRead($request->user(), $row);
 
         return ExecutionJson::success($this->inspectionData($row));
     }
@@ -188,7 +190,7 @@ class QualityController
 
     public function samplingPhoto(Request $request, int $inspection)
     {
-        Gate::authorize('view', $this->inspectionRow($request, $inspection));
+        $this->authorizeInspectionRead($request->user(), $this->inspectionRow($request, $inspection));
         $sample = $this->sampling->sample($inspection);
         abort_unless($sample?->evidence_path && Storage::disk('local')->exists($sample->evidence_path), 404);
         $bytes = Storage::disk('local')->get($sample->evidence_path);
@@ -197,6 +199,13 @@ class QualityController
         abort_unless(in_array($type, ['image/jpeg', 'image/png', 'image/webp'], true), 409);
 
         return response($bytes, 200, ['Content-Type' => $type, 'X-Content-Type-Options' => 'nosniff']);
+    }
+
+    private function authorizeInspectionRead(User $actor, Inspection $inspection): void
+    {
+        if (! Execution::can($actor, Execution::QUALITY)) {
+            Gate::authorize('view', $inspection);
+        }
     }
 
     public function plans(ExecutionRequest $request)

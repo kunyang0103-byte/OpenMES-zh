@@ -136,7 +136,7 @@ class WallboardController extends Controller
             if (! $shift && ($canonical || isset($input['shift_id']) || $namedShift)) {
                 throw ValidationException::withMessages(['shift' => 'The shift is unavailable for this line and date.']);
             }
-            $name = $shift?->shift?->name ?? $namedShift ?? ExecutionShiftStaffing::DEFAULT_SHIFT;
+            $name = $shift ? self::shiftRef($shift)['name'] : ExecutionShiftStaffing::DEFAULT_SHIFT;
             if ($shift?->shift && Shift::effectiveOn($line->id, $schedule, isoDow: Carbon::parse($day)->isoWeekday())->where('name', $name)->count() > 1) {
                 throw ValidationException::withMessages(['shift' => 'The selected shift name is ambiguous for this line and date.']);
             }
@@ -273,10 +273,12 @@ class WallboardController extends Controller
             if (! $line) {
                 continue;
             }
-            $shift = $this->selectedWindow($line, $day, $filters, $shifts)?->shift;
-            if ($shift) {
+            $window = $this->selectedWindow($line, $day, $filters, $shifts);
+            if ($window) {
+                $shift = $window->shift;
                 $rows[] = [
-                    'business_date' => $day, 'line_code' => $line->code, 'shift_code' => $shift->code,
+                    'business_date' => $day, 'line_code' => $line->code,
+                    ...($shift ? ['shift_code' => $shift->code] : ['shift_name' => self::shiftRef($window)['name']]),
                     'headcount' => min(9999, $example['actual_headcount']), 'crew_multiplier' => (float) $example['crew_multiplier'],
                 ];
             }
@@ -285,7 +287,8 @@ class WallboardController extends Controller
         $payload = ['template' => 'execution_shift_staffing', 'version' => 1, 'rows' => $rows];
         if (($filters['locale'] ?? null) === 'zh-CN') {
             $payload = ["\u{6A21}\u{677F}" => 'execution_shift_staffing', "\u{7248}\u{672C}" => 1, "\u{884C}" => array_map(
-                fn ($row) => array_combine(["\u{751F}\u{4EA7}\u{65E5}\u{671F}", "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}", "\u{73ED}\u{6B21}\u{7F16}\u{7801}",
+                fn ($row) => array_combine(["\u{751F}\u{4EA7}\u{65E5}\u{671F}", "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}",
+                    isset($row['shift_code']) ? "\u{73ED}\u{6B21}\u{7F16}\u{7801}" : "\u{73ED}\u{6B21}",
                     "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}", "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}"], array_values($row)), array_slice($rows, 0, 1))];
         }
 
@@ -371,7 +374,6 @@ class WallboardController extends Controller
 
     private function selectedLines(User $actor, array $filters): Collection
     {
-        abort_unless($actor->tenant_id !== null, 403);
         if (isset($filters['line_id'])) {
             $line = Line::where('tenant_id', $actor->tenant_id)->active()->findOrFail($filters['line_id']);
             $this->authorize('view', $line);
@@ -402,12 +404,13 @@ class WallboardController extends Controller
         if ($name !== null || $code !== null || isset($filters['shift_id'])) {
             return null;
         }
-        $current = ShiftWindow::at($line->id, now(), $shifts);
+        $current = $eligible->isEmpty() ? ShiftWindow::fallbackAround(now()) : ShiftWindow::at($line->id, now(), $shifts);
         if ($current?->businessDate === $day) {
             return $current;
         }
 
-        return ShiftWindow::startingOnDate($line->id, $date, $shifts);
+        return ShiftWindow::startingOnDate($line->id, $date, $shifts)
+            ?? ($eligible->isEmpty() ? ShiftWindow::fallbackAround($date->setHour(6)) : null);
     }
 
     private function staffing(User $actor): Builder

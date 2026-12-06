@@ -9,6 +9,7 @@ use App\Models\Issue;
 use App\Models\MachineEvent;
 use App\Models\ProductionDowntime;
 use App\Models\QualityCheck;
+use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
 use App\Models\WorkstationState;
@@ -1631,9 +1632,10 @@ class ShiftMonitorService
      *
      * @return array<int, array<string, mixed>>
      */
-    public function reasonGroups(): array
+    public function reasonGroups(?User $actor = null): array
     {
         return DowntimeReason::active()
+            ->when($actor !== null, fn ($reasons) => $reasons->availableTo($actor->tenant_id))
             ->where('code', 'not like', 'AUTO-%')
             ->get()
             ->groupBy(fn (DowntimeReason $r) => $r->kind->value)
