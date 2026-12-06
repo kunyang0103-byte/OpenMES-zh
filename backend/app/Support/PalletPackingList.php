@@ -58,7 +58,7 @@ final class PalletPackingList
                 'pallet_no' => $pallet->pallet_no,
                 'status' => $pallet->status instanceof PalletStatus ? $pallet->status->value : $pallet->status,
                 'quality_status' => $pallet->quality_status,
-                'qty' => (int) $pallet->qty,
+                'qty' => $shippedUnit ? $units->count() : (int) $pallet->qty,
                 'location' => $pallet->location,
                 'destination' => $pallet->destination,
                 'erp_reference' => $pallet->erp_reference,

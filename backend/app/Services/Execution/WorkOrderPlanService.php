@@ -282,8 +282,13 @@ class WorkOrderPlanService
 
     public static function completedCards(WorkOrder $order): Builder
     {
+        return self::goodCompletionCards()->where('c.work_order_id', $order->id);
+    }
+
+    public static function goodCompletionCards(): Builder
+    {
         return DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->whereNotNull('c.completed_at')->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED);
+            ->whereNotNull('c.completed_at')->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED);
     }
 
     public function settledBatchCards(Batch $batch): int

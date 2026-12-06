@@ -18,7 +18,7 @@ return new class extends Migration
             $table->foreignId('line_id')->constrained()->restrictOnDelete();
             $table->unsignedInteger('planned_headcount')->default(0);
             $table->unsignedInteger('actual_headcount')->default(0);
-            $table->decimal('crew_multiplier', 6, 2)->default(1);
+            $table->decimal('crew_multiplier', 7, 3)->default(1);
             $table->unsignedInteger('target_output')->nullable();
             $table->text('notes')->nullable();
             $table->enum('source', ['manual', 'json_import'])->default('manual');

@@ -19,10 +19,12 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\View;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 use Tests\TestCase;
@@ -101,7 +103,9 @@ class EnrichedAfterSalesTraceTest extends TestCase
             'preassembly_part_id' => $part, 'reservation_id' => $reservation, 'card_id' => $card, 'step_no' => 1, 'feeder_key' => 'module',
             'bound_by' => $this->actor->id, 'workstation_id' => $station->id, 'bound_at' => now(),
         ]);
-        $customer = Customer::factory()->create(['code' => 'CUSTOMER-TRACE']);
+        Customer::factory()->create(['code' => 'CUSTOMER-TRACE', 'name' => 'Archived customer'])->delete();
+        $customer = Customer::factory()->create(['code' => 'CUSTOMER-TRACE', 'name' => 'Current customer']);
+        $this->order->update(['customer_id' => $customer->id]);
         $sales = DB::table('execution_sales_lines')->insertGetId([
             'tenant_key' => $tenant, 'order_no' => 'SO-TRACE', 'line_no' => '1', 'customer_code' => $customer->code,
             'product_type_id' => $this->revision->product_type_id, 'revision' => $this->revision->revision_code,
@@ -171,6 +175,145 @@ class EnrichedAfterSalesTraceTest extends TestCase
                 ->has('trace.shipment.confirmed_at'));
         $this->get('/after-sales/evidence/'.$test.'?serial='.$serial)->assertOk()->assertContent($bytes);
         $this->get('/after-sales/packing-list?serial='.$serial)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->order->update(['customer_id' => null]);
+        $this->get('/after-sales?serial='.$serial)->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('trace.shipment.customer_name', $customer->code));
+    }
+
+    public function test_test_report_metadata_and_download_require_matching_history_task_and_tenant(): void
+    {
+        $this->actingAs($this->actor);
+        $tenant = $this->actor->tenant_id;
+        $foreignTenant = Tenant::factory()->create()->id;
+        $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $sibling = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $foreign = SerialUnit::factory()->create(['tenant_id' => $foreignTenant, 'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $card = $this->card($unit);
+        $siblingCard = $this->card($sibling);
+        $foreignCard = $this->card($foreign);
+        $station = Workstation::factory()->create(['line_id' => Line::factory()->create()->id]);
+        $tests = [];
+        foreach ([
+            [$unit, $card, $tenant],
+            [$sibling, $card, $tenant],
+            [$unit, $siblingCard, $tenant],
+            [$unit, $foreignCard, $tenant],
+            [$unit, $card, $foreignTenant],
+        ] as $index => [$historyUnit, $taskCard, $reportTenant]) {
+            $step = $index + 1;
+            $task = (string) Str::uuid();
+            $runKey = 'RUN-'.$step;
+            $bytes = 'Evidence for '.$runKey;
+            $history = $historyUnit->history()->create(['result' => 'pass', 'processed_at' => now(), 'parameters' => ['event' => 'test']]);
+            DB::table('execution_test_tasks')->insert([
+                'id' => $task, 'card_id' => $taskCard, 'step_no' => $step, 'cycle' => 1,
+                'workstation_id' => $station->id, 'tester_id' => $this->actor->id, 'opened_at' => now(),
+            ]);
+            DB::table('execution_test_reports')->insert([
+                'tenant_key' => $reportTenant, 'task_id' => $task, 'history_id' => $history->id, 'workstation_id' => $station->id,
+                'run_key' => $runKey, 'source' => 'device', 'intake' => 'device', 'filename' => $runKey.'.json', 'sha256' => hash('sha256', $bytes),
+                'original_base64' => base64_encode($bytes), 'status' => 'recorded', 'received_by' => $this->actor->id, 'received_at' => now(),
+            ]);
+            $tests[] = DB::table('execution_tests')->insertGetId([
+                'card_id' => $card, 'history_id' => $history->id, 'step_no' => $step, 'cycle' => 1,
+                'run_key' => $runKey, 'source' => 'device', 'verdict' => 'pass', 'tested_at' => now()->addSeconds($step), 'evidence_sha256' => hash('sha256', $bytes),
+            ]);
+        }
+
+        $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()
+            ->assertInertia(fn (Assert $page) => $page
+                ->has('trace.tests', 4)
+                ->where('trace.tests.0.filename', 'RUN-1.json')
+                ->where('trace.tests.0.sha256', hash('sha256', 'Evidence for RUN-1'))
+                ->missing('trace.tests.0.evidence_path')
+                ->where('trace.tests.1.filename', null)->where('trace.tests.1.evidence', null)
+                ->where('trace.tests.1.sha256', null)
+                ->where('trace.tests.2.filename', null)->where('trace.tests.2.evidence', null)
+                ->where('trace.tests.2.sha256', null)
+                ->where('trace.tests.3.filename', null)->where('trace.tests.3.evidence', null)
+                ->where('trace.tests.3.sha256', null));
+        $this->get('/after-sales/evidence/'.$tests[0].'?serial='.$unit->serial_no)->assertOk()->assertContent('Evidence for RUN-1');
+        foreach (array_slice($tests, 1) as $test) {
+            $this->get('/after-sales/evidence/'.$test.'?serial='.$unit->serial_no)->assertNotFound();
+        }
+        foreach ([$sibling, $foreign] as $other) {
+            $this->get('/after-sales/evidence/'.$tests[0].'?serial='.$other->serial_no)->assertNotFound();
+        }
+    }
+
+    public function test_rework_lists_all_live_bad_part_cases_for_the_same_tenant_unit_and_card(): void
+    {
+        $this->actingAs($this->actor);
+        $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $other = SerialUnit::factory()->create();
+        $card = $this->card($unit);
+        $otherCard = $this->card($other);
+        $rework = DB::table('execution_reworks')->insertGetId([
+            'card_id' => $card, 'target_step' => 1, 'test_step' => 2, 'reason' => 'Initial failure', 'status' => 'closed', 'opened_by' => $this->actor->id,
+        ]);
+        // The optional bad-part case migration has not landed on this branch.
+        Schema::create('execution_bad_part_cases', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('rework_id');
+            $table->unsignedBigInteger('serial_unit_id');
+            $table->unsignedBigInteger('tenant_id');
+            $table->unsignedBigInteger('card_id');
+            $table->text('defect_reason');
+            $table->softDeletes();
+        });
+        $case = ['rework_id' => $rework, 'serial_unit_id' => $unit->id, 'tenant_id' => $unit->tenant_id, 'card_id' => $card, 'deleted_at' => null];
+        $first = DB::table('execution_bad_part_cases')->insertGetId([...$case, 'defect_reason' => 'Bent pin']);
+        $second = DB::table('execution_bad_part_cases')->insertGetId([...$case, 'defect_reason' => 'Split housing']);
+        foreach ([
+            ['tenant_id' => Tenant::factory()->create()->id],
+            ['serial_unit_id' => $other->id],
+            ['card_id' => $otherCard],
+            ['deleted_at' => now()],
+        ] as $mismatch) {
+            DB::table('execution_bad_part_cases')->insert([...$case, ...$mismatch, 'defect_reason' => 'Hidden']);
+        }
+
+        $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->has('trace.reworks.0.bad_part_cases', 2)
+            ->where('trace.reworks.0.bad_part_cases.0.id', $first)
+            ->where('trace.reworks.0.bad_part_cases.0.defect_reason', 'Bent pin')
+            ->where('trace.reworks.0.bad_part_cases.1.id', $second)
+            ->where('trace.reworks.0.bad_part_cases.1.defect_reason', 'Split housing'));
+    }
+
+    public function test_material_tree_terminates_ancestry_cycles_and_preserves_the_cycle_edge(): void
+    {
+        $this->actingAs($this->actor);
+        $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $child = SerialUnit::factory()->create();
+        foreach ([[$unit, $child], [$child, $unit]] as [$parent, $component]) {
+            SerialUnitComponent::create([
+                'serial_unit_id' => $parent->id, 'component_serial_unit_id' => $component->id, 'identifier' => $component->serial_no, 'bound_at' => now(),
+            ]);
+        }
+        $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->has('trace.materials', 2)->has('trace.material_tree', 1)
+            ->where('trace.material_tree.0.component_sn', $child->serial_no)
+            ->where('trace.material_tree.0.children.0.component_sn', $unit->serial_no)
+            ->where('trace.material_tree.0.children.0.children', []));
+    }
+
+    public function test_after_sales_pdf_quantity_counts_only_the_authorized_shipped_unit(): void
+    {
+        $this->actingAs($this->actor);
+        $pallet = Pallet::factory()->shipped()->create(['work_order_id' => $this->order->id, 'pallet_no' => 'PAL-MIXED', 'qty' => 3]);
+        $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now(), 'pallet_id' => $pallet->id]);
+        SerialUnit::factory()->create(['pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_COMPLETED]);
+        SerialUnit::factory()->create(['pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $list = null;
+        View::composer('packaging.pdf.packing-list', function ($view) use (&$list): void {
+            $list = $view->getData()['list'];
+        });
+
+        $this->get('/after-sales/packing-list?serial='.$unit->serial_no)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->assertSame(1, $list['pallet']['qty']);
+        $this->assertSame(1, $list['totals']['units']);
+        $this->assertSame([$unit->serial_no], array_column($list['loose_units'], 'serial_no'));
     }
 
     public function test_trace_and_downloads_require_a_shipped_unit_in_the_actors_tenant(): void

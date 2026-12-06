@@ -10,6 +10,7 @@ use App\Models\WorkOrder;
 use App\Scopes\TenantScope;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -68,6 +69,10 @@ class ProductionShiftReport
         }
 
         $dateLimit = $date->copy()->addDays(2)->startOfDay();
+        $goodCards = $includeCardIds ? WorkOrderPlanService::goodCompletionCards()
+            ->whereIn('c.work_order_id', clone $orders)->where('u.tenant_id', $line->tenant_id)
+            ->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)
+            ->pluck('c.id')->flip() : collect();
         $countedUnits = [];
         $finished = (clone $passes)->join('execution_cards as card', 'card.id', '=', 'p.card_id')
             ->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)->orderByDesc('p.step_no')
@@ -83,18 +88,19 @@ class ProductionShiftReport
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_steps']++;
                 $shifts[$key]['completed_units'] += (int) $countsUnit;
-                if ($countsUnit && $includeCardIds) {
+                if ($countsUnit && $goodCards->has($pass->card_id)) {
                     $shifts[$key]['completed_card_ids'][] = $pass->card_id;
                 }
             }
         }
-        $otherCompletions = (clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at', 'c.id');
+        $otherCompletions = (clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)
+            ->pluck('c.completed_at', 'c.id');
         foreach ($otherCompletions->except(array_keys($countedUnits)) as $cardId => $at) {
             $snapshot = $this->time->shiftSnapshot($this->time->window($line->id, Carbon::parse($at)));
             if ($snapshot['business_date'] === $day) {
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_units']++;
-                if ($includeCardIds) {
+                if ($goodCards->has($cardId)) {
                     $shifts[$key]['completed_card_ids'][] = $cardId;
                 }
             }
@@ -106,8 +112,10 @@ class ProductionShiftReport
         foreach ($shifts as &$shift) {
             $seconds = collect($shift['workers'])->sum('seconds');
             $shift['crew_multiplier'] = (float) ($multipliers[$shift['name']] ?? 1);
+            $shift['recorded_man_seconds'] = $seconds;
+            $shift['crew_adjusted_man_seconds'] = $seconds * $shift['crew_multiplier'];
             $shift['recorded_man_hours'] = round($seconds / 3600, 2);
-            $shift['crew_adjusted_man_hours'] = round($shift['recorded_man_hours'] * $shift['crew_multiplier'], 2);
+            $shift['crew_adjusted_man_hours'] = round($shift['crew_adjusted_man_seconds'] / 3600, 2);
         }
         unset($shift);
         $end = $shifts ? Carbon::parse(max(array_column($shifts, 'end'))) : $date->copy()->endOfDay();
@@ -118,12 +126,23 @@ class ProductionShiftReport
                 'id' => $issue->id, 'order' => $issue->workOrder?->order_no, 'reason' => $issue->title, 'state' => $issue->status,
                 'started_at' => $issue->reported_at?->toDateTimeString(), 'ended_at' => $issue->resolved_at?->toDateTimeString(),
             ]);
-        $holds = DB::table('execution_holds as h')->join('batches as b', 'b.id', '=', 'h.batch_id')
-            ->join('work_orders as w', 'w.id', '=', 'b.work_order_id')->whereIn('w.id', clone $orders)
+        $holds = self::holdsForTenant($line->tenant_id)->whereIn('w.id', clone $orders)
             ->where('h.created_at', '<', $end)->where(fn ($query) => $query->whereNull('h.cleared_at')->orWhere('h.cleared_at', '>', $start))
             ->latest('h.created_at')->get(['h.id', 'w.order_no as order', 'h.reason', 'h.kind as state', 'h.created_at as started_at', 'h.cleared_at as ended_at']);
 
         return ['shifts' => array_values($shifts), 'issues' => $issues, 'holds' => $holds];
+    }
+
+    public static function holdsForTenant(?int $tenantId): QueryBuilder
+    {
+        return DB::table('execution_holds as h')->join('batches as b', 'b.id', '=', 'h.batch_id')
+            ->join('work_orders as w', 'w.id', '=', 'b.work_order_id')
+            ->where('w.tenant_id', $tenantId)->whereNull('b.deleted_at')->whereNull('w.deleted_at')
+            ->where(fn (QueryBuilder $holds) => $holds->whereNull('h.card_id')->orWhereExists(
+                fn (QueryBuilder $cards) => $cards->from('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+                    ->whereColumn('c.id', 'h.card_id')->whereColumn('c.batch_id', 'b.id')->whereColumn('c.work_order_id', 'w.id')
+                    ->whereColumn('u.batch_id', 'b.id')->whereColumn('u.work_order_id', 'w.id')->where('u.tenant_id', $tenantId)
+            ));
     }
 
     private function includeWindow(array &$shifts, array $snapshot): string

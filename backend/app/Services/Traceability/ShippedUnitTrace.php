@@ -3,7 +3,6 @@
 namespace App\Services\Traceability;
 
 use App\Enums\ShipmentStatus;
-use App\Models\Customer;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\ShipmentItem;
@@ -92,8 +91,7 @@ class ShippedUnitTrace
         $documents = StockDocument::withTrashed()->where('tenant_id', $unit->tenant_id);
         $palletDocuments = $unit->pallet ? (clone $documents)->where('pallet_id', $unit->pallet->id)
             ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
-        $customer = $sales ? Customer::withTrashed()->where('code', $sales->customer_code)->value('name') : null;
-        $customer ??= $unit->workOrder?->customer()->withTrashed()->value('name');
+        $customer = $unit->workOrder?->customer()->withTrashed()->value('name');
 
         return [
             ...$manifest,
@@ -127,27 +125,59 @@ class ShippedUnitTrace
                 ])->values();
         }
 
-        $runs = DB::table('execution_tests')->where('card_id', $card->id)->orderBy('tested_at')
-            ->get(['id', 'history_id', 'step_no', 'cycle', 'run_key', 'verdict', 'tested_at', 'source', 'evidence_sha256']);
+        $runs = $this->testRuns($unit, $card->id)->orderBy('t.tested_at')
+            ->get(['t.id', 't.history_id', 't.step_no', 't.cycle', 't.run_key', 't.verdict', 't.tested_at', 't.source', 't.evidence_path', 't.evidence_sha256']);
         $historyIds = $runs->pluck('history_id');
         $records = $history->whereIn('id', $historyIds)->get(['id', 'parameters'])->keyBy('id');
-        $reports = Schema::hasTable('execution_test_reports')
-            ? DB::table('execution_test_reports')->where('tenant_key', $unit->tenant_id ?? 0)->where('status', 'recorded')
-                ->whereIn('history_id', $historyIds)->get(['history_id', 'filename', 'sha256', 'manual_record'])->keyBy('history_id')
-            : collect();
+        $reports = $this->recordedTestReports($unit, $card->id)
+            ?->get(['r.history_id', 'r.filename', 'r.sha256', 'r.manual_record'])->keyBy('history_id') ?? collect();
 
         return $runs->map(function ($run) use ($reports, $records, $unit) {
             $report = $reports->get($run->history_id);
-            $sha256 = $report?->sha256 ?? $run->evidence_sha256;
+            $sha256 = $report?->sha256 ?? ($run->evidence_path ? $run->evidence_sha256 : null);
             $measurements = $this->measurements($records->get($run->history_id)?->parameters ?? []);
             $manual = json_decode($report?->manual_record ?? '{}', true);
+            $metadata = (array) $run;
+            unset($metadata['evidence_path']);
 
             return [
-                ...(array) $run, 'filename' => $report?->filename, 'evidence_sha256' => $sha256, 'sha256' => $sha256,
+                ...$metadata, 'filename' => $report?->filename, 'evidence_sha256' => $sha256, 'sha256' => $sha256,
                 'measurements' => $measurements ?: ($manual['measurements'] ?? []),
                 'evidence' => ($report || $sha256) ? route('after-sales.evidence', ['serial' => $unit->serial_no, 'test' => $run->id]) : null,
             ];
         });
+    }
+
+    public function testEvidence(SerialUnit $unit, int $testId): ?array
+    {
+        $card = $this->card($unit);
+        $run = $card ? $this->testRuns($unit, $card->id)->where('t.id', $testId)->first(['t.evidence_path', 't.evidence_sha256']) : null;
+        if (! $run) {
+            return null;
+        }
+
+        return [
+            'run' => $run,
+            'report' => $this->recordedTestReports($unit, $card->id)?->where('t.id', $testId)->first(['r.*']),
+        ];
+    }
+
+    private function testRuns(SerialUnit $unit, int $cardId): Builder
+    {
+        return DB::table('execution_tests as t')->join('unit_step_history as h', 'h.id', '=', 't.history_id')
+            ->where('h.serial_unit_id', $unit->id)->where('t.card_id', $cardId);
+    }
+
+    private function recordedTestReports(SerialUnit $unit, int $cardId): ?Builder
+    {
+        if (! Schema::hasTable('execution_test_reports') || ! Schema::hasTable('execution_test_tasks')) {
+            return null;
+        }
+
+        return $this->testRuns($unit, $cardId)->join('execution_test_reports as r', 'r.history_id', '=', 'h.id')
+            ->join('execution_test_tasks as task', 'task.id', '=', 'r.task_id')
+            ->whereColumn('task.card_id', 't.card_id')->whereColumn('task.step_no', 't.step_no')->whereColumn('task.cycle', 't.cycle')
+            ->where('r.tenant_key', $unit->tenant_id ?? 0)->where('r.status', 'recorded');
     }
 
     private function measurements(array $parameters): array
@@ -226,34 +256,40 @@ class ShippedUnitTrace
             ->leftJoinSub($actors, 'claimant', 'claimant.id', '=', 'r.claimed_by')
             ->where('r.card_id', $cardId)->orderBy('r.id')->get(['r.id', 'r.target_step', 'r.test_step', 'r.reason', 'r.repair_notes',
                 'r.status', 'r.created_at', 'r.repaired_at', 'r.closed_at', 'opener.name as opened_by_name', 'claimant.name as claimed_by_name']);
-        $cases = $this->badPartCases($unit, $reworks->pluck('id'));
+        $cases = $this->badPartCases($unit, $cardId, $reworks->pluck('id'));
 
         return $reworks->map(fn ($row) => [
             ...(array) $row,
             'actor_name' => $row->claimed_by_name ?? $row->opened_by_name,
-            'bad_part_case' => $cases->get($row->id),
+            'bad_part_case' => $cases->get($row->id)?->first(),
+            'bad_part_cases' => $cases->get($row->id)?->all() ?? [],
         ]);
     }
 
-    private function badPartCases(SerialUnit $unit, Collection $reworkIds): Collection
+    private function badPartCases(SerialUnit $unit, int $cardId, Collection $reworkIds): Collection
     {
+        $results = collect();
         foreach (['execution_bad_part_cases', 'bad_part_cases'] as $table) {
             if (! Schema::hasTable($table)) {
                 continue;
             }
             $columns = Schema::getColumnListing($table);
-            $fields = array_intersect(['id', 'case_no', 'status', 'reason', 'disposition', 'closed_at'], $columns);
-            $cases = DB::table($table)->when(in_array('tenant_id', $columns, true), fn ($q) => $q->where($table.'.tenant_id', $unit->tenant_id));
-            if (in_array('rework_id', $columns, true)) {
-                return $cases->whereIn('rework_id', $reworkIds)->orderBy('id')->get(['rework_id', ...$fields])->keyBy('rework_id');
+            $fields = array_intersect(['id', 'case_no', 'status', 'reason', 'defect_reason', 'disposition', 'closed_at'], $columns);
+            $cases = DB::table($table)->orderBy($table.'.id');
+            foreach (['tenant_id' => $unit->tenant_id, 'serial_unit_id' => $unit->id, 'card_id' => $cardId, 'deleted_at' => null] as $scope => $value) {
+                if (in_array($scope, $columns, true)) {
+                    $cases->where($table.'.'.$scope, $value);
+                }
             }
-            if (Schema::hasColumn('execution_reworks', 'bad_part_case_id')) {
-                return $cases->join('execution_reworks as r', 'r.bad_part_case_id', '=', $table.'.id')->whereIn('r.id', $reworkIds)
-                    ->get(['r.id as rework_id', ...array_map(fn ($field) => $table.'.'.$field, $fields)])->keyBy('rework_id');
+            if (in_array('rework_id', $columns, true)) {
+                $results = $results->concat($cases->whereIn('rework_id', $reworkIds)->get(['rework_id', ...$fields]));
+            } elseif (Schema::hasColumn('execution_reworks', 'bad_part_case_id')) {
+                $results = $results->concat($cases->join('execution_reworks as r', 'r.bad_part_case_id', '=', $table.'.id')->whereIn('r.id', $reworkIds)
+                    ->get(['r.id as rework_id', ...array_map(fn ($field) => $table.'.'.$field, $fields)]));
             }
         }
 
-        return collect();
+        return $results->groupBy('rework_id');
     }
 
     public function materials(SerialUnit $unit): array

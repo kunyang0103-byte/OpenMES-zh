@@ -24,7 +24,7 @@ class ExecutionShiftStaffing extends Model
         'shift_name' => self::DEFAULT_SHIFT,
         'planned_headcount' => 0,
         'actual_headcount' => 0,
-        'crew_multiplier' => '1.00',
+        'crew_multiplier' => '1.000',
         'source' => 'manual',
     ];
 
@@ -32,7 +32,7 @@ class ExecutionShiftStaffing extends Model
     {
         return [
             'business_date' => 'date:Y-m-d',
-            'crew_multiplier' => 'decimal:2',
+            'crew_multiplier' => 'decimal:3',
             'planned_headcount' => 'integer',
             'actual_headcount' => 'integer',
             'target_output' => 'integer',

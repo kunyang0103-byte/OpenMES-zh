@@ -5,8 +5,6 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AfterSalesTraceRequest;
 use App\Services\Traceability\ShippedUnitTrace;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
 
@@ -26,14 +24,9 @@ class AfterSalesTraceController extends Controller
     {
         $unit = $trace->find($request->validated('serial'), $request->user());
         abort_unless($unit, 404);
-        $row = DB::table('execution_tests as t')->join('execution_cards as c', 'c.id', '=', 't.card_id')
-            ->join('work_orders as o', 'o.id', '=', 'c.work_order_id')->where('o.tenant_id', $unit->tenant_id)
-            ->where('c.serial_unit_id', $unit->id)->where('t.id', $test)
-            ->firstOrFail(['t.history_id', 't.evidence_path', 't.evidence_sha256']);
-        $report = Schema::hasTable('execution_test_reports')
-            ? DB::table('execution_test_reports')->where('tenant_key', $unit->tenant_id ?? 0)->where('status', 'recorded')
-                ->where('history_id', $row->history_id)->first()
-            : null;
+        $evidence = $trace->testEvidence($unit, $test);
+        abort_unless($evidence, 404);
+        ['report' => $report, 'run' => $row] = $evidence;
         if ($report) {
             $bytes = app(\App\Services\Execution\Testing\TestReportService::class)->original($report);
         } else {

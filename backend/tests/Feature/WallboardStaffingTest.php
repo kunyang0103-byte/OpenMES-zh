@@ -8,6 +8,7 @@ use App\Models\Issue;
 use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
+use App\Models\Shift;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -80,7 +81,7 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame(60, $line['planned_output']);
         $this->assertSame(7, $line['planned_headcount']);
         $this->assertSame(5, $line['actual_headcount']);
-        foreach ([['crew_multiplier' => 0.09], ['crew_multiplier' => 51], ['planned_headcount' => -1]] as $invalid) {
+        foreach ([['crew_multiplier' => 0.0009], ['crew_multiplier' => 100.001], ['crew_multiplier' => 3.0001], ['planned_headcount' => -1]] as $invalid) {
             try {
                 $this->wallboard->upsertStaffing($this->actor->tenant_id, [...$identity, ...$invalid], $this->actor);
                 $this->fail('Invalid staffing must fail validation.');
@@ -133,7 +134,7 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame('json_import', $first->source);
         $this->assertSame(8, $first->planned_headcount);
         $this->assertSame(6, $first->actual_headcount);
-        $this->assertSame('3.00', $first->crew_multiplier);
+        $this->assertSame('3.000', $first->crew_multiplier);
         $this->assertSame(44, $first->target_output);
         $this->assertSame($payload['lines'][0], $first->raw_payload['line']);
         $template = $this->wallboard->exportTemplate($tenant, '2026-12-07');
@@ -143,6 +144,66 @@ class WallboardStaffingTest extends TestCase
         $this->assertEqualsCanonicalizing([$this->line->code, $second->code], array_column($template['lines'], 'line_code'));
         $this->assertSame(44, collect($template['lines'])->firstWhere('line_code', $this->line->code)['target_output']);
         $this->assertSame(2, $this->wallboard->previewJsonImport($tenant, $template)['valid_count']);
+    }
+
+    public function test_row_aliases_resolve_each_calendar_occurrence_and_preserve_thousandths(): void
+    {
+        $tenant = $this->actor->tenant_id;
+        $day = Shift::create(['line_id' => $this->line->id, 'name' => 'Day shift', 'code' => 'DAY',
+            'start_time' => '06:00:00', 'end_time' => '18:00:00', 'days_of_week' => [1, 7], 'is_active' => true]);
+        $night = Shift::create(['line_id' => $this->line->id, 'name' => 'Night shift', 'code' => 'NIGHT',
+            'start_time' => '18:00:00', 'end_time' => '06:00:00', 'days_of_week' => [7], 'is_active' => true]);
+        $payload = [
+            ' Template ' => 'execution_shift_staffing', 'VERSION' => 1, 'Business Date' => '2026-12-06', 'Shift Code' => 'DAY',
+            "\u{884C}" => [
+                [' LINE CODE ' => $this->line->code, 'Crew Multiplier' => 0.001, 'Headcount' => 10],
+                ["\u{4EA7}\u{7EBF}\u{7F16}\u{7801}" => $this->line->code, "\u{73ED}\u{6B21}\u{7F16}\u{7801}" => 'NIGHT',
+                    "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}" => 100.000, "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}" => 8],
+                ['line_code' => $this->line->code, "\u{751F}\u{4EA7}\u{65E5}\u{671F}" => '2026-12-07', 'crew_multiplier' => 1.234],
+            ],
+        ];
+        $import = $this->wallboard->commitJsonImport($tenant, $payload, $this->actor);
+        $this->assertSame(3, $import['imported_count']);
+        $this->assertSame([$day->id, $night->id, $day->id], collect($import['staffing'])->pluck('shift_id')->all());
+        $this->assertSame(['0.001', '100.000', '1.234'], collect($import['staffing'])->pluck('crew_multiplier')->all());
+        $this->assertDatabaseHas('execution_shift_staffing', ['line_id' => $this->line->id, 'business_date' => '2026-12-07', 'shift_id' => $day->id]);
+        $rowOnly = $this->wallboard->previewJsonImport($tenant, ['template' => 'execution_shift_staffing', 'version' => 1, 'rows' => [
+            ['line_code' => $this->line->code, 'business_date' => '2026-12-07', 'shift_code' => 'DAY', 'crew_multiplier' => 2.005],
+        ]]);
+        $this->assertSame(1, $rowOnly['valid_count']);
+        $this->assertSame($day->id, $rowOnly['rows'][0]['data']['shift_id']);
+
+        $payload["\u{884C}"][] = ['line_code' => $this->line->code, 'shift_code' => 'NIGHT', 'business_date' => '2026-12-07'];
+        $payload["\u{884C}"][] = ['line_code' => $this->line->code, 'shift_name' => $day->name, 'business_date' => '2026-12-06'];
+        $payload["\u{884C}"][] = ['line_code' => $this->line->code, 'Line Code' => $this->line->code, 'crew_multiplier' => 3.1234];
+        try {
+            $this->wallboard->commitJsonImport($tenant, $payload, $this->actor);
+            $this->fail('Invalid or repeated occurrences must prevent the import.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('rows.0.line_code', $exception->errors());
+            $this->assertArrayHasKey('rows.3.shift_code', $exception->errors());
+            $this->assertArrayHasKey('rows.4.line_code', $exception->errors());
+            $this->assertArrayHasKey('rows.5.line_code', $exception->errors());
+            $this->assertArrayHasKey('rows.5.crew_multiplier', $exception->errors());
+        }
+        $this->assertDatabaseCount('execution_shift_staffing', 3);
+    }
+
+    public function test_line_codes_use_exact_string_matching_and_ambiguous_names_are_rejected(): void
+    {
+        $tenant = $this->actor->tenant_id;
+        $padded = Line::factory()->create(['tenant_id' => $tenant, 'code' => '001', 'name' => 'Shared line name']);
+        $unpadded = Line::factory()->create(['tenant_id' => $tenant, 'code' => '1', 'name' => 'Shared line name']);
+
+        $preview = $this->wallboard->previewJsonImport($tenant, ['business_date' => '2026-12-06', 'lines' => [
+            ['line_code' => '1'], ['line_code' => '001'], ['line_code' => '01'], ['line' => 'Shared line name'],
+        ]]);
+        $this->assertSame($unpadded->id, $preview['rows'][0]['line']['id']);
+        $this->assertSame($padded->id, $preview['rows'][1]['line']['id']);
+        $this->assertNull($preview['rows'][2]['line']);
+        $this->assertNull($preview['rows'][3]['line']);
+        $this->assertStringContainsString('ambiguous', $preview['rows'][3]['errors']['line_code'][0]);
+        $this->assertSame(2, $preview['valid_count']);
     }
 
     public function test_business_date_output_and_two_recorded_hours_use_the_fixed_multiplier(): void
@@ -206,9 +267,9 @@ class WallboardStaffingTest extends TestCase
             'serial_unit_id' => $pending->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
             'release_id' => $release, 'ordinal' => 2, 'created_at' => now()->subMinutes(10),
         ]);
-        DB::table('execution_holds')->insert([
+        $validHold = DB::table('execution_holds')->insertGetId([
             'batch_id' => $batch->id, 'card_id' => $pendingCard, 'kind' => 'quality', 'step_no' => 1,
-            'reason' => 'Assembly inspection', 'raised_by' => $this->actor->id, 'created_at' => now(),
+            'reason' => 'Assembly inspection', 'raised_by' => $this->actor->id, 'created_at' => '2026-12-07 01:30:00',
         ]);
         DB::table('execution_ipqc')->insert([
             'card_id' => $pendingCard, 'step_no' => 1, 'cycle' => 1, 'passed' => false,
@@ -227,5 +288,78 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame(600, $line['bottlenecks'][0]['longest_elapsed_seconds']);
         $this->assertSame($alert->id, $snapshot['alerts'][0]['id']);
         $this->assertSame($pendingCard, $snapshot['holds'][0]['card_id']);
+
+        $wrongBatch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $foreign = SerialUnit::factory()->create([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => Tenant::factory()->create()->id,
+        ]);
+        $foreignCard = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $foreign->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id, 'release_id' => $release, 'ordinal' => 3,
+        ]);
+        DB::table('execution_holds')->insert(array_map(fn (array $keys) => [
+            ...$keys, 'kind' => 'quality', 'step_no' => 1, 'reason' => 'Invalid hold', 'raised_by' => $this->actor->id, 'created_at' => '2026-12-07 01:45:00',
+        ], [
+            ['batch_id' => $wrongBatch->id, 'card_id' => $pendingCard],
+            ['batch_id' => $batch->id, 'card_id' => $foreignCard],
+        ]));
+
+        $unit->update(['status' => SerialUnit::STATUS_SCRAPPED]);
+        $legacyScrap = SerialUnit::factory()->create([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant, 'status' => SerialUnit::STATUS_SCRAPPED,
+        ]);
+        DB::table('execution_cards')->insert([
+            'serial_unit_id' => $legacyScrap->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 4, 'completed_at' => $completed,
+        ]);
+        $snapshot = $this->wallboard->snapshot($tenant, $window['business_date']);
+        $legacyReport = app(ProductionShiftReport::class)->forDate($this->line, $this->actor, Carbon::parse($window['business_date']));
+        $this->assertSame([$validHold], array_column($snapshot['holds'], 'id'));
+        $this->assertSame([$validHold], $legacyReport['holds']->pluck('id')->all());
+        $this->assertSame(0, $snapshot['lines'][0]['good_output_today']);
+        $this->assertSame(0, $snapshot['summary']['good_output_today']);
+        $this->assertSame(2, $legacyReport['shifts'][0]['completed_units']);
+    }
+
+    public function test_fifteen_second_segments_are_multiplied_and_aggregated_before_rounding(): void
+    {
+        $tenant = $this->actor->tenant_id;
+        $day = '2026-12-06';
+        $shift = ExecutionShiftStaffing::DEFAULT_SHIFT;
+        $lines = [$this->line, Line::factory()->create(['tenant_id' => $tenant])];
+        foreach ($lines as $line) {
+            $this->actor->lines()->attach($line);
+            $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $tenant]);
+            $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+            $station = Workstation::factory()->create(['line_id' => $line->id]);
+            $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant]);
+            $release = DB::table('execution_releases')->insertGetId([
+                'work_order_id' => $order->id, 'product_revision_id' => ProductRevision::factory()->create()->id,
+                'version' => 1, 'plan' => Execution::json(['steps' => []]), 'created_at' => now(),
+            ]);
+            DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+            $card = DB::table('execution_cards')->insertGetId([
+                'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id, 'release_id' => $release, 'ordinal' => 1,
+            ]);
+            $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
+            $bounds = ['shift_started_at' => $day.' 06:00:00', 'shift_ends_at' => $day.' 18:00:00'];
+            $run = DB::table('execution_time_runs')->insertGetId([
+                ...$bounds, 'pass_id' => $pass, 'workstation_id' => $station->id, 'coordinator_id' => $this->actor->id, 'state' => 'completed',
+            ]);
+            DB::table('execution_time_segments')->insert([
+                ...$bounds, 'run_id' => $run, 'user_id' => $this->actor->id, 'business_date' => $day, 'shift_name' => $shift,
+                'started_at' => $day.' 07:00:00', 'ended_at' => $day.' 07:00:15', 'source' => 'manual',
+            ]);
+            $this->wallboard->upsertStaffing($tenant, ['line_id' => $line->id, 'business_date' => $day, 'crew_multiplier' => 3], $this->actor);
+            $report = app(ProductionShiftReport::class)->forDate($line, $this->actor, Carbon::parse($day))['shifts'][0];
+            $this->assertSame(15, $report['recorded_man_seconds']);
+            $this->assertSame(45.0, $report['crew_adjusted_man_seconds']);
+            $this->assertSame(0.01, $report['crew_adjusted_man_hours']);
+        }
+
+        $snapshot = $this->wallboard->snapshot($tenant, $day);
+        $this->assertSame([0.0, 0.0], array_column($snapshot['lines'], 'recorded_man_hours'));
+        $this->assertSame([0.01, 0.01], array_column($snapshot['lines'], 'crew_adjusted_man_hours'));
+        $this->assertSame(0.01, $snapshot['summary']['recorded_man_hours']);
+        $this->assertSame(0.03, $snapshot['summary']['crew_adjusted_man_hours']);
     }
 }

@@ -22,14 +22,18 @@ use Illuminate\Validation\ValidationException;
 class WallboardService
 {
     private const ALIASES = [
+        'template' => ['template', "\u{6A21}\u{677F}"],
+        'version' => ['version', "\u{7248}\u{672C}"],
         'template_name' => ['template_name', "\u{6A21}\u{677F}\u{540D}\u{79F0}"],
-        'business_date' => ['business_date', 'date', "\u{65E5}\u{671F}"],
+        'business_date' => ['business_date', 'business date', 'date', "\u{65E5}\u{671F}", "\u{751F}\u{4EA7}\u{65E5}\u{671F}"],
         'shift_name' => ['shift', 'shift_name', "\u{73ED}\u{6B21}"],
+        'shift_code' => ['shift_code', 'shift code', "\u{73ED}\u{6B21}\u{7F16}\u{7801}"],
         'lines' => ['lines', "\u{4EA7}\u{7EBF}\u{5217}\u{8868}"],
-        'line_code' => ['line_code', 'line', "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}", "\u{4EA7}\u{7EBF}"],
+        'rows' => ['rows', "\u{884C}"],
+        'line_code' => ['line_code', 'line code', 'line', "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}", "\u{4EA7}\u{7EBF}"],
         'planned_headcount' => ['planned_headcount', "\u{5E94}\u{5230}\u{4EBA}\u{6570}", "\u{8BA1}\u{5212}\u{4EBA}\u{6570}"],
-        'actual_headcount' => ['actual_headcount', 'headcount', "\u{5B9E}\u{5230}\u{4EBA}\u{6570}", "\u{51FA}\u{52E4}\u{4EBA}\u{6570}"],
-        'crew_multiplier' => ['crew_multiplier', 'multiplier', "\u{5B9A}\u{5C97}\u{4EBA}\u{6570}", "\u{5DE5}\u{65F6}\u{7CFB}\u{6570}"],
+        'actual_headcount' => ['actual_headcount', 'headcount', "\u{5B9E}\u{5230}\u{4EBA}\u{6570}", "\u{51FA}\u{52E4}\u{4EBA}\u{6570}", "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}"],
+        'crew_multiplier' => ['crew_multiplier', 'crew multiplier', 'multiplier', "\u{5B9A}\u{5C97}\u{4EBA}\u{6570}", "\u{5DE5}\u{65F6}\u{7CFB}\u{6570}", "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}"],
         'target_output' => ['target_output', 'target', "\u{8BA1}\u{5212}\u{4EA7}\u{91CF}", "\u{76EE}\u{6807}\u{4EA7}\u{91CF}"],
         'notes' => ['notes', 'remark', "\u{5907}\u{6CE8}"],
     ];
@@ -37,9 +41,17 @@ class WallboardService
     private const STAFFING_RULES = [
         'planned_headcount' => 'required|integer|min:0|max:2147483647',
         'actual_headcount' => 'required|integer|min:0|max:2147483647',
-        'crew_multiplier' => 'required|numeric|between:0.1,50',
+        'crew_multiplier' => 'required|numeric|decimal:0,3|between:0.001,100',
         'target_output' => 'nullable|integer|min:0|max:2147483647',
         'notes' => 'nullable|string',
+    ];
+
+    private const HEADER_FIELDS = ['template', 'version', 'template_name', 'business_date', 'shift_name', 'shift_code', 'rows', 'lines'];
+
+    private const OCCURRENCE_RULES = [
+        'business_date' => 'required|date_format:Y-m-d',
+        'shift_name' => 'nullable|string|max:64',
+        'shift_code' => 'nullable|string|max:50',
     ];
 
     public function __construct(private ProductionShiftReport $report, private ProductionTimeService $time) {}
@@ -54,8 +66,8 @@ class WallboardService
         $orders = WorkOrder::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId)
             ->whereIn('line_id', $lines->modelKeys())->get(['id', 'line_id', 'order_no', 'status', 'planned_qty']);
         $orderLines = $orders->pluck('line_id', 'id');
-        $holds = DB::table('execution_holds as h')->join('batches as b', 'b.id', '=', 'h.batch_id')
-            ->whereNull('b.deleted_at')->whereIn('b.work_order_id', $orders->modelKeys())->whereNull('h.cleared_at')
+        $holds = ProductionShiftReport::holdsForTenant($tenantId)
+            ->whereIn('b.work_order_id', $orders->modelKeys())->whereNull('h.cleared_at')
             ->latest('h.created_at')->get(['h.id', 'b.work_order_id', 'h.batch_id', 'h.card_id', 'h.step_no', 'h.kind', 'h.reason', 'h.created_at'])
             ->map(fn ($hold) => [...(array) $hold, 'line_id' => $orderLines[$hold->work_order_id]]);
         $alerts = Issue::open()->whereIn('work_order_id', $orders->modelKeys())->with('issueType:id,severity')
@@ -79,8 +91,8 @@ class WallboardService
             'active_stations_count', 'total_stations_count'] as $key) {
             $summary[$key] = $metrics->sum($key);
         }
-        foreach (['recorded_man_hours', 'crew_adjusted_man_hours'] as $key) {
-            $summary[$key] = round($metrics->sum($key), 2);
+        foreach (['recorded', 'crew_adjusted'] as $kind) {
+            $summary[$kind.'_man_hours'] = round($metrics->sum($kind.'_man_seconds') / 3600, 2);
         }
         $summary['first_pass_yield_pct'] = $this->yield($metrics->sum('first_pass_units'), $metrics->sum('evaluated_units'));
 
@@ -120,11 +132,10 @@ class WallboardService
         $shifts = collect($this->report->forWallboard($line, $day)['shifts'])
             ->when($shiftName !== null, fn (Collection $rows) => $rows->where('name', $shiftName));
         $selectedStaff = $staffing->when($shiftName !== null, fn (Collection $rows) => $rows->where('shift_name', $shiftName));
-        $seconds = $shifts->sum(fn ($shift) => collect($shift['workers'])->sum('seconds'));
-        $adjustedSeconds = $shifts->sum(fn ($shift) => collect($shift['workers'])->sum('seconds') * $shift['crew_multiplier']);
+        $seconds = $shifts->sum('recorded_man_seconds');
+        $adjustedSeconds = $shifts->sum('crew_adjusted_man_seconds');
         // A whole-day view weights each shift's multiplier by its recorded worker time.
         $multiplier = $seconds > 0 ? $adjustedSeconds / $seconds : (float) ($selectedStaff->first()?->crew_multiplier ?? 1);
-        $recordedHours = round($seconds / 3600, 2);
         $completed = $shifts->flatMap(fn ($shift) => $shift['completed_card_ids'] ?? [])->unique();
         [$periodFailures, $previousFailures] = $this->qualityFailures($line, $day, $shiftName, $orders->pluck('id'), $completed);
         $defects = $periodFailures->merge($previousFailures)->unique();
@@ -146,7 +157,7 @@ class WallboardService
             },
             'active_work_orders' => $activeOrders->all(),
             'planned_output' => $targets->isNotEmpty() ? $targets->sum('target_output') : $activeOrders->sum('planned_qty'),
-            'good_output_today' => $shifts->sum('completed_units'),
+            'good_output_today' => $completed->count(),
             'ng_or_held_count' => $heldCards->merge($periodFailures)->unique()->count(),
             'wip_units_count' => $wip->count(),
             'first_pass_units' => $firstPass,
@@ -155,8 +166,10 @@ class WallboardService
             'planned_headcount' => $selectedStaff->sum('planned_headcount'),
             'actual_headcount' => $selectedStaff->sum('actual_headcount'),
             'crew_multiplier' => $multiplier,
-            'recorded_man_hours' => $recordedHours,
-            'crew_adjusted_man_hours' => round($recordedHours * $multiplier, 2),
+            'recorded_man_seconds' => $seconds,
+            'crew_adjusted_man_seconds' => $adjustedSeconds,
+            'recorded_man_hours' => round($seconds / 3600, 2),
+            'crew_adjusted_man_hours' => round($adjustedSeconds / 3600, 2),
             'active_stations_count' => $activeStations,
             'total_stations_count' => $stations->count(),
             'bottlenecks' => $this->bottlenecks($wip, $cardHolds, $batchHolds),
@@ -266,57 +279,78 @@ class WallboardService
 
     public function previewJsonImport(int $tenantId, array $payload): array
     {
-        $header = [
-            'template_name' => $this->readAlias($payload, 'template_name'),
-            'business_date' => $this->readAlias($payload, 'business_date'),
-            'shift_name' => $this->readAlias($payload, 'shift_name') ?? ExecutionShiftStaffing::DEFAULT_SHIFT,
-            'lines' => $this->readAlias($payload, 'lines'),
-        ];
-        $validator = Validator::make($header, [
-            'template_name' => 'nullable|string|max:128', 'business_date' => 'required|date_format:Y-m-d',
-            'shift_name' => 'required|string|max:64', 'lines' => 'required|array|list',
-        ]);
-        $errors = $validator->errors()->toArray();
+        [$header, $errors] = $this->normalizeImportKeys($payload, self::HEADER_FIELDS);
+        $listKey = array_key_exists('rows', $header) ? 'rows' : 'lines';
+        $errors = array_merge_recursive($errors, Validator::make($header, [
+            'template' => 'sometimes|required|in:execution_shift_staffing', 'version' => 'sometimes|required|integer|in:1',
+            'template_name' => 'nullable|string|max:128', 'business_date' => 'nullable|date_format:Y-m-d',
+            'shift_name' => 'nullable|string|max:64|prohibits:shift_code', 'shift_code' => 'nullable|string|max:50',
+            $listKey => 'required|array|list|max:1000',
+        ])->errors()->toArray());
+        if (array_key_exists('rows', $header) && array_key_exists('lines', $header)) {
+            $errors['rows'][] = 'Provide a single list of staffing rows.';
+        }
         $lines = $this->lines($tenantId)->get(['id', 'code', 'name']);
+        $shifts = Shift::active()->get();
         $rows = [];
-        foreach (is_array($header['lines']) ? $header['lines'] : [] as $index => $row) {
-            $input = is_array($row) ? $row : [];
-            $lineCode = $this->readAlias($input, 'line_code');
-            $data = $this->defaults();
-            foreach (array_keys(self::STAFFING_RULES) as $key) {
-                $data[$key] = $this->readAlias($input, $key) ?? $data[$key];
+        $inputRows = $header[$listKey] ?? [];
+        foreach (is_array($inputRows) ? array_slice($inputRows, 0, 1000, true) : [] as $index => $row) {
+            [$input, $rowErrors, $keys] = $this->normalizeImportKeys(is_array($row) ? $row : [], [
+                'line_code', ...array_keys(self::OCCURRENCE_RULES), ...array_keys(self::STAFFING_RULES),
+            ]);
+            $occurrence = array_intersect_key($header, self::OCCURRENCE_RULES);
+            if (isset($input['shift_code']) || isset($input['shift_name'])) {
+                unset($occurrence['shift_code'], $occurrence['shift_name']);
             }
-            $rowErrors = Validator::make(['line_code' => $lineCode, ...$data], [
-                'line_code' => 'required|string', ...self::STAFFING_RULES,
-            ])->errors()->toArray();
-            $line = is_string($lineCode) ? $lines->firstWhere('code', trim($lineCode)) : null;
+            $defaults = $this->defaults();
+            if ($listKey === 'rows') {
+                unset($defaults['crew_multiplier']);
+            }
+            $data = [...$defaults, ...$occurrence, ...$input];
+            $rowErrors = array_merge_recursive($rowErrors, Validator::make($data, [
+                'line_code' => 'required|string|max:50',
+                ...self::OCCURRENCE_RULES, 'shift_name' => self::OCCURRENCE_RULES['shift_name'].'|prohibits:shift_code',
+                'shift_code' => self::OCCURRENCE_RULES['shift_code'].($listKey === 'rows' ? '|required_without:shift_name' : ''),
+                ...self::STAFFING_RULES,
+            ])->errors()->toArray());
+            $lineCode = $data['line_code'] ?? null;
+            $matches = is_string($lineCode) ? $lines->filter(fn (Line $line) => $line->code === $lineCode) : collect();
             $warnings = [];
-            if (! $line && is_string($lineCode)) {
-                $matches = $lines->where('name', trim($lineCode));
+            if ($matches->isEmpty() && is_string($lineCode) && in_array($keys['line_code'], ['line', "\u{4EA7}\u{7EBF}"], true)) {
+                $matches = $lines->filter(fn (Line $line) => $line->name === $lineCode);
                 if ($matches->count() === 1) {
-                    $line = $matches->first();
                     $warnings[] = 'Resolved the line by name. Use the line code in future imports.';
                 }
             }
+            $line = $matches->count() === 1 ? $matches->first() : null;
             if (! $line && ! isset($rowErrors['line_code'])) {
-                $rowErrors['line_code'][] = 'No active line matches this code.';
+                $rowErrors['line_code'][] = $matches->isEmpty() ? 'No active line matches this code.' : 'The line is ambiguous.';
             }
-            $rows[] = ['index' => $index, 'line_code' => $lineCode, 'line' => $line?->only(['id', 'code', 'name']),
-                'data' => $data, 'warnings' => $warnings, 'errors' => $rowErrors];
+            if ($line && ! array_intersect_key($rowErrors, self::OCCURRENCE_RULES)) {
+                try {
+                    $data = [...$data, ...$this->importShift($line, $data, $shifts)];
+                } catch (ValidationException $exception) {
+                    $rowErrors = array_merge_recursive($rowErrors, $exception->errors());
+                }
+            }
+            $rows[$index] = ['index' => $index, 'line_code' => $lineCode, 'line' => $line?->only(['id', 'code', 'name']),
+                'data' => array_intersect_key($data, [...self::STAFFING_RULES, ...self::OCCURRENCE_RULES, 'shift_id' => true]),
+                'warnings' => $warnings, 'errors' => $rowErrors];
         }
 
-        $duplicates = collect($rows)->pluck('line.id')->filter()->duplicates();
-        foreach ($rows as &$row) {
-            if ($row['line'] && $duplicates->contains($row['line']['id'])) {
-                $row['errors']['line_code'][] = 'This line appears more than once.';
+        $occurrences = collect($rows)->filter(fn (array $row) => array_key_exists('shift_id', $row['data']))
+            ->groupBy(fn (array $row) => json_encode([$row['line']['id'], $row['data']['business_date'], $row['data']['shift_name']], JSON_THROW_ON_ERROR));
+        foreach ($occurrences->filter(fn (Collection $group) => $group->count() > 1) as $group) {
+            foreach ($group as $row) {
+                $rows[$row['index']]['errors']['line_code'][] = 'This line, date, and shift appear more than once.';
             }
         }
-        unset($row);
         $invalidRows = collect($rows)->where('errors', '!=', [])->count();
 
         return [
-            'template_name' => $header['template_name'], 'business_date' => $header['business_date'], 'shift_name' => $header['shift_name'],
-            'rows' => $rows, 'errors' => $errors, 'valid_count' => $errors ? 0 : count($rows) - $invalidRows,
+            'template_name' => $header['template_name'] ?? null, 'business_date' => $header['business_date'] ?? null,
+            'shift_name' => $header['shift_name'] ?? ExecutionShiftStaffing::DEFAULT_SHIFT, 'shift_code' => $header['shift_code'] ?? null,
+            'rows' => array_values($rows), 'errors' => $errors, 'valid_count' => $errors ? 0 : count($rows) - $invalidRows,
             'error_count' => $errors ? max(1, count($rows)) : $invalidRows,
         ];
     }
@@ -326,12 +360,14 @@ class WallboardService
         abort_unless($actor->tenant_id === $tenantId, 403);
 
         return DB::transaction(function () use ($tenantId, $payload, $actor) {
+            [$header] = $this->normalizeImportKeys($payload, self::HEADER_FIELDS);
+            $listKey = array_key_exists('rows', $header) ? 'rows' : 'lines';
             $preview = $this->previewJsonImport($tenantId, $payload);
             if ($preview['error_count']) {
                 $errors = $preview['errors'];
                 foreach ($preview['rows'] as $row) {
                     foreach ($row['errors'] as $field => $messages) {
-                        $errors['lines.'.$row['index'].'.'.$field] = $messages;
+                        $errors[$listKey.'.'.$row['index'].'.'.$field] = $messages;
                     }
                 }
 
@@ -340,16 +376,15 @@ class WallboardService
             $ids = collect($preview['rows'])->pluck('line.id');
             $locked = $this->lines($tenantId)->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
             $results = [];
+            $rawHeader = collect($payload)->reject(fn ($value, $key) => in_array(mb_strtolower(trim((string) $key)), self::ALIASES[$listKey], true))->all();
             foreach ($preview['rows'] as $row) {
                 $lineId = $row['line']['id'];
                 if ($locked->get($lineId)?->code !== $row['line']['code']) {
-                    throw ValidationException::withMessages(['lines.'.$row['index'].'.line_code' => 'The resolved line changed. Preview the import again.']);
+                    throw ValidationException::withMessages([$listKey.'.'.$row['index'].'.line_code' => 'The resolved line changed. Preview the import again.']);
                 }
                 $results[] = $this->saveStaffing($tenantId, [
-                    ...$row['data'], 'line_id' => $lineId, 'business_date' => $preview['business_date'],
-                    'shift_name' => $preview['shift_name'], 'template_name' => $preview['template_name'],
-                    'raw_payload' => ['header' => collect($payload)->except(self::ALIASES['lines'])->all(),
-                        'line' => $this->readAlias($payload, 'lines')[$row['index']]],
+                    ...array_diff_key($row['data'], ['shift_code' => true]), 'line_id' => $lineId, 'template_name' => $preview['template_name'],
+                    'raw_payload' => ['header' => $rawHeader, 'line' => $header[$listKey][$row['index']]],
                 ], $actor, 'json_import');
             }
 
@@ -383,15 +418,56 @@ class WallboardService
         return ['planned_headcount' => 0, 'actual_headcount' => 0, 'crew_multiplier' => 1.0, 'target_output' => null, 'notes' => null];
     }
 
-    private function readAlias(array $input, string $field): mixed
+    private function normalizeImportKeys(array $input, array $fields): array
     {
-        foreach (self::ALIASES[$field] as $key) {
-            if (array_key_exists($key, $input)) {
-                return $input[$key];
+        $aliases = [];
+        foreach ($fields as $field) {
+            foreach (self::ALIASES[$field] as $alias) {
+                $aliases[$alias] = $field;
+            }
+        }
+        $data = [];
+        $errors = [];
+        $keys = [];
+        foreach ($input as $key => $value) {
+            $alias = mb_strtolower(trim((string) $key));
+            $field = $aliases[$alias] ?? null;
+            if ($field === null) {
+                $errors['unknown'][] = 'Unknown field: '.$key;
+            } elseif (array_key_exists($field, $data)) {
+                $errors[$field][] = 'Multiple keys were supplied for this field.';
+            } else {
+                $data[$field] = is_string($value) && $field !== 'notes' ? trim($value) : $value;
+                $keys[$field] = $alias;
             }
         }
 
-        return null;
+        return [$data, $errors, $keys];
+    }
+
+    private function importShift(Line $line, array $data, Collection $shifts): array
+    {
+        $day = Carbon::parse($data['business_date'])->startOfDay();
+        $eligible = Shift::effectiveOn($line->id, $shifts, isoDow: $day->isoWeekday());
+        $field = isset($data['shift_code']) ? 'shift_code' : 'shift_name';
+        $identifier = $data[$field] ?? ExecutionShiftStaffing::DEFAULT_SHIFT;
+        $matches = $eligible->filter(fn (Shift $shift) => ($field === 'shift_code' ? $shift->code : $shift->name) === $identifier);
+        if ($matches->count() === 1) {
+            $shift = $matches->first();
+            if ($eligible->filter(fn (Shift $candidate) => $candidate->name === $shift->name)->count() === 1) {
+                return ['shift_id' => $shift->id, 'shift_name' => $shift->name, 'shift_code' => $shift->code];
+            }
+        }
+        if ($field === 'shift_name' && $matches->isEmpty()) {
+            foreach ([6, 18] as $hour) {
+                $window = $this->time->window($line->id, $day->copy()->setHour($hour));
+                if (! $window->shift && $this->time->shiftSnapshot($window)['name'] === $identifier) {
+                    return ['shift_id' => null, 'shift_name' => $identifier, 'shift_code' => null];
+                }
+            }
+        }
+
+        throw ValidationException::withMessages([$field => 'The shift could not be resolved uniquely for this line and business date.']);
     }
 
     private function lines(int $tenantId): Builder
