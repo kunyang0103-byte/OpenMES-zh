@@ -1,0 +1,717 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, GitBranch, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Undo2 } from 'lucide-react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import Button from '../../components/ui/Button.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { choices, numberOrNull, referenceChoices } from './InspectionSheetBuilder.jsx';
+import RouteFlowCanvas, { layoutRoute, routePaletteType } from './RouteFlowCanvas.jsx';
+import RouteSimulateModal from './RouteSimulateModal.jsx';
+import StandardActionsDrawer from './StandardActionsDrawer.jsx';
+import StepInspectorDrawer from './StepInspectorDrawer.jsx';
+import { connectionProblem, edgeKey, localStepIssues, normalizeDesign, routeErrors } from './routeGraphHelper.js';
+
+const routesPath = '/engineering/routes';
+const engineeringApi = MES_API + '/engineering';
+const routeEndpoint = MES_API + routesPath;
+const qualityLabels = { pending: '待质量签核', reviewed: '已签核', invalid: '待校验', not_required: '无需签核' };
+const keyPattern = '[a-z][a-z0-9_]{0,39}';
+const none = [{ value: '', label: '请选择' }];
+const sections = [
+    { value: 'base', label: '基础信息' }, { value: 'bom', label: 'BOM 分配' },
+    { value: 'fqc', label: 'FQC 终检清单' }, { value: 'options', label: '产品选配项' },
+];
+const controlsError = (error) => error.status === 409 && error.code === 'STALE_DRAFT';
+const copyId = (prefix) => prefix + newOperationId().replaceAll('-', '');
+const emptyHistory = { past: [], present: null, future: [] };
+
+function RoutesIndex() {
+    const [query, setQuery] = useState('');
+    const [page, setPage] = useState(1);
+    const [response, setResponse] = useState(null);
+    const [error, setError] = useState('');
+    const [retry, setRetry] = useState(0);
+    useEffect(() => {
+        const controller = new AbortController();
+        setResponse(null);
+        setError('');
+        api(routeEndpoint + '?' + new URLSearchParams({ q: query, page }), { signal: controller.signal })
+            .then((result) => { if (!controller.signal.aborted) setResponse(result); })
+            .catch((failure) => { if (!controller.signal.aborted) setError(failure.message); });
+        return () => controller.abort();
+    }, [page, query, retry]);
+
+    return <PageTransition className="mes-stack">
+        <header className="mes-page-heading"><h1>工艺路线</h1><p>按已发布的产品版本编制路线、独立签核和发布快照。</p></header>
+        <div className="mes-card rd-fields">
+            <form className="rd-search" onSubmit={(event) => event.preventDefault()}>
+                <Input label="搜索产品或版本" placeholder="产品编码、产品名称或版本号" value={query} maxLength={120}
+                    onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+            </form>
+            {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
+            {!response && !error && <p role="status">正在加载已发布的产品版本…</p>}
+            {response && <div className="mes-table">
+                <div className="mes-table__scroll"><table>
+                    <thead><tr>{['产品', '产品版本', '最新发布', '草稿', '质量签核', '工艺模板', '操作'].map((label) =>
+                        <th key={label} scope="col">{label}</th>)}</tr></thead>
+                    <tbody>{response.data.map((row) => <tr key={row.id}>
+                        <td><strong>{row.product.name}</strong><small className="rd-code">{row.product.code}</small></td>
+                        <td>{row.revision_code}</td>
+                        <td>{row.published ? <span className="rd-pill">v{row.published.version}</span> : '—'}</td>
+                        <td>{row.has_draft ? <span className="rd-pill rd-pill--teal">v0 草稿中</span> : '—'}</td>
+                        <td>{qualityLabels[row.quality_review_status] ?? '—'}</td>
+                        <td>{row.template?.name ?? '—'}</td>
+                        <td><Link className="mes-button mes-button--secondary" to={routesPath + '/' + row.id}><GitBranch size={16} />打开画布</Link></td>
+                    </tr>)}
+                    {!response.data.length && <tr><td colSpan={7}>没有匹配的产品版本。</td></tr>}</tbody>
+                </table></div>
+            </div>}
+            {response?.meta?.last_page > 1 && <div className="mes-button-row">
+                <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                <span>第 {page} 页，共 {response.meta.last_page} 页</span>
+                <Button variant="secondary" disabled={page >= response.meta.last_page} onClick={() => setPage(page + 1)}>下一页</Button>
+            </div>}
+        </div>
+    </PageTransition>;
+}
+
+function BomConfig({ design, data, update }) {
+    const { bom, steps, source } = design;
+    const stepOptions = [...none, ...steps.map(({ id, name, number }) => ({ value: id, label: number + ' · ' + (name || id) }))];
+    const assign = (index, changes) => update({ bom: bom.map((row, i) => i === index ? { ...row, ...changes } : row) });
+    if (source === 'erp') {
+        const rows = data.erp_rows ?? [];
+        return <div className="rd-fields">
+            <strong>ERP BOM 分配</strong>
+            {!rows.length && <p>此产品版本暂无 ERP BOM 快照。</p>}
+            {rows.map((row) => <div className="rd-box rd-fields" key={row.key}>
+                <strong>{row.code} · {row.qty}</strong>
+                <Select label="安装工序" value={bom.find(({ key }) => key === row.key)?.step_id ?? ''} options={stepOptions}
+                    onChange={(event) => {
+                        const byKey = new Map(bom.map((assignment) => [assignment.key, assignment.step_id]));
+                        byKey.set(row.key, event.target.value || null);
+                        update({ bom: rows.map(({ key }) => ({ key, step_id: byKey.get(key) ?? null })) });
+                    }} />
+            </div>)}
+        </div>;
+    }
+    return <div className="rd-fields">
+        <strong>试制 BOM 分配</strong>
+        {bom.map((row, index) => <div className="rd-box rd-fields" key={index}>
+            <Select label="物料" value={row.id ?? ''} options={[...none, ...referenceChoices(data.materials)]}
+                onChange={(event) => assign(index, { id: numberOrNull(event.target.value) })} />
+            <div className="rd-grid">
+                <Input label="物料版本" maxLength={80} value={row.revision ?? ''} onChange={(event) => assign(index, { revision: event.target.value })} />
+                <Input label="单台用量" inputMode="decimal" value={row.qty ?? ''} onChange={(event) => assign(index, { qty: event.target.value })} />
+            </div>
+            <Select label="安装工序" value={row.step_id ?? ''} options={stepOptions} onChange={(event) => assign(index, { step_id: event.target.value || null })} />
+            <Button variant="ghost" onClick={() => update({ bom: bom.filter((_, i) => i !== index) })}>删除物料分配</Button>
+        </div>)}
+        <Button variant="secondary" disabled={bom.length >= 500} onClick={() => update({ bom: [...bom, { id: null, qty: '1', step_id: null }] })}>添加试制物料</Button>
+    </div>;
+}
+
+function RouteOptions({ graph, onChange }) {
+    const { options, conditions } = graph;
+    const replaceOption = (index, next, transform = (rule) => rule) => onChange({
+        ...graph,
+        options: options.map((option, i) => i === index ? next : option),
+        conditions: conditions.map(transform).filter(Boolean),
+    });
+    const uniqueId = (value, entries, id) => new RegExp('^' + keyPattern + '$').test(value)
+        && entries.every((entry) => entry.id === id || entry.id !== value);
+    function rename(event, entries, oldId, apply) {
+        const id = event.target.value.trim();
+        if (id !== oldId && uniqueId(id, entries, oldId)) apply(id);
+        else event.target.value = oldId;
+    }
+    return <div className="rd-fields">
+        {options.map((option, index) => {
+            const values = option.values ?? [];
+            const change = (changes, transform) => replaceOption(index, { ...option, ...changes }, transform);
+            return <section className="rd-box rd-fields" key={option.id}>
+                <Input label="选配项名称" maxLength={100} value={option.label ?? ''} onChange={(event) => change({ label: event.target.value })} />
+                <Input label="选配项代码" maxLength={40} defaultValue={option.id} pattern={keyPattern}
+                    onBlur={(event) => rename(event, options, option.id, (id) =>
+                        change({ id }, (rule) => rule.option === option.id ? { ...rule, option: id } : rule))} />
+                {values.map((value, vi) => <div className="rd-fields" key={value.id}>
+                    <Input label={'选配值 ' + (vi + 1)} maxLength={100} value={value.label ?? ''} onChange={(event) =>
+                        change({ values: values.map((entry, i) => i === vi ? { ...entry, label: event.target.value } : entry) })} />
+                    <Input label="选配值代码" maxLength={40} defaultValue={value.id} pattern={keyPattern}
+                        onBlur={(event) => rename(event, values, value.id, (id) => change({
+                            values: values.map((entry, i) => i === vi ? { ...entry, id } : entry),
+                            selected: option.selected === value.id ? id : option.selected,
+                        }, (rule) => rule.option === option.id && rule.equals === value.id ? { ...rule, equals: id } : rule))} />
+                    <Button variant="ghost" disabled={values.length < 2} onClick={() => {
+                        const remaining = values.filter((entry) => entry.id !== value.id);
+                        change({ values: remaining, selected: option.selected === value.id ? remaining[0]?.id : option.selected },
+                            (rule) => rule.option === option.id && rule.equals === value.id ? null : rule);
+                    }}>删除选配值</Button>
+                </div>)}
+                <Button variant="secondary" disabled={values.length >= 12} onClick={() => {
+                    const id = copyId('value_');
+                    change({ values: [...values, { id, label: '' }], selected: option.selected ?? id });
+                }}>添加选配值</Button>
+                <Select label="默认选配值" value={option.selected ?? ''} options={values.map(({ id, label }) => ({ value: id, label: label || id }))}
+                    onChange={(event) => change({ selected: event.target.value })} />
+                <Button variant="ghost" onClick={() => onChange({
+                    ...graph, options: options.filter((entry) => entry.id !== option.id), conditions: conditions.filter((rule) => rule.option !== option.id),
+                })}>删除选配项</Button>
+            </section>;
+        })}
+        <Button variant="secondary" disabled={options.length >= 12} onClick={() => onChange({
+            ...graph,
+            options: [...options, { id: copyId('opt_'), label: '', selected: 'yes',
+                values: [{ id: 'yes', label: '启用' }, { id: 'no', label: '关闭' }] }],
+        })}>添加选配项</Button>
+    </div>;
+}
+
+function RoutePalette({ design, data, readOnly, onInsert, onUpdate }) {
+    const [collapsed, setCollapsed] = useState(false);
+    const [tab, setTab] = useState('base');
+    const update = (changes) => onUpdate((current) => ({ ...current, ...changes }));
+    const field = (key) => ({ value: design[key] ?? '', onChange: (event) => update({ [key]: event.target.value }) });
+    const disabled = readOnly || design.steps.length >= 60;
+    const insert = (id) => ({
+        disabled, onClick: () => onInsert(id), draggable: !disabled,
+        onDragStart: (event) => {
+            event.dataTransfer.setData(routePaletteType, id);
+            event.dataTransfer.effectAllowed = 'copy';
+        },
+    });
+
+    return <aside className={'rd-palette' + (collapsed ? ' rd-palette--collapsed' : '')} aria-label="工序和路线配置">
+        <header className="rd-panel-heading rd-row">
+            {!collapsed && <h2>工序与配置</h2>}
+            <Button variant="ghost" aria-label={collapsed ? '展开工序面板' : '收起工序面板'} aria-expanded={!collapsed}
+                onClick={() => setCollapsed(!collapsed)}>{collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</Button>
+        </header>
+        {!collapsed && <div className="rd-panel-body rd-fields">
+            {!readOnly && <>
+                <Button variant="secondary" {...insert('blank')}><Plus size={16} />新增空白工序</Button>
+                <details className="rd-box" open>
+                    <summary>工序模板</summary>
+                    <div className="rd-template-list rd-fields">
+                        {!data.operation_templates?.length && <small>暂无可复用工序模板。</small>}
+                        {data.operation_templates?.map(({ id, name }) => <Button key={id} variant="secondary"
+                            {...insert(String(id))}><Plus size={14} />{name}</Button>)}
+                    </div>
+                </details>
+            </>}
+            <AnimatedTabs tabs={sections} value={tab} onChange={setTab} label="路线配置" id="route-config" />
+            <fieldset disabled={readOnly} className="rd-fields" role="tabpanel" id={'route-config-panel-' + tab} aria-labelledby={'route-config-tab-' + tab}>
+                {tab === 'base' && <>
+                    <Input label="路线名称" maxLength={120} {...field('title')} />
+                    <label className="mes-field">备注<textarea className="mes-input" maxLength={1500} rows="3" {...field('notes')} /></label>
+                    <Select label="BOM 来源" value={design.source} options={choices({ erp: 'ERP 已发布 BOM', trial: '试制 BOM' })}
+                        onChange={(event) => {
+                            const source = event.target.value;
+                            update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(({ key }) => ({ key, step_id: null })) : [] });
+                        }} />
+                    {design.source === 'trial' && <Input label="试制参考号" maxLength={120} {...field('trial_ref')} />}
+                    <Select label="默认产线" value={design.line_id ?? ''} options={[...none, ...referenceChoices(data.lines)]}
+                        onChange={(event) => update({ line_id: numberOrNull(event.target.value) })} />
+                </>}
+                {tab === 'bom' && <BomConfig design={design} data={data} update={update} />}
+                {tab === 'fqc' && <>
+                    {design.fqc.map((check, index) => <div className="rd-fields" key={index}>
+                        <Input label={'终检项目 ' + (index + 1)} value={check} maxLength={200}
+                            onChange={(event) => update({ fqc: design.fqc.map((value, i) => i === index ? event.target.value : value) })} />
+                        {!readOnly && <Button variant="ghost" onClick={() => update({ fqc: design.fqc.filter((_, i) => i !== index) })}>删除终检项目</Button>}
+                    </div>)}
+                    {!readOnly && <Button variant="secondary" disabled={design.fqc.length >= 30} onClick={() => update({ fqc: [...design.fqc, ''] })}>添加终检项目</Button>}
+                </>}
+                {tab === 'options' && <RouteOptions graph={design.graph} onChange={(graph) => update({ graph })} />}
+            </fieldset>
+        </div>}
+    </aside>;
+}
+
+function RouteEditor({ revisionId }) {
+    const endpoint = routeEndpoint + '/' + encodeURIComponent(revisionId);
+    const navigate = useNavigate();
+    const { can } = useAuth();
+    const engineer = can('execution.engineer');
+    const quality = can('execution.quality');
+    const [data, setData] = useState(null);
+    const [pendingView, setPendingView] = useState(false);
+    const [history, setHistory] = useState(emptyHistory);
+    const [baseline, setBaseline] = useState('');
+    const [selected, setSelected] = useState(null);
+    const [focus, setFocus] = useState(null);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+    const [errors, setErrors] = useState([]);
+    const [conflict, setConflict] = useState(false);
+    const [saving, setSaving] = useState(null);
+    const [command, setCommand] = useState('');
+    const [confirmation, setConfirmation] = useState(null);
+    const [showActions, setShowActions] = useState(false);
+    const [simulate, setSimulate] = useState(false);
+    const lastSave = useRef(null);
+    const viewRequest = useRef(null);
+    const design = history.present;
+    const serialized = JSON.stringify(design);
+    const dirty = Boolean(design && serialized !== baseline);
+    const draft = data?.selected_version === 0 && Boolean(data.draft);
+    const readOnly = !engineer || !draft;
+    const token = data?.draft_token ?? data?.draft?.token;
+    const inspection = data?.inspection;
+    const busy = Boolean(command || pendingView);
+
+    const load = useCallback(async (version) => {
+        viewRequest.current?.abort();
+        const controller = new AbortController();
+        viewRequest.current = controller;
+        setPendingView(true);
+        setError('');
+        try {
+            const { data: view } = await api(endpoint + (version == null ? '' : '?version=' + version), { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            const next = view.design ? normalizeDesign(view.design) : null;
+            lastSave.current = null;
+            setSaving(null);
+            setHistory({ ...emptyHistory, present: next });
+            setBaseline(JSON.stringify(next));
+            setData(view);
+            setSelected(null);
+            setFocus(null);
+            setErrors(next ? routeErrors(view.inspection?.errors, next) : []);
+            setConflict(false);
+        } catch (failure) {
+            if (!controller.signal.aborted) setError(failure.message);
+        } finally {
+            if (!controller.signal.aborted) setPendingView(false);
+        }
+    }, [endpoint]);
+
+    useEffect(() => {
+        load();
+        return () => {
+            viewRequest.current?.abort();
+            lastSave.current = null;
+        };
+    }, [load]);
+
+    const update = useCallback((transform) => {
+        if (readOnly || busy) return;
+        setHistory(({ past, present, future }) => {
+            const next = transform(present);
+            if (JSON.stringify(next) === JSON.stringify(present)) return { past, present, future };
+            return { past: [...past.slice(-59), present], present: next, future: [] };
+        });
+        setErrors([]);
+        setNotice('');
+    }, [readOnly, busy]);
+
+    const travel = useCallback((forward) => {
+        if (readOnly || busy) return;
+        setHistory(({ past, present, future }) => {
+            if (forward && future.length) return { past: [...past, present], present: future[0], future: future.slice(1) };
+            if (!forward && past.length) return { past: past.slice(0, -1), present: past.at(-1), future: [present, ...future] };
+            return { past, present, future };
+        });
+        setErrors([]);
+    }, [readOnly, busy]);
+
+    useEffect(() => {
+        function keydown(event) {
+            if (!(event.ctrlKey || event.metaKey) || event.altKey
+                || event.target.closest?.('input, textarea, select, [contenteditable], dialog')) return;
+            const key = event.key.toLowerCase();
+            if (key === 'y' || key === 'z') {
+                event.preventDefault();
+                travel(key === 'y' || event.shiftKey);
+            }
+        }
+        globalThis.addEventListener('keydown', keydown);
+        return () => globalThis.removeEventListener('keydown', keydown);
+    }, [travel]);
+
+    useEffect(() => {
+        if (!dirty) return;
+        function beforeUnload(event) {
+            event.preventDefault();
+            event.returnValue = '';
+        }
+        globalThis.addEventListener('beforeunload', beforeUnload);
+        return () => globalThis.removeEventListener('beforeunload', beforeUnload);
+    }, [dirty]);
+
+    function guard(next) {
+        if (dirty) setConfirmation({ title: '放弃未保存修改？', message: '继续后将清除当前画布中的未保存修改。', label: '放弃并继续', action: next });
+        else next();
+    }
+
+    function reportFailure(failure, snapshot = design) {
+        if (controlsError(failure)) {
+            setConflict(true);
+            return;
+        }
+        setError(failure.message);
+        if (snapshot) setErrors(routeErrors(failure.details?.errors, snapshot));
+    }
+
+    async function save() {
+        if (readOnly || busy || conflict || !dirty || !token || saving === serialized) return;
+        const requestId = newOperationId();
+        const snapshot = design;
+        lastSave.current = requestId;
+        setSaving(serialized);
+        setError('');
+        setNotice('');
+        try {
+            let result;
+            try {
+                ({ data: result } = await api(endpoint + '/draft', {
+                    method: 'PUT', body: { token, request_id: requestId, design: snapshot },
+                }));
+            } catch (failure) {
+                if (lastSave.current !== requestId) return;
+                // A lost response can follow a successful save. The receipt lookup is read-only.
+                if (failure.status && !['IDEMPOTENCY_MISMATCH', 'invalid_json', 'unexpected_response'].includes(failure.code)) throw failure;
+                const { data: receipt } = await api(endpoint + '/draft/receipts/' + requestId).catch(() => { throw failure; });
+                if (lastSave.current !== requestId || receipt.request_id !== requestId || receipt.previous_token !== token) return;
+                const options = new URLSearchParams({ token: receipt.token });
+                const review = await api(endpoint + '/inspection?' + options).catch(() => null);
+                result = { save: receipt, draft: { token: receipt.token, design: snapshot }, inspection: review?.data };
+            }
+            const receipt = result.save;
+            if (lastSave.current !== requestId || receipt?.request_id !== requestId || receipt.previous_token !== token) return;
+            setData((view) => ({ ...view, draft: result.draft, draft_token: receipt.token, inspection: result.inspection }));
+            setBaseline(serialized);
+            setErrors(routeErrors(result.inspection?.errors, snapshot));
+            setNotice('草稿已保存。');
+        } catch (failure) {
+            if (lastSave.current === requestId) reportFailure(failure, snapshot);
+        } finally {
+            if (lastSave.current === requestId) setSaving(null);
+        }
+    }
+
+    async function mutate(kind) {
+        if (busy || saving) return;
+        const requests = {
+            start: ['/draft', 'POST', data.selected_version > 0 ? { version: data.selected_version } : {}],
+            discard: ['/draft', 'DELETE', { token }],
+            approve: ['/approve', 'POST', { token, fingerprint: inspection?.fingerprint }],
+            publish: ['/publish', 'POST', { token }],
+        };
+        const [path, method, body] = requests[kind];
+        setCommand(kind);
+        setError('');
+        setNotice('');
+        try {
+            const { data: result } = await api(endpoint + path, { method, body });
+            if (kind === 'approve') {
+                setData((view) => ({ ...view, draft: result.draft, draft_token: result.draft.token, inspection: result.inspection }));
+                setNotice('质量签核已记录。');
+            } else {
+                await load(kind === 'start' ? 0 : result.version);
+                if (kind === 'publish') setNotice('已发布 v' + result.version + ' 只读快照。');
+            }
+        } catch (failure) {
+            if (kind === 'approve' && failure.status === 403 && failure.message.includes('independent quality reviewer')) {
+                setError('需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。');
+            } else reportFailure(failure);
+        } finally {
+            setCommand('');
+        }
+    }
+
+    async function saveTemplate(step) {
+        if (readOnly || busy) return;
+        setCommand('template');
+        setError('');
+        setNotice('');
+        try {
+            const { data: template } = await api(engineeringApi + '/operation-templates', {
+                method: 'POST', body: { name: step.name, step },
+            });
+            setData((view) => ({ ...view, operation_templates: [...(view.operation_templates ?? []), template] }));
+            setNotice('已保存工序模板「' + template.name + '」。');
+        } catch (failure) {
+            reportFailure(failure);
+        } finally {
+            setCommand('');
+        }
+    }
+
+    function insertStep(choice, position) {
+        if (readOnly || busy || design.steps.length >= 60) return;
+        const template = data.operation_templates?.find(({ id }) => String(id) === choice)?.step;
+        if (!template && choice !== 'blank') return;
+        const stepId = copyId('step_');
+        const numbers = new Set(design.steps.map(({ number }) => Number(number)));
+        let number = Math.max(0, ...numbers) + 1;
+        if (number > 9999) {
+            number = 1;
+            while (numbers.has(number)) number++;
+        }
+        const actionIds = new Map((template?.actions ?? []).map(({ id }) => [id, copyId('act_')]));
+        const step = {
+            ...template, id: stepId, name: template?.name ?? '新工序', station_id: null,
+            number,
+            depends_on: [],
+            actions: (template?.actions ?? []).map((action) => ({
+                ...action, id: actionIds.get(action.id),
+                depends_on: (action.depends_on ?? []).map((id) => actionIds.get(id)).filter(Boolean),
+            })),
+        };
+        update((current) => ({
+            ...current, steps: [...current.steps, step],
+            graph: { ...current.graph, positions: position ? { ...current.graph.positions, [stepId]: position } : current.graph.positions },
+        }));
+        setSelected(stepId);
+        if (!position) setFocus({ id: stepId });
+    }
+
+    function moveSteps(entries) {
+        update((current) => ({ ...current, graph: { ...current.graph, positions: {
+            ...current.graph.positions,
+            ...Object.fromEntries(entries.map(([id, { x, y }]) => [
+                id, { x: Math.max(-100000, Math.min(100000, x)), y: Math.max(-100000, Math.min(100000, y)) },
+            ])),
+        } } }));
+    }
+
+    function connect(edge) {
+        const warning = connectionProblem(design.steps, design.graph.edges, edge);
+        if (warning) { setError(warning); return; }
+        setError('');
+        update((current) => ({ ...current, graph: { ...current.graph, edges: [...current.graph.edges, edge] } }));
+    }
+
+    function renameStep(id) {
+        const rename = (key) => key === selected ? id : key;
+        update((current) => ({
+            ...current,
+            steps: current.steps.map((step) => ({ ...step, id: rename(step.id), depends_on: step.depends_on?.map(rename) })),
+            bom: current.bom.map((row) => ({ ...row, step_id: rename(row.step_id) })),
+            graph: {
+                ...current.graph, edges: current.graph.edges.map(({ from, to }) => ({ from: rename(from), to: rename(to) })),
+                positions: Object.fromEntries(Object.entries(current.graph.positions).map(([key, position]) => [rename(key), position])),
+                conditions: current.graph.conditions.map((condition) => ({ ...condition, step_id: rename(condition.step_id) })),
+            },
+        }));
+        setSelected(id);
+    }
+
+    function removeStep() {
+        update((current) => {
+            const removed = new Set(current.steps.find(({ id }) => id === selected)?.actions.map(({ id }) => id));
+            return normalizeDesign({
+                ...current,
+                steps: current.steps.filter(({ id }) => id !== selected).map((step) => ({
+                    ...step, depends_on: step.depends_on?.filter((id) => id !== selected),
+                    actions: step.actions.map((action) => ({ ...action, depends_on: action.depends_on?.filter((id) => !removed.has(id)) })),
+                })),
+                bom: current.bom.map((row) => row.step_id === selected ? { ...row, step_id: null } : row),
+            });
+        });
+        setSelected(null);
+    }
+
+    function changeStep(next) {
+        update((current) => {
+            const original = current.steps.find(({ id }) => id === selected);
+            if (!original) return current;
+            const entry = typeof next === 'function' ? next(original) : next;
+            const retained = new Set(entry.actions.map(({ id }) => id));
+            const removed = new Set(original.actions.filter(({ id }) => !retained.has(id)).map(({ id }) => id));
+            return { ...current, steps: current.steps.map((step) => {
+                const updated = step.id === entry.id ? entry : step;
+                return removed.size ? { ...updated, actions: updated.actions.map((action) => ({
+                    ...action, depends_on: action.depends_on?.filter((id) => !removed.has(id)),
+                })) } : updated;
+            }) };
+        });
+    }
+
+    const problems = useMemo(() => Object.fromEntries((design?.steps ?? []).map((step) => [step.id, [
+        ...new Set([...(readOnly ? [] : localStepIssues(design, step)), ...errors.filter(({ stepId }) => stepId === step.id).map(({ message }) => message)]),
+    ]])), [design, errors, readOnly]);
+
+    const step = design?.steps.find(({ id }) => id === selected);
+    const reviewReason = dirty ? '保存修改后才能签核或发布。'
+        : !inspection?.valid ? '请校验并修正路线后再提交。'
+            : !inspection.requires_quality ? '当前路线无需质量签核。'
+                : inspection.reviewed ? (inspection.from_previous ? '已签核 · 沿用相同质量指纹的签核记录。' : '已签核')
+                    : '待质量签核 · 需由独立质量人员签核，草稿编辑人无法自签。';
+    const confirmMutation = (kind, title, message, label) => setConfirmation({
+        title, message, label, destructive: kind === 'discard', action: () => mutate(kind),
+    });
+
+    return <PageTransition className="rd-editor rd-fields">
+        <header className="rd-governance rd-fields">
+            <div className="rd-row">
+                <Link className="mes-button mes-button--secondary" to={routesPath} onClick={(event) => {
+                    if (!dirty || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    guard(() => navigate(routesPath));
+                }}><ArrowLeft size={16} />返回路线列表</Link>
+                <h1>{data?.product?.name || '工艺路线画布'}</h1>
+                {data && <span className="rd-pill rd-pill--teal">{data.product?.code} · {data.revision.revision_code}</span>}
+                {data && <Select aria-label="路线版本" value={design ? data.selected_version : ''} disabled={busy || Boolean(saving)}
+                    options={[
+                        ...(!design ? [{ value: '', label: '暂无版本' }] : []),
+                        ...(data.draft ? [{ value: 0, label: 'v0 草稿' }] : []),
+                        ...(data.versions ?? []).map(({ version }) => ({ value: version, label: 'v' + version + ' 只读快照' })),
+                    ]} onChange={(event) => {
+                        const version = Number(event.target.value);
+                        guard(() => load(version));
+                    }} />}
+                {dirty && <span className="rd-dirty" role="status"><i />未保存修改</span>}
+            </div>
+            {data && <div className="mes-button-row">
+                {engineer && !data.draft && <Button disabled={busy || data.template?.is_active === false} onClick={() => mutate('start')}>新建草稿</Button>}
+                {engineer && draft && <>
+                    <Button variant="secondary" title="Ctrl+Z" disabled={busy || !history.past.length} onClick={() => travel(false)}><Undo2 size={16} />撤销</Button>
+                    <Button variant="secondary" title="Ctrl+Y" disabled={busy || !history.future.length} onClick={() => travel(true)}><Redo2 size={16} />重做</Button>
+                    <Button variant="secondary" disabled={busy || !design?.steps.length} onClick={() => {
+                        moveSteps(Object.entries(layoutRoute(design.steps, design.graph.edges)));
+                        setFocus({});
+                    }}>
+                        <LayoutGrid size={16} />自动排布
+                    </Button>
+                    <Button disabled={busy || conflict || !dirty || saving === serialized} onClick={save}>
+                        {saving === serialized ? '保存中…' : '保存草稿'}
+                    </Button>
+                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={() => confirmMutation(
+                        'discard', '删除草稿？', '此操作会删除服务器草稿及当前未保存的修改。', '删除草稿',
+                    )}>删除草稿</Button>
+                </>}
+                {design && <Button variant="secondary" disabled={busy} onClick={() => setSimulate(true)}>校验 / 试运行</Button>}
+                {quality && draft && <Button variant="secondary"
+                    disabled={busy || dirty || conflict || Boolean(saving) || !inspection?.may_approve}
+                    onClick={() => confirmMutation('approve', '质量签核', '确认签核当前草稿的 SHA-256 指纹 ' + inspection.fingerprint + '？', '确认签核')}>质量签核</Button>}
+                {engineer && draft && <Button disabled={busy || dirty || conflict || Boolean(saving) || !inspection?.may_publish}
+                    onClick={() => confirmMutation('publish', '发布新版本？', '当前草稿将冻结为新的只读版本。', '确认发布')}>发布新版本</Button>}
+                <Button variant="secondary" disabled={busy} onClick={() => setShowActions(true)}><Library size={16} />标准动作库</Button>
+            </div>}
+        </header>
+        {pendingView && <p role="status">正在读取路线…</p>}
+        {error && <InlineAlert tone="danger" actions={!data && <Button variant="secondary" onClick={() => load()}>重试</Button>}>{error}</InlineAlert>}
+        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+        {conflict && <InlineAlert tone="danger" title="草稿版本已变化"
+            actions={<Button variant="secondary" disabled={busy || Boolean(saving)} onClick={() => guard(() => load())}>重新加载最新草稿</Button>}>
+            当前画布中的未保存修改仍保留。重新加载前可检查或复制这些修改。
+        </InlineAlert>}
+        {design && <details className="rd-review" open={quality && draft ? true : undefined}>
+            <summary>{reviewReason}</summary>
+            {inspection?.fingerprint && <p>SHA-256 <code>{inspection.fingerprint}</code></p>}
+            {errors.length > 0 && <ul className="rd-fields">{errors.map(({ message, field, stepId }, i) =>
+                <li key={field + i}>{stepId ? <Button variant="secondary" onClick={() => { setSelected(stepId); setFocus({ id: stepId }); }}>{message}</Button> : message}</li>)}</ul>}
+        </details>}
+        {data && !design && !pendingView && <div className="mes-card"><p>该产品版本暂无路线。{engineer && '新建草稿后即可编排工序。'}</p></div>}
+        {design && <div className="rd-workbench">
+            <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep} onUpdate={update} />
+            <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
+                readOnly={readOnly || busy} onSelect={setSelected} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
+                onRemoveEdge={(id) => update((current) => ({
+                    ...current, graph: { ...current.graph, edges: current.graph.edges.filter((edge) => edgeKey(edge) !== id) },
+                }))} />
+            <StepInspectorDrawer step={step} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
+                onClose={() => setSelected(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
+                onCondition={(rule) => update((current) => ({
+                    ...current, graph: { ...current.graph, conditions: [
+                        ...current.graph.conditions.filter(({ step_id }) => step_id !== selected), ...(rule ? [rule] : []),
+                    ] },
+                }))} />
+        </div>}
+        {data && <StandardActionsDrawer open={showActions} onClose={() => setShowActions(false)} canEdit={engineer} data={data}
+            onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
+        {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={design} onErrors={setErrors}
+            onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
+        <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
+            destructive={confirmation?.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => {
+                confirmation.action();
+                setConfirmation(null);
+            }}>{confirmation?.message}</ConfirmDialog>
+    </PageTransition>;
+}
+
+const styles = `
+    .rd-fields { display: grid; gap: .75rem; align-content: start; min-width: 0; }
+    .rd-row, .rd-inline, .rd-check { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+    .rd-row { justify-content: space-between; }
+    .rd-row > .mes-field { flex: 1; min-width: 8rem; }
+    .rd-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+    .rd-fields fieldset { min-inline-size: 0; }
+    .rd-editor h1 { color: #0f2740; font-size: 1.4rem; font-weight: 750; }
+    .rd-fields :is(h2, h3, legend) { color: #0f2740; font-weight: 700; }
+    .rd-governance, .rd-review { background: #fff; border: 1px solid #d6e1eb; border-radius: 10px; padding: .85rem; }
+    .rd-governance > .rd-row { justify-content: flex-start; }
+    .rd-review summary, .rd-box summary { cursor: pointer; }
+    .rd-review ul { margin-top: .5rem; }
+    .rd-review code { overflow-wrap: anywhere; }
+    .rd-pill {
+        display: inline-flex; align-items: center; gap: .3rem; max-width: 100%;
+        border-radius: 5px; padding: .22rem .42rem; background: #edf2f7;
+        color: #334e68; font-size: .73rem; font-weight: 700; overflow-wrap: anywhere;
+    }
+    .rd-pill--teal { background: #d9f2ed; color: #115e59; }
+    .rd-dirty { display: inline-flex; align-items: center; gap: .4rem; color: #92400e; font-size: .875rem; }
+    .rd-dirty i { width: 8px; height: 8px; border-radius: 50%; background: #d97706; }
+    .rd-workbench {
+        position: relative; display: flex; min-height: 38rem; height: 69vh;
+        overflow: hidden; background: #f5f8fb; border: 1px solid #d6e1eb; border-radius: 12px;
+    }
+    .rd-palette, .rd-inspector {
+        display: flex; flex-direction: column; flex-shrink: 0; z-index: 2; background: #fff;
+    }
+    .rd-palette { width: min(300px, 30%); border-right: 1px solid #d6e1eb; }
+    .rd-inspector { width: min(395px, 37%); border-left: 1px solid #d6e1eb; box-shadow: -6px 0 16px #0f274009; }
+    .rd-palette--collapsed { width: 54px; }
+    .rd-panel-heading { padding: .55rem .65rem; border-bottom: 1px solid #e2e8f0; }
+    .rd-panel-body { padding: .75rem; overflow: auto; }
+    .rd-palette .mes-tabs { flex-wrap: wrap; }
+    .rd-palette .mes-tabs button { flex: 1 0 43%; }
+    .rd-template-list { margin-top: .55rem; max-height: 12rem; overflow: auto; }
+    .rd-box, .rd-preview { padding: .7rem; border: 1px solid #dbe5ee; border-radius: 8px; }
+    .rd-preview { background: #f1f7fa; }
+    .rd-box summary + div { margin-top: .55rem; }
+    .rd-code { display: block; color: #526b82; font-size: .74rem; overflow-wrap: anywhere; }
+    .rd-preset { text-align: left; white-space: normal; }
+    .rd-search { max-width: 28rem; }
+    .rd-canvas { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+    .rd-canvas .react-flow__handle { background: #0d9488; width: 10px; height: 10px; border: 2px solid white; }
+    .rd-canvas-empty {
+        pointer-events: none; position: absolute; left: 50%; top: 44%; transform: translate(-50%, -50%);
+        color: #526b82; text-align: center;
+    }
+    .rd-node {
+        display: grid; gap: .4rem; padding: .7rem; background: #fff; color: #0f2740;
+        border: 1px solid #cbd8e4; border-radius: 10px; box-shadow: 0 4px 14px #0f274017;
+    }
+    .rd-node--selected { outline: 3px solid #0d9488; }
+    .rd-node--invalid { border-color: #dc2626; box-shadow: 0 0 0 2px #dc262655; }
+    .rd-node h3 { font-size: .98rem; overflow-wrap: anywhere; }
+    .rd-node-meta, .rd-node-pills, .rd-node-counters { display: flex; align-items: center; flex-wrap: wrap; gap: .38rem; }
+    .rd-node-meta span { color: #526b82; font-size: .72rem; overflow: hidden; text-overflow: ellipsis; }
+    .rd-node-meta strong { color: #0d7169; }
+    .rd-node-counters span { display: inline-flex; align-items: center; gap: .2rem; font-size: .71rem; color: #365570; }
+    @media (max-width: 840px) {
+        .rd-workbench { min-height: 42rem; }
+        .rd-inspector { position: absolute; right: 0; top: 0; bottom: 0; width: min(390px, 78%); }
+        .rd-palette:not(.rd-palette--collapsed) { width: min(235px, 40%); }
+        .rd-canvas .react-flow__minimap { display: none; }
+    }
+    @media (max-width: 520px) {
+        .rd-grid { grid-template-columns: 1fr; }
+        .rd-workbench { height: 70vh; }
+        .rd-palette:not(.rd-palette--collapsed) { width: 45%; }
+        .rd-inspector { width: 90%; }
+    }
+`;
+
+export default function RouteDesignerPage() {
+    const { revisionId } = useParams();
+    return <><style>{styles}</style>{revisionId ? <RouteEditor key={revisionId} revisionId={revisionId} /> : <RoutesIndex />}</>;
+}
