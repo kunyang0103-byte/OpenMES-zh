@@ -1,0 +1,998 @@
+# OpenMES v2 SPA and JSON BFF contract
+
+This contract defines the React 19 SPA and its Laravel browser-facing API. The repository baseline is `dbee7d91`. The endpoint tables are normative for v2. The source links identify the current implementation to reuse, including legacy controllers that render Inertia pages or redirect. The BFF, formal vouchers, bad-part cases, structured station inspection, mid-route SN action, mobile photo grants and staffing imports require implementation. Existing `/api/v1/*` integrations keep their own wire formats.
+
+## URL ownership and navigation
+
+`/mes` and `/mes/*` serve the SPA. `Caddyfile:20` opens the shared routing block and the `/app/*` handler at line 25 proxies Reverb WebSockets. `/api/mes/v1/*` belongs to the same-origin Laravel BFF and must resolve before the SPA fallback. `/station-terminal/*` belongs to the existing fixed-terminal transport and the extensions defined below. [Caddy routing](../Caddyfile#L20) · [Web routes](../backend/routes/web.php) · [Integration API routes](../backend/routes/api.php)
+
+| # | Core page | URL and scope |
+| --- | --- | --- |
+| 1 | Products and routes | `/mes/engineering/products` · products, revisions, templates, route steps and BOM |
+| 2 | Engineering resources | `/mes/engineering/resources` · lines, workstations, capabilities and action libraries |
+| 3 | Work orders | `/mes/planning` · order list, release and unlaunched-quantity changes |
+| 4 | Receiving | `/mes/warehouse/receiving` · delivery intake and opening stock |
+| 5 | Material vouchers | `/mes/warehouse/vouchers` · requests, issue, receipt, returns and substitutes |
+| 6 | Inventory | `/mes/warehouse/inventory` · raw, finished goods, bins and ERP reconciliation |
+| 7 | Traveler | `/mes/orders/{id}/traveler` · order and per-unit route execution context |
+| 8 | Preassembly | `/mes/preassembly` · subassembly work orders, handoff, inventory and allocation |
+| 9 | IQC | `/mes/quality/iqc` · inbound inspections, plans and sampling |
+| 10 | Quality | `/mes/quality/cases` · approvals, containment, bad parts, rework, scrap and FQC |
+| 11 | Shipping | `/mes/shipping` · dispatch and loading/confirmation |
+| 12 | Trace | `/mes/trace` · explicit `internal` and `after-sales` views |
+| 13 | Fixed terminal | `/mes/terminal` · fullscreen badge-authenticated station work |
+| 14 | Wallboard | `/mes/wallboard` · fullscreen shift and line display with staffing |
+
+Account entry is `/mes/login`, with 2FA and forced password change as states of that page. Administration is `/mes/settings`. A delegated photo upload opens `/mes/mobile-photo#token=<token>` on the mobile browser. These are auxiliary screens outside the core page count.
+
+### Five Zero-Jump Laws
+
+1. Mount one persistent `MesShell` for application pages. `/mes/terminal` and `/mes/wallboard` are the two fullscreen application routes. Login and the mobile capture link are standalone entry flows.
+2. Group headers only toggle their child links. Toggling a group preserves the selected page, its URL, and its state.
+3. Resolve the requested area and trace view explicitly. An inaccessible area shows a 403 in place and an unknown target shows a 404 in place. Internal trace and After-Sales have independent lookups and permissions. A miss in either view stays there.
+4. Switching units in the traveler changes the unit while preserving `tab`, order, and applicable filters. A tab with no data shows an empty state for the new unit. Browser history restores the selected unit and tab.
+5. Show writes in the current page, tab, or terminal step. Keep the form or scanner usable, show pending, success and field errors there, refresh only the affected data, and preserve the user's draft on conflict. Completion can present an explicit next action for the operator to choose.
+
+## HTTP, authorization and schema conventions
+
+- Use `Accept: application/json` for JSON and same-origin cookies (`credentials: 'same-origin'`). Run the BFF through Laravel's `web` session and CSRF middleware with Sanctum stateful web authentication for protected routes. Use `GET /csrf-token` followed by `X-CSRF-TOKEN` on unsafe methods including login, PIN, 2FA and logout. A same-origin client may instead use the decoded `XSRF-TOKEN` cookie in `X-XSRF-TOKEN`. Refresh CSRF after a session rotation. Machine, ERP and legacy token clients use their existing transport.
+- Return `{ "ok": true, "data": ..., "message"?: string, "meta"?: {...} }`. Each table describes `data`, with HTTP 200 unless a different status is shown. Empty success is `data: null`. Lists explicitly marked `Page<T>` return `data: T[]` with `meta: {page,per_page,total,last_page}`. Default `page=1`, `per_page=25`, maximum 100. Each `List` query supports these two keys plus optional `q` (maximum 120 characters). Use a stable sort with `id` as tie-breaker. A plain array response has no pagination.
+- All `/api/mes/v1/*` outcomes use the declared HTTP status and media type. Middleware, framework exceptions and legacy adapters must produce JSON for errors regardless of `Accept`, including for binary download requests. HTTP 302 and `Location`-based navigation are forbidden. `GET /csrf-token`, auth, terminal, mutable work views and all evidence responses use `Cache-Control: private, no-store`.
+- Actor, tenant, terminal binding, permissions, route version and audit metadata come from the server. Recheck policy and tenant membership on every mutation and follow every nested ID back to its parent. The BFF gives 404 for missing or cross-tenant records and 403 for policy denial in visible scope. Menu visibility and `allowed_actions` are UI hints. Mutations also check line access, station/route craft qualification, inventory/quality state and separation of duties where applicable.
+- Commands marked `Key` require an `Idempotency-Key` header containing a UUID. Persist a receipt scoped to tenant, actor, method, path and key, with a digest of normalized fields and file SHA-256 when applicable. Replay the committed result for the same command. A different input with the same key yields 409 `IDEMPOTENCY_MISMATCH`. Route draft save, work-order plan adjustments, terminal operations and preassembly have the request identities in their own rows. Domain checks and ledger changes run in a transaction with appropriate row locks. Use the same key to recover an uncertain result and a fresh key after correcting input. Treat ERP queue acceptance separately from ERP acknowledgment.
+- Shape notation is structural. `field?` is optional, `T|null` is nullable and `A[]` is an array. Quoted alternatives are literal values. `Patch<T>` accepts a nonempty subset of writable fields. `Id` is a positive safe JSON integer, `Count` a nonnegative safe integer, `Qty` is a nonnegative decimal **string** with up to three fractional digits, and `Qty+` is positive. `Date` is `YYYY-MM-DD` in the plant calendar and `Time` is RFC 3339 with offset. `S(n)` is a nonempty string of at most `n` characters, `KeyId` matches `^[a-z][a-z0-9_]{0,39}$`, `ULID` is a 26-character Crockford ULID, `Sha256` is 64 lowercase hex characters, `UUID` is a UUID string and `Token` is an opaque string. `URL` is a same-origin path, except a mobile share URL can be absolute on the same origin. `—` means no query or body. Write bodies accept only declared fields. Read fields without `?` are always present. Collections use empty arrays for no results. Lists with enums check the literal values from the corresponding response schema. The named media types in download rows describe the raw success response body.
+
+| Status | Exact error body and meaning |
+| --- | --- |
+| 401 | `{ok:false,code:"UNAUTHENTICATED",message:string}` · absent, incomplete, expired or invalid session/grant. Invalid password/PIN uses this generic error. |
+| 403 | `{ok:false,code:"FORBIDDEN",required_permissions:string[],message?:string}` · missing grants or failed scope/qualification. An empty array is valid for actor or resource eligibility failures. |
+| 404 | `{ok:false,code:"NOT_FOUND",message:string}` · unknown endpoint, resource or requested trace target. |
+| 409 | `{ok:false,code:string,message:string,details?:{current_token?:Token,current_version?:Count,current_revision?:Count,current_status?:string,resource_id?:Id,blocking_codes?:string[]}}` · stale route, approval, station focus, preview or signature, invalid state transition or conflicting receipt. Stable codes include `STALE_DRAFT`, `STALE_FINGERPRINT`, `STALE_PREVIEW`, `STALE_STATION`, `STALE_SIGNATURE`, `STATE_CONFLICT` and `IDEMPOTENCY_MISMATCH`. |
+| 419 | `{ok:false,code:"CSRF_MISMATCH",message:string}` · refresh the token and check the current actor before retrying. |
+| 422 | `{ok:false,message:string,errors:Record<string,string[]>}` · key paths use dot notation such as `rows.0.received_qty`. Use `_` for a form-level error. |
+| 429 | `{ok:false,code:"RATE_LIMITED",message:string,retry_after:Count}` · seconds until retry, also sent as `Retry-After`. |
+| 500 | `{ok:false,code:"SERVER_ERROR",message:string}` · redact stack traces, infrastructure details and submitted secrets. |
+
+Common shapes used below:
+
+```text
+ActorRef = {id:Id,name:string}
+CodeRef = {id:Id,code:string,name:string}
+Evidence = {id:Id,filename:string,media_type:string,bytes:Count,sha256:Sha256,url:URL,uploaded_at:Time}
+AuditRef = {created_at:Time,created_by:ActorRef,updated_at:Time}
+JobStatus = {id:Id,kind:string,status:"queued"|"running"|"succeeded"|"failed",
+             queued_at:Time,started_at:Time|null,finished_at:Time|null,message:string|null}
+Challenge = {challenge:Token,expires_at:Time,methods:("pin"|"password")[]}
+Credential = {quality_challenge:Token,quality_method:"pin"|"password",quality_credential:S(512)}
+Signature = {id:ULID,role:"self"|"mutual"|"quality",by:ActorRef,signed_at:Time}
+```
+
+## Auth and session
+
+| Method | Path relative to `/api/mes/v1` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/me` | — | `Session` |
+| GET | `/csrf-token` | — | `{csrf_token:Token,pin_enabled:boolean}` |
+| POST | `/auth/login` | `{username:S(255),password:S(512),remember?:boolean}` | `AuthResult` |
+| POST | `/auth/pin` | `{username:S(255),pin:string}` · exactly six digits | `AuthResult` |
+| POST | `/auth/2fa` | `{code:string}` (six digits) or `{recovery_code:S(255)}` · exactly one | `AuthResult` |
+| POST | `/auth/logout` | `{}` | `null` |
+| POST | `/auth/change-password` | `{current_password:S(512),new_password:S(512),new_password_confirmation:S(512)}` · minimum eight for the new password | `Session` |
+
+```text
+Session = {user:{id:Id,username:string,name:string},tenant_id:Id|null,roles:string[],permissions:string[],
+           default_path:URL|null,force_password_change:boolean}
+AuthResult = {state:"two_factor_required",session:null} |
+             {state:"authenticated"|"password_change_required",session:Session}
+```
+
+Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA is pending. On successful password/PIN/2FA login regenerate the authenticated session and update last login. Consume a recovery code once. Resolve `default_path` to an authorized `/mes` route using the existing role precedence. A valid forced-change session can read `/me` and CSRF and can change password or log out. Other BFF calls return 403 until the password changes. Invalidate the web session on logout. Reuse configured password rules and PIN feature flag and enforce legacy rate ceilings of 10 password attempts and 5 PIN or 2FA attempts per minute. [Web auth](../backend/app/Http/Controllers/Web/AuthController.php) · [2FA challenge](../backend/app/Http/Controllers/Web/TwoFactorChallengeController.php)
+
+## Engineering
+
+`execution.engineer` and the master-data resource policies govern writes. Route readers may have `execution.engineer` or `execution.quality`. Approval requires `execution.quality` and publish requires `execution.engineer`. Product revisions and their lifecycle are distinct from route versions. Master-data lists include inactive rows unless filtered. References for new work must be active and in tenant scope. [Route controller](../backend/app/Http/Controllers/Web/Operator/RouteDesignController.php) · [Execution grants](../backend/app/Services/Execution/Execution.php) · [Product revision model](../backend/app/Models/ProductRevision.php)
+
+| Method | Path relative to `/api/mes/v1/engineering` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/products` | `List & {is_active?:boolean}` | `Page<Product>` |
+| POST | `/products` | `ProductInput` | `Product` · 201 |
+| GET | `/products/{id}` | — | `Product & {revisions:Revision[]}` |
+| PATCH | `/products/{id}` | `Patch<ProductInput>` | `Product` |
+| GET | `/products/{id}/revisions` | `List & {lifecycle_status?:RevisionState}` | `Page<Revision>` |
+| POST | `/products/{id}/revisions` | `RevisionInput` | `Revision` · 201 |
+| GET | `/revisions/{id}` | — | `Revision` |
+| PATCH | `/revisions/{id}` | `Patch<RevisionInput>` | `Revision` |
+| POST | `/revisions/{id}/release` | `{}` | `Revision` |
+| POST | `/revisions/{id}/obsolete` | `{}` | `Revision` |
+| GET | `/products/{id}/templates` | `List & {is_active?:boolean}` | `Page<Template>` |
+| POST | `/products/{id}/templates` | `TemplateInput` | `Template` · 201 |
+| GET | `/templates/{id}` | — | `Template` |
+| PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
+| GET | `/templates/{id}/bom` | `List & {template_step_id?:Id}` | `Page<BomItem>` |
+| POST | `/templates/{id}/bom` | `BomInput` | `BomItem` · 201 |
+| PATCH | `/templates/{id}/bom/{item}` | `Patch<BomInput>` | `BomItem` |
+| DELETE | `/templates/{id}/bom/{item}` | — | `{id:Id,deleted:true}` |
+| POST | `/templates/{id}/bom/import-preview` | multipart `{file:File}` · CSV, XLSX or XLS, up to 10 MiB | `{token:Token,expires_at:Time,rows:BomImportRow[],can_import:boolean}` |
+| POST | `/templates/{id}/bom/import` | `Key`, `{token:Token}` | `{created:Count,updated:Count,items:BomItem[]}` |
+| GET | `/lines` | `List & {is_active?:boolean}` | `Page<Line>` |
+| POST | `/lines` | `LineInput` | `Line` · 201 |
+| GET | `/lines/{id}` | — | `Line` |
+| PATCH | `/lines/{id}` | `Patch<LineInput>` | `Line` |
+| GET | `/workstations` | `List & {line_id?:Id,is_active?:boolean,capability_id?:Id}` | `Page<Station>` |
+| POST | `/workstations` | `StationInput & {line_id:Id}` | `Station` · 201 |
+| GET | `/workstations/{id}` | — | `Station` |
+| PATCH | `/workstations/{id}` | `Patch<StationInput>` | `Station` |
+| GET | `/capabilities` | `List & {is_active?:boolean}` | `Page<Capability>` |
+| POST | `/capabilities` | `CapabilityInput` | `Capability` · 201 |
+| PATCH | `/capabilities/{id}` | `Patch<CapabilityInput>` | `Capability` |
+| GET | `/standard-actions` | `List & {kind?:ActionKind,segment_id?:Id}` | `Page<ActionVersion>` |
+| POST | `/standard-actions` | `ActionInput` | `ActionVersion` · 201 |
+| POST | `/standard-actions/{segment}/versions` | `ActionInput` | `ActionVersion` · 201 |
+| GET | `/operation-templates` | `List` | `Page<OperationTemplate>` |
+| POST | `/revisions/{id}/operation-templates` | `{name:S(120),step:RouteStep}` | `OperationTemplate` · 201 |
+| GET | `/revisions/{id}/route` | `{version?:Count}` · default 0 for current draft | `RouteView` |
+| GET | `/revisions/{id}/route/options` | — | `RouteOptions` |
+| POST | `/revisions/{id}/route/draft` | `{version?:Id}` · source published version, defaults to latest, then template seed | `Draft` · 201 |
+| PUT | `/revisions/{id}/route/draft` | `{token:ULID,request_id:S(64),design:RouteDesign}` | `{draft:Draft,save:{request_id:S(64),previous_token:ULID,token:ULID}}` |
+| GET | `/revisions/{id}/route/draft/receipts/{request_id}` | — | `SaveReceipt` |
+| DELETE | `/revisions/{id}/route/draft` | `{token:ULID}` | `{revision_id:Id,draft:null}` |
+| POST | `/revisions/{id}/route/validate` | `{design:RouteDesign}` | `RouteInspection` |
+| GET | `/revisions/{id}/route/inspection` | `{token:ULID}` | `RouteInspection` |
+| POST | `/revisions/{id}/route/approve` | `{token:ULID,fingerprint:Sha256}` | `{draft:Draft,inspection:RouteInspection}` |
+| POST | `/revisions/{id}/route/publish` | `{token:ULID}` | `{revision_id:Id,version:Id,published_at:Time,fingerprint:Sha256,frozen:FrozenRoute}` · 201 |
+
+```text
+ProductInput = {code:S(50),name:S(255),description?:string|null,unit_of_measure?:S(20)|null,is_active?:boolean}
+Product = {id:Id,code:string,name:string,description:string|null,unit_of_measure:string|null,is_active:boolean}
+RevisionState = "draft"|"released"|"obsolete"
+RevisionInput = {revision_code:S(50),process_template_id?:Id|null,description?:S(255)|null,
+                 change_reason?:S(255)|null,external_ref?:S(255)|null,effective_from?:Date|null,effective_to?:Date|null}
+Revision = {id:Id,product_type_id:Id,revision_code:string,lifecycle_status:RevisionState,
+            process_template_id:Id|null,description:string|null,change_reason:string|null,external_ref:string|null,
+            effective_from:Date|null,effective_to:Date|null}
+TemplateInput = {name:S(255),version?:Id,is_active?:boolean}
+Template = {id:Id,product_type_id:Id,name:string,version:Id,is_active:boolean,
+            steps:{id:Id,name:string,number:Id,workstation_id:Id|null}[]}
+BomQuantity = positive decimal string with up to four fractional digits
+BomComponent = {material_id:Id,product_type_id?:null} | {product_type_id:Id,material_id?:null}
+BomBasis = "unit"|"carton"|"pallet"
+BomInput = BomComponent & {template_step_id?:Id|null,quantity_per_unit:BomQuantity,per?:BomBasis,
+                          scrap_percentage?:number,consumed_at?:"start"|"during"|"end",sort_order?:Count,notes?:string|null}
+BomItem = {id:Id,process_template_id:Id,material:CodeRef|null,product_type:CodeRef|null,template_step_id:Id|null,
+           quantity_per_unit:BomQuantity,per:BomBasis,scrap_percentage:number,consumed_at:"start"|"during"|"end",
+           sort_order:Count,notes:string|null}
+BomImportRow = {row:Id,action:"create"|"update"|"error",item:BomInput|null,errors:Record<string,string[]>}
+LineInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean,planning_efficiency_pct?:number|null}
+Line = {id:Id,code:string,name:string,description:string|null,is_active:boolean,planning_efficiency_pct:number|null}
+StationInput = {code:S(50),name:S(255),is_active?:boolean,workstation_type_id?:Id|null,capability_ids?:Id[]}
+Station = {id:Id,line_id:Id,code:string,name:string,is_active:boolean,workstation_type_id:Id|null,capability_ids:Id[]}
+CapabilityInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean}
+Capability = {id:Id,code:string,name:string,description:string|null,is_active:boolean,scope:"system"|"tenant"}
+ActionKind = "order_preparation"|"unit_label_confirm"|"material_bind"|"instruction"|"timed_operation"|
+             "device_test"|"record_field"|"check_item"|"pack_to_stock"|"finish_step"|"inspection_sheet"|"bind_final_sn"
+ActionInput = {code:S(60),name:S(120),kind:ActionKind,description?:S(1000)|null,parameters?:ActionParameters}
+ActionVersion = ActionInput & {id:Id,segment_id:Id,version:Id,requires_unit_trace:boolean}
+ActionParameters = {text:S(1500)} for preparation or instruction, {label:S(100)} for record_field or check_item,
+                   InspectionSheet for inspection_sheet, BindFinalSn for bind_final_sn, {} for other kinds
+OperationTemplate = {id:Id,name:string,step:RouteStep}
+Draft = {token:ULID,design:RouteDesign}
+SaveReceipt = {request_id:S(64),previous_token:ULID,token:ULID}
+RouteView = {revision:Revision,draft:Draft|null,published:FrozenRoute|null,selected_version:Count,
+             versions:{version:Id,source:"erp"|"trial",published_at:Time}[]}
+RouteOptions = {lines:Line[],stations:Station[],capabilities:Capability[],crafts:{id:Id,name:string}[],
+                materials:CodeRef[],erp_ref:string|null,erp_rows:(FrozenBom & {key:KeyId})[],
+                actions:ActionVersion[],operation_templates:OperationTemplate[]}
+RouteInspection = {valid:false,errors:Record<string,string[]>} |
+                  {valid:true,requires_quality:boolean,fingerprint:Sha256,reviewed:boolean,
+                   from_previous:boolean,may_publish:boolean,may_approve:boolean,frozen:FrozenRoute}
+RouteDesign = {title?:S(120)|null,notes?:S(1500)|null,line_id?:Id|null,source:"erp"|"trial",
+               trial_ref?:S(120)|null,fqc?:S(200)[]|null,steps?:RouteStep[]|null,graph?:Graph,bom?:RouteBom[]|null}
+RouteStep = {id:KeyId,name?:S(120)|null,number?:Id|null,depends_on?:KeyId[]|null,station_id?:Id|null,
+             capability_id?:Id|null,craft_id?:Id|null,responsible?:S(100)|null,
+             class?:"general"|"important"|"key"|"special"|null,ipqc_every?:Count|null,
+             actions?:RouteAction[]|null,quality_disposition?:DispositionRule|null}
+RouteAction = {id:KeyId,action_version_id?:Id|null,parameters?:ActionParameters,depends_on?:KeyId[]|null,
+               parallel_preassembly?:PreassemblyTask[]|null,dual_sign?:RouteTask[]|null,test_report?:TestPolicy|null}
+RouteTask = {station?:Id|null,capability_id?:Id|null,label?:S(100)|null,responsible?:S(100)|null}
+PreassemblyTask = RouteTask & {item_code?:S(100)|null,revision?:S(80)|null,quantity?:Count|null,
+                               requires_quality?:boolean,bom_mode?:"module"|"expanded"|null}
+DispositionRule = {mode:"quality_review"|"direct_retest"|"rework_retest",target_step_id?:KeyId|null}
+TestPolicy = {mode:"device"|"manual",min_reports?:Id,
+              measurements?:{id:S(100),unit?:S(30)|null,min?:number|null,max?:number|null}[]}
+Graph = {version:1,edges:{from:KeyId,to:KeyId}[],positions?:Record<KeyId,{x:number,y:number}>,
+         options?:{id:KeyId,label?:string|null,values?:{id:KeyId,label?:string|null}[],selected?:KeyId|null}[],
+         conditions?:{step_id:KeyId,option:KeyId,equals:KeyId}[]}
+RouteBom = {key:KeyId,step_id:KeyId} for ERP, {id:Id,revision?:S(80)|null,qty:Qty+,step_id:KeyId} for trial
+FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,
+               steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
+FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|null,capability_id:Id|null,
+              craft_id:Id|null,responsible:string,class:string,ipqc_every:Count,critical:boolean,timed:boolean,
+              checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition:DispositionRule|null,
+              actions:{id:KeyId,action_version_id:Id,kind:ActionKind,name:string,parameters:ActionParameters,
+                       depends_on:KeyId[],parallel_preassembly:PreassemblyTask[],dual_sign:RouteTask[]}[]}
+FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty+,step:Id}
+```
+
+Drafts permit incomplete fields. Validation returns `valid:false` for a well-formed draft that fails compilation, and 422 for an invalid request shape. At most 60 steps, 24 actions per step, 500 BOM assignments, 30 FQC checks, 240 edges, 12 graph options, 1 parallel preassembly task and 2 dual-sign tasks per action. Graph dependencies must be acyclic, option references must resolve, and active graph variants must satisfy station and quality rules. ERP BOM rows assign snapshot keys to steps. Trial BOMs use an independent product revision with no published ERP BOM and explicit material/quantity rows. Base BOM spreadsheets have headers `material_code,component_product_code,step_number,quantity_per_unit,per,scrap_percentage,consumed_at,sort_order,notes`. Require exactly one component code and the quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. Changes since the preview give `STALE_PREVIEW`. Revision codes match `^[A-Za-z0-9.-]+$` and a linked template has the same parent product. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php) · [Route input rules](../backend/app/Services/Execution/RouteDesignInput.php)
+
+There is one version-0 draft per revision. Compare the ULID under lock before comparing the design. An identical save with the current ULID retains it. A changed save rotates it. Persist the `save` receipt in that transaction, scoped to tenant, revision and actor, and return the exact committed pair even if a later edit commits before the response arrives. A save using an old token gives `STALE_DRAFT` even if the submitted body now matches. Use a fresh `request_id` for every distinct edit submitted. After an uncertain save, recover the receipt through the read endpoint and reload the current draft before retrying. Use the existing compiler's SHA-256 of normalized compiled quality conditions for inspection, approval and publish. Include the new inspection policy and serial binding rules when they affect the approved operation. Layout-only positions are excluded. Approval is bound to the reviewed fingerprint and the semantic editor must differ from the reviewer. Reuse a prior approval only when the compiler and service deem it valid for the same conditions. Publish freezes the next version and leaves released orders on their existing snapshot. [Draft state and approval](../backend/app/Services/Execution/RouteDesignService.php) · [Route compiler](../backend/app/Services/Execution/RouteCompiler.php) · [Standard action versions](../backend/app/Services/Execution/StandardActions.php)
+
+For newly structured action parameters, canonicalize nested objects by sorting keys recursively and keep arrays ordered. Use validated JSON numbers, booleans and strings, with absent optional keys omitted. Include field IDs, types, validation limits, pass values, photo and signature policy, and SN restrictions in the fingerprint's quality conditions where the action gates a quality-controlled result. Recompute during approval and publish within the draft lock. A changed hash with the current token yields `STALE_FINGERPRINT`. An approval granted by the publisher for that same draft cannot authorize publishing.
+
+## Planning
+
+| Method | Path relative to `/api/mes/v1/planning` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/work-orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
+| GET | `/work-orders/{id}` | — | `OrderDetail` |
+| GET | `/release-options` | — | `{lines:Line[],revisions:{id:Id,line_ids:Id[],label:string}[]}` |
+| POST | `/work-orders/release` | `ReleaseInput` | `{group_id:Id,orders:Order[],warning:string\|null,voucher_ids:Id[]}` · 201 on creation, 200 on replay |
+| GET | `/erp-sales-lines` | `{order_no:S(80),revision_id?:Id}` | `{id:Id,order_no:string,line_no:string,revision_id:Id,remaining:Count}[]` |
+| POST | `/work-orders/{id}/adjust-unlaunched` | `{request_key:S(64),reason:S(1500)} & ({new_target:Count,cancel_remaining?:false}\|{cancel_remaining:true})` | `{order:Order,previous_target:Count,new_target:Count,removed_qty:Count,request_key:string,voucher_ids:Id[]}` |
+
+```text
+OrderStatus = "PENDING"|"ACCEPTED"|"IN_PROGRESS"|"BLOCKED"|"PAUSED"|"CHANGE_HOLD"|"DONE"|"REJECTED"|"CANCELLED"
+Order = {id:Id,order_no:string,status:OrderStatus,revision_id:Id|null,product:CodeRef,line_id:Id|null,
+         release_id:Id|null,route_version:Id|null,group_id:Id|null,sales_line_id:Id|null,sales_order:string|null,
+         planned_qty:Count,launched_qty:Count,unlaunched_qty:Count,completed_qty:Count,due_date:Date|null}
+OrderDetail = Order & {batches:{id:Id,lot_number:string,target_qty:Count,status:string}[],
+                       voucher_ids:Id[],allowed_actions:("adjust_unlaunched"|"view_traveler")[]}
+ReleaseInput = {order_no:S(100),revision_id:Id,sales_order?:S(80)|null,sales_line_id?:Id|null} &
+               ({line_id:Id,quantity:Id} | {splits:{line_id:Id,quantity:Id}[]})
+```
+
+Release requires `create work orders` and the work-order create policy. Each split is a distinct available line compatible with the selected released revision. Quantity is 1–999999 per line. Use the plan reference within tenant as the replay key for the normalized revision, sales line and splits. Create and lock one order per line atomically, sorting lines by ID before assigning suffixes `-01`, `-02`, and so on. A sales line must match the revision and active ERP snapshot. Preserve the service warning for quantities above ERP sales-line remainder. Order release creates the matching `auto_on_release` vouchers in the same transaction, one per order and source warehouse with material demand. Decreasing the plan can trim unissued demand at the same time. Issued and signed stock follows the return workflow. `new_target` must be below the current target and at least the launched quantity. Cancellation sets the target to the launched quantity and retains all launched unit records. The page exposes explicit release, line splits and plan adjustment. It has no auto-scheduling UI. [Work-order planning](../backend/app/Services/Execution/WorkOrderPlanService.php) · [Release snapshots](../backend/app/Services/Execution/ReleaseService.php) · [Existing sales lookup](../backend/app/Http/Controllers/Web/Operator/ExecutionController.php)
+
+## Warehouse
+
+### Purchase intake and opening stock
+
+| Method | Path relative to `/api/mes/v1/warehouse` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/deliveries` | `List & {supplier_code?:S(80),delivery_no?:S(80),lot_code?:S(100)}` | `Page<Receipt>` |
+| GET | `/deliveries/lookup` | `{supplier_code:S(80),delivery_no:S(80)}` | `{header:DeliveryHeader,rows:DeliveryRow[],recorded:string[],snapshot_at:Time\|null}` |
+| GET | `/purchase-lines` | `{supplier_code:S(80),order_no:S(80),material_code:S(100)}` | `PurchaseLine[]` |
+| POST | `/deliveries/stage` | `{header:DeliveryHeader,rows:DeliveryRow[]}` | `{token:Token,expires_at:Time,header:DeliveryHeader,rows:StagedDeliveryRow[],can_commit:boolean}` |
+| POST | `/deliveries/commit` | `Key`, `{token:Token}` | `{header:DeliveryHeader,receipts:Receipt[]}` · 201 on creation, 200 for existing identical delivery |
+| GET | `/receipts/{id}/label` | — | `application/pdf` |
+| POST | `/receipts/{id}/putaway` | `Key`, `{lot_code:S(100),location_code:S(100),serials?:S(100)[],serials_by_lot?:S(100)[][]}` | `{receipt:Receipt,stock_document:StockDoc}` |
+| GET | `/opening-stock` | `List & {state?:OpeningState,reference?:S(100)}` | `Page<OpeningCount>` |
+| POST | `/opening-stock/preview` | `OpeningInput` | `{token:Token,expires_at:Time,normalized:OpeningInput,material:CodeRef\|null,location:Bin\|null,warehouse:string\|null}` |
+| POST | `/opening-stock/confirm` | `Key`, `{token:Token}` | `OpeningCount` · 201 on creation, 200 for review or an existing identical count |
+
+```text
+DeliveryHeader = {supplier_code:S(80),delivery_no:S(80),delivery_date?:Date|null}
+DeliveryRow = {delivery_line_no:S(40),organization_code?:S(40)|null,order_no:S(80),purchase_line_no?:S(40)|null,
+               material_code:S(100),material_revision?:S(80)|null,expected_qty:Qty+,received_qty:Qty,
+               supplier_lots?:{reference:S(100),quantity:Qty+}[]}
+StagedDeliveryRow = DeliveryRow & {purchase_line_id:Id|null,status:"ready"|"recorded"|"error",
+                                  receipt_id:Id|null,errors:Record<string,string[]>}
+PurchaseLine = {id:Id,organization_code:string|null,order_no:string,line_no:string,supplier_code:string,
+                project_no:string|null,revision:string|null,material:CodeRef,ordered_qty:Qty,
+                remaining_qty:Qty,receivable:boolean,closed_at:Time|null,close_reason:string|null,snapshot_at:Time|null}
+Receipt = {id:Id,header:DeliveryHeader,row:DeliveryRow,purchase_line_id:Id|null,inspection_id:Id|null,
+           received_at:Time,put_away_at:Time|null,stock_document_id:Id|null,label_url:URL|null,
+           receiving_state:string,can_put_away:boolean,lot_code:string|null,
+           putaway_batches:{reference:string|null,quantity:Qty}[]}
+OpeningState = "pending"|"frozen"|"cleared"
+OpeningInput = {source_reference:S(100),source_row:S(80),review_id?:Id|null,material_code?:S(100)|null,
+                revision?:S(80)|null,no_revision?:boolean,location_code?:S(100)|null,lot_number?:S(100)|null,
+                serial_labels?:S(10000)|null,original_label?:S(500)|null,quantity?:Qty|null,
+                quality_state:OpeningState,quality_reference?:S(500)|null,notes?:S(500)|null}
+OpeningCount = {id:Id,source_reference:string,source_row:string,quality_state:OpeningState,
+                initial_count:OpeningInput,review_count:OpeningInput|null,initial_unit:string|null,review_unit:string|null,
+                lot_id:Id|null,stock_document_id:Id|null,recorded_by:ActorRef,reviewed_by:ActorRef|null,
+                created_at:Time,reviewed_at:Time|null}
+```
+
+Keep scanned rows bound to the staged supplier and delivery, with unique delivery line numbers. Supplier lots total the received quantity when entered and may repeat across different rows. A zero receipt has no stock to put away. Preview is read-only and its token binds actor, tenant, normalized rows, snapshot and expiry for 30 minutes. Commit verifies current purchase-line eligibility and locks affected rows before registering all receipts or rolling back all new work. Existing identical rows may be returned on replay. A changed committed row conflicts. Receipt labels are same-origin URLs for printable receipts. Putaway verifies the physical lot and destination scans after applicable clearance. Use `serials` for a single serial-tracked lot or `serials_by_lot` in `putaway_batches` order for splits, with exact approved counts. Putaway posts one receipt document with a line per accepted lot. Opening stock requires material, location, original label, quantity and quality reference for `frozen` or `cleared`. A `pending` count can preserve incomplete evidence. Only a `cleared` count posts usable stock, and clearing requires `inspections.disposition`. Retain initial and review evidence independently. [Receiving controller](../backend/app/Http/Controllers/Web/Operator/PurchaseReceivingController.php) · [Atomic delivery intake](../backend/app/Services/Warehouse/PurchaseDeliveryIntakeService.php) · [Opening stock](../backend/app/Services/Warehouse/OpeningStockService.php)
+
+### Formal material vouchers, inventory and ERP reconciliation
+
+| Method | Path relative to `/api/mes/v1/warehouse` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/vouchers` | `List & {work_order_id?:Id,warehouse_id?:Id,source?:VoucherSource,status?:VoucherStatus}` | `Page<Voucher>` |
+| POST | `/vouchers` | `Key`, `VoucherInput` | `Voucher` · 201 |
+| GET | `/vouchers/{id}` | — | `Voucher` |
+| POST | `/vouchers/{id}/issue` | `Key`, `{reference:S(100),rows:{line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id}[]}` | `Voucher` |
+| POST | `/vouchers/{id}/receive` | `Key`, `{rows:{transfer_id:Id,lot:S(100),quantity:Qty}[]}` | `Voucher` |
+| POST | `/vouchers/{id}/cancel` | `Key`, `{reason:S(1500)}` | `Voucher` |
+| GET | `/vouchers/{id}/erp-voucher` | — | `{voucher_id:Id,erp_status:ErpState,documents:StockDoc[]}` |
+| GET | `/inventory/raw` | `List & {warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
+| GET | `/inventory/finished-goods` | `List & {warehouse_id?:Id,bin_id?:Id,product_id?:Id,serial?:S(100)}` | `Page<FinishedStock>` |
+| GET | `/inventory/bins` | `List & {warehouse_id?:Id,is_active?:boolean,purpose?:BinPurpose}` | `Page<Bin>` |
+| GET | `/returns` | `List & {voucher_id?:Id,work_order_id?:Id}` | `Page<MaterialReturn>` |
+| POST | `/returns` | `Key`, `{voucher_id:Id,transfer_id:Id,lot:S(100),quantity:Qty+,reference:S(100),reason:S(1500)}` | `MaterialReturn` · 201 |
+| GET | `/extra-requests` | `List & {work_order_id?:Id,status?:ExtraRequestStatus}` | `Page<ExtraRequest>` |
+| POST | `/extra-requests` | `Key`, `{work_order_id:Id,material_id:Id,material_revision?:S(80)\|null,quantity:Qty+,reason:S(1500)}` | `ExtraRequest` · 201 |
+| POST | `/extra-requests/{id}/approve` | `Key`, `{side:"engineering"\|"quality"}` | `ExtraRequest` |
+| GET | `/substitutes` | `List & {work_order_id:Id,release_id:Id,include_inactive?:boolean}` | `Page<Substitute>` |
+| POST | `/substitutes` | `Key`, `SubstituteInput` | `Substitute` · 201 |
+| POST | `/substitutes/{id}/quality-confirm` | `Key`, `{quality_reference:S(150)}` | `Substitute` |
+| POST | `/substitutes/{id}/revoke` | `Key`, `{reason:S(1500)}` | `Substitute` |
+| GET | `/erp-sync/status` | — | `ErpSync` |
+| GET | `/stock-documents` | `List & {warehouse_id?:Id,work_order_id?:Id,type?:StockDocType,erp_status?:ErpState}` | `Page<StockDoc>` |
+| GET | `/stock-documents/{id}/reconciliation` | — | `Reconciliation` |
+| POST | `/stock-documents/{id}/reconcile` | `Key`, `{reason:S(1500)}` | `JobStatus` · 202 |
+
+```text
+VoucherSource = "auto_on_release"|"production_request"|"emergency_reissue"
+VoucherStatus = "requested"|"partially_issued"|"issued"|"partially_received"|"received"|"cancelled"
+VoucherInput = {work_order_id:Id,release_id:Id,warehouse_id:Id,source:"production_request",reason:S(1500),
+                lines:{material_id:Id,revision?:S(80)|null,quantity:Qty+,step?:Id}[]}
+Voucher = AuditRef & {id:Id,voucher_no:string,work_order_id:Id,release_id:Id,warehouse_id:Id,source:VoucherSource,
+                      status:VoucherStatus,reason:string|null,bad_part_case_id:Id|null,lines:VoucherLine[],
+                      issued_by:ActorRef|null,received_by:ActorRef|null,cancelled_at:Time|null,cancel_reason:string|null,
+                      erp_status:ErpState,allowed_actions:("issue"|"receive"|"cancel"|"return")[]}
+VoucherLine = {id:Id,material:CodeRef,revision:string|null,step:Id|null,requested_qty:Qty,issued_qty:Qty,
+               received_qty:Qty,returned_qty:Qty,transfers:Transfer[]}
+Transfer = {id:Id,lot_id:Id,lot:string,issued_qty:Qty,received_qty:Qty|null,returned_qty:Qty,returnable_qty:Qty,
+            discrepancy_qty:Qty,substitute_approval_id:Id|null,stock_document_id:Id,issued_at:Time,signed_at:Time|null}
+LotStatus = "received"|"quarantine"|"released"|"consumed"|"expired"|"rejected"
+BinPurpose = "raw"|"finished_goods"|"quarantine"|"preassembly"|"other"
+Bin = {id:Id,warehouse_id:Id,code:string,name:string,purpose:BinPurpose,is_active:boolean}
+RawStock = {id:Id,material:CodeRef,lot_id:Id|null,lot:string|null,warehouse_id:Id,bin_id:Id|null,
+            revision:string|null,unit:string,status:LotStatus|null,on_hand_qty:Qty,available_qty:Qty}
+FinishedStock = {id:Id,product:CodeRef,unit_id:Id,serial:string,warehouse_id:Id,bin_id:Id|null,status:string,
+                 carton_id:Id|null,pallet_id:Id|null,stock_document_id:Id|null}
+MaterialReturn = AuditRef & {id:Id,voucher_id:Id,transfer_id:Id,lot:string,quantity:Qty+,reference:string,
+                             reason:string,stock_document_id:Id}
+ExtraRequestStatus = "pending"|"approved"|"fulfilled"
+ExtraRequest = AuditRef & {id:Id,work_order_id:Id,material_id:Id,material_revision:string|null,quantity:Qty+,reason:string,
+                           status:ExtraRequestStatus,engineering_by:ActorRef|null,quality_by:ActorRef|null}
+SubstituteInput = {work_order_id:Id,release_id:Id,bom_line:{step:Id,material_id:Id,revision?:S(80)|null},
+                   scope:"long"|"order",actual_material_code:S(100),actual_revision?:S(80)|null,
+                   primary_quantity:Qty+,actual_quantity:Qty+,valid_from:Date,valid_until?:Date|null,
+                   engineering_reference:S(150),requires_quality:boolean,reason:S(1500)}
+Substitute = SubstituteInput & {id:Id,status:"pending_quality"|"active"|"revoked"|"expired",
+                                quality_reference:string|null,engineering_by:ActorRef,quality_by:ActorRef|null}
+ErpState = "pending"|"acknowledged"|"failed"|"not_applicable"
+ErpSync = {last_success_at:Time|null,failed_at:Time|null,sources:ErpSource[]}
+ErpSource = {source:"purchase"|"bom"|"sales"|"stock",snapshot_at:Time|null,
+             condition:"current"|"missing"|"stale"|"unavailable"}
+StockDocType = "material_issue"|"material_receipt"|"product_receipt"|"product_issue"
+StockDoc = {id:Id,document_no:string,type:StockDocType,status:"draft"|"posted"|"cancelled",
+            warehouse_id:Id,work_order_id:Id|null,posted_at:Time|null,erp_reference:string|null,
+            erp_synced_at:Time|null,erp_status:ErpState,
+            lines:{id:Id,material_id:Id|null,product_type_id:Id|null,material_lot_id:Id|null,quantity:Qty+}[]}
+Reconciliation = {document:StockDoc,state:"matched"|"pending"|"mismatch",checked_at:Time|null,
+                  mismatches:{line_id:Id|null,field:string,mes_value:string|null,erp_value:string|null}[]}
+```
+
+A formal voucher groups material demands and their warehouse handoffs against a released order snapshot. The create endpoint takes `production_request`. Release creates `auto_on_release` vouchers and the quality case creates `emergency_reissue` vouchers. Use separate records for voucher, transfer and posted stock document. Issue checks the requested remainder, eligible lot/bin, approved substitute and availability, then posts the stock document and records the transfer atomically. Receipt records scanned quantities against issued lines and uses an authorized production signer. Warehouse and production receipts are distinct custody events. Material becomes consumable only after confirmed receipt and required quality clearance. Keep shortages visible. A receipt with a lower count records a discrepancy against its transfer. Allow cancellation only before posting stock. Return eligible unused signed quantity through a compensating receipt. Extra requests need separate engineering and quality approval before their demand extends issue capacity. ERP references and timestamps come from the integration acknowledgment. Reconciliation queues a retry/check of the original source document and preserves the ledger and original document number. [Handoff and returns](../backend/app/Services/Execution/MaterialHandoffService.php) · [Substitutes](../backend/app/Services/Execution/SubstituteApprovals.php) · [Stock documents](../backend/app/Services/Warehouse/StockDocumentService.php) · [ERP acknowledgments](../backend/app/Http/Controllers/Api/V1/Erp/StockDocumentExportController.php) · [ERP snapshot health](../backend/app/Services/Execution/ErpSnapshotStatus.php)
+
+Issue and cancellation require `receiving.receive` within the voucher warehouse, and receipt requires `execution.operate` within the order's line and a signer distinct from the issuer. Assess voucher status from the complete set of lines and posted transfers. Use `partially_issued` for issued quantity below demand with no signed transfer, `issued` when demand is fully issued with none signed, `partially_received` when a signed transfer exists and demand is still open or an issued transfer is unsigned, and `received` when demand is fully issued and all issued transfers have been signed. A signed quantity discrepancy remains visible even when custody handoff is complete.
+
+## Execution and fixed terminal
+
+### Traveler and preassembly
+
+| Method | Path relative to `/api/mes/v1` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/orders/{id}/traveler` | `{unit?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit` | `Traveler` |
+| GET | `/orders/{id}/traveler/reference` | — | `image/png` |
+| GET | `/preassembly/batches` | `List & {status?:PreassemblyState,revision_id?:Id}` | `Page<PreassemblyBatch>` |
+| GET | `/preassembly/batches/{id}` | — | `PreassemblyBatch & {parts:PreassemblyPart[],reservations:PreassemblyReservation[]}` |
+| GET | `/preassembly/catalog` | `{target_order?:Id}` | `{options:{option:Sha256,revision_id:Id,station_id:Id,item:string,revision:string}[],locations:Bin[],demands:PreassemblyDemand[]}` |
+| POST | `/preassembly/batches` | `{request_id:UUID,quantity:Id,location:Id} & (PreassemblyTarget\|{option:Sha256})` | `PreassemblyBatch` · 201 on creation, 200 on replay |
+| POST | `/preassembly/batches/{id}/receive` | `Key`, `{serial:S(100)}` | `{batch:PreassemblyBatch,part:PreassemblyPart}` |
+| POST | `/preassembly/batches/{id}/inspect` | `Key`, `{passed:boolean,note:S(1500)}` | `PreassemblyBatch` |
+| POST | `/preassembly/allocations` | `{batch:Id,request_id:UUID,quantity:Id,reason:S(1500),from?:Id} & (PreassemblyTarget\|{from:Id})` | `{batch:PreassemblyBatch,reservations:PreassemblyReservation[]}` |
+| POST | `/preassembly/bindings/{id}/detach` | `Key`, `{serial:S(100),code:S(32),station:Id,reason:S(1000)}` | `{binding_id:Id,detached_at:Time,part:PreassemblyPart}` |
+| GET | `/preassembly/labels/{code}` | — | `image/svg+xml` |
+
+```text
+TravelerTab = "steps"|"materials"|"inspection"|"tests"|"rework"|"packing"
+UnitStatus = "in_production"|"completed"|"scrapped"|"shipped"|"blocked"
+Unit = {id:Id,order_id:Id,psn:string|null,sn:string|null,status:UnitStatus}
+Traveler = {order:Order,unit:Unit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
+            units:Unit[],steps:StepProgress[],materials:GenealogyNode[],inspections:SheetRecord[],
+            tests:TestRun[],reworks:Rework[],packing:PackingList|null,holds:Hold[]}
+StepProgress = {number:Id,cycle:Id,release:Id,station_id:Id|null,station_choices:Id[],
+                state:"waiting"|"ready"|"active"|"completed"|"held",blockers:string[],actions:ActionProgress[]}
+PreassemblyState = "open"|"inspection"|"released"|"rejected"
+PreassemblyBatch = {id:Id,code:string,work_order_id:Id,revision_id:Id,item:string,revision:string,location:Id,
+                    status:PreassemblyState,quantity:Count,received:Count,available:Count}
+PreassemblyPart = {id:Id,code:string,source_unit:Unit,recorded_at:Time,bound_at:Time|null,detached_at:Time|null,label_url:URL}
+PreassemblyTarget = {target_order:Id,release:Id,step:Id,feeder:S(48)}
+PreassemblyDemand = PreassemblyTarget & {revision_id:Id,station_id:Id,quantity:Count,requires_quality:boolean}
+PreassemblyReservation = PreassemblyTarget & {id:Id,batch_id:Id,quantity:Count}
+```
+
+An explicit unit outside the selected order returns 404. Use the selected unit's pinned release for route, BOM and cycle. Without a unit the traveler is order-scoped. `tab` defaults to `steps`. Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and batch-scoped allocation UUID replay semantics. `from` identifies the existing reservation to reduce or move. Installation requires a matching released part and target release/step/feeder. Detachment preserves the old edge and places the part into disposition. [Traveler presenter](../backend/app/Http/Controllers/Web/Operator/WorkOrderTravelerController.php) · [Preassembly controller](../backend/app/Http/Controllers/Web/PreassemblyController.php) · [Preassembly inventory](../backend/app/Services/Execution/PreassemblyInventory.php)
+
+### Terminal session and scan transport
+
+`/mes/terminal` calls `/station-terminal/*` with the same-origin binding cookie, web CSRF on writes and `X-Station-Session` for worker commands. A new worker/login revision or expired worker session invalidates outstanding work. Pairing binds the device to a station for 90 days. Badge sessions have a 30-minute idle lifetime with the existing activity refresh. The personal web session and the badge worker remain distinct. Use `X-Mes-Contract: 1` on the existing JSON URLs in this table to request the v2 envelope and projection. Existing clients without this header keep their native response format. New JSON URLs use the v2 format by default. The legacy `/station-terminal` page keeps its existing SPA-independent transport. [Station routes](../backend/routes/station-terminal.php) · [Work routes](../backend/routes/station-terminal-work.php) · [Badge guard](../backend/app/Http/Middleware/AuthenticateStationBadge.php) · [Badge service](../backend/app/Services/Execution/StationBadgeAccess.php)
+
+| Method | Path relative to `/station-terminal` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/session` | — | `TerminalSession` |
+| POST | `/badge` | `{code:ScanCode,intent:"auto"\|"enter"\|"leave",revision:Count}` | `TerminalSession` |
+| GET | `/work` | `{unit?:Id,step?:Id,cycle?:Id,release?:Id}` · all four when focusing a step | `TerminalDesk` |
+| POST | `/scan` | `ScanInput` · existing work-scan code limit 100 | `TerminalReceipt` |
+| POST | `/smart-scan` | `ScanInput & {intent?:ScanIntent,badge_revision?:Count}` · code limit 128 | `ScanResult` |
+| POST | `/action` | `TerminalAction` | `TerminalReceipt` for work, `Challenge` for `fqc_prepare` |
+| GET | `/label/{unit}` | — | `application/pdf` |
+
+```text
+TerminalSession = {station:{id:Id,code:string,name:string,line_id:Id,line_name:string|null}|null,
+                   worker:{id:Id,user_id:Id,name:string,session_id:Token,expires_at:Time}|null,
+                   revision:Count|null,personal_login:boolean}
+Focus = {unit:Id,step:Id,cycle:Id,release:Id}
+ScanCode = S(128), excluding Unicode category C control/format characters
+ScanInput = {operation:UUID,code:ScanCode,focus?:Focus,selection?:{step:Id,cycle:Id,release:Id}}
+ScanIntent = "auto"|"badge"|"unit"|"material"|"preassembly"|"bin"|"carton"|"pallet"|"final_sn"
+ScanResult = {kind:"badge",session:TerminalSession} | {kind:"work",receipt:TerminalReceipt}
+TerminalDesk = {job:TerminalJob|null,waiting:string|null}
+TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,product:string|null,sop:string|null,
+               unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
+               finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
+                 "confirm_label"|"start"|"work"|"fqc"|"choose",preparation?:S(48),text?:string,
+               checks:string[],actions:ActionProgress[],next:NextAction|null,choices:StepChoice[]}
+ActionProgress = {id:KeyId,kind:ActionKind,name:string,state:"waiting"|"ready"|"done"|"held",
+                  parameters:ActionParameters,recorded:boolean,pending_signers:string[]}
+NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
+                   "legacy_manual"|"store"|"finish"|"sign"|"inspection_sheet"|"bind_final_sn"|"pack",
+              name:string,action_id:KeyId|null,parameters:ActionParameters|null,blockers:string[],
+              fields?:{key:string,label:string}[],checks?:string[],
+              materials?:{material:CodeRef,revision:string|null,required:Qty,installed:Qty,invalid:boolean}[],
+              feeders?:{key:S(48),label:string,quantity:Count}[],
+              test?:{task:UUID|null,started:boolean,can_test:boolean,can_review:boolean,satisfied:boolean,
+                     mode:"manual"|"device"|null,reports:TestRun[]}|null,
+              sheet?:SheetRecord|null,signer?:{key:string,role:string}}
+StepChoice = {step:Id,cycle:Id,step_name:string}
+WorkOutcome = "duplicate"|"choose"|"quality"|"signer"|"started"|"pending"|"finish_cancelled"|"quality_signed"|
+              "recorded"|"issued"|"material_saved"|"completed"|"serial_bound"|"inspection_held"|"packed"
+TerminalReceipt = TerminalDesk & {operation:UUID,status:WorkOutcome,unit:Id|null,focus:Focus|null,replayed:boolean,
+                                  choices:StepChoice[],release:Id|null,print_jobs:PrintJob[]}
+```
+
+`/smart-scan` uses current station and job state to resolve the code. `badge_revision` is required on the badge branch. Active worker branches require `X-Station-Session`. If a code can resolve to different available commands, require an explicit intent or step choice and preserve job focus. A value too long for the selected underlying barcode type yields 422. An `operation` is scoped to the badge revision for session transitions, or to the worker session for work. The server replays committed receipts for identical input. An expired or switched worker token cannot execute an earlier worker's request. Return the selected or committed unit with the updated desk even if another unit is available. Scan ambiguity in parallel operations uses `choices` and `selection`. Focus checks compare all four IDs before any mutation. [Terminal execution](../backend/app/Services/Execution/StationTerminalExecution.php) · [Work selection](../backend/app/Services/Execution/StationTerminalWork.php) · [Existing work receipt](../backend/app/Http/Controllers/Web/Operator/StationTerminalWorkController.php)
+
+`TerminalAction` has `{operation:UUID,kind}` plus exactly the fields shown for that action. `Focus` is sent as `focus:Focus`. When adapting existing `/scan` or `/action` handlers, map focus and selection to their existing flat fields internally. `Checks` is `{checks:S(200)[]}` with at most 100 distinct entries. `Records` is `{records?:Record<string,S(250)>}` with up to 16 entries. `StockFeeders` is `{stock_feeders:Record<string,S(32)[]>}` with up to 16 keys and 20 scans per key.
+
+| `kind` | Additional fields |
+| --- | --- |
+| `preparation` | `{order_id:Id,release:Id,preparation:S(48)}` |
+| `issue_label`, `launch_process` | `{order_id:Id,release:Id,code?:S(100)\|null}` |
+| `material` | `{focus:Focus,code:S(100),quantity:Qty+}` |
+| `store` | `{focus:Focus,code:S(100)}` |
+| `manual`, `legacy_manual` | `{focus:Focus} & Checks & Records` |
+| `legacy_feeders` | `{focus:Focus,feeders:Record<string,S(100)>}` · at most 16 |
+| `stock_feeders` | `{focus:Focus} & StockFeeders` |
+| `ipqc` | `{focus:Focus,passed:boolean,reason:S(1500)}` |
+| `test_match` | `{focus:Focus,run_key:S(120)}` |
+| `test_review` | `{focus:Focus,report:Id,reason:S(1500)}` |
+| `fqc_prepare` | `{focus:Focus} & Checks` |
+| `fqc` | `{focus:Focus} & Checks & Credential` |
+| `timed`, `sign`, `test_open`, `test_start`, `continue`, `cancel_finish` | `{focus:Focus}` |
+
+### Structured inspection, mobile capture and serial conversion
+
+| Method | Path relative to `/station-terminal` | Request | Response data |
+| --- | --- | --- | --- |
+| POST | `/inspection-sheets/record` | `{operation:UUID,focus:Focus,action_id:KeyId,version?:Count,values:Record<KeyId,number\|boolean\|string>,note?:S(1500)}` | `SheetRecord` · 201 on creation |
+| POST | `/inspection-sheets/{id}/photos` | multipart `{operation:UUID,version:Count,field_id?:KeyId,file:File}` | `{record:SheetRecord,photo:SheetPhoto}` · 201 |
+| GET | `/inspection-sheets/{id}/photos/{photo}` | — | stored image media type |
+| POST | `/inspection-sheets/{id}/mobile-token` | `{operation:UUID,version:Count,field_id?:KeyId}` | `{url:URL,expires_at:Time}` · 201 |
+| POST | `/inspection-sheets/{id}/challenge` | `{focus:Focus,version:Count,role:"self"\|"mutual",signer_badge?:ScanCode}` | `Challenge` |
+| POST | `/inspection-sheets/{id}/sign` | `{operation:UUID,focus:Focus,version:Count,role:"self"\|"mutual",signer_badge?:ScanCode,credential?:Credential}` | `{record:SheetRecord,receipt:TerminalReceipt}` |
+| POST | `/inspection-sheets/{id}/ng-hold` | `{operation:UUID,focus:Focus,version:Count,reason:S(1500)}` | `{record:SheetRecord,hold:Hold,receipt:TerminalReceipt}` |
+| POST | `/bind-final-sn` | `{operation:UUID,focus:Focus,action_id:KeyId,code:S(100),psn?:S(100)}` | `{unit:Unit,old_psn:string,sn:string,receipt:TerminalReceipt}` |
+
+| Method | Path relative to `/api/mes/v1/mobile-photo` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/` | `Authorization: MesPhoto <token>` | `{field_label:string\|null,expires_at:Time,max_bytes:Count,media_types:string[]}` |
+| POST | `/` | `Authorization: MesPhoto <token>`, multipart `{upload_id:UUID,file:File}` | `{photo_id:Id,uploaded_at:Time}` · 201 on creation, 200 on replay |
+
+```text
+SheetPhoto = Evidence & {field_id:KeyId|null}
+SheetRecord = {id:Id,focus:Focus,action_id:KeyId,action_version_id:Id,version:Count,definition:InspectionSheet,
+               values:Record<KeyId,number|boolean|string>,note:string|null,result:"ok"|"ng",
+               status:"recorded"|"awaiting_signatures"|"signed"|"held",photos:SheetPhoto[],signatures:Signature[],
+               hold_id:Id|null,recorded_by:ActorRef,recorded_at:Time}
+```
+
+The first record creates a sheet for the action and cycle. Edits compare `version` under lock and increment it, as do uploads and signatures. Bind the frozen schema and all evidence to the same unit, release, step and cycle. Evaluate verdict on the server. `ng` immediately creates a blocking unit hold in the record transaction and returns its ID. `ng-hold` confirms the same hold with the operator's reason and remains idempotent per sheet. Editing cannot clear that hold. Required photos and signatures gate action completion. Sheet edits and evidence attachments stop once signatures start, preserving exactly what was signed. Verify the configured signer roles and craft against live qualified users. Mutual signature requires a second user identified by badge and requires their credential if `mutual_reauth` is set. A mutual badge identifies the signer without changing the terminal's worker session. Bind challenges to signer, station session, sheet version, role and normalized payload for 120 seconds.
+
+Mobile grants authorize only metadata for one intended photo and its upload. Read the token once from the share URL fragment and clear the fragment from browser history. Use the dedicated header with `credentials: 'omit'`. This endpoint accepts the scoped upload grant in place of web session and CSRF, and ignores ambient cookies. Bind grants to tenant, originating actor and worker session, sheet ID and exact version, optional field, and a five-minute expiry. One successful upload consumes the grant. Replays of the same `upload_id` and file return the original receipt within the grant expiry. Reject changed content or stale versions, and recheck grant expiry and revocation before acceptance. Accept JPEG, PNG and WebP images up to 8 MiB, validate decoded content, strip metadata and store privately. Grant metadata and receipt contain no unit details and provide no evidence download capability. The station refreshes its current job after the upload. Reuse image sanitization and controlled evidence access. [Image sanitization](../backend/app/Services/Media/ImageSanitizer.php) · [Quality signatures](../backend/app/Services/Execution/UnitQualitySignature.php)
+
+`bind_final_sn` changes the current physical identifier for the same unit mid-route. Resolve the active PSN against the focused unit, require the frozen action to be ready, normalize the scanned final SN through `UnitSerialisation` and lock the unit and identity allocation before applying uniqueness checks. Keep the PSN as a read-only trace alias and retain the same card, genealogy, inspection records and pass history. After binding, station scans that need physical confirmation must use the final SN. Repeat with the same SN returns the existing binding for the same unit. A different or already-owned SN yields 409. Neither initial label issuance nor this action can obtain a new unit by silently replacing focus. [Serial binding and aliases](../backend/app/Services/Traceability/SerialTraceService.php) · [Unit labels](../backend/app/Services/Execution/UnitLabelService.php)
+
+### Inline testing, packing and print queue
+
+| Method | Path relative to `/station-terminal` | Request | Response data |
+| --- | --- | --- | --- |
+| POST | `/tests/manual` | multipart `TestInput & {original:File}` · original required, up to 10 MiB | `{test:TestRun,receipt:TerminalReceipt}` · 201 |
+| POST | `/tests/report` | multipart `{operation:UUID,focus:Focus,task:UUID,original:File}` · up to 10 MiB | `{test:TestRun,receipt:TerminalReceipt}` · 201 |
+| POST | `/packing/cartons` | `{operation:UUID,focus:Focus,code?:S(100)}` | `{container:PackContainer,receipt:TerminalReceipt}` · 201 |
+| POST | `/packing/cartons/{id}/pack` | `{operation:UUID,focus:Focus,serial:S(100)}` | `{container:PackContainer,receipt:TerminalReceipt}` |
+| POST | `/packing/cartons/{id}/close` | `{operation:UUID,focus:Focus}` | `{container:PackContainer,receipt:TerminalReceipt}` |
+| POST | `/packing/pallets` | `{operation:UUID,focus:Focus,code?:S(100)}` | `{container:PackContainer,receipt:TerminalReceipt}` · 201 |
+| POST | `/packing/pallets/{id}/pack` | `{operation:UUID,focus:Focus,carton_code:S(100)}` | `{container:PackContainer,receipt:TerminalReceipt}` |
+| POST | `/packing/pallets/{id}/close` | `{operation:UUID,focus:Focus}` | `{container:PackContainer,receipt:TerminalReceipt}` |
+| POST | `/packing/finished-goods/putaway` | `{operation:UUID,focus:Focus,bin:S(100),container?:{type:"carton"\|"pallet",id:Id}}` | `{stock_document:StockDoc,receipt:TerminalReceipt}` |
+| GET | `/print-queue` | `List & {status?:PrintState}` | `Page<PrintJob>` |
+| POST | `/print-queue` | `{operation:UUID,focus:Focus,type:PrintType,subject_id:Id,reason?:S(1500)}` | `PrintJob` · 201 |
+| POST | `/print-queue/{id}/result` | `{operation:UUID,status:"printed"\|"failed",message?:S(500)}` | `PrintJob` |
+| GET | `/print-queue/{id}/document` | — | `application/pdf` |
+
+```text
+TestInput = {operation:UUID,focus:Focus,task:UUID,run_key:S(120),verdict:"pass"|"fail"|"rework",
+             ended_at:Time,measurements:{id:S(100),value:number,unit?:S(30)|null}[],reason:S(1500)}
+TestRun = {id:Id,run_key:string|null,step:Id|null,cycle:Id|null,source:"device"|"manual"|"legacy",
+           status:"pending"|"pending_review"|"recorded"|"rejected"|"interrupted",verdict:"pass"|"fail"|"rework"|null,tested_at:Time|null,
+           measurements:Measurement[],original:Evidence|null}
+Measurement = {id:string,value:number|boolean|string,unit:string|null,min:number|null,max:number|null,pass:boolean|null}
+PackContainer = {id:Id,type:"carton"|"pallet",code:string,status:"open"|"closed",units:Unit[],carton_ids:Id[],label_url:URL|null}
+PrintType = "unit"|"carton"|"pallet"|"packing_list"
+PrintState = "queued"|"printed"|"failed"
+PrintJob = {id:Id,type:PrintType,subject_id:Id,status:PrintState,document_url:URL,queued_at:Time,message:string|null}
+```
+
+Manual test requires the frozen `manual` policy and an authorized actor. Verify the task against the focused unit, cycle and station, require the configured measurements and original file, and apply report policy limits and discrepancy review before counting a test as accepted. Encode multipart objects and arrays as JSON strings for the named form field and parse them before validation. Packaging checks identity, release, compatibility, quality gates, holds and container state under lock. Carton and pallet close may enqueue a label. Putaway posts finished-goods inventory once through `StockDocumentService`. Print queue status is per station and independent of successful pack/close. Queue and scanner remain available while a print is pending or fails. [Test report controller](../backend/app/Http/Controllers/Web/Operator/TestReportController.php) · [Test policy](../backend/app/Services/Execution/Testing/TestReportPolicy.php) · [Packing](../backend/app/Services/Packaging/UnitPackingService.php) · [Finished goods](../backend/app/Services/Execution/FinishedGoodsService.php)
+
+## Quality and bad-part closed loop
+
+### IQC plans, sampling and disposition
+
+| Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/inspections` | `List & {material_id?:Id,lot_number?:S(100),status?:IqcStatus,date_from?:Date,date_to?:Date}` | `Page<Iqc>` |
+| POST | `/inspections` | `Key`, `{material_id:Id,lot_number:S(100),quantity_received?:Qty,inspection_plan_id?:Id,supplier_lot_ref?:S(100),source_container_no?:S(100)}` | `Iqc` · 201 |
+| GET | `/inspections/{id}` | — | `Iqc` |
+| PATCH | `/inspections/{id}/results/{result}` | `{value_numeric?:number,value_boolean?:boolean,value_text?:S(1000),notes?:S(1000)}` · one value matching criterion | `IqcResult` |
+| POST | `/inspections/{id}/complete` | `Key`, `{notes?:S(2000)}` | `Iqc` |
+| POST | `/inspections/{id}/disposition` | `Key`, `{disposition:IqcDecision,notes?:S(2000)}` | `Iqc` |
+| POST | `/inspections/{id}/sampling` | `Key`, multipart `{sampled_qty:Id,defective_qty:Count,defect_category?:S(100),notes?:S(1200),photo?:File}` | `IqcSample` · 201 |
+| GET | `/inspections/{id}/sampling/photo` | — | stored image media type |
+| GET | `/inspection-plans` | `List & {material_id?:Id,status?:IqcPlanState}` | `Page<IqcPlan>` |
+| POST | `/inspection-plans` | `IqcPlanInput` | `IqcPlan` · 201 |
+| GET | `/inspection-plans/{id}` | — | `IqcPlan` |
+| PATCH | `/inspection-plans/{id}` | `Patch<IqcPlanInput>` | `IqcPlan` |
+| POST | `/inspection-plans/{id}/publish` | `Key`, `{}` | `IqcPlan` |
+| POST | `/sampling-rules` | `Key`, `SamplingInput` | `SamplingRule` · 201 |
+
+```text
+IqcStatus = "pending"|"pass"|"fail"|"conditional_pass"
+IqcDecision = "accept"|"accept_with_deviation"|"rework"|"scrap"|"return_to_supplier"|"quarantine"|"reject"
+IqcPlanState = "draft"|"published"|"superseded"
+CriterionInput = {name:S(150),type:"visual"|"measurement"|"functional"|"pass_fail",
+                  required?:boolean,unit?:S(30)|null,spec_min?:number|null,spec_max?:number|null}
+IqcPlanInput = {name:S(150),description?:string|null,material_id?:Id|null,material_type_id?:Id|null,
+                criteria:CriterionInput[]}
+IqcPlan = IqcPlanInput & {id:Id,version:Id,status:IqcPlanState,published_at:Time|null}
+IqcResult = {id:Id,criterion:CriterionInput,value_numeric:number|null,value_boolean:boolean|null,
+             value_text:string|null,notes:string|null,passed:boolean|null}
+Iqc = {id:Id,material:CodeRef,lot_number:string,quantity_received:Qty|null,inspection_plan_id:Id|null,
+       plan_version:Id|null,status:IqcStatus,disposition:IqcDecision|"pending",results:IqcResult[],sample:IqcSample|null,
+       inspector:ActorRef,started_at:Time,completed_at:Time|null,issue_id:Id|null}
+SamplingInput = {plan_id:Id,revision?:S(80)|null,sip_ref:S(120),aql:S(40),
+                 bands:{min:Id,max:Id,size:Id,accept:Count,reject:Id}[],photo:boolean}
+SamplingRule = SamplingInput & {id:Id,version:Id,published_at:Time}
+IqcSample = {inspection_id:Id,sampling_rule_id:Id,sampled_qty:Count,defective_qty:Count,defect_category:string|null,
+             verdict:"pass"|"fail",notes:string|null,photo:Evidence|null,recorded_by:ActorRef,recorded_at:Time}
+```
+
+`inspections.perform` and inspection policy authorize measurement and completion. `inspections.disposition` authorizes lot disposition. Pin the applicable published plan and sampling rule. Plans may target a material, a material type, or be generic. Sample bands must satisfy the frozen sample and defect cutoffs, and photos follow the rule and the station image limits. Return a separate inspection status and disposition so completion alone never implies the lot was released. [Inspection API](../backend/app/Http/Controllers/Api/V1/InspectionController.php) · [Plan versions](../backend/app/Services/Quality/InspectionPlanVersionService.php) · [Receiving sampling](../backend/app/Services/Quality/ReceivingSamplingService.php) · [Disposition](../backend/app/Services/Quality/DispositionService.php)
+
+### Route approval, holds and containment
+
+| Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/route-approvals` | `List & {line_id?:Id,state?:"pending"\|"approved"}` | `Page<{revision:Revision,token:ULID,fingerprint:Sha256,state:"pending"\|"approved",may_approve:boolean}>` |
+| GET | `/holds` | `List & {unit_id?:Id,lot_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` |
+| GET | `/holds/{id}` | — | `Hold` |
+| POST | `/holds/{id}/clear-challenge` | `{serial:S(100),reason:S(1500)}` | `Challenge` |
+| POST | `/holds/{id}/clear` | `{serial:S(100),reason:S(1500)} & Credential` | `Hold` |
+| GET | `/containment/lots/{id}` | — | `{lot:RawStock,affected_units:Unit[],active_stop:LotStop\|null,history:LotStop[]}` |
+| POST | `/containment/lots/{id}/stop` | `Key`, `{reason:S(1000)}` | `LotStop` · 201 |
+| POST | `/containment/stops/{id}/release-challenge` | `{reason:S(1000)}` | `Challenge` |
+| POST | `/containment/stops/{id}/release` | `{reason:S(1000)} & Credential` | `LotStop` |
+
+```text
+Hold = {id:Id,scope:"unit"|"batch"|"lot",unit_id:Id|null,batch_id:Id|null,lot_id:Id|null,step:Id|null,
+        kind:string,reason:string,created_by:ActorRef,created_at:Time,cleared_by:ActorRef|null,cleared_at:Time|null}
+LotStop = {id:Id,lot_id:Id,reason:string,stopped_by:ActorRef,stopped_at:Time,
+           released_by:ActorRef|null,released_at:Time|null,release_reason:string|null}
+```
+
+The approval queue submits the same engineering route approval mutation with the selected token and fingerprint. Hold clear and lot release require quality and a payload-bound signature. Existing holds from inspection, tests or stopped lots remain effective until their governing disposition is resolved. A bad-part hold can only close via the case. Scope checks include affected units derived from exact lot bindings. [Containment controller](../backend/app/Http/Controllers/Web/ProductionContainmentController.php) · [Lot stop](../backend/app/Services/Quality/MaterialLotStopService.php) · [Unit quality](../backend/app/Services/Execution/UnitQualityService.php)
+
+### Bad-part cases, rework, scrap and FQC
+
+| Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/bad-part-cases` | `List & {status?:BadPartState,work_order_id?:Id,unit_id?:Id}` | `Page<BadPartCase>` |
+| POST | `/bad-part-cases/register` | `Key`, `{focus:Focus,binding:BindingRef,defect_code:S(80),quantity:Qty+,reason:S(1500),inspection_id?:Id}` | `BadPartCase` · 201 |
+| GET | `/bad-part-cases/{id}` | — | `BadPartCase` |
+| POST | `/bad-part-cases/{id}/quarantine-scan` | `Key`, `{code:ScanCode,bin_code:S(100),reason:S(1500)}` | `BadPartCase` |
+| POST | `/bad-part-cases/{id}/emergency-reissue` | `Key`, `{warehouse_id:Id,quantity:Qty+,reason:S(1500),substitute_approval_id?:Id}` | `{case:BadPartCase,voucher:Voucher}` · 201 |
+| POST | `/bad-part-cases/{id}/link-reinstall` | `Key`, `{focus:Focus,transfer_id:Id,replacement_code:ScanCode,quantity:Qty+}` | `BadPartCase` |
+| POST | `/bad-part-cases/{id}/close-challenge` | `{disposition:BadPartDisposition,reason:S(1500)}` | `Challenge` |
+| POST | `/bad-part-cases/{id}/close` | `{disposition:BadPartDisposition,reason:S(1500)} & Credential` | `BadPartCase` |
+| GET | `/rework` | `List & {unit_id?:Id,status?:ReworkState}` | `Page<Rework>` |
+| POST | `/rework` | `Key`, `{unit_id:Id,target_step:Id,test_step:Id,reason:S(1500)}` | `Rework` · 201 |
+| POST | `/rework/{id}/claim` | `Key`, `{station_id:Id,scanned_unit:S(100)}` | `Rework` |
+| POST | `/rework/{id}/repair` | `Key`, `{station_id:Id,reason:S(1500)}` | `Rework` |
+| POST | `/rework/{id}/retest` | `Key`, `{test_id:Id}` | `Rework` |
+| GET | `/scrap` | `List & {unit_id?:Id,work_order_id?:Id}` | `Page<ScrapRecord>` |
+| POST | `/scrap` | `Key`, `{work_order_id:Id,serial:S(100),approval_reference:S(150),approved_by_name:S(100),approved_on:Date,reason:S(1500)}` | `ScrapRecord` · 201 |
+| POST | `/salvage/{binding}/approve` | `Key`, `{reason:S(1000)}` | `Recovery` |
+| POST | `/salvage/{binding}/remove` | `Key`, `{part:S(255),reason:S(1000)}` | `Recovery` |
+| POST | `/salvage/{binding}/challenge` | `RecoveryDecision` | `Challenge` |
+| POST | `/salvage/{binding}/sign` | `RecoveryDecision & Credential` | `Recovery` |
+| POST | `/fqc/{unit}/challenge` | `{checks:S(200)[],station_id:Id}` | `Challenge` |
+| POST | `/fqc/{unit}/sign` | `{checks:S(200)[],station_id:Id} & Credential` | `{unit:Unit,signature:Signature}` |
+
+```text
+BindingRef = {kind:"component"|"preassembly",id:Id}
+BadPartState = "registered"|"quarantined"|"replacement_requested"|"reinstalled"|"closed"
+BadPartDisposition = "scrap"|"return_to_supplier"|"salvage"
+BadPartCase = AuditRef & {id:Id,case_no:string,status:BadPartState,work_order_id:Id,focus:Focus,hold_id:Id,
+                          defect_code:string,reason:string,quantity:Qty+,original_binding:BindingRef,
+                          inspection_id:Id|null,quarantine_bin_id:Id|null,quarantined_at:Time|null,
+                          voucher_id:Id|null,replacement_transfer_id:Id|null,replacement_binding:BindingRef|null,
+                          disposition:BadPartDisposition|null,closed_at:Time|null,
+                          events:{from:BadPartState|null,to:BadPartState,actor:ActorRef,at:Time}[]}
+ReworkState = "open"|"claimed"|"awaiting_retest"|"closed"|"retest_failed"
+Rework = {id:Id,unit_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
+          repair_notes:string|null,created_at:Time,repaired_at:Time|null,closed_at:Time|null}
+ScrapRecord = AuditRef & {id:Id,work_order_id:Id,unit_id:Id,serial:string,approval_reference:string,
+                         approved_by_name:string,approved_on:Date,reason:string}
+RecoveryDecision = {passed:boolean,location?:S(100)|null,reason:S(1000)}
+Recovery = {binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"released"|"rejected"|null,
+            recovered_lot_id:Id|null,decided_at:Time|null}
+```
+
+Register creates or links one unresolved case for the installed part, captures the original binding, and creates a unit hold. Quarantine requires the physical part and an authorized quarantine bin scan. Removal preserves genealogy and excludes the quarantined stock from reuse. Emergency reissue derives the allowed demand from the case, creates exactly one `emergency_reissue` voucher for that case, and delegates issue and receipt to the warehouse endpoints. Reinstall requires an eligible signed transfer for that voucher, the matching replacement scan and a valid repair pass, then consumes the quantity and creates the replacement binding atomically. Keep the old and new bindings visible. Close requires recorded disposition of the old part, an eligible completed retest where configured, and qualified quality signature. Release only the case hold. Repeat with the same command receipt and reject transitions that skip a state.
+
+Rework invalidates affected passes and advances the applicable cycle. Retest must be recorded against that cycle and pinned policy, with accepted passing results to close. Scrap records its approval reference and signed salvage records the recovered quantity into a linked lot only after inspection. FQC challenge is valid for 120 seconds and binds actor, session, unit, release and checks. Require all frozen checks, qualification and independent reauthentication with PIN or password before recording the FQC signature. Replaying the same successfully committed challenge returns the existing result. [Rework and FQC](../backend/app/Services/Execution/UnitQualityService.php) · [Signature service](../backend/app/Services/Execution/UnitQualitySignature.php) · [Configured retest](../backend/app/Services/Execution/QualityDispositionService.php) · [Salvage](../backend/app/Services/Quality/ComponentRecoveryService.php) · [Scrap registration](../backend/app/Services/Execution/WorkOrderPlanService.php)
+
+## Logistics and trace
+
+### Shipping
+
+| Method | Path relative to `/api/mes/v1/shipping` | Request | Response data |
+| --- | --- | --- | --- |
+| POST | `/dispatch-scan` | `{barcode:S(100),sales_order?:S(80)}` · lookup only | `{unit_type:ContainerType,identifier:string,rows:DispatchRow[]}` |
+| GET | `/shipments` | `List & {status?:ShipmentState,sales_order?:S(80)}` | `Page<Shipment>` |
+| POST | `/shipments` | `Key`, `{shipment_no?:ShipmentCode,sales_order:S(80),rows:{line:S(100),serial:S(100)}[]}` | `Shipment` · 201 |
+| GET | `/shipments/{id}` | — | `Shipment & {recent_scans:LoadEvent[]}` |
+| POST | `/shipments/{id}/load-scan` | `Key`, `{code:ShipmentCode,workstation_id?:Id}` | `LoadReceipt` |
+| POST | `/shipments/{id}/items/{item}/unload` | `Key`, `{workstation_id?:Id}` | `LoadReceipt` |
+| POST | `/shipments/{id}/confirm` | `Key`, `{short_reason?:S(1000)}` | `{shipment:Shipment,packing_list:PackingList}` |
+
+```text
+ContainerType = "carton"|"pallet"
+ShipmentCode = S(64) matching ^[A-Za-z0-9][A-Za-z0-9_./-]*$
+DispatchRow = {serial:string,choices:{order_no:string,line_no:string,customer_code:string|null,remaining_qty:Count}[]}
+ShipmentState = "planned"|"loading"|"confirmed"|"cancelled"
+Shipment = {id:Id,shipment_no:string,sales_order:string,status:ShipmentState,items:ShipmentItem[],
+            totals:LoadTotals,confirmed_at:Time|null,erp_reference:string|null}
+ShipmentItem = {id:Id,unit_type:ContainerType,identifier:string,unit_count:Count,
+                loaded_at:Time|null,loaded_by:ActorRef|null}
+LoadTotals = {expected:Count,loaded:Count,missing:Count}
+LoadEvent = {id:Id,shipment_id:Id,user_id:Id,scanned_code:string,unit_type:ContainerType|null,
+             result:"loaded"|"duplicate"|"unexpected"|"unknown"|"blocked"|"removed",
+             message:string|null,shipment_item_id:Id|null,scanned_at:Time}
+LoadReceipt = {scan:LoadEvent,item:ShipmentItem|null,status:ShipmentState,totals:LoadTotals}
+PackingList = {shipment_no:string|null,carton:string|null,pallet:string|null,
+               items:{serial:string,product_code:string,carton:string|null,pallet:string|null,
+                      sales_line:string|null}[],document_url:URL|null}
+```
+
+Shipping is a single page with two explicit steps. Scan sealed stock, resolve sales lines and create a shipment, then scan loading items and confirm within the same page. Only a visible, eligible packed unit with final SN and posted finished-goods receipt can be dispatched. Revalidate all rows, sales-line balance and complete container contents at create, up to 500 serial rows. Default shipment numbers use `MES-` plus a ULID. Loading writes one scan verdict and totals. A recognized scan with `duplicate`, `unexpected`, `unknown` or `blocked` is a recorded 200 outcome without a load change. An impossible transition gives 409. Unload removes a load marker before confirmation. Confirm requires the shipment policy, closed eligible containers and the authorized short-load reason when applicable. It freezes the manifest, stamps shipped units and posts the finished-goods issue once in the same transaction. [Sales dispatch](../backend/app/Services/Execution/SalesDispatchService.php) · [Loading service](../backend/app/Services/Logistics/ShipmentLoadingService.php) · [Scan presenter](../backend/app/Http/Controllers/Concerns/RespondsWithShipmentScans.php)
+
+### Internal genealogy and After-Sales
+
+| Method | Path relative to `/api/mes/v1` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/trace/units` | `{serial:S(255)}` · final SN, PSN or known trace alias | `InternalTrace` |
+| GET | `/trace/lots` | `{lot:S(100)}` · exact lot | `{lot:RawStock,where_used:{unit:Unit,binding:BindingRef,quantity:Qty,bound_at:Time,unbound_at:Time\|null}[],holds:Hold[]}` |
+| GET | `/trace/units/{unit}/evidence/{evidence}` | — | stored media type, original files as attachments |
+| GET | `/after-sales/trace` | `{serial:S(255)}` · shipped final SN | `ShippedTrace` |
+| GET | `/after-sales/evidence/{id}` | `{serial:S(255)}` · shipped final SN owning the evidence | stored media type, original files as attachments |
+| GET | `/after-sales/packing-list` | `{serial:S(255)}` · shipped final SN | `application/pdf` |
+
+```text
+GenealogyNode = {binding:BindingRef|null,kind:"unit"|"material"|"preassembly",identifier:string,
+                 component_serial:string|null,material:CodeRef|null,revision:string|null,
+                 lot_number:string|null,supplier_lot:string|null,quantity:Qty,bound_at:Time|null,
+                 unbound_at:Time|null,children:GenealogyNode[]}
+TraceInspection = {id:Id,unit_serial:string,step:Id,cycle:Id,result:"ok"|"ng",recorded_at:Time,
+                   fields:{id:KeyId,label:string,value:number|boolean|string|null,unit:string|null}[],photos:SheetPhoto[]}
+InternalTrace = {unit:Unit,order:Order,aliases:string[],genealogy:GenealogyNode,inspections:TraceInspection[],
+                 tests:TestRun[],reworks:Rework[],holds:Hold[],packing:PackingList|null}
+ShippedTrace = {serial:string,order:string|null,product:string|null,shipped_at:Time,genealogy:GenealogyNode,
+                inspections:TraceInspection[],tests:TestRun[],reworks:Rework[],packing:PackingList|null,
+                shipment:{shipment_no:string,erp_reference:string|null,confirmed_at:Time}|null}
+```
+
+Internal trace uses existing order visibility and serial or lot policies. After-Sales requires `trace.after-sales`, accepts the normalized final SN of a shipped unit, and exposes only those units and their related shipped trace. Its packing list is scoped to the shipped unit and its containers and excludes unrelated shipment lines and customer data. Build the BOM as the nested, actual installation tree, recursing through preassembly source units. Preserve detached and replaced edges with their timestamps. Traverse evidence only for the requested unit and authorized related nodes, track seen unit IDs on each ancestry path and terminate cycles without dropping their edge. Include recorded inspection values and signed photos, parsed test measurements and authorized downloads of originals, rework and packing. Legacy records may have empty lists, null original evidence and null fields where evidence was never captured. Evidence URLs use the corresponding scope's endpoint and authorization again on every GET. Verify stored original digests before streaming. [Internal trace](../backend/app/Http/Controllers/Web/Admin/TraceabilityController.php) · [Lot genealogy](../backend/app/Services/Traceability/LotWhereUsedService.php) · [Shipped-unit genealogy](../backend/app/Services/Traceability/ShippedUnitTrace.php) · [Original download](../backend/app/Http/Controllers/Web/AfterSalesTraceController.php)
+
+## Wallboard, staffing and shift-time reports
+
+| Method | Path relative to `/api/mes/v1` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/wallboard` | `{line_id?:Id,business_date?:Date,shift_id?:Id}` | `Wallboard` |
+| GET | `/wallboard/staffing` | `List & {line_id?:Id,business_date?:Date,shift_id?:Id}` | `Page<Staffing>` |
+| PUT | `/wallboard/staffing` | `Key`, `{entry:StaffingRow,version?:Count}` · provide version for an existing row | `Staffing` · 201 on creation, 200 on update |
+| POST | `/wallboard/staffing/import-preview` | `StaffingImport` JSON, with canonical or alias keys | `{token:Token,expires_at:Time,rows:StaffingPreview[],can_import:boolean}` |
+| POST | `/wallboard/staffing/import` | `Key`, `{token:Token}` | `{inserted:Count,updated:Count,unchanged:Count,rows:Staffing[]}` |
+| GET | `/wallboard/staffing/export-template` | `{locale?:"zh-CN"\|"en"}` · defaults to `en` | downloadable `application/json` containing `StaffingImport` in the selected key language |
+| GET | `/reports/shift-time` | `{line_id:Id,business_date:Date,shift_id?:Id}` | `ShiftTimeReport` |
+
+```text
+ShiftRef = {id:Id,name:string,start:Time,end:Time,business_date:Date}
+Staffing = StaffingRow & {id:Id,line_id:Id,shift_id:Id,version:Count,updated_at:Time,updated_by:ActorRef}
+StaffingPreview = {row:Id,entry:StaffingRow|null,line_id:Id|null,shift_id:Id|null,
+                   action:"insert"|"update"|"unchanged"|"error",errors:Record<string,string[]>}
+Wallboard = {as_of:Time,business_date:Date,lines:WallboardLine[]}
+WallboardLine = {line:CodeRef,shift:ShiftRef|null,planned_qty:Count,completed_qty:Count,open_holds:Count,
+                 state:string,staffing:Staffing|null,crew_multiplier:number,stations:{id:Id,code:string,state:string}[]}
+ShiftTimeReport = {line:CodeRef,business_date:Date,shifts:ShiftTime[],issues:TimeAlert[],holds:TimeAlert[]}
+ShiftTime = {shift:ShiftRef,crew_multiplier:number,staffing_id:Id|null,staffing_version:Count|null,
+             completed_steps:Count,completed_units:Count,pending:Count,workers:TimeTotal[],equipment:TimeTotal[],
+             segments:TimeSegment[],labor_seconds:Count,crew_adjusted_labor_seconds:Count}
+TimeTotal = {id:Id,label:string|null,seconds:Count}
+TimeSegment = {id:Id,user_id:Id|null,station_id:Id,order_no:string,serial_no:string|null,psn:string|null,step:Id,cycle:Id,
+               started_at:Time,ended_at:Time|null,source:string,end_reason:string|null,state:"active"|"missing_end"|"closed"}
+TimeAlert = {id:Id,order:string|null,reason:string,state:string,started_at:Time,ended_at:Time|null}
+```
+
+Require existing line visibility for the display and `execution.supervise` for staffing writes. Resolve the shift occurrence in the plant time zone. The `business_date` is the start date even for a shift that ends after midnight. Version staffing by tenant, business date, line and shift. Preview verifies line and shift codes, resolves only available occurrences, rejects duplicate keys and binds the normalized rows and current revisions to actor, tenant and expiry for 30 minutes. Confirm applies all rows atomically or returns `STALE_PREVIEW` if any row changed. The report uses the staffing value for the reported occurrence with default `crew_multiplier=1` when absent. Include the staffing version in the report. `labor_seconds` sums closed, de-overlapped intervals per worker. `crew_adjusted_labor_seconds` is `labor_seconds × crew_multiplier` rounded half up to whole seconds. Leave raw person totals, equipment time, timestamps and production counts intact. Existing time corrections and exclusions for superseded segments still apply. [Plant overview](../backend/app/Services/Dashboard/PlantOverviewService.php) · [Shift board](../backend/app/Http/Controllers/Web/Production/ShiftBoardController.php) · [Shift report](../backend/app/Services/Execution/ProductionShiftReport.php) · [Production time windows](../backend/app/Services/Execution/ProductionTimeService.php)
+
+## Settings
+
+| Method | Path relative to `/api/mes/v1/settings` | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/station-terminals` | `List & {line_id?:Id,bound?:boolean}` | `Page<TerminalBinding>` |
+| POST | `/station-terminals/{station}/bind` | `{replace?:boolean}` | `{binding:TerminalBinding,terminal_url:"/mes/terminal"}` |
+| DELETE | `/station-terminals/{station}/binding` | — | `TerminalBinding` |
+| GET | `/user-badges` | `List & {assigned?:boolean}` | `Page<BadgeAssignment>` |
+| POST | `/user-badges/{user}` | `{badge_code:ScanCode}` or `{generate:true}` | `{assignment:BadgeAssignment,generated_code:string\|null}` |
+| DELETE | `/user-badges/{user}` | — | `BadgeAssignment` |
+| GET | `/users` | `List & {account_type?:AccountType,role?:S(100)}` | `Page<ManagedUser>` |
+| POST | `/users` | `UserInput` | `ManagedUser` · 201 |
+| GET | `/users/{id}` | — | `ManagedUser` |
+| PATCH | `/users/{id}` | `Patch<UserProfile>` | `ManagedUser` |
+| PUT | `/users/{id}/roles` | `{role_ids:Id[]}` | `ManagedUser` |
+| GET | `/roles` | `List` | `Page<Role>` |
+| GET | `/label-templates` | `List & {type?:LabelType,is_active?:boolean}` | `Page<Label>` |
+| POST | `/label-templates` | `LabelInput` | `Label` · 201 |
+| GET | `/label-templates/{id}` | — | `Label` |
+| PATCH | `/label-templates/{id}` | `Patch<LabelInput>` | `Label` |
+| POST | `/label-templates/{id}/set-default` | `{}` | `Label` |
+| GET | `/label-templates/{id}/preview` | — | `application/pdf` |
+| DELETE | `/label-templates/{id}` | — | `{id:Id,deleted:true}` |
+| GET | `/erp-sync/status` | — | `ErpSync & {latest_job:JobStatus\|null}` |
+| POST | `/erp-sync/trigger` | `Key`, `{source:"purchase"\|"bom"\|"sales"\|"stock"\|"all"}` | `JobStatus` · 202 |
+| GET | `/erp-sync/jobs/{id}` | — | `JobStatus` |
+| GET | `/audit-logs` | `List & {entity_type?:S(100),entity_id?:Id,user_id?:Id,action?:AuditAction,start_date?:Date,end_date?:Date}` | `Page<AuditEntry>` |
+
+```text
+TerminalBinding = {station:Station,bound:boolean,bound_at:Time|null,expires_at:Time|null,active_worker:ActorRef|null}
+BadgeAssignment = {user_id:Id,name:string,username:string,personnel_code:string|null,eligible:boolean,assigned:boolean}
+AccountType = "user"|"workstation"
+UserProfile = {name:S(255),username:S(255),email:S(255),account_type:AccountType,workstation_id?:Id|null,
+               worker_id?:Id|null,line_ids?:Id[],force_password_change?:boolean}
+UserInput = UserProfile & {password:S(512),role_ids:Id[]}
+ManagedUser = {id:Id,name:string,username:string,email:string,account_type:AccountType,workstation_id:Id|null,
+               worker_id:Id|null,line_ids:Id[],force_password_change:boolean,roles:Role[],last_login_at:Time|null}
+Role = {id:Id,name:string,permissions:string[]}
+LabelType = "work_order"|"finished_goods"|"workstation_step"|"pallet"|"serial_unit"|"carton"|"material_lot"
+LabelField = "wo_number"|"pallet_no"|"carton_no"|"serial_no"|"psn"|"product"|"quantity"|"barcode"|
+             "qr"|"lot"|"material"|"status"|"supplier_lot"|"location"|"prod_date"
+LabelInput = {name:S(255),type:LabelType,size:"100x50"|"80x40"|"62x29"|"100x100"|"150x100",
+              barcode_format:"code128"|"code39"|"ean13",fields_config?:Partial<Record<LabelField,boolean>>,
+              is_default?:boolean,is_active?:boolean}
+Label = LabelInput & {id:Id,fields_config:Record<LabelField,boolean>,is_default:boolean,is_active:boolean}
+AuditAction = "created"|"updated"|"deleted"
+AuditEntry = {id:Id,entity_type:string,entity_id:Id,user:ActorRef|null,action:AuditAction,created_at:Time,
+              changes:{field:string,before:AuditValue,after:AuditValue}[]}
+AuditValue = string|number|boolean|null|AuditValue[]|Record<string,AuditValue>
+```
+
+Binding and badge administration require Admin and tenant-scoped targets. Bind from the physical station browser, set the device cookie, invalidate the personal session, and return the terminal URL in JSON. The SPA offers the terminal as an explicit next action. Unbind or revoke invalidates active badge work. Return a generated badge code once over the response, and omit raw codes from normal reads and audit. User and role writes apply current user-management policy and role assignment scope, and workstation accounts require an eligible workstation. Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Station and badge administration](../backend/app/Http/Controllers/Web/Admin/StationTerminalController.php) · [User API](../backend/app/Http/Controllers/Api/V1/UserController.php) · [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
+
+## Canonical JSON Schemas
+
+The action schemas describe `parameters` on `ActionInput`. Version these with the standard action. Frozen actions carry the full canonical parameters so later edits to the library, roles, labels or presentation cannot reinterpret a completed record. Apply the cross-field and state checks following each Draft 2020-12 schema.
+
+### `inspection_sheet`
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "InspectionSheet",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "fields", "photo_policy", "sign_policy"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "fields": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/field"}},
+    "photo_policy": {"$ref": "#/$defs/photoPolicy"},
+    "sign_policy": {"enum": ["none", "self", "self_and_mutual"]},
+    "self_role": {"type": "string", "minLength": 1, "maxLength": 100},
+    "mutual_role": {"type": "string", "minLength": 1, "maxLength": 100},
+    "mutual_craft": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "mutual_reauth": {"type": "boolean"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"sign_policy": {"const": "none"}}},
+      "then": {"properties": {"self_role": false, "mutual_role": false, "mutual_craft": false, "mutual_reauth": false}}
+    },
+    {
+      "if": {"properties": {"sign_policy": {"const": "self"}}},
+      "then": {
+        "required": ["self_role"],
+        "properties": {"mutual_role": false, "mutual_craft": false, "mutual_reauth": false}
+      }
+    },
+    {
+      "if": {"properties": {"sign_policy": {"const": "self_and_mutual"}}},
+      "then": {"required": ["self_role", "mutual_role", "mutual_craft", "mutual_reauth"]}
+    }
+  ],
+  "$defs": {
+    "photoPolicy": {"enum": ["none", "optional", "required"]},
+    "valueString": {"type": "string", "minLength": 1, "maxLength": 1000},
+    "valueList": {"type": "array", "minItems": 1, "maxItems": 50, "uniqueItems": true},
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "type", "required"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+        "label": {"type": "string", "minLength": 1, "maxLength": 120},
+        "type": {"enum": ["numeric", "boolean", "enum", "text"]},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 30},
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "precision": {"type": "integer", "minimum": 0, "maximum": 6},
+        "options": {"$ref": "#/$defs/valueList", "items": {"$ref": "#/$defs/valueString"}},
+        "ok_values": {"$ref": "#/$defs/valueList"},
+        "required": {"type": "boolean"},
+        "photo_policy": {"$ref": "#/$defs/photoPolicy"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "numeric"}}},
+          "then": {"required": ["precision"], "properties": {"options": false, "ok_values": false}},
+          "else": {"properties": {"unit": false, "min": false, "max": false, "precision": false}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "boolean"}}},
+          "then": {
+            "required": ["ok_values"],
+            "properties": {"ok_values": {"items": {"type": "boolean"}}, "options": false}
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "enum"}}},
+          "then": {
+            "required": ["options", "ok_values"],
+            "properties": {"ok_values": {"items": {"$ref": "#/$defs/valueString"}}}
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "text"}}},
+          "then": {"properties": {"options": false, "ok_values": {"items": {"$ref": "#/$defs/valueString"}}}}
+        }
+      ]
+    }
+  }
+}
+```
+
+Field IDs must be unique, limits finite and `min <= max` when both are present. Enum `ok_values` must be a subset of `options`. Submit a JSON number, boolean or string matching each field type exactly. Reject unknown keys, missing required values and numbers with more fractional places than configured. Limits are inclusive. Out-of-range numbers and valid enum, boolean or text values outside `ok_values` are persistable `ng` results. Text without `ok_values` and numbers without limits collect evidence without imposing a verdict. Compare enum and text values case-sensitively after trimming outer whitespace. An omitted optional value contributes no verdict. Field-level photo policies apply to that field, independently of the sheet-level number of photos. Sheet `required` means at least one accepted photo. A field's `required` photo policy requires a photo when that field has a value. Sheet `none` prohibits all photos and conflicts with a field that explicitly allows photos. `self_role` and `mutual_role` are exact role names. `mutual_craft` is a tenant-visible station craft ID. Self signs using reauthentication. Mutual signs using reauthentication when requested by the action.
+
+```json
+{
+  "schema_version": 1,
+  "fields": [
+    {"id": "torque", "label": "Torque / 扭矩", "type": "numeric", "unit": "N·m", "min": 2.8, "max": 3.2, "precision": 2, "required": true},
+    {"id": "seal", "label": "Seal / 封签", "type": "boolean", "ok_values": [true], "required": true},
+    {"id": "surface", "label": "Surface / 外观", "type": "enum", "options": ["clear", "marked"], "ok_values": ["clear"], "required": true, "photo_policy": "required"},
+    {"id": "note", "label": "Observation / 记录", "type": "text", "required": false}
+  ],
+  "photo_policy": "optional",
+  "sign_policy": "self_and_mutual",
+  "self_role": "Operator",
+  "mutual_role": "Operator",
+  "mutual_craft": 17,
+  "mutual_reauth": true
+}
+```
+
+### `bind_final_sn`
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BindFinalSn",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "input_mode", "require_psn_scan"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "input_mode": {"const": "scan"},
+    "require_psn_scan": {"type": "boolean"},
+    "sn_prefix": {"type": "string", "minLength": 1, "maxLength": 100},
+    "sn_length": {"type": "integer", "minimum": 1, "maximum": 100}
+  }
+}
+```
+
+Example parameters are `{"schema_version":1,"input_mode":"scan","require_psn_scan":true,"sn_prefix":"FG-","sn_length":15}`. Compare prefix and length after canonical SN normalization. If both are given, the normalized prefix cannot be longer than the length. Require a scan of the physically present PSN when `require_psn_scan` is true and otherwise use the established physical-unit focus. At compile time, every applicable route variant that contains `bind_final_sn` must launch a PSN before it, bind at most once and bind before any final-SN-dependent test, FQC or pack operation. Those variants must avoid a second final-SN assignment during initial label confirmation. Routes that already start under a final SN keep their current behavior. Include successful binding in the action progress and enforce it on step completion.
+
+### `execution_shift_staffing`
+
+`StaffingImport` is the entire file. `StaffingRow` is one canonical `rows` item. UTF-8 JSON values carry plant-local codes and dates. A header-only template has an empty `rows` array. Import preview requires at least one row and accepts up to 1000.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExecutionShiftStaffing",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["template", "version", "rows"],
+  "properties": {
+    "template": {"const": "execution_shift_staffing"},
+    "version": {"const": 1},
+    "rows": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/$defs/row"}}
+  },
+  "$defs": {
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["business_date", "line_code", "shift_code", "crew_multiplier"],
+      "properties": {
+        "business_date": {"type": "string", "format": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "line_code": {"type": "string", "minLength": 1, "maxLength": 50},
+        "shift_code": {"type": "string", "minLength": 1, "maxLength": 50},
+        "headcount": {"type": "integer", "minimum": 0, "maximum": 9999},
+        "crew_multiplier": {"type": "number", "minimum": 0.001, "maximum": 100, "multipleOf": 0.001},
+        "notes": {"type": "string", "maxLength": 500}
+      }
+    }
+  }
+}
+```
+
+Normalize one accepted key per field before validating. English aliases are case-insensitive with outer whitespace ignored. Trim outer whitespace for Chinese aliases. Reject unknown keys and multiple names for the same field as row errors, even if their values agree. Validate calendar dates and perform decimal comparisons without binary rounding. Resolve line and shift codes against the plant calendar. `headcount` records the staffing count when known and stays independent of the explicit multiplier. The preview response and all API writes outside the import use the canonical keys. Export in English uses canonical keys. To export a usable Chinese template with the alias keys, populate one example row using a visible valid line and shift occurrence, or return an empty `行` array when none is available.
+
+| Canonical key | English alias | Chinese alias |
+| --- | --- | --- |
+| `template` | `Template` | `模板` |
+| `version` | `Version` | `版本` |
+| `rows` | `Rows` | `行` |
+| `business_date` | `Business Date` | `生产日期` |
+| `line_code` | `Line Code` | `产线编码` |
+| `shift_code` | `Shift Code` | `班次编码` |
+| `headcount` | `Headcount` | `班组人数` |
+| `crew_multiplier` | `Crew Multiplier` | `班组系数` |
+| `notes` | `Notes` | `备注` |
+
+```json
+{
+  "template": "execution_shift_staffing",
+  "version": 1,
+  "rows": [
+    {"business_date": "2026-12-06", "line_code": "A01", "shift_code": "DAY", "headcount": 8, "crew_multiplier": 1.25, "notes": "班组支援"}
+  ]
+}
+```
+
+```json
+{
+  "模板": "execution_shift_staffing",
+  "版本": 1,
+  "行": [
+    {"生产日期": "2026-12-06", "产线编码": "A01", "班次编码": "DAY", "班组人数": 8, "班组系数": 1.25, "备注": "班组支援"}
+  ]
+}
+```
