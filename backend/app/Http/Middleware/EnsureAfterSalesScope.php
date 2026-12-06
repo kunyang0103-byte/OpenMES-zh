@@ -19,7 +19,8 @@ class EnsureAfterSalesScope
 
         if ($request->is('/') || $request->routeIs('after-sales.*', 'logout', 'settings.change-password',
             'settings.update-password', 'change-password', 'locale.switch', 'login', 'two-factor.*')
-            || $request->is('api/auth/logout', 'api/auth/change-password')) {
+            || $request->is('api/auth/logout', 'api/auth/change-password', 'api/mes/v1/me', 'api/mes/v1/csrf-token',
+                'api/mes/v1/auth/*', 'api/mes/v1/after-sales', 'api/mes/v1/after-sales/*')) {
             return $next($request);
         }
 

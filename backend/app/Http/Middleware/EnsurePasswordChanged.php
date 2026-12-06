@@ -33,6 +33,10 @@ class EnsurePasswordChanged
         'logout',
         'api/auth/change-password',
         'api/auth/logout',
+        'api/mes/v1/csrf-token',
+        'api/mes/v1/me',
+        'api/mes/v1/auth/change-password',
+        'api/mes/v1/auth/logout',
     ];
 
     public function handle(Request $request, Closure $next): Response

@@ -1,0 +1,312 @@
+<?php
+
+namespace Tests\Feature\Api;
+
+use App\Models\AuditLog;
+use App\Models\Batch;
+use App\Models\Line;
+use App\Models\ProductRevision;
+use App\Models\SerialUnit;
+use App\Models\Shift;
+use App\Models\Tenant;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Models\Workstation;
+use App\Services\Execution\Execution;
+use App\Services\Execution\StationBadgeAccess;
+use App\Services\Traceability\ShippedUnitTrace;
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use PragmaRX\Google2FA\Google2FA;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+use Tests\TestCase;
+
+class MesCoreBffTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const API = '/api/mes/v1';
+
+    public function test_guest_errors_and_unknown_routes_are_json_for_html_clients(): void
+    {
+        $this->get(self::API.'/me', ['Accept' => 'text/html'])
+            ->assertUnauthorized()->assertJsonPath('code', 'UNAUTHENTICATED')->assertHeaderMissing('Location');
+        $this->get(self::API.'/settings/terminals')->assertUnauthorized()->assertJsonPath('ok', false);
+        $this->get(self::API.'/after-sales/inspection-evidence/1?serial=UNKNOWN', ['Accept' => 'application/octet-stream'])
+            ->assertUnauthorized()->assertJsonPath('code', 'UNAUTHENTICATED')->assertHeaderMissing('Location');
+        $this->get(self::API.'/missing', ['Accept' => 'text/html'])
+            ->assertNotFound()->assertJsonPath('code', 'NOT_FOUND')->assertHeaderMissing('Location');
+        $this->post(self::API.'/me')->assertStatus(405)->assertJsonPath('code', 'METHOD_NOT_ALLOWED');
+        $this->call('POST', self::API.'/auth/login', server: ['CONTENT_LENGTH' => PHP_INT_MAX, 'HTTP_ACCEPT' => 'text/html'])
+            ->assertStatus(413)->assertJsonPath('code', 'PAYLOAD_TOO_LARGE')->assertHeaderMissing('Location');
+        $this->get(self::API.'/csrf-token')->assertOk()->assertJsonStructure(['data' => ['csrf_token', 'pin_enabled']])
+            ->assertHeader('Cache-Control', 'no-store, private');
+        $this->post(self::API.'/auth/login', ['username' => 'unknown'])->assertUnprocessable()
+            ->assertJsonValidationErrors('password')->assertHeaderMissing('Location');
+        $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])->assertUnauthorized();
+    }
+
+    public function test_password_attempts_are_throttled_with_a_json_retry_interval(): void
+    {
+        for ($attempt = 0; $attempt < 10; $attempt++) {
+            $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])->assertUnauthorized();
+        }
+
+        $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])
+            ->assertStatus(429)->assertJsonPath('code', 'RATE_LIMITED')->assertJsonStructure(['retry_after'])
+            ->assertHeader('Retry-After')->assertHeaderMissing('Location');
+    }
+
+    public function test_csrf_mismatch_has_a_json_envelope(): void
+    {
+        $this->withMiddleware(ValidateCsrfToken::class);
+        $this->app->bind(ValidateCsrfToken::class, fn ($app) => new class($app, $app['encrypter']) extends ValidateCsrfToken
+        {
+            protected function runningUnitTests(): bool
+            {
+                return false;
+            }
+        });
+
+        $this->post(self::API.'/auth/login', ['username' => 'test', 'password' => 'bad'])
+            ->assertStatus(419)->assertExactJson([
+                'ok' => false, 'code' => 'CSRF_MISMATCH', 'message' => 'The session token expired. Refresh and try again.',
+            ])->assertHeaderMissing('Location');
+    }
+
+    public function test_after_sales_recovery_login_preserves_scope_and_consumes_the_code(): void
+    {
+        $secret = (new Google2FA)->generateSecretKey();
+        $actor = User::factory()->create([
+            'two_factor_enabled' => true, 'two_factor_secret' => Crypt::encryptString($secret),
+            'two_factor_recovery_codes' => Crypt::encryptString(json_encode([Hash::make('one-time-code')], JSON_THROW_ON_ERROR)),
+        ]);
+        $actor->assignRole(Role::findOrCreate(ShippedUnitTrace::ROLE, 'web'));
+
+        $csrf = $this->get(self::API.'/csrf-token')->json('data.csrf_token');
+        $login = $this->postJson(self::API.'/auth/login', ['username' => $actor->email, 'password' => 'password'])
+            ->assertOk()->assertJsonPath('data.state', 'two_factor_required')->assertJsonPath('data.session', null);
+        $this->assertNotSame($csrf, $login->json('data.csrf_token'));
+        $this->get(self::API.'/me')->assertUnauthorized();
+        $this->postJson(self::API.'/auth/2fa', ['recovery_code' => 'one-time-code'])->assertOk()
+            ->assertJsonPath('data.session.default_path', '/mes/trace?view=after-sales');
+        $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.user.id', $actor->id)->assertJsonPath('data.is_after_sales', true);
+        $this->get(self::API.'/csrf-token')->assertOk();
+        $this->get(self::API.'/home')->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+        $this->get(self::API.'/after-sales/inspection-evidence/1?serial=UNKNOWN')
+            ->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        $this->assertSame('[]', Crypt::decryptString($actor->fresh()->two_factor_recovery_codes));
+
+        $logout = $this->post(self::API.'/auth/logout')->assertOk()->assertJsonPath('data', null);
+        $this->assertNotSame($login->json('data.csrf_token'), $logout->json('meta.csrf_token'));
+        $this->get(self::API.'/me')->assertUnauthorized();
+    }
+
+    public function test_forced_password_change_accepts_spa_field_names_and_rotates_session(): void
+    {
+        $actor = $this->actor('Admin', ['force_password_change' => true]);
+        $before = $this->postJson(self::API.'/auth/login', ['username' => $actor->username, 'password' => 'password'])
+            ->assertOk()->assertJsonPath('data.state', 'password_change_required')->json('data.csrf_token');
+        $this->get(self::API.'/me')->assertOk()->assertJsonPath('data.force_password_change', true);
+        $this->get(self::API.'/home')->assertForbidden();
+        $this->postJson(self::API.'/auth/change-password', [
+            'current_password' => 'password', 'new_password' => 'A-different-password-12', 'new_password_confirmation' => 'mismatch',
+        ])->assertUnprocessable()->assertJsonValidationErrors('new_password');
+        $changed = $this->postJson(self::API.'/auth/change-password', [
+            'current_password' => 'password', 'new_password' => 'A-different-password-12', 'new_password_confirmation' => 'A-different-password-12',
+        ])->assertOk()->assertJsonPath('data.force_password_change', false);
+        $this->assertNotSame($before, $changed->json('data.csrf_token'));
+        $this->assertTrue(Hash::check('A-different-password-12', $actor->fresh()->password));
+        $this->get(self::API.'/home')->assertOk()->assertJsonPath('data.active_work_orders_count', 0);
+    }
+
+    public function test_pin_requires_feature_flag_and_valid_credentials(): void
+    {
+        $actor = $this->actor('Operator', ['pin' => Hash::make('012345')]);
+        $input = ['username' => $actor->username, 'pin' => '012345'];
+        $this->postJson(self::API.'/auth/pin', $input)->assertForbidden();
+        DB::table('system_settings')->updateOrInsert(['key' => 'pin_login_enabled'], ['value' => 'true']);
+        $this->postJson(self::API.'/auth/pin', [...$input, 'pin' => '123456'])->assertUnauthorized();
+        $this->postJson(self::API.'/auth/pin', $input)->assertOk()->assertJsonPath('data.user.id', $actor->id);
+    }
+
+    public function test_manual_staffing_is_scoped_versioned_and_replayable(): void
+    {
+        $actor = $this->actor('Supervisor');
+        [$line, $shift] = $this->schedule($actor);
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $this->actingAs($actor);
+        $path = self::API.'/wallboard/staffing';
+        $record = [
+            'business_date' => '2026-12-06', 'line_code' => $line->code, 'shift_code' => $shift->code,
+            'headcount' => 5, 'crew_multiplier' => 1.25, 'target_output' => 50,
+        ];
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+        $created = $this->putJson($path, ['entry' => $record], $key)
+            ->assertCreated()->assertJsonPath('data.headcount', 5)->assertJsonPath('data.crew_multiplier', 1.25);
+        $this->putJson($path, ['entry' => [...$record, 'crew_multiplier' => '1.250', 'headcount' => '5']], $key)
+            ->assertCreated()->assertExactJson($created->json());
+        $this->putJson($path, ['entry' => [...$record, 'headcount' => 6]], $key)->assertConflict()->assertJsonPath('code', 'IDEMPOTENCY_MISMATCH');
+        $version = $created->json('data.version');
+        $this->putJson($path, ['entry' => [...$record, 'crew_multiplier' => 100.001]], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertUnprocessable()->assertJsonValidationErrors('entry.crew_multiplier');
+        $this->putJson($path, ['entry' => [...$record, 'line_code' => $foreign->code]], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertNotFound();
+        $this->postJson($path, ['entry' => [...$record, 'headcount' => 7], 'version' => $version], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertOk()->assertJsonPath('data.headcount', 7);
+        $this->putJson($path, ['entry' => $record, 'version' => $version], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertConflict();
+
+        $this->get(self::API."/wallboard?date=2026-12-06&line_id={$line->id}&shift={$shift->code}")->assertOk()
+            ->assertJsonPath('data.lines.0.line.id', $line->id)->assertJsonPath('data.lines.0.planned_qty', 50);
+        $this->get(self::API."/reports/shift-time?business_date=2026-12-06&line_id={$line->id}")->assertOk()
+            ->assertJsonPath('data.shifts.0.crew_multiplier', 1.25)->assertJsonPath('data.pending_corrections', []);
+    }
+
+    public function test_staffing_upload_preview_and_import_are_atomic_on_a_stale_row(): void
+    {
+        $actor = $this->actor('Admin');
+        [$first, $shift] = $this->schedule($actor);
+        $second = Line::factory()->create(['tenant_id' => $actor->tenant_id]);
+        $this->actingAs($actor);
+        $base = self::API.'/wallboard/staffing';
+        $template = $this->get($base.'/export-template?date=2026-12-06')->assertOk()->json();
+        $this->assertCount(2, $template['rows']);
+        $template['rows'][0]['crew_multiplier'] = 2.0;
+        $preview = $this->post($base.'/import-preview', [
+            'file' => UploadedFile::fake()->createWithContent('staffing.json', json_encode($template, JSON_THROW_ON_ERROR)),
+        ])->assertOk()->assertJsonPath('data.can_import', true);
+        $this->assertDatabaseCount('execution_shift_staffing', 0);
+        $this->postJson($base, [
+            'line_id' => $first->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 3,
+        ])->assertCreated();
+        $this->postJson($base.'/import', ['token' => $preview->json('data.token')], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertConflict()->assertJsonPath('code', 'STALE_PREVIEW');
+        $this->assertDatabaseMissing('execution_shift_staffing', ['line_id' => $second->id]);
+        $preview = $this->postJson($base.'/import-preview', $template)->assertOk()->assertJsonPath('data.can_import', true);
+        $headers = ['Idempotency-Key' => (string) Str::uuid()];
+        $payload = ['token' => $preview->json('data.token')];
+        $result = $this->postJson($base.'/import', $payload, $headers)->assertOk()
+            ->assertJsonPath('data.inserted', 1)->assertJsonPath('data.updated', 1);
+        $this->postJson($base.'/import', $payload, $headers)->assertOk()->assertExactJson($result->json());
+    }
+
+    public function test_shift_correction_requires_a_distinct_reviewer_and_updates_recorded_time(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 6)->setTime(19, 0));
+        $actor = $this->actor('Supervisor');
+        $reviewer = $this->actor('Supervisor', ['tenant_id' => $actor->tenant_id]);
+        $unqualified = $this->actor('Admin', ['tenant_id' => $actor->tenant_id]);
+        foreach ([$actor, $reviewer] as $supervisor) {
+            $supervisor->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        }
+        [$line, $shift] = $this->schedule($actor);
+        $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $actor->tenant_id]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $revision = ProductRevision::factory()->create();
+        $unit = SerialUnit::factory()->create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $actor->tenant_id]);
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1,
+            'plan' => Execution::json(['steps' => [['number' => 1, 'station' => $station->id]]]), 'created_at' => '2026-12-06 06:00:00',
+        ]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+        $card = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 1, 'created_at' => '2026-12-06 06:00:00',
+        ]);
+        $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
+        $base = self::API.'/reports/shift-time';
+        $this->actingAs($actor)->postJson(self::API.'/wallboard/staffing', [
+            'line_id' => $line->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 1.5,
+        ])->assertCreated();
+        $id = $this->postJson($base.'/corrections', [
+            'serial_unit_id' => $unit->id, 'pass_id' => $pass, 'kind' => 'person',
+            'started_at' => '2026-12-06T08:00:00', 'ended_at' => '2026-12-06T10:00:00', 'reason' => 'Missed clock-in',
+        ])->assertCreated()->assertJsonPath('data.state', 'pending')->json('data.id');
+        $report = $base."?line_id={$line->id}&business_date=2026-12-06";
+        $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections.0.id', $id);
+        $approve = $base."/corrections/{$id}/approve";
+        $this->postJson($approve)->assertForbidden();
+        $this->actingAs($unqualified)->postJson($approve)->assertForbidden();
+        $this->actingAs($reviewer)->postJson($approve, ['note' => 'Verified the bench log'])
+            ->assertOk()->assertJsonPath('data.state', 'approved');
+        $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections', [])
+            ->assertJsonPath('data.shifts.0.labor_seconds', 7200)->assertJsonPath('data.shifts.0.crew_adjusted_labor_seconds', 10800);
+    }
+
+    public function test_settings_authorization_tenant_scoping_and_secret_redaction(): void
+    {
+        $admin = $this->actor('Admin');
+        $operator = $this->actor('Operator', ['tenant_id' => $admin->tenant_id]);
+        $foreign = $this->actor('Admin');
+        $foreignLine = Line::factory()->create(['tenant_id' => $foreign->tenant_id]);
+        $this->actingAs($operator)->get(self::API.'/settings/users')->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+        $this->postJson(self::API.'/wallboard/staffing', ['crew_multiplier' => 1])->assertForbidden();
+        $this->actingAs($admin)->get(self::API.'/settings/users')->assertJsonPath('meta.total', 2);
+        $this->putJson(self::API."/settings/users/{$foreign->id}", ['name' => 'Other'])->assertNotFound();
+        $this->putJson(self::API."/settings/users/{$operator->id}", ['line_ids' => [$foreignLine->id]])->assertNotFound();
+        $this->putJson(self::API."/settings/users/{$operator->id}", ['tenant_id' => $foreign->tenant_id])
+            ->assertUnprocessable()->assertJsonValidationErrors('tenant_id');
+        $this->putJson(self::API."/settings/users/{$operator->id}", ['execution_grants' => ['admin']])
+            ->assertUnprocessable()->assertJsonValidationErrors('execution_grants.0');
+        $this->putJson(self::API."/settings/users/{$operator->id}", ['execution_grants' => [Execution::OPERATE]])
+            ->assertOk()->assertJsonPath('data.execution_grants.0', Execution::OPERATE);
+
+        config(['execution.erp_snapshot_url' => 'https://private.example/secret', 'execution.erp_read_token' => 'erp-credential', 'execution.erp_read_tenant' => 'secret-tenant']);
+        $this->get(self::API.'/settings/erp-sync')->assertOk()->assertJsonPath('data.configured', true)
+            ->assertDontSee('private.example')->assertDontSee('erp-credential')->assertDontSee('secret-tenant');
+
+        AuditLog::create([
+            'user_id' => $admin->id, 'entity_type' => User::class, 'entity_id' => $operator->id, 'action' => 'updated',
+            'before_state' => ['name' => 'Former', 'password' => 'old-secret'], 'after_state' => ['name' => 'Current', 'password' => 'new-secret'],
+        ]);
+        AuditLog::create([
+            'user_id' => $foreign->id, 'entity_type' => User::class, 'entity_id' => $foreign->id, 'action' => 'updated',
+            'after_state' => ['name' => 'Foreign visible marker'],
+        ]);
+        $this->get(self::API.'/settings/audit-logs?q=User&action=updated')->assertOk()
+            ->assertJsonFragment(['field' => 'name', 'before' => 'Former', 'after' => 'Current'])
+            ->assertDontSee('secret')->assertDontSee('Foreign visible marker');
+    }
+
+    public function test_terminal_binding_returns_a_cookie_and_logs_out_the_admin(): void
+    {
+        $admin = $this->actor('Admin');
+        [$line] = $this->schedule($admin);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $this->actingAs($admin);
+        $this->get(self::API.'/settings/terminals')->assertOk()
+            ->assertJsonPath('data.stations.0.station.id', $station->id)->assertJsonPath('data.stations.0.bound', false);
+        $result = $this->post(self::API."/settings/terminals/{$station->id}/bind")
+            ->assertOk()->assertJsonPath('data.redirect', '/mes/terminal')->assertHeaderMissing('Location')->assertCookie(StationBadgeAccess::COOKIE);
+        $this->assertTrue($result->getCookie(StationBadgeAccess::COOKIE, false)->isHttpOnly());
+        $this->assertGuest();
+        $this->get(self::API.'/me')->assertUnauthorized();
+        $this->actingAs($admin)->delete(self::API."/settings/terminals/{$station->id}/binding")->assertOk()->assertJsonPath('data.bound', false);
+    }
+
+    private function actor(string $role, array $attributes = []): User
+    {
+        $actor = User::factory()->create($attributes + ['tenant_id' => Tenant::factory()->create()->id]);
+        $actor->assignRole(Role::findOrCreate($role, 'web'));
+
+        return $actor;
+    }
+
+    private function schedule(User $actor): array
+    {
+        $line = Line::factory()->create(['tenant_id' => $actor->tenant_id]);
+        $shift = Shift::create([
+            'code' => 'DAY', 'name' => 'Day', 'start_time' => '06:00:00', 'end_time' => '18:00:00', 'days_of_week' => range(1, 7), 'is_active' => true,
+        ]);
+
+        return [$line, $shift];
+    }
+}
