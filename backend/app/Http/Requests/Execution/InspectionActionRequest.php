@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Execution;
 
+use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\UnitProductionService;
 use Illuminate\Foundation\Http\FormRequest;
@@ -18,8 +19,9 @@ class InspectionActionRequest extends FormRequest
         return match ($kind) {
             'inspection_record' => [...$action, 'items' => 'required|array|list|min:1|max:100',
                 'items.*' => 'array:item_id,value,note', 'items.*.item_id' => [...$key, 'distinct:strict'],
-                'items.*.value' => 'present', 'items.*.note' => 'nullable|string|max:2000'],
+                'items.*.value' => ['present', InspectionDefinition::exactDecimalRule(...)], 'items.*.note' => 'nullable|string|max:2000'],
             'inspection_photo' => [...$item, 'photo' => ProcessInspectionService::PHOTO_RULE],
+            'inspection_invalidate_photo' => [...$item, 'evidence_id' => $id, 'reason' => 'required|string|max:1500'],
             'inspection_issue_token' => $item,
             'inspection_revoke_token' => ['token_id' => $id],
             'inspection_sign' => [...$action, 'role' => 'required|in:self,mutual', 'quality_method' => 'sometimes|in:session,badge,password,pin',
@@ -27,6 +29,7 @@ class InspectionActionRequest extends FormRequest
                 'badge_code' => 'required_if:quality_method,badge|string|max:100'],
             'inspection_ng_hold' => [],
             UnitProductionService::BIND_FINAL_SN => ['code' => 'required|string|max:100', 'rescan' => 'sometimes|string|max:100'],
+            UnitProductionService::CANCEL_FINAL_SN => [],
             default => null,
         };
     }

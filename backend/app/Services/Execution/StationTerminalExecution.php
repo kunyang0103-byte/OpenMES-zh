@@ -49,6 +49,8 @@ class StationTerminalExecution
         $scan = $data['code'];
         if (isset($data['unit'], $data['step'], $data['cycle'], $data['release'])) {
             $record = DB::table('execution_passes as p')->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+                ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('u.tenant_id', $actor->tenant_id)
+                ->whereIn('c.work_order_id', $this->work->orders($station, $actor)->select('id'))
                 ->where(['c.serial_unit_id' => $data['unit'], 'p.step_no' => $data['step'], 'p.cycle' => $data['cycle'], 'c.release_id' => $data['release']])
                 ->whereNull('p.finished_at')->whereNull('p.invalidated_at')->value('p.production_record');
             $pending = json_decode($record ?? '{}', true, flags: JSON_THROW_ON_ERROR)['pending_final_sn'] ?? null;
@@ -160,7 +162,7 @@ class StationTerminalExecution
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
         if (str_starts_with($data['kind'], 'inspection_')) {
-            return $this->inspectionAction($unit, $job, $station, $actor, $data, $session);
+            return $this->inspectionAction($unit, $job, $station, $actor, $data, $session, $request->attributes->get('inspectionPhotoUpload'));
         }
         if ($data['kind'] === 'cancel_finish') {
             Execution::require($job['finish_requested'], '当前工序没有本人的待完工请求。');
@@ -168,6 +170,12 @@ class StationTerminalExecution
                 ->update(['finish_requested_by' => null, 'finish_session' => null]);
 
             return $this->result('finish_cancelled', '已撤销待完工请求，工序仍在作业。', $unit, $job);
+        }
+        if ($data['kind'] === UnitProductionService::CANCEL_FINAL_SN) {
+            Execution::require($job['mine'], 'Scan the unit before cancelling its prepared final serial number.');
+            $this->production->cancelFinalSn($unit, $job['step'], $station->id, $actor, shiftSupport: true);
+
+            return $this->result('final_sn_cancelled', 'The prepared final serial number was cancelled.', $unit, $job);
         }
         if (in_array($data['kind'], ['fqc_prepare', 'fqc'], true)) {
             Execution::require($job['mode'] === 'fqc', '该设备当前不能在本工位签放行。');
@@ -268,10 +276,11 @@ class StationTerminalExecution
         return $result + ['binding' => $binding];
     }
 
-    private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session): array
+    private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, ?InspectionPhotoUpload $photo): array
     {
         $mutualCheck = $data['kind'] === 'inspection_sign' && $data['role'] === 'mutual';
-        $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'], ['inspection_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
+        $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
+            ['inspection_photo', 'inspection_invalidate_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
         Execution::require($job['mine'] || (($mutualCheck || $heldPhoto) && $job['presented']), 'Scan the unit before changing or signing its inspection.');
         $step = $job['step'];
         $cycle = $job['cycle'];
@@ -287,8 +296,13 @@ class StationTerminalExecution
                 $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station->id, $actor, shiftSupport: true);
                 break;
             case 'inspection_photo':
-                $extra['evidence'] = $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['photo'],
+                Execution::require($photo !== null, 'Retry the photo upload with an active station session.');
+                $extra['evidence'] = $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $photo,
                     $station->id, $actor, 'terminal', shiftSupport: true);
+                break;
+            case 'inspection_invalidate_photo':
+                $this->inspection->invalidateEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['evidence_id'], $data['reason'],
+                    $station->id, $actor, shiftSupport: true);
                 break;
             case 'inspection_issue_token':
                 $token = $this->photoTokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station->id, $actor, shiftSupport: true);

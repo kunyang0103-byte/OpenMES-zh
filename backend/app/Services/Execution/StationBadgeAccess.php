@@ -225,7 +225,7 @@ class StationBadgeAccess
         }
     }
 
-    public function currentUser(StationTerminal $terminal): ?User
+    public function currentUser(StationTerminal $terminal, bool $persist = true): ?User
     {
         if ($terminal->active_user_id === null) {
             return null;
@@ -236,7 +236,9 @@ class StationBadgeAccess
         $accessEnd = $actor ? $this->lineAccessEnd($actor, $terminal) : 0;
         if ($accessEnd === 0) {
             $reason = $terminal->expires_at <= now()->timestamp ? 'badge_expired' : 'badge_invalidated';
-            $this->close($terminal, $reason, $terminal->expires_at);
+            if ($persist) {
+                $this->close($terminal, $reason, $terminal->expires_at);
+            }
 
             return null;
         }
@@ -245,11 +247,13 @@ class StationBadgeAccess
         $terminal->last_activity_at ??= max($terminal->opened_at, $terminal->expires_at - self::IDLE_MINUTES * 60);
         $deadline = $this->deadline($actor, $terminal, $accessEnd);
         if ($deadline <= now()->timestamp) {
-            $this->close($terminal, 'badge_expired', $deadline);
+            if ($persist) {
+                $this->close($terminal, 'badge_expired', $deadline);
+            }
 
             return null;
         }
-        if ($deadline !== $terminal->expires_at || $terminal->isDirty('last_activity_at')) {
+        if ($persist && ($deadline !== $terminal->expires_at || $terminal->isDirty('last_activity_at'))) {
             $terminal->update(['expires_at' => $deadline]);
         }
 

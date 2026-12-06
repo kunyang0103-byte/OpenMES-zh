@@ -1,13 +1,25 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { __ } from '../../lib/i18n';
 
+export function takeInspectionPhotoToken(location, history) {
+    const fragment = location.hash.slice(1);
+    if (!fragment) return '';
+    const token = fragment.startsWith('token=') ? new URLSearchParams(fragment).get('token') : fragment;
+    history.replaceState(history.state, '', location.pathname + location.search);
+    return /^[a-f0-9]{64}$/.test(token) ? token : '';
+}
+
 export default function MobileInspectionPhoto({ uploadEndpoint }) {
-    const token = typeof window === 'undefined' ? '' : window.location.hash.slice(1);
-    const validToken = /^[a-f0-9]{64}$/.test(token);
+    const [token, setToken] = useState(null);
     const field = useRef(null);
     const [photo, setPhoto] = useState(null);
     const [uploading, setUploading] = useState(false);
     const [message, setMessage] = useState('');
+
+    useEffect(() => {
+        const captured = takeInspectionPhotoToken(window.location, window.history);
+        setToken((current) => current ?? captured);
+    }, []);
 
     async function upload(event) {
         event.preventDefault();
@@ -43,7 +55,7 @@ export default function MobileInspectionPhoto({ uploadEndpoint }) {
     return (
         <main className="mx-auto max-w-lg p-6">
             <h1 className="mb-6 text-xl font-semibold">{__('Upload inspection photo')}</h1>
-            {validToken ? (
+            {token ? (
                 <form onSubmit={upload} className="space-y-4">
                     <label htmlFor="inspection-photo" className="block">{__('Choose an inspection photo')}</label>
                     <input
@@ -60,7 +72,7 @@ export default function MobileInspectionPhoto({ uploadEndpoint }) {
                     </button>
                     <p role="status">{message}</p>
                 </form>
-            ) : <p>{__('Scan a new inspection photo QR code at the station.')}</p>}
+            ) : token === '' && <p>{__('Scan a new inspection photo QR code at the station.')}</p>}
         </main>
     );
 }

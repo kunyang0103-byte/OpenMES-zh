@@ -27,7 +27,7 @@ class MobilePhotoTokenService
                 'created_at' => now(), 'updated_at' => now()]);
 
             return ['id' => $id, 'token' => $raw, 'expires_at' => $expires->toIso8601String(), 'max_uploads' => 5,
-                'upload_url' => route('inspection-photo.page').'#'.$raw];
+                'upload_url' => route('inspection-photo.page').'#token='.$raw];
         });
     }
 
@@ -43,8 +43,9 @@ class MobilePhotoTokenService
     public function uploadWithToken(string $rawToken, UploadedFile $file): object
     {
         $token = $this->validateToken($rawToken);
+        $photo = $this->inspection->preparePhoto($file);
 
-        return DB::transaction(function () use ($token, $file) {
+        return $photo->transaction(function () use ($token, $photo) {
             $creator = User::where('tenant_id', $token->tenant_id)->findOrFail($token->created_by);
             $unit = $this->inspection->lockUnit($token->serial_unit_id, $creator, shiftSupport: true);
             $locked = DB::table(self::TABLE)->where('id', $token->id)->lockForUpdate()->firstOrFail();
@@ -53,7 +54,7 @@ class MobilePhotoTokenService
             DB::table(self::TABLE)->where('id', $token->id)->increment('uploads_count', 1, ['updated_at' => now()]);
 
             return $this->inspection->uploadEvidence($unit, $locked->step_no, $locked->cycle, $locked->action_id, $locked->item_id,
-                $file, $locked->station_id, $creator, 'mobile_qr', shiftSupport: true);
+                $photo, $locked->station_id, $creator, 'mobile_qr', shiftSupport: true);
         });
     }
 

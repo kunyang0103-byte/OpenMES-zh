@@ -14,6 +14,7 @@ use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
+use App\Services\Media\ImageSanitizer;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -22,6 +23,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use RuntimeException;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -81,6 +83,96 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->finish()->assertUnprocessable()->assertJsonValidationErrors('execution');
     }
 
+    public function test_decimal_strings_preserve_adjacent_values_and_reject_float_inputs(): void
+    {
+        $this->sheet['items'][0]['precision'] = 6;
+        $this->sheet['items'][1] = [...$this->sheet['items'][1], 'precision' => 6, 'min' => '999999999999.999998', 'max' => '999999999999.999999'];
+        $badSheet = $this->sheet;
+        $badSheet['items'][0]['min'] = 17.999999;
+        $this->asRole('engineer')->postJson('/operator/standard-actions', ['code' => 'FLOAT-SHEET', 'name' => 'Float sheet',
+            'kind' => 'inspection_sheet', 'parameters' => $badSheet])->assertUnprocessable()->assertJsonValidationErrors('parameters.items.0.min');
+        $this->launch();
+
+        $reading = fn ($id, $value) => ['item_id' => $id, 'value' => $value];
+        $this->record([$reading('screw_1_torque', 17.999999)])->assertUnprocessable()->assertJsonValidationErrors('items.0.value');
+        $this->record([$reading('screw_1_torque', '17.999999'), $reading('screw_2_torque', '999999999999.999997')])
+            ->assertOk()->assertJsonCount(2, 'gate.ng_items');
+        $this->record([$reading('screw_1_torque', '18.000000'), $reading('screw_2_torque', '999999999999.999998')])
+            ->assertOk()->assertJsonCount(0, 'gate.ng_items');
+        $this->record([$reading('screw_2_torque', '999999999999.999999')])->assertOk()->assertJsonCount(0, 'gate.ng_items');
+        $this->getJson(self::ROOT.'process-inspection/'.$this->unit->id.'/2')->assertOk()
+            ->assertJsonFragment(['item_id' => 'screw_2_torque', 'numeric_value' => '999999999999.999999']);
+    }
+
+    public function test_note_edits_invalidate_signatures_and_preserve_measurement_authorship(): void
+    {
+        $this->launch();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $operator = $this->fixture['users']['operator'];
+        $editor = $this->fixture['users']['quality'];
+        $editor->givePermissionTo(Execution::OPERATE);
+        $before = DB::table(ProcessInspectionService::RESULTS)->where('item_id', 'screw_1_torque')->sole();
+        $this->travel(2)->seconds();
+
+        $this->action('inspection_record', ['action_id' => self::ACTION, 'items' => [
+            ['item_id' => 'screw_1_torque', 'value' => 20, 'note' => 'Checked the instrument label.'],
+        ]], 'quality')->assertOk()->assertJsonCount(2, 'gate.stale_signatures');
+
+        $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['id' => $before->id, 'recorded_by' => $operator->id,
+            'recorded_at' => $before->recorded_at, 'note' => 'Checked the instrument label.']);
+        $this->assertDatabaseHas('unit_step_history', ['serial_unit_id' => $this->unit->id, 'operator_id' => $editor->id]);
+        $this->check('self', 'quality')->assertUnprocessable();
+        $this->check('self')->assertOk();
+    }
+
+    public function test_missing_and_corrupted_evidence_blocks_signing_and_finishing(): void
+    {
+        $this->launch();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $sensor = DB::table(ProcessInspectionService::EVIDENCE)->where('item_id', 'sensor_seated')->sole();
+        $appearance = DB::table(ProcessInspectionService::EVIDENCE)->where('item_id', 'visual_check')->sole();
+        $disk = Storage::disk('local');
+        $bytes = $disk->get($sensor->path);
+        $disk->delete($sensor->path);
+        $this->check('self')->assertUnprocessable();
+        $disk->put($sensor->path, $bytes);
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $disk->put($appearance->path, str_repeat('x', $appearance->size_bytes));
+        $this->asRole('operator')->getJson(self::ROOT.'process-inspection/'.$this->unit->id.'/2')->assertOk()
+            ->assertJsonPath('gate.invalid_evidence.0.evidence_id', $appearance->id);
+        $this->finish()->assertUnprocessable();
+    }
+
+    public function test_active_photo_invalidation_is_audited_and_does_not_delete_the_file(): void
+    {
+        $this->launch();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $photo = DB::table(ProcessInspectionService::EVIDENCE)->where('item_id', 'sensor_seated')->sole();
+        $this->invalidatePhoto($photo->id, 'visual_check')->assertNotFound();
+        $this->invalidatePhoto($photo->id, 'sensor_seated')->assertOk();
+        $disk = Storage::disk('local');
+        $this->assertSame($photo->sha256, hash('sha256', $disk->get($photo->path)));
+        $event = $this->unit->history()->get()->firstWhere('parameters.event', 'inspection_evidence_invalidated');
+        $this->assertSame('The photo is blurry.', $event->parameters['reason']);
+        $this->assertSame($photo->id, $event->parameters['evidence_id']);
+        $this->getJson(self::ROOT.'process-inspection/'.$this->unit->id.'/2')->assertOk()
+            ->assertJsonCount(2, 'gate.stale_signatures')->assertJsonPath('gate.missing_photos.0.item_id', 'sensor_seated');
+        $replacement = $this->photo('sensor_seated')->assertOk()->json('evidence.id');
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $this->finish()->assertRedirect()->assertSessionHasNoErrors();
+        $this->invalidatePhoto($replacement, 'sensor_seated')->assertUnprocessable();
+        $this->assertDatabaseHas(ProcessInspectionService::EVIDENCE, ['id' => $replacement, 'invalidated_at' => null]);
+    }
+
     public function test_signatures_require_independent_signers_and_bind_values_and_photos(): void
     {
         $this->launch();
@@ -115,7 +207,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->asRole('operator')->get('/inspection-photo')->assertOk();
         $token = $this->issueToken();
         $hash = hash('sha256', $token['token']);
-        $this->assertStringEndsWith('#'.$token['token'], $token['upload_url']);
+        $this->assertStringEndsWith('#token='.$token['token'], $token['upload_url']);
         $this->assertDatabaseHas(MobilePhotoTokenService::TABLE, ['id' => $token['id'], 'token_hash' => $hash, 'created_by' => $this->fixture['users']['operator']->id]);
         $this->assertDatabaseMissing(MobilePhotoTokenService::TABLE, ['token_hash' => $token['token']]);
         $this->actingAsGuest();
@@ -195,21 +287,24 @@ class ProcessInspectionWorkflowTest extends TestCase
         $id = $this->photo('screw_1_torque')->assertOk()->json('evidence.id');
         $original = DB::table(ProcessInspectionService::EVIDENCE)->find($id);
         $bytes = Storage::disk('local')->get($original->path);
+        Storage::disk('local')->put($original->path, 'damaged');
+        $this->asRole('quality')->postJson(self::ROOT.'rework', $repair)->assertUnprocessable();
+        Storage::disk('local')->put($original->path, $bytes);
         $this->asRole('quality')->post(self::ROOT.'rework', $repair)->assertRedirect()->assertSessionHasNoErrors();
         $this->asRole('operator')->post(self::ROOT.'claim', ['serial' => $this->unit->serial_no])->assertRedirect()->assertSessionHasNoErrors();
         $this->post(self::ROOT.'repair', ['serial' => $this->unit->serial_no, 'reason' => 'Retorqued the screw.'])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertSame(2, Execution::stepCycle(Execution::card($this->unit), 2));
+        $this->invalidatePhoto($id, 'screw_1_torque', ['cycle' => 1])->assertUnprocessable();
+        $this->invalidatePhoto($id, 'screw_1_torque')->assertNotFound();
         $this->action('inspection_record', ['action_id' => self::ACTION, 'items' => $this->values(), 'cycle' => 1])->assertUnprocessable();
         $this->record($this->values())->assertOk();
         $this->requiredPhotos();
         $this->check('self')->assertOk();
         $this->check('mutual', 'quality')->assertOk();
         $this->finish()->assertUnprocessable();
-        $signature = $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertOk()->json('challenge');
-        $this->withCookie(config('session.cookie'), session()->getId());
-        $this->post(self::ROOT.'clear-hold', [...$release, 'quality_challenge' => $signature,
-            'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertRedirect()->assertSessionHasNoErrors();
-        unset($this->defaultCookies[config('session.cookie')]);
+        $this->approveReinspection($release);
+        // Releases made before this migration retain their proof in the quality signature.
+        DB::table('execution_reworks')->where('inspection_hold_id', $hold)->update(['inspection_release' => null]);
         $this->finish()->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('execution_reworks', ['inspection_hold_id' => $hold, 'status' => 'closed']);
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['cycle' => 1, 'item_id' => 'screw_1_torque', 'numeric_value' => 15.2, 'verdict' => 'ng']);
@@ -218,6 +313,91 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->assertNotNull($state['previous_cycles'][0]['evidences'][0]['invalidated_at']);
         $this->assertSame($bytes, Storage::disk('local')->get($original->path));
         $this->assertSame($original->sha256, hash('sha256', $bytes));
+    }
+
+    public function test_changed_reinspection_values_and_photos_require_a_new_quality_release(): void
+    {
+        $this->launch();
+        $this->record($this->values('15.2'))->assertOk();
+        $this->photo('screw_1_torque')->assertOk();
+        $hold = $this->action('inspection_ng_hold')->assertOk()->json('hold_id');
+        $serial = $this->unit->serial_no;
+        $this->asRole('quality')->post(self::ROOT.'rework', ['serial' => $serial, 'number' => 2, 'test_step' => 2, 'reason' => 'Correct the torque.'])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->asRole('operator')->post(self::ROOT.'claim', ['serial' => $serial])->assertRedirect()->assertSessionHasNoErrors();
+        $this->post(self::ROOT.'repair', ['serial' => $serial, 'reason' => 'Retorqued the screw.'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $release = ['serial' => $serial, 'hold_id' => $hold, 'reason' => 'Verified reinspection.'];
+        $this->approveReinspection($release);
+        $work = DB::table('execution_reworks')->where('inspection_hold_id', $hold);
+        $approval = json_decode((clone $work)->value('inspection_release'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertEquals(2, $approval['cycle']);
+        $this->assertDatabaseHas('execution_signatures', ['id' => $approval['signature_id'], 'hold_id' => $hold]);
+        $this->record($this->values())->assertOk();
+        $this->assertSame('closed', (clone $work)->value('status'));
+
+        // Exercise the finish guard independently of the ordinary mutation hooks.
+        DB::table(ProcessInspectionService::RESULTS)->where(['cycle' => 2, 'item_id' => 'screw_1_torque'])->update(['note' => 'Changed after approval.']);
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $this->finish()->assertUnprocessable()->assertJsonPath('errors.execution.0',
+            'The reinspection changed after quality release. Quality must approve it again.');
+
+        $this->record($this->values('21.0'))->assertOk();
+        $this->assertSame('awaiting_retest', (clone $work)->value('status'));
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $this->finish()->assertUnprocessable();
+        $this->approveReinspection($release);
+        $this->photo('sensor_seated')->assertOk();
+        $this->assertSame('awaiting_retest', (clone $work)->value('status'));
+        $this->assertDatabaseHas('execution_holds', ['id' => $hold, 'cleared_at' => null]);
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $this->approveReinspection($release);
+        $this->finish()->assertRedirect()->assertSessionHasNoErrors();
+    }
+
+    public function test_photo_decode_runs_before_the_work_transaction_and_bad_images_return_validation_errors(): void
+    {
+        $this->launch();
+        $level = DB::transactionLevel();
+        $sanitizer = new ImageSanitizer;
+        $this->mock(ImageSanitizer::class)->shouldReceive('sanitize')->times(3)
+            ->andReturnUsing(function (string $path) use ($level, $sanitizer) {
+                $this->assertSame($level, DB::transactionLevel());
+
+                return $sanitizer->sanitize($path);
+            });
+        $this->photo('sensor_seated')->assertOk();
+        $this->action('inspection_photo', ['action_id' => self::ACTION, 'item_id' => 'sensor_seated',
+            'photo' => $this->pngHeader(5000, 5000)])->assertUnprocessable()->assertJsonPath('errors.photo.0', 'Image exceeds the 20 megapixel limit.');
+        $this->action('inspection_photo', ['action_id' => self::ACTION, 'item_id' => 'sensor_seated',
+            'photo' => $this->pngHeader(20, 20)])->assertUnprocessable()->assertJsonValidationErrors('photo');
+        $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 1);
+    }
+
+    public function test_rolling_back_an_upload_after_the_evidence_write_removes_the_file(): void
+    {
+        $this->launch();
+        $inspection = app(ProcessInspectionService::class);
+        $photo = $inspection->preparePhoto($this->image());
+        $actor = $this->fixture['users']['operator'];
+        try {
+            DB::transaction(function () use ($inspection, $photo, $actor) {
+                $inspection->uploadEvidence($this->unit, 2, 1, self::ACTION, 'sensor_seated', $photo, $this->station, $actor);
+                $this->assertCount(1, Storage::disk('local')->allFiles('inspection-evidence'));
+                throw new RuntimeException('Simulate failure after all upload writes.');
+            });
+            $this->fail('The enclosing transaction should have failed.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Simulate failure after all upload writes.', $exception->getMessage());
+        }
+        $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 0);
+        $this->assertSame([], Storage::disk('local')->allFiles('inspection-evidence'));
     }
 
     public function test_tolerance_photo_and_sign_policy_changes_need_independent_route_review(): void
@@ -274,6 +454,14 @@ class ProcessInspectionWorkflowTest extends TestCase
         foreach (DB::table('station_terminal_work_receipts')->pluck('result') as $receipt) {
             $this->assertStringNotContainsString($token['token'], $receipt);
         }
+        $level = DB::transactionLevel();
+        $sanitizer = new ImageSanitizer;
+        $this->mock(ImageSanitizer::class)->shouldReceive('sanitize')->twice()
+            ->andReturnUsing(function (string $path) use ($level, $sanitizer) {
+                $this->assertSame($level, DB::transactionLevel());
+
+                return $sanitizer->sanitize($path);
+            });
         $this->post('/api/v1/inspection-photos', ['photo' => $this->image()], ['Accept' => 'application/json', 'X-Inspection-Token' => $token['token']])->assertCreated();
         $this->post('/station-terminal/action', [...$common, 'kind' => 'inspection_photo', 'item_id' => 'visual_check', 'photo' => $this->image(),
             'operation' => (string) Str::uuid()], ['Accept' => 'application/json', ...$headers])->assertOk();
@@ -314,8 +502,8 @@ class ProcessInspectionWorkflowTest extends TestCase
     {
         return [
             ['item_id' => 'screw_1_torque', 'value' => $first],
-            ['item_id' => 'screw_2_torque', 'value' => 18.0],
-            ['item_id' => 'screw_3_torque', 'value' => 22.0],
+            ['item_id' => 'screw_2_torque', 'value' => 18],
+            ['item_id' => 'screw_3_torque', 'value' => 22],
             ['item_id' => 'screw_4_torque', 'value' => '19.5'],
             ['item_id' => 'sensor_seated', 'value' => true],
             ['item_id' => 'sensor_orientation', 'value' => $this->sheet['items'][5]['ok_values'][0]],
@@ -349,6 +537,12 @@ class ProcessInspectionWorkflowTest extends TestCase
         return $this->action('inspection_photo', ['action_id' => self::ACTION, 'item_id' => $item, 'photo' => $this->image()]);
     }
 
+    private function invalidatePhoto(int $evidence, string $item, array $extra = []): TestResponse
+    {
+        return $this->action('inspection_invalidate_photo', ['action_id' => self::ACTION, 'item_id' => $item, 'evidence_id' => $evidence,
+            'reason' => 'The photo is blurry.', ...$extra]);
+    }
+
     private function requiredPhotos(): void
     {
         $this->photo('sensor_seated')->assertOk();
@@ -363,6 +557,22 @@ class ProcessInspectionWorkflowTest extends TestCase
     private function image(): UploadedFile
     {
         return UploadedFile::fake()->image('inspection.png', 48, 32);
+    }
+
+    private function pngHeader(int $width, int $height): UploadedFile
+    {
+        $header = 'IHDR'.pack('NNCCCCC', $width, $height, 8, 2, 0, 0, 0);
+
+        return UploadedFile::fake()->createWithContent('header.png', "\x89PNG\r\n\x1a\n".pack('N', 13).$header.pack('N', crc32($header)));
+    }
+
+    private function approveReinspection(array $release): void
+    {
+        $signature = $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertOk()->json('challenge');
+        $this->withCookie(config('session.cookie'), session()->getId());
+        $this->post(self::ROOT.'clear-hold', [...$release, 'quality_challenge' => $signature,
+            'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertRedirect()->assertSessionHasNoErrors();
+        unset($this->defaultCookies[config('session.cookie')]);
     }
 
     private function finish(): TestResponse

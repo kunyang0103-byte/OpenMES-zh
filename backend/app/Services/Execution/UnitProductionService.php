@@ -18,6 +18,8 @@ class UnitProductionService
 {
     public const BIND_FINAL_SN = 'bind_final_sn';
 
+    public const CANCEL_FINAL_SN = 'cancel_bind_final_sn';
+
     public function __construct(private MaterialHandoffService $materials, private StepMaterials $stepMaterials, private SubstituteApprovals $substitutes) {}
 
     public static function finalBindingStep(array $plan): ?array
@@ -48,7 +50,14 @@ class UnitProductionService
                     'Physically rescan the final serial number prepared for this unit.');
             }
             $sn = app(UnitLabelService::class)->reserveSerial($unit->workOrder, $actor, $normalized);
+            $prior = $record['pending_final_sn'] ?? null;
+            if ($action['parameters']['rescan']) {
+                Execution::reserveFinalSerial($unit, $sn, $number);
+            }
             if ($action['parameters']['rescan'] && $rescan === null) {
+                if ($prior !== null && $prior !== $sn) {
+                    Execution::releaseSerialReservations($unit, [$number], $prior);
+                }
                 $this->passRecord($card, $number, $actor);
                 $sequence->write($card, $step, [...$record, 'pending_final_sn' => $sn]);
 
@@ -64,6 +73,23 @@ class UnitProductionService
                 'cycle' => Execution::stepCycle($card, $number), 'action_id' => $action['id'], 'rescanned' => $rescan !== null], $station);
 
             return ['serial_no' => $sn, 'pending_rescan' => false];
+        });
+    }
+
+    public function cancelFinalSn(SerialUnit $unit, int $number, int $station, User $actor, bool $shiftSupport = false): void
+    {
+        DB::transaction(function () use ($unit, $number, $station, $actor, $shiftSupport) {
+            $unit = app(ProcessInspectionService::class)->lockUnit($unit->id, $actor, $shiftSupport);
+            [$card, , $step] = $this->station($unit, $number, $station, $actor, shiftSupport: $shiftSupport);
+            $sequence = app(StationActionSequence::class);
+            $record = $sequence->record($card, $step);
+            $pending = $record['pending_final_sn'] ?? null;
+            Execution::require($pending !== null && $unit->serial_no === null, 'This operation has no prepared final serial number.');
+            Execution::releaseSerialReservations($unit, [$number], $pending);
+            unset($record['pending_final_sn']);
+            $sequence->write($card, $step, $record);
+            Execution::event($unit, $actor, 'final_sn_preparation_cancelled', ['sn' => $pending, 'step' => $number,
+                'cycle' => Execution::stepCycle($card, $number)], $station);
         });
     }
 
@@ -416,10 +442,14 @@ class UnitProductionService
         if (! $inspection['ready']) {
             $blockers[] = $inspection['summary'];
         }
-        if (ProcessInspectionService::sheets($actions) !== [] && Execution::holds($card)->where([
-            'card_id' => $card->id, 'step_no' => $step['number'], 'kind' => ProcessInspectionService::HOLD_KIND,
-        ])->exists()) {
-            $blockers[] = 'Quality must release the process inspection hold before this operation can finish.';
+        if (ProcessInspectionService::sheets($actions) !== []) {
+            if (Execution::holds($card)->where([
+                'card_id' => $card->id, 'step_no' => $step['number'], 'kind' => ProcessInspectionService::HOLD_KIND,
+            ])->exists()) {
+                $blockers[] = 'Quality must release the process inspection hold before this operation can finish.';
+            } elseif ($inspection['ready'] && ($blocker = app(UnitQualityService::class)->inspectionReleaseBlocker($card, $step['number'], $key['cycle'], $actions))) {
+                $blockers[] = $blocker;
+            }
         }
         if (! $unit->serial_no && in_array(self::BIND_FINAL_SN, array_column($actions, 'kind'), true)) {
             $blockers[] = 'Bind and confirm the final serial number before finishing this operation.';

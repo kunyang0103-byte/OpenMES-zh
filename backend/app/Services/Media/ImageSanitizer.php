@@ -3,6 +3,7 @@
 namespace App\Services\Media;
 
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * Security gate for user-uploaded images.
@@ -26,7 +27,11 @@ class ImageSanitizer
         IMAGETYPE_WEBP => ['mime' => 'image/webp', 'extension' => 'webp'],
     ];
 
-    public const MAX_DIMENSION = 8000; // px — decompression-bomb guard
+    public const MAX_DIMENSION = 6000;
+
+    public const MAX_PIXELS = 20_000_000;
+
+    public const MAX_ENCODED_BYTES = 10 * 1024 * 1024;
 
     /**
      * Decode + re-encode an uploaded image file.
@@ -39,7 +44,7 @@ class ImageSanitizer
     public function sanitize(string $sourcePath): array
     {
         // Type detection from CONTENT (magic bytes), never from name/headers.
-        $info = @getimagesize($sourcePath);
+        $info = $sourcePath === '' ? false : @getimagesize($sourcePath);
         if ($info === false || ! isset(self::SUPPORTED[$info[2]])) {
             throw new InvalidArgumentException('File is not a supported image (JPEG, PNG, WebP).');
         }
@@ -53,30 +58,13 @@ class ImageSanitizer
                 'Image dimensions exceed the '.self::MAX_DIMENSION.'px limit.'
             );
         }
+        if ($width * $height > self::MAX_PIXELS) {
+            throw new InvalidArgumentException('Image exceeds the 20 megapixel limit.');
+        }
 
         $format = self::SUPPORTED[$info[2]];
 
-        // Full decode — fails on truncated/corrupt files that spoof magic bytes.
-        $image = @imagecreatefromstring((string) file_get_contents($sourcePath));
-        if ($image === false) {
-            throw new InvalidArgumentException('Image could not be decoded.');
-        }
-
-        // PNG/WebP may carry alpha — preserve it through the re-encode.
-        imagesavealpha($image, true);
-
-        ob_start();
-        $encoded = match ($info[2]) {
-            IMAGETYPE_JPEG => imagejpeg($image, null, 90),
-            IMAGETYPE_PNG => imagepng($image, null, 6),
-            IMAGETYPE_WEBP => imagewebp($image, null, 90),
-        };
-        $bytes = ob_get_clean();
-        imagedestroy($image);
-
-        if (! $encoded || $bytes === false || $bytes === '') {
-            throw new InvalidArgumentException('Image could not be re-encoded.');
-        }
+        $bytes = $this->encode($sourcePath, $info[2]);
 
         return [
             'bytes' => $bytes,
@@ -85,5 +73,48 @@ class ImageSanitizer
             'width' => $width,
             'height' => $height,
         ];
+    }
+
+    private function encode(string $sourcePath, int $type): string
+    {
+        $output = null;
+        try {
+            $original = @file_get_contents($sourcePath);
+            $image = is_string($original) ? @imagecreatefromstring($original) : false;
+            if ($image === false) {
+                throw new InvalidArgumentException('Image could not be decoded.');
+            }
+            unset($original);
+            imagesavealpha($image, true);
+            $output = fopen('php://temp', 'w+b');
+            if (! is_resource($output)) {
+                throw new InvalidArgumentException('Image could not be re-encoded.');
+            }
+            $encoded = match ($type) {
+                IMAGETYPE_JPEG => @imagejpeg($image, $output, 90),
+                IMAGETYPE_PNG => @imagepng($image, $output, 6),
+                IMAGETYPE_WEBP => @imagewebp($image, $output, 90),
+            };
+            if (! $encoded || ! rewind($output)) {
+                throw new InvalidArgumentException('Image could not be re-encoded.');
+            }
+            $bytes = stream_get_contents($output, self::MAX_ENCODED_BYTES + 1);
+            if ($bytes === false || $bytes === '') {
+                throw new InvalidArgumentException('Image could not be re-encoded.');
+            }
+            if (strlen($bytes) > self::MAX_ENCODED_BYTES) {
+                throw new InvalidArgumentException('Encoded image exceeds the 10 MB limit.');
+            }
+
+            return $bytes;
+        } catch (InvalidArgumentException $exception) {
+            throw $exception;
+        } catch (Throwable $exception) {
+            throw new InvalidArgumentException('Image could not be decoded or re-encoded.', previous: $exception);
+        } finally {
+            if (is_resource($output)) {
+                fclose($output);
+            }
+        }
     }
 }

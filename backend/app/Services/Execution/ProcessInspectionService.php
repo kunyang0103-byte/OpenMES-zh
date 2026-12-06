@@ -6,14 +6,11 @@ use App\Models\SerialUnit;
 use App\Models\User;
 use App\Services\Media\ImageSanitizer;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 use Symfony\Component\HttpFoundation\Response;
-use Throwable;
 
 class ProcessInspectionService
 {
@@ -94,11 +91,15 @@ class ProcessInspectionService
                 $note = $entry['note'] ?? null;
                 $location = [...$key, 'item_id' => $id];
                 $row = $this->active(self::RESULTS, $location)->first();
-                if ($row && $this->storedDecimal($row->numeric_value) === $numeric && $row->text_value === $text && $row->note === $note) {
+                $measurementChanged = ! $row || $this->storedDecimal($row) !== $numeric || $row->text_value !== $text;
+                if (! $measurementChanged && $row->note === $note) {
                     continue;
                 }
                 $data = ['numeric_value' => $numeric, 'text_value' => $text, 'verdict' => $verdict, 'note' => $note,
-                    'recorded_by' => $actor->id, 'recorded_at' => now(), 'updated_at' => now()];
+                    'numeric_value_scaled' => $numeric === null ? null : InspectionDefinition::scaled($numeric), 'updated_at' => now()];
+                if ($measurementChanged) {
+                    $data += ['recorded_by' => $actor->id, 'recorded_at' => now()];
+                }
                 if ($row) {
                     DB::table(self::RESULTS)->where('id', $row->id)->update($data);
                 } else {
@@ -110,6 +111,7 @@ class ProcessInspectionService
             }
             if ($changed !== []) {
                 $this->invalidateSignatures($key);
+                app(UnitQualityService::class)->reopenReleasedInspection($unit, $card, $step, $cycle, $actor);
                 Execution::event($unit, $actor, 'inspection_items_recorded', ['step' => $step, 'cycle' => $cycle,
                     'action_id' => $actionId, 'items' => $changed], $station);
             }
@@ -157,56 +159,80 @@ class ProcessInspectionService
         return $item;
     }
 
-    public function uploadEvidence(SerialUnit $unit, int $step, int $cycle, string $actionId, string $itemId, UploadedFile $file, int $station, User $actor, string $source = 'web', bool $shiftSupport = false): object
+    public function preparePhoto(mixed $file): InspectionPhotoUpload
     {
-        $path = null;
+        validator(['photo' => $file], ['photo' => self::PHOTO_RULE])->validate();
         try {
-            return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $file, $station, $actor, $source, $shiftSupport, &$path) {
-                $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-                [, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
-                $this->item($sheet, $itemId, photo: true);
-                validator(['photo' => $file], ['photo' => self::PHOTO_RULE])->validate();
-                Execution::require(function_exists('imagecreatefromstring'), 'Photo processing is unavailable on this server.');
-                try {
-                    $image = $this->images->sanitize($file->getRealPath());
-                } catch (InvalidArgumentException $exception) {
-                    throw ValidationException::withMessages(['photo' => $exception->getMessage()]);
-                }
-                $tenant = $unit->tenant_id ?? 0;
-                $path = "inspection-evidence/{$tenant}/unit-{$unit->id}/step-{$step}-c{$cycle}/".Str::ulid().'.'.$image['extension'];
-                Execution::require(Storage::disk('local')->put($path, $image['bytes']), 'The inspection photo could not be stored.');
-                $sha = hash('sha256', $image['bytes']);
-                $id = DB::table(self::EVIDENCE)->insertGetId([
-                    ...$key, 'item_id' => $itemId, 'disk' => 'local', 'path' => $path, 'mime_type' => $image['mime'],
-                    'size_bytes' => strlen($image['bytes']), 'sha256' => $sha,
-                    'original_name' => mb_substr(basename(str_replace('\\', '/', $file->getClientOriginalName())), 0, 255),
-                    'uploaded_by' => $actor->id, 'source' => $source, 'uploaded_at' => now(), 'created_at' => now(), 'updated_at' => now(),
-                ]);
-                $this->invalidateSignatures($key);
-                Execution::event($unit, $actor, 'inspection_evidence_added', ['step' => $step, 'cycle' => $cycle, 'action_id' => $actionId,
-                    'item_id' => $itemId, 'evidence_id' => $id, 'sha256' => $sha, 'source' => $source], $station);
-
-                return $this->evidenceRows(DB::table(self::EVIDENCE)->where('id', $id))->first();
-            });
-        } catch (Throwable $exception) {
-            if ($path !== null) {
-                Storage::disk('local')->delete($path);
-            }
-            throw $exception;
+            $image = $this->images->sanitize($file->getRealPath());
+        } catch (InvalidArgumentException $exception) {
+            throw ValidationException::withMessages(['photo' => $exception->getMessage()]);
         }
+
+        return new InspectionPhotoUpload($image['bytes'], $image['mime'], $image['extension'],
+            mb_substr(basename(str_replace('\\', '/', $file->getClientOriginalName())), 0, 255));
+    }
+
+    public function uploadEvidence(SerialUnit $unit, int $step, int $cycle, string $actionId, string $itemId, InspectionPhotoUpload $photo, int $station, User $actor, string $source = 'web', bool $shiftSupport = false): object
+    {
+        return $photo->transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $photo, $station, $actor, $source, $shiftSupport) {
+            $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
+            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
+            $this->item($sheet, $itemId, photo: true);
+            $tenant = $unit->tenant_id ?? 0;
+            $path = $photo->store("inspection-evidence/{$tenant}/unit-{$unit->id}/step-{$step}-c{$cycle}");
+            $id = DB::table(self::EVIDENCE)->insertGetId([
+                ...$key, 'item_id' => $itemId, 'disk' => 'local', 'path' => $path, 'mime_type' => $photo->mime,
+                'size_bytes' => strlen($photo->bytes), 'sha256' => $photo->sha256, 'original_name' => $photo->originalName,
+                'uploaded_by' => $actor->id, 'source' => $source, 'uploaded_at' => now(), 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->invalidateSignatures($key);
+            app(UnitQualityService::class)->reopenReleasedInspection($unit, $card, $step, $cycle, $actor);
+            Execution::event($unit, $actor, 'inspection_evidence_added', ['step' => $step, 'cycle' => $cycle, 'action_id' => $actionId,
+                'item_id' => $itemId, 'evidence_id' => $id, 'sha256' => $photo->sha256, 'source' => $source], $station);
+
+            return $this->evidenceRows(DB::table(self::EVIDENCE)->where('id', $id))->first();
+        });
+    }
+
+    public function invalidateEvidence(SerialUnit $unit, int $step, int $cycle, string $actionId, string $itemId, int $evidenceId, string $reason, int $station, User $actor, bool $shiftSupport = false): void
+    {
+        DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $evidenceId, $reason, $station, $actor, $shiftSupport) {
+            $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
+            [$card, , $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
+            $query = DB::table(self::EVIDENCE)->where([...$key, 'id' => $evidenceId, 'item_id' => $itemId]);
+            $evidence = (clone $query)->firstOrFail();
+            if ($evidence->invalidated_at !== null) {
+                return;
+            }
+            $query->update(['invalidated_at' => now(), 'updated_at' => now()]);
+            $this->invalidateSignatures($key);
+            app(UnitQualityService::class)->reopenReleasedInspection($unit, $card, $step, $cycle, $actor);
+            Execution::event($unit, $actor, 'inspection_evidence_invalidated', ['step' => $step, 'cycle' => $cycle, 'action_id' => $actionId,
+                'item_id' => $itemId, 'evidence_id' => $evidenceId, 'sha256' => $evidence->sha256, 'reason' => $reason], $station);
+        });
     }
 
     public function computeDigest(object $card, int $step, int $cycle, string $actionId): string
     {
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
         $values = $this->active(self::RESULTS, $key)->orderBy('item_id')
-            ->get(['item_id', 'numeric_value', 'text_value', 'note', 'verdict', 'recorded_by'])
-            ->map(fn ($row) => [$row->item_id, $this->storedDecimal($row->numeric_value), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by])
+            ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by'])
+            ->map(fn ($row) => [$row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by])
             ->all();
         $photos = $this->active(self::EVIDENCE, $key)->orderBy('item_id')->orderBy('sha256')->get(['item_id', 'sha256'])
             ->map(fn ($row) => [$row->item_id, $row->sha256])->all();
 
         return hash('sha256', Execution::json([$values, $photos]));
+    }
+
+    public function sheetDigests(object $card, int $step, int $cycle, array $actions): array
+    {
+        $digests = [];
+        foreach (self::sheets($actions) as $action) {
+            $digests[$action['id']] = $this->computeDigest($card, $step, $cycle, $action['id']);
+        }
+
+        return $digests;
     }
 
     public function latestRecordedAt(object $card, int $step, array $actionIds): ?string
@@ -227,7 +253,8 @@ class ProcessInspectionService
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, mutual: $role === 'mutual');
             Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), 'This inspection does not require that signature.');
             $gate = $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
-            Execution::require($gate['missing_items'] === [] && $gate['missing_photos'] === [], 'Complete the inspection values and required photos before signing.');
+            Execution::require($gate['missing_items'] === [] && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
+                'Complete the inspection values and verify the photos before signing.');
             $recorders = $this->active(self::RESULTS, $key)->where('verdict', '!=', 'pending')->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
@@ -276,7 +303,8 @@ class ProcessInspectionService
 
     public function evaluateGate(object $card, int $step, int $cycle, array $frozenActions): array
     {
-        $gate = ['missing_items' => [], 'missing_photos' => [], 'ng_items' => [], 'missing_signatures' => [], 'stale_signatures' => []];
+        $gate = ['missing_items' => [], 'missing_photos' => [], 'invalid_evidence' => [],
+            'ng_items' => [], 'missing_signatures' => [], 'stale_signatures' => []];
         foreach (self::sheets($frozenActions) as $action) {
             $this->evaluateSheet($card, $step, $cycle, $action, $gate);
         }
@@ -286,6 +314,7 @@ class ProcessInspectionService
             $gate['ng_items'] !== [] => 'Process inspection contains failed items.',
             $gate['missing_items'] !== [] => 'Required process inspection values are missing.',
             $gate['missing_photos'] !== [] => 'Required process inspection photos are missing.',
+            $gate['invalid_evidence'] !== [] => 'Active process inspection evidence could not be verified.',
             default => 'Process inspection signatures are missing or stale.',
         };
 
@@ -298,7 +327,15 @@ class ProcessInspectionService
         $sheet = $action['parameters'];
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
         $results = $this->active(self::RESULTS, $key)->pluck('verdict', 'item_id');
-        $photos = $this->active(self::EVIDENCE, $key)->distinct()->pluck('item_id')->flip();
+        $photos = [];
+        foreach ($this->active(self::EVIDENCE, $key)->orderBy('id')->get() as $evidence) {
+            if ($file = $this->verifiedEvidence($evidence)) {
+                fclose($file);
+                $photos[$evidence->item_id] = true;
+            } else {
+                $gate['invalid_evidence'][] = ['action_id' => $actionId, 'item_id' => $evidence->item_id, 'evidence_id' => $evidence->id];
+            }
+        }
         foreach ($sheet['items'] as $item) {
             $id = $item['id'];
             $verdict = $results[$id] ?? 'pending';
@@ -376,18 +413,47 @@ class ProcessInspectionService
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($evidence->serial_unit_id);
         $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $lineId !== null);
         abort_if($lineId !== null && (int) $order->line_id !== $lineId, 404);
-        $disk = Storage::disk('local');
-        abort_unless($disk->exists($evidence->path), 404);
-        $bytes = $disk->get($evidence->path);
-        abort_unless(is_string($bytes) && hash_equals($evidence->sha256, hash('sha256', $bytes)), 404);
+        $file = $this->verifiedEvidence($evidence);
+        abort_unless(is_resource($file), 404);
 
-        return response()->stream(fn () => print ($bytes), 200, [
+        return response()->stream(function () use ($file) {
+            try {
+                fpassthru($file);
+            } finally {
+                fclose($file);
+            }
+        }, 200, [
             'Content-Type' => $evidence->mime_type,
             'Content-Disposition' => 'inline',
-            'Content-Length' => strlen($bytes),
+            'Content-Length' => $evidence->size_bytes,
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'no-store, private',
         ]);
+    }
+
+    /** @return resource|null */
+    private function verifiedEvidence(object $evidence)
+    {
+        if ($evidence->disk !== 'local') {
+            return null;
+        }
+        try {
+            $file = Storage::disk('local')->readStream($evidence->path);
+        } catch (\League\Flysystem\FilesystemException) {
+            return null;
+        }
+        if (! is_resource($file)) {
+            return null;
+        }
+        $hash = hash_init('sha256');
+        if (hash_update_stream($hash, $file) !== (int) $evidence->size_bytes
+            || ! hash_equals($evidence->sha256, hash_final($hash)) || ! rewind($file)) {
+            fclose($file);
+
+            return null;
+        }
+
+        return $file;
     }
 
     public function getSheetState(object $card, int $step, int $cycle): array
@@ -414,7 +480,14 @@ class ProcessInspectionService
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle];
         $query = fn ($table) => $historical ? DB::table($table)->where($key) : $this->active($table, $key);
 
-        return ['cycle' => $cycle, 'items' => $query(self::RESULTS)->orderBy('action_id')->orderBy('item_id')->get(),
+        $items = $query(self::RESULTS)->orderBy('action_id')->orderBy('item_id')->get()->map(function ($item) {
+            $item->numeric_value = $this->storedDecimal($item);
+            unset($item->numeric_value_scaled);
+
+            return $item;
+        });
+
+        return ['cycle' => $cycle, 'items' => $items,
             'evidences' => $this->evidenceRows($query(self::EVIDENCE)),
             'signatures' => $query(self::SIGNATURES)->orderBy('id')->get()];
     }
@@ -435,8 +508,13 @@ class ProcessInspectionService
         $this->active(self::SIGNATURES, $key)->update(['invalidated_at' => now(), 'updated_at' => now()]);
     }
 
-    private function storedDecimal(mixed $value): ?string
+    private function storedDecimal(object $row): ?string
     {
+        if ($row->numeric_value_scaled !== null) {
+            return InspectionDefinition::formatScaled((int) $row->numeric_value_scaled);
+        }
+        $value = $row->numeric_value;
+
         return $value === null ? null : (is_string($value) ? InspectionDefinition::decimal($value, 6) : number_format($value, 6, '.', ''));
     }
 }

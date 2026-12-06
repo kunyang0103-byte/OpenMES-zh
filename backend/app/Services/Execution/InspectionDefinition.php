@@ -27,8 +27,8 @@ class InspectionDefinition
             $item.'.label' => 'required|string|max:200',
             $item.'.type' => 'required|in:numeric,boolean,enum,text',
             $item.'.unit' => 'nullable|string|max:32',
-            $item.'.min' => 'nullable|numeric',
-            $item.'.max' => 'nullable|numeric',
+            $item.'.min' => ['nullable', 'numeric', self::exactDecimalRule(...)],
+            $item.'.max' => ['nullable', 'numeric', self::exactDecimalRule(...)],
             $item.'.precision' => 'nullable|integer|between:0,6',
             $item.'.options' => 'sometimes|array|list|min:1|max:100',
             $item.'.options.*' => 'required|string|max:200',
@@ -96,10 +96,7 @@ class InspectionDefinition
 
     public static function decimal(mixed $value, int $precision): string
     {
-        // Keep tolerance checks exact at the full width of a decimal(18, 6).
-        $input = is_float($value) && is_finite($value) && abs($value) < 0.0001
-            ? rtrim(rtrim(sprintf('%.15F', $value), '0'), '.')
-            : (is_int($value) || is_float($value) || is_string($value) ? (string) $value : '');
+        $input = is_int($value) || is_string($value) ? (string) $value : '';
         Execution::require((bool) preg_match('/^(-?)([0-9]{1,12})(?:\.([0-9]{1,6}))?$/D', $input, $parts)
             && strlen($parts[3] ?? '') <= $precision, 'Enter an inspection number within the configured decimal precision.');
         $whole = ltrim($parts[2], '0') ?: '0';
@@ -111,5 +108,19 @@ class InspectionDefinition
     public static function scaled(string $value): int
     {
         return (int) str_replace('.', '', $value);
+    }
+
+    public static function formatScaled(int $value): string
+    {
+        $magnitude = abs($value);
+
+        return ($value < 0 ? '-' : '').intdiv($magnitude, 1_000_000).'.'.str_pad((string) ($magnitude % 1_000_000), 6, '0', STR_PAD_LEFT);
+    }
+
+    public static function exactDecimalRule(string $attribute, mixed $value, \Closure $fail): void
+    {
+        if (is_float($value)) {
+            $fail('Send fractional inspection numbers as decimal strings.');
+        }
     }
 }

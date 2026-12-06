@@ -2,10 +2,14 @@
 
 namespace Tests\Feature;
 
+use App\Models\Batch;
+use App\Models\Line;
 use App\Models\SerialUnit;
 use App\Models\StationTerminal;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Worker;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -65,6 +69,19 @@ class MidRouteFinalSnTest extends TestCase
         $context = ['step' => 2, 'station_id' => $binding->id, 'cycle' => 1, 'release' => $order->execution_release_id];
 
         if ($rescan) {
+            $prepare = [...$context, 'kind' => 'bind_final_sn', 'code' => 'FINAL-ONE'];
+            $cancel = [...$context, 'kind' => 'cancel_bind_final_sn'];
+            $this->postJson($root.'process-inspection/'.$unit->id, $prepare)->assertOk()->assertJsonPath('binding.pending_rescan', true);
+            $this->postJson($root.'process-inspection/'.$other->id, $prepare)->assertUnprocessable();
+            $this->assertDatabaseHas('execution_identifiers', ['serial_unit_id' => $unit->id, 'identifier' => 'FINAL-ONE', 'reserved_step_no' => 2]);
+            $this->postJson($root.'process-inspection/'.$unit->id, $cancel)->assertOk();
+            $this->postJson($root.'process-inspection/'.$other->id, $prepare)->assertOk()->assertJsonPath('binding.pending_rescan', true);
+            $this->postJson($root.'process-inspection/'.$other->id, $cancel)->assertOk();
+            $this->assertDatabaseMissing('execution_identifiers', ['identifier' => 'FINAL-ONE']);
+            $unauthorized = [
+                $this->unauthorizedPendingScan($order, null, 'OUTSIDE-LINE'),
+                $this->unauthorizedPendingScan($order, Tenant::factory()->create()->id, 'OUTSIDE-TENANT'),
+            ];
             $admin = User::factory()->admin()->create();
             $operator->update(['worker_id' => Worker::factory()->create()->id]);
             app(StationBadgeAccess::class)->assign($admin, $operator->id, '70000991');
@@ -73,9 +90,18 @@ class MidRouteFinalSnTest extends TestCase
             $this->actingAsGuest()->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $cookie);
             $session = $this->postJson('/station-terminal/badge', ['code' => '70000991', 'revision' => 0, 'intent' => 'auto'])->assertOk()->json('worker.session_id');
             $headers = ['X-Station-Session' => $session];
-            $this->postJson('/station-terminal/scan', ['code' => 'PSN-ONE', 'operation' => (string) Str::uuid()], $headers)->assertOk()
-                ->assertJsonPath('job.next.kind', 'bind_final_sn');
+            foreach ($unauthorized as $unauthorizedUnit) {
+                $this->postJson('/station-terminal/scan', ['code' => 'PSN-ONE', 'operation' => (string) Str::uuid(),
+                    'unit' => $unauthorizedUnit, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id], $headers)
+                    ->assertOk()->assertJsonPath('unit', $unit->id)->assertJsonPath('job.next.kind', 'bind_final_sn')
+                    ->assertJsonPath('job.finish_requested', false);
+            }
             $focus = ['unit' => $unit->id, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
+            $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'bind_final_sn', 'code' => 'DISCARDED-LABEL',
+                'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'rescan_final_sn');
+            $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'cancel_bind_final_sn',
+                'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'final_sn_cancelled');
+            $this->assertDatabaseMissing('execution_identifiers', ['identifier' => 'DISCARDED-LABEL']);
             $this->postJson('/station-terminal/action', [...$focus, 'kind' => 'bind_final_sn', 'code' => 'FINAL-ONE',
                 'operation' => (string) Str::uuid()], $headers)->assertOk()->assertJsonPath('status', 'rescan_final_sn');
             $this->assertNull($unit->fresh()->serial_no);
@@ -104,10 +130,26 @@ class MidRouteFinalSnTest extends TestCase
         $this->assertSame($card->id, Execution::card($unit->fresh())->id);
         $this->assertSame([1, 2, 3], DB::table('execution_passes')->where('card_id', $card->id)->whereNotNull('finished_at')
             ->orderBy('step_no')->pluck('step_no')->all());
-        $this->assertDatabaseHas('execution_identifiers', ['serial_unit_id' => $unit->id, 'identifier' => 'FINAL-ONE']);
+        $this->assertDatabaseHas('execution_identifiers', ['serial_unit_id' => $unit->id, 'identifier' => 'FINAL-ONE', 'reserved_step_no' => null]);
         $this->assertDatabaseHas('serial_unit_components', ['serial_unit_id' => $unit->id, 'material_lot_id' => $lot->id]);
         $this->assertSame(1, $unit->history()->get()->where('parameters.event', 'final_sn_bound')->count());
         $this->assertSame('PSN-ONE', $unit->fresh()->psn);
         $this->assertNotNull($unit->fresh()->produced_at);
+    }
+
+    private function unauthorizedPendingScan(WorkOrder $order, ?int $tenant, string $psn): int
+    {
+        $line = Line::factory()->create(['tenant_id' => $tenant]);
+        $unrelated = WorkOrder::factory()->inProgress()->create(['line_id' => $line->id, 'tenant_id' => $tenant]);
+        $unrelated->forceFill(['execution_release_id' => $order->execution_release_id])->saveQuietly();
+        $batch = Batch::factory()->inProgress()->create(['work_order_id' => $unrelated->id]);
+        $unit = SerialUnit::create(['work_order_id' => $unrelated->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant, 'psn' => $psn,
+            'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        $card = DB::table('execution_cards')->insertGetId(['work_order_id' => $unrelated->id, 'batch_id' => $batch->id, 'serial_unit_id' => $unit->id,
+            'release_id' => $order->execution_release_id, 'ordinal' => 1]);
+        DB::table('execution_passes')->insert(['card_id' => $card, 'step_no' => 2, 'cycle' => 1,
+            'production_record' => Execution::json(['pending_final_sn' => 'PSN-ONE'])]);
+
+        return $unit->id;
     }
 }

@@ -130,7 +130,7 @@ class UnitQualityService
         }
         if ($hold) {
             Execution::require(! $hold->cleared_at, '该巡检冻结已解除。');
-            $this->clearInspectionHold($unit, $card, $hold, $data['reason'], $actor, $signatureId);
+            $this->clearInspectionHold($unit, $card, $hold, $payload, $actor, $signatureId);
         } else {
             Execution::require(! $card->fqc_at, '本台已完成 FQC 放行。');
             $this->signFinal($unit, $card, $plan, $inspectionSteps, $packing, $data['checks'], $actor, $signatureId, $station);
@@ -139,15 +139,18 @@ class UnitQualityService
         return null;
     }
 
-    private function clearInspectionHold(SerialUnit $unit, object $card, object $hold, string $reason, User $actor, string $signatureId): void
+    private function clearInspectionHold(SerialUnit $unit, object $card, object $hold, array $payload, User $actor, string $signatureId): void
     {
+        $reason = $payload['reason'];
         if ($hold->kind === ProcessInspectionService::HOLD_KIND) {
             Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $hold->step_no, 'kind' => $hold->kind])
                 ->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $reason]);
             DB::table('execution_reworks')->where('id', Execution::openRework($card)->id)
-                ->update(['status' => 'closed', 'closed_at' => now(), 'updated_at' => now()]);
+                ->update(['status' => 'closed', 'closed_at' => now(), 'updated_at' => now(), 'inspection_release' => Execution::json([
+                    'cycle' => $payload['inspection_cycle'], 'digests' => $payload['inspection_digests'], 'signature_id' => $signatureId,
+                ])]);
             $this->syncStatus($card);
-            Execution::event($unit, $actor, 'process_inspection_hold_cleared', ['hold' => $hold->id, 'reason' => $reason, 'signature_id' => $signatureId]);
+            Execution::event($unit, $actor, 'process_inspection_hold_cleared', ['hold' => $hold->id, 'signature_id' => $signatureId, ...$payload]);
 
             return;
         }
@@ -170,12 +173,59 @@ class UnitQualityService
         $inspection = app(ProcessInspectionService::class);
         $gate = $inspection->evaluateGate($card, $hold->step_no, $cycle, $actions);
         Execution::require($actions !== [] && $gate['ready'], $gate['summary']);
-        $digests = [];
-        foreach ($actions as $action) {
-            $digests[$action['id']] = $inspection->computeDigest($card, $hold->step_no, $cycle, $action['id']);
-        }
+        return ['inspection_cycle' => $cycle, 'inspection_digests' => $inspection->sheetDigests($card, $hold->step_no, $cycle, $actions)];
+    }
 
-        return ['inspection_cycle' => $cycle, 'inspection_digests' => $digests];
+    public function inspectionReleaseBlocker(object $card, int $step, int $cycle, array $actions): ?string
+    {
+        $work = $this->releasedInspection($card, $step, $cycle);
+        if (! $work) {
+            return null;
+        }
+        $digests = app(ProcessInspectionService::class)->sheetDigests($card, $step, $cycle, $actions);
+        $matches = $work->approval !== null
+            ? $work->approval['digests'] === $digests
+            : hash_equals($work->legacySignature->payload_digest, hash('sha256', Execution::json([
+                'reason' => $work->legacySignature->clear_reason, 'inspection_cycle' => $cycle, 'inspection_digests' => $digests,
+            ])));
+
+        return $matches ? null : 'The reinspection changed after quality release. Quality must approve it again.';
+    }
+
+    public function reopenReleasedInspection(SerialUnit $unit, object $card, int $step, int $cycle, User $actor): void
+    {
+        $work = $this->releasedInspection($card, $step, $cycle);
+        if (! $work) {
+            return;
+        }
+        DB::table('execution_holds')->where('id', $work->inspection_hold_id)
+            ->update(['cleared_by' => null, 'cleared_at' => null, 'clear_reason' => null]);
+        DB::table('execution_reworks')->where('id', $work->id)
+            ->update(['status' => 'awaiting_retest', 'closed_at' => null, 'updated_at' => now()]);
+        $this->applyHold($card, false, $actor);
+        Execution::event($unit, $actor, 'process_inspection_release_reopened', ['hold' => $work->inspection_hold_id, 'step' => $step,
+            'cycle' => $cycle, 'prior_signature_id' => $work->approval['signature_id'] ?? $work->legacySignature->id]);
+    }
+
+    private function releasedInspection(object $card, int $step, int $cycle): ?object
+    {
+        $work = DB::table('execution_reworks')->where(['card_id' => $card->id, 'test_step' => $step, 'status' => 'closed'])
+            ->whereNotNull('inspection_hold_id')->latest('id')->first();
+        if (! $work) {
+            return null;
+        }
+        $work->approval = json_decode($work->inspection_release ?? 'null', true, flags: JSON_THROW_ON_ERROR);
+        if ($work->approval !== null) {
+            return $work->approval['cycle'] === $cycle ? $work : null;
+        }
+        // Earlier releases stored the signed bundle hash on the quality signature.
+        $work->legacySignature = DB::table('execution_signatures as s')->join('execution_holds as h', 'h.id', '=', 's.hold_id')
+            ->where(['s.card_id' => $card->id, 's.action' => 'clear-hold', 'h.step_no' => $step, 'h.kind' => ProcessInspectionService::HOLD_KIND])
+            ->whereBetween('s.cycle', [$cycle, $card->cycle])->whereBetween('s.verified_at', [$work->repaired_at, $work->closed_at])
+            ->whereNotNull('h.cleared_at')->where('h.inspection_cycle', '<', $cycle)->latest('s.id')
+            ->first(['s.id', 's.payload_digest', 'h.clear_reason']);
+
+        return $work->legacySignature ? $work : null;
     }
 
     private function syncStatus(object $card): void
@@ -202,7 +252,8 @@ class UnitQualityService
         ])->value('id');
         if ($inspectionHold) {
             $gate = app(ProcessInspectionService::class)->evaluateGate($card, $retest, Execution::stepCycle($card, $retest), StationActionSequence::actions($test));
-            $failedPhotos = array_filter($gate['missing_photos'], fn ($item) => in_array($item, $gate['ng_items'], true));
+            $failedPhotos = array_filter([...$gate['missing_photos'], ...$gate['invalid_evidence']],
+                fn ($item) => in_array(['action_id' => $item['action_id'], 'item_id' => $item['item_id']], $gate['ng_items'], true));
             Execution::require($failedPhotos === [], 'Upload the required photos of the failed items before beginning rework.');
         }
         if ($disposition === null && ! $inspectionHold && collect($plan['steps'])->contains(fn (array $step) => ! empty($step['quality_disposition']))) {
@@ -254,6 +305,7 @@ class UnitQualityService
         DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $numbers)
             ->whereNull('invalidated_at')->update(['invalidated_at' => now()]);
         app(ProcessInspectionService::class)->invalidateCycles($card, $numbers);
+        Execution::releaseSerialReservations($unit, $numbers);
         $cycle = $card->cycle + 1;
         $changes = ['cycle' => $cycle, 'completed_at' => null, 'fqc_at' => null, 'fqc_by' => null, 'fqc_results' => null, 'updated_at' => now()];
         if ($graph) {

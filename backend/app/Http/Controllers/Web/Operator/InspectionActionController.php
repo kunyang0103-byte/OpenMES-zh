@@ -35,7 +35,14 @@ class InspectionActionController
     {
         $data = $request->validated();
         $actor = $request->user();
-        $result = DB::transaction(function () use ($unit, $data, $actor) {
+        $photo = null;
+        if ($data['kind'] === 'inspection_photo') {
+            Execution::authorize($actor, Execution::OPERATE);
+            $subject = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($unit);
+            Execution::order($subject->work_order_id, $actor, lock: false);
+            $photo = $this->inspection->preparePhoto($data['photo']);
+        }
+        $perform = function () use ($unit, $data, $actor, $photo) {
             $unit = $this->inspection->lockUnit($unit, $actor);
             $card = Execution::card($unit);
             $step = (int) $data['step'];
@@ -47,15 +54,18 @@ class InspectionActionController
 
             return match ($data['kind']) {
                 'inspection_record' => ['gate' => $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor)],
-                'inspection_photo' => ['evidence' => $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['photo'], $station, $actor)],
+                'inspection_photo' => ['evidence' => $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $photo, $station, $actor)],
+                'inspection_invalidate_photo' => $this->inspection->invalidateEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['evidence_id'], $data['reason'], $station, $actor),
                 'inspection_issue_token' => ['photo_token' => $this->tokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station, $actor)],
                 'inspection_revoke_token' => $this->tokens->revokeToken($data['token_id'], $unit, $step, $cycle, $actor),
                 'inspection_sign' => $this->inspection->signInspection($unit, $step, $cycle, $action, $data['role'], $station, $actor, $data),
                 'inspection_ng_hold' => ['hold_id' => $this->inspection->triggerNgHold($unit, $step, $cycle, $station, $actor)],
                 UnitProductionService::BIND_FINAL_SN => ['binding' => app(UnitProductionService::class)
                     ->bindFinalSn($unit, $step, $station, $data['code'], $actor, $data['rescan'] ?? null)],
+                UnitProductionService::CANCEL_FINAL_SN => app(UnitProductionService::class)->cancelFinalSn($unit, $step, $station, $actor),
             };
-        });
+        };
+        $result = $photo ? $photo->transaction($perform) : DB::transaction($perform);
 
         return response()->json($result ?? ['status' => 'recorded'])->header('Cache-Control', 'private, no-store');
     }
