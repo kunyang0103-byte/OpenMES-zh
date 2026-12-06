@@ -50,7 +50,8 @@ class MaterialVoucherController extends Controller
         $counts['urgent'] = (clone $query)->where('priority', 'urgent')
             ->whereNotIn('status', [Voucher::RECEIVED, Voucher::CLOSED, Voucher::CANCELLED])->count();
 
-        $page = $query->when($filters['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+        $page = $query->when(isset($filters['status']), fn ($q) => $q->where('status', $filters['status']),
+            fn ($q) => $q->where('status', '!=', Voucher::CANCELLED))
             ->when($filters['priority'] ?? null, fn ($q, $priority) => $q->where('priority', $priority))
             ->with('workOrder:id,order_no')->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
             ->paginate($request->perPage(), page: $request->pageNumber());

@@ -2,11 +2,18 @@
 
 namespace Tests\Feature\Api;
 
+use App\Enums\ApiScope;
+use App\Models\ApiKey;
+use App\Models\AuditLog;
 use App\Models\OpeningStockCount;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
+use App\Models\StockDocument;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -40,6 +47,15 @@ class MesWarehouseBffTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors(['revision_id', 'line_id'], 'errors')->assertHeaderMissing('Location');
         $this->get(self::WAREHOUSE.'/vouchers/not-an-id')->assertNotFound()
             ->assertJsonPath('code', 'NOT_FOUND')->assertHeaderMissing('Location');
+    }
+
+    public function test_after_sales_role_is_denied_even_with_warehouse_permissions(): void
+    {
+        $this->fixture['users']['receiving']->assignRole(ShippedUnitTrace::ROLE);
+        $this->useFixtureRole('receiving')->get(self::WAREHOUSE.'/vouchers', ['Accept' => 'text/html'])
+            ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertHeaderMissing('Location');
+        $this->post(self::WAREHOUSE.'/vouchers/1/cancel', ['reason' => 'Cancel this voucher'], ['Accept' => 'text/html'])
+            ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN')->assertHeaderMissing('Location');
     }
 
     public function test_release_replays_with_the_generated_voucher_and_exposes_planning_counts(): void
@@ -87,14 +103,57 @@ class MesWarehouseBffTest extends TestCase
             'order_no' => 'BFF-SPLIT', 'revision_id' => $this->fixture['revisions']['A']->id,
             'splits' => [['line_id' => $this->fixture['line']->id, 'quantity' => 2]],
         ];
-        $id = $this->postJson(self::PLANNING.'/orders', $input)->assertCreated()->json('data.orders.0.id');
-        $this->postJson(self::PLANNING."/orders/$id/cancel", ['request_key' => 'cancel-1', 'reason' => 'Plan cancelled'])
-            ->assertOk()->assertJsonPath('data.new_target', 0)->assertJsonPath('data.order.status', WorkOrder::STATUS_CANCELLED);
+        $released = $this->postJson(self::PLANNING.'/orders', $input)->assertCreated()->json('data');
+        $id = $released['orders'][0]['id'];
+        $voucher = $released['voucher_ids'][0];
+        $command = ['request_key' => 'cancel-1', 'reason' => 'Demand withdrawn'];
+        $this->postJson(self::PLANNING."/orders/$id/cancel", $command)
+            ->assertOk()->assertJsonPath('data.new_target', 0)->assertJsonPath('data.order.status', WorkOrder::STATUS_CANCELLED)
+            ->assertJsonPath('data.order.vouchers.0.status', 'cancelled');
+        $this->postJson(self::PLANNING."/orders/$id/cancel", $command)
+            ->assertOk()->assertJsonPath('data.order.vouchers.0.status', 'cancelled');
+        $this->assertDatabaseHas('execution_material_voucher_lines', ['voucher_id' => $voucher, 'deleted_at' => null]);
+        $warehouse = $this->useFixtureRole('receiving');
+        $warehouse->getJson(self::WAREHOUSE.'/vouchers')->assertOk()->assertJsonCount(0, 'data.vouchers')
+            ->assertJsonPath('data.counts.requested', 0);
+        $warehouse->getJson(self::WAREHOUSE.'/vouchers?status=cancelled')->assertOk()->assertJsonPath('data.vouchers.0.id', $voucher)
+            ->assertJsonPath('data.vouchers.0.cancelled_reason', 'Cancelled with the work order plan. Demand withdrawn');
+    }
+
+    public function test_zero_launch_plan_cancellation_preserves_an_auto_voucher_with_posted_stock(): void
+    {
+        $released = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data');
+        $order = $released['orders'][0]['id'];
+        $voucher = $released['voucher_ids'][0];
+        $lot = $this->stockLot('BFF-BEFORE-CANCEL');
+        $path = self::WAREHOUSE."/vouchers/$voucher";
+        $warehouse = $this->useFixtureRole('receiving');
+        $line = $warehouse->getJson($path)->assertOk()->json('data.lines.0.id');
+        $document = $warehouse->postJson("$path/lines/$line/issue", ['lot' => $lot->lot_number, 'quantity' => 1, 'reference' => 'BFF-PICK'])
+            ->assertOk()->assertJsonPath('data.status', 'picking')->json('data.stock_documents.0.id');
+        $this->useFixtureRole('pmc')->postJson(self::PLANNING."/orders/$order/cancel", ['request_key' => 'cancel-2', 'reason' => 'Demand withdrawn'])
+            ->assertOk()->assertJsonPath('data.order.status', WorkOrder::STATUS_CANCELLED)->assertJsonPath('data.order.vouchers.0.status', 'picking');
+        $this->assertDatabaseHas('stock_documents', ['id' => $document, 'status' => StockDocument::STATUS_POSTED]);
+        $this->assertDatabaseHas('execution_material_vouchers', ['id' => $voucher, 'status' => 'picking', 'cancelled_reason' => null]);
+    }
+
+    public function test_manual_voucher_cancellation_requires_warehouse_issue_permission(): void
+    {
+        $released = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data');
+        $voucher = $released['voucher_ids'][0];
+        $path = self::WAREHOUSE."/vouchers/$voucher/cancel";
+        $this->useFixtureRole('operator')->postJson($path, ['reason' => 'Duplicate voucher'])
+            ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+        $this->assertDatabaseHas('execution_material_vouchers', ['id' => $voucher, 'status' => 'requested']);
+        $this->useFixtureRole('receiving')->postJson($path, ['reason' => 'Duplicate voucher'])
+            ->assertOk()->assertJsonPath('data.status', 'cancelled')->assertJsonPath('data.cancelled_reason', 'Duplicate voucher');
     }
 
     public function test_manual_voucher_posts_issue_and_tracks_a_short_receipt_and_erp_reference(): void
     {
-        $order = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data.orders.0.id');
+        $released = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data');
+        $order = $released['orders'][0]['id'];
+        $autoVoucher = $released['voucher_ids'][0];
         $lot = $this->stockLot('BFF-LOT');
         $operator = $this->useFixtureRole('operator');
         $voucher = $operator->postJson(self::WAREHOUSE.'/vouchers', [
@@ -108,6 +167,9 @@ class MesWarehouseBffTest extends TestCase
         $issue = ['lot' => $lot->lot_number, 'quantity' => '4.000', 'reference' => 'BFF-ISSUE'];
         $operator->postJson($path.'/issue', $issue)->assertForbidden();
         $warehouse = $this->useFixtureRole('receiving');
+        $wrongParent = self::WAREHOUSE."/vouchers/$autoVoucher/lines/$line";
+        $warehouse->postJson($wrongParent.'/issue', $issue)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        $this->assertDatabaseCount('execution_transfers', 0);
         $posted = $warehouse->postJson($path.'/issue', $issue)->assertOk()->assertJsonPath('data.status', 'issued')->json('data');
         $document = $posted['stock_documents'][0]['id'];
         $transfer = $posted['execution_transfers'][0]['id'];
@@ -115,6 +177,10 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/cancel", ['reason' => 'Cancel issued material'])->assertUnprocessable();
         $receive = ['lot' => $lot->lot_number, 'quantity' => '3.000', 'transfer_id' => $transfer, 'discrepancy_reason' => 'One unit missing'];
         $warehouse->postJson($path.'/receive', $receive)->assertForbidden();
+        $this->fixture['users']['receiving']->givePermissionTo(Execution::OPERATE);
+        $this->useFixtureRole('receiving')->postJson($wrongParent.'/receive', $receive)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        $this->postJson($path.'/receive', $receive)->assertUnprocessable()->assertJsonValidationErrors(['execution']);
+        $this->assertDatabaseHas('execution_transfers', ['id' => $transfer, 'signed_at' => null, 'signed_by' => null]);
         $this->useFixtureRole('operator')->postJson($path.'/receive', $receive)->assertOk()->assertJsonPath('data.status', 'discrepancy')
             ->assertJsonPath('data.lines.0.qty_discrepancy', '1.0000');
         $this->getJson(self::WAREHOUSE.'/vouchers?status=discrepancy&priority=urgent')->assertOk()
@@ -123,13 +189,37 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/erp-voucher", ['erp_voucher_no' => 'VOUCHER-ERP-1', 'erp_sync_status' => 'posted'])
             ->assertOk()->assertJsonPath('data.stock_documents.0.erp_reference', 'VOUCHER-ERP-1');
         $reconcile = self::WAREHOUSE."/erp/stock-documents/$document/reconcile";
-        $warehouse->postJson($reconcile, ['erp_reference' => 'INDEPENDENT-ERP-1'])->assertOk()
-            ->assertJsonPath('data.voucher.id', $id)->assertJsonPath('data.erp_status', 'acknowledged');
+        $evidence = ['erp_reference' => 'MANUAL-ERP-1', 'erp_notes' => 'Reference from warehouse paperwork'];
+        $warehouse->postJson($reconcile, [...$evidence, 'erp_synced_at' => now()->toIso8601String()])->assertUnprocessable()
+            ->assertJsonValidationErrors(['erp_synced_at']);
+        $warehouse->postJson($reconcile, $evidence)->assertOk()
+            ->assertJsonPath('data.voucher.id', $id)->assertJsonPath('data.erp_status', 'pending')->assertJsonPath('data.erp_synced_at', null)
+            ->assertJsonPath('data.erp_reference', 'VOUCHER-ERP-1')->assertJsonPath('data.manual_reconcile.erp_reference', 'MANUAL-ERP-1')
+            ->assertJsonPath('data.manual_reconcile.erp_notes', $evidence['erp_notes']);
+        $warehouse->postJson($reconcile, $evidence)->assertOk();
+        $this->assertSame(1, AuditLog::where('entity_type', StockDocument::class)->where('entity_id', $document)
+            ->where('action', 'stock_document.manual_reconcile')->count());
         $warehouse->postJson($reconcile, ['erp_reference' => 'OVERWRITE'])->assertConflict();
+        $warehouse->getJson(self::WAREHOUSE.'/erp/reconciliation?unsynced_only=true&q=MANUAL-ERP-1')->assertOk()
+            ->assertJsonPath('data.stock_documents.0.id', $document)->assertJsonPath('data.stock_documents.0.erp_status', 'pending');
+
+        [, $key] = ApiKey::issue([
+            'name' => 'ERP stock test', 'tenant_id' => $this->fixture['users']['receiving']->tenant_id,
+            'scopes' => [ApiScope::StockRead->value, ApiScope::StockWrite->value],
+        ]);
+        $export = '/api/v1/erp/stock-documents';
+        $headers = ['X-Api-Key' => $key];
+        $warehouse->getJson($export.'?unsynced_only=1', $headers)->assertOk()
+            ->assertJsonFragment(['id' => $document, 'erp_reference' => 'VOUCHER-ERP-1', 'erp_synced_at' => null]);
+        $warehouse->postJson("$export/$document/ack", ['erp_reference' => 'ERP-ACK-1'])->assertUnauthorized();
+        $warehouse->postJson("$export/$document/ack", ['erp_reference' => 'ERP-ACK-1'], $headers)->assertOk()
+            ->assertJsonPath('data.erp_reference', 'ERP-ACK-1');
+        $warehouse->getJson($export.'?unsynced_only=1', $headers)->assertOk()->assertJsonMissing(['id' => $document]);
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/erp-voucher", ['erp_voucher_no' => 'VOUCHER-ERP-2'])
-            ->assertOk()->assertJsonPath('data.stock_documents.0.erp_reference', 'INDEPENDENT-ERP-1');
-        $warehouse->getJson(self::WAREHOUSE.'/erp/reconciliation')->assertOk()->assertJsonPath('data.stock_documents.0.erp_reference', 'INDEPENDENT-ERP-1');
-        $warehouse->getJson(self::WAREHOUSE.'/erp/reconciliation?unsynced_only=true')->assertOk()->assertJsonMissing(['id' => $document, 'erp_reference' => 'INDEPENDENT-ERP-1']);
+            ->assertOk()->assertJsonPath('data.stock_documents.0.erp_reference', 'ERP-ACK-1');
+        $warehouse->getJson(self::WAREHOUSE.'/erp/reconciliation?q=MANUAL-ERP-1')->assertOk()
+            ->assertJsonPath('data.stock_documents.0.erp_reference', 'ERP-ACK-1')->assertJsonPath('data.stock_documents.0.erp_status', 'acknowledged')
+            ->assertJsonPath('data.stock_documents.0.manual_reconcile.erp_reference', 'MANUAL-ERP-1');
         $foreign = $this->userInOtherTenant(InspectionPermissions::RECEIVE);
         $this->app['session']->flush();
         $this->app['auth']->forgetGuards();
@@ -225,7 +315,11 @@ class MesWarehouseBffTest extends TestCase
             'warehouse_id' => $this->fixture['line']->warehouse_id, 'code' => 'BFF-BIN', 'name' => 'BFF bin', 'is_quarantine' => true,
         ])->assertCreated()->assertJsonPath('data.is_quarantine', true)->json('data.id');
         $this->putJson(self::WAREHOUSE."/bins/$id", ['is_quarantine' => false])->assertOk()->assertJsonPath('data.is_quarantine', false);
-        $this->getJson(self::WAREHOUSE.'/bins?q=BFF-BIN')->assertOk()->assertJsonPath('data.0.is_quarantine', false);
+        $otherWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $admin->tenant_id]);
+        $this->putJson(self::WAREHOUSE."/bins/$id", ['warehouse_id' => $otherWarehouse->id, 'is_quarantine' => true])
+            ->assertUnprocessable()->assertJsonValidationErrors(['warehouse_id']);
+        $this->getJson(self::WAREHOUSE.'/bins?q=BFF-BIN')->assertOk()->assertJsonPath('data.0.is_quarantine', false)
+            ->assertJsonPath('data.0.warehouse_id', $this->fixture['line']->warehouse_id);
     }
 
     private function planInput(int $quantity = 4): array

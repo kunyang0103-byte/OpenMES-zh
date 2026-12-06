@@ -25,7 +25,7 @@ class InventoryRequest extends WarehouseRequest
     public function rules(): array
     {
         $warehouseStock = ['warehouse_id' => 'nullable|'.self::ID, 'bin_id' => 'nullable|'.self::ID];
-        $bin = ['warehouse_id' => 'required|'.self::ID, 'code' => 'required|string|max:128', 'name' => 'required|string|max:160',
+        $bin = ['code' => 'required|string|max:128', 'name' => 'required|string|max:160',
             'is_active' => 'sometimes|boolean', 'is_quarantine' => 'sometimes|boolean'];
 
         return match ($this->route()->getActionMethod()) {
@@ -34,11 +34,14 @@ class InventoryRequest extends WarehouseRequest
             'finishedGoods' => [...self::LIST, ...$warehouseStock, 'product_id' => 'nullable|'.self::ID, 'serial' => 'nullable|string|max:100'],
             'bins' => [...self::LIST, 'warehouse_id' => 'nullable|'.self::ID, 'is_active' => 'sometimes|boolean',
                 'is_quarantine' => 'sometimes|boolean'],
-            'storeBin' => $bin,
-            'updateBin' => array_map(fn ($rule) => str_starts_with($rule, 'required') ? 'sometimes|'.$rule : $rule, $bin),
+            'storeBin' => ['warehouse_id' => 'required|'.self::ID, ...$bin],
+            'updateBin' => ['warehouse_id' => 'missing', ...array_map(
+                fn ($rule) => str_starts_with($rule, 'required') ? 'sometimes|'.$rule : $rule,
+                $bin,
+            )],
             'reconciliation' => [...self::LIST, 'unsynced_only' => 'sometimes|boolean', 'warehouse_id' => 'nullable|'.self::ID,
                 'work_order_id' => 'nullable|'.self::ID, 'type' => 'nullable|in:'.implode(',', StockDocument::TYPES)],
-            'reconcile' => ['erp_reference' => 'required|string|max:128'],
+            'reconcile' => ['erp_reference' => 'required|string|max:128', 'erp_notes' => 'nullable|string|max:1500'],
         };
     }
 }

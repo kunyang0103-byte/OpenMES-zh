@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Warehouse;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\InventoryRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
+use App\Models\AuditLog;
 use App\Models\MaterialLot;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
@@ -13,7 +14,6 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Quality\MaterialLotStopService;
-use App\Services\Warehouse\StockDocumentService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -24,6 +24,8 @@ use Illuminate\Validation\ValidationException;
 
 class InventoryErpController extends Controller
 {
+    private const MANUAL_RECONCILE = 'stock_document.manual_reconcile';
+
     public function materials(InventoryRequest $request): JsonResponse
     {
         $actor = $request->user();
@@ -148,9 +150,6 @@ class InventoryErpController extends Controller
                 if ((clone $bins)->where('code', $code)->when($id !== null, fn ($q) => $q->whereKeyNot($id))->exists()) {
                     throw ValidationException::withMessages(['code' => 'This bin code is already in use.']);
                 }
-                if ($id !== null && $warehouse->id !== $bin->warehouse_id && $this->binInUse($bin)) {
-                    throw ValidationException::withMessages(['warehouse_id' => 'A bin with stock history cannot move to another warehouse.']);
-                }
                 $bin->fill($input)->save();
 
                 return $bin;
@@ -160,16 +159,6 @@ class InventoryErpController extends Controller
         }
 
         return Json::success($this->presentBin($bin), $id === null ? 201 : 200);
-    }
-
-    private function binInUse(ReceivingLocation $bin): bool
-    {
-        return DB::table('purchase_receipts')->where('receiving_location_id', $bin->id)->exists()
-            || DB::table('execution_stock_units')->where('location_id', $bin->id)->exists()
-            || DB::table('execution_bad_part_cases')->where('quarantine_location_id', $bin->id)->exists()
-            || DB::table('execution_component_recoveries')->where('location_id', $bin->id)->exists()
-            || DB::table('execution_preassembly_batches')->where('location_id', $bin->id)->exists()
-            || MaterialLot::withTrashed()->where('tenant_id', $bin->tenant_id)->whereJsonContains('extra_data->receiving_location_id', $bin->id)->exists();
     }
 
     private function binQuery(User $actor): Builder
@@ -206,9 +195,13 @@ class InventoryErpController extends Controller
         }
         $page = $query->when($filters['unsynced_only'] ?? false, fn ($q) => $q->notSynced())
             ->when($filters['q'] ?? null, fn ($q, $term) => $q->where(fn ($c) => $c
-                ->whereLike('document_no', '%'.$term.'%')->orWhereLike('erp_reference', '%'.$term.'%')))
+                ->whereLike('document_no', '%'.$term.'%')->orWhereLike('erp_reference', '%'.$term.'%')
+                ->orWhereIn('id', $this->manualReconciliations()->whereLike('after_state->erp_reference', '%'.$term.'%')->select('entity_id'))))
             ->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
-        $vouchers = $this->documentVouchers($actor, $page->getCollection()->modelKeys());
+        $documentIds = $page->getCollection()->modelKeys();
+        $vouchers = $this->documentVouchers($actor, $documentIds);
+        $reconciliations = $this->manualReconciliations()->whereIn('entity_id', $documentIds)
+            ->latest('id')->get()->unique('entity_id')->keyBy('entity_id');
         $sync = DB::table('execution_erp_sync_states')->where('tenant_key', $actor->tenant_id ?? 0)->first();
 
         return Json::success([
@@ -224,32 +217,56 @@ class InventoryErpController extends Controller
                         'snapshot_at' => $warning['snapshotAt'] ?? ($date ? Carbon::parse($date, 'UTC')->toIso8601String() : null)];
                 }),
             ],
-            'stock_documents' => $page->getCollection()->map(fn ($doc) => $this->presentDocument($doc, $vouchers->get($doc->id))),
+            'stock_documents' => $page->getCollection()->map(fn ($doc) => $this->presentDocument(
+                $doc, $vouchers->get($doc->id), $reconciliations->get($doc->id),
+            )),
         ], meta: ['page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(), 'last_page' => $page->lastPage()]);
     }
 
-    public function reconcile(InventoryRequest $request, string $document, StockDocumentService $service): JsonResponse
+    public function reconcile(InventoryRequest $request, string $document): JsonResponse
     {
         $actor = $request->user();
-        $reference = $request->validated('erp_reference');
+        $input = $request->validated();
+        $reference = $input['erp_reference'];
 
-        return DB::transaction(function () use ($actor, $reference, $document, $service) {
+        return DB::transaction(function () use ($actor, $input, $reference, $document) {
             $doc = StockDocument::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($document);
             if (! $doc->isPosted()) {
                 return Json::error(409, 'STATE_CONFLICT', 'Only posted stock documents can be reconciled.');
             }
             $stamp = $doc->voucher_erp_stamp;
             $provisional = $doc->erp_synced_at === null && isset($stamp['voucher_id']) && $doc->erp_reference === ($stamp['reference'] ?? null);
-            if (filled($doc->erp_reference) && $doc->erp_reference !== $reference && ! $provisional) {
+            if (($doc->erp_synced_at || filled($doc->erp_reference)) && ! $provisional && $doc->erp_reference !== $reference) {
                 return Json::error(409, 'STATE_CONFLICT', 'The stock document already has an independent ERP reference.');
             }
-            if (! $doc->erp_synced_at || $doc->erp_reference !== $reference) {
-                $doc = $service->acknowledge($doc, $reference);
+            $manual = $this->manualReconciliations()->where('entity_id', $doc->id)->latest('id')->first();
+            $previous = $manual?->after_state;
+            if (! $doc->erp_synced_at) {
+                if ($previous && $previous['erp_reference'] !== $reference) {
+                    return Json::error(409, 'STATE_CONFLICT', 'A manual reconciliation reference is already recorded.');
+                }
+                $state = [
+                    'erp_reference' => $reference,
+                    'erp_notes' => array_key_exists('erp_notes', $input) ? $input['erp_notes'] : ($previous['erp_notes'] ?? null),
+                    'tenant_id' => $actor->tenant_id,
+                ];
+                if ($previous !== $state) {
+                    // A browser reference is reconciliation evidence. ERP export remains pending until an ERP acknowledgement.
+                    $manual = AuditLog::create([
+                        'entity_type' => StockDocument::class, 'entity_id' => $doc->id, 'action' => self::MANUAL_RECONCILE,
+                        'user_id' => $actor->id, 'before_state' => $previous, 'after_state' => $state,
+                    ]);
+                }
             }
             $vouchers = $this->documentVouchers($actor, [$doc->id]);
 
-            return Json::success($this->presentDocument($doc, $vouchers->get($doc->id)));
+            return Json::success($this->presentDocument($doc, $vouchers->get($doc->id), $manual));
         });
+    }
+
+    private function manualReconciliations(): Builder
+    {
+        return AuditLog::where('entity_type', StockDocument::class)->where('action', self::MANUAL_RECONCILE);
     }
 
     private function documentVouchers(User $actor, array $ids): Collection
@@ -266,13 +283,19 @@ class InventoryErpController extends Controller
         return $issues->merge($returns)->keyBy('stock_document_id');
     }
 
-    private function presentDocument(StockDocument $doc, ?object $voucher): array
+    private function presentDocument(StockDocument $doc, ?object $voucher, ?AuditLog $manual): array
     {
         $doc->loadMissing('workOrder:id,order_no');
 
         return [
             ...$doc->only('id', 'document_no', 'type', 'status', 'warehouse_id', 'work_order_id', 'posted_at', 'erp_reference', 'erp_synced_at'),
             'erp_status' => $doc->erp_synced_at ? 'acknowledged' : 'pending',
+            'manual_reconcile' => $manual ? [
+                'erp_reference' => $manual->after_state['erp_reference'],
+                'erp_notes' => $manual->after_state['erp_notes'],
+                'recorded_at' => $manual->created_at->toIso8601String(),
+                'recorded_by' => $manual->user_id,
+            ] : null,
             'work_order' => $doc->workOrder?->only('id', 'order_no'),
             'voucher' => $voucher ? ['id' => $voucher->id, 'voucher_no' => $voucher->voucher_no] : null,
         ];

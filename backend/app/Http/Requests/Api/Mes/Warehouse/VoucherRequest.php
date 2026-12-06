@@ -14,7 +14,7 @@ class VoucherRequest extends WarehouseRequest
     public function authorize(): bool
     {
         $permissions = match ($this->route()->getActionMethod()) {
-            'index', 'show', 'cancel' => [Permissions::RECEIVE, Execution::OPERATE],
+            'index', 'show' => [Permissions::RECEIVE, Execution::OPERATE],
             'store', 'receive', 'supplement', 'createExtra' => [Execution::OPERATE],
             'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],
             'approveExtra', 'revokeSubstitute' => [Execution::ENGINEER, Execution::QUALITY],

@@ -198,6 +198,9 @@ class WorkOrderPlanService
                 self::completedCards($order)->count() >= $target => WorkOrder::STATUS_DONE,
                 default => $order->status,
             });
+            if ($target === 0) {
+                app(MaterialVoucherService::class)->cancelUnissuedReleaseVouchers($order, $input['reason']);
+            }
         });
     }
 
