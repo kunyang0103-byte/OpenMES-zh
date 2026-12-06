@@ -330,6 +330,24 @@ class StationBadgeTest extends TestCase
         $this->scan('INVALID-20', 0, 'auto')->assertTooManyRequests()->assertHeader('Retry-After');
     }
 
+    public function test_ingress_limits_requests_before_reading_badges_or_locking_terminals(): void
+    {
+        $this->usingTerminal($this->bind($this->station));
+        for ($attempt = 0; $attempt < 180; $attempt++) {
+            $this->postJson('/station-terminal/badge')->assertUnprocessable();
+        }
+
+        DB::enableQueryLog();
+        try {
+            $this->scan('VALID-FORM', 0, 'auto')->assertTooManyRequests()->assertHeader('Retry-After');
+            $queries = collect(DB::getQueryLog())->pluck('query');
+        } finally {
+            DB::disableQueryLog();
+        }
+
+        $this->assertFalse($queries->contains(fn (string $sql) => str_contains($sql, 'station_badges') || str_contains($sql, 'station_terminals')));
+    }
+
     public function test_csrf_token_can_be_recovered_without_a_badge_session(): void
     {
         $this->withSession(['_token' => 'current-session-token'])

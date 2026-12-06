@@ -49,6 +49,14 @@ class ProductionDowntime extends Model
         return $this->belongsTo(Workstation::class);
     }
 
+    public function canAmendFromShiftMonitor(?User $user): bool
+    {
+        return $user?->tenant_id !== null
+            && $this->tenant_id === $user->tenant_id
+            && $user->hasAnyRole(['Admin', 'Supervisor'])
+            && $this->workstation()->onActiveLine($user->tenant_id)->where('line_id', $this->line_id)->exists();
+    }
+
     public function reason(): BelongsTo
     {
         return $this->belongsTo(DowntimeReason::class, 'downtime_reason_id');

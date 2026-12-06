@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Models\ProductionDowntime;
 use Illuminate\Foundation\Http\FormRequest;
 
 /**
@@ -13,7 +14,9 @@ class EscalateDowntimeRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        return $this->user()?->hasAnyRole(['Admin', 'Supervisor']) ?? false;
+        $downtime = $this->route('downtime');
+
+        return $downtime instanceof ProductionDowntime && $downtime->canAmendFromShiftMonitor($this->user());
     }
 
     public function rules(): array

@@ -13,8 +13,11 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Route;
 use Inertia\Inertia;
 use PragmaRX\Google2FA\Google2FA;
+use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 class TwoFactorChallengeController extends Controller
 {
@@ -120,6 +123,12 @@ class TwoFactorChallengeController extends Controller
                 ->with('error', __('You must change your password before continuing.'));
         }
 
+        if ($user->hasRole(ShippedUnitTrace::ROLE)) {
+            $intended = $request->session()->pull('url.intended');
+
+            return redirect()->to($this->afterSalesDestination($request, $intended) ?? route('after-sales.index'));
+        }
+
         if (app(OperatorHandoff::class)->pending($request) && $user->hasAnyRole(['Operator', 'Supervisor', 'Admin'])) {
             return redirect()->route('operator.handoff.resume');
         }
@@ -146,10 +155,6 @@ class TwoFactorChallengeController extends Controller
             return redirect()->intended(route('supervisor.dashboard'));
         }
 
-        if ($user->hasRole(ShippedUnitTrace::ROLE)) {
-            return redirect()->intended(route('after-sales.index'));
-        }
-
         if ($user->account_type === 'workstation' && $user->workstation_id) {
             $lineId = $user->workstation?->line_id;
             if ($lineId) {
@@ -158,5 +163,42 @@ class TwoFactorChallengeController extends Controller
         }
 
         return redirect()->intended(route('operator.select-line'));
+    }
+
+    private function afterSalesDestination(Request $request, mixed $intended): ?string
+    {
+        if (! is_string($intended) || preg_match('/[\x00-\x20\x7f\\\\]/', $intended)) {
+            return null;
+        }
+
+        $parts = parse_url($intended);
+        if ($parts === false || isset($parts['user']) || isset($parts['pass'])) {
+            return null;
+        }
+
+        $scheme = $request->getScheme();
+        if (isset($parts['scheme']) || isset($parts['host'])) {
+            if (strtolower($parts['scheme'] ?? '') !== $scheme
+                || strcasecmp($parts['host'] ?? '', $request->getHost()) !== 0
+                || ($parts['port'] ?? ($scheme === 'https' ? 443 : 80)) !== (int) $request->getPort()) {
+                return null;
+            }
+        }
+
+        $path = $parts['path'] ?? '';
+        $decoded = rawurldecode($path);
+        if (! str_starts_with($path, '/') || str_starts_with($decoded, '//')
+            || preg_match('~[\x00-\x20\x7f\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded)) {
+            return null;
+        }
+
+        $destination = $request->getSchemeAndHttpHost().$path.(isset($parts['query']) ? '?'.$parts['query'] : '');
+        try {
+            $route = Route::getRoutes()->match(Request::create($destination, 'GET'));
+        } catch (NotFoundHttpException|MethodNotAllowedHttpException) {
+            return null;
+        }
+
+        return $route->named('after-sales.*') ? $destination : null;
     }
 }

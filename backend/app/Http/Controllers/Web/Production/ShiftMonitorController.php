@@ -191,9 +191,9 @@ class ShiftMonitorController extends Controller
             }
         }
 
-        $shift = $request->integer('shift')
-            ? Shift::find($request->integer('shift'))
-            : null;
+        $shifts = Shift::forActiveTenantLines($request->user()->tenant_id);
+        $shift = $shifts->first(fn (Shift $candidate) => $candidate->id === $request->integer('shift')
+            && $candidate->runsOnLine($workstation->line_id));
 
         // A date is a business date — the day the shift *opened* — not an
         // instant. Combining it with the current clock time (as this used to)
@@ -213,7 +213,7 @@ class ShiftMonitorController extends Controller
             // keeps the date but drops the shift (shift ids belong to a line),
             // and answering with the day's *first* shift would quietly move a
             // supervisor watching the afternoon back to the morning.
-            $live = ShiftWindow::at($workstation->line_id, Carbon::now());
+            $live = ShiftWindow::at($workstation->line_id, Carbon::now(), $shifts);
 
             if ($live && $live->start->isSameDay($date)) {
                 return [$workstation, $live];
@@ -223,12 +223,12 @@ class ShiftMonitorController extends Controller
             // The answer is still *that day*: falling through to the shift
             // running now would show live data under the date the supervisor
             // asked for, and leave the ‹ › arrows apparently dead.
-            return [$workstation, ShiftWindow::startingOnDate($workstation->line_id, $date)
+            return [$workstation, ShiftWindow::startingOnDate($workstation->line_id, $date, $shifts)
                 ?? ShiftWindow::fallbackAround($date->copy()->setTime(12, 0))];
         }
 
         // No date and no shift: whatever this line is running now.
-        return [$workstation, ShiftWindow::current($workstation->line_id)];
+        return [$workstation, ShiftWindow::current($workstation->line_id, $shifts)];
     }
 
     /**

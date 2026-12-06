@@ -376,7 +376,7 @@ export default function StationTerminal() {
                                         setScanHasInput(Boolean(event.target.value));
                                     }}
                                     autoComplete="off" autoCapitalize="none" spellCheck={false}
-                                    maxLength={100} placeholder={awaitingBadge ? '工作证扫码区' : '实物扫码区'} />
+                                    maxLength={128} placeholder={awaitingBadge ? '工作证扫码区' : '实物扫码区'} />
                                 <button className="terminal-button" type="submit" disabled={actionLocked} aria-label="提交扫码"><ArrowRight size={22} aria-hidden="true" /></button>
                             </form>
                             {scanHasInput && <button className="terminal-text-button" type="button" onClick={() => { clearScanner(); focusScanner(); }}>清空扫码框</button>}
@@ -482,7 +482,7 @@ function StationNext({ job, station, action, busy }) {
     if (['issue_label', 'launch_process'].includes(job.mode)) {
         const issue = job.mode === 'issue_label';
         return <form className="terminal-action" onSubmit={(event) => action(job.mode, { code: formValues(event).get('label') || null })}>
-            <label className="terminal-field"><span>{issue ? '已分配的 SN（可选）' : '已有过程码（可选）'}</span><input name="label" maxLength={100} autoComplete="off" /></label>
+            <label className="terminal-field"><span>{issue ? '已分配的 SN（可选）' : '已有过程码（可选）'}</span><input name="label" maxLength={128} autoComplete="off" /></label>
             <button className="terminal-button" type="submit" disabled={busy}>{issue ? '登记成品 SN' : '登记过程码'}</button>
         </form>;
     }

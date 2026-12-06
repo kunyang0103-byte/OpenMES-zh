@@ -4,7 +4,6 @@ namespace Tests\Feature\Production;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
-use App\Models\Line;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\Shift;
@@ -43,9 +42,11 @@ class StationTerminalWorkTest extends TestCase
         $this->withoutVite();
         $this->travelTo(now()->setDate(2026, 12, 3)->setTime(10, 0));
         $this->seed(RolesAndPermissionsSeeder::class);
-        Line::factory()->create();
         $this->fixture = SerialExecutionFixture::install('synthetic-station-test');
         $this->station = Workstation::factory()->create(['line_id' => $this->fixture['line']->id, 'is_active' => true]);
+        if ($this->station->id === $this->station->line_id) {
+            $this->station = Workstation::factory()->create(['line_id' => $this->fixture['line']->id, 'is_active' => true]);
+        }
         $this->assertNotSame($this->station->id, $this->station->line_id);
         $this->admin = User::factory()->admin()->create();
     }
@@ -199,8 +200,11 @@ class StationTerminalWorkTest extends TestCase
             ->assertOk()->assertJsonPath('job.step', 2)->assertJsonPath('job.release', $choice->json('release'));
         $this->travel(2)->seconds();
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job.step', 1);
+        $this->postJson('/station-terminal/scan', $focus + ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()],
+            ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'duplicate');
         $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.step', 1);
+        $this->postJson('/station-terminal/scan', ['step' => 1] + $focus + ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()],
+            ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.step', 1);
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'duplicate');
         $this->travel(2)->seconds();
         $this->postJson('/station-terminal/scan', $selection + ['operation' => (string) Str::uuid()],
@@ -221,12 +225,16 @@ class StationTerminalWorkTest extends TestCase
         for ($scan = 0; $scan < 95; $scan++) {
             $this->badge($unit->serial_no, 1)->assertOk()->assertJsonPath('status', 'not_badge');
         }
+        for ($scan = 0; $scan < 21; $scan++) {
+            $this->badge($unit->serial_no, 0)->assertConflict()->assertJsonPath('revision', 1);
+        }
         for ($attempt = 0; $attempt < 20; $attempt++) {
             $this->badge('PA-U-'.str_pad((string) $attempt, 26, '0', STR_PAD_LEFT), 1)
                 ->assertOk()->assertJsonPath('status', 'not_badge');
         }
         $this->badge('INVALID-20', 1)->assertTooManyRequests();
         $this->badge('70000009', 1)->assertTooManyRequests();
+        $this->badge($unit->serial_no, 0)->assertConflict()->assertJsonPath('revision', 1);
         $this->badge($unit->serial_no, 1)->assertOk()->assertJsonPath('status', 'not_badge')
             ->assertJsonPath('worker.session_id', $session);
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
@@ -234,12 +242,20 @@ class StationTerminalWorkTest extends TestCase
 
     public function test_scan_validation_accepts_128_characters_and_rejects_129(): void
     {
-        $this->worker('70000010');
+        $worker = $this->worker('70000010');
+        $serial = str_pad('TERMINAL-LONG-', 128, '7');
+        $unit = $this->unit($serial, label: true);
+        $card = Execution::card($unit);
+        Execution::claim($unit, $serial);
+        app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
+            (string) Str::uuid(), $this->station->id, $worker);
         $this->pair();
         $session = $this->badge('70000010', 0)->assertOk()->json('worker.session_id');
 
-        $this->scan(str_repeat('x', 128), $session)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->scan(str_repeat('x', 129), $session)->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->badge($serial, 1)->assertOk()->assertJsonPath('status', 'not_badge');
+        $this->scan($serial, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.unit', $unit->id);
+        $this->assertDatabaseHas('execution_unit_labels', ['card_id' => $card->id, 'serial_no' => $serial, 'confirmed_by' => $worker->id]);
+        $this->scan($serial.'7', $session)->assertUnprocessable()->assertJsonValidationErrors('code');
     }
 
     public function test_recent_scans_from_an_earlier_cycle_do_not_debounce_the_current_cycle(): void
@@ -281,7 +297,7 @@ class StationTerminalWorkTest extends TestCase
         $unit = $this->unit('BORROWED-SN');
         $this->pair();
         $this->badge('70000005', 0)->assertOk()->assertJsonPath('status', 'not_badge');
-        Shift::create(['line_id' => $this->station->line_id, 'name' => 'Support shift', 'code' => 'TERM-SUPPORT',
+        Shift::create(['line_id' => $this->station->line_id, 'name' => 'Support shift', 'code' => 'TERM-SUP',
             'start_time' => '08:00', 'end_time' => '10:10', 'is_active' => true]);
         app(ShiftSupport::class)->grant($this->admin, $this->station->line_id, $worker->id, 'Synthetic temporary assignment');
         $session = $this->badge('70000005', 0)->assertOk()->json('worker.session_id');

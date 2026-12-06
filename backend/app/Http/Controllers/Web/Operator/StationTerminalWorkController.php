@@ -13,6 +13,7 @@ use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
 use App\Support\DownloadName;
+use App\Support\UnitSerialisation;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -58,7 +59,8 @@ class StationTerminalWorkController
         $reason = 'required|string|max:1500';
         $rules = match ($kind) {
             'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
-            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id, 'code' => 'sometimes|nullable|string|max:100'],
+            'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id,
+                'code' => ['sometimes', 'nullable', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]],
             'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,3|gt:0|max:999999999'],
             'store' => [...$context, 'code' => 'required|string|max:100'],
             'manual', 'legacy_manual' => [...$context, ...$checks, 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],

@@ -73,8 +73,11 @@ class StationTerminalExecution
         $physical = app(UnitSerialisation::class)->normalize($scan);
         Execution::require($physical === ($unit->serial_no ?? $unit->psn), '请扫描本台实物标签上的编号。');
         $card = Execution::card($unit);
+        if ($this->repeatsPresentedContext($station, $unit, $card, $data, $session)) {
+            return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit);
+        }
         $current = $this->work->forUnit($unit, $station, $actor, session: $session);
-        if ($current === null && $this->repeatsLastScan($station, $card, $data, $session)) {
+        if ($current === null && (int) ($data['unit'] ?? 0) !== $unit->id && $this->repeatsLastScan($station, $card, $data, $session)) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit);
         }
         Execution::require($current !== null, '该设备当前没有可在本工位办理的作业。');
@@ -347,6 +350,26 @@ class StationTerminalExecution
             ->latest('scanned_at')->first(['step_no', 'cycle', 'scanned_at']);
 
         return $previous && (int) $previous->cycle === Execution::stepCycle($card, $previous->step_no) && $this->recentScan($previous->scanned_at);
+    }
+
+    private function repeatsPresentedContext(Workstation $station, SerialUnit $unit, object $card, array $data, string $session): bool
+    {
+        if (! isset($data['unit'], $data['step'], $data['cycle'], $data['release']) || (int) $data['unit'] !== $unit->id) {
+            return false;
+        }
+
+        $prefix = isset($data['selected_step']) ? 'selected_' : '';
+        $release = (int) $data[$prefix.'release'];
+        if ($release !== (int) $card->release_id) {
+            return false;
+        }
+
+        $previousScan = DB::table('station_terminal_step_state')->where([
+            'workstation_id' => $station->id, 'card_id' => $card->id, 'presented_session' => $session,
+            'step_no' => (int) $data[$prefix.'step'], 'cycle' => (int) $data[$prefix.'cycle'],
+        ])->value('scanned_at');
+
+        return $this->recentScan($previousScan);
     }
 
     private function recentScan(?string $scannedAt): bool

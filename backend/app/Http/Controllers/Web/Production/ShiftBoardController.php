@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Web\Production;
 use App\Http\Controllers\Concerns\ServesBothSections;
 use App\Http\Controllers\Controller;
 use App\Models\Line;
+use App\Models\Shift;
 use App\Models\Workstation;
 use App\Services\Dashboard\PlantOverviewService;
 use App\Services\Production\ShiftMonitorService;
@@ -68,7 +69,7 @@ class ShiftBoardController extends Controller
     /** @return array<string, mixed> */
     private function snapshot(Request $request): array
     {
-        $window = ShiftWindow::current();
+        $window = ShiftWindow::current(shifts: Shift::forActiveTenantLines($request->user()->tenant_id));
         $lineIds = $this->requestedLineIds($request);
         $stations = $this->stations($request->user()->tenant_id, $lineIds);
 
@@ -110,7 +111,7 @@ class ShiftBoardController extends Controller
             intdiv(now()->getTimestamp(), 60),
         );
 
-        return Cache::remember($key, 60, fn () => $this->overview->downtime()['total_minutes']);
+        return Cache::remember($key, 60, fn () => $this->overview->downtime($window)['total_minutes']);
     }
 
     /**

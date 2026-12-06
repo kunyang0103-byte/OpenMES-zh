@@ -5,11 +5,14 @@ namespace App\Services\Execution;
 use App\Models\Batch;
 use App\Models\Issue;
 use App\Models\Line;
+use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderOutputEntry;
 use App\Support\ShiftWindow;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -21,25 +24,37 @@ class ProductionShiftReport
     public function dailyOutput(User $actor, ?int $lineId, Carbon $from, Carbon $through): Collection
     {
         $orders = $this->orders($actor, $lineId);
-        $serialOrders = (clone $orders)->whereNotNull('execution_release_id')->select('work_orders.id', 'work_orders.line_id');
+        $shifts = Shift::forActiveTenantLines($actor->tenant_id);
+        $schedules = [];
+        $businessDate = function (?int $lineId, string|Carbon $at, ?string $snapshot = null) use ($shifts, &$schedules): string {
+            $schedule = $schedules[$lineId ?? 0] ??= Shift::runningOn($lineId,
+                $lineId === null ? $shifts->filter(fn (Shift $shift) => $shift->lineIds() === null) : $shifts);
+
+            return $this->completionSnapshot($snapshot, $at, $schedule)['business_date'];
+        };
         $days = collect();
-        foreach (DB::table('execution_cards as c')->joinSub($serialOrders, 'o', 'o.id', '=', 'c.work_order_id')
-            ->whereBetween('c.completed_at', [$from, $through])
-            ->select('c.completed_at', 'o.line_id')
-            ->addSelect(['completion_shift' => DB::table('execution_passes as p')->select('p.completion_shift')
-                ->whereColumn('p.card_id', 'c.id')->whereColumn('p.finished_at', 'c.completed_at')->whereNull('p.invalidated_at')
-                ->orderByDesc('p.step_no')->orderByDesc('p.id')->limit(1)])
-            ->cursor() as $card) {
-            $day = $this->completionSnapshot($card->completion_shift, $card->line_id, $card->completed_at)['business_date'];
+        foreach ($this->serialCompletions($orders)->whereBetween('c.completed_at', [$from, $through])->cursor() as $card) {
+            $day = $businessDate($card->line_id, $card->completed_at, $card->completion_shift);
             $days[$day] = $days->get($day, 0) + 1;
         }
 
+        $ledger = WorkOrderOutputEntry::query()->where('tenant_id', $actor->tenant_id)->whereIn('work_order_id',
+            $this->orders($actor, null)->whereNull('execution_release_id')->select('work_orders.id'));
+        foreach ((clone $ledger)->when($lineId !== null, fn (Builder $query) => $query->where('line_id', $lineId))
+            ->whereBetween('recorded_at', [$from, $through])->select('recorded_at', 'line_id', 'delta')->cursor() as $entry) {
+            $day = $businessDate($entry->line_id, $entry->recorded_at);
+            $days[$day] = $days->get($day, 0) + (float) $entry->delta;
+        }
+
+        // Entries cover transfer flow before batch closure as well as batch-close output.
+        // A historical batch is the fallback only when the order has no ledger history.
         $batchOrders = $orders->whereNull('execution_release_id')->select('work_orders.id', 'work_orders.line_id');
         foreach (Batch::query()->joinSub($batchOrders, 'o', 'o.id', '=', 'batches.work_order_id')
+            ->whereNotExists($ledger->select('id')->whereColumn('work_order_id', 'batches.work_order_id')->toBase())
             ->where('batches.status', Batch::STATUS_DONE)->where('batches.produced_qty', '>', 0)
             ->whereBetween('batches.completed_at', [$from, $through])
             ->select('batches.completed_at', 'batches.produced_qty', 'o.line_id')->cursor() as $batch) {
-            $day = $this->completionSnapshot(null, $batch->line_id, $batch->completed_at)['business_date'];
+            $day = $businessDate($batch->line_id, $batch->completed_at);
             $days[$day] = $days->get($day, 0) + (float) $batch->produced_qty;
         }
 
@@ -50,6 +65,7 @@ class ProductionShiftReport
     {
         $day = $date->toDateString();
         $orders = $this->orders($actor, $line->id)->whereNotNull('execution_release_id')->select('work_orders.id');
+        $schedule = Shift::runningOn($line->id, Shift::forActiveTenantLines($actor->tenant_id));
         $cards = DB::table('execution_cards as c')->whereIn('c.work_order_id', clone $orders);
         $passes = DB::table('execution_passes as p')->whereIn('p.card_id', (clone $cards)->select('c.id'));
         $rows = DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
@@ -78,25 +94,17 @@ class ProductionShiftReport
         }
 
         $dateLimit = $date->copy()->addDays(2)->startOfDay();
-        $countedUnits = [];
-        $finished = (clone $passes)->join('execution_cards as card', 'card.id', '=', 'p.card_id')
-            ->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)->orderByDesc('p.step_no')
-            ->get(['p.finished_at', 'p.invalidated_at', 'p.completion_shift', 'card.id as card_id', 'card.completed_at']);
+        $finished = (clone $passes)->where('p.finished_at', '>=', $date)->where('p.finished_at', '<', $dateLimit)
+            ->get(['p.finished_at', 'p.completion_shift']);
         foreach ($finished as $pass) {
-            $snapshot = $this->completionSnapshot($pass->completion_shift, $line->id, $pass->finished_at);
-            $countsUnit = ! $pass->invalidated_at && $pass->finished_at === $pass->completed_at && ! isset($countedUnits[$pass->card_id]);
-            if ($countsUnit) {
-                $countedUnits[$pass->card_id] = true;
-            }
+            $snapshot = $this->completionSnapshot($pass->completion_shift, $pass->finished_at, $schedule);
             if ($snapshot['business_date'] === $day) {
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_steps']++;
-                $shifts[$key]['completed_units'] += (int) $countsUnit;
             }
         }
-        $otherCompletions = (clone $cards)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->pluck('c.completed_at', 'c.id');
-        foreach ($otherCompletions->except(array_keys($countedUnits)) as $at) {
-            $snapshot = $this->completionSnapshot(null, $line->id, $at);
+        foreach ($this->serialCompletions($orders)->where('c.completed_at', '>=', $date)->where('c.completed_at', '<', $dateLimit)->cursor() as $card) {
+            $snapshot = $this->completionSnapshot($card->completion_shift, $card->completed_at, $schedule);
             if ($snapshot['business_date'] === $day) {
                 $key = $this->includeWindow($shifts, $snapshot);
                 $shifts[$key]['completed_units']++;
@@ -125,7 +133,18 @@ class ProductionShiftReport
             ->when($lineId !== null, fn (Builder $query) => $query->where('work_orders.line_id', $lineId));
     }
 
-    private function completionSnapshot(?string $snapshot, ?int $lineId, string|Carbon $completedAt): array
+    private function serialCompletions(Builder $orders): QueryBuilder
+    {
+        $serialOrders = (clone $orders)->whereNotNull('execution_release_id')->select('work_orders.id', 'work_orders.line_id');
+
+        return WorkOrderPlanService::completedCards()->joinSub($serialOrders, 'o', 'o.id', '=', 'c.work_order_id')
+            ->select('c.completed_at', 'o.line_id')
+            ->addSelect(['completion_shift' => DB::table('execution_passes as p')->select('p.completion_shift')
+                ->whereColumn('p.card_id', 'c.id')->whereColumn('p.finished_at', 'c.completed_at')->whereNull('p.invalidated_at')
+                ->orderByDesc('p.step_no')->orderByDesc('p.id')->limit(1)]);
+    }
+
+    private function completionSnapshot(?string $snapshot, string|Carbon $completedAt, Collection $schedule): array
     {
         if ($snapshot !== null) {
             return json_decode($snapshot, true, 512, JSON_THROW_ON_ERROR);
@@ -133,7 +152,7 @@ class ProductionShiftReport
 
         $at = Carbon::parse($completedAt);
 
-        return $this->time->shiftSnapshot(ShiftWindow::at($lineId, $at) ?? ShiftWindow::fallbackAround($at));
+        return $this->time->shiftSnapshot(ShiftWindow::atFromSchedule($schedule, $at) ?? ShiftWindow::fallbackAround($at));
     }
 
     private function includeWindow(array &$shifts, array $snapshot): string

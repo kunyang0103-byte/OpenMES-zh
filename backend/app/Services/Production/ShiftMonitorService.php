@@ -1672,6 +1672,7 @@ class ShiftMonitorService
         $startedAt = $downtime->started_at;
 
         return Batch::where('workstation_id', $downtime->workstation_id)
+            ->whereHas('workOrder', fn ($query) => $query->where('tenant_id', $downtime->tenant_id))
             ->whereIn('status', [Batch::STATUS_IN_PROGRESS, Batch::STATUS_DONE])
             ->where('started_at', '<=', $startedAt)
             ->where(fn ($q) => $q->whereNull('completed_at')->orWhere('completed_at', '>=', $startedAt))

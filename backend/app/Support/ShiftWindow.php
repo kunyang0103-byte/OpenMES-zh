@@ -4,6 +4,7 @@ namespace App\Support;
 
 use App\Models\Shift;
 use Carbon\Carbon;
+use Illuminate\Support\Collection;
 
 /**
  * Resolves the time window of a shift occurrence from the configured Shift
@@ -31,14 +32,14 @@ class ShiftWindow
         $this->businessDate = $start->toDateString();
     }
 
-    public static function current(?int $lineId = null): self
+    public static function current(?int $lineId = null, ?Collection $shifts = null): self
     {
         // One resolver, one rule. This used to reach for Shift::current(), which
         // asks `days_of_week` about today rather than about the day the shift
         // started — so at 01:30 on a Saturday it disagreed with at() about
         // whether the Friday night shift was running, and which answer you got
         // depended on which entry point you called.
-        return self::at($lineId, Carbon::now()) ?? self::fallbackAround(Carbon::now());
+        return self::at($lineId, Carbon::now(), $shifts) ?? self::fallbackAround(Carbon::now());
     }
 
     /**
@@ -75,10 +76,10 @@ class ShiftWindow
      * instant to `at()` cannot work — the instant would have to be inside the
      * shift, which is the answer being asked for.
      */
-    public static function startingOnDate(?int $lineId, Carbon $date): ?self
+    public static function startingOnDate(?int $lineId, Carbon $date, ?Collection $shifts = null): ?self
     {
         // Earliest start first; at the same start the narrower shift (runningOn's order) wins.
-        return Shift::runningOn($lineId)
+        return Shift::runningOn($lineId, $shifts)
             ->map(fn (Shift $shift) => self::startingOn($shift, $date))
             ->filter(fn (self $window) => $window->isScheduled() && $window->start->isSameDay($date))
             ->sortBy(fn (self $window) => $window->start->getTimestamp())
@@ -133,9 +134,15 @@ class ShiftWindow
      * the answer correct: a shift only runs on its `days_of_week`, and a shift
      * with no `line_id` is plant-wide and runs on every line.
      */
-    public static function at(?int $lineId, Carbon $at): ?self
+    public static function at(?int $lineId, Carbon $at, ?Collection $shifts = null): ?self
     {
-        return Shift::runningOn($lineId)
+        return self::atFromSchedule(Shift::runningOn($lineId, $shifts), $at);
+    }
+
+    /** @param Collection<int, Shift> $schedule Shifts in order of precedence */
+    public static function atFromSchedule(Collection $schedule, Carbon $at): ?self
+    {
+        return $schedule
             ->map(fn (Shift $shift) => self::occurrence($shift, $at))
             ->first(fn (self $window) => $window->contains($at) && $window->isScheduled());
     }

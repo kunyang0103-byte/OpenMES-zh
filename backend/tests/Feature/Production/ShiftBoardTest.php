@@ -3,6 +3,7 @@
 namespace Tests\Feature\Production;
 
 use App\Enums\DowntimeKind;
+use App\Extension\FilterRegistry;
 use App\Models\DowntimeReason;
 use App\Models\Line;
 use App\Models\MachineEvent;
@@ -355,6 +356,34 @@ class ShiftBoardTest extends TestCase
             ->assertJsonPath('data.stationIds', [$this->running->id, $this->stopped->id]);
         $this->getJson(route('supervisor.shift-board.check', ['lines' => "$foreignLine->id,{$this->lineB->id}"]))
             ->assertOk()->assertJsonPath('data.stationIds', []);
+    }
+
+    public function test_plant_window_uses_active_tenant_coverage_and_keeps_shared_shifts(): void
+    {
+        Shift::query()->update(['is_active' => false]);
+        $tenant = Tenant::factory()->create();
+        $this->lineA->update(['tenant_id' => $tenant->id]);
+        $foreign = Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $inactive = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
+        foreach (['FOREIGN' => $foreign->id, 'INACTIVE' => $inactive->id, 'F-GROUP' => null, 'L-GROUP' => null] as $code => $lineId) {
+            Shift::create(['name' => $code, 'code' => $code, 'line_id' => $lineId,
+                'start_time' => '08:00', 'end_time' => '12:00', 'is_active' => true]);
+        }
+        app(FilterRegistry::class)->addFilter('shifts.coverage', fn (array $coverage, array $context) => match ($context['shift']->code) {
+            'F-GROUP' => ['key' => 'group:foreign', 'line_ids' => [$foreign->id]],
+            'L-GROUP' => ['key' => 'group:local', 'line_ids' => [$this->lineA->id]],
+            default => $coverage,
+        });
+        $supervisor = $this->supervisor();
+        $supervisor->update(['tenant_id' => $tenant->id]);
+        $path = route('supervisor.shift-board.check');
+
+        $this->actingAs($supervisor)->getJson($path)->assertOk()->assertJsonPath('data.shift.window', '08:00–12:00')
+            ->assertJsonPath('data.shift.label', fn (string $label) => str_contains($label, 'L-GROUP'));
+
+        Shift::create(['name' => 'Shared', 'code' => 'SHARED', 'is_active' => true, 'start_time' => '09:00', 'end_time' => '15:00']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.shift.window', '09:00–15:00')
+            ->assertJsonPath('data.shift.label', fn (string $label) => str_contains($label, 'Shared'));
     }
 
     public function test_a_guest_is_turned_away(): void

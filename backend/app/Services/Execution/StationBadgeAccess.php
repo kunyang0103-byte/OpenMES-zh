@@ -184,17 +184,14 @@ class StationBadgeAccess
                 }
                 $limited = $rateKey !== null && RateLimiter::tooManyAttempts($rateKey, self::BADGE_ATTEMPTS_PER_MINUTE);
                 // At the limit, give work codes the same response even when they also match a badge.
-                if ($current && $intent === 'auto' && $terminal->revision === $revision && (! $actor || $limited)
-                    && $isWorkCode && $isWorkCode($code, $current)) {
-                    return [200, ['status' => 'not_badge', ...$this->state($terminal, $current)]];
-                }
-                if ($limited) {
+                $workScan = $current && $intent === 'auto' && (! $actor || $limited) && $isWorkCode && $isWorkCode($code, $current);
+                if ($limited && ! $workScan) {
                     $this->rejectScanLimit($rateKey);
                 }
-                if ($rateKey !== null && (! $current || ! $actor || ($intent === 'leave' && $current->id !== $actor->id))) {
+                if (! $workScan && $rateKey !== null && (! $current || ! $actor || ($intent === 'leave' && $current->id !== $actor->id))) {
                     RateLimiter::hit($rateKey);
                 }
-                if ($intent === 'auto' && $actor && $terminal->last_badge_id === $badge->id
+                if (! $workScan && $intent === 'auto' && $actor && $terminal->last_badge_id === $badge->id
                     && now()->getTimestampMs() - $terminal->last_badge_at < self::SCAN_DEBOUNCE_MS) {
                     return [200, ['status' => 'debounced', ...$this->state($terminal, $current)]];
                 }
@@ -202,7 +199,7 @@ class StationBadgeAccess
                     return [409, ['message' => '工位人员已变化，请重新刷卡。', ...$this->state($terminal, $current)]];
                 }
                 if ($intent === 'auto') {
-                    if (! $actor) {
+                    if ($workScan || ! $actor) {
                         return [200, ['status' => 'not_badge', ...$this->state($terminal, $current)]];
                     }
                     $intent = $current?->id === $actor->id ? 'leave' : 'enter';
