@@ -1,0 +1,343 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import { ToastProvider } from '../components/ui/ToastProvider.jsx';
+import OrdersListPage from '../pages/orders/OrdersListPage.jsx';
+import OrderTravelerPage from '../pages/orders/OrderTravelerPage.jsx';
+import PreassemblyPage from '../pages/preassembly/PreassemblyPage.jsx';
+
+const base = '/api/mes/v1';
+const order = {
+    id: 18, order_no: 'WO-018', status: 'IN_PROGRESS', productType: { name: '装配控制器' },
+    line: { id: 4, name: '三号线' }, execution_release_id: 92, planned_qty: 3, produced_qty: 1,
+};
+const units = [
+    { id: 101, sn: 'SN-A', psn: 'PSN-A', status: 'in_production' },
+    { id: 102, sn: 'SN-B', psn: 'PSN-B', status: 'blocked' },
+    { id: 103, sn: 'SN-C', psn: 'PSN-C', status: 'in_production' },
+];
+const nodes = [
+    { number: 10, name: '首站' },
+    { number: 20, name: '尺寸检验' },
+    { number: 30, name: '电气测试' },
+    { number: 40, name: '合流封装' },
+];
+const edges = [{ from: 10, to: 20 }, { from: 10, to: 30 }, { from: 20, to: 40 }, { from: 30, to: 40 }];
+const sheet = {
+    id: 'dimension',
+    kind: 'inspection_sheet',
+    parameters: {
+        title: '尺寸过程检验',
+        items: [{ id: 'width', label: '实际宽度', type: 'numeric', precision: 6, unit: 'mm',
+            min: '123456789012.000001', max: '123456789012.000002', photo_policy: 'none', required: true }],
+    },
+};
+
+let container;
+let root;
+const dialogMethods = Object.getOwnPropertyDescriptors(HTMLDialogElement.prototype);
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+    HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    for (const method of ['showModal', 'close']) {
+        if (dialogMethods[method]) Object.defineProperty(HTMLDialogElement.prototype, method, dialogMethods[method]);
+        else delete HTMLDialogElement.prototype[method];
+    }
+    vi.unstubAllGlobals();
+});
+
+const json = (data, meta) => Response.json({ ok: true, data, meta });
+
+function traveler(url, inspection) {
+    const unit = units.find((row) => String(row.id) === url.searchParams.get('unit_id'));
+    const plan = unit?.id === 103 ? [nodes[0], nodes[1], nodes[3]] : nodes;
+    const step = url.searchParams.get('step');
+    const selected = step ? plan.find((row) => String(row.number) === step) : plan[1];
+    if (!selected) return Response.json({ ok: false, message: 'Resource not found.' }, { status: 404 });
+    return json({
+        order, units, unit: unit ?? null, current: unit ? selected : null,
+        route: { steps: plan, revision: 'B', route_version: unit?.id === 103 ? 5 : 4 },
+        graph: { nodes: plan, edges }, inspections: inspection ? [inspection] : [],
+        steps: plan.map((row) => ({
+            number: row.number, release: 92, station_id: 8, station_choices: [8], cycle: row.number === 20 ? 2 : 1,
+            state: row.number === 20 ? 'active' : row.number === 30 ? 'ready' : row.number === 10 ? 'completed' : 'waiting',
+        })),
+    });
+}
+
+async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc']) {
+    window.history.replaceState(null, '', path);
+    vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
+        const url = new URL(request, 'http://localhost');
+        if (url.pathname === `${base}/me`) return json({ user: { id: 7 }, tenant_id: 1, roles: ['operator'], permissions });
+        return handle(url, options);
+    }));
+    await act(async () => {
+        root.render(<MotionConfig reducedMotion="never"><BrowserRouter basename="/mes"><AuthProvider><ToastProvider>
+            <Routes>
+                <Route path="/orders" element={<OrdersListPage />} />
+                <Route path="/orders/:orderId" element={<OrderTravelerPage />} />
+                <Route path="/preassembly" element={<PreassemblyPage />} />
+            </Routes>
+        </ToastProvider></AuthProvider></BrowserRouter></MotionConfig>);
+    });
+}
+
+function button(name, scope = container) {
+    return [...scope.querySelectorAll('button')].find((row) => row.textContent.trim() === name);
+}
+
+async function find(get) {
+    for (let attempt = 0; attempt < 45; attempt++) {
+        const element = get();
+        if (element) return element;
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw new Error(`Expected UI element was not rendered. ${container.textContent}`);
+}
+
+async function click(name, scope) {
+    const target = await find(() => button(name, scope));
+    await act(async () => target.click());
+}
+
+async function select(element, value) {
+    await act(async () => {
+        element.value = value;
+        element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+}
+
+async function type(element, value) {
+    await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(element, value);
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+}
+
+const dialog = () => [...container.querySelectorAll('dialog[open]')].at(-1);
+
+async function submit(fields = {}) {
+    const form = (await find(dialog)).querySelector('form');
+    for (const [name, value] of Object.entries(fields)) {
+        const input = form.elements.namedItem(name);
+        if (input.tagName === 'SELECT') await select(input, value);
+        else await type(input, value);
+    }
+    await act(async () => form.requestSubmit());
+}
+
+describe('电子流转卡', () => {
+    it('preserves tab=testing, step and unrelated query parameters on unit switches and browser Back', async () => {
+        await mount('/mes/orders/18?unit=101&step=30&tab=testing&origin=scan', traveler);
+        const tab = await find(() => button('测试与报告'));
+        expect(tab.getAttribute('aria-selected')).toBe('true');
+        const previousLength = window.history.length;
+
+        await select(container.querySelector('select'), '102');
+        expect(Object.fromEntries(new URLSearchParams(globalThis.location.search))).toEqual({
+            unit: '102', step: '30', tab: 'testing', origin: 'scan',
+        });
+        expect(window.history.length).toBe(previousLength + 1);
+        expect(tab.getAttribute('aria-selected')).toBe('true');
+        expect(container.querySelector('[role=tabpanel]').textContent).toContain('工序 30 · 电气测试');
+
+        await act(async () => window.history.back());
+        await find(() => new URLSearchParams(globalThis.location.search).get('unit') === '101'
+            && container.querySelector('select')?.value === '101');
+        expect(globalThis.location.search).toContain('step=30&tab=testing');
+    });
+
+    it('switches to the new unit’s active step if a release has retired the prior step', async () => {
+        await mount('/mes/orders/18?unit=101&step=30&tab=testing', traveler);
+        await select(await find(() => container.querySelector('select')), '103');
+        const search = new URLSearchParams(globalThis.location.search);
+        expect([search.get('unit'), search.get('step'), search.get('tab')]).toEqual(['103', '20', 'testing']);
+        expect(button('测试与报告').getAttribute('aria-selected')).toBe('true');
+        expect(container.textContent).toContain('本台没有原工序，已定位到工序 20');
+    });
+
+    it('focuses a DAG node in place using history replacement, including a parallel branch and the merge', async () => {
+        await mount('/mes/orders/18?unit=101&step=20&tab=steps', traveler);
+        const dag = await find(() => container.querySelector('[aria-label="工序流转图"]'));
+        expect(dag.textContent).toContain('并行工序');
+        expect(dag.textContent).toContain('第 2 轮');
+        const merge = [...dag.querySelectorAll('button')].find((row) => row.textContent.includes('合流封装'));
+        expect(merge.textContent).toContain('前序 20 / 30');
+        const previousLength = window.history.length;
+        await act(async () => merge.click());
+        expect(new URLSearchParams(globalThis.location.search).get('step')).toBe('40');
+        expect(window.history.length).toBe(previousLength);
+        expect(merge.getAttribute('aria-pressed')).toBe('true');
+        expect(container.querySelector('[role=tabpanel]').textContent).toContain('工序 40 · 合流封装');
+    });
+
+    it('posts exact decimal strings, shows the live verdict, and compares a past cycle in read-only cells', async () => {
+        const inspection = {
+            step: 20, cycle: 2, sheets: [sheet], items: [], evidences: [], signatures: [],
+            previous_cycles: [{
+                cycle: 1, items: [{ id: 3, action_id: 'dimension', item_id: 'width', numeric_value: '123456789012.000003', verdict: 'ng' }],
+                evidences: [], signatures: [],
+            }],
+        };
+        let recorded;
+        await mount('/mes/orders/18?unit=101&step=20&tab=steps', (url, options) => {
+            if (url.pathname.endsWith('/inspection/record')) {
+                recorded = JSON.parse(options.body);
+                inspection.items = recorded.items.map((item) => ({ id: 4, action_id: 'dimension', item_id: item.item_id, numeric_value: item.value, verdict: 'ok' }));
+                return json(inspection);
+            }
+            return traveler(url, inspection);
+        });
+        const input = await find(() => container.querySelector('input[aria-label="实际宽度"]'));
+        expect(input.type).toBe('text');
+        await type(input, '123456789012.000003');
+        expect(input.closest('.rounded-lg').textContent).toContain('NG');
+        await type(input, '123456789012.000001');
+        expect(input.closest('.rounded-lg').textContent).toContain('OK');
+        await click('保存过程检验');
+        await submit();
+        expect(recorded).toEqual({
+            action_id: 'dimension', cycle: 2, release: 92, station_id: '8', step: 20,
+            items: [{ item_id: 'width', value: '123456789012.000001' }],
+        });
+        await select(container.querySelector('select[id^=history]'), '1');
+        const table = container.querySelector('table[aria-label="历史轮次对比"]');
+        expect(table.textContent).toContain('第 1 轮 · 只读');
+        expect(table.textContent).toContain('123456789012.000003');
+        expect(table.textContent).toContain('123456789012.000001');
+        expect(table.querySelector('input')).toBeNull();
+    });
+
+    it('requires a personal FQC challenge before sending the selected PIN and signed checks', async () => {
+        const submissions = [];
+        let passed = false;
+        await mount('/mes/orders/18?unit=101&step=20&tab=quality', async (url, options) => {
+            if (url.pathname === `${base}/trace/search`) return json({ history: [] });
+            if (options.method === 'POST') {
+                submissions.push([url.pathname, JSON.parse(options.body)]);
+                if (url.pathname.endsWith('/signature')) return json({
+                    challenge: 'frozen-challenge', expires_at: new Date(Date.now() + 120_000).toISOString(), methods: ['pin', 'password'],
+                });
+                passed = true;
+                return json({ receipt: { verified: true } });
+            }
+            const payload = await traveler(url).json();
+            payload.data.route.fqc = ['铭牌确认'];
+            payload.data.fqc = { passed, checks: passed ? ['铭牌确认'] : [] };
+            return Response.json(payload);
+        });
+        await click('FQC 终检放行');
+        await act(async () => dialog().querySelector('input[type=checkbox]').click());
+        await submit();
+        expect(dialog().textContent).toMatch(/本人签字核验剩余 (119|120) 秒/);
+        await submit({ quality_credential: '1234' });
+        expect(submissions).toEqual([
+            [`${base}/quality/fqc/signature`, { unit_id: 101, station_id: '8', checks: ['铭牌确认'] }],
+            [`${base}/quality/fqc`, { unit_id: 101, station_id: '8', checks: ['铭牌确认'],
+                quality_challenge: 'frozen-challenge', quality_method: 'pin', quality_credential: '1234' }],
+        ]);
+        await find(() => container.textContent.includes('已签字放行'));
+    });
+});
+
+describe('办公室工单与预装', () => {
+    it('lists linked travelers and finds an order by its exact serial number with status and line filters', async () => {
+        const listQueries = [];
+        await mount('/mes/orders', (url) => {
+            if (url.pathname === `${base}/planning/options`) return json({ lines: [order.line] });
+            if (url.pathname === `${base}/orders`) {
+                listQueries.push(Object.fromEntries(url.searchParams));
+                return json(url.searchParams.has('search') ? [] : [order], { last_page: 1 });
+            }
+            if (url.pathname === `${base}/trace/search`) return json({ unit: { ...units[0], order_id: order.id } });
+            return traveler(url);
+        });
+        const link = await find(() => container.querySelector('a[href="/mes/orders/18"]'));
+        expect(link.textContent).toBe('打开电子流转卡');
+        await find(() => container.textContent.includes('冻结 1 台') && container.textContent.includes('路线 V4'));
+        await click('卡片');
+        await select(container.querySelectorAll('select')[0], '4');
+        await select(container.querySelectorAll('select')[1], 'in_progress');
+        await type(container.querySelector('input[type=search]'), 'SN-A');
+        await click('搜索');
+        expect(listQueries.at(-1)).toMatchObject({ line_id: '4', status: 'IN_PROGRESS', search: 'SN-A' });
+        expect(await find(() => container.querySelector('a[href="/mes/orders/18"]'))).toBeTruthy();
+    });
+
+    it('creates, receives, inspects and allocates a preassembly batch using the API fields', async () => {
+        const batch = { id: 8, code: 'PA-B-DEMO', item: 'PA-KIT', revision: 'A', revision_id: 41, workstation_id: 8,
+            location: 5, work_order_id: 27, quantity: 1, received: 0, available: 0, status: 'open' };
+        const requests = [];
+        let created = false;
+        let parts = [];
+        let reservations = [];
+        const catalog = { options: [{ option: 'a'.repeat(64), item_code: 'PA-KIT', revision: 'A', station_name: '预装工位' }], locations: [{ id: 5, code: 'PA-BIN' }] };
+        await mount('/mes/preassembly', (url, { method, body }) => {
+            const path = url.pathname.slice(base.length);
+            if (method === 'POST') {
+                requests.push([path, JSON.parse(body)]);
+                if (path === '/preassembly/batches') created = true;
+                if (path.endsWith('/receive')) {
+                    parts = [{ id: 12, code: 'PA-U-DEMO', serial_no: 'BRANCH-SN', label_url: `${base}/preassembly/labels/PA-U-DEMO` }];
+                    Object.assign(batch, { status: 'inspection', received: 1 });
+                    return json({ batch, part: parts[0] });
+                }
+                if (path.endsWith('/inspect')) Object.assign(batch, { status: 'released', available: 1 });
+                if (path === '/preassembly/allocations') {
+                    reservations = [{ id: 16, release_id: 92, step_no: 30, feeder_key: 'preassembly', remaining_qty: 1 }];
+                    batch.available = 0;
+                }
+                return json(batch);
+            }
+            if (path === '/orders') return json([order]);
+            if (path === '/preassembly/catalog') return json({
+                ...catalog, demands: url.searchParams.has('target_order') ? [
+                    { target_order: 18, release: 92, step: 30, key: 'preassembly', product_revision_id: 41, station: 8, label: '通用件' },
+                ] : [],
+            });
+            if (path === '/preassembly/batches/8') return json({ ...batch, parts, reservations });
+            return json(created ? [batch] : [], { last_page: 1 });
+        });
+
+        await click('新建通用预装批次');
+        await find(() => dialog()?.querySelector('option[value="5"]'));
+        await submit({ option: catalog.options[0].option, location: '5' });
+        await click('完工接收入台账');
+        await submit({ serial: 'BRANCH-SN' });
+        await click('独立质量放行检验');
+        await submit({ passed: 'yes', note: '独立检验合格' });
+        await click('分配/预留给主工单');
+        await type(dialog().querySelector('input'), 'WO-018');
+        await click('查找主工单', dialog());
+        await select(dialog().querySelector('select'), '18');
+        await find(() => dialog()?.querySelector('select[name=demand] option[value="0"]'));
+        await submit({ demand: '0', reason: '备料' });
+        expect(requests).toEqual([
+            ['/preassembly/batches', { option: 'a'.repeat(64), location: '5', quantity: '1', request_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }],
+            ['/preassembly/batches/8/receive', { serial: 'BRANCH-SN' }],
+            ['/preassembly/batches/8/inspect', { passed: true, note: '独立检验合格' }],
+            ['/preassembly/allocations', { batch: 8, quantity: '1', reason: '备料', target_order: 18, release: 92, step: 30, feeder: 'preassembly', request_id: expect.any(String) }],
+        ]);
+        await click('预装单件 PA-U-*');
+        const label = await find(() => container.querySelector('a[href$="/labels/PA-U-DEMO"]'));
+        expect(label.target).toBe('_blank');
+        await click('工单预留分配');
+        await find(() => container.textContent.includes('剩余预留 1 件'));
+    });
+});

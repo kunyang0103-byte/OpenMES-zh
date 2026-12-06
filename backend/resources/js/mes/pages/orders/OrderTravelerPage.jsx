@@ -1,0 +1,1215 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { AnimatePresence, motion } from 'motion/react';
+import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
+import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import {
+    AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition,
+} from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { useToast } from '../../components/ui/ToastProvider.jsx';
+import TravelerDagStrip from './TravelerDagStrip.jsx';
+
+const orders = `${MES_API}/orders`;
+const quality = `${MES_API}/quality`;
+const tabs = [
+    { value: 'steps', label: '工艺与执行' },
+    { value: 'materials', label: '物料与绑定' },
+    { value: 'testing', label: '测试与报告' },
+    { value: 'quality', label: '质量与返工' },
+    { value: 'packing', label: '包装与入库' },
+];
+const aliases = { inspection: 'steps', tests: 'testing', rework: 'quality' };
+const unitStates = {
+    in_production: ['生产中', 'teal'], completed: ['已完工', 'ok'], shipped: ['已发运', 'ok'],
+    blocked: ['冻结', 'danger'], scrapped: ['已报废', 'warning'],
+};
+const same = (first, second) => String(first) === String(second);
+const serial = (unit) => unit?.sn ?? unit?.serial_no ?? unit?.psn;
+const post = async (path, body, method = 'POST', headers) => (await api(path, { method, body, headers })).data;
+const optional = (value) => value === '' ? undefined : value;
+const activeStep = (data) => data.steps?.find((step) => step.state === 'active')?.number
+    ?? data.current?.number ?? data.steps?.find((step) => step.state === 'ready')?.number ?? data.steps?.at(-1)?.number;
+
+function fromJson(value) {
+    if (typeof value !== 'string') return value ?? {};
+    try { return JSON.parse(value) ?? {}; } catch { return {}; }
+}
+
+async function readTraveler(orderId, unit, step, signal) {
+    const read = async (unitId, number) => {
+        const query = new URLSearchParams();
+        if (unitId) query.set('unit_id', unitId);
+        if (unitId && number) query.set('step', number);
+        const suffix = query.size ? `?${query}` : '';
+        return (await api(`${orders}/${orderId}/traveler${suffix}`, { signal })).data;
+    };
+    let data;
+    try {
+        data = await read(unit, step);
+    } catch (error) {
+        if (error.status !== 404 || !unit || !step) throw error;
+        data = await read(unit, null);
+    }
+    if (!data.unit && !unit && data.units?.length) return readTraveler(orderId, data.units[0].id, step, signal);
+    const exact = Boolean(step && data.steps?.some((row) => same(row.number, step)));
+    const number = exact ? step : activeStep(data);
+    if (data.unit && number != null && !same(data.current?.number, number)) {
+        data = await read(data.unit.id, number);
+    }
+    return { data, fallback: data.unit && step && !exact ? number : null };
+}
+
+function OrderTraveler({ orderId }) {
+    const [params, setParams] = useSearchParams();
+    const { toast } = useToast();
+    const requestedUnit = params.get('unit');
+    const requestedStep = params.get('step');
+    const parsedTab = aliases[params.get('tab')] ?? params.get('tab');
+    const tab = tabs.some((entry) => entry.value === parsedTab) ? parsedTab : 'steps';
+    const key = `${requestedUnit ?? ''}:${requestedStep ?? ''}`;
+    const currentParams = useRef(params);
+    const cachedSwitch = useRef(null);
+    const switchRequest = useRef(null);
+    const warned = useRef(null);
+    const [state, setState] = useState(null);
+    const [switching, setSwitching] = useState(false);
+    const [refresh, setRefresh] = useState(0);
+    const data = state?.data;
+    const loading = state?.key !== key;
+
+    useEffect(() => { currentParams.current = params; }, [params]);
+    useEffect(() => () => switchRequest.current?.abort(), []);
+    useEffect(() => {
+        const cache = cachedSwitch.current;
+        cachedSwitch.current = null;
+        if (cache?.key === key) {
+            setState(cache);
+            return undefined;
+        }
+        const controller = new AbortController();
+        setState((previous) => previous?.key === key ? { ...previous, error: null } : previous);
+        readTraveler(orderId, requestedUnit, requestedStep, controller.signal).then((result) => {
+            if (controller.signal.aborted) return;
+            setState({ key, ...result });
+            if (result.fallback != null && warned.current !== key) {
+                warned.current = key;
+                toast(`本台没有原工序，已定位到工序 ${result.fallback}。`);
+            }
+        }).catch((error) => {
+            if (!controller.signal.aborted) setState({ key, error, data: null });
+        });
+        return () => controller.abort();
+    }, [key, orderId, requestedUnit, requestedStep, refresh, toast]);
+
+    async function selectUnit(id) {
+        if (same(id, data?.unit?.id)) return;
+        switchRequest.current?.abort();
+        const controller = new AbortController();
+        switchRequest.current = controller;
+        const priorUnit = currentParams.current.get('unit');
+        const step = currentParams.current.get('step') ?? data?.current?.number;
+        setSwitching(true);
+        try {
+            const result = await readTraveler(orderId, id, step, controller.signal);
+            if (controller.signal.aborted || currentParams.current.get('unit') !== priorUnit) return;
+            const next = new URLSearchParams(currentParams.current);
+            next.set('unit', id);
+            if (result.fallback != null) {
+                next.set('step', result.fallback);
+                toast(`本台没有原工序，已定位到工序 ${result.fallback}。`);
+            } else if (step != null && !next.has('step')) {
+                next.set('step', step);
+            }
+            cachedSwitch.current = { key: `${id}:${next.get('step') ?? ''}`, ...result };
+            setParams(next);
+        } catch (error) {
+            if (!controller.signal.aborted) toast(error.message, { tone: 'danger' });
+        } finally {
+            if (!controller.signal.aborted) setSwitching(false);
+        }
+    }
+
+    function selectSecondary(name, value) {
+        if (name === 'step' && (switching || !data?.unit)) return;
+        const next = new URLSearchParams(currentParams.current);
+        next.set(name, value);
+        if (name === 'step' && !next.has('unit')) next.set('unit', data.unit.id);
+        currentParams.current = next;
+        setParams(next, { replace: true });
+    }
+
+    const reload = () => setRefresh((value) => value + 1);
+    return (
+        <PageTransition className="mes-stack mes-numeric">
+            <header className="mes-page-heading">
+                <div><Link to="/orders" className="mes-button mes-button--ghost"><ArrowLeft size={17} />生产工单</Link></div>
+                <h1>电子流转卡</h1>
+            </header>
+            {state?.error && !loading && (
+                <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={reload}>重试</Button>}>
+                    {state.error.status === 404 ? '找不到已下达的流转卡或所选单台。' : state.error.message}
+                </InlineAlert>
+            )}
+            {!data && loading && <p role="status" className="mes-loading">正在读取流转卡…</p>}
+            {data && (
+                <TravelerContent data={data} orderId={orderId} tab={tab} loading={loading || switching} selectUnit={selectUnit}
+                    onTab={(value) => selectSecondary('tab', value)} onStep={(value) => selectSecondary('step', value)} reload={reload} />
+            )}
+        </PageTransition>
+    );
+}
+
+export default function OrderTravelerPage() {
+    const { orderId } = useParams();
+    return <OrderTraveler key={orderId} orderId={orderId} />;
+}
+
+function ActionDialog({ action, onClose, onDone }) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [challenge, setChallenge] = useState(null);
+    const [time, setTime] = useState(0);
+    const operation = useRef(null);
+    const pending = useRef(false);
+
+    useEffect(() => {
+        if (!challenge) return undefined;
+        const tick = () => setTime(Math.max(0, Math.ceil((challenge.expires - Date.now()) / 1000)));
+        tick();
+        const timer = setInterval(tick, 1000);
+        return () => clearInterval(timer);
+    }, [challenge]);
+
+    async function submit(event) {
+        event.preventDefault();
+        if (pending.current || (challenge && Date.now() >= challenge.expires)) return;
+        const form = new FormData(event.currentTarget);
+        const fields = Object.fromEntries(form);
+        pending.current = true;
+        setBusy(true);
+        setError('');
+        try {
+            if (action.prepare && !challenge) {
+                const body = action.body(fields, form);
+                const result = await post(action.prepare, body);
+                if (!result?.challenge) throw new Error('签字核验未能发起，请重试。');
+                const expires = Math.min(Date.parse(result.expires_at) || Infinity, Date.now() + 120_000);
+                setTime(Math.max(0, Math.ceil((expires - Date.now()) / 1000)));
+                setChallenge({ ...result, expires, body });
+                return;
+            }
+            const body = challenge ? {
+                ...challenge.body, quality_challenge: challenge.challenge,
+                quality_method: fields.quality_method, quality_credential: fields.quality_credential,
+            } : action.body?.(fields, form) ?? {};
+            if (action.idempotent || action.legacy) {
+                const payload = JSON.stringify(body);
+                if (operation.current?.payload !== payload) operation.current = { payload, id: newOperationId() };
+                if (action.idempotent) body.request_key = operation.current.id;
+            }
+            if (action.verify) await action.verify(body);
+            const headers = action.legacy ? { 'Idempotency-Key': operation.current.id } : undefined;
+            const result = await post(action.path, body, action.method, headers);
+            onDone(action, result);
+        } catch (failure) {
+            if (challenge && (failure.status === 409 || failure.status === 410)) setChallenge(null);
+            const fieldErrors = Object.values(failure.details?.errors ?? {}).flat().join(' ');
+            setError(fieldErrors || failure.message);
+        } finally {
+            pending.current = false;
+            setBusy(false);
+        }
+    }
+
+    return (
+        <AnimatedDrawer open title={action.title} onClose={() => { if (!pending.current) onClose(); }}>
+            <form className="mes-form mes-numeric" onSubmit={submit}>
+                {action.context && <p className="mes-muted">{action.context}</p>}
+                {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+                <fieldset disabled={busy} className="mes-form">
+                    {challenge ? (
+                        <>
+                            <p>{time > 0 ? `本人签字核验剩余 ${time} 秒` : '签字核验已过期。'}</p>
+                            <Select label="核验方式" name="quality_method" options={(challenge.methods ?? ['password']).map((method) => ({
+                                value: method, label: method === 'pin' ? '个人 PIN' : '个人密码',
+                            }))} />
+                            <Input key={challenge.challenge} autoFocus type="password" autoComplete="off" label="个人密码 / PIN" name="quality_credential" required maxLength={512} />
+                            <Button variant="secondary" onClick={() => { setError(''); setChallenge(null); }}>重新发起核验</Button>
+                        </>
+                    ) : action.fields}
+                    <Button type="submit" disabled={busy || Boolean(challenge && time === 0)}>
+                        {busy ? '正在提交…' : action.prepare && !challenge ? '发起本人签字核验' : action.submitLabel ?? action.title}
+                    </Button>
+                </fieldset>
+            </form>
+        </AnimatedDrawer>
+    );
+}
+
+function StationField({ choices = [], station, name = 'station_id', label = '工位' }) {
+    const options = choices.filter((choice) => Number(choice?.id ?? choice) > 0)
+        .map((choice) => typeof choice === 'object' ? choice : { id: choice });
+    if (options.length === 0) return <Input label={`${label} ID`} name={name} type="number" min="1" defaultValue={station} required />;
+    return (
+        <Select label={label} name={name} defaultValue={station ?? (options.length === 1 ? options[0].id : '')} required>
+            {options.length > 1 && <option value="" disabled>请选择工位</option>}
+            {options.map((choice) => <option key={choice.id} value={choice.id}>{choice.name ?? `工位 #${choice.id}`}</option>)}
+        </Select>
+    );
+}
+
+function FrozenRoute({ route = {} }) {
+    const version = route.route_version ?? route.version;
+    return <>{route.revision != null && <Badge>锁定版本 {route.revision}</Badge>}{version != null && <Badge tone="info">冻结路线 V{version}</Badge>}</>;
+}
+
+function UnitState({ unit, selected, data }) {
+    const [label, tone] = unitStates[unit.status] ?? ['已建台', 'neutral'];
+    return (
+        <>
+            <Badge tone={tone}><span className="size-1.5 rounded-full bg-current" />{label}</Badge>
+            {selected && unit.status !== 'blocked' && data.holds?.some((hold) => !hold.cleared_at) && <Badge tone="danger">冻结</Badge>}
+            {(unit.fqc_at || (selected && data.fqc?.passed)) && <Badge tone="ok">FQC 已放行</Badge>}
+        </>
+    );
+}
+
+function ReprintFields({ label, station }) {
+    const [mode, setMode] = useState(label?.can_reprint ? 'readable' : 'unreadable');
+    return (
+        <>
+            <Select label="旧标签状态" name="mode" value={mode} onChange={(event) => setMode(event.target.value)}>
+                {label?.can_reprint && <option value="readable">可读 · 回扫旧标签</option>}
+                {label?.can_verify && <option value="unreadable">损坏 · 主管核验</option>}
+            </Select>
+            <StationField key={mode} choices={label?.reprint_stations?.[mode]} station={station} />
+            {mode === 'readable' ? <Input label="回扫旧标签" name="scan" scanner required maxLength={100} />
+                : <Input label="核验凭据 / 证据编号" name="evidence" required maxLength={500} />}
+            <Input label="重打原因" name="reason" required maxLength={500} />
+        </>
+    );
+}
+
+function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload }) {
+    const { toast } = useToast();
+    const auth = useAuth();
+    const [action, setActionState] = useState(null);
+    const [preview, setPreview] = useState(null);
+    const { order, unit, unit_label: label, route = {}, current } = data;
+    const product = order.productType ?? order.product_type;
+    const progress = data.steps?.find((row) => same(row.number, current?.number));
+    const labelStep = route.steps?.find((step) => step.actions?.some((row) => row.kind === 'unit_label_confirm'));
+    const entry = labelStep ?? route.steps?.find((step) => !step.actions?.some((row) => row.kind === 'order_preparation'));
+    const entryProgress = data.steps?.find((row) => same(row.number, entry?.number));
+    const bind = progress?.actions?.find((row) => row.kind === 'bind_final_sn');
+    const identity = { unit_id: unit?.id, step: current?.number, cycle: progress?.cycle, release: progress?.release ?? order.execution_release_id };
+    const unitPath = `${orders}/units/${unit?.id}`;
+    const station = progress?.station_id ?? (progress?.station_choices?.length === 1 ? progress.station_choices[0] : undefined);
+    const stationField = <StationField choices={progress?.station_choices} station={station} />;
+    const operate = auth.can('execution.operate');
+    const scope = `${unit?.id}:${current?.number}:${progress?.cycle}`;
+    const setAction = (config) => setActionState(config ? { ...config, scope } : null);
+
+    function finishAction(config, result) {
+        setAction(null);
+        config.onSuccess?.(result);
+        if (config.refresh !== false) reload();
+        if (config.notify !== false) toast(config.success ?? '作业记录已保存。', { tone: 'ok' });
+    }
+
+    function labelAction(kind, title, fields, body, extra = {}) {
+        setAction({ title, path: `${unitPath}/${kind}`, context: serial(unit), fields, body, ...extra });
+    }
+
+    return (
+        <>
+            <Card>
+                <div className="grid gap-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="grid gap-1">
+                            <h2 className="text-xl font-bold">{order.order_no}</h2>
+                            <p>{product?.name ?? product?.code ?? '—'} · {order.line?.name ?? order.line?.code ?? '未分配产线'}</p>
+                        </div>
+                        <div className="mes-button-row">
+                            <FrozenRoute route={route} />
+                            {order.customer_order_no && (
+                                <Link className="mes-button mes-button--ghost" to={`/planning?${new URLSearchParams({ q: order.customer_order_no })}`}>
+                                    销售单 {order.customer_order_no}
+                                </Link>
+                            )}
+                        </div>
+                    </div>
+                    {data.units?.length > 0 && (
+                        <div className="grid gap-2 border-t border-slate-200 pt-3">
+                            <Select label="单台 SN / PSN" value={unit?.id ?? ''} onChange={(event) => selectUnit(event.target.value)} disabled={loading}>
+                                {data.units.map((row) => <option key={row.id} value={row.id}>{serial(row) ?? `单台 #${row.id}`}{row.psn && row.psn !== serial(row) ? ` · ${row.psn}` : ''}{row.status === 'blocked' ? ' · 冻结' : ''}</option>)}
+                            </Select>
+                            {data.units.length <= 8 && (
+                                <div className="mes-button-row" role="group" aria-label="单台快捷切换">
+                                    {data.units.map((row) => {
+                                        const selected = same(row.id, unit?.id);
+                                        return <Button key={row.id} variant={selected ? 'primary' : 'secondary'} aria-pressed={selected} disabled={loading} onClick={() => selectUnit(row.id)}>
+                                            {serial(row) ?? `#${row.id}`}<UnitState unit={row} selected={selected} data={data} />
+                                        </Button>;
+                                    })}
+                                </div>
+                            )}
+                            {unit && data.units.length > 8 && <div className="mes-button-row"><UnitState unit={unit} selected data={data} /></div>}
+                        </div>
+                    )}
+                    <div className="mes-button-row">
+                    {operate && <Button disabled={loading || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
+                            title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
+                            fields: <>
+                                <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
+                                <Input name={labelStep ? 'sn' : 'psn'} label={labelStep ? '最终 SN' : '过程码 PSN'} scanner maxLength={100} placeholder="留空按发号规则生成" />
+                            </>,
+                            body: (fields) => ({ station_id: fields.station_id, psn: optional(fields.psn), sn: optional(fields.sn) }),
+                            onSuccess: (result) => selectUnit(result.id),
+                        })}><ScanLine size={17} />首站发号/建台</Button>}
+                        {label?.can_print && <a className="mes-button mes-button--secondary" href={`/packaging/labels/serial-unit/${unit.id}/pdf?station_id=${label.station_id ?? station ?? ''}`} target="_blank" rel="noreferrer">打印首张 SN 标签</a>}
+                        {label?.can_confirm && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                            'label-confirm', '贴码回扫确认', <><StationField choices={label.reprint_stations?.readable} station={label.station_id ?? station} /><Input label="实物标签条码" name="scan" scanner required maxLength={100} /></>,
+                            (fields) => fields,
+                        )}>贴码回扫确认</Button>}
+                        {(label?.can_reprint || label?.can_verify) && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                            'label-reprint', '授权重打标签', <ReprintFields label={label} station={label.station_id ?? station} />,
+                            (fields) => fields, { idempotent: true, onSuccess: (result) => setPreview({ title: '已授权重打标签', links: [['下载 PDF 标签', result.pdf], ['下载 ZPL 标签', result.zpl]] }) },
+                        )}>授权重打标签</Button>}
+                        {operate && unit && !unit.sn && !unit.serial_no && bind && <Button variant="secondary" disabled={loading} onClick={() => labelAction(
+                            'bind-final-sn', '中途绑最终 SN', <>{stationField}<Input label="实物 PSN" name="psn" scanner required maxLength={100} />
+                                <Input label="最终 SN" name="code" scanner required maxLength={100} /><Input label="最终 SN 回扫" name="rescan" scanner required maxLength={100} /></>,
+                            (fields) => ({ ...identity, ...fields, action_id: bind.id }),
+                        )}>中途绑最终 SN</Button>}
+                    </div>
+                </div>
+            </Card>
+            <Card title="冻结工艺路线">
+                <TravelerDagStrip graph={data.graph} steps={data.steps} selected={current?.number} disabled={loading || !unit} onSelect={onStep} />
+            </Card>
+            <AnimatedTabs id="traveler" label="流转卡页签" tabs={tabs} value={tab} onChange={onTab} />
+            {loading && <p className="sr-only" role="status">正在读取选中的流转记录…</p>}
+            {!loading && !unit && <EmptyState title="本工单尚无单台" description="在首站发号建台后查看单台工序和作业记录。" />}
+            {unit && (
+                <AnimatePresence initial={false} mode="wait">
+                    <motion.div key={tab} className={`mes-stack ${loading ? 'opacity-60' : ''}`} role="tabpanel"
+                        id={`traveler-panel-${tab}`} aria-labelledby={`traveler-tab-${tab}`} aria-busy={loading} inert={loading}
+                        initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
+                        {current && <div className="flex flex-wrap items-center gap-2"><h2 className="font-bold">工序 {current.number} · {current.name}</h2><Badge>第 {progress?.cycle ?? 1} 轮</Badge></div>}
+                        {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
+                        {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
+                        {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, stationField, setAction }} />}
+                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction }} />}
+                        {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction }} />}
+                    </motion.div>
+                </AnimatePresence>
+            )}
+            {!loading && action?.scope === scope && <ActionDialog key={`${scope}:${action.title}`} action={action} onClose={() => setAction(null)} onDone={finishAction} />}
+            <AnimatedModal open={Boolean(preview)} title={preview?.title} onClose={() => {
+                if (preview?.token) reload();
+                setPreview(null);
+            }}>
+                {preview?.url && <img className="max-h-[65vh] w-full object-contain" src={preview.url} alt={preview.title} />}
+                {preview?.token && <div className="grid justify-items-center gap-3">
+                    <QrCodeSvg value={preview.token} />
+                    <p>用手机扫码上传本检验项照片。返回后关闭窗口刷新照片。</p>
+                    {preview.expires && <p className="mes-muted">有效至 {new Date(preview.expires).toLocaleString('zh-CN')}</p>}
+                </div>}
+                {preview?.links?.map(([name, url]) => url && <a className="mes-button mes-button--secondary mr-2" key={name} href={url} target="_blank" rel="noreferrer"><Printer size={16} />{name}</a>)}
+            </AnimatedModal>
+        </>
+    );
+}
+
+function CheckList({ checks, name = 'checks' }) {
+    return checks.map(({ key, label }) => (
+        <label key={key} className="flex min-h-9 items-center gap-2">
+            <input type="checkbox" name={name} value={key} required className="size-4 accent-teal-700" />{label}
+        </label>
+    ));
+}
+
+function operationFields(step, actions, prior) {
+    const meta = step.traveler ?? {};
+    if (actions.length) {
+        const manual = actions.filter((row) => ['instruction', 'check_item', 'record_field'].includes(row.kind) && !prior[row.id]);
+        return {
+            checks: manual.filter((row) => row.kind !== 'record_field').map((row) => ({ key: row.id, label: row.name })),
+            fields: manual.filter((row) => row.kind === 'record_field').map((row) => ({ key: row.id, label: row.name })),
+            manual,
+        };
+    }
+    return {
+        checks: [...(step.checks ?? []), ...(step.sop ? ['已阅读作业指导'] : [])].map((label) => ({ key: label, label })),
+        fields: meta.fields ?? [], manual: [],
+    };
+}
+
+function RecordFields({ fields, records = {} }) {
+    return fields.map((row) => (
+        <Input key={row.key} label={row.label} name={`record-${row.key}`} required maxLength={250} defaultValue={records[row.key]} />
+    ));
+}
+
+function enteredRecords(values, fields) {
+    return Object.fromEntries(fields.map((row) => [row.key, values[`record-${row.key}`]]));
+}
+
+function scanFields(rows, prefix) {
+    return rows.map((row) => <Input key={row.key} label={row.label ?? row.key} name={`${prefix}-${row.key}`} scanner maxLength={prefix === 'stock' ? 700 : 100} required
+        hint={prefix === 'stock' ? '多件可用空格分隔扫描码' : undefined} />);
+}
+
+function ExecutionPanel({ data, identity, progress, stationField, operate, setAction, setPreview }) {
+    const step = data.current;
+    if (!step) return <EmptyState title="请选择工序" />;
+    const meta = step.traveler ?? {};
+    const actions = progress?.actions ?? [];
+    const passes = (data.passes ?? []).filter((row) => same(row.step_no, step.number));
+    const pass = passes.findLast((row) => same(row.cycle, progress?.cycle) && !row.invalidated_at);
+    const record = fromJson(pass?.production_record);
+    const fields = operationFields(step, actions, record.action_records ?? {});
+    const sheet = data.inspections?.find((row) => same(row.step, step.number));
+    const working = operate && ['active', 'ready'].includes(progress?.state);
+    const stockFeeders = meta.stock_feeders ?? [];
+    const feeders = meta.feeders ?? [];
+    const savedStock = record.stock_feeders;
+    const actionTitle = (title, command, config) => setAction({
+        title, path: `${orders}/execution/${command}`, context: `${serial(data.unit)} · 工序 ${step.number}`, ...config,
+    });
+    const manualGroup = [];
+    if (fields.manual.length) {
+        const offset = actions.findIndex((row) => row.id === fields.manual[0].id);
+        for (const row of actions.slice(offset)) {
+            if (!fields.manual.includes(row)) break;
+            manualGroup.push(row);
+            if ((meta.signers ?? []).some((signer) => [`${row.id}_1`, `${row.id}_2`].includes(signer.key))) break;
+        }
+    }
+
+    function saveOperationGroup() {
+        const checks = fields.checks.filter((field) => manualGroup.some((row) => row.id === field.key));
+        const records = fields.fields.filter((field) => manualGroup.some((row) => row.id === field.key));
+        setAction({
+            title: '保存本组作业记录', path: '/operator/execution/station-actions', legacy: true,
+            context: `${serial(data.unit)} · 工序 ${step.number}`,
+            fields: <>{stationField}<CheckList checks={checks} /><RecordFields fields={records} /></>,
+            body: (values, form) => ({
+                serial: serial(data.unit), number: step.number, station_id: values.station_id,
+                checks: form.getAll('checks'), records: enteredRecords(values, records),
+            }),
+        });
+    }
+
+    return (
+        <>
+            <Card title="作业指导与过站">
+                <div className="grid gap-3">
+                    {step.instruction && <p className="whitespace-pre-wrap">{step.instruction}</p>}
+                    {data.reference_url && <a className="text-teal-800 underline" href={data.reference_url} target="_blank" rel="noreferrer">查看工序参考图</a>}
+                    {(fields.checks.length > 0 || fields.fields.length > 0) && (
+                        <div className="flex flex-wrap gap-2">
+                            {fields.checks.map((item) => <Badge key={item.key}>{item.label}</Badge>)}
+                            {fields.fields.map((item) => <Badge key={item.key}>记录 · {item.label}</Badge>)}
+                        </div>
+                    )}
+                    {Object.entries(record.action_records ?? {}).map(([key, value]) => (
+                        <p key={key}>{actions.find((row) => row.id === key)?.name ?? key} · {value.value === true ? '已确认' : value.value}</p>
+                    ))}
+                    {Object.entries(record.fields ?? {}).map(([key, value]) => (
+                        <p key={key}>{meta.fields?.find((row) => row.key === key)?.label ?? key} · {value}</p>
+                    ))}
+                    {passes.length > 0 && <ul className="grid gap-1 text-sm text-slate-600">
+                        {passes.map((row) => <li key={row.id}>第 {row.cycle} 轮 · 开工 {row.started_at ?? '—'} · 完工 {row.finished_at ?? '—'}{row.invalidated_at && ' · 历史轮次'}</li>)}
+                    </ul>}
+                    <div className="mes-button-row">
+                        {working && progress?.state === 'ready' && <Button onClick={() => actionTitle('开工', 'start', {
+                            fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={100} /></>,
+                            body: (values) => ({ ...identity, ...values, time_mode: 'scan' }),
+                        })}>开工</Button>}
+                        {working && manualGroup.length > 0 && <Button variant="secondary" onClick={saveOperationGroup}>保存本组作业记录</Button>}
+                        {working && !meta.pack_to_stock && <Button variant="secondary" onClick={() => actionTitle('完工确认', 'finish', {
+                            fields: <>
+                                {stationField}
+                                <CheckList checks={fields.checks} />
+                                <RecordFields fields={fields.fields} />
+                                {scanFields(feeders, 'feeder')}
+                                {!savedStock && scanFields(stockFeeders, 'stock')}
+                            </>,
+                            body: (values, form) => ({
+                                ...identity, station_id: values.station_id, checks: form.getAll('checks'),
+                                records: enteredRecords(values, fields.fields),
+                                feeders: Object.fromEntries(feeders.map((row) => [row.key, values[`feeder-${row.key}`]])),
+                                stock_feeders: savedStock ? undefined : Object.fromEntries(stockFeeders.map((row) => [row.key, values[`stock-${row.key}`].trim().split(/\s+/)])),
+                            }),
+                        })}>完工确认</Button>}
+                    </div>
+                    {working && (feeders.length > 0 || meta.signers?.length > 0) && (
+                        <div className="mes-button-row">
+                            {[...feeders.map((row) => [row, 'feeder']), ...(meta.signers ?? []).map((row) => [row, 'signer'])].map(([row, kind]) => (
+                                <Button key={`${kind}-${row.key}`} variant="ghost" onClick={() => actionTitle(kind === 'feeder' ? '登记前置供件' : '共同作业签认', 'route-task', {
+                                    fields: <>
+                                        <StationField choices={row.station ? [row.station] : progress?.station_choices} station={row.station || undefined} />
+                                        {kind === 'feeder' && <Input name="reference" label="供件识别码" scanner required maxLength={100} />}
+                                        <Input name="notes" label="备注" maxLength={500} />
+                                    </>,
+                                    body: (values) => ({ ...identity, ...values, kind, key: row.key }),
+                                })}>{kind === 'feeder' ? row.label : row.responsible ?? row.key}</Button>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </Card>
+            {sheet && <InspectionPanel state={sheet} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
+        </>
+    );
+}
+
+function scaledDecimal(value, precision = 6) {
+    const parts = /^(-?)([0-9]{1,12})(?:\.([0-9]{1,6}))?$/.exec(String(value));
+    if (!parts || (parts[3]?.length ?? 0) > precision) return null;
+    return BigInt(`${parts[1]}${parts[2]}${(parts[3] ?? '').padEnd(6, '0')}`);
+}
+
+function inspectVerdict(item, value) {
+    if (value == null || String(value).trim() === '') return 'pending';
+    if (item.type === 'numeric') {
+        const exact = scaledDecimal(value, item.precision ?? 6);
+        if (exact == null) return 'invalid';
+        const min = item.min == null ? null : scaledDecimal(item.min);
+        const max = item.max == null ? null : scaledDecimal(item.max);
+        return (min != null && exact < min) || (max != null && exact > max) ? 'ng' : 'ok';
+    }
+    if (item.type === 'boolean') return value === true || value === 'true' ? 'ok' : 'ng';
+    if (item.type === 'enum') return item.ok_values?.includes(value) ? 'ok' : 'ng';
+    return 'ok';
+}
+
+function Verdict({ value }) {
+    const labels = { ok: ['OK', 'ok'], ng: ['NG', 'danger'], pending: ['待记录', 'neutral'], invalid: ['格式有误', 'warning'] };
+    const [label, tone] = labels[value] ?? labels.pending;
+    return <Badge tone={tone}>{label}</Badge>;
+}
+
+const recordedValue = (row) => row?.numeric_value ?? row?.text_value ?? '';
+const roleLabel = (role) => role === 'self' ? '自检签名' : '互检签名';
+
+function PhotoThumbnails({ photos, setPreview, onInvalidate }) {
+    if (!photos.length) return null;
+    return (
+        <ul className="flex flex-wrap gap-3">
+            {photos.map((photo) => (
+                <li key={photo.id} className="grid gap-1">
+                    <button type="button" className="rounded border border-slate-300 bg-slate-50 p-1" onClick={() => setPreview({ title: photo.filename, url: photo.url })}>
+                        <img className="h-20 w-24 rounded object-cover" src={photo.url} alt={photo.filename ?? '检验照片'} loading="lazy" />
+                    </button>
+                    {photo.invalidated_at ? <Badge tone="warning">已作废</Badge> : onInvalidate && (
+                        <Button variant="ghost" onClick={() => onInvalidate(photo)}>作废照片</Button>
+                    )}
+                </li>
+            ))}
+        </ul>
+    );
+}
+
+function InspectionHistory({ state, setPreview }) {
+    const id = `history-${state.step}-${state.cycle}`;
+    const [cycle, setCycle] = useState('');
+    const previous = state.previous_cycles?.find((row) => same(row.cycle, cycle));
+    if (!state.previous_cycles?.length) return null;
+    return (
+        <Card title="历史轮次对比">
+            <div className="grid gap-3">
+                <Select id={id} label="历史轮次" value={cycle} onChange={(event) => setCycle(event.target.value)}>
+                    <option value="">选择历史轮次</option>
+                    {state.previous_cycles.map((row) => <option key={row.cycle} value={row.cycle}>第 {row.cycle} 轮</option>)}
+                </Select>
+                {previous && (
+                    <div className="mes-table">
+                        <div className="mes-table__scroll">
+                            <table aria-label="历史轮次对比">
+                                <thead><tr><th scope="col">检验项</th><th scope="col">第 {previous.cycle} 轮 · 只读</th><th scope="col">第 {state.cycle} 轮 · 当前记录</th></tr></thead>
+                                <tbody>
+                                    {state.sheets.flatMap((sheet) => sheet.parameters.items.map((item) => (
+                                        <tr key={`${sheet.id}-${item.id}`}>
+                                            <th scope="row">{item.label}</th>
+                                            {[previous, state].map((snapshot) => {
+                                                const matches = (row) => row.action_id === sheet.id && row.item_id === item.id;
+                                                const rows = (snapshot.items ?? []).filter(matches);
+                                                return <td key={snapshot.cycle}>
+                                                    {rows.length ? rows.map((row, index) => <div key={row.id ?? index} className="mb-1 flex flex-wrap items-center gap-2">
+                                                        <span>{recordedValue(row) || '—'} {item.unit}</span><Verdict value={row.verdict} />
+                                                        {row.note && <span>{row.note}</span>}
+                                                    </div>) : '—'}
+                                                    <PhotoThumbnails photos={(snapshot.evidences ?? []).filter(matches)} setPreview={setPreview} />
+                                                </td>;
+                                            })}
+                                        </tr>
+                                    )))}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div className="border-t border-slate-200 p-3 text-sm">
+                            {(previous.signatures ?? []).length === 0 && <p className="mes-muted">该历史轮次无签字记录。</p>}
+                            {(previous.signatures ?? []).map((row) => (
+                                <p key={row.id}>{roleLabel(row.role_type)} · 人员 #{row.signer_id} · {row.signed_at}{row.invalidated_at && ' · 已失效'}</p>
+                            ))}
+                        </div>
+                    </div>
+                )}
+            </div>
+        </Card>
+    );
+}
+
+function InspectionSheet({ sheet, state, working, failedItems, mutual, stationField, actionConfig, setAction, setPreview }) {
+    const [draft, setDraft] = useState({});
+    const params = sheet.parameters;
+    const roles = [params.sign_policy, ...params.items.map((item) => item.sign_policy)];
+    const signatureRoles = ['self', 'mutual'].filter((role) => roles.includes(role) || roles.includes('both'));
+    const signatures = (state.signatures ?? []).filter((row) => row.action_id === sheet.id);
+    const changed = params.items.filter((row) => Object.hasOwn(draft, row.id));
+
+    function save() {
+        const items = changed.map((item) => ({
+            item_id: item.id,
+            value: draft[item.id] === '' ? null : draft[item.id],
+            note: state.items?.find((row) => row.action_id === sheet.id && row.item_id === item.id)?.note ?? undefined,
+        }));
+        setAction(actionConfig('record', '保存过程检验',
+            <>{stationField}<p>记录 {items.length} 项检验结果。</p></>,
+            (values) => ({ ...values, action_id: sheet.id, items }),
+            { onSuccess: () => setDraft({}) },
+        ));
+    }
+
+    function mobile(item) {
+        setAction(actionConfig('mobile-token', '生成手机拍照二维码', <>{stationField}<p>{item.label}</p></>,
+            (values) => ({ ...values, action_id: sheet.id, item_id: item.id }), {
+                notify: false, refresh: false,
+                onSuccess: (result) => {
+                    const grant = new URL(result.upload_url ?? result.url, globalThis.location.origin);
+                    // This capture page and the execution API use the same inspection token service.
+                    const capture = new URL('/inspection-photo', globalThis.location.origin);
+                    capture.hash = grant.hash;
+                    setPreview({ title: `${item.label} · 手机拍照`, token: capture.href, expires: result.expires_at });
+                },
+            }));
+    }
+
+    return (
+        <Card title={params.title ?? sheet.name}>
+            <div className="grid gap-4">
+                {params.items.map((item) => {
+                    const row = state.items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
+                    const edited = Object.hasOwn(draft, item.id);
+                    let value = edited ? draft[item.id] : String(recordedValue(row));
+                    if (!edited && item.type === 'numeric' && item.precision != null && value.includes('.')) {
+                        const [whole, fractional] = value.split('.');
+                        value = item.precision ? `${whole}.${fractional.slice(0, item.precision)}` : whole;
+                    }
+                    const verdict = edited ? inspectVerdict(item, value) : row?.verdict;
+                    const choices = item.type === 'enum' ? item.options : item.type === 'boolean' ? ['true', 'false'] : null;
+                    const photos = (state.evidences ?? []).filter((photo) => photo.action_id === sheet.id && photo.item_id === item.id);
+                    const canCapture = working || failedItems.some((row) => row.action_id === sheet.id && row.item_id === item.id);
+                    return (
+                        <div key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
+                            <div className="mes-button-row"><strong>{item.label}</strong><Verdict value={verdict} />{item.required && <Badge>必检</Badge>}</div>
+                            {item.type === 'numeric' && (
+                                <p className="mes-muted text-sm">{item.unit && `${item.unit} · `}{item.min != null || item.max != null ? `限值 ${item.min ?? '不限'} 至 ${item.max ?? '不限'} · ` : ''}最多 {item.precision ?? 6} 位小数</p>
+                            )}
+                            {working && choices && <div className="mes-button-row" role="group" aria-label={item.label}>
+                                {choices.map((choice) => <Button key={choice} variant={choice === value ? 'primary' : 'secondary'} aria-pressed={choice === value}
+                                    onClick={() => setDraft((old) => ({ ...old, [item.id]: choice }))}>
+                                    {item.type === 'boolean' ? choice === 'true' ? '是 / OK' : '否 / NG' : choice}
+                                </Button>)}
+                            </div>}
+                            {working && !choices && <Input aria-label={item.label} value={value} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
+                                maxLength={item.type === 'numeric' ? 20 : 2000} aria-invalid={verdict === 'invalid'}
+                                onChange={(event) => setDraft((old) => ({ ...old, [item.id]: event.target.value }))} />}
+                            {!working && <p>{recordedValue(row) || '—'}</p>}
+                            {row?.note && <p className="mes-muted">{row.note}</p>}
+                            <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={working ? (photo) => setAction(actionConfig(
+                                `evidence/${photo.id}`, '作废检验照片', <>{stationField}<Input name="reason" label="作废原因" required maxLength={1500} /></>,
+                                (values) => ({ ...values, action_id: sheet.id, item_id: item.id }), { method: 'DELETE' },
+                            )) : undefined} />
+                            {['optional', 'required', 'required_on_ng'].includes(item.photo_policy) && canCapture && (
+                                <div className="mes-button-row">
+                                    {item.photo_policy !== 'optional' && <Badge tone="info">{item.photo_policy === 'required' ? '必拍照' : 'NG 必拍照'}</Badge>}
+                                    <Button variant="secondary" onClick={() => setAction(actionConfig('evidence', '上传检验照片',
+                                        <>{stationField}<Input name="photo" type="file" label={`${item.label} 照片`} accept="image/jpeg,image/png,image/webp" required /></>,
+                                        (values) => {
+                                            const form = new FormData();
+                                            Object.entries({ ...values, action_id: sheet.id, item_id: item.id }).forEach(([name, entry]) => form.append(name, entry));
+                                            return form;
+                                        },
+                                    ))}>上传照片</Button>
+                                    <Button variant="ghost" onClick={() => mobile(item)}>手机拍照二维码</Button>
+                                </div>
+                            )}
+                        </div>
+                    );
+                })}
+                <div className="mes-button-row">
+                    {working && <Button disabled={!changed.length || changed.some((item) => inspectVerdict(item, draft[item.id]) === 'invalid')} onClick={save}>保存过程检验</Button>}
+                    {signatureRoles.map((role) => {
+                        const signed = signatures.find((row) => row.role_type === role && !row.invalidated_at);
+                        if (signed) return <Badge key={role} tone="ok">{roleLabel(role)} · #{signed.signer_id} · {signed.signed_at}</Badge>;
+                        if (role === 'self' ? !working : !mutual) return null;
+                        return (
+                            <Button key={role} variant="secondary" onClick={() => setAction(actionConfig(
+                                'sign', roleLabel(role), <>
+                                    {stationField}
+                                    {role === 'mutual' && <Input name="badge_code" label="互检人员工牌" scanner required maxLength={100} />}
+                                    {role === 'mutual' && params.mutual_reauth && <>
+                                        <Select name="quality_method" label="本人核验方式" options={[{ value: 'password', label: '个人密码' }, { value: 'pin', label: '个人 PIN' }]} />
+                                        <Input name="quality_credential" label="互检人员的个人密码 / PIN" type="password" autoComplete="off" required maxLength={512} />
+                                    </>}
+                                </>, (values) => ({ quality_method: role === 'self' ? 'session' : 'badge', ...values, action_id: sheet.id, role }),
+                            ))}>{roleLabel(role)}</Button>
+                        );
+                    })}
+                </div>
+            </div>
+        </Card>
+    );
+}
+
+function InspectionPanel({ state, data, identity, progress, stationField, operate, setAction, setPreview }) {
+    const auth = useAuth();
+    const working = operate && ['active', 'ready'].includes(progress?.state);
+    const hold = operate && progress?.state === 'held' && data.holds?.find((hold) => (
+        !hold.cleared_at && hold.kind === 'process_inspection' && same(hold.step_no, identity.step) && same(hold.inspection_cycle, identity.cycle)
+    ));
+    const failures = fromJson(hold?.inspection_failures);
+    const failedItems = Array.isArray(failures) ? failures : [];
+    const mutual = (operate || auth.can('execution.quality')) && ['active', 'ready'].includes(progress?.state);
+    const actionConfig = (command, title, fields, body, extra) => ({
+        title, path: `${orders}/units/${identity.unit_id}/inspection/${command}`, fields,
+        context: `${serial(data.unit)} · 工序 ${identity.step} · 第 ${identity.cycle} 轮`,
+        body: (values) => {
+            const submitted = body(values);
+            const focus = { step: identity.step, cycle: identity.cycle, release: identity.release };
+            if (!(submitted instanceof FormData)) return { ...focus, ...submitted };
+            Object.entries(focus).forEach(([key, value]) => submitted.set(key, value));
+            return submitted;
+        },
+        ...extra,
+    });
+    return (
+        <>
+            {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, stationField, actionConfig, setAction, setPreview }} />)}
+            {(state.items ?? []).some((row) => row.verdict === 'ng') && working && (
+                <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
+                    <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结', <>{stationField}<p>冻结本台并通知质量处理。</p></>, (values) => values))}>NG 冻结</Button>
+                )}>请处理异常并按要求保留照片。</InlineAlert>
+            )}
+            <InspectionHistory state={state} setPreview={setPreview} />
+        </>
+    );
+}
+
+function useUnitTrace(unit) {
+    const [trace, setTrace] = useState({ data: null, error: null });
+    const code = serial(unit);
+    useEffect(() => {
+        if (!code) return undefined;
+        const controller = new AbortController();
+        api(`${MES_API}/trace/search?${new URLSearchParams({ type: 'serial', q: code })}`, { signal: controller.signal }).then(({ data }) => {
+            if (!controller.signal.aborted) setTrace({ data, error: null });
+        }).catch((error) => {
+            if (!controller.signal.aborted) setTrace({ data: null, error });
+        });
+        return () => controller.abort();
+    }, [code, unit]);
+    return trace;
+}
+
+function MaterialsPanel({ data, identity, progress, stationField, operate, setAction }) {
+    const auth = useAuth();
+    const trace = useUnitTrace(data.unit);
+    const bom = data.remaining_bom ?? [];
+    const complete = bom.filter((row) => Number(row.required) === Number(row.installed) && !row.invalid).length;
+    const installed = (data.materials ?? []).filter((row) => !row.unbound_at);
+    const inWork = operate && ['ready', 'active'].includes(progress?.state);
+    const order = data.order;
+    const context = `${serial(data.unit)} · 工序 ${identity.step ?? '—'}`;
+
+    function materialAction(command, title, fields) {
+        setAction({
+            title, context, path: `${orders}/execution/${command}`, fields,
+            body: (values) => ({ ...identity, ...values, substitute_approval_id: optional(values.substitute_approval_id) }),
+        });
+    }
+
+    return (
+        <>
+            <Card title="本工序锁定 BOM">
+                {bom.length ? (
+                    <div className="grid gap-3">
+                        <p>配齐 {complete} / {bom.length} 项</p>
+                        <AnimatedProgressBar value={complete} max={bom.length} label="BOM 配齐进度" />
+                        <ul className="grid gap-2">
+                            {bom.map((row) => (
+                                <li key={`${row.id}-${row.revision}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 p-2">
+                                    <strong>{row.code}{row.revision && ` · 版本 ${row.revision}`}</strong>
+                                    <span>{row.installed} / {row.required}{row.invalid > 0 && <Badge tone="danger" className="ml-2">{row.invalid} 条无效绑定</Badge>}</span>
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
+                ) : <p className="mes-muted">本工序无直接物料需求。</p>}
+            </Card>
+            <Card title="实装批次与序列号">
+                <div className="grid gap-3">
+                    {!installed.length && !(data.preassembly_bindings ?? []).length && <p className="mes-muted">本台尚无实装记录。</p>}
+                    {installed.map((row) => {
+                        const entry = trace.data?.materials?.find((item) => same(row.id, item.id) && item.parent === serial(data.unit));
+                        return (
+                            <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                                <div>
+                                    <strong>{row.material?.code ?? row.material?.name ?? '组件'}</strong>
+                                    <p>{entry?.lot_number ?? entry?.component_sn ?? row.identifier ?? `绑定 #${row.id}`} · 数量 {row.quantity}
+                                        {row.actual_revision && ` · 版本 ${row.actual_revision}`}</p>
+                                    {row.substitute_approval_id && <Badge tone="info">代料批准 #{row.substitute_approval_id}</Badge>}
+                                </div>
+                                {operate && <Button variant="secondary" onClick={() => setAction({
+                                    title: '拆除实装组件', context, path: `${orders}/execution/remove`,
+                                    fields: <>{stationField}<Input label="拆除原因" name="reason" maxLength={1500} required /></>,
+                                    // The traveler contains bindings for the entire unit. Removal validates the binding's actual operation on the server.
+                                    body: (values) => ({ unit_id: identity.unit_id, release: identity.release, component_id: row.id, ...values }),
+                                })}>拆除组件</Button>}
+                            </div>
+                        );
+                    })}
+                    {(data.preassembly_bindings ?? []).map((row) => (
+                        <p key={row.id}>{row.code} · 工序 {row.step_no} · {row.detached_at ? '已拆除' : '已安装'}</p>
+                    ))}
+                    <div className="mes-button-row">
+                        {inWork && <Button onClick={() => materialAction('bind', '绑定组件', <>
+                            {stationField}<Input name="lot" label="实际批次码 / 组件 SN" scanner required maxLength={100} />
+                            <Input name="quantity" label="实装数量" type="number" min="0.001" max="999999999" step="0.001" defaultValue="1" required />
+                            <Input name="substitute_approval_id" label="已批准代料单 ID（选填）" type="number" min="1" />
+                        </>)}>绑定组件</Button>}
+                        {inWork && progress.station_id && data.current?.stations && <Button variant="secondary" onClick={() => materialAction('return-station', '退回工位认领', <>
+                            {stationField}<Input name="reason" label="退回原因" maxLength={1500} required />
+                        </>)}>退回工位认领</Button>}
+                        {auth.can('receiving.receive') && <Button variant="secondary" onClick={() => setAction({
+                            title: '退回未用工位物料', context: order.order_no, path: `${MES_API}/warehouse/returns`,
+                            fields: <>
+                                <Link className="text-teal-800 underline" to={`/warehouse/issues?${new URLSearchParams({ work_order_id: order.id })}`} target="_blank">查找本工单领料单</Link>
+                                <Input name="voucher_id" label="领料单 ID" type="number" min="1" required />
+                                <Input name="transfer_id" label="交接记录 ID" type="number" min="1" required />
+                                <Input name="lot" label="退回批次码" scanner required maxLength={100} />
+                                <Input name="quantity" label="退回数量" type="number" min="0.001" max="999999999" step="0.001" required />
+                                <Input name="reference" label="退料单号" required maxLength={100} />
+                                <Input name="reason" label="退料原因" required maxLength={1500} />
+                            </>,
+                            body: (values) => values,
+                            verify: async ({ voucher_id: voucherId }) => {
+                                const { data: voucher } = await api(`${MES_API}/warehouse/vouchers/${voucherId}`);
+                                if (!same(voucher.work_order_id, order.id)) throw new Error('领料单不属于当前工单。');
+                            },
+                        })}>退回未用工位物料</Button>}
+                    </div>
+                </div>
+            </Card>
+        </>
+    );
+}
+
+const testState = { pending: '待匹配', review: '待质量复核', recorded: '已归档', attached: '已关联', interruption: '中断附件' };
+const verdictLabel = { pass: '合格', fail: '不合格', rework: '返工' };
+
+function TestingPanel({ data, identity, stationField, setAction }) {
+    const reportSet = data.test_reports?.find((row) => same(row.step, identity.step) && same(row.cycle, identity.cycle));
+    const tasks = (data.test_tasks ?? []).filter((row) => same(row.step_no, identity.step));
+    const legacy = (data.tests ?? []).filter((row) => same(row.step_no, identity.step));
+    const policy = data.current?.test_report;
+    const testBase = `${orders}/testing`;
+    const task = reportSet?.task;
+    const context = `${serial(data.unit)} · 工序 ${identity.step ?? '—'}`;
+    const sn = data.unit.sn ?? data.unit.serial_no;
+    const station = reportSet?.station;
+    const reportStation = station ? <StationField choices={[station]} station={station} /> : stationField;
+
+    function command(suffix, title, fields, body) {
+        setAction({ title, path: `${testBase}/${suffix}`, context, fields, body });
+    }
+    function taskCommand(suffix, title, fields, body) {
+        command(`tasks/${encodeURIComponent(task)}/${suffix}`, title, fields, body);
+    }
+    function matchRun(runKey) {
+        taskCommand('match', '核对并匹配运行号', <>
+            <Input name="run_key" label="运行号 run_key" required maxLength={120} defaultValue={runKey} />
+            <label className="flex gap-2"><input name="confirmed" type="checkbox" value="1" required />已核对运行号与本台任务一致</label>
+        </>, (values) => values);
+    }
+    function manual() {
+        const measurements = policy?.measurements ?? [];
+        taskCommand('manual', '提交批准的人工实测记录', <>
+            <Input name="run_key" label="运行号 run_key" required maxLength={120} />
+            <Input name="ended_at" label="测试结束时间" type="datetime-local" required />
+            <Select name="verdict" label="实测判定" options={Object.entries(verdictLabel).map(([value, label]) => ({ value, label }))} />
+            {measurements.map((row) => <Input key={row.id} name={`measurement-${row.id}`} label={`${row.name ?? row.id}${row.unit ? `（${row.unit}）` : ''}`} inputMode="decimal" required maxLength={200} />)}
+            <Input name="reason" label="人工记录原因" required maxLength={1500} />
+            <Input name="original" label="原始证据文件" type="file" required />
+        </>, (values, form) => {
+            measurements.forEach((row) => form.delete(`measurement-${row.id}`));
+            form.set('measurements', JSON.stringify(measurements.map((row) => ({ id: row.id, value: values[`measurement-${row.id}`], unit: row.unit }))));
+            form.set('ended_at', new Date(values.ended_at).toISOString());
+            return form;
+        });
+    }
+
+    return (
+        <>
+            <Card title="测试任务">
+                <div className="grid gap-3">
+                    {!tasks.length && <p className="mes-muted">本工序暂无测试任务。</p>}
+                    {tasks.map((row) => (
+                        <div key={row.id} className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+                            <strong className="break-all">{row.id}</strong><Badge>第 {row.cycle} 轮</Badge>
+                            <Badge tone={row.voided_at ? 'warning' : row.started_at ? 'teal' : 'neutral'}>{row.voided_at ? '已中断' : row.started_at ? '已开测' : '待开测'}</Badge>
+                            {row.void_reason && <span>{row.void_reason}</span>}
+                        </div>
+                    ))}
+                    {reportSet?.can_test && <div className="mes-button-row">
+                        {!task && sn && <Button onClick={() => command('tasks', '开测试任务', <>{reportStation}<p>本台成品 SN {sn}</p></>,
+                            (values) => ({ ...values, ...identity, sn }))}>开测试任务</Button>}
+                        {task && reportSet.mine && !reportSet.started && <Button onClick={() => taskCommand('start', '开始测试', <p>任务 {task}</p>)}>开始测试</Button>}
+                        {task && reportSet.mine && reportSet.can_interrupt && <Button variant="secondary" onClick={() => taskCommand('interrupt', '中断测试', <>
+                            <Input label="中断原因" name="reason" required maxLength={1500} /><Input label="中断现场原始证据（选填）" name="original" type="file" />
+                        </>, (values, form) => {
+                            if (!values.original?.size) form.delete('original');
+                            return form;
+                        })}>中断测试</Button>}
+                        {task && reportSet.mine && reportSet.started && <Button variant="secondary" onClick={() => matchRun()}>匹配运行号</Button>}
+                        {task && reportSet.mine && reportSet.started && policy?.mode === 'manual' && <Button variant="secondary" onClick={manual}>录入批准的人工实测</Button>}
+                        <Button variant="secondary" onClick={() => command('upload', '上传测试报告', <>
+                            {reportStation}<Input label="JSON / JSONL 原始报告" name="original" type="file" accept=".json,.jsonl,application/json,application/x-ndjson" required />
+                        </>, (_values, form) => form)}>上传 JSON / JSONL</Button>
+                    </div>}
+                </div>
+            </Card>
+            <Card title="报告与质量差异">
+                <div className="grid gap-3">
+                    {!(reportSet?.reports?.length || legacy.length) && <p className="mes-muted">本工序暂无报告。</p>}
+                    {(reportSet?.reports ?? []).map((row) => (
+                        <section key={row.id} className="grid gap-2 rounded border border-slate-200 p-3">
+                            <div className="mes-button-row"><strong>{row.filename}</strong><Badge tone={row.status === 'review' ? 'warning' : 'neutral'}>{testState[row.status] ?? row.status}</Badge></div>
+                            <p className="break-all">运行号 {row.run_key ?? '—'}</p>
+                            {row.reason && <p>{row.reason}</p>}
+                            {row.comparison?.issues?.length > 0 && <ul className="list-disc pl-5">{row.comparison.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>}
+                            <div className="mes-button-row">
+                                <a className="mes-button mes-button--secondary" href={row.original_url ?? `${testBase}/reports/${row.id}/original`} download><Download size={16} />下载原始文件</a>
+                                {row.status === 'pending' && row.run_key && reportSet.mine && reportSet.started && <Button variant="secondary" onClick={() => matchRun(row.run_key)}>匹配本报告</Button>}
+                                {row.status === 'review' && reportSet.can_review && <Button variant="secondary" onClick={() => command(`reports/${row.id}/review`, '质量差异复核',
+                                    <Input name="reason" label="复核依据" required maxLength={1500} />, (values) => values)}>质量差异复核</Button>}
+                            </div>
+                        </section>
+                    ))}
+                    {legacy.map((row) => (
+                        <p key={row.id}>第 {row.cycle} 轮 · {row.run_key} · {verdictLabel[row.verdict] ?? row.verdict} · {row.tested_at}{row.reason && ` · ${row.reason}`}</p>
+                    ))}
+                </div>
+            </Card>
+        </>
+    );
+}
+
+const holdLabels = { ipqc: 'IPQC 冻结', process_inspection: '过程检验冻结', test: '测试冻结', lot: '物料批次冻结' };
+const reworkStates = { open: '待签收', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
+
+function QualityPanel({ data, identity, operate, auth, setAction }) {
+    const trace = useUnitTrace(data.unit);
+    const logs = (trace.data?.history ?? []).filter((row) => row.parameters?.event === 'ipqc');
+    const holds = data.holds ?? [];
+    const active = holds.filter((hold) => !hold.cleared_at);
+    const reworks = data.reworks ?? [];
+    const rework = reworks.findLast((row) => !row.closed_at);
+    const inspectionStep = (data.steps ?? []).findLast((row) => !data.route?.steps?.find((step) => same(step.number, row.number))?.traveler?.pack_to_stock);
+    const canQuality = auth.can('execution.quality');
+    const canFqc = auth.can('execution.fqc');
+    const unitId = identity.unit_id;
+    const context = serial(data.unit);
+
+    function command(suffix, title, fields, body, challenge = false) {
+        const path = `${quality}/${suffix}`;
+        setAction({ title, path, context, fields, body, prepare: challenge ? `${path}/signature` : undefined });
+    }
+    function fqc() {
+        command('fqc', 'FQC 终检放行', <>
+            <StationField choices={inspectionStep?.station_choices} station={inspectionStep?.station_id} label="终检工位" />
+            <CheckList checks={(data.route?.fqc ?? []).map((label) => ({ key: label, label }))} />
+            <p className="mes-muted">签字核验有效期 120 秒。</p>
+        </>, (values, form) => ({ unit_id: unitId, station_id: values.station_id, checks: form.getAll('checks') }), true);
+    }
+
+    const stepOptions = (data.steps ?? []).map(({ number }) => ({
+        value: number, label: `工序 ${number} · ${data.route?.steps?.find((step) => same(step.number, number))?.name ?? ''}`,
+    }));
+    const reworkProgress = data.steps?.find((row) => same(row.number, rework?.target_step));
+    return (
+        <>
+            <Card title="质量冻结">
+                <div className="grid gap-3">
+                    {!holds.length && <p className="mes-muted">本台暂无冻结记录。</p>}
+                    {[...active, ...holds.filter((hold) => hold.cleared_at)].map((hold) => (
+                        <div key={hold.id} className="grid gap-2 border-b border-slate-200 pb-3">
+                            <div className="mes-button-row">
+                                <Badge tone={hold.cleared_at ? 'neutral' : 'danger'}>{hold.cleared_at ? '已解除' : '冻结中'}</Badge>
+                                <strong>{holdLabels[hold.kind] ?? '质量冻结'} #{hold.id}</strong>
+                                <span>{hold.step_no ? `工序 ${hold.step_no}` : '整台 / 批次'}</span>
+                            </div>
+                            <p>{hold.reason} · {hold.created_at}</p>
+                            {hold.cleared_at && <p>解除 · {hold.clear_reason} · {hold.cleared_at}</p>}
+                            {!hold.cleared_at && canQuality && ['ipqc', 'process_inspection'].includes(hold.kind) && <div><Button variant="secondary" onClick={() => command(
+                                'holds/clear', '解除冻结', <Input label="解冻依据" name="reason" maxLength={1500} required />,
+                                (values) => ({ unit_id: unitId, hold_id: hold.id, ...values }), true,
+                            )}>解除冻结</Button></div>}
+                        </div>
+                    ))}
+                </div>
+            </Card>
+            <Card title="IPQC 巡检日志">
+                {trace.error && <InlineAlert tone="warning">无法读取本台巡检日志。{trace.error.message}</InlineAlert>}
+                {!trace.data && !trace.error && <p className="mes-muted" role="status">正在读取巡检日志…</p>}
+                {trace.data && !logs.length && <p className="mes-muted">本台暂无 IPQC 巡检记录。</p>}
+                {logs.length > 0 && <ul className="grid gap-2">
+                    {logs.map((row) => <li key={row.id} className="mes-button-row">
+                        <Badge tone={row.parameters.pass ? 'ok' : 'danger'}>{row.parameters.pass ? '合格' : '不合格'}</Badge>
+                        <span>工序 {row.parameters.step} · {row.operator?.name ?? '—'} · {row.processed_at}</span>
+                        {row.parameters.notes && <span>{row.parameters.notes}</span>}
+                    </li>)}
+                </ul>}
+            </Card>
+            <Card title="返工与不良品">
+                <div className="grid gap-3">
+                    {reworks.map((row) => (
+                        <section key={row.id} className="grid gap-1 border-b border-slate-200 pb-2">
+                            <div className="mes-button-row"><strong>返工 #{row.id}</strong><Badge>{reworkStates[row.status] ?? row.status}</Badge></div>
+                            <p>返工工序 {row.target_step} · 复检工序 {row.test_step} · {row.reason}</p>
+                            {row.repair_notes && <p>{row.repair_notes}</p>}
+                        </section>
+                    ))}
+                    {(data.bad_part_cases ?? []).map((row) => (
+                        <p key={row.id}><Link className="text-teal-800 underline" to="/quality?tab=bad-parts">不良品单 #{row.id}</Link> · {row.defect_reason ?? row.reason}</p>
+                    ))}
+                    <div className="mes-button-row">
+                        <Link className="mes-button mes-button--secondary" to="/quality?tab=bad-parts">不良品台账</Link>
+                        {canQuality && !rework && stepOptions.length > 0 && <Button variant="secondary" onClick={() => command('rework', '开返工单', <>
+                            <Select name="step" label="返工工序" options={stepOptions} defaultValue={identity.step} />
+                            <Select name="test_step" label="复检工序" options={stepOptions} defaultValue={identity.step} />
+                            <Input name="reason" label="返工原因" maxLength={1500} required />
+                        </>, (values) => ({ ...values, unit_id: unitId }))}>开返工单</Button>}
+                        {operate && rework?.status === 'open' && <Button variant="secondary" onClick={() => command('rework/claim', '签收返工', <>
+                            <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
+                            <Input name="scanned_unit" label="扫描需返工的 SN / PSN" scanner maxLength={100} required />
+                        </>, (values) => ({ ...values, unit_id: unitId }))}>签收返工</Button>}
+                        {operate && rework?.status === 'claimed' && <Button variant="secondary" onClick={() => command('rework/repair', '登记返工处理', <>
+                            <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
+                            <Input name="reason" label="实际返工和换件记录" maxLength={1500} required />
+                        </>, (values) => ({ ...values, unit_id: unitId }))}>登记返工处理</Button>}
+                    </div>
+                </div>
+            </Card>
+            <Card title="FQC 终检放行">
+                {data.fqc?.passed ? <div className="mes-button-row">
+                    <Badge tone="ok">已签字放行</Badge><span>{data.fqc.at} · 签字人 #{data.fqc.by}</span>
+                    {(data.fqc.checks ?? []).map((check) => <Badge key={check}>{check}</Badge>)}
+                </div> : <div className="mes-button-row">
+                    <Badge tone="warning">待终检</Badge>
+                    {canFqc && <Button onClick={fqc} disabled={!data.unit.sn && !data.unit.serial_no}>FQC 终检放行</Button>}
+                </div>}
+            </Card>
+        </>
+    );
+}
+
+const packingStates = [['unassigned', '未装'], ['open', '已开箱/托'], ['sealed', '已封'], ['shipped', '已发运']];
+
+function PackingPanel({ data, identity, operate, setAction }) {
+    const auth = useAuth();
+    const packaging = data.packing ?? {};
+    const stage = packingStates.findIndex(([key]) => key === packaging.state);
+    const packStep = data.route?.steps?.find((step) => step.traveler?.pack_to_stock);
+    const progress = data.steps?.find((row) => same(row.number, packStep?.number));
+    const station = progress?.station_id ?? (progress?.station_choices?.length === 1 ? progress.station_choices[0] : packStep?.station);
+    const record = fromJson(data.passes?.findLast((row) => same(row.step_no, packStep?.number) && !row.invalidated_at)?.production_record);
+    const fields = packStep ? operationFields(packStep, progress?.actions ?? [], record.action_records ?? {}) : { checks: [], fields: [] };
+    const feeders = packStep?.traveler?.feeders ?? [];
+    const canStore = auth.can('receiving.receive') || (packStep && operate);
+    const canScan = canStore && data.fqc?.passed && !data.putaway && (!packStep || packaging.state === 'sealed');
+    const label = data.unit_label;
+    const sn = data.unit.sn ?? data.unit.serial_no;
+    const stationId = label?.station_id ?? station;
+    const serialLabel = `/packaging/labels/serial-unit/${data.unit.id}`;
+    const labelQuery = new URLSearchParams();
+    if (stationId) labelQuery.set('station_id', stationId);
+    if (label?.reprint_receipt) labelQuery.set('receipt', label.reprint_receipt);
+    const printUnit = sn && (!label || label.can_print || label.reprint_receipt);
+    const labelLinks = [
+        printUnit && ['整机 PDF 标签', `${serialLabel}/pdf?${labelQuery}`],
+        printUnit && ['整机 ZPL 标签', `${serialLabel}/zpl?${labelQuery}`],
+        packaging.carton_id && ['箱号 PDF 标签', `/packaging/labels/carton/${packaging.carton_id}/pdf`],
+        packaging.pallet_id && ['托盘 PDF 标签', `/packaging/labels/pallet/${packaging.pallet_id}/pdf`],
+        packaging.pallet_id && ['托盘 ZPL 标签', `/packaging/labels/pallet/${packaging.pallet_id}/zpl`],
+    ].filter(Boolean);
+
+    return (
+        <>
+            <Card title="包装状态">
+                <ol className="flex flex-wrap items-center gap-3" aria-label="包装状态进度">
+                    {packingStates.map(([key, text], index) => (
+                        <li key={key} className="flex items-center gap-3" aria-current={index === Math.max(stage, 0) ? 'step' : undefined}>
+                            {index > 0 && <span aria-hidden="true" className="mes-muted">→</span>}
+                            <Badge tone={index === Math.max(stage, 0) ? 'teal' : index < stage ? 'ok' : 'neutral'}>{text}</Badge>
+                        </li>
+                    ))}
+                </ol>
+                <dl className="my-4 grid grid-cols-2 gap-3"><div><dt>箱号</dt><dd>{packaging.carton ?? '—'}</dd></div><div><dt>托盘号</dt><dd>{packaging.pallet ?? '—'}</dd></div></dl>
+                {operate && packaging.state !== 'shipped' && (
+                    <a className="mes-button mes-button--secondary" href={`/operator/packaging?${new URLSearchParams({
+                        work_order: data.order.id, unit: identity.unit_id, ...(data.order.line?.id ? { line: data.order.line.id } : {}), ...(station ? { workstation: station } : {}),
+                    })}`} target="_blank" rel="noreferrer">打开包装工位</a>
+                )}
+                {labelLinks.length > 0 && <details className="mt-3">
+                    <summary className="w-fit cursor-pointer font-semibold text-teal-800"><Printer size={16} className="mr-2 inline" />打印标签</summary>
+                    <div className="mes-button-row mt-2">{labelLinks.map(([name, url]) => <a className="mes-button mes-button--secondary" key={name}
+                        href={url} target="_blank" rel="noreferrer">{name}</a>)}</div>
+                </details>}
+            </Card>
+            <Card title="成品入库">
+                {data.putaway ? <div className="mes-button-row">
+                    <Badge tone="ok">已上架</Badge><span>成品库位 {data.putaway.bin_code}</span><strong>入库单 {data.putaway.document_no}</strong>
+                    <span>{data.putaway.posted_at}</span>
+                </div> : <div className="mes-button-row">
+                    <Badge tone="warning">{data.fqc?.passed ? '待扫库位' : '待 FQC 放行'}</Badge>
+                    {canScan && <Button onClick={() => setAction({
+                        title: '扫码上架', context: serial(data.unit), path: `${orders}/execution/store-product`,
+                        fields: <>
+                            <Input name="bin" label="成品库位码" scanner maxLength={100} required />
+                            {packStep && <StationField choices={progress?.station_choices} station={station} label="包装工位" />}
+                            <CheckList checks={fields.checks} /><RecordFields fields={fields.fields} />
+                            {scanFields(feeders, 'feeder')}
+                        </>,
+                        body: (values, form) => ({
+                            unit_id: identity.unit_id, station_id: values.station_id, bin: values.bin, checks: form.getAll('checks'),
+                            records: enteredRecords(values, fields.fields), feeders: Object.fromEntries(feeders.map((row) => [row.key, values[`feeder-${row.key}`]])),
+                        }),
+                    })}>扫码上架</Button>}
+                </div>}
+            </Card>
+        </>
+    );
+}

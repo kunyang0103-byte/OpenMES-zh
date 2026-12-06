@@ -1,0 +1,206 @@
+import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AnimatePresence, motion } from 'motion/react';
+import { LayoutGrid, List, Search } from 'lucide-react';
+import { api, MES_API } from '../../lib/api.js';
+import { AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+
+const statuses = {
+    pending: ['待接单', 'warning'],
+    accepted: ['已接单', 'info'],
+    in_progress: ['生产中', 'teal'],
+    completed: ['已完工', 'ok'],
+    cancelled: ['已取消', 'neutral'],
+};
+const statusValues = { pending: 'PENDING', accepted: 'ACCEPTED', in_progress: 'IN_PROGRESS', completed: 'DONE', cancelled: 'CANCELLED' };
+const orderStatus = (value) => value === 'DONE' ? 'completed' : value?.toLowerCase();
+
+function OrderProgress({ order }) {
+    const done = Number(order.produced_qty ?? 0);
+    const total = Number(order.planned_qty ?? 0);
+    return (
+        <div className="mes-numeric grid min-w-28 gap-1.5">
+            <span>{done} / {total} 台</span>
+            <AnimatedProgressBar value={done} max={total} label={`${order.order_no} 完工进度`} />
+        </div>
+    );
+}
+
+function OrderState({ order, detail }) {
+    const [label, tone] = statuses[orderStatus(order.status)] ?? [order.status, 'neutral'];
+    const held = order.held_qty ?? detail?.units?.filter((unit) => unit.status === 'blocked').length;
+    const version = detail?.route?.route_version ?? detail?.route?.version;
+    return (
+        <div className="mes-numeric flex flex-wrap gap-1.5">
+            <Badge tone={tone}>{label}</Badge>
+            {held > 0 && <Badge tone="danger">冻结 {held} 台</Badge>}
+            {version != null && <Badge>路线 V{version}</Badge>}
+            {!order.execution_release_id && <Badge>路线未下达</Badge>}
+        </div>
+    );
+}
+
+function TravelerLink({ order }) {
+    return <Link className="mes-button mes-button--secondary whitespace-nowrap" to={`/orders/${order.id}`}>打开电子流转卡</Link>;
+}
+
+export default function OrdersListPage() {
+    const [draft, setDraft] = useState('');
+    const [search, setSearch] = useState('');
+    const [line, setLine] = useState('');
+    const [status, setStatus] = useState('');
+    const [view, setView] = useState('table');
+    const [page, setPage] = useState(1);
+    const [result, setResult] = useState(null);
+    const [lines, setLines] = useState({});
+    const [details, setDetails] = useState({});
+    const [error, setError] = useState('');
+    const [retry, setRetry] = useState(0);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        api(`${MES_API}/planning/options`, { signal: controller.signal }).then(({ data }) => {
+            if (!controller.signal.aborted) setLines((old) => ({
+                ...old, ...Object.fromEntries((data.lines ?? []).map((item) => [item.id, item.name ?? item.code])),
+            }));
+        }).catch(() => {});
+        return () => controller.abort();
+    }, []);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        const query = new URLSearchParams({ page, per_page: 12 });
+        if (line) query.set('line_id', line);
+        if (status) query.set('status', statusValues[status]);
+        if (search) query.set('search', search);
+        setResult(null);
+        setError('');
+
+        const fetchOrders = async () => {
+            const serial = search && page === 1
+                ? api(`${MES_API}/trace/search?${new URLSearchParams({ type: 'serial', q: search })}`, { signal })
+                    .catch(() => null)
+                : null;
+            const [response, match] = await Promise.all([api(`${MES_API}/orders?${query}`, { signal }), serial]);
+            const rows = [...response.data];
+            const orderId = match?.data?.unit?.order_id;
+            if (orderId && !rows.some((row) => String(row.id) === String(orderId))) {
+                const traveler = await api(`${MES_API}/orders/${orderId}/traveler`, { signal }).catch(() => null);
+                const order = traveler?.data?.order;
+                if (order && (!line || String(order.line?.id) === line) && (!status || orderStatus(order.status) === status)) {
+                    rows.unshift(order);
+                }
+            }
+            if (signal.aborted) return;
+            setLines((old) => ({
+                ...old, ...Object.fromEntries(rows.filter((row) => row.line).map((row) => [row.line.id, row.line.name ?? row.line.code])),
+            }));
+            setResult({ rows, lastPage: response.meta?.last_page ?? 1 });
+        };
+        fetchOrders().catch((failure) => { if (!signal.aborted) setError(failure.message); });
+        return () => controller.abort();
+    }, [line, status, search, page, retry]);
+
+    useEffect(() => {
+        if (!result) return undefined;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const rows = result.rows.filter((row) => row.execution_release_id);
+        setDetails({});
+        // The list exposes the release ID. The traveler exposes the frozen route version.
+        for (const row of rows) {
+            api(`${MES_API}/orders/${row.id}/traveler`, { signal }).then(({ data }) => {
+                if (!signal.aborted) setDetails((old) => ({ ...old, [row.id]: data }));
+            }).catch(() => {});
+        }
+        return () => controller.abort();
+    }, [result]);
+
+    const product = (row) => row.product_type ?? row.productType;
+    return (
+        <PageTransition className="mes-stack">
+            <header className="mes-page-heading"><h1>生产工单</h1></header>
+            <Card>
+                <form className="flex flex-wrap items-end gap-3" role="search" onSubmit={(event) => {
+                    event.preventDefault();
+                    setPage(1);
+                    setSearch(draft.trim());
+                }}>
+                    <Input label="工单、产品或 SN" value={draft} onChange={(event) => {
+                        setDraft(event.target.value);
+                        if (!event.target.value) { setSearch(''); setPage(1); }
+                    }} type="search" maxLength={120} placeholder="工单号、产品名称或完整 SN / PSN" />
+                    <Button type="submit"><Search size={17} />搜索</Button>
+                    <Select label="产线" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}>
+                        <option value="">全部产线</option>
+                        {Object.entries(lines).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                    </Select>
+                    <Select label="工单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+                        <option value="">全部状态</option>
+                        {Object.entries(statuses).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}
+                    </Select>
+                    <div className="mes-button-row sm:ml-auto" role="group" aria-label="显示方式">
+                        <Button variant={view === 'table' ? 'primary' : 'secondary'} aria-pressed={view === 'table'} onClick={() => setView('table')}><List size={17} />表格</Button>
+                        <Button variant={view === 'cards' ? 'primary' : 'secondary'} aria-pressed={view === 'cards'} onClick={() => setView('cards')}><LayoutGrid size={17} />卡片</Button>
+                    </div>
+                </form>
+            </Card>
+            {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRetry(retry + 1)}>重试</Button>}>{error}</InlineAlert>}
+            {!result && !error && <p className="mes-loading" role="status">正在读取工单…</p>}
+            {result?.rows.length === 0 && <EmptyState title="未找到工单" description="可以清除筛选，或检查工单号和序列号。" />}
+            {result?.rows.length > 0 && (
+                <AnimatePresence initial={false} mode="wait">
+                    <motion.div key={view} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.14 }}>
+                        {view === 'table' ? (
+                            <div className="mes-table">
+                                <div className="mes-table__scroll">
+                                    <table aria-label="生产工单">
+                                        <thead><tr>{['工单号', '产品', '产线', '完工进度', '状态', ''].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
+                                        <tbody>{result.rows.map((row) => (
+                                            <tr key={row.id}>
+                                                <td className="mes-numeric font-semibold">{row.order_no}</td>
+                                                <td>{product(row)?.name ?? product(row)?.code ?? '—'}</td>
+                                                <td>{row.line?.name ?? '—'}</td>
+                                                <td><OrderProgress order={row} /></td>
+                                                <td><OrderState order={row} detail={details[row.id]} /></td>
+                                                <td><TravelerLink order={row} /></td>
+                                            </tr>
+                                        ))}</tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,17rem),1fr))] gap-4">
+                                {result.rows.map((row) => (
+                                    <Card key={row.id} title={row.order_no} className="mes-numeric">
+                                        <div className="grid gap-3">
+                                            <p>{product(row)?.name ?? product(row)?.code} · {row.line?.name ?? '未分配产线'}</p>
+                                            <OrderState order={row} detail={details[row.id]} />
+                                            <OrderProgress order={row} />
+                                            <div><TravelerLink order={row} /></div>
+                                        </div>
+                                    </Card>
+                                ))}
+                            </div>
+                        )}
+                    </motion.div>
+                </AnimatePresence>
+            )}
+            {result && (result.lastPage > 1 || page > 1) && (
+                <nav className="mes-button-row mes-numeric justify-end" aria-label="工单分页">
+                    <Button variant="secondary" disabled={page === 1} onClick={() => setPage(page - 1)}>上一页</Button>
+                    <span>第 {page} 页 / 共 {result.lastPage} 页</span>
+                    <Button variant="secondary" disabled={page >= result.lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
+                </nav>
+            )}
+        </PageTransition>
+    );
+}
