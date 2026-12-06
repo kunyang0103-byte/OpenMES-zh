@@ -1,0 +1,384 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import ProductsPage from '../pages/engineering/ProductsPage.jsx';
+import LinesWorkstationsPage from '../pages/engineering/LinesWorkstationsPage.jsx';
+
+const base = '/api/mes/v1/engineering';
+const product = { id: 2, code: 'MES-02', name: '第二款产品', unit_of_measure: 'pcs', is_active: true };
+const subProduct = { id: 3, code: 'SUB-001', name: '控制组件', unit_of_measure: 'set', is_active: true };
+const template = { id: 22, product_type_id: 2, name: '装配工艺模板', version: 1, is_active: true, steps: [{ id: 30, number: 10, name: '装配' }] };
+const revision = { id: 42, revision_code: 'B.1', process_template_id: 22, lifecycle_status: 'released' };
+const material = { id: 100, code: 'SCREW', name: '装配螺钉', unit_of_measure: 'pcs', is_active: true };
+const line1 = { id: 1, code: 'L1', name: '主产线', workstations: [], product_type_ids: [], product_types: [], is_active: true };
+const line2 = { ...line1, id: 2, code: 'L2', name: '第二产线' };
+const assembly = { id: 10, code: 'ASM', name: '装配', is_active: true, scope: 'system' };
+const packing = { id: 11, code: 'PACK', name: '包装', is_active: true, scope: 'tenant' };
+const laser = { id: 12, code: 'LASER', name: '激光标识', is_active: true, scope: 'tenant' };
+const bomPath = '/templates/22/bom';
+
+let root;
+let container;
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    if (!HTMLDialogElement.prototype.showModal) {
+        HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
+        HTMLDialogElement.prototype.close = function close() { this.open = false; };
+    }
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+});
+
+async function mount(Page, routes = {}, permissions = ['execution.engineer']) {
+    const handlers = {
+        'GET /products': [product, subProduct],
+        'GET /products/2/revisions': [revision],
+        'GET /products/2/templates': [template],
+        'GET /products/3/revisions': [],
+        'GET /products/3/templates': [],
+        'GET /materials': [material],
+        'GET /lines': [line1],
+        'GET /capabilities': [assembly, packing],
+        'GET /crafts': [],
+        ...routes,
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+        const { pathname } = new URL(url, 'http://mes.test');
+        if (pathname === '/api/mes/v1/me') {
+            return Response.json({ data: { user: { id: 1 }, tenant_id: 9, permissions } });
+        }
+        const key = `${options.method ?? 'GET'} ${pathname.slice(base.length)}`;
+        if (!Object.hasOwn(handlers, key)) throw new Error(`Unexpected request ${key}`);
+        const handler = handlers[key];
+        if (typeof handler === 'function') {
+            const result = await handler(options);
+            if (result instanceof Response) return result;
+            return Response.json({ ok: true, data: result });
+        }
+        return Response.json({ ok: true, data: handler });
+    }));
+    await act(async () => root.render(
+        <MemoryRouter basename="/mes" initialEntries={['/mes/engineering/master']}>
+            <AuthProvider>
+                <Routes>
+                    <Route path="/engineering/master" element={<Page />} />
+                    <Route path="/engineering/routes/42" element={<h1>版本 B.1 工艺路线</h1>} />
+                </Routes>
+            </AuthProvider>
+        </MemoryRouter>,
+    ));
+}
+
+async function find(predicate, description) {
+    for (let attempts = 0; attempts < 60; attempts++) {
+        const element = predicate();
+        if (element) return element;
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw new Error(`Missing ${description}. Rendered: ${container.textContent}`);
+}
+
+const bySelector = (selector) => find(() => container.querySelector(selector), selector);
+const textButton = (label, scope = container) => [...scope.querySelectorAll('button')].find((element) => element.textContent.trim() === label);
+const button = (label, scope = container) => find(() => textButton(label, scope), `button ${label}`);
+const heading = (label) => find(() => [...container.querySelectorAll('h1,h2,h3')].find((element) => element.textContent === label), label);
+const dialog = (title) => find(() => [...container.querySelectorAll('dialog[open]')].find((element) => (
+    document.getElementById(element.getAttribute('aria-labelledby'))?.textContent === title
+)), `dialog ${title}`);
+
+async function click(label, scope = container) {
+    const target = await button(label, scope);
+    expect(target.disabled).toBe(false);
+    await act(async () => target.click());
+}
+
+async function submit(scope, fields) {
+    const form = scope.querySelector('form');
+    for (const [name, value] of Object.entries(fields)) form.elements[name].value = value;
+    expect(form.checkValidity()).toBe(true);
+    await act(async () => form.requestSubmit());
+}
+
+async function upload(scope, contents, filename) {
+    const file = new File([contents], filename, { type: 'text/csv' });
+    const field = scope.querySelector('input[type="file"]');
+    Object.defineProperty(field, 'files', { configurable: true, value: [file] });
+    await act(async () => field.dispatchEvent(new Event('change', { bubbles: true })));
+    const form = field.form;
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+}
+
+async function select(scope, label, value) {
+    const element = [...scope.querySelectorAll('label')].find((labelElement) => labelElement.textContent === label).control;
+    await act(async () => {
+        element.value = String(value);
+        element.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+}
+
+async function check(scope, label) {
+    const element = [...scope.querySelectorAll('label')].find((labelElement) => labelElement.textContent.includes(label));
+    await act(async () => element.querySelector('input').click());
+}
+
+describe('工程主数据', () => {
+    it('displays the selected product, revision, template and the #97 route canvas link', async () => {
+        await mount(ProductsPage);
+        expect((await bySelector('ul[aria-label="产品列表"]')).textContent).toContain(product.code);
+        expect((await bySelector('table[aria-label="产品版本"] tbody tr')).textContent).toContain('B.1');
+        expect((await bySelector('table[aria-label="工艺模板"] tbody tr')).textContent).toContain(template.name);
+        const link = await bySelector('a[href="/mes/engineering/routes/42"]');
+        expect(link.textContent).toBe('设计工艺路线 →');
+        await act(async () => link.click());
+        expect((await heading('版本 B.1 工艺路线')).textContent).toContain('B.1');
+    });
+
+    it('creates a draft, associates a template and releases the revision', async () => {
+        let revisions = [];
+        const associate = vi.fn(({ body }) => {
+            expect(JSON.parse(body)).toEqual({ process_template_id: 22 });
+            revisions = [{ ...revisions[0], process_template_id: 22 }];
+            return revisions[0];
+        });
+        await mount(ProductsPage, {
+            'GET /products/2/revisions': () => revisions,
+            'POST /products/2/revisions': ({ body }) => {
+                expect(JSON.parse(body)).toMatchObject({ revision_code: 'B.1', process_template_id: null });
+                revisions = [{ ...revision, process_template_id: null, lifecycle_status: 'draft' }];
+                return revisions[0];
+            },
+            'POST /revisions/42/associate-template': associate,
+            'POST /revisions/42/release': () => {
+                revisions = [{ ...revision }];
+                return revisions[0];
+            },
+        });
+        await click('新建草稿版本');
+        await submit(await dialog('新建草稿版本'), { revision_code: 'B.1' });
+        await click('关联模板');
+        await submit(await dialog('关联工艺模板'), { process_template_id: '22' });
+        await find(() => {
+            const release = textButton('发布版本');
+            return release && !release.disabled ? release : null;
+        }, 'enabled release action');
+        await click('发布版本');
+        await click('发布', await dialog('发布产品版本'));
+        expect(associate).toHaveBeenCalledTimes(1);
+        await find(() => container.querySelector('table[aria-label="产品版本"] tbody')?.textContent.includes('已发布'), 'released status');
+    });
+
+    it('separates editable template BOM rows from formal ERP and trial route snapshots', async () => {
+        await mount(ProductsPage, {
+            [`GET ${bomPath}`]: [{ id: 1, material_id: 100, material, quantity_per_unit: '2.0000', scrap_percentage: 3, per: 'unit' }],
+            [`GET ${bomPath}/snapshots`]: {
+                execution_boms: [{ source: 'erp', revision_id: 42, revision_code: 'B.1', source_ref: 'ERP-92', rows: [{ id: 100, code: 'SCREW', qty: 4, step: 10 }] }],
+                trial_route_boms: [{ source: 'trial', revision_id: 42, revision_code: 'B.1', version: 1, rows: [{ id: 100, code: 'SCREW', qty: 3, step: 10 }] }],
+            },
+        });
+        await click('管理 BOM');
+        const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
+        const templateTab = await button('模板 BOM', drawer);
+        expect(templateTab.getAttribute('aria-selected')).toBe('true');
+        const details = await bySelector('table[aria-label="模板 BOM 明细"]');
+        expect(details.textContent).toContain('2.0000');
+        expect((await button('新增 BOM 行', drawer)).disabled).toBe(false);
+
+        await click('ERP / 试制路线 BOM 快照', drawer);
+        const snapshotTab = await button('ERP / 试制路线 BOM 快照', drawer);
+        const panel = document.getElementById(snapshotTab.getAttribute('aria-controls'));
+        expect(snapshotTab.getAttribute('aria-selected')).toBe('true');
+        expect(document.getElementById(templateTab.getAttribute('aria-controls')).hidden).toBe(true);
+        await heading('ERP BOM 快照');
+        expect(panel.textContent).toContain('只读');
+        expect(panel.textContent).toContain('ERP-92');
+        expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('SCREW');
+        expect(textButton('新增 BOM 行', panel)).toBeUndefined();
+    });
+
+    it('uses a quick-created material in an inline template BOM row and preserves it when editing quantities', async () => {
+        const washer = { id: 101, code: 'WASHER', name: '防松垫圈', unit_of_measure: 'pcs', is_active: true };
+        let materials = [material];
+        let rows = [];
+        const updateBom = vi.fn(({ body }) => {
+            const fields = JSON.parse(body);
+            expect(fields).toMatchObject({ quantity_per_unit: '4', template_step_id: 30, notes: '双侧安装' });
+            expect(fields).not.toHaveProperty('material_id');
+            rows = [{ ...rows[0], ...fields }];
+            return rows[0];
+        });
+        await mount(ProductsPage, {
+            'GET /materials': () => materials,
+            'POST /materials': ({ body }) => {
+                expect(JSON.parse(body)).toMatchObject({ code: washer.code, name: washer.name, unit_of_measure: 'pcs' });
+                materials = [...materials, washer];
+                return washer;
+            },
+            [`GET ${bomPath}`]: () => rows,
+            [`POST ${bomPath}`]: ({ body }) => {
+                const fields = JSON.parse(body);
+                expect(fields).toMatchObject({ material_id: 101, quantity_per_unit: '2', scrap_percentage: '2.5', template_step_id: 30 });
+                expect(fields).not.toHaveProperty('unit_of_measure');
+                rows = [{ id: 1, ...fields, material: washer }];
+                return rows[0];
+            },
+            [`PATCH ${bomPath}/1`]: updateBom,
+        });
+        await click('物料主数据');
+        const catalog = await dialog('物料主数据');
+        await submit(catalog, { code: washer.code, name: washer.name });
+        expect(catalog.textContent).toContain('已创建 WASHER');
+        await act(async () => catalog.querySelector('button[aria-label="关闭"]').click());
+        await click('管理 BOM');
+        const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
+        await click('新增 BOM 行', drawer);
+        await select(drawer, '物料', washer.id);
+        expect(drawer.querySelector('input[readonly]').value).toBe('pcs');
+        await submit(drawer, { quantity_per_unit: '2', scrap_percentage: '2.5', template_step_id: '30' });
+        const details = await bySelector('table[aria-label="模板 BOM 明细"]');
+        expect(details.textContent).toContain('WASHER');
+        await click('编辑', details);
+        await submit(drawer, { quantity_per_unit: '4', notes: '双侧安装' });
+        expect(updateBom).toHaveBeenCalledTimes(1);
+        expect(details.textContent).toContain('双侧安装');
+    });
+
+    it('previews multipart CSV errors and commits the corrected preview with the same key on retry', async () => {
+        const token = '01JYDXW1TB69QWY3N4N0YK6GB1';
+        const importedRow = {
+            id: 1, product_type_id: 3, product_type: subProduct, template_step_id: 30,
+            quantity_per_unit: '2.0000', scrap_percentage: 0, per: 'unit',
+        };
+        let bomRows = [];
+        const commit = vi.fn(({ body, headers }) => {
+            expect(JSON.parse(body)).toEqual({ token });
+            expect(headers.get('Idempotency-Key')).toMatch(/^[a-f0-9-]{36}$/i);
+            if (commit.mock.calls.length === 1) throw new Error('Connection closed');
+            expect(headers.get('Idempotency-Key')).toBe(commit.mock.calls[0][0].headers.get('Idempotency-Key'));
+            bomRows = [importedRow];
+            return { created: 1, updated: 0, items: bomRows };
+        });
+        const preview = vi.fn(({ body, headers }) => {
+            expect(body).toBeInstanceOf(FormData);
+            expect(headers.has('Content-Type')).toBe(false);
+            expect([...body.keys()]).toEqual(['file']);
+            if (body.get('file').name === 'invalid.csv') {
+                return { token: null, template_id: 22, can_import: false, rows: [
+                    { row: 2, action: 'error', item: null, errors: { component_product_code: ['Unknown component'] } },
+                ] };
+            }
+            return { token, template_id: 22, can_import: true, rows: [
+                { row: 2, action: 'create', item: importedRow, errors: {} },
+            ] };
+        });
+        await mount(ProductsPage, {
+            [`GET ${bomPath}`]: () => bomRows,
+            [`POST ${bomPath}/import-preview`]: preview,
+            [`POST ${bomPath}/import`]: commit,
+        });
+        await click('管理 BOM');
+        await click('CSV 导入', await dialog('管理 BOM · 装配工艺模板 · V1'));
+        const modal = await dialog('CSV BOM 导入向导');
+        const sample = modal.querySelector('a[download]');
+        expect(sample.href).toContain('component_product_code');
+        expect(sample.href).toContain('step_number');
+        await upload(modal, 'component_product_code,quantity_per_unit,step_number\nINVALID,2,10\n', 'invalid.csv');
+        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('Unknown component');
+        expect((await button('确认导入', modal)).disabled).toBe(true);
+        expect(commit).not.toHaveBeenCalled();
+        await upload(modal, 'component_product_code,quantity_per_unit,step_number\nSUB-001,2,10\n', 'valid.csv');
+        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('有效 · 新增');
+        await click('确认导入', modal);
+        expect(modal.textContent).toContain('网络连接失败');
+        await click('确认导入', modal);
+        expect(modal.textContent).toContain('新增 1 行，更新 0 行');
+        expect(preview).toHaveBeenCalledTimes(2);
+        expect(commit).toHaveBeenCalledTimes(2);
+        expect((await bySelector('table[aria-label="模板 BOM 明细"]')).textContent).toContain('SUB-001');
+    });
+
+    it('creates line 2, syncs its products, and binds multiple capabilities including a newly created entry', async () => {
+        let lines = [line1];
+        let capabilities = [assembly, packing];
+        const createStation = vi.fn(({ body }) => {
+            const values = JSON.parse(body);
+            expect(values).toEqual({
+                code: 'WS-02', name: '第二装配工位', workstation_type_id: 10, execution_capacity: 3, execution_capability_ids: [11, 12],
+            });
+            const workstation = { ...values, id: 9, line_id: 2, is_active: true, terminal_paired: false, craft_bindings: [] };
+            lines = [line1, { ...lines[1], workstations: [workstation] }];
+            return workstation;
+        });
+        await mount(LinesWorkstationsPage, {
+            'GET /lines': () => lines,
+            'GET /capabilities': () => capabilities,
+            'POST /lines': ({ body }) => {
+                expect(JSON.parse(body)).toMatchObject({ code: 'L2', name: '第二产线' });
+                lines = [line1, line2];
+                return line2;
+            },
+            'POST /lines/2/product-types': ({ body }) => {
+                expect(JSON.parse(body)).toEqual({ product_type_ids: [2, 3] });
+                lines = [line1, { ...line2, product_type_ids: [2, 3], product_types: [product, subProduct] }];
+                return lines[1];
+            },
+            'POST /capabilities': ({ body }) => {
+                expect(JSON.parse(body)).toMatchObject({ code: 'LASER', name: '激光标识' });
+                capabilities = [...capabilities, laser];
+                return laser;
+            },
+            'POST /lines/2/workstations': createStation,
+        });
+        await click('新建产线');
+        await submit(await dialog('新建产线'), { code: 'L2', name: '第二产线' });
+        await heading('第二产线');
+        await click('维护适用型号');
+        const mapping = await dialog('适用产品型号');
+        await check(mapping, 'MES-02');
+        await check(mapping, 'SUB-001');
+        await click('保存适用型号', mapping);
+        expect((await bySelector('section.mes-card .mes-badge--teal')).textContent).toContain('MES-02');
+
+        await click('工位能力字典（Capabilities）');
+        await click('新建能力');
+        await submit(await dialog('新建能力'), { code: 'LASER', name: '激光标识' });
+        await find(() => container.querySelector('table[aria-label="工位能力字典"]')?.textContent.includes('LASER'), 'new capability');
+        await click('产线与工位');
+        await click('新建工位');
+        const workstation = await dialog('新建工位');
+        await select(workstation, '主工位类型', 10);
+        await check(workstation, 'PACK');
+        await check(workstation, 'LASER');
+        await submit(workstation, { code: 'WS-02', name: '第二装配工位', execution_capacity: '3' });
+        await find(() => container.querySelector('table[aria-label="工位清单"]')?.textContent.includes('WS-02'), 'new workstation');
+        const table = container.querySelector('table[aria-label="工位清单"]');
+        expect(table.textContent).toContain('包装');
+        expect(table.textContent).toContain('激光标识');
+        expect(table.textContent).toContain('未配对');
+        expect(createStation).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows production configuration while guarding revision and snapshot permissions', async () => {
+        await mount(ProductsPage, { [`GET ${bomPath}`]: [] }, ['tab:production']);
+        expect((await button('新建产品')).disabled).toBe(false);
+        expect((await button('删除产品')).disabled).toBe(false);
+        expect((await button('物料主数据')).disabled).toBe(true);
+        expect((await button('新建草稿版本')).title).toBe('需要产品工程配置权限');
+        await click('管理 BOM');
+        const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
+        expect((await button('新增 BOM 行', drawer)).disabled).toBe(true);
+        await click('ERP / 试制路线 BOM 快照', drawer);
+        expect(drawer.textContent).toContain('无权访问');
+        expect(fetch.mock.calls.some(([url]) => url.endsWith('/bom/snapshots'))).toBe(false);
+    });
+});
