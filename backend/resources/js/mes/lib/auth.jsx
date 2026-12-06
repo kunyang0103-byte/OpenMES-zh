@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, MES_API } from './api.js';
+import { api, MES_API, setApiSession } from './api.js';
 
 const AuthContext = createContext(null);
 
@@ -74,6 +74,7 @@ export function AuthProvider({ children, enabled = true }) {
     const acceptSession = useCallback((response) => {
         request.current?.abort();
         const result = normalizeSession(response);
+        setApiSession(response);
         setSession(result);
         return result;
     }, []);
@@ -85,10 +86,14 @@ export function AuthProvider({ children, enabled = true }) {
         try {
             const response = await api(`${MES_API}/me`, { signal: controller.signal });
             const result = normalizeSession(response);
-            if (!controller.signal.aborted) setSession(result);
+            if (!controller.signal.aborted) {
+                setApiSession(response);
+                setSession(result);
+            }
             return result;
         } catch (error) {
             if (controller.signal.aborted) return null;
+            setApiSession(error.status === 401 ? null : undefined);
             if (error.status === 401) {
                 setSession(guestSession);
                 return guestSession;
@@ -110,6 +115,7 @@ export function AuthProvider({ children, enabled = true }) {
 
     const requirePasswordChange = useCallback(() => {
         request.current?.abort();
+        setApiSession();
         setSession({ status: 'password-change', user: null });
     }, []);
 
@@ -120,6 +126,7 @@ export function AuthProvider({ children, enabled = true }) {
             if (error.status !== 401) throw error;
         }
         request.current?.abort();
+        setApiSession(null);
         setSession(guestSession);
     }, []);
 

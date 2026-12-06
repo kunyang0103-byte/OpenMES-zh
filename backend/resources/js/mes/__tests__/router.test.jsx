@@ -21,14 +21,14 @@ afterEach(async () => {
     vi.unstubAllGlobals();
 });
 
-async function mount(path, permissions, { authenticated = true, role = 'engineer' } = {}) {
+async function mount(path, permissions, { authenticated = true, role = 'engineer', fetcher } = {}) {
     window.history.replaceState(null, '', path);
-    vi.stubGlobal('fetch', vi.fn(async () => (
+    vi.stubGlobal('fetch', vi.fn(fetcher ?? (async () => (
         authenticated ? Response.json({
             ok: true,
             data: { user: { id: 1, name: '测试用户' }, roles: [role], permissions, tenant_id: 12 },
         }) : Response.json({ ok: false }, { status: 401 })
-    )));
+    ))));
     await act(async () => root.render(<MotionConfig reducedMotion="never"><MesRouter /></MotionConfig>));
 }
 
@@ -91,5 +91,60 @@ describe('MES navigation', () => {
         expect((await find('main .mes-alert')).textContent).toContain('内部追溯');
         expect(window.location.pathname + window.location.search).toBe(path);
         expect(container.querySelector('main h2')).toBeNull();
+    });
+});
+
+describe('MES forced password change', () => {
+    it('submits the contract field names and displays validation errors on their inputs', async () => {
+        await mount('/mes/login', [], { fetcher: async (path) => {
+            if (path === '/api/mes/v1/me') {
+                return Response.json({
+                    data: { user: { id: 1 }, tenant_id: null, force_password_change: true },
+                });
+            }
+            return Response.json({
+                errors: { new_password: ['密码不符合规则。'], new_password_confirmation: ['请重新确认新密码。'] },
+            }, { status: 422 });
+        } });
+        const form = await find('form:has([name="new_password"])');
+        form.elements.current_password.value = 'current-secret';
+        form.elements.new_password.value = 'new-secret';
+        form.elements.new_password_confirmation.value = 'different-secret';
+        await act(async () => { form.requestSubmit(); });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(form.textContent).toContain('两次输入的新密码不一致。');
+
+        form.elements.new_password_confirmation.value = 'new-secret';
+        await act(async () => { form.requestSubmit(); });
+        const [path, { body, method }] = fetch.mock.calls[1];
+        expect(path).toBe('/api/mes/v1/auth/change-password');
+        expect(method).toBe('POST');
+        expect(JSON.parse(body)).toEqual({
+            current_password: 'current-secret',
+            new_password: 'new-secret',
+            new_password_confirmation: 'new-secret',
+        });
+        const description = (field) => document.getElementById(form.elements[field].getAttribute('aria-describedby')).textContent;
+        expect(description('new_password')).toBe('密码不符合规则。');
+        expect(description('new_password_confirmation')).toBe('请重新确认新密码。');
+    });
+});
+
+describe('MES mobile upload grant', () => {
+    it.each([
+        ['/mes/mobile-upload#token=fragment-grant', 'fragment-grant'],
+        ['/mes/mobile-upload/path-grant#token=fragment-grant', 'fragment-grant'],
+        ['/mes/mobile-upload/path-grant', 'path-grant'],
+        ['/mes/mobile-photo#token=old-qr-grant', 'old-qr-grant'],
+    ])('clears the URL before requesting upload metadata from %s', async (url, token) => {
+        await mount(url, [], { fetcher: async (path, options) => {
+            expect(window.location.pathname + window.location.hash).toBe('/mes/mobile-upload');
+            expect(path).toBe('/api/mes/v1/mobile-photo');
+            expect(options.headers.get('Authorization')).toBe(`MesPhoto ${token}`);
+            expect(options.credentials).toBe('omit');
+            return Response.json({ data: { field_label: '拍摄照片', max_bytes: 1024, media_types: ['image/png'] } });
+        } });
+        expect((await find('input[type="file"]')).accept).toBe('image/png');
+        expect(fetch).toHaveBeenCalledTimes(1);
     });
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Camera } from 'lucide-react';
 import { useLocation, useParams } from 'react-router-dom';
 import { PageTransition } from '../components/MotionPrimitives.jsx';
@@ -12,7 +12,7 @@ import { usePolledResource } from '../lib/realtime.js';
 export default function MobileUploadPage() {
     const params = useParams();
     const { hash } = useLocation();
-    const [token] = useState(() => params.token ?? new URLSearchParams(hash.slice(1)).get('token'));
+    const [token] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('token') || params.token);
     const selection = useRef(null);
     const upload = useRef(null);
     const [pending, setPending] = useState(false);
@@ -23,9 +23,9 @@ export default function MobileUploadPage() {
         return response.data ?? response;
     }, { deps: [token], enabled: Boolean(token), intervalMs: 0 });
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         if (hash || params.token) {
-            window.history.replaceState(window.history.state, '', '/mes/mobile-photo');
+            window.history.replaceState(window.history.state, '', '/mes/mobile-upload');
         }
         return () => upload.current?.abort();
     }, [hash, params.token]);

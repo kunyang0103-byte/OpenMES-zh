@@ -79,7 +79,7 @@ function RouteContent({ children }) {
 
 export function MesRoutes() {
     const { pathname } = useLocation();
-    const standaloneGrant = pathname.startsWith('/mobile-upload/') || pathname === '/mobile-photo';
+    const standaloneGrant = ['/mobile-upload', '/mobile-photo'].includes(pathname) || pathname.startsWith('/mobile-upload/');
 
     return (
         <AuthProvider enabled={!standaloneGrant && pathname !== '/terminal'}>
@@ -88,7 +88,7 @@ export function MesRoutes() {
                     <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
                     <Route path="/terminal" element={<RouteContent><TerminalPage /></RouteContent>} />
                     <Route path="/wallboard" element={<RequireSession><RouteContent><RequirePermission page={pages.wallboard}><WallboardPage /></RequirePermission></RouteContent></RequireSession>} />
-                    <Route path="/mobile-upload/:token" element={<RouteContent><MobileUploadPage /></RouteContent>} />
+                    <Route path="/mobile-upload/:token?" element={<RouteContent><MobileUploadPage /></RouteContent>} />
                     <Route path="/mobile-photo" element={<RouteContent><MobileUploadPage /></RouteContent>} />
                     <Route element={<Workspace />}>
                         <Route index element={<RouteContent><HomeEntry /></RouteContent>} />

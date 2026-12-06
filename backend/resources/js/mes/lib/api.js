@@ -12,6 +12,39 @@ export class ApiError extends Error {
 
 let csrfToken = '';
 let csrfRefresh;
+let currentActor;
+
+const sessionUrl = `${MES_API}/me`;
+const stationSessionUrl = '/station-terminal/session';
+
+function actorIdentity(response) {
+    const session = response?.data ?? response;
+    const user = session?.user ?? session;
+    const tenantId = session?.tenant_id === undefined ? user?.tenant_id : session.tenant_id;
+    if (user?.id && tenantId !== undefined) return { userId: user.id, tenantId };
+}
+
+// null represents a confirmed guest, while undefined means the session is unknown.
+export function setApiSession(response) {
+    currentActor = response === null ? null : actorIdentity(response);
+}
+
+function sameActor(expected, actual) {
+    return expected === actual || Boolean(
+        expected && actual && expected.userId === actual.userId && expected.tenantId === actual.tenantId
+    );
+}
+
+function stationIdentity(response) {
+    const session = response?.data ?? response;
+    if (session?.station?.id && Number.isInteger(session.revision) && session.personal_login === false) {
+        return {
+            stationId: session.station.id,
+            revision: session.revision,
+            workerSession: session.worker?.session_id ?? null,
+        };
+    }
+}
 
 function csrfMeta() {
     return globalThis.document?.querySelector('meta[name="csrf-token"]');
@@ -46,7 +79,7 @@ async function request(path, options) {
     }
 }
 
-async function readJson(response) {
+async function readJson(response, syncCsrf = true) {
     const { status } = response;
     if (response.redirected || response.type === 'opaqueredirect' || (status >= 300 && status < 400)) {
         throw new ApiError('接口返回了重定向，请检查当前会话。', { status, code: 'unexpected_redirect' });
@@ -69,7 +102,9 @@ async function readJson(response) {
             details: data,
         });
     }
-    updateCsrfToken(response.headers.get('X-CSRF-TOKEN') ?? data?.csrf_token ?? data?.data?.csrf_token);
+    if (syncCsrf) {
+        updateCsrfToken(response.headers.get('X-CSRF-TOKEN') ?? data?.csrf_token ?? data?.data?.csrf_token);
+    }
     return data;
 }
 
@@ -78,13 +113,12 @@ async function fetchCsrfToken() {
     for (const path of [`${MES_API}/csrf-token`, '/station-terminal/csrf-token']) {
         try {
             const response = await request(path, { headers: jsonHeaders(), cache: 'no-store' });
-            const data = await readJson(response);
+            const data = await readJson(response, false);
             const token = response.headers.get('X-CSRF-TOKEN') ?? data?.csrf_token ?? data?.token
                 ?? data?.data?.csrf_token ?? data?.data?.token;
             if (typeof token !== 'string' || !token) {
                 throw new ApiError('接口未提供新的会话令牌。', { code: 'missing_csrf_token' });
             }
-            updateCsrfToken(token);
             return token;
         } catch (failure) {
             error = failure;
@@ -101,11 +135,45 @@ function refreshCsrfToken(previousToken) {
     return csrfRefresh;
 }
 
+async function canRetryWrite(path, { actor, station, stationToken }, signal) {
+    const options = { headers: jsonHeaders(), cache: 'no-store', signal };
+    if (station || stationToken) {
+        const current = stationIdentity(await readJson(await request(stationSessionUrl, options), false));
+        return Boolean(current
+            && (!stationToken || current.workerSession === stationToken)
+            && (!station || (current.stationId === station.stationId
+                && current.revision === station.revision && current.workerSession === station.workerSession)));
+    }
+
+    // Only the initial credential-based entry points can be retried as a guest.
+    // A 401 from /me cannot identify the account behind a pending 2FA challenge.
+    const guestLogin = actor === null && [`${MES_API}/auth/login`, `${MES_API}/auth/pin`].includes(path);
+    if (path.startsWith('/station-terminal/') || (!actor && !guestLogin) || !sameActor(actor, currentActor)) return false;
+    const response = await request(sessionUrl, options);
+    const activeActor = response.status === 401 ? null : actorIdentity(await readJson(response, false));
+    return sameActor(actor, activeActor) && sameActor(actor, currentActor);
+}
+
+async function verifyWriteSession(path, session, signal) {
+    let cause;
+    try {
+        if (await canRetryWrite(path, session, signal)) return;
+    } catch (error) {
+        signal?.throwIfAborted();
+        cause = error;
+    }
+    throw new ApiError('当前登录人员、组织或工位会话已变化或无法确认，请刷新后重新提交。', {
+        status: 409, code: 'session_changed', cause,
+    });
+}
+
 /**
  * Fetch JSON from a same-origin endpoint. Plain objects are serialized as JSON.
  * Pass FormData directly so the browser can set the multipart boundary.
+ * Badge transitions take the displayed stationSession. Worker writes carry
+ * X-Station-Session in their headers.
  */
-export async function api(path, { body, headers, ...options } = {}) {
+export async function api(path, { body, headers, stationSession, ...options } = {}) {
     const origin = globalThis.location?.origin ?? 'https://mes.invalid';
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')
         || new URL(path, origin).origin !== origin) {
@@ -114,8 +182,16 @@ export async function api(path, { body, headers, ...options } = {}) {
     const payload = body == null || body instanceof FormData || typeof body === 'string'
         ? body
         : JSON.stringify(body);
+    const originalHeaders = new Headers(headers);
+    const method = (options.method ?? 'GET').toUpperCase();
+    const isWrite = !['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method);
+    const originalSession = {
+        actor: currentActor,
+        station: stationIdentity(stationSession),
+        stationToken: originalHeaders.get('X-Station-Session'),
+    };
     const send = (token) => request(path, {
-        ...options, credentials: 'same-origin', body: payload, headers: jsonHeaders(headers, token, payload),
+        ...options, credentials: 'same-origin', body: payload, headers: jsonHeaders(originalHeaders, token, payload),
     });
     const token = readCsrfToken();
     const response = await send(token);
@@ -123,6 +199,9 @@ export async function api(path, { body, headers, ...options } = {}) {
 
     const refreshed = await refreshCsrfToken(token);
     options.signal?.throwIfAborted();
+    if (isWrite) await verifyWriteSession(path, originalSession, options.signal);
+    options.signal?.throwIfAborted();
+    updateCsrfToken(refreshed);
     return readJson(await send(refreshed));
 }
 

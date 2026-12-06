@@ -47,7 +47,9 @@ export default function TerminalPage() {
         const feedbackId = ++scanNumber.current;
         setSending(true);
         try {
-            const result = await api('/station-terminal/badge', { method: 'POST', body: { code, intent, revision } });
+            const result = await api('/station-terminal/badge', {
+                method: 'POST', body: { code, intent, revision }, stationSession: session.data,
+            });
             setFeedback({
                 feedbackId, status: 'success', message: result.status === 'left' ? '已离岗。' : `${result.worker?.name ?? '员工'}已上岗。`,
             });

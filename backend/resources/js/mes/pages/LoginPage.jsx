@@ -42,8 +42,8 @@ export default function LoginPage() {
         setError(null);
 
         try {
-            if (mode === 'changePassword' && body.password !== body.password_confirmation) {
-                setError({ details: { errors: { password_confirmation: ['两次输入的新密码不一致。'] } } });
+            if (mode === 'changePassword' && body.new_password !== body.new_password_confirmation) {
+                setError({ details: { errors: { new_password_confirmation: ['两次输入的新密码不一致。'] } } });
                 return;
             }
             const response = await api(`${MES_API}/auth/${credential.endpoint}`, { method: 'POST', body });
@@ -57,7 +57,8 @@ export default function LoginPage() {
                 return;
             }
             if (data?.state === 'password_change_required') {
-                auth.requirePasswordChange();
+                if (data.session) auth.acceptSession({ ...data.session, force_password_change: true });
+                else auth.requirePasswordChange();
                 return;
             }
 
@@ -136,8 +137,8 @@ export default function LoginPage() {
                         )}
                         {mode === 'changePassword' && <>
                             <Input label="当前密码" name="current_password" autoComplete="current-password" type="password" error={fieldError('current_password')} required />
-                            <Input label="新密码" name="password" autoComplete="new-password" type="password" error={fieldError('password')} required />
-                            <Input label="确认新密码" name="password_confirmation" autoComplete="new-password" type="password" error={fieldError('password_confirmation')} required />
+                            <Input label="新密码" name="new_password" autoComplete="new-password" type="password" error={fieldError('new_password')} required />
+                            <Input label="确认新密码" name="new_password_confirmation" autoComplete="new-password" type="password" error={fieldError('new_password_confirmation')} required />
                         </>}
                         <Button type="submit" disabled={pending || auth.status === 'loading'} className="mes-login__submit">
                             {pending ? '正在提交…' : credential.submit}<ArrowRight size={18} aria-hidden="true" />
