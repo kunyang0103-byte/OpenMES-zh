@@ -74,6 +74,7 @@ class ShippingController
             'shipment-confirm' => 'confirm', 'shipment-cancel' => 'cancel', default => 'load',
         };
         Gate::authorize($permission, $row);
+        $this->dispatch->authorizeShipmentOrders($row, $actor);
         if ($permission === 'cancel') {
             return ExecutionJson::success($this->shipment($this->loading->cancel($row)));
         }

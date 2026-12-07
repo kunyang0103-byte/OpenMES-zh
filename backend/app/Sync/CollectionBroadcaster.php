@@ -6,6 +6,7 @@ use App\Events\CollectionChanged;
 use App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
+use WeakMap;
 
 /**
  * Central write-path for Reverb sync: maps each synced collection to its model
@@ -244,6 +245,35 @@ class CollectionBroadcaster
                     }
                 });
             }
+        }
+
+        Models\Line::softDeleted(fn (Models\Line $line) => self::broadcastLineShifts($line, 'delete'));
+        Models\Line::restored(fn (Models\Line $line) => self::broadcastLineShifts($line, 'upsert'));
+
+        // A hard delete clears shifts.line_id through the foreign key. Capture
+        // the shifts beforehand so clients also see their new shared scope.
+        $detachedShifts = new WeakMap;
+        Models\Line::forceDeleting(function (Models\Line $line) use ($detachedShifts) {
+            if (self::$muted === 0) {
+                $detachedShifts[$line] = Models\Shift::where('line_id', $line->id)->pluck('id');
+            }
+        });
+        Models\Line::forceDeleted(function (Models\Line $line) use ($detachedShifts) {
+            if (isset($detachedShifts[$line])) {
+                Models\Shift::whereKey($detachedShifts[$line])->whereNull('line_id')->each(
+                    fn (Models\Shift $shift) => self::broadcastChange('shifts', 'upsert', $shift),
+                );
+                unset($detachedShifts[$line]);
+            }
+        });
+    }
+
+    private static function broadcastLineShifts(Models\Line $line, string $op): void
+    {
+        if (self::$muted === 0) {
+            Models\Shift::where('line_id', $line->id)->each(
+                fn (Models\Shift $shift) => self::broadcastChange('shifts', $op, $shift),
+            );
         }
     }
 

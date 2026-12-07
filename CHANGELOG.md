@@ -19,6 +19,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Shared tools and line shift deletions stay in sync. MES shipping writes and replays use the same line access checks, and OEE excludes downtime reasons from other tenant scopes.
 - Standalone installations can view the production wallboard and manage shift staffing without a tenant record.
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.
 - Same-origin engineering document requests can use the existing browser session on preview deployments with custom ports.

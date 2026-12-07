@@ -27,6 +27,7 @@ class SalesDispatchService
         $lines = DB::table('execution_sales_lines')->where('tenant_key', $actor->tenant_id ?? 0)->where('order_no', $salesOrder)
             ->where('active', true)->orderBy('id')->lockForUpdate()->get()->keyBy('line_no');
         if ($existing = Shipment::where('tenant_id', $actor->tenant_id)->where('shipment_no', $number)->lockForUpdate()->first()) {
+            $this->authorizeShipmentOrders($existing, $actor);
             $previous = DB::table('execution_dispatch_units as d')->join('execution_sales_lines as s', 's.id', '=', 'd.sales_line_id')
                 ->join('execution_cards as c', 'c.id', '=', 'd.card_id')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
                 ->where('d.shipment_id', $existing->id)->get(['s.line_no', 'u.serial_no'])->map(fn ($r) => [$r->line_no, $r->serial_no])->all();
@@ -42,7 +43,7 @@ class SalesDispatchService
             Execution::require((bool) $line, 'ERP 快照中没有该销售单的有效行。');
             $unit = Execution::lookup($row['serial'], $actor);
             Execution::require($unit && $unit->serial_no === $row['serial'], '请扫描有效的成品 SN。');
-            $this->shippingOrder((int) $unit->work_order_id, $actor, true);
+            Execution::order($unit->work_order_id, $actor);
             $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
             app(FinishedGoodsService::class)->assertStored($unit);
             $card = Execution::card($unit);
@@ -79,6 +80,15 @@ class SalesDispatchService
         }
 
         return $shipment;
+    }
+
+    public function authorizeShipmentOrders(Shipment $shipment, User $actor): void
+    {
+        $orders = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+            ->where('d.shipment_id', $shipment->id)->distinct()->pluck('c.work_order_id');
+        foreach ($orders as $order) {
+            Execution::order($order, $actor, lock: false);
+        }
     }
 
     public function scanPackage(string $barcode, User $actor, ?string $salesOrder = null): array
@@ -124,6 +134,7 @@ class SalesDispatchService
         }
 
         $container = $this->container($package);
+
         return [...$container, 'rows' => $rows];
     }
 
@@ -234,7 +245,7 @@ class SalesDispatchService
             $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_ISSUE, 'warehouse_id' => $first->warehouse_id, 'work_order_id' => $order->id,
                 'notes' => $shipment->shipment_no, 'lines' => [['product_type_id' => $order->product_type_id, 'quantity' => $group->count(), 'unit_of_measure' => 'pcs']]], $actor);
             DB::table('execution_dispatch_units')->whereIn('id', $group->pluck('id'))->update(['issue_document_id' => $doc->id]);
-            $stock->post($doc,$actor);
+            $stock->post($doc, $actor);
         }
     }
 }

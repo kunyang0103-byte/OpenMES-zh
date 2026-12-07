@@ -16,6 +16,7 @@ use App\Models\User;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\Testing\TestReportService;
@@ -179,11 +180,7 @@ class ExecutionReplayAuthorization
         if ($item = $request->route('item')) {
             $shipment->items()->where('tenant_id', $actor->tenant_id)->findOrFail($item);
         }
-        $orders = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
-            ->where('d.shipment_id', $id)->distinct()->pluck('c.work_order_id');
-        foreach ($orders as $order) {
-            Execution::order($order, $actor, lock: false);
-        }
+        app(SalesDispatchService::class)->authorizeShipmentOrders($shipment, $actor);
 
         return $shipment;
     }

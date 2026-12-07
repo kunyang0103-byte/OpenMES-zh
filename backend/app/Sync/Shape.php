@@ -123,13 +123,13 @@ abstract class Shape
         }
 
         if (isset(self::PARENTS[$table])) {
-            self::constrainParentTenant($query, $table, $tenantId);
+            self::constrainParentTenant($query, $table, $tenantId, includeSharedTools: $table === 'tools');
         } else {
             $query->whereRaw('1 = 0');
         }
     }
 
-    private static function constrainParentTenant(Builder $query, string $table, ?int $tenantId): void
+    private static function constrainParentTenant(Builder $query, string $table, ?int $tenantId, bool $includeSharedTools = false): void
     {
         $parents = self::PARENTS[$table] ?? null;
         if ($parents === null) {
@@ -138,11 +138,16 @@ abstract class Shape
             return;
         }
 
-        $query->where(function (Builder $owned) use ($table, $parents, $tenantId) {
+        $query->where(function (Builder $owned) use ($table, $parents, $tenantId, $includeSharedTools) {
             $empty = [];
             foreach ($parents as $key => $parent) {
                 $lookup = self::parentQuery($parent)->select($parent.'.id')->whereColumn($parent.'.id', $table.'.'.$key);
-                self::constrainParentTenant($lookup, $parent, $tenantId);
+                if ($includeSharedTools) {
+                    $lookup->where(fn (Builder $types) => $types->whereNull('workstation_types.tenant_key')
+                        ->orWhere('workstation_types.tenant_key', $tenantId ?? 0));
+                } else {
+                    self::constrainParentTenant($lookup, $parent, $tenantId);
+                }
                 $owned->orWhere(fn (Builder $option) => $option->whereNull($empty)->whereExists($lookup));
                 $empty[] = $table.'.'.$key;
             }
@@ -168,7 +173,16 @@ abstract class Shape
         }
 
         if ($table === 'shifts' && ($row['line_id'] ?? null) === null) {
-            return ['g', '0', ...DB::table('tenants')->pluck('id')->map(fn ($id) => (string) $id)->all()];
+            return ['g', ...self::tenantChannels()];
+        }
+
+        if ($table === 'tools' && ($row['workstation_type_id'] ?? null) !== null) {
+            $type = self::parentQuery('workstation_types', $deleting)->find($row['workstation_type_id']);
+            if ($type === null) {
+                return [];
+            }
+
+            return $type->tenant_key === null ? self::tenantChannels() : [(string) $type->tenant_key];
         }
 
         if ($table === 'workstation_types' || $this->hasTenant() || isset(self::PARENTS[$table])) {
@@ -179,6 +193,12 @@ abstract class Shape
         }
 
         return [];
+    }
+
+    /** @return list<string> */
+    private static function tenantChannels(): array
+    {
+        return ['0', ...DB::table('tenants')->pluck('id')->map(fn ($id) => (string) $id)->all()];
     }
 
     private static function resolveRowChannel(string $table, array $row, string $standalone, bool $deleting): ?string

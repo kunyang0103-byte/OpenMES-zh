@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Concerns\HasTenant;
+use App\Models\Relations\DowntimeReasonRelation;
 use App\Support\TenantContext;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -83,7 +84,9 @@ class ProductionDowntime extends Model
 
     public function reason(): BelongsTo
     {
-        return $this->belongsTo(DowntimeReason::class, 'downtime_reason_id');
+        $reason = $this->newRelatedInstance(DowntimeReason::class);
+
+        return new DowntimeReasonRelation($reason->newQuery(), $this, 'downtime_reason_id', $reason->getKeyName(), 'reason');
     }
 
     public function shift(): BelongsTo

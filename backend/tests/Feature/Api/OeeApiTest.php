@@ -9,7 +9,9 @@ use App\Models\OeeRecord;
 use App\Models\ProductionDowntime;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Production\DowntimeService;
 use App\Services\Production\ShiftMonitorService;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
@@ -96,6 +98,53 @@ class OeeApiTest extends TestCase
         $kinds = collect($response->json('data'))->pluck('kind')->all();
         $this->assertContains(DowntimeKind::Planned->value, $kinds);
         $this->assertContains(DowntimeKind::Unplanned->value, $kinds);
+    }
+
+    public function test_headless_downtime_aggregation_and_relations_exclude_foreign_reasons(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $foreignTenant = Tenant::factory()->create();
+        $date = Carbon::parse('2026-12-07 10:00:00');
+        $service = app(DowntimeService::class);
+        $standaloneLoss = DowntimeReason::factory()->unplanned()->create();
+        $standalonePlanned = DowntimeReason::factory()->planned()->create();
+        $tenantLoss = DowntimeReason::factory()->unplanned()->create(['tenant_id' => $tenant->id]);
+        $tenantPlanned = DowntimeReason::factory()->planned()->create(['tenant_id' => $tenant->id]);
+        $foreignLoss = DowntimeReason::factory()->unplanned()->create(['tenant_id' => $foreignTenant->id]);
+        $foreignPlanned = DowntimeReason::factory()->planned()->create(['tenant_id' => $foreignTenant->id]);
+        $validIds = [];
+
+        foreach ([
+            [null, $standaloneLoss, $standalonePlanned, $tenantLoss, $tenantPlanned],
+            [$tenant->id, $tenantLoss, $tenantPlanned, $foreignLoss, $foreignPlanned],
+            [$foreignTenant->id, $foreignLoss, $foreignPlanned, $standaloneLoss, $standalonePlanned],
+        ] as [$tenantId, $loss, $planned, $otherLoss, $otherPlanned]) {
+            $line = Line::factory()->create(['tenant_id' => $tenantId]);
+            $downtimes = ProductionDowntime::factory()->state([
+                'line_id' => $line->id, 'tenant_id' => $tenantId, 'started_at' => $date, 'ended_at' => $date->copy()->addMinutes(15),
+            ]);
+            $valid = $downtimes->create(['downtime_reason_id' => $loss->id, 'duration_minutes' => 15]);
+            $downtimes->create(['downtime_reason_id' => $planned->id, 'duration_minutes' => 10]);
+            $legacy = $downtimes->create(['downtime_reason_id' => $loss->id, 'duration_minutes' => 45]);
+            $legacyPlanned = $downtimes->create(['downtime_reason_id' => $planned->id, 'duration_minutes' => 60]);
+            DB::table('production_downtimes')->where('id', $legacy->id)->update(['downtime_reason_id' => $otherLoss->id]);
+            DB::table('production_downtimes')->where('id', $legacyPlanned->id)->update(['downtime_reason_id' => $otherPlanned->id]);
+
+            $this->assertNull($legacy->fresh()->reason);
+            $this->assertSame(15, $service->getLossMinutes($line->id, $date));
+            $this->assertSame(10, $service->getPlannedMinutes($line->id, $date));
+            $breakdown = $service->getByReason($line->id, $date->copy(), $date->copy());
+            $this->assertSame([$loss->code, $planned->code], array_column($breakdown, 'code'));
+            $this->assertSame([15, 10], array_column($breakdown, 'total_minutes'));
+            $validIds[$valid->id] = $loss->id;
+            $validIds[$legacy->id] = null;
+        }
+
+        // Both a valid link and a mismatched link reference each reason in this eager load.
+        $loaded = ProductionDowntime::with('reason:id,name')->findMany(array_keys($validIds))->keyBy('id');
+        foreach ($validIds as $id => $reasonId) {
+            $this->assertSame($reasonId, $loaded[$id]->reason?->id);
+        }
     }
 
     public function test_reasons_and_assignments_are_isolated_in_both_directions(): void

@@ -123,6 +123,8 @@ class DowntimeService
         return ProductionDowntime::where('line_id', $lineId)
             ->whereBetween('started_at', [$dateFrom->startOfDay(), $dateTo->endOfDay()])
             ->whereNotNull('duration_minutes')
+            ->where(fn ($q) => $q->whereNull('downtime_reason_id')
+                ->orWhereHas('reason', fn ($reason) => $reason->withTrashed()))
             ->with('reason')
             ->get()
             ->groupBy('downtime_reason_id')

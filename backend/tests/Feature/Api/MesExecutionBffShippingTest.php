@@ -3,15 +3,21 @@
 namespace Tests\Feature\Api;
 
 use App\Http\Requests\Api\Mes\Execution\ExecutionReceipt;
+use App\Models\Batch;
+use App\Models\Line;
 use App\Models\Pallet;
+use App\Models\ProductRevision;
+use App\Models\SerialUnit;
 use App\Models\Shipment;
 use App\Models\ShipmentItem;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -26,6 +32,59 @@ class MesExecutionBffShippingTest extends TestCase
             ['scan', false], ['unload', false], ['confirm', false], ['cancel', false],
             ['scan', true], ['unload', true], ['confirm', true], ['cancel', true],
         ];
+    }
+
+    public function test_shipping_dispatch_writes_and_replay_require_the_order_line(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $tenant = Tenant::factory()->create();
+        $line = Line::factory()->create(['tenant_id' => $tenant->id]);
+        $order = WorkOrder::factory()->for($line)->create(['tenant_id' => $tenant->id]);
+        $revision = ProductRevision::factory()->create(['product_type_id' => $order->product_type_id]);
+        $unit = SerialUnit::factory()->for($order)->create(['tenant_id' => $tenant->id]);
+        $batch = Batch::factory()->for($order)->create();
+        $releaseId = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id,
+            'version' => 1, 'plan' => '{}', 'created_at' => now(),
+        ]);
+        $cardId = DB::table('execution_cards')->insertGetId([
+            'work_order_id' => $order->id, 'release_id' => $releaseId,
+            'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'ordinal' => 1,
+        ]);
+        $salesLineId = DB::table('execution_sales_lines')->insertGetId([
+            'tenant_key' => $tenant->id, 'order_no' => 'SO-1', 'line_no' => '1', 'customer_code' => 'CUSTOMER-1',
+            'product_type_id' => $order->product_type_id, 'revision' => $revision->revision_code,
+            'quantity' => 1, 'active' => true, 'snapshot_at' => now(),
+        ]);
+        [$url, $payload, $shipment, $item] = $this->shipmentCommand('unload', $tenant->id);
+        $shipment->update(['erp_reference' => 'SO-1']);
+        DB::table('execution_dispatch_units')->insert([
+            'sales_line_id' => $salesLineId, 'card_id' => $cardId, 'shipment_id' => $shipment->id,
+        ]);
+        $shipper = User::factory()->create(['tenant_id' => $tenant->id])->assignRole('Operator')->givePermissionTo(Execution::SHIP);
+        $this->actingAs($shipper);
+
+        foreach ([
+            [$url, $payload],
+            ["/api/mes/v1/shipping/shipments/{$shipment->id}/scan", ['code' => $item->identifier]],
+            ["/api/mes/v1/shipping/shipments/{$shipment->id}/confirm", []],
+            ['/api/mes/v1/shipping/shipments', [
+                'shipment_no' => $shipment->shipment_no, 'sales_order' => 'SO-1',
+                'rows' => [['line' => '1', 'serial' => $unit->serial_no]],
+            ]],
+        ] as [$endpoint, $input]) {
+            $this->postJson($endpoint, $input, ['Idempotency-Key' => (string) Str::uuid()])->assertNotFound();
+            $legacy = $this->recordLegacyReceipt($endpoint, $input, $shipper, ['id' => $shipment->id]);
+            $this->postJson($endpoint, $input, $legacy)->assertNotFound();
+        }
+
+        $this->assertNotNull($item->fresh()->loaded_at);
+        $this->assertDatabaseCount('shipment_scans', 0);
+        $shipper->lines()->attach($line);
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+        $result = $this->postJson($url, $payload, $key)->assertOk()->json();
+        $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($result);
+        $this->assertNull($item->fresh()->loaded_at);
     }
 
     #[DataProvider('writes')]
@@ -67,15 +126,15 @@ class MesExecutionBffShippingTest extends TestCase
         ]);
         $suffix = $command === 'unload' ? "items/{$item->id}/unload" : $command;
 
-        return ["/api/mes/v1/shipping/shipments/{$shipment->id}/{$suffix}", $command === 'scan' ? ['code' => $pallet->pallet_no] : []];
+        return ["/api/mes/v1/shipping/shipments/{$shipment->id}/{$suffix}", $command === 'scan' ? ['code' => $pallet->pallet_no] : [], $shipment, $item];
     }
 
-    private function recordLegacyReceipt(string $url, array $payload, User $actor): array
+    private function recordLegacyReceipt(string $url, array $payload, User $actor, array $data = []): array
     {
         $key = (string) Str::uuid();
         $request = Request::create($url, 'POST', $payload, server: ['HTTP_IDEMPOTENCY_KEY' => $key]);
         $request->setUserResolver(fn () => $actor);
-        app(ExecutionReceipt::class)->handle($request, fn () => response()->json(['ok' => true, 'data' => []]));
+        app(ExecutionReceipt::class)->handle($request, fn () => response()->json(['ok' => true, 'data' => $data]));
 
         return ['Idempotency-Key' => $key];
     }
