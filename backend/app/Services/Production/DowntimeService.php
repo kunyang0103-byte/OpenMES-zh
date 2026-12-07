@@ -32,6 +32,7 @@ class DowntimeService
             'started_at' => now(),
             'notes' => $notes,
             'reported_by' => $user->id,
+            'tenant_id' => $user->tenant_id,
         ]);
     }
 

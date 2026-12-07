@@ -170,7 +170,7 @@ class MesStandaloneModeTest extends TestCase
             $unit = SerialUnit::factory()->create(['tenant_id' => $tenantId, 'work_order_id' => $order->id,
                 'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
             $stop = ProductionDowntime::factory()->create(['tenant_id' => $tenantId, 'line_id' => $line->id,
-                'workstation_id' => $station->id, 'downtime_reason_id' => $reason->id, 'needs_reason' => true]);
+                'workstation_id' => $station->id, 'downtime_reason_id' => ($tenantId === null ? $reason : $privateReason)->id, 'needs_reason' => true]);
             $admin = User::factory()->admin()->create(['tenant_id' => $tenantId]);
             $afterSales = User::factory()->create(['tenant_id' => $tenantId, 'force_password_change' => false])->assignRole(ShippedUnitTrace::ROLE);
             $installations[] = compact('admin', 'afterSales', 'stop', 'unit');

@@ -39,22 +39,12 @@ class AuthenticateApiKey
             return $this->unauthorized(__('Source IP not allowed for this API key.'));
         }
 
-        // Establish tenant scope for this headless request before any query runs.
-        $this->tenant->set($key->tenant_id);
+        return $this->tenant->within($key->tenant_id, function () use ($key, $next, $request) {
+            $request->attributes->set('api_key', $key);
+            $key->markUsed();
 
-        $request->attributes->set('api_key', $key);
-        $key->markUsed();
-
-        return $next($request);
-    }
-
-    /**
-     * Clear the tenant context after the response is sent so a reused Octane
-     * worker never carries one request's tenant into the next.
-     */
-    public function terminate(Request $request, Response $response): void
-    {
-        $this->tenant->clear();
+            return $next($request);
+        });
     }
 
     private function extractKey(Request $request): ?string

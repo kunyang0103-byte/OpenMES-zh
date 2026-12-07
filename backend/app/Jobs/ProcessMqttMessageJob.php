@@ -50,11 +50,8 @@ class ProcessMqttMessageJob implements ShouldQueue
         // Now scope the whole run to the device's tenant, so a payload-supplied
         // line_id can never reach another tenant's work order, and load the
         // topics/mappings under that tenant.
-        $previousTenant = $tenant->id();
-        $tenant->set($connection->tenant_id);
-        $connection->load(['activeTopics.activeMappings']);
-
-        try {
+        $tenant->within($connection->tenant_id, function () use ($connection, $parser, $executor) {
+            $connection->load(['activeTopics.activeMappings']);
             // Every topic definition that matches (supports wildcards) runs
             // its mappings — `hall1/#` logging and `hall1/press3/count`
             // counting both see the count message.
@@ -129,8 +126,6 @@ class ProcessMqttMessageJob implements ShouldQueue
             if ($message->id % 100 === 0) {
                 MachineMessage::pruneForConnection($this->connectionId, 10000);
             }
-        } finally {
-            $tenant->set($previousTenant);
-        }
+        });
     }
 }

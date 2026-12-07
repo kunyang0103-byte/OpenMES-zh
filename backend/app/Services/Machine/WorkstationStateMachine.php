@@ -166,7 +166,7 @@ class WorkstationStateMachine
             return;
         }
 
-        $reason = $this->autoReasonFor($state);
+        $reason = $this->autoReasonFor($state, $workstation->tenant_id);
 
         // An unplanned stop the machine reported is a fact without an
         // explanation: the AUTO-* reason keeps OEE arithmetic honest, but the
@@ -182,6 +182,7 @@ class WorkstationStateMachine
             'shift_id' => $this->currentShiftId($workstation, $at),
             'started_at' => $at,
             'notes' => __('Auto-recorded from machine state :state', ['state' => $state]),
+            'tenant_id' => $workstation->tenant_id,
         ]);
     }
 
@@ -214,7 +215,7 @@ class WorkstationStateMachine
      * CLEANING/MAINTENANCE are planned (scheduled) downtime, so OEE treats them
      * as schedule loss, not availability loss (#87). Reasons are provisioned once.
      */
-    private function autoReasonFor(string $state): DowntimeReason
+    private function autoReasonFor(string $state, ?int $tenantId): DowntimeReason
     {
         $map = [
             WorkstationState::FAULT => ['code' => 'AUTO-FAULT', 'name' => 'Machine fault (auto)', 'kind' => DowntimeKind::Unplanned->value],
@@ -225,8 +226,11 @@ class WorkstationStateMachine
         ];
         $cfg = $map[$state] ?? $map[WorkstationState::STOPPED];
 
+        // Codes are unique installation-wide, including provisioned reasons.
+        $code = $tenantId === null ? $cfg['code'] : $cfg['code'].'-'.$tenantId;
+
         return DowntimeReason::firstOrCreate(
-            ['code' => $cfg['code']],
+            ['code' => $code, 'tenant_id' => $tenantId],
             ['name' => $cfg['name'], 'kind' => $cfg['kind'], 'is_active' => true]
         );
     }

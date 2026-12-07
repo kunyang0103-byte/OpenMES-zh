@@ -480,6 +480,7 @@ class ShiftMonitorTest extends TestCase
         }
         $supervisor = $this->supervisor();
         $supervisor->update(['tenant_id' => $tenant->id]);
+        app(TenantContext::class)->clear();
 
         $this->actingAs($supervisor)->get(route('supervisor.shift-monitor.index'))->assertOk()
             ->assertInertia(fn (AssertableInertia $page) => $page->has('stations', 1)
@@ -635,6 +636,45 @@ class ShiftMonitorTest extends TestCase
         // route rejects the channel outright instead of inviting a login.
         $this->postJson('/broadcasting/auth', ['channel_name' => $channel, 'socket_id' => '1234.5678'])
             ->assertForbidden();
+    }
+
+    public function test_station_channel_requires_an_active_line_in_the_subscribers_scope(): void
+    {
+        config(['broadcasting.default' => 'reverb']);
+        require base_path('routes/channels.php');
+
+        $tenant = Tenant::factory()->create();
+        $tenantLine = Line::factory()->create(['tenant_id' => $tenant->id]);
+        $inactiveLine = Line::factory()->inactive()->create(['tenant_id' => $tenant->id]);
+        $tenantStation = Workstation::factory()->create(['line_id' => $tenantLine->id]);
+        $inactiveStation = Workstation::factory()->create(['line_id' => $inactiveLine->id]);
+        $disabledStation = Workstation::factory()->create(['line_id' => $tenantLine->id, 'is_active' => false]);
+        $tenantSupervisor = $this->supervisor();
+        $tenantSupervisor->update(['tenant_id' => $tenant->id]);
+        $initialSupervisor = $this->supervisor();
+        app(TenantContext::class)->clear();
+        $standaloneLine = Line::factory()->create();
+        $standaloneStation = Workstation::factory()->create(['line_id' => $standaloneLine->id]);
+        $standaloneSupervisor = User::factory()->create()->assignRole('Supervisor');
+        $subscribe = fn (int $station) => $this->postJson('/broadcasting/auth', [
+            'channel_name' => "private-shift-monitor.{$station}",
+            'socket_id' => '1234.5678',
+        ]);
+
+        $this->actingAs($tenantSupervisor);
+        $subscribe($tenantStation->id)->assertOk();
+        $subscribe($inactiveStation->id)->assertForbidden();
+        $subscribe($disabledStation->id)->assertForbidden();
+        $subscribe($this->workstation->id)->assertForbidden();
+        $subscribe(999999)->assertForbidden();
+
+        $this->actingAs($initialSupervisor);
+        $subscribe($tenantStation->id)->assertForbidden();
+        $subscribe($this->workstation->id)->assertOk();
+
+        $this->actingAs($standaloneSupervisor);
+        $subscribe($tenantStation->id)->assertForbidden();
+        $subscribe($standaloneStation->id)->assertOk();
     }
 
     public function test_a_malformed_date_falls_back_to_the_current_shift(): void

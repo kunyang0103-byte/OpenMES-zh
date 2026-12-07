@@ -7,8 +7,11 @@ use App\Models\DowntimeReason;
 use App\Models\Line;
 use App\Models\OeeRecord;
 use App\Models\ProductionDowntime;
+use App\Models\Tenant;
 use App\Models\User;
+use App\Services\Production\ShiftMonitorService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 class OeeApiTest extends TestCase
@@ -36,7 +39,7 @@ class OeeApiTest extends TestCase
         OeeRecord::factory()->create(['line_id' => $otherLine->id, 'record_date' => '2026-05-15']);
 
         $response = $this->actingAs($this->user, 'sanctum')
-            ->getJson('/api/v1/oee?line_id=' . $this->line->id . '&date_from=2026-05-12&date_to=2026-05-20');
+            ->getJson('/api/v1/oee?line_id='.$this->line->id.'&date_from=2026-05-12&date_to=2026-05-20');
 
         $response->assertStatus(200);
         $data = $response->json('data');
@@ -49,7 +52,7 @@ class OeeApiTest extends TestCase
         OeeRecord::factory()->create(['line_id' => $this->line->id, 'record_date' => today()->subDay()->toDateString()]);
 
         $response = $this->actingAs($this->user, 'sanctum')
-            ->getJson('/api/v1/oee/' . $this->line->id . '?days=7');
+            ->getJson('/api/v1/oee/'.$this->line->id.'?days=7');
 
         $response->assertStatus(200);
         $this->assertGreaterThanOrEqual(1, count($response->json('data')));
@@ -70,14 +73,14 @@ class OeeApiTest extends TestCase
         $downtimeId = $startResponse->json('data.id');
 
         $stopResponse = $this->actingAs($this->user, 'sanctum')
-            ->patchJson('/api/v1/downtimes/' . $downtimeId);
+            ->patchJson('/api/v1/downtimes/'.$downtimeId);
 
         $stopResponse->assertStatus(200);
         $this->assertNotNull($stopResponse->json('data.ended_at'));
 
         // Cannot stop twice
         $secondStop = $this->actingAs($this->user, 'sanctum')
-            ->patchJson('/api/v1/downtimes/' . $downtimeId);
+            ->patchJson('/api/v1/downtimes/'.$downtimeId);
         $secondStop->assertStatus(422);
     }
 
@@ -93,5 +96,34 @@ class OeeApiTest extends TestCase
         $kinds = collect($response->json('data'))->pluck('kind')->all();
         $this->assertContains(DowntimeKind::Planned->value, $kinds);
         $this->assertContains(DowntimeKind::Unplanned->value, $kinds);
+    }
+
+    public function test_reasons_and_assignments_are_isolated_in_both_directions(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $tenantUser = User::factory()->admin()->create(['tenant_id' => $tenant->id]);
+        $tenantLine = Line::factory()->create(['tenant_id' => $tenant->id]);
+        $standaloneReason = DowntimeReason::factory()->create();
+        $tenantReason = DowntimeReason::factory()->create(['tenant_id' => $tenant->id]);
+
+        foreach ([
+            [$this->user, $this->line, $standaloneReason, $tenantReason],
+            [$tenantUser, $tenantLine, $tenantReason, $standaloneReason],
+        ] as [$actor, $line, $own, $foreign]) {
+            $this->actingAs($actor, 'sanctum')->getJson('/api/v1/downtime-reasons')
+                ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $own->id);
+            $groups = collect(app(ShiftMonitorService::class)->reasonGroups($actor));
+            $this->assertSame([$own->id], $groups->pluck('items')->flatten(1)->pluck('id')->all());
+
+            $this->postJson('/api/v1/downtimes', ['line_id' => $line->id, 'downtime_reason_id' => $foreign->id])
+                ->assertUnprocessable()->assertJsonValidationErrors('downtime_reason_id');
+            $id = $this->postJson('/api/v1/downtimes', ['line_id' => $line->id, 'downtime_reason_id' => $own->id])
+                ->assertCreated()->assertJsonPath('data.reason.id', $own->id)->json('data.id');
+
+            // Older databases can already contain a mismatched reason link.
+            DB::table('production_downtimes')->where('id', $id)->update(['downtime_reason_id' => $foreign->id]);
+            $this->assertNull(ProductionDowntime::findOrFail($id)->reason);
+            $this->getJson('/api/v1/downtimes?lean=true')->assertOk()->assertJsonPath('data.0.reason', null);
+        }
     }
 }

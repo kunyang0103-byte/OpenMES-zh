@@ -71,5 +71,6 @@ Broadcast::channel('shift-monitor.{workstation}', function ($user, string $works
         return false;
     }
 
-    return $user->hasAnyRole(['Admin', 'Supervisor']);
+    return $user->hasAnyRole(['Admin', 'Supervisor'])
+        && \App\Models\Workstation::active()->onActiveLine($user->tenant_id)->whereKey($workstation)->exists();
 });

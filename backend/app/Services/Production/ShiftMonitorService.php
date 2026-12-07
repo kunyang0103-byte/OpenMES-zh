@@ -678,10 +678,14 @@ class ShiftMonitorService
         return $rows
             ->sortBy('started_at')
             ->values()
-            ->each(fn (ProductionDowntime $d) => $d->setAttribute(
-                'effective_ended_at',
-                $d->ended_at ?? $this->openStopEndedWhen($d, $slices),
-            ));
+            ->each(function (ProductionDowntime $d) use ($slices) {
+                // Headless snapshots also omit mismatched legacy reason links.
+                if ($d->reason !== null && $d->reason->tenant_id !== $d->tenant_id) {
+                    $d->setRelation('reason', null);
+                }
+
+                $d->setAttribute('effective_ended_at', $d->ended_at ?? $this->openStopEndedWhen($d, $slices));
+            });
     }
 
     /**

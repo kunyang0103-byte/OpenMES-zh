@@ -3,9 +3,11 @@
 namespace App\Models;
 
 use App\Models\Concerns\HasTenant;
+use App\Support\TenantContext;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Validation\ValidationException;
 
 class ProductionDowntime extends Model
 {
@@ -37,6 +39,28 @@ class ProductionDowntime extends Model
             'needs_reason' => 'boolean',
             'duration_minutes' => 'integer',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $downtime) {
+            if ($downtime->downtime_reason_id === null || ! $downtime->isDirty(['downtime_reason_id', 'tenant_id'])) {
+                return;
+            }
+
+            // The saving event runs before HasTenant stamps a new downtime.
+            $context = app(TenantContext::class);
+            $tenantId = $downtime->tenant_id;
+            if (! $downtime->exists && $tenantId === null) {
+                $tenantId = $context->isEstablished() ? $context->id() : auth()->user()?->tenant_id;
+            }
+
+            if (! DowntimeReason::availableTo($tenantId)->whereKey($downtime->downtime_reason_id)->exists()) {
+                throw ValidationException::withMessages(['downtime_reason_id' => __('validation.exists', [
+                    'attribute' => 'downtime reason',
+                ])]);
+            }
+        });
     }
 
     public function line(): BelongsTo

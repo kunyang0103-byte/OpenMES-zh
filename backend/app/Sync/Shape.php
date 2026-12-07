@@ -4,7 +4,10 @@ namespace App\Sync;
 
 use App\Models\User;
 use App\Support\ModuleRegistry;
+use App\Support\SoftDeleteRegistry;
 use App\Support\TabRegistry;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -22,6 +25,59 @@ use Illuminate\Support\Facades\Schema;
  */
 abstract class Shape
 {
+    private const GLOBAL_TABLES = [
+        'companies', 'cost_sources', 'customers', 'line_statuses', 'priority_rules',
+        'scrap_reasons', 'view_templates',
+    ];
+
+    // In order of ownership. Fall back only when a higher-priority FK is null.
+    private const PARENTS = [
+        'issues' => [
+            'work_order_id' => 'work_orders',
+            'production_downtime_id' => 'production_downtimes',
+            'batch_step_id' => 'batch_steps',
+            'material_id' => 'materials',
+            'reported_by_id' => 'users',
+            'issue_type_id' => 'issue_types',
+        ],
+        'issue_actions' => ['issue_id' => 'issues'],
+        'batches' => ['work_order_id' => 'work_orders'],
+        'batch_steps' => ['batch_id' => 'batches'],
+        'product_revisions' => ['product_type_id' => 'product_types'],
+        'subassemblies' => ['product_type_id' => 'product_types'],
+        'shifts' => ['line_id' => 'lines'],
+        'tools' => ['workstation_type_id' => 'workstation_types'],
+        'workstation_devices' => ['line_id' => 'lines', 'workstation_id' => 'workstations', 'user_id' => 'users'],
+        'quality_control_triggers' => [
+            'line_id' => 'lines',
+            'workstation_id' => 'workstations',
+            'product_type_id' => 'product_types',
+            'quality_check_template_id' => 'quality_check_templates',
+        ],
+        'quality_control_tasks' => [
+            'work_order_id' => 'work_orders',
+            'batch_id' => 'batches',
+            'line_id' => 'lines',
+            'workstation_id' => 'workstations',
+            'quality_control_trigger_id' => 'quality_control_triggers',
+        ],
+        'maintenance_events' => [
+            'line_id' => 'lines',
+            'workstation_id' => 'workstations',
+            'schedule_id' => 'maintenance_schedules',
+            'assigned_to_id' => 'users',
+            'tool_id' => 'tools',
+        ],
+        'maintenance_schedules' => [
+            'line_id' => 'lines',
+            'workstation_id' => 'workstations',
+            'created_by_id' => 'users',
+            'assigned_to_id' => 'users',
+            'tool_id' => 'tools',
+        ],
+        'webhook_deliveries' => ['webhook_id' => 'webhooks'],
+    ];
+
     /** Database table to sync from. */
     abstract public function table(): string;
 
@@ -46,7 +102,115 @@ abstract class Shape
 
     public function tenantChannel(User $user): string
     {
+        if (isset(self::PARENTS[$this->table()])) {
+            return (string) ($user->tenant_id ?? 0);
+        }
+
         return $this->hasTenant() && $user->tenant_id !== null ? (string) $user->tenant_id : 'g';
+    }
+
+    final public function constrainTenant(Builder $query, ?int $tenantId): void
+    {
+        $table = $this->table();
+        if (in_array($table, self::GLOBAL_TABLES, true) || $table === 'workstation_types') {
+            return;
+        }
+
+        if ($this->hasTenant()) {
+            $query->where($table.'.tenant_id', $tenantId);
+
+            return;
+        }
+
+        if (isset(self::PARENTS[$table])) {
+            self::constrainParentTenant($query, $table, $tenantId);
+        } else {
+            $query->whereRaw('1 = 0');
+        }
+    }
+
+    private static function constrainParentTenant(Builder $query, string $table, ?int $tenantId): void
+    {
+        $parents = self::PARENTS[$table] ?? null;
+        if ($parents === null) {
+            $query->where($table.'.'.self::tenantColumn($table), $tenantId);
+
+            return;
+        }
+
+        $query->where(function (Builder $owned) use ($table, $parents, $tenantId) {
+            $empty = [];
+            foreach ($parents as $key => $parent) {
+                $lookup = self::parentQuery($parent)->select($parent.'.id')->whereColumn($parent.'.id', $table.'.'.$key);
+                self::constrainParentTenant($lookup, $parent, $tenantId);
+                $owned->orWhere(fn (Builder $option) => $option->whereNull($empty)->whereExists($lookup));
+                $empty[] = $table.'.'.$key;
+            }
+
+            // Shifts with no line apply to all lines. Other unassigned rows
+            // belong to the standalone installation.
+            if ($tenantId === null || $table === 'shifts') {
+                $owned->orWhere(fn (Builder $option) => $option->whereNull($empty));
+            }
+        });
+    }
+
+    /** @return list<string> */
+    final public function rowChannels(array $row, bool $deleting): array
+    {
+        $table = $this->table();
+        if ($table === 'line_statuses' && ($row['line_id'] ?? null) !== null) {
+            return [];
+        }
+
+        if (in_array($table, self::GLOBAL_TABLES, true)) {
+            return ['g'];
+        }
+
+        if ($table === 'shifts' && ($row['line_id'] ?? null) === null) {
+            return ['g', '0', ...DB::table('tenants')->pluck('id')->map(fn ($id) => (string) $id)->all()];
+        }
+
+        if ($table === 'workstation_types' || $this->hasTenant() || isset(self::PARENTS[$table])) {
+            $standalone = isset(self::PARENTS[$table]) ? '0' : 'g';
+            $channel = self::resolveRowChannel($table, $row, $standalone, $deleting);
+
+            return $channel === null ? [] : [$channel];
+        }
+
+        return [];
+    }
+
+    private static function resolveRowChannel(string $table, array $row, string $standalone, bool $deleting): ?string
+    {
+        if (! isset(self::PARENTS[$table])) {
+            return (string) ($row[self::tenantColumn($table)] ?? $standalone);
+        }
+
+        foreach (self::PARENTS[$table] as $key => $parent) {
+            if (($row[$key] ?? null) !== null) {
+                $owner = self::parentQuery($parent, $deleting)->where($parent.'.id', $row[$key])->first();
+
+                return $owner === null ? null : self::resolveRowChannel($parent, (array) $owner, $standalone, $deleting);
+            }
+        }
+
+        return $standalone;
+    }
+
+    private static function tenantColumn(string $table): string
+    {
+        return $table === 'workstation_types' ? 'tenant_key' : 'tenant_id';
+    }
+
+    private static function parentQuery(string $table, bool $includeDeleted = false): Builder
+    {
+        $query = DB::table($table);
+        if (! $includeDeleted && SoftDeleteRegistry::isSoftDeletable($table)) {
+            $query->whereNull($table.'.deleted_at');
+        }
+
+        return $query;
     }
 
     /**

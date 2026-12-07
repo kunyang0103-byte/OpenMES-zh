@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Enums\DowntimeKind;
+use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -11,6 +12,7 @@ use Illuminate\Database\Eloquent\Model;
 class DowntimeReason extends Model
 {
     use HasFactory;
+    use HasTenant;
     use SoftDeletesWithAudit;
 
     protected $fillable = [
@@ -36,7 +38,7 @@ class DowntimeReason extends Model
 
     public function scopeAvailableTo(Builder $query, ?int $tenantId): Builder
     {
-        return $query->where('tenant_id', $tenantId);
+        return $query->where($this->qualifyColumn('tenant_id'), $tenantId);
     }
 
     /** Downtime recorded against this reason. */

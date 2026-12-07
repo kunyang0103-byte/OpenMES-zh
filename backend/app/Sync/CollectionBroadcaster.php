@@ -4,6 +4,7 @@ namespace App\Sync;
 
 use App\Events\CollectionChanged;
 use App\Models;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -125,17 +126,19 @@ class CollectionBroadcaster
      */
     public static function flush($model): void
     {
+        if (self::$muted > 0) {
+            return;
+        }
+
         $class = get_class($model);
         $fresh = $model->fresh() ?? $model;
-        $row = $fresh->attributesToArray();
-        $tenant = self::tenant($fresh);
 
         foreach (self::map() as $name => [$mclass, $member]) {
             if ($mclass !== $class) {
                 continue;
             }
             $op = ($member !== null && ! $member($fresh)) ? 'delete' : 'upsert';
-            self::safeBroadcast($name, $op, $row, $tenant, self::partitions($name, $fresh->getTable(), $fresh->getAttributes()));
+            self::broadcastChange($name, $op, $fresh);
         }
     }
 
@@ -154,33 +157,6 @@ class CollectionBroadcaster
             array_map('strval', $keys),
             fn (string $key) => preg_match('/^[A-Za-z0-9_-]+$/', $key) === 1,
         )));
-    }
-
-    /** Column allowlist per collection, resolved once per request. */
-    private static array $columnCache = [];
-
-    /**
-     * Narrow a row to the columns its collection actually exposes.
-     *
-     * The Shape's column list is an allowlist — "never include password hashes,
-     * tokens, PII" — and it withholds real secrets: a webhook's custom auth
-     * headers, a delivery's request/response bodies. The snapshot endpoint has
-     * always honoured it, but the delta broadcast sent whatever
-     * attributesToArray() returned, so a model attribute outside the list
-     * reached every subscriber anyway. Project here so both paths expose the
-     * same fields, which is what Shape's own docblock promises.
-     */
-    private static function project(string $name, array $row): array
-    {
-        if (! array_key_exists($name, self::$columnCache)) {
-            self::$columnCache[$name] = app(ShapeRegistry::class)->find($name)?->columns();
-        }
-
-        $columns = self::$columnCache[$name];
-
-        // No shape (a collection broadcast but not registered for reading) —
-        // send nothing rather than guess at what is safe to expose.
-        return $columns === null ? [] : array_intersect_key($row, array_flip($columns));
     }
 
     /** Depth of nested muted() calls; > 0 suppresses every delta. */
@@ -221,13 +197,13 @@ class CollectionBroadcaster
      * would otherwise push a row that never existed into every open list, and
      * nothing would ever take it back out.
      */
-    private static function safeBroadcast(string $name, string $op, array $row, $tenant, array $partitions = [], bool $base = true): void
+    private static function safeBroadcast(string $name, string $op, array $row, string $tenant, array $partitions, bool $base = true): void
     {
-        if (self::$muted > 0 || (! $base && $partitions === [])) {
+        if (! $base && $partitions === []) {
             return;
         }
 
-        $event = new CollectionChanged($name, $op, self::project($name, $row), $tenant, $partitions, $base);
+        $event = new CollectionChanged($name, $op, $row, $tenant, $partitions, $base);
 
         DB::afterCommit(function () use ($event) {
             try {
@@ -258,31 +234,51 @@ class CollectionBroadcaster
 
             foreach ($events as $event) {
                 $model::{$event}(function ($m) use ($collections, $event) {
-                    $row = $m->attributesToArray();
-                    $tenant = self::tenant($m);
-                    $table = $m->getTable();
+                    if (self::$muted > 0) {
+                        return;
+                    }
 
                     foreach ($collections as $name => $member) {
                         $op = ($event === 'deleted' || ($member !== null && ! $member($m))) ? 'delete' : 'upsert';
-                        $partitions = self::partitions($name, $table, $m->getAttributes());
-                        self::safeBroadcast($name, $op, $row, $tenant, $partitions);
-
-                        // A row that moved out of a partition (a line handed to
-                        // another plant) has to disappear from the screens
-                        // watching only that partition. During `updated` the
-                        // original attributes still hold the previous values.
-                        if ($event === 'updated') {
-                            $left = array_values(array_diff(self::partitions($name, $table, $m->getRawOriginal()), $partitions));
-                            self::safeBroadcast($name, 'delete', $row, $tenant, $left, base: false);
-                        }
+                        self::broadcastChange($name, $op, $m, $event === 'updated');
                     }
                 });
             }
         }
     }
 
-    private static function tenant($model): ?int
+    private static function broadcastChange(string $name, string $op, Model $model, bool $updated = false): void
     {
-        return $model instanceof Models\WorkstationType ? $model->tenant_key : $model->getAttribute('tenant_id');
+        $shape = app(ShapeRegistry::class)->find($name);
+        if ($shape === null) {
+            return;
+        }
+
+        $table = $model->getTable();
+        $attributes = $model->getAttributes();
+        $channels = $shape->rowChannels($attributes, $op === 'delete');
+        $partitions = self::partitions($name, $table, $attributes);
+        $key = ['id' => $model->getKey()];
+        $row = $op === 'delete' ? $key : array_intersect_key($model->attributesToArray(), array_flip($shape->columns()));
+
+        foreach ($channels as $channel) {
+            self::safeBroadcast($name, $op, $row, $channel, $partitions);
+        }
+
+        if ($updated) {
+            // Rows leaving a tenant or partition are removed by ID alone.
+            $original = $model->getRawOriginal();
+            $previous = $shape->rowChannels($original, deleting: true);
+            $previousPartitions = self::partitions($name, $table, $original);
+            $leftPartitions = array_values(array_diff($previousPartitions, $partitions));
+
+            foreach ($previous as $channel) {
+                if (in_array($channel, $channels, true)) {
+                    self::safeBroadcast($name, 'delete', $key, $channel, $leftPartitions, base: false);
+                } else {
+                    self::safeBroadcast($name, 'delete', $key, $channel, $previousPartitions);
+                }
+            }
+        }
     }
 }

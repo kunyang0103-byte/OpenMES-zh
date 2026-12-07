@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\IndexDowntimesRequest;
 use App\Http\Requests\Api\V1\IndexOeeRecordsRequest;
+use App\Http\Requests\Api\V1\StartDowntimeRequest;
 use App\Models\DowntimeReason;
 use App\Models\Line;
 use App\Models\OeeRecord;
@@ -84,24 +85,19 @@ class OeeController extends Controller
     /**
      * List downtime reasons.
      */
-    public function reasons(): JsonResponse
+    public function reasons(Request $request): JsonResponse
     {
         return response()->json([
-            'data' => DowntimeReason::active()->orderBy('name')->get(),
+            'data' => DowntimeReason::availableTo($request->user()->tenant_id)->active()->orderBy('name')->get(),
         ]);
     }
 
     /**
      * Start a downtime event.
      */
-    public function startDowntime(Request $request): JsonResponse
+    public function startDowntime(StartDowntimeRequest $request): JsonResponse
     {
-        $validated = $request->validate([
-            'line_id' => 'required|exists:lines,id',
-            'workstation_id' => 'nullable|exists:workstations,id',
-            'downtime_reason_id' => 'required|exists:downtime_reasons,id',
-            'notes' => 'nullable|string|max:1000',
-        ]);
+        $validated = $request->validated();
 
         $line = Line::findOrFail($validated['line_id']);
 

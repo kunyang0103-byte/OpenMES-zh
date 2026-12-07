@@ -8,21 +8,26 @@ namespace App\Support;
  * rather than a session/Sanctum user.
  *
  * The tenant-aware pieces (TenantScope global scope, HasTenant creating hook)
- * resolve the tenant from the authenticated user first and fall back to this
- * context, so every existing tenant-scoped query keeps working unchanged while
- * API-key requests get correctly scoped without fabricating a user.
+ * use this context when it is explicitly established, including a null tenant
+ * for standalone installations. Other requests use the authenticated user.
  *
- * Registered as a container singleton. Under Octane the singleton is reused
- * across requests, so AuthenticateApiKey sets it fresh on every ERP request
- * (and clears it on terminate) — a stale value can never leak between tenants.
+ * The container resets scoped bindings between request and job lifecycles.
  */
 class TenantContext
 {
     private ?int $tenantId = null;
 
+    private bool $established = false;
+
     public function set(?int $tenantId): void
     {
         $this->tenantId = $tenantId;
+        $this->established = true;
+    }
+
+    public function isEstablished(): bool
+    {
+        return $this->established;
     }
 
     public function id(): ?int
@@ -33,5 +38,20 @@ class TenantContext
     public function clear(): void
     {
         $this->tenantId = null;
+        $this->established = false;
+    }
+
+    public function within(?int $tenantId, callable $callback): mixed
+    {
+        $previous = $this->tenantId;
+        $established = $this->established;
+        $this->set($tenantId);
+
+        try {
+            return $callback();
+        } finally {
+            $this->tenantId = $previous;
+            $this->established = $established;
+        }
     }
 }

@@ -71,10 +71,8 @@ class AppServiceProvider extends ServiceProvider
             \App\Extension\Contracts\ScopeProvider::class,
             \App\Extension\Contracts\Null\NullScopeProvider::class,
         );
-        // Request-scoped tenant for headless (API-key) contexts. Set per request
-        // by AuthenticateApiKey; falls through to null for user-authenticated
-        // requests, which resolve the tenant from the logged-in user instead.
-        $this->app->singleton(\App\Support\TenantContext::class, fn () => new \App\Support\TenantContext);
+        // Headless tenant context, reset between request and job lifecycles.
+        $this->app->scoped(\App\Support\TenantContext::class, fn () => new \App\Support\TenantContext);
         $this->app->singleton(\App\Import\ImportRegistry::class, fn () => new \App\Import\ImportRegistry);
     }
 

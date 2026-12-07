@@ -167,6 +167,7 @@ class ExecutionReplayAuthorization
     private function authorizeShipment(ExecutionRequest $request, int $id): Shipment
     {
         $actor = $request->user();
+        Execution::authorize($actor, Execution::SHIP);
         $shipment = Shipment::where('tenant_id', $actor->tenant_id)->findOrFail($id);
         $permission = match ($request->command()) {
             'shipment-create' => 'view',
@@ -180,9 +181,6 @@ class ExecutionReplayAuthorization
         }
         $orders = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
             ->where('d.shipment_id', $id)->distinct()->pluck('c.work_order_id');
-        if ($orders->isNotEmpty() || $request->command() === 'shipment-create') {
-            Execution::authorize($actor, Execution::SHIP);
-        }
         foreach ($orders as $order) {
             Execution::order($order, $actor, lock: false);
         }

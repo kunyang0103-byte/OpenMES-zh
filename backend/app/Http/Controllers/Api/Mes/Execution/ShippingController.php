@@ -9,6 +9,7 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\Shipment;
 use App\Models\StockDocument;
 use App\Models\Workstation;
+use App\Services\Execution\Execution;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Support\Integration\ShipmentPresenter;
@@ -65,9 +66,10 @@ class ShippingController
 
     public function change(ExecutionRequest $request, int $shipment, ?int $item = null)
     {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::SHIP);
         $data = $request->validated();
         $row = $this->find($request, $shipment);
-        $actor = $request->user();
         $permission = match ($request->command()) {
             'shipment-confirm' => 'confirm', 'shipment-cancel' => 'cancel', default => 'load',
         };

@@ -111,6 +111,32 @@ class ErpWorkOrderControlTest extends TestCase
         $this->api()->getJson('/api/v1/erp/work-orders/FOREIGN-1?by=order_no')->assertNotFound();
     }
 
+    public function test_standalone_key_only_reads_exports_and_cancels_standalone_orders(): void
+    {
+        $foreign = $this->order(WorkOrder::STATUS_PENDING);
+        $context = app(TenantContext::class);
+        $context->clear();
+        $own = WorkOrder::factory()->create(['status' => WorkOrder::STATUS_PENDING]);
+        [, $secret] = ApiKey::issue([
+            'name' => 'Standalone ERP',
+            'scopes' => [ApiScope::OrdersImport->value, ApiScope::ProductionRead->value],
+        ]);
+
+        $this->api($secret)->getJson("/api/v1/erp/work-orders/{$own->id}")->assertOk()->assertJsonPath('data.id', $own->id);
+        $this->api($secret)->getJson("/api/v1/erp/work-orders/{$foreign->id}")->assertNotFound();
+        $this->api($secret)->getJson('/api/v1/erp/production/completions?status=all')
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $own->id);
+        $this->api($secret)->postJson("/api/v1/erp/work-orders/{$foreign->id}/cancel", ['reason' => 'Cancelled in ERP'])->assertNotFound();
+        $this->api($secret)->postJson("/api/v1/erp/work-orders/{$own->id}/cancel", ['reason' => 'Cancelled in ERP'])
+            ->assertOk()->assertJsonPath('data.result', 'cancelled');
+
+        $this->assertFalse($context->isEstablished());
+        $this->assertCount(2, WorkOrder::all());
+        $this->assertSame(WorkOrder::STATUS_PENDING, $foreign->fresh()->status);
+        $context->within(null, fn () => $this->assertNull(WorkOrder::find($foreign->id)));
+        $this->assertFalse($context->isEstablished());
+    }
+
     public function test_show_answers_404_for_unknown_number_and_non_numeric_id(): void
     {
         $this->order(WorkOrder::STATUS_PENDING);

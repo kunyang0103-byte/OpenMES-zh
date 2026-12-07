@@ -3,6 +3,7 @@
 namespace App\Models\Concerns;
 
 use App\Scopes\TenantScope;
+use App\Support\TenantContext;
 
 trait HasTenant
 {
@@ -15,11 +16,8 @@ trait HasTenant
                 return;
             }
 
-            // Logged-in user's tenant first; fall back to the request-scoped
-            // TenantContext so API-key (headless) writes are tenant-stamped too.
-            $tenantId = auth()->check()
-                ? auth()->user()->tenant_id
-                : app(\App\Support\TenantContext::class)->id();
+            $tenant = app(TenantContext::class);
+            $tenantId = $tenant->isEstablished() ? $tenant->id() : auth()->user()?->tenant_id;
 
             if ($tenantId) {
                 $model->tenant_id = $tenantId;

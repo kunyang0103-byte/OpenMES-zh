@@ -46,9 +46,7 @@ class CollectionController extends Controller
             $query->whereNull('deleted_at');
         }
 
-        if ($shape->hasTenant()) {
-            $query->where('tenant_id', $user->tenant_id);
-        }
+        $shape->constrainTenant($query, $user->tenant_id);
 
         // A scoping module (several plants in one installation) narrows the
         // snapshot to the user's current scope. DB::table() never sees the
