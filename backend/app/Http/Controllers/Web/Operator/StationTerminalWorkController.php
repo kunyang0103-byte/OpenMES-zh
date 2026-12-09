@@ -9,6 +9,7 @@ use App\Models\SerialUnit;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationTerminalExecution;
@@ -161,13 +162,14 @@ class StationTerminalWorkController
         if (isset($data['order_id'])) {
             $orders->findOrFail($data['order_id']);
         }
-        if (isset($result['access'])) {
+        $status = $result['status'] ?? null;
+        $hasAccessStamp = isset($result['access']);
+        if ($hasAccessStamp) {
             abort_unless(hash_equals($result['access'], app(ExecutionReplayAuthorization::class)->accessStamp($actor)), 403);
-        } else {
+        } elseif ($status !== 'duplicate' || ! $unit) {
             Execution::qualify($actor, $station->id, critical: false);
         }
         $focus = $result['focus'] ?? null;
-        $status = $result['status'] ?? null;
         // Choosing an operation or issuing a label does not claim a step.
         if (! $unit || in_array($status, ['choose', 'issued'], true)) {
             return;
@@ -185,6 +187,7 @@ class StationTerminalWorkController
         $operation = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle ?? Execution::stepCycle($card, $step['number'])];
         abort_if(DB::table('execution_passes')->where($operation)->whereNotNull('invalidated_at')->exists(), 403);
 
+        $remoteDuplicate = false;
         if (isset($step['stations'])) {
             $claim = $assignments->record($card, $step, $cycle);
             $mustHaveClaim = $legacyFocus || ! array_key_exists('station_claim', $result) || $result['station_claim'] !== null;
@@ -193,30 +196,43 @@ class StationTerminalWorkController
                 abort_if((int) $claim->cycle !== Execution::stepCycle($card, $step['number'])
                     && $assignments->record($card, $step)?->id !== $claim->id, 403);
 
+                $remoteDuplicate = $status === 'duplicate' && (int) $claim->workstation_id !== $station->id;
                 if (isset($result['station_claim'])) {
                     abort_unless($result['station_claim'] === $this->claimIdentity($claim), 403);
-                    if ($status === 'duplicate' && (int) $claim->workstation_id !== $station->id) {
-                        $job = $this->work->forUnit($unit, $station, $actor, $step['number'], $this->session($request));
-                        abort_unless($claim->released_at === null && ($job['next']['kind'] ?? null) === 'sign'
-                            && $job['step'] === $step['number'] && $job['cycle'] === $operation['cycle'], 403);
-                        try {
-                            Execution::qualify($actor, $station->id, critical: false);
-                        } catch (ValidationException) {
-                            abort(403);
-                        }
-                    }
                 } else {
-                    // A remote signer can operate from a different terminal.
-                    $remoteSigner = $status === 'signer' || ($data['kind'] ?? null) === 'sign';
-                    abort_if(Carbon::parse($claim->claimed_at)->startOfSecond()->gt($recordedAt)
+                    $remoteSigner = $remoteDuplicate || $status === 'signer' || ($data['kind'] ?? null) === 'sign';
+                    $claimedAt = Carbon::parse($claim->claimed_at);
+                    abort_if($claimedAt->copy()->startOfSecond()->gt($recordedAt)
                         || (! $remoteSigner && (int) $claim->workstation_id !== $station->id), 403);
+                    if ($remoteDuplicate) {
+                        // Use the original presentation, if still available, to order events within the receipt's second.
+                        if ($claimedAt->gt($recordedAt)) {
+                            $presentedAt = DB::table('station_terminal_step_state')->where($operation)
+                                ->where('workstation_id', $station->id)->where('presented_session', $this->session($request))
+                                ->where('scanned_at', '<', Carbon::parse($recordedAt)->addSecond())->value('scanned_at');
+                            abort_if($presentedAt && $claimedAt->gt($presentedAt), 403);
+                        }
+                        // The active production run still has to belong to the claimed station.
+                        $run = app(ProductionTimeService::class)->status($card, $step['number'], $actor);
+                        abort_unless((int) ($run['station_id'] ?? 0) === (int) $claim->workstation_id, 403);
+                    }
+                }
+                if ($remoteDuplicate) {
+                    $job = $this->work->forUnit($unit, $station, $actor, $step['number'], $this->session($request));
+                    abort_unless($claim->released_at === null && ($job['next']['kind'] ?? null) === 'sign'
+                        && $job['step'] === $step['number'] && $job['cycle'] === $operation['cycle'], 403);
+                    try {
+                        Execution::qualify($actor, $station->id, critical: false);
+                    } catch (ValidationException) {
+                        abort(403);
+                    }
                 }
             } elseif ($status === 'duplicate') {
                 abort_if($operation['cycle'] !== Execution::stepCycle($card, $step['number'])
                     || DB::table('execution_station_claims')->where($operation)->exists(), 403);
             }
         }
-        if (! isset($result['access'])) {
+        if (! $hasAccessStamp && ! $remoteDuplicate) {
             $assignments->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
         }
         if (($data['kind'] ?? null) === 'inspection_sign' && ($data['role'] ?? null) === 'mutual') {

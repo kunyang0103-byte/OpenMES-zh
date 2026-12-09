@@ -157,7 +157,8 @@ class Material extends Model
             // The column is NOT NULL with a DB default, so a form field that
             // arrives blank (ConvertEmptyStringsToNull) must not be written
             // through as an explicit null.
-            if ($material->is_manufactured === null) {
+            if ((! $material->exists || array_key_exists('is_manufactured', $material->getAttributes()))
+                && $material->is_manufactured === null) {
                 $material->is_manufactured = false;
             }
 

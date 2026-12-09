@@ -14,7 +14,9 @@ class ShippingCommandAccess
     public static function authorizeCommand(Request $request): void
     {
         if ($request->routeIs('mes-execution.shipment-create')) {
-            Execution::authorize($request->user(), Execution::SHIP);
+            $actor = $request->user();
+            Execution::authorize($actor, Execution::SHIP);
+            Gate::forUser($actor)->authorize('viewAny', Shipment::class);
         } elseif ($request->routeIs('mes-execution.shipment-confirm', 'mes-execution.shipment-cancel',
             'mes-execution.shipment-scan', 'mes-execution.shipment-unload')) {
             self::shipmentForCommand($request, (int) $request->route('shipment'));

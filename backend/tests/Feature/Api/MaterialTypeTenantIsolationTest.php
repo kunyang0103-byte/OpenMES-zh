@@ -221,6 +221,25 @@ class MaterialTypeTenantIsolationTest extends TestCase
         $this->assertDatabaseHas('materials', $external + ['tenant_id' => null, 'name' => 'Standalone update', 'material_type_id' => $shared->id]);
     }
 
+    public function test_material_sync_generates_codes_within_the_current_tenant(): void
+    {
+        $tenant = Tenant::findOrFail(1);
+        foreach (['ERP-PART', 'ERP-PART-1'] as $code) {
+            Material::factory()->create(['tenant_id' => $tenant->id, 'code' => $code]);
+        }
+
+        $result = app(MaterialSyncService::class)->importFromExternalSystem('test-erp', [
+            ['external_code' => 'ERP-PART', 'name' => 'Standalone base code'],
+            ['external_code' => 'ERP PART', 'name' => 'Standalone suffixed code'],
+        ]);
+
+        $this->assertSame(['created' => 2, 'updated' => 0, 'errors' => []], $result);
+        foreach (['ERP-PART' => 'ERP-PART', 'ERP PART' => 'ERP-PART-1'] as $externalCode => $code) {
+            $this->assertDatabaseHas('materials', ['tenant_id' => $tenant->id, 'code' => $code]);
+            $this->assertDatabaseHas('materials', ['tenant_id' => null, 'code' => $code, 'external_code' => $externalCode]);
+        }
+    }
+
     public function test_saving_a_projected_material_validates_its_category_against_the_stored_tenant(): void
     {
         [$tenant, $other] = Tenant::factory()->count(2)->create();
@@ -229,13 +248,15 @@ class MaterialTypeTenantIsolationTest extends TestCase
         $shared = MaterialType::factory()->create();
 
         foreach ([$own, $foreign, $shared] as $type) {
-            $material = Material::factory()->create(['tenant_id' => $tenant->id, 'material_type_id' => $type->id]);
-            $projected = Material::withoutGlobalScopes()->select('id', 'material_type_id', 'is_manufactured')->findOrFail($material->id);
+            $material = Material::factory()->manufactured()->create(['tenant_id' => $tenant->id, 'material_type_id' => $type->id]);
+            $projected = Material::withoutGlobalScopes()->select('id', 'material_type_id')->findOrFail($material->id);
             $this->assertArrayNotHasKey('tenant_id', $projected->getAttributes());
+            $this->assertArrayNotHasKey('is_manufactured', $projected->getAttributes());
             $projected->update(['name' => 'Projected update']);
 
             $this->assertDatabaseHas('materials', [
                 'id' => $material->id, 'name' => 'Projected update', 'material_type_id' => $type->is($foreign) ? null : $type->id,
+                'is_manufactured' => true,
             ]);
         }
     }

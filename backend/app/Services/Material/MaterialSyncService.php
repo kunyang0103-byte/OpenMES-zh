@@ -73,7 +73,7 @@ class MaterialSyncService
                     });
                     $result['updated']++;
                 } else {
-                    $code = $this->generateUniqueCode($row['external_code']);
+                    $code = $this->generateUniqueCode($row['external_code'], $tenantId);
 
                     Material::create([
                         'code' => $code,
@@ -107,17 +107,18 @@ class MaterialSyncService
         return $result;
     }
 
-    private function generateUniqueCode(string $externalCode): string
+    private function generateUniqueCode(string $externalCode, ?int $tenantId): string
     {
         $code = Str::upper(Str::slug($externalCode, '-'));
         $code = Str::limit($code, 47, '');
+        $materials = Material::where('tenant_id', $tenantId);
 
-        if (! Material::where('code', $code)->exists()) {
+        if (! (clone $materials)->where('code', $code)->exists()) {
             return $code;
         }
 
         $i = 1;
-        while (Material::where('code', "{$code}-{$i}")->exists()) {
+        while ((clone $materials)->where('code', "{$code}-{$i}")->exists()) {
             $i++;
         }
 

@@ -25,6 +25,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -237,7 +238,10 @@ class StationTerminalWorkTest extends TestCase
         $replay()->assertForbidden();
     }
 
-    public function test_remote_signer_can_replay_a_duplicate_scan_only_with_the_original_claim_and_current_access(): void
+    #[TestWith(['stamped'])]
+    #[TestWith(['access-only'])]
+    #[TestWith(['unstamped'])]
+    public function test_remote_signer_can_replay_a_duplicate_scan_only_with_the_original_claim_and_current_access(string $receiptFormat): void
     {
         $signer = $this->worker('70000001');
         $producer = $this->worker('70000002');
@@ -255,17 +259,36 @@ class StationTerminalWorkTest extends TestCase
         $release->update(['plan' => Execution::json($plan)]);
         DB::table('execution_qualifications')->insert(['user_id' => $producer->id, 'workstation_id' => $production->id,
             'assigned_by' => $this->admin->id, 'valid_until' => today()->addDay()]);
+        $this->travelTo(now()->addMilliseconds(100));
         app(UnitProductionService::class)->startTerminal($unit, 1, $production->id, $producer);
 
+        $this->travelTo(now()->addMilliseconds(100));
         $this->pair();
         $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer')->assertJsonPath('job.next.kind', 'sign');
         $operation = (string) Str::uuid();
         $retry = fn () => $this->scan($unit->serial_no, $session, $operation);
         $retry()->assertOk()->assertJsonPath('status', 'duplicate')->assertJsonPath('replayed', false);
+        if ($receiptFormat !== 'stamped') {
+            $receipt = DB::table('station_terminal_work_receipts')->where('operation_id', $operation);
+            $result = json_decode($receipt->value('result'), true, flags: JSON_THROW_ON_ERROR);
+            unset($result['station_claim']);
+            if ($receiptFormat === 'unstamped') {
+                unset($result['access']);
+            }
+            $receipt->update(['result' => Execution::json($result)]);
+        }
         $retry()->assertOk()->assertJsonPath('status', 'duplicate')->assertJsonPath('replayed', true);
 
         $claim = DB::table('execution_station_claims')->where(['card_id' => $card->id, 'step_no' => 1, 'cycle' => 1]);
+        $claimedAt = $claim->value('claimed_at');
+        if ($receiptFormat !== 'stamped') {
+            $claim->update(['claimed_at' => now()->addMilliseconds(100)->format('Y-m-d H:i:s.u')]);
+            $retry()->assertForbidden();
+            $claim->update(['claimed_at' => now()->addSecond()]);
+            $retry()->assertForbidden();
+            $claim->update(['claimed_at' => $claimedAt]);
+        }
         $claim->update(['released_at' => now()]);
         $retry()->assertForbidden();
         $claim->update(['released_at' => null, 'workstation_id' => $replacement->id]);
@@ -277,6 +300,8 @@ class StationTerminalWorkTest extends TestCase
         $release->update(['plan' => Execution::json($otherPlan)]);
         $retry()->assertForbidden();
         $release->update(['plan' => Execution::json($plan)]);
+        $this->travel(2)->seconds();
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer');
         $retry()->assertOk()->assertJsonPath('replayed', true);
 
         DB::table('execution_qualifications')->where('user_id', $signer->id)->where('workstation_id', $this->station->id)->delete();

@@ -175,10 +175,21 @@ class MesExecutionBffShippingTest extends TestCase
             'revision' => $revision->revision_code, 'quantity' => 1, 'active' => true, 'snapshot_at' => now(),
         ]);
         $body = ['shipment_no' => 'DISPATCH-SHIPPING', 'sales_order' => 'SO-SHIPPING', 'rows' => [['line' => '10', 'serial' => $unit->serial_no]]];
+        $nonDock = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        $nonDock->lines()->attach($order->line_id);
+        $this->actingAs($nonDock)->postJson($create, $body, $key)->assertForbidden();
+        $this->postJson($create, $body, $key)->assertForbidden();
+        $this->assertDatabaseMissing('shipments', ['shipment_no' => $body['shipment_no']]);
+        $this->assertDatabaseCount('station_operations', 0);
+
+        $this->actingAs($operator);
         $dispatch = $this->postJson($create, $body, $key)->assertCreated()->assertJsonPath('data.totals.expected', 1)->json();
         $this->postJson($create, $body, $key)->assertCreated()->assertExactJson($dispatch);
         $this->assertDatabaseHas('shipments', ['id' => $dispatch['data']['id'], 'created_by_id' => $operator->id]);
         $this->assertDatabaseHas('execution_dispatch_units', ['sales_line_id' => $salesLine, 'card_id' => $card, 'shipment_id' => $dispatch['data']['id']]);
+
+        $legacy = $this->recordLegacyReceipt($create, $body, $nonDock, $dispatch['data']);
+        $this->actingAs($nonDock)->postJson($create, $body, $legacy)->assertForbidden();
 
         $this->actingAs($supervisor);
         $key = ['Idempotency-Key' => (string) Str::uuid()];
