@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Mes\Core;
 
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Core\AccountPinRequest;
 use App\Http\Requests\Api\Mes\Core\SettingsRequest;
 use App\Models\AuditLog;
 use App\Models\LabelTemplate;
@@ -18,6 +19,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\AccountRights;
+use App\Support\LoginPin;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -36,6 +38,30 @@ class SettingsController extends Controller
     use RespondsWithMesJson;
 
     public function __construct(private StationBadgeAccess $badges) {}
+
+    public function accountPin(AccountPinRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        if (! $request->isMethodSafe()) {
+            $data = $request->validated();
+            $actor = DB::transaction(function () use ($actor, $data) {
+                $user = User::whereKey($actor->id)->lockForUpdate()->firstOrFail();
+                if (! Hash::check($data['current_password'], $user->password)) {
+                    throw ValidationException::withMessages(['current_password' => '当前密码错误。']);
+                }
+
+                if (array_key_exists('pin_login_enabled', $data)) {
+                    LoginPin::setEnabled((bool) $data['pin_login_enabled']);
+                } else {
+                    $user->update(['pin' => $data['pin'] === null ? null : Hash::make($data['pin'])]);
+                }
+
+                return $user;
+            }, 3);
+        }
+
+        return $this->ok(['has_pin' => $actor->pin !== null, 'pin_login_enabled' => LoginPin::enabled()]);
+    }
 
     public function terminals(SettingsRequest $request): JsonResponse
     {
@@ -82,7 +108,7 @@ class SettingsController extends Controller
 
         return $this->ok([
             'station' => $binding['station'], 'redirect' => '/mes/terminal', 'binding' => $binding, 'terminal_url' => '/mes/terminal',
-        ])->withCookie(cookie(
+        ])->header('X-CSRF-TOKEN', $request->session()->token())->withCookie(cookie(
             name: StationBadgeAccess::COOKIE, value: $token, minutes: 60 * 24 * StationBadgeAccess::BINDING_DAYS,
             path: '/', secure: $request->isSecure() || (bool) config('session.secure'), httpOnly: true, sameSite: 'strict',
         ));
@@ -127,7 +153,7 @@ class SettingsController extends Controller
         $this->badges->assign($request->user(), $user, $code);
 
         return $this->ok([
-            'assignment' => $this->assignment($target), 'generated_code' => $generate ? $code : null, 'issued_code' => $generate ? $code : null,
+            'assignment' => $this->assignment($target->refresh()), 'generated_code' => $generate ? $code : null, 'issued_code' => $generate ? $code : null,
         ]);
     }
 
@@ -251,7 +277,12 @@ class SettingsController extends Controller
     public function labelTemplates(SettingsRequest $request): JsonResponse
     {
         $filters = $request->validated();
-        $query = LabelTemplate::where('tenant_id', $request->user()->tenant_id);
+        $tenantId = $request->user()->tenant_id;
+        if ($tenantId === null) {
+            LabelTemplate::ensureDefaultsForScope(null, onlyIfEmpty: true);
+        }
+
+        $query = LabelTemplate::forScope($tenantId);
         if (isset($filters['type'])) {
             $query->where('type', $filters['type']);
         }
@@ -473,7 +504,7 @@ class SettingsController extends Controller
         return [
             'user_id' => $user->id, 'name' => $user->name, 'username' => $user->username,
             'personnel_code' => $user->worker()->where('tenant_id', $user->tenant_id)->value('code'),
-            'eligible' => $canCountersign,
+            'eligible' => $this->badges->canIssue($user),
             'can_operate_station' => $this->badges->eligible($user), 'can_countersign' => $canCountersign,
             'assigned' => $this->assignedBadges($user)->where('user_id', $user->id)->exists(),
         ];

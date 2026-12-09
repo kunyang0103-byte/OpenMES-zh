@@ -5,6 +5,7 @@ namespace Tests\Feature\Api;
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
+use App\Models\Line;
 use App\Models\MaterialLot;
 use App\Models\OpeningStockCount;
 use App\Models\PurchaseOrderLine;
@@ -16,9 +17,11 @@ use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Session\TokenMismatchException;
+use Illuminate\Support\Facades\DB;
 use Tests\Support\MaterialVoucherFixture;
 use Tests\TestCase;
 
@@ -83,6 +86,43 @@ class MesWarehouseBffTest extends TestCase
             ->assertOk()->assertJsonPath('data.removed_qty', 1);
         $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers?q=BFF-WO')
             ->assertOk()->assertJsonPath('data.vouchers.0.id', $released['voucher_ids'][0])->assertJsonPath('data.counts.requested', 1);
+    }
+
+    public function test_work_order_plan_options_encode_only_the_second_sorted_line_as_a_list(): void
+    {
+        $line = $this->fixture['line'];
+        $line->update(['code' => 'Z-COMPATIBLE']);
+        $first = Line::factory()->create(['tenant_id' => $line->tenant_id, 'code' => 'A-INCOMPATIBLE', 'is_active' => true]);
+        $this->fixture['users']['pmc']->lines()->attach($first);
+
+        $data = $this->useFixtureRole('pmc')->getJson(self::PLANNING.'/options')->assertOk()->json('data');
+        $this->assertSame([$first->id, $line->id], array_column($data['lines'], 'id'));
+        $option = collect($data['revisions'])->firstWhere('id', $this->fixture['revisions']['A']->id);
+        $this->assertTrue(array_is_list($option['line_ids']));
+        $this->assertSame([$line->id], $option['line_ids']);
+    }
+
+    public function test_work_order_plan_reduce_and_cancel_bind_integer_targets_and_cancel_the_unissued_voucher(): void
+    {
+        $reduce = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput(3))->assertCreated()->json('data');
+        $cancel = $this->postJson(self::PLANNING.'/orders', [...$this->planInput(1), 'plan_ref' => 'BFF-CANCEL'])->assertCreated()->json('data');
+        $reduceId = $reduce['orders'][0]['id'];
+        $cancelId = $cancel['orders'][0]['id'];
+        $bindings = [];
+        DB::listen(function (QueryExecuted $query) use (&$bindings) {
+            if (str_starts_with($query->sql, 'insert into "execution_plan_adjustments"')) {
+                $bindings[] = [$query->bindings[2], $query->bindings[3], $query->bindings[4]];
+            }
+        });
+
+        $this->postJson(self::PLANNING."/orders/$reduceId/reduce-quantity", ['request_key' => 'reduce', 'reason' => 'New demand', 'new_target' => 2])
+            ->assertOk()->assertJsonPath('data.order.planned_qty', 2)->assertJsonPath('data.order.launched_qty', 0);
+        $this->postJson(self::PLANNING."/orders/$cancelId/cancel", ['request_key' => 'cancel', 'reason' => 'Demand withdrawn'])
+            ->assertOk()->assertJsonPath('data.order.status', WorkOrder::STATUS_CANCELLED)->assertJsonPath('data.order.planned_qty', 0);
+
+        $this->assertSame([[3, 2, 0], [1, 0, 0]], $bindings);
+        $this->assertDatabaseHas('execution_material_vouchers', ['id' => $reduce['voucher_ids'][0], 'status' => 'requested']);
+        $this->assertDatabaseHas('execution_material_vouchers', ['id' => $cancel['voucher_ids'][0], 'status' => 'cancelled']);
     }
 
     public function test_csrf_failure_and_split_cancellation_keep_the_json_transport(): void

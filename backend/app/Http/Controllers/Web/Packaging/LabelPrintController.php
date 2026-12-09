@@ -92,6 +92,9 @@ class LabelPrintController extends Controller
 
     public function cartonPdf(Request $request, UnitCarton $carton)
     {
+        if ($request->user()->tenant_id === null) {
+            LabelTemplate::ensureDefaultsForScope(null, onlyIfEmpty: true);
+        }
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
         $pdf = $this->generator->pdfForCartons(collect([$carton]), $template);
 
@@ -181,12 +184,13 @@ class LabelPrintController extends Controller
      */
     private function materialLotTemplate(Request $request): LabelTemplate
     {
-        $chosen = $request->integer('template') ? LabelTemplate::find($request->integer('template')) : null;
+        $tenantId = $request->user()->tenant_id;
+        $chosen = $request->integer('template') ? LabelTemplate::forScope($tenantId)->find($request->integer('template')) : null;
         if ($chosen && $chosen->type === LabelTemplate::TYPE_MATERIAL_LOT) {
             return $chosen;
         }
 
-        return LabelTemplate::defaultFor(LabelTemplate::TYPE_MATERIAL_LOT) ?? new LabelTemplate([
+        return LabelTemplate::defaultFor(LabelTemplate::TYPE_MATERIAL_LOT, $tenantId) ?? new LabelTemplate([
             'name' => 'Material lot (IQC)',
             'type' => LabelTemplate::TYPE_MATERIAL_LOT,
             'size' => '100x50',
@@ -199,10 +203,11 @@ class LabelPrintController extends Controller
     public function printMultiple(PrintMultipleLabelsRequest $request)
     {
         $validated = $request->validated();
+        $tenantId = $request->user()->tenant_id;
 
         $template = $validated['template_id']
-            ? LabelTemplate::findOrFail($validated['template_id'])
-            : LabelTemplate::defaultFor($validated['type']);
+            ? LabelTemplate::forScope($tenantId)->findOrFail($validated['template_id'])
+            : LabelTemplate::defaultFor($validated['type'], $tenantId);
 
         abort_unless($template, 404, __('No label template configured for this type.'));
 
@@ -315,14 +320,15 @@ class LabelPrintController extends Controller
 
     private function resolveTemplate(Request $request, string $type): LabelTemplate
     {
+        $tenantId = $request->user()->tenant_id;
         if ($id = $request->integer('template')) {
-            $template = LabelTemplate::find($id);
+            $template = LabelTemplate::forScope($tenantId)->find($id);
             if ($template && $template->type === $type) {
                 return $template;
             }
         }
 
-        $template = LabelTemplate::defaultFor($type);
+        $template = LabelTemplate::defaultFor($type, $tenantId);
         abort_unless($template, 404, __('No label template configured for type :type. Configure one in Packaging → Label Templates.', ['type' => $type]));
 
         return $template;

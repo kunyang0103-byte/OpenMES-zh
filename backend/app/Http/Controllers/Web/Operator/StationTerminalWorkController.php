@@ -95,7 +95,7 @@ class StationTerminalWorkController
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))
             ->findOrFail($unit);
         abort_unless($labels->authorizePrint($unit, $actor, null, $station->id, shiftSupport: true), 403);
-        $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
+        $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT, $actor->tenant_id);
         abort_unless($template && ($template->hasField('barcode') || $template->hasField('qr')), 422, '请配置包含条码或二维码的整机标签模板。');
 
         $response = $generator->pdfForSerialUnits(collect([$unit]), $template)

@@ -16,8 +16,8 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
-use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class WorkOrderPlanService
 {
@@ -66,7 +66,7 @@ class WorkOrderPlanService
                     }
 
                     return true;
-                })->modelKeys();
+                })->values()->modelKeys();
 
                 return $lineIds === [] ? [] : [['id' => $revision->id, 'line_ids' => $lineIds,
                     'label' => $revision->productType->code.' · '.$revision->productType->name.' / '.$revision->revision_code]];
@@ -171,11 +171,12 @@ class WorkOrderPlanService
             Execution::require($order->execution_release_id && ! $order->isOnChangeHold()
                 && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单当前无法减量。');
             $launched = $this->launchedSlots($order);
+            $priorTarget = (int) $order->planned_qty;
             $target = $cancel ? $launched : (int) $input['new_target'];
             Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");
-            Execution::require($target < $order->planned_qty, '新计划台数须少于当前计划。');
+            Execution::require($target < $priorTarget, '新计划台数须少于当前计划。');
 
-            $remaining = (int) $order->planned_qty - $target;
+            $remaining = $priorTarget - $target;
             foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {
                 $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
                 $cut = min($remaining, max(0, (int) $batch->target_qty - $issued));
@@ -190,7 +191,7 @@ class WorkOrderPlanService
                 }]);
                 $remaining -= $cut;
             }
-            DB::table('execution_plan_adjustments')->insert([...$key, 'prior_target' => $order->planned_qty,
+            DB::table('execution_plan_adjustments')->insert([...$key, 'prior_target' => $priorTarget,
                 'new_target' => $target, 'launched_slots' => $launched, 'cancel_remaining' => $cancel, 'reason' => $input['reason'],
                 'changed_by' => $actor->id, 'created_at' => now()]);
             $order->applyExecutionPlanTarget($target, match (true) {

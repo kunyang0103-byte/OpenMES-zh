@@ -213,7 +213,7 @@ class StationTerminalWork
             }
             $job = $this->job($order, $step, $unit, $card);
             $job['waiting'] = $this->initialBlocker($unit, $card, $plan, $step, $station);
-            $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
+            $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT, $actor->tenant_id);
 
             return $job + ['mode' => 'confirm_label', 'can_print' => $template && ($template->hasField('barcode') || $template->hasField('qr'))];
         }

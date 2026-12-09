@@ -351,10 +351,10 @@ export default function PreassemblyPage() {
                             <PartActions part={part} batch={batch} open={setAction} />
                         </Card>
                     ))}
-                    {tab === 'allocations' && reservations.map(({ row, batch }) => (
-                        <Card key={row.id} title={`下达 #${row.release_id} · 工序 ${row.step_no}`}>
-                            <p className="mb-3">{batch.code} · {row.feeder_key} · 剩余预留 {row.remaining_qty} 件</p>
-                            {row.remaining_qty > 0 && <div className="mes-button-row">
+                    {tab === 'allocations' && reservations.map(({ row: reservation, batch }) => (
+                        <Card key={reservation.id} title={`下达 #${reservation.release_id} · 工序 ${reservation.step_no}`}>
+                            <p className="mb-3">{batch.code} · {reservation.feeder_key} · 剩余预留 {reservation.remaining_qty} 件</p>
+                            {reservation.remaining_qty > 0 && <div className="mes-button-row">
                                 <Button variant="secondary" onClick={() => setAction({ kind: 'allocate', batch, reservation })}>调配至另一需求</Button>
                                 <Button variant="secondary" onClick={() => setAction({ kind: 'release', batch, reservation })}>{actions.release}</Button>
                             </div>}

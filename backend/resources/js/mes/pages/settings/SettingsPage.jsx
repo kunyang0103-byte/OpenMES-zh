@@ -1,6 +1,5 @@
 import React, { useId, useState } from 'react';
 import { Copy, KeyRound, MonitorCheck, Plus, Server, Settings } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -13,6 +12,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { openBoundTerminal } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 
@@ -62,8 +62,6 @@ function Pagination({ meta, onChange }) {
 function TerminalSettings() {
     const resource = useSettingsResource('terminals');
     const data = resource.data?.data;
-    const navigate = useNavigate();
-    const { acceptSession } = useAuth();
     const [pending, setPending] = useState(null);
     const [customCode, setCustomCode] = useState('');
     const [issued, setIssued] = useState(null);
@@ -90,8 +88,7 @@ function TerminalSettings() {
             if (kind === 'bind') {
                 const response = await api(`${endpoint}/terminals/${row.station.id}/bind`, { method: 'POST', body: { replace: row.bound } });
                 if (response?.data?.terminal_url !== '/mes/terminal') throw new Error('绑定回执缺少工位终端地址。');
-                acceptSession(null);
-                navigate('/terminal', { replace: true });
+                openBoundTerminal();
                 return;
             }
             if (kind === 'unbind') {
@@ -350,7 +347,7 @@ function AuditLogs() {
     </Card>;
 }
 
-function AccountSecurity() {
+function PasswordSettings() {
     const { acceptSession } = useAuth();
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
@@ -392,21 +389,81 @@ function AccountSecurity() {
     </Card>;
 }
 
+function PinSettings() {
+    const { role } = useAuth();
+    const resource = useSettingsResource('account-pin');
+    const [status, setStatus] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [notice, setNotice] = useState('');
+    const pin = status ?? resource.data?.data;
+
+    async function save(event) {
+        event.preventDefault();
+        if (!pin || busy) return;
+        const form = event.currentTarget;
+        const action = event.nativeEvent.submitter?.value ?? 'save';
+        if (!form.elements.current_password.reportValidity() || (action === 'save' && !form.elements.pin.reportValidity())) return;
+        const fields = new FormData(form);
+        const change = action === 'policy' ? { pin_login_enabled: !pin.pin_login_enabled }
+            : { pin: action === 'disable' ? null : fields.get('pin') };
+        setError(null);
+        setNotice('');
+        setBusy(true);
+        try {
+            const { data } = await api(`${endpoint}/account-pin`, { method: 'PUT', body: { current_password: fields.get('current_password'), ...change } });
+            setStatus(data);
+            form.reset();
+            setNotice(action === 'policy' ? `系统 PIN 登录已${data.pin_login_enabled ? '启用' : '停用'}。`
+                : data.has_pin ? '个人 PIN 登录码已保存。' : '个人 PIN 登录码已停用。');
+        } catch (failure) { setError(failure); }
+        finally { setBusy(false); }
+    }
+
+    return <Card title="PIN 登录码" className="max-w-xl">
+        <ResourceError resource={resource} />
+        {pin && <form noValidate onSubmit={save} className="grid gap-3">
+            <p className="mes-muted">个人 PIN {pin.has_pin ? '已设置' : '未设置'} · 系统 PIN 登录{pin.pin_login_enabled ? '已启用' : '已停用'}</p>
+            {error?.message && <InlineAlert tone="danger">{error.message}</InlineAlert>}
+            {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+            <fieldset disabled={busy} className="grid gap-3">
+                <Input label="确认当前密码" name="current_password" type="password" autoComplete="current-password" maxLength={512}
+                    required error={error?.details?.errors?.current_password?.[0]} />
+                <Input label="新 PIN 码（4–8 位数字）" name="pin" type="password" inputMode="numeric" autoComplete="off"
+                    pattern="[0-9]{4,8}" maxLength={8} required error={error?.details?.errors?.pin?.[0]} />
+            </fieldset>
+            <div className="mes-button-row">
+                <Button type="submit" value="save" disabled={busy}>{pin.has_pin ? '更改 PIN 码' : '设置 PIN 码'}</Button>
+                {pin.has_pin && <Button type="submit" value="disable" variant="secondary" disabled={busy}>停用个人 PIN</Button>}
+                {role === 'admin' && <Button type="submit" value="policy" variant="secondary" disabled={busy}>
+                    {pin.pin_login_enabled ? '停用系统 PIN 登录' : '启用系统 PIN 登录'}
+                </Button>}
+            </div>
+        </form>}
+    </Card>;
+}
+
+function AccountSecurity() {
+    return <div className="mes-stack"><PasswordSettings /><PinSettings /></div>;
+}
+
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
     const [selected, setSelected] = useState('');
     const id = useId();
     const admin = role === 'admin';
+    const supervisor = role === 'supervisor' || can('execution.supervise');
     const tabs = [
         { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
-        { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || can('execution.supervise') || can('execution.operate') },
+        { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },
         { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
         { value: 'audit', label: '审计日志', component: AuditLogs, allowed: admin },
         { value: 'security', label: '账号安全', component: AccountSecurity, allowed: Boolean(user?.id) },
     ].filter((tab) => tab.allowed);
-    const active = tabs.find(({ value }) => value === selected) ?? tabs[0];
+    const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : 'security';
+    const active = tabs.find(({ value }) => value === (selected || defaultTab)) ?? tabs[0];
     const Panel = active?.component;
 
     return <PageTransition className="mes-stack">

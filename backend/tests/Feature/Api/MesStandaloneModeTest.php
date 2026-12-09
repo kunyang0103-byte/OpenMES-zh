@@ -6,22 +6,28 @@ use App\Enums\DowntimeKind;
 use App\Models\DowntimeReason;
 use App\Models\ExecutionShiftStaffing;
 use App\Models\Inspection;
+use App\Models\LabelTemplate;
 use App\Models\Line;
 use App\Models\ProductionDowntime;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\SerialUnit;
 use App\Models\Tenant;
+use App\Models\UnitCarton;
 use App\Models\User;
+use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionSampleTemplates;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\StationBadgeAccess;
+use App\Services\Execution\UnitQualitySignature;
 use App\Services\Traceability\ShippedUnitTrace;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Spatie\Permission\Models\Permission;
 use Tests\Support\ProcessInspectionFixture;
@@ -221,8 +227,79 @@ class MesStandaloneModeTest extends TestCase
         $this->assertDatabaseCount('process_segments', 1);
         $this->assertDatabaseCount('execution_action_versions', 1);
         $this->assertDatabaseCount('receiving_locations', 1);
+        $this->assertSame(count(LabelTemplate::TYPES), LabelTemplate::forScope(null)->count());
         $this->assertDatabaseHas('process_segments', ['tenant_id' => null, 'code' => 'HYD-INSP-01']);
         $this->assertDatabaseHas('receiving_locations', ['tenant_id' => null, 'code' => 'QUAR-01', 'is_quarantine' => true]);
+    }
+
+    public function test_standalone_station_badges_provision_workers_and_keep_checker_activation_separate(): void
+    {
+        $admin = User::factory()->admin()->create(['tenant_id' => null]);
+        $operator = User::factory()->create(['tenant_id' => null, 'worker_id' => null])->givePermissionTo(Execution::OPERATE);
+        $checker = User::factory()->create(['tenant_id' => null, 'worker_id' => null])->givePermissionTo(Execution::QUALITY);
+        $supervisor = User::factory()->create(['tenant_id' => null, 'worker_id' => null])->assignRole('Supervisor')->givePermissionTo(Execution::OPERATE);
+        $foreign = User::factory()->create(['tenant_id' => Tenant::factory()->create()->id])->givePermissionTo(Execution::FINAL);
+        $line = Line::factory()->create(['tenant_id' => null]);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $operator->lines()->attach($line);
+        $checker->lines()->attach($line);
+
+        $roster = $this->signInAs($admin)->getJson(self::API.'/settings/user-badges')->assertOk()->assertJsonCount(2, 'data')->json('data');
+        $this->assertEqualsCanonicalizing([$operator->id, $checker->id], array_column($roster, 'user_id'));
+        foreach ($roster as $entry) {
+            $this->assertTrue($entry['eligible']);
+            $this->assertNull($entry['personnel_code']);
+        }
+
+        $path = self::API.'/settings/badges/';
+        $badge = $this->postJson($path.$operator->id, ['generate' => true])->assertOk()
+            ->assertJsonPath('data.assignment.can_operate_station', true)->json('data.generated_code');
+        $this->postJson($path.$checker->id, ['badge_code' => $badge])->assertUnprocessable();
+        $this->assertNull($checker->fresh()->worker_id);
+        $this->postJson($path.$checker->id, ['badge_code' => 'CHECKER-BADGE'])->assertOk()
+            ->assertJsonPath('data.assignment.can_operate_station', false)->assertJsonPath('data.assignment.can_countersign', true);
+        $this->postJson($path.$supervisor->id, ['generate' => true])->assertUnprocessable();
+        $this->postJson($path.$foreign->id, ['generate' => true])->assertNotFound();
+        foreach ([$operator, $checker] as $user) {
+            $worker = Worker::findOrFail($user->fresh()->worker_id);
+            $this->assertNull($worker->tenant_id);
+            $this->assertTrue($worker->is_active);
+            $this->assertSame($user->name, $worker->name);
+        }
+        $this->assertDatabaseCount('workers', 2);
+        $this->assertTrue(app(UnitQualitySignature::class)->verifyBadge($operator, 'CHECKER-BADGE')->is($checker));
+
+        $bind = $this->postJson(self::API."/settings/terminals/{$station->id}/bind")->assertOk();
+        $this->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $bind->getCookie(StationBadgeAccess::COOKIE)->getValue());
+        $session = $this->getJson('/station-terminal/session')->assertOk()->assertJsonPath('station.id', $station->id);
+        $scan = ['revision' => $session->json('revision'), 'intent' => 'enter'];
+        $this->postJson('/station-terminal/badge', [...$scan, 'code' => 'CHECKER-BADGE'])->assertForbidden();
+        $this->postJson('/station-terminal/badge', [...$scan, 'code' => $badge])->assertOk()->assertJsonPath('worker.user_id', $operator->id);
+    }
+
+    public function test_label_templates_and_carton_pdf_use_only_the_installations_own_defaults(): void
+    {
+        $standalone = User::factory()->admin()->create(['tenant_id' => null]);
+        $tenantA = User::factory()->admin()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $tenantB = User::factory()->admin()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $private = LabelTemplate::create([
+            'tenant_id' => $tenantA->tenant_id, 'type' => LabelTemplate::TYPE_CARTON, 'name' => 'Tenant A private carton label',
+            'is_default' => true, 'fields_config' => LabelTemplate::defaultFieldsFor(LabelTemplate::TYPE_CARTON),
+        ]);
+        $carton = UnitCarton::factory()->closed()->create(['tenant_id' => null]);
+        $path = self::API.'/settings/label-templates';
+
+        $this->signInAs($tenantB)->getJson($path)->assertOk()->assertJsonPath('data', []);
+        $this->assertNull(LabelTemplate::defaultFor(LabelTemplate::TYPE_CARTON, $tenantB->tenant_id));
+        $this->signInAs($standalone)->get(route('packaging.labels.carton.pdf', ['carton' => $carton, 'template' => $private->id]))
+            ->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->assertSame(7, LabelTemplate::forScope(null)->count());
+        DB::table('label_templates')->whereNull('tenant_id')->delete();
+
+        $this->getJson($path)->assertOk()->assertJsonCount(7, 'data')->assertDontSee($private->name);
+        $this->getJson($path.'?type=carton')->assertOk()->assertJsonPath('data.0.name', 'Standard Carton');
+        $this->assertSame(7, LabelTemplate::forScope(null)->count());
+        $this->signInAs($tenantA)->getJson($path)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $private->id);
     }
 
     private function signInAs(User $user): self

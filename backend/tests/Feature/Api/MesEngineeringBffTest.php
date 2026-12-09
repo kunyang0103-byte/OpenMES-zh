@@ -433,6 +433,8 @@ class MesEngineeringBffTest extends TestCase
         $bad = $header.",OTHER-ASSEMBLY,20,1,\n,COMPONENT-ASSEMBLY,90,1,\nCOMPONENT-ASSEMBLY,COMPONENT-ASSEMBLY,20,1,\n";
         $this->post($bom.'/import-preview', ['file' => UploadedFile::fake()->createWithContent('bom.csv', $bad)])
             ->assertOk()->assertJsonPath('data.can_import', false)
+            ->assertJsonPath('data.rows.0.errors.component_product_code.0', '请选择当前组织内有效的物料或子产品编码。')
+            ->assertJsonPath('data.rows.1.errors.step_number.0', '请选择与当前工艺模板工序匹配的编号。')
             ->assertJsonStructure(['data' => ['rows' => [
                 ['errors' => ['component_product_code']], ['errors' => ['step_number']], ['errors' => ['material_code']],
             ]]]);

@@ -362,4 +362,43 @@ describe('办公室工单与预装', () => {
         await click('工单预留分配');
         await find(() => container.textContent.includes('剩余预留 1 件'));
     });
+
+    it.each([['归还预留至通用库存', false], ['调配至另一需求', true]])('submits %s from the selected reservation and reloads the ledger', async (label, allocate) => {
+        const batch = { id: 8, code: 'PA-B-DEMO', item: 'PA-KIT', revision: 'A', revision_id: 41, workstation_id: 8,
+            location: 5, work_order_id: 27, quantity: 1, received: 1, available: 0, status: 'released' };
+        let reservations = [{ id: 16, release_id: 91, step_no: 20, feeder_key: 'old-demand', remaining_qty: 1 }];
+        const write = vi.fn((body) => {
+            reservations = allocate ? [{ id: 17, release_id: 92, step_no: 30, feeder_key: 'new-demand', remaining_qty: 1 }] : [];
+            return json({ batch });
+        });
+        await mount('/mes/preassembly', (url, { method, body }) => {
+            switch (url.pathname.slice(base.length)) {
+                case '/preassembly/allocations':
+                    expect(method).toBe('POST');
+                    return write(JSON.parse(body));
+                case '/preassembly/batches/8': return json({ ...batch, reservations });
+                case '/preassembly/batches': return json([batch], { last_page: 1 });
+                case '/orders': return json([order]);
+                case '/preassembly/catalog': return json({ demands: [{ target_order: 18, release: 92, step: 30,
+                    key: 'new-demand', product_revision_id: 41, station: 8 }] });
+                default: throw new Error(`Unexpected request ${url}`);
+            }
+        });
+
+        await click('工单预留分配');
+        await click(label);
+        if (allocate) {
+            await type(dialog().querySelector('input'), 'WO-018');
+            await click('查找主工单', dialog());
+            await select(dialog().querySelector('select'), '18');
+            await find(() => dialog()?.querySelector('select[name=demand] option[value="0"]'));
+        }
+        await submit(allocate ? { demand: '0', reason: '改配需求' } : { reason: '归还库存' });
+        expect(write).toHaveBeenCalledExactlyOnceWith({ batch: 8, from: 16, quantity: '1',
+            reason: allocate ? '改配需求' : '归还库存', request_id: expect.any(String),
+            ...(allocate && { target_order: 18, release: 92, step: 30, feeder: 'new-demand' }),
+        });
+        await find(() => container.textContent.includes(allocate ? 'new-demand' : '暂无匹配记录'));
+        expect(container.textContent).not.toContain('old-demand');
+    });
 });

@@ -225,29 +225,29 @@ class BomController extends Controller
                 $componentField = isset($data['material_code']) ? 'material_code' : 'component_product_code';
                 $key = $this->componentKey($material?->id, $product?->id);
                 if (! $material && ! $product) {
-                    $errors[$componentField][] = 'Select an active component in this organization.';
+                    $errors[$componentField][] = '请选择当前组织内有效的物料或子产品编码。';
                 } elseif (isset($seen[$key])) {
-                    $errors[$componentField][] = 'This component appears more than once in the import.';
+                    $errors[$componentField][] = '此组件在导入文件中重复出现。';
                 } elseif ($material && $this->explosion->wouldCreateCycle($template, $material)) {
-                    $errors['material_code'][] = 'This material would create a circular BOM.';
+                    $errors['material_code'][] = '此物料会导致 BOM 循环引用。';
                 } elseif ($product && $product->id === $template->product_type_id) {
-                    $errors['component_product_code'][] = 'A product cannot be a component of itself.';
+                    $errors['component_product_code'][] = '产品不能作为自身的组件。';
                 }
                 if ($material || $product) {
                     $seen[$key] = true;
                 }
                 if (($data['product_type_code'] ?? $productCode) !== $productCode
                     || (int) ($data['process_template_version'] ?? $template->version) !== $template->version) {
-                    $errors['product_type_code'][] = 'The row must belong to the selected product and template version.';
+                    $errors['product_type_code'][] = '此行须对应所选产品及模板版本。';
                 }
                 $stepId = isset($data['template_step_id']) ? (int) $data['template_step_id'] : null;
                 if ($stepId !== null && ! $steps->containsStrict($stepId)) {
-                    $errors['template_step_id'][] = 'Select a step in the chosen process template.';
+                    $errors['template_step_id'][] = '请选择当前工艺模板中的工序。';
                 }
                 if (isset($data['step_number'])) {
                     $numberedStep = $steps->get((int) $data['step_number']);
                     if ($numberedStep === null || ($stepId !== null && $stepId !== $numberedStep)) {
-                        $errors['step_number'][] = 'Select a matching step number in the chosen process template.';
+                        $errors['step_number'][] = '请选择与当前工艺模板工序匹配的编号。';
                     }
                     $stepId = $numberedStep;
                 }

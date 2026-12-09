@@ -274,7 +274,7 @@ describe('工程主数据', () => {
             expect([...body.keys()]).toEqual(['file']);
             if (body.get('file').name === 'invalid.csv') {
                 return { token: null, template_id: 22, can_import: false, rows: [
-                    { row: 2, action: 'error', item: null, errors: { component_product_code: ['Unknown component'] } },
+                    { row: 2, action: 'error', item: null, errors: { component_product_code: ['请选择当前组织内有效的物料或子产品编码。'] } },
                 ] };
             }
             return { token, template_id: 22, can_import: true, rows: [
@@ -293,7 +293,7 @@ describe('工程主数据', () => {
         expect(sample.href).toContain('component_product_code');
         expect(sample.href).toContain('step_number');
         await upload(modal, 'component_product_code,quantity_per_unit,step_number\nINVALID,2,10\n', 'invalid.csv');
-        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('Unknown component');
+        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('子产品编码 · 请选择当前组织内有效的物料或子产品编码。');
         expect((await button('确认导入', modal)).disabled).toBe(true);
         expect(commit).not.toHaveBeenCalled();
         await upload(modal, 'component_product_code,quantity_per_unit,step_number\nSUB-001,2,10\n', 'valid.csv');

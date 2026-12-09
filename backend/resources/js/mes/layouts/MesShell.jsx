@@ -7,6 +7,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
 import { canAccessPage, canAccessRoute, currentPage, matchesPage, navigationGroups, pages } from '../lib/navigation.js';
 import { AnimatedDrawer } from '../components/MotionPrimitives.jsx';
+import { accessDeniedTitle } from '../components/ui/AccessDenied.jsx';
 import Badge from '../components/ui/Badge.jsx';
 import Button from '../components/ui/Button.jsx';
 import { useToast } from '../components/ui/ToastProvider.jsx';
@@ -39,7 +40,7 @@ function SidebarLink({ page, pathname, onNavigate }) {
 }
 
 function SidebarNav({ onNavigate }) {
-    const { home, role, hasAny } = useAuth();
+    const { home, role, hasAny, user } = useAuth();
     const { pathname } = useLocation();
     const id = useId();
     const visibleGroups = navigationGroups.map((group) => ({
@@ -93,7 +94,7 @@ function SidebarNav({ onNavigate }) {
                         </div>
                     );
                 })}
-                {hasAny(pages.settings.permissions) && <SidebarLink page={pages.settings} pathname={pathname} onNavigate={onNavigate} />}
+                {canAccessPage(pages.settings, { hasAny, role, user }) && <SidebarLink page={pages.settings} pathname={pathname} onNavigate={onNavigate} />}
             </nav>
         </LayoutGroup>
     );
@@ -129,7 +130,7 @@ export default function MesShell() {
     const [mobileOpen, setMobileOpen] = useState(false);
     const [signingOut, setSigningOut] = useState(false);
     const page = currentPage(pathname);
-    const denied = page && !canAccessRoute(page, { hasAny, role }, search);
+    const denied = page && !canAccessRoute(page, { hasAny, role, user }, search);
     const group = navigationGroups.find(({ items }) => items.includes(page === pages.order ? pages.orders : page));
     const orgName = (typeof org === 'string' ? org : org?.name ?? org?.code) || '默认组织';
 
@@ -171,7 +172,7 @@ export default function MesShell() {
                         {!denied && page === pages.order && canAccessPage(pages.orders, { hasAny, role }) && <>
                             <Link to={pages.orders.path}>{pages.orders.title}</Link><ChevronRight size={14} aria-hidden="true" />
                         </>}
-                        <span aria-current="page">{denied ? '访问受限' : page?.title ?? '页面不存在'}</span>
+                        <span aria-current="page">{denied ? accessDeniedTitle : page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
                         {canAccessPage(pages.terminal, { hasAny, role }) && <Shortcut page={pages.terminal} />}

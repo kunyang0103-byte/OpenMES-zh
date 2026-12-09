@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Models\LabelTemplate;
 use App\Models\ProcessSegment;
 use App\Models\ReceivingLocation;
 use App\Models\Tenant;
@@ -69,7 +70,8 @@ class SeedHydrationSampleCommand extends Command
             return self::FAILURE;
         }
 
-        $this->info('Hydration inspection action HYD-INSP-01 and quarantine bin QUAR-01 are available.');
+        LabelTemplate::ensureDefaultsForScope($tenantId);
+        $this->info('Hydration inspection action HYD-INSP-01, quarantine bin QUAR-01 and default label templates are available.');
 
         return self::SUCCESS;
     }

@@ -98,6 +98,8 @@ describe('MES navigation', () => {
         expect((await find('main .mes-alert')).textContent).toContain('无权访问');
         const breadcrumb = container.querySelector('.mes-breadcrumb');
         expect(breadcrumb.textContent).toBe('访问受限');
+        expect(container.querySelector('main h1').textContent).toBe('访问受限');
+        expect(document.title).toBe('访问受限');
         expect(breadcrumb.textContent).not.toContain('生产工单');
         expect(breadcrumb.querySelector('a')).toBeNull();
     });
@@ -124,6 +126,17 @@ describe('MES navigation', () => {
         expect(window.location.pathname).toBe('/mes/shipping');
     });
 
+    it.each([['Supervisor', []], ['Operator', ['execution.supervise']]])('opens supervisor settings for %s and defaults to shift-time', async (role, permissions) => {
+        await mount('/mes/settings', permissions, { fetcher: async (path) => {
+            if (path === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: [role], permissions } });
+            expect(path).toBe('/api/mes/v1/wallboard');
+            return Response.json({ data: { lines: [] } });
+        } });
+        expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['班报与工时补正', '账号安全']);
+        expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
+    });
+
     it('opens the badge terminal for a paired browser outside the workspace', async () => {
         await mount('/mes/terminal', [], { fetcher: async (path) => {
             if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
@@ -133,6 +146,66 @@ describe('MES navigation', () => {
         expect((await find('main h1')).textContent).toContain('工位一');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(window.location.pathname).toBe('/mes/terminal');
+    });
+
+    it.each([true, false])('uses the fresh document token for the first bound terminal badge scan (valid=%s)', async (valid) => {
+        const meta = document.createElement('meta');
+        meta.name = 'csrf-token';
+        meta.content = 'bound-guest-token';
+        document.head.append(meta);
+        try {
+            const station = { id: 1, name: '绑定工位' };
+            const state = { station, revision: 1, worker: null, personal_login: false };
+            const scans = vi.fn();
+            await mount('/mes/terminal', [], { fetcher: async (path, options) => {
+                if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
+                if (path === '/station-terminal/session') return Response.json(state);
+                expect(path).toBe('/station-terminal/badge');
+                scans(options.headers.get('X-CSRF-TOKEN'), JSON.parse(options.body));
+                if (!valid) return Response.json({ message: '工牌无效或无权在此工位作业。' }, { status: 403 });
+                return Response.json({ ...state, status: 'entered' });
+            } });
+            expect((await find('main h1')).textContent).toContain('绑定工位');
+            const scan = await find('#st-scan');
+            const code = valid ? 'ACTIVE-BADGE' : 'REVOKED-BADGE';
+            scan.value = code;
+            await act(async () => scan.form.requestSubmit());
+            expect(scans).toHaveBeenCalledExactlyOnceWith('bound-guest-token', { code, intent: 'enter', revision: 1 });
+            if (!valid) expect(container.textContent).toContain('工牌无效或无权在此工位作业。');
+            expect(window.location.pathname).toBe('/mes/terminal');
+        } finally {
+            meta.remove();
+        }
+    });
+});
+
+describe('MES credential errors', () => {
+    it.each([
+        ['password', 'login', '账号或密码错误。', 'wrong-password'],
+        ['pin', 'pin', 'PIN 码错误或未启用 PIN 登录。', '012345'],
+    ])('displays the Chinese %s error inline and stays at sign-in', async (field, endpoint, message, credential) => {
+        const rejected = vi.fn();
+        await mount('/mes/login', [], { fetcher: async (path, options) => {
+            if (path === '/api/mes/v1/me') return Response.json({ ok: false }, { status: 401 });
+            expect(path).toBe(`/api/mes/v1/auth/${endpoint}`);
+            rejected(JSON.parse(options.body));
+            return Response.json({ ok: false, code: 'UNAUTHENTICATED', message }, { status: 401 });
+        } });
+        if (field === 'pin') {
+            const tab = [...(await find('[role="tablist"]')).querySelectorAll('button')].find((button) => button.textContent === 'PIN 登录');
+            await act(async () => tab.click());
+        }
+        const input = await find(`input[name="${field}"]`);
+        await act(async () => {
+            const username = input.form.elements.username;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(username, 'demo');
+            username.dispatchEvent(new Event('input', { bubbles: true }));
+            input.value = credential;
+        });
+        await act(async () => input.form.requestSubmit());
+        expect(rejected).toHaveBeenCalledExactlyOnceWith({ username: 'demo', [field]: credential });
+        expect((await find('[role="alert"]')).textContent).toContain(message);
+        expect(window.location.pathname).toBe('/mes/login');
     });
 });
 

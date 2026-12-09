@@ -42,6 +42,8 @@ Route::prefix('api/mes/v1')
 
             Route::prefix('settings')->name('settings.')->controller(SettingsController::class)
                 ->where(['station' => '[1-9][0-9]{0,15}', 'user' => '[1-9][0-9]{0,15}'])->group(function () {
+                    Route::get('account-pin', 'accountPin')->name('account-pin');
+                    Route::put('account-pin', 'accountPin')->middleware('throttle:10,1,mes-account-pin:')->block()->name('account-pin-update');
                     Route::get('terminals', 'terminals')->name('terminals');
                     Route::post('terminals/{station}/bind', 'bind')->block()->name('bind');
                     Route::delete('terminals/{station}/binding', 'unbind')->name('unbind');

@@ -98,6 +98,53 @@ function receipt(body, token) {
     });
 }
 
+it('adds and edits consecutive blank steps in the real React Flow canvas', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+        const blank = { ...design, steps: [] };
+        const actions = [
+            { id: 11, code: 'HYD-INSP-01', name: '补水单元安装', version: 1, kind: 'inspection_sheet', parameters: { items: [] } },
+            { id: 12, code: 'BIND-SN', name: '贴最终 SN', version: 1, kind: 'bind_final_sn' },
+        ];
+        const fetcher = await mountEditor((body) => receipt(body, newerToken), () => ({
+            ...draftView, draft: { token: initialToken, design: blank }, design: blank, actions,
+        }));
+        const add = async () => act(async () => button('新增空白工序').click());
+        async function attach(id) {
+            const select = field('标准动作版本');
+            await act(async () => {
+                select.value = String(id);
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            await act(async () => button('添加动作').click());
+        }
+
+        await add();
+        await enter(field('工序名称'), '预装');
+        await attach(11);
+        await add();
+        await add();
+        expect([...container.querySelectorAll('.rd-node h3')].map((node) => node.textContent)).toEqual(['预装', '新工序', '新工序']);
+        await add();
+        for (let frame = 0; field('工序编号').value !== '4' && frame < 30; frame++) {
+            await act(async () => { await new Promise(requestAnimationFrame); });
+        }
+        expect(field('工序编号').value).toBe('4');
+        await enter(field('工序名称'), '最终贴码');
+        await attach(12);
+        await act(async () => button('保存草稿').click());
+        const [, request] = fetcher.mock.calls.find(([path, options]) => path === url + '/draft' && options.method === 'PUT');
+        expect(JSON.parse(request.body).design.steps).toMatchObject([
+            { number: 1, name: '预装', actions: [{ action_version_id: 11 }] },
+            { number: 2, actions: [] }, { number: 3, actions: [] },
+            { number: 4, name: '最终贴码', actions: [{ action_version_id: 12 }] },
+        ]);
+        expect(errors).not.toHaveBeenCalled();
+    } finally {
+        errors.mockRestore();
+    }
+});
+
 it.each([
     ['publish', '发布新版本', '确认发布', 'SIGN_OFF_REQUIRED', 422, '此版本须由独立质量人员确认后，再由工艺人员发布。'],
     ['approve', '质量签核', '确认签核', 'INDEPENDENT_REVIEW_REQUIRED', 403, '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。'],

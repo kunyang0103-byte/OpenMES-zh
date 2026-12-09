@@ -2,9 +2,10 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MotionConfig } from 'motion/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
+import * as navigation from '../lib/navigation.js';
 import HomeOverviewPage from '../pages/home/HomeOverviewPage.jsx';
 import SettingsPage from '../pages/settings/SettingsPage.jsx';
 import ShiftTimeReportTab from '../pages/settings/ShiftTimeReportTab.jsx';
@@ -305,12 +306,18 @@ describe('整机追溯', () => {
 
 describe('系统设置与总览', () => {
     it('shows recorded and crew-adjusted shift hours and only allows independent approvals', async () => {
-        await mount(<ShiftTimeReportTab />, (url) => {
+        const approve = vi.fn();
+        const requests = await mount(<ShiftTimeReportTab />, (url, options) => {
             if (url === `${apiRoot}/wallboard`) return ok(board);
+            if (url.endsWith('/approve')) {
+                approve(url, options.method, JSON.parse(options.body));
+                return ok({ id: 3, state: 'approved' });
+            }
             expect(url).toBe(`${apiRoot}/reports/shift-time?line_id=7&business_date=${date}`);
             return ok({ line, recorded_man_hours: 7.25, crew_adjusted_man_hours: 21.75,
                 shifts: [{ shift, crew_multiplier: 3, recorded_man_hours: 7.25, crew_adjusted_man_hours: 21.75, segments: [] }],
-                pending_corrections: [{ id: 1, requested_by: 4, user_id: 8 }, { id: 2, requested_by: 5, user_id: 4 }, { id: 3, requested_by: 5, user_id: 8 }],
+                pending_corrections: [{ id: 1, requested_by: 4, user_id: 8 }, { id: 2, requested_by: 5, user_id: 4 },
+                    ...(!approve.mock.calls.length ? [{ id: 3, requested_by: 5, user_id: 8 }] : [])],
             });
         }, { path: '/settings' });
         expect(container.textContent).toContain('记录工时（扫码人）');
@@ -319,10 +326,17 @@ describe('系统设置与总览', () => {
         expect(container.textContent).toContain('21.75 h');
         expect(container.textContent).toContain('3.000');
         expect([...container.querySelectorAll('button')].filter((item) => item.textContent === '审核通过')).toHaveLength(1);
+        await click('审核通过');
+        await change(field('审批备注（选填）'), '已核对工位记录');
+        await click('通过补正');
+        expect(approve).toHaveBeenCalledExactlyOnceWith(`${apiRoot}/reports/shift-time/corrections/3/approve`, 'POST', { note: '已核对工位记录' });
+        expect(requests.mock.calls.filter(([url]) => url.includes('shift-time?'))).toHaveLength(2);
+        expect(container.textContent).not.toContain('审核通过');
     });
 
-    it('binds a terminal with a confirmation and navigates client-side', async () => {
-        const requests = await mount(<Routes><Route path="/settings" element={<SettingsPage />} /><Route path="/terminal" element={<h1>终端入口</h1>} /></Routes>, (url) => {
+    it('restarts the document at the bound terminal after confirmation', async () => {
+        const open = vi.spyOn(navigation, 'openBoundTerminal').mockImplementation(() => {});
+        const requests = await mount(<SettingsPage />, (url) => {
             if (url.endsWith('/settings/terminals')) return ok({ lines: [line], stations: [{ station: { id: 6, name: '终检', code: 'ST-6', line_id: 7 }, bound: false }], workers: [] });
             expect(url).toBe(`${apiRoot}/settings/terminals/6/bind`);
             return ok({ terminal_url: '/mes/terminal', station: { id: 6 } });
@@ -330,9 +344,40 @@ describe('系统设置与总览', () => {
         await click('绑定当前浏览器为此工位');
         expect(container.querySelector('dialog[open]').textContent).toContain('当前管理员会话将退出');
         await click('绑定并进入终端');
-        expect(container.querySelector('output').textContent).toBe('/terminal');
-        expect(container.querySelector('h1').textContent).toBe('终端入口');
+        expect(open).toHaveBeenCalledTimes(1);
         expect(requests.mock.calls.filter(([url]) => url.endsWith('/bind'))).toHaveLength(1);
+        expect(requests.mock.calls.filter(([url]) => url.endsWith('/me'))).toHaveLength(1);
+    });
+
+    it('sets, changes and disables a tester’s PIN using their current password', async () => {
+        const pinWrites = vi.fn();
+        await mount(<SettingsPage />, (url, options) => {
+            expect(url).toBe(`${apiRoot}/settings/account-pin`);
+            if (options.method !== 'PUT') return ok({ has_pin: false, pin_login_enabled: true });
+            const request = JSON.parse(options.body);
+            pinWrites(request);
+            return ok({ has_pin: request.pin !== null, pin_login_enabled: true });
+        }, { path: '/settings', roles: ['Tester'], permissions: ['execution.device'] });
+
+        const password = field('确认当前密码');
+        const pin = field('新 PIN 码（4–8 位数字）');
+        expect(pin.pattern).toBe('[0-9]{4,8}');
+        await change(password, 'current-password');
+        await change(pin, '0123');
+        await click('设置 PIN 码');
+        expect(container.textContent).toContain('个人 PIN 登录码已保存。');
+        expect(pin.value).toBe('');
+        await change(password, 'current-password');
+        await change(pin, '87654321');
+        await click('更改 PIN 码');
+        await change(password, 'current-password');
+        await click('停用个人 PIN');
+        expect(container.textContent).toContain('个人 PIN 登录码已停用。');
+        expect(pinWrites.mock.calls).toEqual([
+            [{ current_password: 'current-password', pin: '0123' }],
+            [{ current_password: 'current-password', pin: '87654321' }],
+            [{ current_password: 'current-password', pin: null }],
+        ]);
     });
 
     it('loads the home overview and links directly to a permitted workflow stage', async () => {

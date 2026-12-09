@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { Background, Controls, Handle, MarkerType, MiniMap, Position, ReactFlow, useNodesState } from '@xyflow/react';
 import { graphlib, layout } from '@dagrejs/dagre';
 import { Box, ClipboardCheck, GitFork, PackageCheck, ScanLine, ShieldCheck, Timer } from 'lucide-react';
@@ -38,6 +38,7 @@ function StepNode({ data, selected }) {
 }
 
 const nodeTypes = { step: StepNode };
+const ariaLabelConfig = { 'controls.ariaLabel': '画布视图控制', 'minimap.ariaLabel': '工艺路线缩略图' };
 const nameOf = (rows, id) => rows?.find((row) => row.id === id)?.name ?? '#' + id;
 
 export default function RouteFlowCanvas({
@@ -78,8 +79,24 @@ export default function RouteFlowCanvas({
     }), [steps, graph, bom, catalog, data, defaultPositions, problems, selected]);
     const [flowNodes, setFlowNodes, onNodesChange] = useNodesState(nodes);
     useEffect(() => {
-        setFlowNodes(nodes);
+        setFlowNodes((current) => {
+            const measured = new Map(current.map((node) => [node.id, node.measured]));
+            return nodes.map((node) => ({ ...node, measured: measured.get(node.id) }));
+        });
     }, [nodes, setFlowNodes]);
+    const handleNodesChange = useCallback((changes) => {
+        // Selection belongs to the designer. Only user changes from the canvas
+        // should update it, since React Flow also observes changes to the nodes prop.
+        const selection = changes.filter(({ type }) => type === 'select');
+        const next = selection.find((change) => change.selected);
+        if (next) onSelect(next.id);
+        else if (selection.some(({ id }) => id === selected)) onSelect(null);
+
+        const transient = changes.filter(({ type }) => type === 'position' || type === 'dimensions');
+        if (transient.length) onNodesChange(transient);
+        const moved = transient.filter(({ type, dragging, position }) => type === 'position' && !dragging && position);
+        if (!readOnly && moved.length) onMove(moved.map(({ id, position }) => [id, position]));
+    }, [onNodesChange, onMove, onSelect, readOnly, selected]);
     useEffect(() => {
         if (!focusRequest && !selected) return;
         const id = focusRequest?.id ?? selected;
@@ -100,12 +117,12 @@ export default function RouteFlowCanvas({
         };
     }, [focusRequest, selected]);
 
-    const edges = graph.edges.map((edge) => ({
+    const edges = useMemo(() => graph.edges.map((edge) => ({
         id: edgeKey(edge), source: edge.from, target: edge.to, type: 'smoothstep',
         markerEnd: { type: MarkerType.ArrowClosed, color: '#0d9488' },
         style: { stroke: '#0d9488', strokeWidth: 2 },
         ariaLabel: edge.from + ' → ' + edge.to,
-    }));
+    })), [graph.edges]);
 
     return <div ref={canvas} className="rd-canvas" aria-label="工艺路线画布"
         onDragOver={(event) => {
@@ -123,20 +140,14 @@ export default function RouteFlowCanvas({
             onInsert(item, position);
         }}>
         <ReactFlow nodes={flowNodes} edges={edges} nodeTypes={nodeTypes} onInit={(instance) => { flow.current = instance; }}
-            onNodesChange={(changes) => {
-                onNodesChange(changes);
-                // Persist once at the end of a drag, and immediately for a keyboard nudge.
-                const moved = changes.filter(({ type, dragging, position }) => type === 'position' && !dragging && position);
-                if (!readOnly && moved.length) onMove(moved.map(({ id, position }) => [id, position]));
-            }}
+            onNodesChange={handleNodesChange}
             onNodeClick={(_event, node) => onSelect(node.id)}
-            onSelectionChange={({ nodes: selection }) => { if (selection.length === 1) onSelect(selection[0].id); }}
             onPaneClick={() => onSelect(null)}
             onEdgeClick={(_event, edge) => { if (!readOnly) onRemoveEdge(edge.id); }}
             onConnect={({ source, target }) => onConnect({ from: source, to: target })}
             nodesDraggable={!readOnly} nodesConnectable={!readOnly} edgesReconnectable={false}
             deleteKeyCode={null} multiSelectionKeyCode={null} fitView minZoom={0.15} maxZoom={2}
-            ariaLabelConfig={{ 'controls.ariaLabel': '画布视图控制', 'minimap.ariaLabel': '工艺路线缩略图' }}>
+            ariaLabelConfig={ariaLabelConfig}>
             <Background color="#c5d5e2" gap={20} size={1} />
             <Controls showInteractive={false} />
             <MiniMap pannable zoomable nodeColor={(node) => node.data.problems.length ? '#dc2626' : node.selected ? '#0d9488' : '#94a3b8'} />

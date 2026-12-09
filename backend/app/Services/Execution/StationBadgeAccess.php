@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\StationBadge;
 use App\Models\StationTerminal;
 use App\Models\User;
+use App\Models\Worker;
 use App\Models\Workstation;
 use App\Scopes\TenantScope;
 use Closure;
@@ -42,24 +43,33 @@ class StationBadgeAccess
 
     public function canCountersign(User $user): bool
     {
-        return ($this->operatorAccount($user) || ($user->isUserAccount()
-            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
-            && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL))))
-            && $this->hasActiveWorker($user);
+        return $this->badgeAccount($user) && $this->hasActiveWorker($user);
+    }
+
+    public function canIssue(User $user): bool
+    {
+        return $this->badgeAccount($user) && ($user->worker_id === null || $this->hasActiveWorker($user));
     }
 
     public function rosterCandidates(Builder $users): Builder
     {
-        $grants = fn (Builder $permissions) => $permissions->whereIn('name', self::CHECKER_GRANTS);
+        $grants = fn (Builder $permissions) => $permissions->whereIn('name', [Execution::OPERATE, ...self::CHECKER_GRANTS]);
 
-        return $users->whereNotNull('worker_id')->where(fn (Builder $people) => $people
-            ->whereHas('roles', fn (Builder $roles) => $roles->where('name', 'Operator'))
-            ->orWhereHas('permissions', $grants)->orWhereHas('roles.permissions', $grants));
+        return $users->where('account_type', 'user')
+            ->whereDoesntHave('roles', fn (Builder $roles) => $roles->whereIn('name', ['Admin', 'Supervisor']))
+            ->where(fn (Builder $people) => $people->whereHas('permissions', $grants)->orWhereHas('roles.permissions', $grants));
+    }
+
+    private function badgeAccount(User $user): bool
+    {
+        return $this->operatorAccount($user) || ($user->isUserAccount()
+            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
+            && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL)));
     }
 
     private function operatorAccount(User $user): bool
     {
-        return ! $user->isWorkstationAccount() && $user->hasRole('Operator')
+        return $user->isUserAccount()
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && Execution::can($user, Execution::OPERATE);
     }
@@ -139,8 +149,17 @@ class StationBadgeAccess
         $this->authorizeAdmin($admin);
         try {
             DB::transaction(function () use ($admin, $userId, $code) {
-                $user = User::where('tenant_id', $admin->tenant_id)->findOrFail($userId);
-                Execution::require($this->canCountersign($user), '此人员没有可用于工位作业或互检签核的账号。');
+                $user = User::where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($userId);
+                Execution::require($this->canIssue($user), '此人员没有可用于工位作业或互检签核的账号。');
+                if ($user->worker_id === null) {
+                    $worker = new Worker([
+                        'code' => 'MES-U'.$user->id.'-'.Str::ulid(),
+                        'name' => $user->name,
+                        'is_active' => true,
+                    ]);
+                    $worker->forceFill(['tenant_id' => $user->tenant_id])->save();
+                    $user->worker()->associate($worker)->save();
+                }
                 $badge = StationBadge::firstOrCreate(['user_id' => $userId], [
                     'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id,
                 ]);

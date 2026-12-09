@@ -41,7 +41,7 @@ export const pages = {
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
     terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, 'execution.device', supervise], roles: ['operator'] },
     wallboard: { path: '/wallboard', title: '电视大屏', icon: LayoutDashboard, permissions: [supervise], roles: ['supervisor'] },
-    settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings'] },
+    settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings', supervise], roles: ['admin', 'supervisor'] },
 };
 
 export const navigationGroups = [
@@ -59,7 +59,8 @@ export function currentPage(pathname) {
     return Object.values(pages).find((page) => matchesPage(page, pathname));
 }
 
-export function canAccessPage(page, { hasAny, role }) {
+export function canAccessPage(page, { hasAny, role, user }) {
+    if (page === pages.settings && role !== 'after-sales' && user?.id && user.account_type !== 'workstation') return true;
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }
 
@@ -71,4 +72,8 @@ export function canAccessRoute(page, auth, search) {
 export function toMesRoute(path) {
     const route = path.slice('/mes'.length);
     return route.startsWith('/') ? route : '/' + route;
+}
+
+export function openBoundTerminal() {
+    window.location.assign('/mes/terminal');
 }

@@ -15,6 +15,7 @@ use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
+use App\Support\LoginPin;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -32,7 +33,7 @@ class AuthController extends Controller
 
     public function csrf(Request $request): JsonResponse
     {
-        return $this->ok(['csrf_token' => $request->session()->token(), 'pin_enabled' => $this->pinEnabled()]);
+        return $this->ok(['csrf_token' => $request->session()->token(), 'pin_enabled' => LoginPin::enabled()]);
     }
 
     public function me(Request $request, StationBadgeAccess $badges): JsonResponse
@@ -52,7 +53,9 @@ class AuthController extends Controller
         if ($user === null && str_contains($identifier, '@')) {
             $user = User::where('email', $identifier)->first();
         }
-        abort_unless($user && Hash::check($data['password'], $user->password), 401);
+        if (! $user || ! Hash::check($data['password'], $user->password)) {
+            return $this->fail('UNAUTHENTICATED', '账号或密码错误。', 401);
+        }
         if (Hash::needsRehash($user->password)) {
             $user->update(['password' => Hash::make($data['password'])]);
         }
@@ -65,10 +68,11 @@ class AuthController extends Controller
     public function pin(AuthRequest $request, StationBadgeAccess $badges): JsonResponse
     {
         $this->requireGuest($request);
-        abort_unless($this->pinEnabled(), 403);
         $data = $request->validated();
-        $user = User::where('username', $data['username'])->first();
-        abort_unless($user?->pin && Hash::check($data['pin'], $user->pin), 401);
+        $user = LoginPin::enabled() ? User::where('username', $data['username'])->first() : null;
+        if (! $user?->pin || ! Hash::check($data['pin'], $user->pin)) {
+            return $this->fail('UNAUTHENTICATED', 'PIN 码错误或未启用 PIN 登录。', 401);
+        }
 
         $this->rememberIntended($request);
 
@@ -148,11 +152,6 @@ class AuthController extends Controller
         $request->session()->forget(self::CHALLENGE);
     }
 
-    private function pinEnabled(): bool
-    {
-        return json_decode(DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false', true) === true;
-    }
-
     private function rememberIntended(AuthRequest $request): void
     {
         // A legacy auth redirect has already recorded the original URL.
@@ -218,7 +217,7 @@ class AuthController extends Controller
         $terminal = $badges->binding($request->cookie(StationBadgeAccess::COOKIE))->where('tenant_id', $user->tenant_id)->first();
         $binding = $terminal ? $badges->station($terminal)?->only('id', 'code', 'name', 'line_id') : null;
         $data = [
-            ...$user->only('id', 'name', 'username', 'email', 'tenant_id'),
+            ...$user->only('id', 'name', 'username', 'email', 'tenant_id', 'account_type'),
             'tenant_name' => $user->tenant?->name,
             'roles' => $user->getRoleNames()->sort()->values()->all(),
             'permissions' => $user->getAllPermissions()->pluck('name')->sort()->values()->all(),

@@ -1,9 +1,9 @@
-import React, { lazy, Suspense } from 'react';
+import React, { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './lib/auth.jsx';
 import { canAccessRoute, currentPage, pages, toMesRoute } from './lib/navigation.js';
 import { PageTransition } from './components/MotionPrimitives.jsx';
-import AccessDenied from './components/ui/AccessDenied.jsx';
+import AccessDenied, { accessDeniedTitle } from './components/ui/AccessDenied.jsx';
 import Button from './components/ui/Button.jsx';
 import InlineAlert from './components/ui/InlineAlert.jsx';
 import { ToastProvider } from './components/ui/ToastProvider.jsx';
@@ -60,12 +60,18 @@ function RequirePermission({ page, children, allowGuest = false }) {
     const auth = useAuth();
     const { search } = useLocation();
     const view = page === pages.trace ? new URLSearchParams(search).get('view') : null;
-    if (allowGuest && auth.status === 'guest') return children;
-    if (canAccessRoute(page, auth, search)) return children;
+    const allowed = (allowGuest && auth.status === 'guest') || canAccessRoute(page, auth, search);
+    useEffect(() => {
+        if (allowed) return;
+        const previous = document.title;
+        document.title = accessDeniedTitle;
+        return () => { document.title = previous; };
+    }, [allowed]);
+    if (allowed) return children;
     const title = view === 'internal' ? '内部追溯' : page.title;
     return (
         <PageTransition className="mes-stack">
-            <header className="mes-page-heading"><h1>{page.title}</h1></header>
+            <header className="mes-page-heading"><h1>{accessDeniedTitle}</h1></header>
             <AccessDenied title={title} />
         </PageTransition>
     );

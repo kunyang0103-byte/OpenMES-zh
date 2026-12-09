@@ -26,7 +26,6 @@ use App\Services\Execution\UnitQualityService;
 use App\Services\Quality\InboundInspectionService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
-use Database\Seeders\LabelTemplatesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -381,7 +380,6 @@ class MesExecutionBffTest extends TestCase
             ->assertJsonPath('data.print_jobs.0.status', 'queued')->assertJsonStructure(['data' => ['container' => ['label_url', 'label_zpl_url']]]);
         $this->get("$packing?unit=$id", $badge)->assertOk()->assertJsonCount(2, 'data.print_jobs');
         $this->get("$packing/labels/carton/$carton/zpl", $badge)->assertOk()->assertHeader('Content-Type', 'application/zpl');
-        $this->seed(LabelTemplatesSeeder::class);
         $this->get("/station-terminal/label/packing/carton/$carton", $badge)->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $this->postJson("$packing/labels/carton/$carton/result", ['status' => 'printed'], $badge)->assertOk()->assertJsonPath('data.status', 'printed');
         $this->postJson("$packing/put-away", [...$focus, 'bin' => $bin->code, 'pallet_id' => $pallet], $badge)->assertOk()

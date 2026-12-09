@@ -511,14 +511,19 @@ function RouteEditor({ revisionId }) {
         if (!position) setFocus({ id: stepId });
     }
 
-    function moveSteps(entries) {
+    const selectStep = useCallback((id) => {
+        setSelected(id);
+        setFocus((current) => current?.id === id ? current : null);
+    }, []);
+
+    const moveSteps = useCallback((entries) => {
         update((current) => ({ ...current, graph: { ...current.graph, positions: {
             ...current.graph.positions,
             ...Object.fromEntries(entries.map(([id, { x, y }]) => [
                 id, { x: Math.max(-100000, Math.min(100000, x)), y: Math.max(-100000, Math.min(100000, y)) },
             ])),
         } } }));
-    }
+    }, [update]);
 
     function connect(edge) {
         const warning = connectionProblem(design.steps, design.graph.edges, edge);
@@ -653,18 +658,13 @@ function RouteEditor({ revisionId }) {
         {design && <div className="rd-workbench">
             <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep} onUpdate={update} />
             <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
-                readOnly={readOnly || busy} onSelect={(id) => {
-                    if (id !== selected) {
-                        setSelected(id);
-                        setFocus(null);
-                    }
-                }} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
+                readOnly={readOnly || busy} onSelect={selectStep} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
                 onRemoveEdge={(id) => update((current) => ({
                     ...current, graph: { ...current.graph, edges: current.graph.edges.filter((edge) => edgeKey(edge) !== id) },
                 }))} />
             <StepInspectorDrawer step={step} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
                 onPresetStart={beginPreset}
-                onClose={() => setSelected(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
+                onClose={() => selectStep(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
                 onCondition={(rule) => update((current) => ({
                     ...current, graph: { ...current.graph, conditions: [
                         ...current.graph.conditions.filter(({ step_id }) => step_id !== selected), ...(rule ? [rule] : []),

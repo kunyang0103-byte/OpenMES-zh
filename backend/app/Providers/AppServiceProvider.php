@@ -3,7 +3,6 @@
 namespace App\Providers;
 
 use App\Console\Commands\ResetPackagingShiftCommand;
-use App\Listeners\LogAuthEvent;
 use App\Services\MenuRegistry;
 use App\Services\ModuleManager;
 use App\Services\WidgetRegistry;
@@ -168,10 +167,6 @@ class AppServiceProvider extends ServiceProvider
                 $event->sandbox->forgetInstance(\Spatie\Permission\PermissionRegistrar::class);
             });
         }
-
-        // Register the authentication event subscriber so login / logout /
-        // failed-login attempts are written to the audit_logs table.
-        Event::subscribe(LogAuthEvent::class);
 
         // Logging out of the operator panel marks its roster row inactive.
         Event::listen(

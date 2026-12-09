@@ -4,8 +4,13 @@ namespace App\Models;
 
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Scopes\TenantScope;
+use App\Support\TenantContext;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class LabelTemplate extends Model
 {
@@ -207,13 +212,46 @@ class LabelTemplate extends Model
         return $query->where('is_active', true);
     }
 
-    public static function defaultFor(string $type): ?self
+    public static function forScope(?int $tenantId): Builder
     {
-        return self::query()
-            ->where('type', $type)
-            ->where('is_default', true)
-            ->where('is_active', true)
-            ->first()
-            ?? self::query()->where('type', $type)->where('is_active', true)->first();
+        return self::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId);
+    }
+
+    public static function ensureDefaultsForScope(?int $tenantId, bool $onlyIfEmpty = false): void
+    {
+        if ($onlyIfEmpty && self::forScope($tenantId)->exists()) {
+            return;
+        }
+
+        Cache::lock('label-template-defaults:'.($tenantId ?? 'standalone'), 30)->block(5, function () use ($tenantId, $onlyIfEmpty) {
+            if ($onlyIfEmpty && self::forScope($tenantId)->exists()) {
+                return;
+            }
+
+            app(TenantContext::class)->within($tenantId, fn () => DB::transaction(function () use ($tenantId) {
+                $defaults = [
+                    self::TYPE_WORK_ORDER => ['Standard Work Order', '100x50'],
+                    self::TYPE_FINISHED_GOODS => ['Standard Finished Goods', '100x50'],
+                    self::TYPE_WORKSTATION_STEP => ['Standard Workstation Step', '80x40'],
+                    self::TYPE_PALLET => ['Standard Pallet', '100x100'],
+                    self::TYPE_SERIAL_UNIT => ['Standard Serial Unit', '80x40'],
+                    self::TYPE_CARTON => ['Standard Carton', '100x100'],
+                    self::TYPE_MATERIAL_LOT => ['Standard Material Lot (IQC)', '100x50'],
+                ];
+
+                foreach ($defaults as $type => [$name, $size]) {
+                    self::forScope($tenantId)->withTrashed()->firstOrCreate(
+                        ['tenant_id' => $tenantId, 'type' => $type, 'is_default' => true],
+                        ['name' => $name, 'size' => $size, 'fields_config' => self::defaultFieldsFor($type),
+                            'barcode_format' => 'code128', 'is_active' => true],
+                    );
+                }
+            }, 3));
+        });
+    }
+
+    public static function defaultFor(string $type, ?int $tenantId = null): ?self
+    {
+        return self::forScope($tenantId)->forType($type)->active()->orderByDesc('is_default')->orderBy('id')->first();
     }
 }

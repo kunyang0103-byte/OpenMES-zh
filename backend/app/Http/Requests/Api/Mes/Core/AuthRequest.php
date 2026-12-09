@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Core;
 
+use App\Support\LoginPin;
 use Illuminate\Validation\Rules\Password;
 
 class AuthRequest extends CoreRequest
@@ -17,7 +18,7 @@ class AuthRequest extends CoreRequest
             ],
             'mes.core.auth.pin' => [
                 'username' => 'required|string|max:255',
-                'pin' => 'required|string|regex:/\A[0-9]{6}\z/',
+                'pin' => ['required', 'string', LoginPin::FORMAT],
                 'intended' => 'sometimes|nullable|string|max:4096',
             ],
             'mes.core.auth.2fa' => [

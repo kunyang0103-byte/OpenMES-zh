@@ -1,6 +1,8 @@
 import React from 'react';
 import InlineAlert from './InlineAlert.jsx';
 
+export const accessDeniedTitle = '访问受限';
+
 export default function AccessDenied({ title }) {
     return (
         <InlineAlert tone="warning" title="无权访问">

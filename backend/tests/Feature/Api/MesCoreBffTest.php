@@ -58,7 +58,8 @@ class MesCoreBffTest extends TestCase
             ->assertHeader('Cache-Control', 'no-store, private');
         $this->post(self::API.'/auth/login', ['username' => 'unknown'])->assertUnprocessable()
             ->assertJsonValidationErrors('password')->assertHeaderMissing('Location');
-        $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])->assertUnauthorized();
+        $this->post(self::API.'/auth/login', ['username' => 'unknown', 'password' => 'bad'])->assertUnauthorized()
+            ->assertJsonPath('message', '账号或密码错误。')->assertHeaderMissing('Location');
     }
 
     public function test_password_attempts_are_throttled_with_a_json_retry_interval(): void
@@ -231,10 +232,53 @@ class MesCoreBffTest extends TestCase
     {
         $actor = $this->actor('Operator', ['pin' => Hash::make('012345')]);
         $input = ['username' => $actor->username, 'pin' => '012345'];
-        $this->postJson(self::API.'/auth/pin', $input)->assertForbidden();
+        $this->postJson(self::API.'/auth/pin', $input)->assertUnauthorized()
+            ->assertJsonPath('message', 'PIN 码错误或未启用 PIN 登录。')->assertHeaderMissing('Location');
         DB::table('system_settings')->updateOrInsert(['key' => 'pin_login_enabled'], ['value' => 'true']);
-        $this->postJson(self::API.'/auth/pin', [...$input, 'pin' => '123456'])->assertUnauthorized();
+        $this->postJson(self::API.'/auth/pin', [...$input, 'pin' => '123456'])->assertUnauthorized()
+            ->assertJsonPath('message', 'PIN 码错误或未启用 PIN 登录。')->assertHeaderMissing('Location');
         $this->postJson(self::API.'/auth/pin', $input)->assertOk()->assertJsonPath('data.user.id', $actor->id);
+    }
+
+    public function test_auth_audits_each_login_and_logout_once(): void
+    {
+        $actor = $this->actor('Operator');
+        $this->postJson(self::API.'/auth/login', ['username' => $actor->username, 'password' => 'password'])->assertOk();
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+
+        $audit = AuditLog::where('user_id', $actor->id);
+        $this->assertSame(1, (clone $audit)->where('action', 'login')->count());
+        $this->assertSame(1, (clone $audit)->where('action', 'logout')->count());
+    }
+
+    public function test_account_security_changes_and_disables_only_the_current_users_pin(): void
+    {
+        $admin = $this->actor('Admin');
+        $tester = $this->actor('Tester', ['tenant_id' => $admin->tenant_id]);
+        $path = self::API.'/settings/account-pin';
+        $login = self::API.'/auth/pin';
+        $password = ['current_password' => 'password'];
+
+        $this->getJson($path)->assertUnauthorized();
+        $this->actingAs($tester)->getJson($path)->assertOk()->assertJsonPath('data.has_pin', false);
+        $this->putJson($path, ['current_password' => 'wrong', 'pin' => '0123'])
+            ->assertUnprocessable()->assertJsonPath('errors.current_password.0', '当前密码错误。');
+        $this->putJson($path, [...$password, 'pin' => '123'])->assertUnprocessable()->assertJsonValidationErrors('pin');
+        $this->putJson($path, [...$password, 'pin' => '0123', 'user_id' => $admin->id])->assertUnprocessable()->assertJsonValidationErrors('user_id');
+        $this->putJson($path, [...$password, 'pin_login_enabled' => true])->assertForbidden();
+        $this->putJson($path, [...$password, 'pin' => '0123'])->assertOk()->assertJsonPath('data.has_pin', true)->assertDontSee('0123');
+        $this->assertTrue(Hash::check('0123', $tester->fresh()->pin));
+
+        $this->actingAs($admin)->putJson($path, [...$password, 'pin_login_enabled' => true])->assertOk()
+            ->assertJsonPath('data.pin_login_enabled', true)->assertJsonPath('data.has_pin', false);
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+        $this->postJson($login, ['username' => $tester->username, 'pin' => '0123'])->assertOk()->assertJsonPath('data.user.id', $tester->id);
+        $this->putJson($path, [...$password, 'pin' => '98765432'])->assertOk()->assertJsonPath('data.has_pin', true);
+        $this->assertTrue(Hash::check('98765432', $tester->fresh()->pin));
+        $this->putJson($path, [...$password, 'pin' => null])->assertOk()->assertJsonPath('data.has_pin', false)->assertJsonPath('data.pin_login_enabled', true);
+        $this->assertNull($tester->fresh()->pin);
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+        $this->postJson($login, ['username' => $tester->username, 'pin' => '98765432'])->assertUnauthorized();
     }
 
     public function test_manual_staffing_is_scoped_versioned_and_replayable(): void
@@ -414,7 +458,8 @@ class MesCoreBffTest extends TestCase
         $approve = $base."/corrections/{$id}/approve";
         $this->postJson($approve)->assertForbidden();
         $this->actingAs($unqualified)->postJson($approve)->assertForbidden();
-        $this->actingAs($reviewer)->postJson($approve, ['note' => 'Verified the bench log'])
+        $this->actingAs($reviewer)->get($report)->assertOk()->assertJsonPath('data.pending_corrections.0.id', $id);
+        $this->postJson($approve, ['note' => 'Verified the bench log'])
             ->assertOk()->assertJsonPath('data.state', 'approved');
         $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections', [])
             ->assertJsonPath('data.shifts.0.labor_seconds', 7200)->assertJsonPath('data.shifts.0.crew_adjusted_labor_seconds', 10800);
@@ -461,11 +506,15 @@ class MesCoreBffTest extends TestCase
         [$line] = $this->schedule($admin);
         $station = Workstation::factory()->create(['line_id' => $line->id]);
         $this->actingAs($admin);
+        $before = $this->getJson(self::API.'/csrf-token')->assertOk()->json('data.csrf_token');
         $this->get(self::API.'/settings/terminals')->assertOk()
             ->assertJsonPath('data.stations.0.station.id', $station->id)->assertJsonPath('data.stations.0.bound', false);
         $result = $this->post(self::API."/settings/terminals/{$station->id}/bind")
             ->assertOk()->assertJsonPath('data.redirect', '/mes/terminal')->assertHeaderMissing('Location')->assertCookie(StationBadgeAccess::COOKIE);
         $this->assertTrue($result->getCookie(StationBadgeAccess::COOKIE, false)->isHttpOnly());
+        $fresh = $this->getJson(self::API.'/csrf-token')->assertOk()->json('data.csrf_token');
+        $this->assertNotSame($before, $fresh);
+        $result->assertHeader('X-CSRF-TOKEN', $fresh);
         $this->assertGuest();
         $this->get(self::API.'/me')->assertUnauthorized();
         $this->actingAs($admin)->delete(self::API."/settings/terminals/{$station->id}/binding")->assertOk()->assertJsonPath('data.bound', false);
