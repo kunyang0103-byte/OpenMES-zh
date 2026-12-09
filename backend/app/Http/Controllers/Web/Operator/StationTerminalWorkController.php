@@ -22,6 +22,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -194,7 +195,16 @@ class StationTerminalWorkController
 
                 if (isset($result['station_claim'])) {
                     abort_unless($result['station_claim'] === $this->claimIdentity($claim), 403);
-                    abort_if($status === 'duplicate' && (int) $claim->workstation_id !== $station->id, 403);
+                    if ($status === 'duplicate' && (int) $claim->workstation_id !== $station->id) {
+                        $job = $this->work->forUnit($unit, $station, $actor, $step['number'], $this->session($request));
+                        abort_unless($claim->released_at === null && ($job['next']['kind'] ?? null) === 'sign'
+                            && $job['step'] === $step['number'] && $job['cycle'] === $operation['cycle'], 403);
+                        try {
+                            Execution::qualify($actor, $station->id, critical: false);
+                        } catch (ValidationException) {
+                            abort(403);
+                        }
+                    }
                 } else {
                     // A remote signer can operate from a different terminal.
                     $remoteSigner = $status === 'signer' || ($data['kind'] ?? null) === 'sign';
@@ -230,7 +240,8 @@ class StationTerminalWorkController
         $end = $second->copy()->addSecond();
         if ($status === 'completed') {
             $query = DB::table('execution_passes')->where('card_id', $card->id)
-                ->where('finished_by', $request->user()->id)->where('finished_at', '>=', $second)->where('finished_at', '<', $end);
+                ->where('finished_by', $request->user()->id)
+                ->where('finished_at', '>=', $second->copy()->subSecond())->where('finished_at', '<', $end);
         } else {
             $from = $status === 'duplicate' ? $second->copy()->subSeconds(2) : $second;
             $query = DB::table('station_terminal_step_state')->where([

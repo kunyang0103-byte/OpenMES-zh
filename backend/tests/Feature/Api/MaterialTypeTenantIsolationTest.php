@@ -198,6 +198,48 @@ class MaterialTypeTenantIsolationTest extends TestCase
         $this->assertDatabaseHas('materials', ['external_code' => 'TENANT-IMPORT', 'tenant_id' => $owner->id, 'material_type_id' => $own->id]);
     }
 
+    public function test_material_sync_only_updates_external_matches_in_the_current_scope(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $own = MaterialType::factory()->create(['tenant_id' => $tenant->id, 'code' => 'raw_material']);
+        $shared = MaterialType::factory()->create(['code' => 'raw_material']);
+        $external = ['external_code' => 'ERP-PART', 'external_system' => 'test-erp'];
+        $owned = Material::factory()->create($external + ['tenant_id' => $tenant->id, 'material_type_id' => $own->id, 'name' => 'Tenant part']);
+        $sync = app(MaterialSyncService::class);
+        $row = ['external_code' => 'ERP-PART', 'name' => 'Standalone import'];
+        $this->assertFalse(app(TenantContext::class)->isEstablished());
+
+        $this->assertSame(['created' => 1, 'updated' => 0, 'errors' => []], $sync->importFromExternalSystem('test-erp', [$row]));
+        $row['name'] = 'Standalone update';
+        $this->assertSame(['created' => 0, 'updated' => 1, 'errors' => []], $sync->importFromExternalSystem('test-erp', [$row]));
+        $this->assertDatabaseHas('materials', ['id' => $owned->id, 'name' => 'Tenant part', 'material_type_id' => $own->id]);
+
+        $row['name'] = 'Tenant update';
+        $result = app(TenantContext::class)->within($tenant->id, fn () => $sync->importFromExternalSystem('test-erp', [$row]));
+        $this->assertSame(['created' => 0, 'updated' => 1, 'errors' => []], $result);
+        $this->assertDatabaseHas('materials', ['id' => $owned->id, 'name' => 'Tenant update', 'material_type_id' => $own->id]);
+        $this->assertDatabaseHas('materials', $external + ['tenant_id' => null, 'name' => 'Standalone update', 'material_type_id' => $shared->id]);
+    }
+
+    public function test_saving_a_projected_material_validates_its_category_against_the_stored_tenant(): void
+    {
+        [$tenant, $other] = Tenant::factory()->count(2)->create();
+        $own = MaterialType::factory()->create(['tenant_id' => $tenant->id]);
+        $foreign = MaterialType::factory()->create(['tenant_id' => $other->id]);
+        $shared = MaterialType::factory()->create();
+
+        foreach ([$own, $foreign, $shared] as $type) {
+            $material = Material::factory()->create(['tenant_id' => $tenant->id, 'material_type_id' => $type->id]);
+            $projected = Material::withoutGlobalScopes()->select('id', 'material_type_id', 'is_manufactured')->findOrFail($material->id);
+            $this->assertArrayNotHasKey('tenant_id', $projected->getAttributes());
+            $projected->update(['name' => 'Projected update']);
+
+            $this->assertDatabaseHas('materials', [
+                'id' => $material->id, 'name' => 'Projected update', 'material_type_id' => $type->is($foreign) ? null : $type->id,
+            ]);
+        }
+    }
+
     public function test_headless_erp_creates_a_category_in_its_own_scope(): void
     {
         $first = Tenant::factory()->create();

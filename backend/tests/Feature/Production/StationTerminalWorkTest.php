@@ -237,6 +237,52 @@ class StationTerminalWorkTest extends TestCase
         $replay()->assertForbidden();
     }
 
+    public function test_remote_signer_can_replay_a_duplicate_scan_only_with_the_original_claim_and_current_access(): void
+    {
+        $signer = $this->worker('70000001');
+        $producer = $this->worker('70000002');
+        $unit = $this->unit('REMOTE-SIGNER-DUPLICATE');
+        $card = Execution::card($unit);
+        $production = Workstation::factory()->for($this->station->line)->create(['is_active' => true]);
+        $replacement = Workstation::factory()->for($this->station->line)->create(['is_active' => true]);
+        $plan = Execution::plan($card->release_id);
+        $plan['steps'][0]['station'] = $production->id;
+        $plan['steps'][0]['stations'] = [$production->id, $replacement->id];
+        $plan['steps'][0]['traveler']['signers'] = [
+            ['key' => 'peer', 'station' => $this->station->id, 'label' => 'Peer check', 'responsible' => 'Peer'],
+        ];
+        $release = DB::table('execution_releases')->where('id', $card->release_id);
+        $release->update(['plan' => Execution::json($plan)]);
+        DB::table('execution_qualifications')->insert(['user_id' => $producer->id, 'workstation_id' => $production->id,
+            'assigned_by' => $this->admin->id, 'valid_until' => today()->addDay()]);
+        app(UnitProductionService::class)->startTerminal($unit, 1, $production->id, $producer);
+
+        $this->pair();
+        $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer')->assertJsonPath('job.next.kind', 'sign');
+        $operation = (string) Str::uuid();
+        $retry = fn () => $this->scan($unit->serial_no, $session, $operation);
+        $retry()->assertOk()->assertJsonPath('status', 'duplicate')->assertJsonPath('replayed', false);
+        $retry()->assertOk()->assertJsonPath('status', 'duplicate')->assertJsonPath('replayed', true);
+
+        $claim = DB::table('execution_station_claims')->where(['card_id' => $card->id, 'step_no' => 1, 'cycle' => 1]);
+        $claim->update(['released_at' => now()]);
+        $retry()->assertForbidden();
+        $claim->update(['released_at' => null, 'workstation_id' => $replacement->id]);
+        $retry()->assertForbidden();
+        $claim->update(['workstation_id' => $production->id]);
+
+        $otherPlan = $plan;
+        $otherPlan['steps'][0]['traveler']['signers'][0]['station'] = $production->id;
+        $release->update(['plan' => Execution::json($otherPlan)]);
+        $retry()->assertForbidden();
+        $release->update(['plan' => Execution::json($plan)]);
+        $retry()->assertOk()->assertJsonPath('replayed', true);
+
+        DB::table('execution_qualifications')->where('user_id', $signer->id)->where('workstation_id', $this->station->id)->delete();
+        $retry()->assertForbidden();
+    }
+
     public function test_direct_badges_handover_and_leave_keep_machine_and_unit_open(): void
     {
         $first = $this->worker('70000001');
@@ -457,14 +503,15 @@ class StationTerminalWorkTest extends TestCase
 
     public function test_the_finish_scan_is_debounced_when_remaining_work_is_at_another_station(): void
     {
-        $this->worker('70000012');
+        $worker = $this->worker('70000012');
         $secondStation = Workstation::factory()->create(['line_id' => $this->station->line_id]);
         $unit = $this->unit('TERMINAL-NEXT-STATION', secondStation: $secondStation);
         $this->pair();
         $session = $this->badge('70000012', 0)->assertOk()->json('worker.session_id');
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
 
-        $this->travel(2)->seconds();
+        $finishedAt = now()->addSeconds(2)->setMicrosecond(990000);
+        $this->travelTo($finishedAt);
         $card = Execution::card($unit);
         $finishId = (string) Str::uuid();
         $duplicateId = (string) Str::uuid();
@@ -479,10 +526,18 @@ class StationTerminalWorkTest extends TestCase
             $receipt = DB::table('station_terminal_work_receipts')->where('operation_id', $operation);
             $result = json_decode($receipt->value('result'), true, flags: JSON_THROW_ON_ERROR);
             unset($result['focus'], $result['station_claim']);
-            $receipt->update(['result' => Execution::json($result)]);
+            $receipt->update(['result' => Execution::json($result)] + ($operation === $finishId
+                ? ['created_at' => $finishedAt->copy()->addMilliseconds(20)->toDateTimeString()] : []));
             $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
         }
         $key = ['card_id' => $card->id, 'step_no' => 1, 'cycle' => 1];
+        $this->assertDatabaseHas('execution_passes', $key + ['finished_at' => $finishedAt->toDateTimeString()]);
+        $ambiguousPass = DB::table('execution_passes')->insertGetId([
+            'card_id' => $card->id, 'step_no' => 2, 'cycle' => 1, 'finished_by' => $worker->id,
+            'finished_at' => $finishedAt->copy()->addMilliseconds(20)->toDateTimeString(),
+        ]);
+        $this->scan($unit->serial_no, $session, $finishId)->assertForbidden();
+        DB::table('execution_passes')->where('id', $ambiguousPass)->delete();
         $claim = DB::table('execution_station_claims')->where($key);
         $claim->update(['workstation_id' => $secondStation->id]);
         $this->scan($unit->serial_no, $session, $finishId)->assertForbidden();

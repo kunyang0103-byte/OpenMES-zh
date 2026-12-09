@@ -293,7 +293,11 @@ class ShippedUnitTrace
                 continue;
             }
             $columns = Schema::getColumnListing($table);
-            $fields = array_intersect(['id', 'case_no', 'status', 'reason', 'defect_reason', 'disposition', 'closed_at'], $columns);
+            $fields = ['id', 'case_no', 'status', 'reason', 'defect_reason', 'disposition', 'closed_at'];
+            if ($table === 'execution_bad_part_cases') {
+                $fields[] = 'quarantine_bin_code';
+            }
+            $fields = array_intersect($fields, $columns);
             $cases = DB::table($table)->orderBy($table.'.id');
             foreach (['tenant_id' => $unit->tenant_id, 'serial_unit_id' => $unit->id, 'card_id' => $cardId, 'deleted_at' => null] as $scope => $value) {
                 if (in_array($scope, $columns, true)) {
@@ -301,11 +305,14 @@ class ShippedUnitTrace
                 }
             }
             if (in_array('rework_id', $columns, true)) {
-                $results = $results->concat($cases->whereIn('rework_id', $reworkIds)->get(['rework_id', ...$fields]));
+                $linked = $cases->whereIn('rework_id', $reworkIds)->get(['rework_id', ...$fields]);
             } elseif (Schema::hasColumn('execution_reworks', 'bad_part_case_id')) {
-                $results = $results->concat($cases->join('execution_reworks as r', 'r.bad_part_case_id', '=', $table.'.id')->whereIn('r.id', $reworkIds)
-                    ->get(['r.id as rework_id', ...array_map(fn ($field) => $table.'.'.$field, $fields)]));
+                $linked = $cases->join('execution_reworks as r', 'r.bad_part_case_id', '=', $table.'.id')->whereIn('r.id', $reworkIds)
+                    ->get(['r.id as rework_id', ...array_map(fn ($field) => $table.'.'.$field, $fields)]);
+            } else {
+                continue;
             }
+            $results = $results->concat($table === 'execution_bad_part_cases' ? $linked->map($this->withBadPartDisposition(...)) : $linked);
         }
 
         return $results->groupBy('rework_id');
@@ -318,9 +325,29 @@ class ShippedUnitTrace
         return DB::table($table)->where('tenant_id', $unit->tenant_id)
             ->where('serial_unit_id', $unit->id)->where('card_id', $cardId)->whereNull('deleted_at')
             ->orderBy('id')->get(array_intersect(
-                ['id', 'case_no', 'status', 'rework_id', 'defect_reason', 'reason', 'disposition', 'closed_at'],
+                ['id', 'case_no', 'status', 'rework_id', 'defect_reason', 'reason', 'disposition', 'closed_at', 'quarantine_bin_code'],
                 Schema::getColumnListing($table),
-            ))->map(fn ($row) => (array) $row + ['reason' => null, 'disposition' => null]);
+            ))->map(fn ($row) => (array) $this->withBadPartDisposition($row) + ['reason' => null]);
+    }
+
+    private function withBadPartDisposition(object $case): object
+    {
+        $bin = trim($case->quarantine_bin_code ?? '');
+        unset($case->quarantine_bin_code);
+        if (blank($case->disposition ?? null)) {
+            $case->disposition = match ($case->status ?? null) {
+                'closed' => ($bin !== '' ? "隔离区 {$bin} · " : '').'换件复检关闭',
+                'retested' => '换件已复检',
+                'reinstalled' => '已隔离换件待复检',
+                'reissued' => '已补发待换件',
+                'reissue_requested' => '已隔离待补发换件',
+                'quarantined' => $bin !== '' ? "已入隔离区 {$bin}" : '已入待处理隔离区',
+                'cancelled' => '已取消',
+                default => '已登记待隔离',
+            };
+        }
+
+        return $case;
     }
 
     public function materials(SerialUnit $unit): array

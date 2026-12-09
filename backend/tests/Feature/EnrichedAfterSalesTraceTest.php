@@ -19,8 +19,10 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Traceability\ShippedUnitTrace;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\Str;
@@ -260,6 +262,7 @@ class EnrichedAfterSalesTraceTest extends TestCase
             'work_order_id' => $this->order->id, 'reported_by' => $this->actor->id, 'reported_at' => now()];
         $first = DB::table('execution_bad_part_cases')->insertGetId([
             ...$case, 'case_no' => 'BP-TRACE-1', 'status' => 'closed', 'defect_reason' => 'Bent pin', 'closed_at' => now(),
+            'quarantine_bin_code' => 'QUAR-01',
         ]);
         $second = DB::table('execution_bad_part_cases')->insertGetId([
             ...$case, 'case_no' => 'BP-TRACE-2', 'status' => 'quarantined', 'defect_reason' => 'Split housing',
@@ -280,9 +283,20 @@ class EnrichedAfterSalesTraceTest extends TestCase
             ->where('trace.reworks.0.bad_part_cases.0.id', $first)
             ->where('trace.reworks.0.bad_part_cases.0.status', 'closed')
             ->where('trace.reworks.0.bad_part_cases.0.defect_reason', 'Bent pin')
+            ->where('trace.reworks.0.bad_part_cases.0.disposition', '隔离区 QUAR-01 · 换件复检关闭')
             ->where('trace.reworks.0.bad_part_cases.1.id', $second)
             ->where('trace.reworks.0.bad_part_cases.1.status', 'quarantined')
-            ->where('trace.reworks.0.bad_part_cases.1.defect_reason', 'Split housing'));
+            ->where('trace.reworks.0.bad_part_cases.1.defect_reason', 'Split housing')
+            ->where('trace.reworks.0.bad_part_cases.1.disposition', '已入待处理隔离区'));
+
+        Schema::table('execution_bad_part_cases', fn (Blueprint $table) => $table->string('disposition')->nullable());
+        DB::table('execution_bad_part_cases')->where('id', $first)->update(['disposition' => '退回供应商']);
+        DB::table('execution_bad_part_cases')->where('id', $second)->update(['disposition' => '   ']);
+        $this->getJson('/api/mes/v1/after-sales/unit?serial='.$unit->serial_no)->assertOk()
+            ->assertJsonPath('data.reworks.0.bad_part_case.disposition', '退回供应商')
+            ->assertJsonPath('data.reworks.0.bad_part_cases.1.disposition', '已入待处理隔离区')
+            ->assertJsonPath('data.bad_part_cases.0.disposition', '退回供应商')
+            ->assertJsonPath('data.bad_part_cases.1.disposition', '已入待处理隔离区');
     }
 
     public function test_shipped_trace_includes_closed_bad_parts_without_a_rework(): void
@@ -301,7 +315,7 @@ class EnrichedAfterSalesTraceTest extends TestCase
         $this->getJson($url)->assertOk()->assertJsonPath('data.reworks', [])->assertJsonCount(1, 'data.bad_part_cases')
             ->assertJsonPath('data.bad_part_cases.0', [
                 'id' => $id, 'case_no' => 'BAD-PART-STANDALONE', 'status' => 'closed', 'rework_id' => null,
-                'defect_reason' => 'Broken connector', 'closed_at' => $case['closed_at'], 'reason' => null, 'disposition' => null,
+                'defect_reason' => 'Broken connector', 'closed_at' => $case['closed_at'], 'disposition' => '换件复检关闭', 'reason' => null,
             ]);
     }
 

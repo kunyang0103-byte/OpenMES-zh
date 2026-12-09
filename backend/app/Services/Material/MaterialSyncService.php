@@ -20,7 +20,8 @@ class MaterialSyncService
     {
         $result = ['created' => 0, 'updated' => 0, 'errors' => []];
 
-        $typeCache = MaterialType::availableTo(app(TenantContext::class)->id())
+        $tenantId = app(TenantContext::class)->id();
+        $typeCache = MaterialType::availableTo($tenantId)
             ->orderByRaw('tenant_id IS NOT NULL')->orderBy('id')->pluck('id', 'code')->toArray();
         $defaultTypeId = $typeCache['raw_material'] ?? null;
 
@@ -31,7 +32,7 @@ class MaterialSyncService
                     $typeId = $typeCache[$row['type']];
                 }
 
-                $existing = Material::where('external_code', $row['external_code'])
+                $existing = Material::where('tenant_id', $tenantId)->where('external_code', $row['external_code'])
                     ->where('external_system', $sourceSystem)
                     ->first();
 

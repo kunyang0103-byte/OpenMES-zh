@@ -7,9 +7,11 @@ use App\Models\Batch;
 use App\Models\Line;
 use App\Models\Pallet;
 use App\Models\ProductRevision;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\Shipment;
 use App\Models\ShipmentItem;
+use App\Models\StockDocument;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -127,26 +129,59 @@ class MesExecutionBffShippingTest extends TestCase
         $this->assertDatabaseCount('shipment_scans', 1);
     }
 
-    public function test_create_and_short_confirm_policies_run_before_request_validation(): void
+    public function test_shipping_operator_can_create_a_dispatch_but_cannot_confirm_short_or_cancel(): void
     {
         $this->seed(RolesAndPermissionsSeeder::class);
-        $operator = User::factory()->create()->assignRole('Operator')->givePermissionTo(Execution::SHIP);
+        $operator = User::factory()->create(['username' => 'cdu-shipping'])->assignRole('Operator');
         $supervisor = User::factory()->create()->assignRole('Supervisor')->givePermissionTo(Execution::SHIP);
         [$confirm, , $shipment] = $this->shipmentCommand('confirm', null);
         ShipmentItem::factory()->for($shipment)->create(['loaded_at' => null]);
         $create = '/api/mes/v1/shipping/shipments';
+        $cancel = "$create/{$shipment->id}/cancel";
         $invalidKey = ['Idempotency-Key' => 'invalid-uuid'];
         $key = ['Idempotency-Key' => (string) Str::uuid()];
 
         $this->actingAs($operator);
         $this->postJson($create, [], $invalidKey)->assertForbidden();
         $this->postJson($create, [], $key)->assertForbidden();
+        $operator->givePermissionTo(Execution::SHIP);
+        $this->postJson($create, [], $invalidKey)->assertUnprocessable()->assertJsonValidationErrors('operation');
+        $this->postJson($create, [], $key)->assertUnprocessable()->assertJsonValidationErrors(['sales_order', 'rows']);
         $this->postJson($confirm, ['short_reason' => []], $invalidKey)->assertForbidden();
         $this->postJson($confirm, ['short_reason' => []], $key)->assertForbidden();
+        $this->postJson($cancel, [], $invalidKey)->assertForbidden();
+        $this->postJson($cancel, [], $key)->assertForbidden();
         $this->assertDatabaseCount('station_operations', 0);
 
+        $order = WorkOrder::factory()->inProgress()->create();
+        $operator->lines()->attach($order->line_id);
+        $batch = Batch::factory()->for($order)->create();
+        $revision = ProductRevision::factory()->create(['product_type_id' => $order->product_type_id]);
+        $pallet = Pallet::factory()->closed()->for($order)->create(['qty' => 1, 'quality_status' => Pallet::QUALITY_PASS]);
+        $unit = SerialUnit::factory()->for($order)->for($batch)->for($pallet)->create(['packed_at' => now()]);
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1, 'created_at' => now(),
+            'plan' => Execution::json(['revision' => $revision->revision_code, 'steps' => [], 'bom' => []]),
+        ]);
+        $card = DB::table('execution_cards')->insertGetId([
+            'work_order_id' => $order->id, 'release_id' => $release, 'serial_unit_id' => $unit->id, 'batch_id' => $batch->id,
+            'ordinal' => 1, 'fqc_at' => now(),
+        ]);
+        $receipt = StockDocument::factory()->productReceipt()->posted()->create();
+        $bin = ReceivingLocation::create(['warehouse_id' => $receipt->warehouse_id, 'code' => 'SHIP-FG', 'name' => 'Finished goods']);
+        DB::table('execution_stock_units')->insert(['card_id' => $card, 'stock_document_id' => $receipt->id, 'location_id' => $bin->id]);
+        $salesLine = DB::table('execution_sales_lines')->insertGetId([
+            'order_no' => 'SO-SHIPPING', 'line_no' => '10', 'customer_code' => 'SHIP-CUSTOMER', 'product_type_id' => $order->product_type_id,
+            'revision' => $revision->revision_code, 'quantity' => 1, 'active' => true, 'snapshot_at' => now(),
+        ]);
+        $body = ['shipment_no' => 'DISPATCH-SHIPPING', 'sales_order' => 'SO-SHIPPING', 'rows' => [['line' => '10', 'serial' => $unit->serial_no]]];
+        $dispatch = $this->postJson($create, $body, $key)->assertCreated()->assertJsonPath('data.totals.expected', 1)->json();
+        $this->postJson($create, $body, $key)->assertCreated()->assertExactJson($dispatch);
+        $this->assertDatabaseHas('shipments', ['id' => $dispatch['data']['id'], 'created_by_id' => $operator->id]);
+        $this->assertDatabaseHas('execution_dispatch_units', ['sales_line_id' => $salesLine, 'card_id' => $card, 'shipment_id' => $dispatch['data']['id']]);
+
         $this->actingAs($supervisor);
-        $this->postJson($create, [], $invalidKey)->assertUnprocessable()->assertJsonValidationErrors('operation');
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
         $this->postJson($confirm, [], $key)->assertUnprocessable()->assertJsonValidationErrors('short_reason');
         $result = $this->postJson($confirm, ['short_reason' => 'Approved partial load'], $key)->assertOk()->json();
         $this->postJson($confirm, ['short_reason' => 'Approved partial load'], $key)->assertOk()->assertExactJson($result);
