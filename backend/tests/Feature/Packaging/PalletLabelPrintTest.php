@@ -72,13 +72,17 @@ class PalletLabelPrintTest extends TestCase
         $this->assertStringContainsString($pallet->pallet_no, $response->getContent());
     }
 
-    public function test_pallet_label_404_when_no_template_configured(): void
+    public function test_standalone_pallet_label_stays_unavailable_after_an_admin_deletes_its_template(): void
     {
+        $template = $this->palletTemplate();
+        $template->delete();
         $pallet = $this->pallet();
 
         $this->actingAs($this->operator)
             ->get(route('packaging.labels.pallet.pdf', $pallet))
             ->assertNotFound();
+        $this->assertSoftDeleted($template);
+        $this->assertSame(1, LabelTemplate::withTrashed()->forType(LabelTemplate::TYPE_PALLET)->count());
     }
 
     public function test_guest_is_redirected_from_pallet_label_routes(): void

@@ -19,7 +19,7 @@ class MaterialSyncService
     {
         $result = ['created' => 0, 'updated' => 0, 'errors' => []];
 
-        $typeCache = MaterialType::pluck('id', 'code')->toArray();
+        $typeCache = MaterialType::orderByRaw('tenant_id IS NOT NULL')->orderBy('id')->pluck('id', 'code')->toArray();
         $defaultTypeId = $typeCache['raw_material'] ?? null;
 
         foreach ($materials as $index => $row) {

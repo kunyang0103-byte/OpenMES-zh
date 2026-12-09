@@ -132,13 +132,46 @@ class StationTerminalWorkTest extends TestCase
         Storage::put($photo->storage_path, 'photo');
         $this->pair();
         $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer')
+        $operation = (string) Str::uuid();
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('status', 'signer')
             ->assertJsonPath('job.next.kind', 'sign')->assertJsonPath('job.reference_photos', []);
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
 
         $url = route('station-terminal.reference-photo', [
             'order' => $unit->work_order_id, 'step' => 1, 'photo' => $photo->id, 'unit' => $unit->id,
         ], false);
         $this->getJson($url, ['X-Station-Session' => $session])->assertNotFound();
+    }
+
+    public function test_stamped_receipts_require_the_original_station_claim(): void
+    {
+        $worker = $this->worker('70000001');
+        $unit = $this->unit('REPLAY-STATION');
+        $other = Workstation::factory()->for($this->station->line)->create();
+        $this->pair();
+        $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
+        $operation = (string) Str::uuid();
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('status', 'started');
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
+
+        // A stamped receipt from before the claim identity was captured.
+        $receipt = DB::table('station_terminal_work_receipts')->where('operation_id', $operation);
+        $storedResult = json_decode($receipt->value('result'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertArrayHasKey('access', $storedResult);
+        $legacyResult = $storedResult;
+        unset($legacyResult['station_claim']);
+        $receipt->update(['result' => Execution::json($legacyResult)]);
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
+
+        app(UnitProductionService::class)->returnStation($unit, 1, $this->station->id, $worker, 'Return before work');
+        $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
+        $key = ['card_id' => Execution::card($unit)->id, 'step_no' => 1, 'cycle' => 1];
+        DB::table('execution_station_claims')->insert($key + [
+            'workstation_id' => $other->id, 'claimed_by' => $worker->id, 'claimed_at' => now(),
+        ]);
+        $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
+        $receipt->update(['result' => Execution::json($storedResult)]);
+        $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
     }
 
     public function test_direct_badges_handover_and_leave_keep_machine_and_unit_open(): void
@@ -196,7 +229,13 @@ class StationTerminalWorkTest extends TestCase
             ->assertUnprocessable();
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
         $this->travel(2)->seconds();
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed');
+        $operation = (string) Str::uuid();
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('status', 'completed');
+        $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('status', 'completed')
+            ->assertJsonPath('replayed', true);
+        DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', 1)->update(['invalidated_at' => now()]);
+        DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2]);
+        $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
     }
 
     public function test_station_skips_the_material_shortage_and_a_real_lot_scan_finishes_the_selected_unit(): void

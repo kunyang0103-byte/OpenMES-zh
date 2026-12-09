@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Execution;
 
+use App\Services\Execution\ShippingCommandAccess;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -18,6 +19,8 @@ class ExecutionReceipt
         if ($request->isMethodSafe()) {
             return $next($request);
         }
+        ShippingCommandAccess::authorizeCommand($request);
+
         $key = $request->header('Idempotency-Key') ?? $request->input('operation');
         if ($key === null) {
             return $this->commitSuccess(fn () => $next($request));

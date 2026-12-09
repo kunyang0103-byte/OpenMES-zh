@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Models\WorkstationType;
 use App\Support\AccountRights;
 use App\Support\SoftDeleteRegistry;
 use Illuminate\Http\Request;
@@ -77,6 +78,9 @@ class TrashController extends Controller
         // A restored account signs in again with its old password and rights.
         if ($row instanceof User && ! AccountRights::mayManage(auth()->user(), $row)) {
             return back()->with('error', __('This account has rights you do not have. Only an administrator can change it.'));
+        }
+        if ($row instanceof WorkstationType) {
+            abort_unless($row->isOwnedBy(auth()->user()->tenant_id), 403);
         }
 
         $row->restore();

@@ -17,16 +17,17 @@ class WorkstationTypeController extends Controller
         $query = WorkstationType::availableTo($tenantId)->withCount([
             'workstations' => fn ($stations) => $stations->whereHas('line', fn ($lines) => $lines->where('tenant_id', $tenantId)),
         ]);
-        if (!$request->boolean('include_inactive')) {
+        if (! $request->boolean('include_inactive')) {
             $query->where('is_active', true);
         }
         if ($q = $request->query('q')) {
-            $needle = '%' . strtolower($q) . '%';
+            $needle = '%'.strtolower($q).'%';
             $query->where(function ($qb) use ($needle) {
                 $qb->whereRaw('LOWER(name) LIKE ?', [$needle])
                     ->orWhereRaw('LOWER(code) LIKE ?', [$needle]);
             });
         }
+
         return response()->json(['data' => $query->orderBy('name')->get()]);
     }
 
@@ -36,6 +37,7 @@ class WorkstationTypeController extends Controller
         $workstationType->loadCount([
             'workstations' => fn ($stations) => $stations->whereHas('line', fn ($lines) => $lines->where('tenant_id', $request->user()->tenant_id)),
         ]);
+
         return response()->json(['data' => $workstationType]);
     }
 
@@ -44,7 +46,10 @@ class WorkstationTypeController extends Controller
         $this->authorize('create', WorkstationType::class);
         $data = $request->validated();
         $data['is_active'] = $data['is_active'] ?? true;
-        $wt = WorkstationType::create($data);
+        $wt = new WorkstationType($data);
+        $wt->tenant_key = $request->user()->tenant_id;
+        $wt->save();
+
         return response()->json(['message' => 'Workstation type created', 'data' => $wt], 201);
     }
 
@@ -52,6 +57,7 @@ class WorkstationTypeController extends Controller
     {
         $this->authorize('update', $workstationType);
         $workstationType->update($request->validated());
+
         return response()->json(['message' => 'Workstation type updated', 'data' => $workstationType->fresh()]);
     }
 
@@ -66,13 +72,15 @@ class WorkstationTypeController extends Controller
         }
 
         $workstationType->delete();
+
         return response()->json(['message' => 'Workstation type deleted']);
     }
 
     public function toggleActive(WorkstationType $workstationType): JsonResponse
     {
         $this->authorize('update', $workstationType);
-        $workstationType->update(['is_active' => !$workstationType->is_active]);
+        $workstationType->update(['is_active' => ! $workstationType->is_active]);
+
         return response()->json([
             'message' => $workstationType->is_active ? 'Activated' : 'Deactivated',
             'data' => $workstationType,

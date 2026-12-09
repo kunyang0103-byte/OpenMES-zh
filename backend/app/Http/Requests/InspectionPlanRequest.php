@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Models\MaterialType;
 use Illuminate\Foundation\Http\FormRequest;
 
 /**
@@ -22,7 +23,7 @@ class InspectionPlanRequest extends FormRequest
             'description' => ['nullable', 'string'],
             'scope' => ['required', 'string', 'in:material,material_type,generic'],
             'material_id' => ['nullable', 'integer', 'exists:materials,id'],
-            'material_type_id' => ['nullable', 'integer', 'exists:material_types,id'],
+            'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],
             'criteria' => ['required', 'array', 'min:1'],
             'criteria.*.name' => ['required', 'string', 'max:150'],
             'criteria.*.type' => ['required', 'string', 'in:visual,measurement,functional,pass_fail'],

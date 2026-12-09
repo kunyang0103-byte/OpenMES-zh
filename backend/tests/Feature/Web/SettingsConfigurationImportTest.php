@@ -7,12 +7,15 @@ use App\Models\LabelTemplate;
 use App\Models\Line;
 use App\Models\LotSequence;
 use App\Models\Material;
+use App\Models\MaterialType;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Models\ScrapReason;
 use App\Models\TemplateStep;
+use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Workstation;
+use App\Models\WorkstationType;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -86,6 +89,47 @@ class SettingsConfigurationImportTest extends TestCase
         $this->actingAs($operator)->post(route('settings.import'), ['settings_file' => $this->file([])])->assertForbidden();
         $this->actingAs($this->admin)->post(route('settings.import'), [])->assertSessionHasErrors('settings_file');
         $this->actingAs($this->admin)->post(route('settings.import'), ['settings_file' => UploadedFile::fake()->createWithContent('x.json', '{broken')])->assertSessionHas('error');
+    }
+
+    public function test_catalog_round_trip_cannot_read_or_modify_foreign_tenant_rows(): void
+    {
+        [$tenant, $other] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->admin()->create(['tenant_id' => $tenant->id]);
+        $sharedCategory = MaterialType::factory()->create(['code' => 'CFG-CATEGORY', 'name' => 'Shared category']);
+        $foreignCategory = MaterialType::factory()->create(['code' => 'CFG-CATEGORY', 'name' => 'Foreign category', 'tenant_id' => $other->id]);
+        $sharedCapability = WorkstationType::factory()->create(['code' => 'CFG-CAPABILITY', 'name' => 'Shared capability']);
+        $foreignCapability = WorkstationType::factory()->create(['code' => 'CFG-CAPABILITY', 'name' => 'Foreign capability', 'tenant_key' => $other->id]);
+
+        $this->actingAs($admin)->post(route('settings.import'), ['settings_file' => $this->file([
+            'material_types' => [['id' => 10, 'code' => 'CFG-CATEGORY', 'name' => 'Owned category', 'tenant_id' => $other->id]],
+            'workstation_types' => [['id' => 20, 'code' => 'CFG-CAPABILITY', 'name' => 'Owned capability', 'tenant_key' => $other->id]],
+            'materials' => [['code' => 'CFG-MATERIAL', 'name' => 'Imported material', 'material_type_id' => 10]],
+        ])])->assertSessionHas('success');
+
+        $category = MaterialType::where('tenant_id', $tenant->id)->sole();
+        $capability = WorkstationType::where('tenant_key', $tenant->id)->sole();
+        $this->assertSame('Owned category', $category->name);
+        $this->assertSame('Owned capability', $capability->name);
+        $this->assertSame($category->id, Material::where('code', 'CFG-MATERIAL')->sole()->material_type_id);
+        $this->assertDatabaseHas('material_types', ['id' => $foreignCategory->id, 'name' => 'Foreign category']);
+        $this->assertDatabaseHas('workstation_types', ['id' => $foreignCapability->id, 'name' => 'Foreign capability']);
+        $this->assertDatabaseHas('material_types', ['id' => $sharedCategory->id, 'name' => 'Shared category']);
+        $this->assertDatabaseHas('workstation_types', ['id' => $sharedCapability->id, 'name' => 'Shared capability']);
+
+        $legacy = Material::factory()->create(['tenant_id' => $tenant->id, 'material_type_id' => $sharedCategory->id]);
+        $export = $this->getJson(route('settings.export'))->assertOk()->json();
+        $this->assertEqualsCanonicalizing([$sharedCategory->id, $category->id], array_column($export['material_types'], 'id'));
+        $this->assertEqualsCanonicalizing([$sharedCapability->id, $capability->id], array_column($export['workstation_types'], 'id'));
+        $roundTrip = array_intersect_key($export, array_flip(['material_types', 'workstation_types', 'materials']));
+        $this->post(route('settings.import'), ['settings_file' => $this->file($roundTrip)])->assertSessionHas('success');
+        $this->assertSame('Owned category', $category->fresh()->name);
+        $this->assertSame('Owned capability', $capability->fresh()->name);
+        $this->assertSame($sharedCategory->id, $legacy->fresh()->material_type_id);
+
+        $this->post(route('settings.import'), ['settings_file' => $this->file([
+            'materials' => [['code' => 'CFG-FOREIGN-REF', 'name' => 'Uncategorized', 'material_type_id' => $foreignCategory->id]],
+        ])])->assertSessionHas('success');
+        $this->assertNull(Material::where('code', 'CFG-FOREIGN-REF')->sole()->material_type_id);
     }
 
     public function test_a_failed_import_says_why_and_saves_nothing(): void

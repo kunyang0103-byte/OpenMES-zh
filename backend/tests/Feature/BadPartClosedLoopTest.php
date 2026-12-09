@@ -3,9 +3,11 @@
 namespace Tests\Feature;
 
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\Line;
 use App\Models\Material;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\Tenant;
 use App\Models\Warehouse;
 use App\Services\Execution\BadPartWorkflowService;
 use App\Services\Execution\Execution;
@@ -180,6 +182,51 @@ class BadPartClosedLoopTest extends TestCase
         }
         $this->expectException(ModelNotFoundException::class);
         $workflow->scanToQuarantine($case, 'QUAR-01', $other);
+    }
+
+    public function test_quality_registration_without_station_rechecks_the_claimed_installation_station(): void
+    {
+        $order = $this->releaseOrder(1);
+        $operator = $this->fixture['users']['operator'];
+        $station = $this->fixture['stations'][0];
+        $lot = $this->stockLot('OMITTED-STATION-PART');
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $materials = app(MaterialVoucherService::class);
+        $issued = $materials->issueLine($voucher, $voucher->lines()->sole(), [
+            'lot' => $lot->lot_number, 'quantity' => 1,
+        ], $this->fixture['users']['receiving']);
+        $materials->receiveLine($voucher, $issued, ['lot' => $lot->lot_number, 'quantity' => 1], $operator);
+        $unit = $this->launchUnit($order->id);
+        $this->executionAction('operator', 'bind', [
+            'serial' => $unit->psn, 'number' => 1, 'station_id' => $station->id,
+            'lot' => $lot->lot_number, 'quantity' => 1,
+        ]);
+        $binding = $unit->components()->installed()->sole();
+        $this->useFixtureRole('quality');
+        $input = [
+            'serial_unit_id' => $unit->id, 'component_id' => $binding->id,
+            'defect_category' => 'leak', 'defect_reason' => 'Housing leaks under pressure.',
+        ];
+        $url = '/api/mes/v1/quality/bad-parts';
+        $otherLine = Line::factory()->create(['tenant_id' => $order->tenant_id]);
+        $foreign = Tenant::factory()->create();
+
+        $station->update(['is_active' => false]);
+        $this->postJson($url, $input)->assertUnprocessable();
+        $station->update(['is_active' => true, 'line_id' => $otherLine->id]);
+        $this->postJson($url, $input)->assertUnprocessable();
+        $station->update(['line_id' => $order->line_id]);
+        $station->forceFill(['tenant_id' => $foreign->id])->save();
+        $this->postJson($url, $input)->assertUnprocessable();
+        $station->forceFill(['tenant_id' => $order->tenant_id])->save();
+        $station->delete();
+        $this->postJson($url, $input)->assertUnprocessable();
+        $this->assertNull($binding->fresh()->unbound_at);
+        $this->assertDatabaseCount('execution_bad_part_cases', 0);
+
+        $station->restore();
+        $this->postJson($url, $input)->assertCreated()->assertJsonPath('data.removed_component_id', $binding->id);
+        $this->assertNotNull($binding->fresh()->unbound_at);
     }
 
     public function test_emergency_reinstall_validates_all_bindings_against_each_received_lot(): void

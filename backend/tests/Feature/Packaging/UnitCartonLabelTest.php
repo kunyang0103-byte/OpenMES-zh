@@ -4,6 +4,8 @@ namespace Tests\Feature\Packaging;
 
 use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
+use App\Models\Tenant;
+use App\Models\UnitCarton;
 use App\Models\User;
 use Database\Seeders\LabelTemplatesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -83,5 +85,31 @@ class UnitCartonLabelTest extends TestCase
             ->get(route('packaging.labels.serial-unit.pdf', $unit))
             ->assertOk()
             ->assertHeader('content-type', 'application/pdf');
+    }
+
+    public function test_partial_standalone_catalog_provisions_missing_types_and_respects_existing_history(): void
+    {
+        $custom = ['name' => 'Custom layout', 'size' => '100x50', 'barcode_format' => 'code128', 'fields_config' => [], 'is_default' => false];
+        $workOrder = LabelTemplate::create($custom + ['type' => LabelTemplate::TYPE_WORK_ORDER]);
+        $pallet = LabelTemplate::create($custom + ['type' => LabelTemplate::TYPE_PALLET]);
+        $pallet->delete();
+        $tenant = Tenant::factory()->create();
+        $foreign = LabelTemplate::create($custom + ['type' => LabelTemplate::TYPE_CARTON, 'tenant_id' => $tenant->id]);
+        $carton = UnitCarton::factory()->create();
+        $url = route('packaging.labels.carton.pdf', $carton);
+
+        $this->actingAs($this->operator)->get($url)->assertOk()->assertHeader('content-type', 'application/pdf');
+        $this->get($url)->assertOk();
+        $this->assertSame($workOrder->id, LabelTemplate::defaultFor(LabelTemplate::TYPE_WORK_ORDER)->id);
+        $this->assertSame(1, LabelTemplate::forScope(null)->forType(LabelTemplate::TYPE_WORK_ORDER)->count());
+        $this->assertSame(1, LabelTemplate::forScope(null)->withTrashed()->forType(LabelTemplate::TYPE_PALLET)->count());
+        $this->assertSoftDeleted($pallet);
+        $this->assertNotNull(LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT));
+        $default = LabelTemplate::forScope(null)->forType(LabelTemplate::TYPE_CARTON)->sole();
+        $this->assertNotSame($foreign->id, $default->id);
+
+        $default->delete();
+        $this->get($url)->assertNotFound();
+        $this->assertSame(1, LabelTemplate::forScope(null)->withTrashed()->forType(LabelTemplate::TYPE_CARTON)->count());
     }
 }

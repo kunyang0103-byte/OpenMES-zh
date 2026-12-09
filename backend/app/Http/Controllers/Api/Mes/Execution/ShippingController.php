@@ -66,15 +66,12 @@ class ShippingController
     public function change(ExecutionRequest $request, int $shipment, ?int $item = null)
     {
         $actor = $request->user();
+        $row = ShippingCommandAccess::shipmentForCommand($request, $shipment);
         $data = $request->validated();
-        $permission = match ($request->command()) {
-            'shipment-confirm' => 'confirm', 'shipment-cancel' => 'cancel', default => 'load',
-        };
-        $row = ShippingCommandAccess::shipment($actor, $shipment, $permission);
-        if ($permission === 'cancel') {
+        if ($request->command() === 'shipment-cancel') {
             return ExecutionJson::success($this->shipment($this->loading->cancel($row)));
         }
-        if ($permission === 'confirm') {
+        if ($request->command() === 'shipment-confirm') {
             $row = $this->loading->confirm($row, $actor, $data['short_reason'] ?? null);
             $units = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
                 ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')

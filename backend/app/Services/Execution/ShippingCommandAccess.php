@@ -6,10 +6,36 @@ use App\Models\Shipment;
 use App\Models\ShipmentItem;
 use App\Models\User;
 use App\Models\Workstation;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
 
 class ShippingCommandAccess
 {
+    public static function authorizeCommand(Request $request): void
+    {
+        if ($request->routeIs('mes-execution.shipment-create')) {
+            Execution::authorize($request->user(), Execution::SHIP);
+        } elseif ($request->routeIs('mes-execution.shipment-confirm', 'mes-execution.shipment-cancel',
+            'mes-execution.shipment-scan', 'mes-execution.shipment-unload')) {
+            self::shipmentForCommand($request, (int) $request->route('shipment'));
+        }
+    }
+
+    public static function shipmentForCommand(Request $request, int $id): Shipment
+    {
+        $ability = match (true) {
+            $request->routeIs('mes-execution.shipment-confirm') => 'confirm',
+            $request->routeIs('mes-execution.shipment-cancel') => 'cancel',
+            default => 'load',
+        };
+
+        if (! $request->attributes->has(Shipment::class)) {
+            $request->attributes->set(Shipment::class, self::shipment($request->user(), $id, $ability));
+        }
+
+        return $request->attributes->get(Shipment::class);
+    }
+
     public static function shipment(User $actor, int $id, string $ability): Shipment
     {
         Execution::authorize($actor, Execution::SHIP);

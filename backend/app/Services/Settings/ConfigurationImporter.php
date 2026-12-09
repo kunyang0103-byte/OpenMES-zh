@@ -3,8 +3,12 @@
 namespace App\Services\Settings;
 
 use App\Http\Requests\UpdateSystemSettingsRequest;
+use App\Models\MaterialType;
+use App\Models\WorkstationType;
 use App\Support\ProductionTargetSettings;
+use App\Support\TenantContext;
 use App\Support\TimezoneRegistry;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
@@ -38,6 +42,13 @@ use Illuminate\Support\Facades\Validator;
  */
 class ConfigurationImporter
 {
+    private const TENANT_COLUMNS = [
+        'workstation_types' => 'tenant_key',
+        'material_types' => 'tenant_id',
+        'materials' => 'tenant_id',
+        'inspection_plans' => 'tenant_id',
+    ];
+
     /** Table => natural key columns, in dependency order. */
     public const TABLES = [
         'sites' => ['code'],
@@ -317,6 +328,27 @@ class ConfigurationImporter
 
         $match = array_intersect_key($values, array_flip($key));
         $softDeletes = in_array('deleted_at', $columns, true);
+        if ($column = self::TENANT_COLUMNS[$table] ?? null) {
+            $owner = $this->tenantId();
+            // An exported shared category or capability can still be referenced
+            // here without copying it over a tenant row with the same code.
+            if ($owner !== null && in_array($table, ['material_types', 'workstation_types'], true)
+                && array_key_exists($column, $row) && $row[$column] === null) {
+                $sharedId = DB::table($table)->whereNull($column)->where($match)->where('name', $values['name'] ?? null)
+                    ->when($softDeletes, fn ($query) => $query->whereNull('deleted_at'))->orderBy('id')->value('id');
+                if ($sharedId !== null) {
+                    if ($fileId !== null) {
+                        $this->ids[$table][$fileId] = (int) $sharedId;
+                    }
+
+                    return true;
+                }
+            }
+            if ($table === 'workstation_types' && $owner === null && ($row['tenant_key'] ?? null) === 0) {
+                $owner = 0;
+            }
+            $match[$column] = $values[$column] = $owner;
+        }
         if ($softDeletes) {
             // A match that was deleted comes back whole - not still marked as deleted by someone.
             $values += ['deleted_at' => null] + (in_array('deleted_by_id', $columns, true) ? ['deleted_by_id' => null] : []);
@@ -400,11 +432,35 @@ class ConfigurationImporter
         if (isset($this->fileTables[$table])) {
             return null;
         }
-        if (Schema::hasTable($table) && DB::table($table)->where('id', $fileId)->exists()) {
+        if (Schema::hasTable($table) && $this->readableRows($table)->where('id', $fileId)->exists()) {
             return (int) $fileId;
         }
 
         return null;
+    }
+
+    public function readableRows(string $table): Builder
+    {
+        $query = DB::table($table);
+        if ($column = self::TENANT_COLUMNS[$table] ?? null) {
+            $tenantId = $this->tenantId();
+            if ($table === 'material_types') {
+                MaterialType::constrainAvailable($query, $tenantId);
+            } elseif ($table === 'workstation_types') {
+                return WorkstationType::availableTo($tenantId)->toBase();
+            } else {
+                $query->where($column, $tenantId);
+            }
+        }
+
+        return $query;
+    }
+
+    private function tenantId(): ?int
+    {
+        $tenant = app(TenantContext::class);
+
+        return $tenant->isEstablished() ? $tenant->id() : auth()->user()?->tenant_id;
     }
 
     /**

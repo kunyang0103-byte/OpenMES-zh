@@ -9,6 +9,7 @@ use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Lot\LotService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -648,6 +649,8 @@ class UnitProductionService
             Execution::require($step !== null, '前序未完成或该工序已完成。');
             Execution::require($station && app(StationAssignments::class)->actual($card, $step) === $station,
                 '请在本台本工序实际认领的工位办理。');
+            Execution::require(Workstation::active()->where('tenant_id', $actor->tenant_id)
+                ->where('line_id', $unit->workOrder->line_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
             $this->assertAvailable($unit, $card, $plan, $step, $actor, true);
         } else {
             $this->station($unit, $number, (int) $station, $actor, true, shiftSupport: $shiftSupport);

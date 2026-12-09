@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Web\Admin;
 
 use App\Http\Requests\Concerns\MergesCustomFieldRules;
+use App\Models\MaterialType;
 use Illuminate\Foundation\Http\FormRequest;
 
 class StoreMaterialRequest extends FormRequest
@@ -39,7 +40,7 @@ class StoreMaterialRequest extends FormRequest
             'code' => ['required', 'string', 'max:50', 'unique:materials,code'],
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
-            'material_type_id' => ['nullable', 'exists:material_types,id'],
+            'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],
             'unit_of_measure' => ['nullable', 'string', 'max:20'],
             'tracking_type' => ['nullable', 'in:none,batch,serial'],
             // Make-or-buy: a manufactured material is a subassembly that BOM

@@ -20,6 +20,7 @@ use App\Support\DownloadName;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
@@ -130,15 +131,16 @@ class StationTerminalWorkController
             if ($receipt) {
                 abort_unless(hash_equals($receipt->digest, $digest), 409, '此请求编号已用于其他扫码或作业。');
                 $result = json_decode($receipt->result, true, 512, JSON_THROW_ON_ERROR);
-                $this->authorizeReplay($request, $data, $result);
-                unset($result['access']);
+                $this->authorizeReplay($request, $data, $result, $receipt->created_at);
+                unset($result['access'], $result['station_claim']);
 
                 return [$result, true];
             }
             $access = app(ExecutionReplayAuthorization::class)->accessStamp($request->user());
             $result = $perform();
+            $claim = $this->receiptClaim($request, $result);
             DB::table('station_terminal_work_receipts')->insert([...$identity, 'digest' => $digest,
-                'result' => Execution::json($result + ['access' => $access]), 'created_at' => now()]);
+                'result' => Execution::json($result + ['access' => $access, 'station_claim' => $claim]), 'created_at' => now()]);
 
             return [$result, false];
         });
@@ -146,7 +148,7 @@ class StationTerminalWorkController
         return $this->deskResult($request, $result + ['replayed' => $replayed]);
     }
 
-    private function authorizeReplay(Request $request, array $data, array $result): void
+    private function authorizeReplay(Request $request, array $data, array $result, string $recordedAt): void
     {
         $station = $this->station($request);
         $actor = $request->user();
@@ -162,19 +164,65 @@ class StationTerminalWorkController
         if (isset($result['access'])) {
             abort_unless(hash_equals($result['access'], app(ExecutionReplayAuthorization::class)->accessStamp($actor)), 403);
         } else {
-            // Old receipts predate the access stamp. Recheck the current
-            // permit and any operation focus recorded with the response.
             Execution::qualify($actor, $station->id, critical: false);
-            if ($unit && ($number = $result['focus']['step'] ?? $data['step'] ?? null)) {
-                $card = Execution::card($unit);
-                $step = Execution::unitStep(Execution::plan($card->release_id), (int) $number);
-                app(StationAssignments::class)->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
+        }
+        $focus = $result['focus'] ?? null;
+        if (! $focus && $unit && (int) ($data['unit'] ?? 0) === $unit->id
+            && (($result['status'] ?? null) === 'completed' || ! isset($result['access']))) {
+            $focus = $data;
+        }
+        if ($unit && isset($focus['step'])) {
+            $card = Execution::card($unit);
+            $release = $focus['release'] ?? null;
+            abort_if($release !== null && (int) $release !== (int) $card->release_id, 403);
+            $step = Execution::unitStep(Execution::plan($card->release_id), (int) $focus['step']);
+            $assignments = app(StationAssignments::class);
+            if (isset($step['stations']) && (! array_key_exists('station_claim', $result) || $result['station_claim'] !== null)) {
+                $cycle = $focus['cycle'] ?? null;
+                $claim = $assignments->record($card, $step, $cycle === null ? null : (int) $cycle);
+                abort_unless($claim, 403);
+                if ((int) $claim->cycle !== Execution::stepCycle($card, $step['number'])) {
+                    $current = $assignments->record($card, $step);
+                    abort_unless($current?->id === $claim->id, 403);
+                }
+
+                if (isset($result['station_claim'])) {
+                    abort_unless($result['station_claim'] === $this->claimIdentity($claim), 403);
+                } else {
+                    // Older receipts identify the operation without a claim ID. A
+                    // remote signer's terminal can differ from the claimed station.
+                    $remoteSigner = ($result['status'] ?? null) === 'signer' || ($data['kind'] ?? null) === 'sign';
+                    abort_if(Carbon::parse($claim->claimed_at)->startOfSecond()->gt($recordedAt)
+                        || (! $remoteSigner && (int) $claim->workstation_id !== $station->id), 403);
+                }
+            }
+            if (! isset($result['access'])) {
+                $assignments->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
             }
         }
         if ($unit && ($data['kind'] ?? null) === 'inspection_sign' && ($data['role'] ?? null) === 'mutual') {
             app(ProcessInspectionService::class)->authorizeTerminalMutualReplay($unit, $data['step'], $data['action_id'],
                 $request->attributes->get('stationTerminal'), $actor, $data);
         }
+    }
+
+    private function receiptClaim(Request $request, array $result): ?array
+    {
+        $focus = $result['focus'] ?? null;
+        if (! $focus || ! ($unitId = $result['unit'] ?? null)) {
+            return null;
+        }
+        $unit = SerialUnit::where('tenant_id', $request->user()->tenant_id)->findOrFail($unitId);
+        $card = Execution::card($unit);
+        $step = Execution::unitStep(Execution::plan($card->release_id), (int) $focus['step']);
+        $claim = app(StationAssignments::class)->record($card, $step, (int) $focus['cycle']);
+
+        return $claim ? $this->claimIdentity($claim) : null;
+    }
+
+    private function claimIdentity(object $claim): array
+    {
+        return ['id' => (int) $claim->id, 'station' => (int) $claim->workstation_id];
     }
 
     private function deskResult(Request $request, array $result): JsonResponse

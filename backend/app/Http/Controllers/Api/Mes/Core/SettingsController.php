@@ -279,7 +279,7 @@ class SettingsController extends Controller
         $filters = $request->validated();
         $tenantId = $request->user()->tenant_id;
         if ($tenantId === null) {
-            LabelTemplate::ensureDefaultsForScope(null, onlyIfEmpty: true);
+            LabelTemplate::ensureDefaultsForScope(null);
         }
 
         $query = LabelTemplate::forScope($tenantId);

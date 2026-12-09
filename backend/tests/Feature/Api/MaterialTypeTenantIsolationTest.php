@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\InspectionPlan;
 use App\Models\Material;
 use App\Models\MaterialType;
 use App\Models\Tenant;
@@ -30,18 +31,22 @@ class MaterialTypeTenantIsolationTest extends TestCase
         $web = '/admin/material-types';
         $this->actingAs($tenantAdmin, 'web')->getJson('/api/collections/material_types')
             ->assertOk()->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.id', $own->id);
-        $this->getJson($api)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $own->id);
+        $this->getJson($api)->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonFragment(['id' => $own->id])->assertJsonFragment(['id' => $standalone->id])
+            ->assertJsonMissing(['id' => $foreign->id]);
         $this->getJson("$api/$own->id")->assertOk();
-        foreach ([$foreign, $standalone] as $hidden) {
-            $this->getJson("$api/$hidden->id")->assertNotFound();
-        }
+        $this->getJson("$api/$foreign->id")->assertNotFound();
+        $this->getJson("$api/$standalone->id")->assertOk();
+        $this->app['auth']->forgetGuards();
         $this->actingAs($tenantAdmin, 'web');
-        foreach ([$foreign, $standalone] as $hidden) {
-            $this->getJson("$web/$hidden->id/edit")->assertNotFound();
-            $this->putJson("$web/$hidden->id", ['code' => 'EDIT', 'name' => 'Edit'])->assertNotFound();
-            $this->deleteJson("$web/$hidden->id")->assertRedirect()->assertSessionHas('info');
-            $this->assertDatabaseHas('material_types', ['id' => $hidden->id, 'name' => $hidden->name]);
-        }
+        $this->getJson("$web/$foreign->id/edit")->assertNotFound();
+        $this->putJson("$web/$foreign->id", ['code' => 'EDIT', 'name' => 'Edit'])->assertNotFound();
+        $this->deleteJson("$web/$foreign->id")->assertRedirect()->assertSessionHas('info');
+        $this->getJson("$web/$standalone->id/edit")->assertForbidden();
+        $this->putJson("$web/$standalone->id", ['code' => 'EDIT', 'name' => 'Edit'])->assertForbidden();
+        $this->deleteJson("$web/$standalone->id")->assertForbidden();
+        $this->assertDatabaseHas('material_types', ['id' => $foreign->id, 'name' => $foreign->name]);
+        $this->assertDatabaseHas('material_types', ['id' => $standalone->id, 'name' => $standalone->name]);
         $this->post($web, ['code' => 'RAW', 'name' => 'Tenant raw'])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('material_types', ['code' => 'RAW', 'tenant_id' => $first->id]);
 
@@ -49,8 +54,72 @@ class MaterialTypeTenantIsolationTest extends TestCase
         $this->app['auth']->forgetGuards();
         $this->actingAs($standaloneAdmin, 'web')->getJson($api)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $standalone->id);
         $this->getJson("$api/$own->id")->assertNotFound();
+        $this->app['auth']->forgetGuards();
         $this->actingAs($standaloneAdmin, 'web')->deleteJson("$web/$own->id")->assertRedirect()->assertSessionHas('info');
         $this->assertDatabaseHas('material_types', ['id' => $own->id]);
+        $this->post($web, ['code' => 'NEW', 'name' => 'Standalone new'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('material_types', ['code' => 'NEW', 'tenant_id' => null]);
+        $this->put("$web/$standalone->id", ['code' => 'RAW', 'name' => 'Edited standalone'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('material_types', ['id' => $standalone->id, 'name' => 'Edited standalone']);
+        $this->delete("$web/$standalone->id")->assertRedirect()->assertSessionHas('success');
+        $this->assertModelMissing($standalone);
+    }
+
+    public function test_v1_material_assignments_are_scoped_and_legacy_references_resolve(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        [$first, $second] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->admin()->create(['tenant_id' => $first->id]);
+        $shared = MaterialType::factory()->create();
+        $own = MaterialType::factory()->create(['tenant_id' => $first->id]);
+        $foreign = MaterialType::factory()->create(['tenant_id' => $second->id]);
+        $legacy = Material::factory()->create(['tenant_id' => $first->id, 'material_type_id' => $shared->id]);
+        $this->actingAs($admin)->getJson("/api/v1/materials/$legacy->id")
+            ->assertOk()->assertJsonPath('data.material_type.id', $shared->id);
+        $this->assertTrue($legacy->fresh()->materialType->is($shared));
+
+        $url = '/api/v1/materials';
+        $input = ['code' => 'SCOPE-MATERIAL', 'name' => 'Scoped material'];
+        $this->postJson($url, $input + ['material_type_id' => $foreign->id])->assertUnprocessable()
+            ->assertJsonValidationErrors('material_type_id');
+        $this->patchJson("$url/$legacy->id", ['material_type_id' => $foreign->id])->assertUnprocessable()
+            ->assertJsonValidationErrors('material_type_id');
+        $this->assertDatabaseHas('materials', ['id' => $legacy->id, 'material_type_id' => $shared->id]);
+        $this->postJson($url, $input + ['material_type_id' => $own->id])->assertCreated()
+            ->assertJsonPath('data.material_type_id', $own->id);
+        $this->patchJson("$url/$legacy->id", ['material_type_id' => $own->id])->assertOk()
+            ->assertJsonPath('data.material_type_id', $own->id);
+        $this->patchJson("$url/$legacy->id", ['material_type_id' => $shared->id])->assertOk()
+            ->assertJsonPath('data.material_type_id', $shared->id);
+
+        $this->app['auth']->forgetGuards();
+        $this->actingAs(User::factory()->admin()->create(), 'web')
+            ->delete("/admin/material-types/$shared->id")->assertRedirect()->assertSessionHas('error');
+        $this->assertModelExists($shared);
+    }
+
+    public function test_invalid_foreign_material_references_do_not_block_owner_deletion(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        [$first, $second] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->admin()->create(['tenant_id' => $first->id]);
+        $type = MaterialType::factory()->create(['tenant_id' => $first->id]);
+        $own = Material::factory()->create(['tenant_id' => $first->id, 'material_type_id' => $type->id]);
+        $foreign = Material::factory()->create(['tenant_id' => $second->id, 'material_type_id' => $type->id]);
+        $standalone = Material::factory()->create(['material_type_id' => $type->id]);
+        $foreignPlan = InspectionPlan::factory()->create(['tenant_id' => $second->id, 'material_type_id' => $type->id, 'is_active' => true]);
+        $foreign->delete();
+        $url = "/admin/material-types/$type->id";
+
+        $this->actingAs($admin)->delete($url)->assertRedirect()->assertSessionHas('error');
+        $this->assertDatabaseHas('materials', ['id' => $foreign->id, 'material_type_id' => $type->id]);
+        $own->update(['material_type_id' => null]);
+        $this->delete($url)->assertRedirect()->assertSessionHas('success');
+        $this->assertModelMissing($type);
+        foreach ([$standalone, $foreign] as $material) {
+            $this->assertDatabaseHas('materials', ['id' => $material->id, 'material_type_id' => null]);
+        }
+        $this->assertDatabaseHas('inspection_plans', ['id' => $foreignPlan->id, 'material_type_id' => null, 'is_active' => false]);
     }
 
     public function test_headless_erp_creates_a_category_in_its_own_scope(): void

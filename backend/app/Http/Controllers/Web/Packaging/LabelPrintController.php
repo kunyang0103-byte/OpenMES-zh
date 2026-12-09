@@ -92,9 +92,6 @@ class LabelPrintController extends Controller
 
     public function cartonPdf(Request $request, UnitCarton $carton)
     {
-        if ($request->user()->tenant_id === null) {
-            LabelTemplate::ensureDefaultsForScope(null, onlyIfEmpty: true);
-        }
         $template = $this->resolveTemplate($request, LabelTemplate::TYPE_CARTON);
         $pdf = $this->generator->pdfForCartons(collect([$carton]), $template);
 
@@ -207,7 +204,7 @@ class LabelPrintController extends Controller
 
         $template = $validated['template_id']
             ? LabelTemplate::forScope($tenantId)->findOrFail($validated['template_id'])
-            : LabelTemplate::defaultFor($validated['type'], $tenantId);
+            : $this->defaultTemplate($validated['type'], $tenantId);
 
         abort_unless($template, 404, __('No label template configured for this type.'));
 
@@ -328,8 +325,19 @@ class LabelPrintController extends Controller
             }
         }
 
-        $template = LabelTemplate::defaultFor($type, $tenantId);
+        $template = $this->defaultTemplate($type, $tenantId);
         abort_unless($template, 404, __('No label template configured for type :type. Configure one in Packaging → Label Templates.', ['type' => $type]));
+
+        return $template;
+    }
+
+    private function defaultTemplate(string $type, ?int $tenantId): ?LabelTemplate
+    {
+        $template = LabelTemplate::defaultFor($type, $tenantId);
+        if (! $template && $tenantId === null && ! LabelTemplate::forScope(null)->withTrashed()->forType($type)->exists()) {
+            LabelTemplate::ensureDefaultsForScope(null);
+            $template = LabelTemplate::defaultFor($type);
+        }
 
         return $template;
     }

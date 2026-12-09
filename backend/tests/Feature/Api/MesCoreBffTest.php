@@ -4,6 +4,7 @@ namespace Tests\Feature\Api;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\ExecutionShiftStaffing;
 use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
@@ -326,6 +327,41 @@ class MesCoreBffTest extends TestCase
             $this->postJson($base.'/import-preview')->assertForbidden();
             $this->postJson($base.'/import')->assertForbidden();
         }
+    }
+
+    public function test_staffing_restore_uses_occurrence_history_and_invalidates_stale_edits(): void
+    {
+        $actor = $this->actor('Admin')->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        [$line, $shift] = $this->schedule($actor);
+        $this->actingAs($actor);
+        $path = self::API.'/wallboard/staffing';
+        $input = ['entry' => [
+            'business_date' => '2026-12-06', 'line_code' => $line->code, 'shift_code' => $shift->code,
+            'headcount' => 5, 'crew_multiplier' => 1.25,
+        ]];
+        $save = fn (?int $version = null) => $this->putJson($path, $input + ($version === null ? [] : ['version' => $version]),
+            ['Idempotency-Key' => (string) Str::uuid()]);
+        $save()->assertCreated()->assertJsonPath('data.version', 1);
+        $original = ExecutionShiftStaffing::sole();
+        $original->delete();
+        $save()->assertCreated()->assertJsonPath('data.version', 2);
+        $replacement = ExecutionShiftStaffing::sole();
+        $save(2)->assertOk()->assertJsonPath('data.version', 3);
+
+        $restore = "/api/v1/trash/execution_shift_staffing/$original->id/restore";
+        $this->postJson($restore)->assertConflict();
+        $this->assertSoftDeleted($original);
+        $replacement->fresh()->delete();
+        $this->postJson($restore)->assertOk();
+        $this->assertNotSoftDeleted($original);
+        $this->assertSame(4, $original->fresh()->version);
+        $save(3)->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
+        $save(4)->assertOk()->assertJsonPath('data.version', 5);
+
+        // Deployments can already have a restored active row whose version is
+        // below the highest version in its history.
+        DB::table('execution_shift_staffing')->where('id', $replacement->id)->update(['version' => 10]);
+        $save(5)->assertOk()->assertJsonPath('data.version', 11);
     }
 
     public function test_flat_staffing_requires_a_key_and_the_current_version_under_lock(): void

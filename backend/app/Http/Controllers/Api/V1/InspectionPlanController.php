@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\InspectionPlan;
+use App\Models\MaterialType;
 use App\Services\Quality\InspectionPlanVersionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,7 +17,7 @@ class InspectionPlanController extends Controller
     {
         $request->validate([
             'material_id' => 'nullable|integer|exists:materials,id',
-            'material_type_id' => 'nullable|integer|exists:material_types,id',
+            'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($request->user()->tenant_id)],
             'active' => 'nullable|boolean',
         ]);
 
@@ -100,7 +101,7 @@ class InspectionPlanController extends Controller
             'name' => 'required|string|max:150',
             'description' => 'nullable|string',
             'material_id' => 'nullable|integer|exists:materials,id',
-            'material_type_id' => 'nullable|integer|exists:material_types,id',
+            'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($request->user()->tenant_id)],
             'criteria' => 'required|array|min:1',
             'criteria.*.name' => 'required|string|max:150',
             'criteria.*.type' => 'required|string|in:visual,measurement,functional,pass_fail',

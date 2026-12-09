@@ -100,6 +100,44 @@ class WorkstationTypeApiTest extends TestCase
         $r->assertStatus(201)->assertJsonPath('data.code', 'WT-1');
     }
 
+    public function test_tenant_writes_are_owned_and_shared_types_are_read_only(): void
+    {
+        [$tenant, $other] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->admin()->create(['tenant_id' => $tenant->id]);
+        $shared = WorkstationType::factory()->create(['code' => 'BENCH', 'is_active' => true]);
+        $foreign = WorkstationType::factory()->create(['code' => 'BENCH', 'tenant_key' => $other->id]);
+        $api = '/api/v1/workstation-types';
+        $payload = ['code' => 'BENCH', 'name' => 'Tenant bench'];
+        $this->actingAs($admin)->getJson("$api/$shared->id")->assertOk();
+        $this->getJson("$api/$foreign->id")->assertNotFound();
+        $ownId = $this->postJson($api, $payload)->assertCreated()->assertJsonPath('data.tenant_key', $tenant->id)->json('data.id');
+        $this->postJson($api, $payload)->assertUnprocessable()->assertJsonValidationErrors('code');
+        $otherOwn = WorkstationType::factory()->create(['code' => 'OTHER', 'tenant_key' => $tenant->id]);
+        $this->patchJson("$api/$ownId", ['code' => $otherOwn->code])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->patchJson("$api/$ownId", $payload)->assertOk();
+        $this->postJson("$api/$ownId/toggle-active")->assertOk()->assertJsonPath('data.is_active', false);
+        $this->deleteJson("$api/$ownId")->assertOk();
+
+        $this->patchJson("$api/$shared->id", $payload)->assertForbidden();
+        $this->postJson("$api/$shared->id/toggle-active")->assertForbidden();
+        $this->deleteJson("$api/$shared->id")->assertForbidden();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($admin, 'web');
+        $this->putJson("/admin/workstation-types/$shared->id", $payload)->assertForbidden();
+        $this->postJson("/admin/workstation-types/$shared->id/toggle-active")->assertForbidden();
+        $this->deleteJson("/admin/workstation-types/$shared->id")->assertForbidden();
+        $this->assertDatabaseHas('workstation_types', ['id' => $shared->id, 'name' => $shared->name, 'is_active' => true]);
+
+        $shared->delete();
+        $restore = "/api/v1/trash/workstation_types/$shared->id/restore";
+        $this->postJson($restore)->assertForbidden();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($this->admin, 'web')->postJson($restore)->assertOk();
+        $this->patchJson("$api/$shared->id", ['name' => 'Updated standalone bench'])->assertOk();
+        $this->postJson("$api/$shared->id/toggle-active")->assertOk();
+        $this->deleteJson("$api/$shared->id")->assertOk();
+    }
+
     public function test_headless_standalone_sees_shared_and_standalone_types_only(): void
     {
         $tenant = Tenant::factory()->create();

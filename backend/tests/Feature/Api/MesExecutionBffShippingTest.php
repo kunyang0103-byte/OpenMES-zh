@@ -106,6 +106,31 @@ class MesExecutionBffShippingTest extends TestCase
         $this->assertDatabaseCount('shipment_scans', 1);
     }
 
+    public function test_shipping_permission_and_shipment_policy_precede_uuid_and_body_validation(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        [$url, $payload] = $this->shipmentCommand('scan', null);
+        $ungranted = User::factory()->create()->assignRole('Operator');
+        $denied = User::factory()->create()->givePermissionTo(Execution::SHIP);
+        $allowed = User::factory()->create()->assignRole('Operator')->givePermissionTo(Execution::SHIP);
+        $malformed = ['Idempotency-Key' => 'invalid-uuid'];
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+
+        $this->actingAs($ungranted)->postJson('/api/mes/v1/shipping/shipments', [], $malformed)->assertForbidden();
+        $this->postJson($url, [], $malformed)->assertForbidden();
+        $this->actingAs($denied)->postJson($url, [], $malformed)->assertForbidden();
+        $this->postJson($url, [], $key)->assertForbidden();
+        $this->postJson($url, [])->assertForbidden();
+        $this->assertDatabaseCount('station_operations', 0);
+
+        $this->actingAs($allowed)->postJson($url, $payload, $malformed)->assertUnprocessable()
+            ->assertJsonValidationErrors('operation');
+        $this->postJson($url, [], $key)->assertUnprocessable()->assertJsonValidationErrors('code');
+        $recorded = $this->postJson($url, $payload, $key)->assertOk()->json();
+        $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($recorded);
+        $this->assertDatabaseCount('shipment_scans', 1);
+    }
+
     #[DataProvider('writes')]
     public function test_shipping_writes_and_replays_require_permission_and_scope(string $command, bool $standalone): void
     {

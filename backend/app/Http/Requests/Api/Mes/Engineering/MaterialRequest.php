@@ -2,7 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Engineering;
 
-use Illuminate\Validation\Rule;
+use App\Models\MaterialType;
 
 class MaterialRequest extends EngineeringRequest
 {
@@ -16,7 +16,7 @@ class MaterialRequest extends EngineeringRequest
             'tracking_type' => 'sometimes|in:none,batch,serial',
             'default_scrap_percentage' => 'sometimes|numeric|decimal:0,2|between:0,100',
             'is_active' => 'sometimes|boolean',
-            'material_type_id' => ['nullable', 'integer', Rule::exists('material_types', 'id')->where('tenant_id', $this->user()->tenant_id)],
+            'material_type_id' => ['nullable', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],
         ];
     }
 }

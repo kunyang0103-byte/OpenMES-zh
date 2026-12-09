@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Models\MaterialType;
 use Illuminate\Foundation\Http\FormRequest;
 
 class ImportMaterialsRequest extends FormRequest
@@ -18,7 +19,7 @@ class ImportMaterialsRequest extends FormRequest
             'materials' => ['required', 'array', 'min:1'],
             'materials.*.external_code' => ['required', 'string', 'max:100'],
             'materials.*.name' => ['required', 'string', 'max:255'],
-            'materials.*.type' => ['nullable', 'string', 'exists:material_types,code'],
+            'materials.*.type' => ['nullable', 'string', MaterialType::referenceRule($this->user()->tenant_id, 'code')],
             'materials.*.unit' => ['nullable', 'string', 'max:20'],
             'materials.*.description' => ['nullable', 'string'],
             'materials.*.extra_data' => ['nullable', 'array'],

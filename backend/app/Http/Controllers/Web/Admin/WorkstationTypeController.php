@@ -45,7 +45,7 @@ class WorkstationTypeController extends Controller
     public function store(Request $request)
     {
         $user = $request->user();
-        $tenantKey = $user->can('administerDirectory', WorkstationType::class) ? null : ($user->tenant_id ?? 0);
+        $tenantKey = $user->tenant_id ?? ($user->can('administerDirectory', WorkstationType::class) ? null : 0);
         $type = new WorkstationType($this->attributes($request, $tenantKey));
         $type->tenant_key = $tenantKey;
         $type->save();
@@ -83,6 +83,8 @@ class WorkstationTypeController extends Controller
      */
     public function destroy(WorkstationType $workstationType)
     {
+        abort_unless($workstationType->isOwnedBy(auth()->user()->tenant_id), 403);
+
         if ($workstationType->workstations()->count() > 0) {
             return redirect()->route('admin.workstation-types.index')
                 ->with('error', 'Cannot delete workstation type with existing workstations. Deactivate it instead.');

@@ -153,6 +153,27 @@ class StationBadgeTest extends TestCase
             ->where('entity_type', StationBadge::class)->orderBy('id')->pluck('action')->all());
     }
 
+    public function test_legacy_roster_can_issue_a_badge_before_a_worker_exists(): void
+    {
+        $eligible = User::factory()->create(['name' => 'A Eligible'])->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
+        $inactiveWorker = Worker::factory()->create(['is_active' => false]);
+        $ineligible = User::factory()->create(['name' => 'B Inactive', 'worker_id' => $inactiveWorker->id])
+            ->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
+        $this->assertNull($eligible->worker_id);
+        $this->actingAs($this->admin)->get('/admin/station-terminals')->assertOk()
+            ->assertInertia(fn (AssertableInertia $page) => $page
+                ->component('admin/station-terminals/Index')
+                ->where('workers.0.id', $eligible->id)->where('workers.0.eligible', true)
+                ->where('workers.0.personnel_code', null)
+                ->where('workers.1.id', $ineligible->id)->where('workers.1.eligible', false));
+
+        $this->postJson("/admin/station-terminals/badges/$ineligible->id", ['generate' => true])->assertUnprocessable();
+        $this->postJson("/admin/station-terminals/badges/$eligible->id", ['generate' => true])->assertOk();
+        $this->assertTrue($eligible->fresh()->worker->is_active);
+        $this->assertDatabaseHas('station_badges', ['user_id' => $eligible->id]);
+        $this->assertDatabaseMissing('station_badges', ['user_id' => $ineligible->id]);
+    }
+
     public function test_cross_tenant_badge_and_unapproved_or_expired_shift_support_cannot_use_the_terminal(): void
     {
         $tenant = Tenant::create(['name' => 'Other tenant']);
@@ -430,6 +451,7 @@ class StationBadgeTest extends TestCase
             'work_order_id' => $order->id, 'batch_id' => $batch->id, 'serial_unit_id' => $unit->id,
             'release_id' => $release, 'ordinal' => 1, 'created_at' => now(), 'updated_at' => now(),
         ]);
+
         return [$unit, Execution::card($unit)];
     }
 }

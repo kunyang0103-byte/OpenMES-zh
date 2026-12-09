@@ -10,8 +10,8 @@ use App\Http\Requests\UpdateRoleTabAccessRequest;
 use App\Http\Requests\UpdateSystemSettingsRequest;
 use App\Services\Dashboard\ProductionTargets;
 use App\Services\Execution\EngineeringWorkspace;
-use App\Services\Production\OperatorWorkspace;
 use App\Services\Execution\OperatorHandoff;
+use App\Services\Production\OperatorWorkspace;
 use App\Services\Quality\FirstPassYieldService;
 use App\Services\Settings\ConfigurationImporter;
 use App\Services\Settings\ProductionScenarioImporter;
@@ -809,7 +809,7 @@ class SettingsController extends Controller
     /**
      * Export full system configuration as JSON file
      */
-    public function exportSettings()
+    public function exportSettings(ConfigurationImporter $importer)
     {
         $export = [
             'exported_at' => now()->toISOString(),
@@ -827,7 +827,7 @@ class SettingsController extends Controller
             if (! Schema::hasTable($table)) {
                 continue;
             }
-            $query = DB::table($table);
+            $query = $importer->readableRows($table);
             if (Schema::hasColumn($table, 'deleted_at')) {
                 $query->whereNull('deleted_at'); // the trash stays here
             }

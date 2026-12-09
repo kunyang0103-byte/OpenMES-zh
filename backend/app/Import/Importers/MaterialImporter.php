@@ -85,7 +85,7 @@ class MaterialImporter extends AbstractEntityImporter
         return [
             'options.strategy' => ['nullable', 'in:'.implode(',', MaterialImportService::STRATEGIES)],
             'options.external_system' => ['nullable', 'string', 'max:50', 'regex:/^[a-z0-9_]*$/'],
-            'options.default_material_type' => ['nullable', 'string', 'max:50', 'exists:material_types,code'],
+            'options.default_material_type' => ['nullable', 'string', 'max:50', MaterialType::referenceRule(auth()->user()?->tenant_id, 'code')],
             'options.only_categories' => ['nullable', 'string', 'max:1000'],
         ];
     }

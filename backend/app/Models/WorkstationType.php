@@ -53,6 +53,11 @@ class WorkstationType extends Model
         return $this->tenant_key === null || $this->tenant_key === ($tenantId ?? 0);
     }
 
+    public function isOwnedBy(?int $tenantId): bool
+    {
+        return $this->tenant_key === $tenantId || ($tenantId === null && $this->tenant_key === 0);
+    }
+
     public static function referenceRule(?int $tenantId, bool $active = false, ?int $currentId = null): Exists
     {
         return Rule::exists('workstation_types', 'id')->withoutTrashed()

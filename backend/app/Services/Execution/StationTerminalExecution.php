@@ -390,7 +390,7 @@ class StationTerminalExecution
         app(FinishedGoodsService::class)->store($unit, $code, $actor,
             $inputs['checks'] ?? [], $inputs['records'] ?? [], $inputs['feeders'] ?? [], $station->id);
 
-        return $this->result('completed', '包装完工并已登记成品入库。', $unit);
+        return $this->result('completed', '包装完工并已登记成品入库。', $unit, $job);
     }
 
     private function completeIfReady(SerialUnit $unit, Workstation $station, User $actor, int $number, string $session): ?array
@@ -405,7 +405,7 @@ class StationTerminalExecution
         StationTerminalWork::stepState($station, Execution::card($unit), ['number' => $number])
             ->update(['finish_requested_by' => null, 'finish_session' => null]);
 
-        return $this->result('completed', '本台工序已完工。', $unit);
+        return $this->result('completed', '本台工序已完工。', $unit, $job);
     }
 
     private function legacyManual(array $data, array $job, Workstation $station, object $card, array $step): void

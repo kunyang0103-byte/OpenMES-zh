@@ -45,7 +45,7 @@ class StationTerminalController extends Controller
                 ->orderBy('name')->get()->map(fn (User $user) => [
                     ...$user->only('id', 'name', 'username'),
                     'personnel_code' => $user->worker?->code,
-                    'eligible' => $this->badges->canCountersign($user),
+                    'eligible' => $this->badges->canIssue($user),
                     'assigned' => $badges->has($user->id),
                 ]),
         ])->toResponse($request)->header('Cache-Control', 'private, no-store');

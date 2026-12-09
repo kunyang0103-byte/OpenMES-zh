@@ -506,7 +506,7 @@ class WallboardService
             ...$data, 'source' => $source, 'updated_by' => $actor->id, 'shift_id' => $data['shift_id'] ?? null,
             'template_name' => $data['template_name'] ?? null, 'raw_payload' => $data['raw_payload'] ?? null,
         ]);
-        $row->version = 1 + ($row->exists ? $row->version : (int) $this->staffing($tenantId)->onlyTrashed()->where($identity)->max('version'));
+        $row->version = 1 + (int) $this->staffing($tenantId)->withTrashed()->where($identity)->max('version');
         $row->save();
 
         return $row;

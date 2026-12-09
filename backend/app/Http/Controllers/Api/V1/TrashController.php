@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\WorkstationType;
 use App\Support\SoftDeleteRegistry;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -70,6 +71,9 @@ class TrashController extends Controller
         abort_unless($class, 404);
 
         $row = $class::onlyTrashed()->findOrFail($id);
+        if ($row instanceof WorkstationType) {
+            $this->authorize('update', $row);
+        }
         $row->restore();
 
         return response()->json(['message' => 'Item restored (including related records deleted with it).']);

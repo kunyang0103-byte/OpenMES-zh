@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Models\MaterialType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -18,7 +19,7 @@ class UpdateMaterialRequest extends FormRequest
             'code' => ['sometimes', 'string', 'max:50', Rule::unique('materials', 'code')->ignore($this->route('material'))],
             'name' => ['sometimes', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
-            'material_type_id' => ['sometimes', 'exists:material_types,id'],
+            'material_type_id' => ['sometimes', 'integer', MaterialType::referenceRule($this->user()->tenant_id)],
             'unit_of_measure' => ['sometimes', 'string', 'max:20'],
             'tracking_type' => ['sometimes', 'string', 'in:none,batch,serial'],
             // Make-or-buy: a manufactured material is a subassembly that BOM

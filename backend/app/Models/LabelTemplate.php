@@ -217,17 +217,9 @@ class LabelTemplate extends Model
         return self::withoutGlobalScope(TenantScope::class)->where('tenant_id', $tenantId);
     }
 
-    public static function ensureDefaultsForScope(?int $tenantId, bool $onlyIfEmpty = false): void
+    public static function ensureDefaultsForScope(?int $tenantId): void
     {
-        if ($onlyIfEmpty && self::forScope($tenantId)->exists()) {
-            return;
-        }
-
-        Cache::lock('label-template-defaults:'.($tenantId ?? 'standalone'), 30)->block(5, function () use ($tenantId, $onlyIfEmpty) {
-            if ($onlyIfEmpty && self::forScope($tenantId)->exists()) {
-                return;
-            }
-
+        Cache::lock('label-template-defaults:'.($tenantId ?? 'standalone'), 30)->block(5, function () use ($tenantId) {
             app(TenantContext::class)->within($tenantId, fn () => DB::transaction(function () use ($tenantId) {
                 $defaults = [
                     self::TYPE_WORK_ORDER => ['Standard Work Order', '100x50'],
@@ -239,12 +231,14 @@ class LabelTemplate extends Model
                     self::TYPE_MATERIAL_LOT => ['Standard Material Lot (IQC)', '100x50'],
                 ];
 
-                foreach ($defaults as $type => [$name, $size]) {
-                    self::forScope($tenantId)->withTrashed()->firstOrCreate(
-                        ['tenant_id' => $tenantId, 'type' => $type, 'is_default' => true],
-                        ['name' => $name, 'size' => $size, 'fields_config' => self::defaultFieldsFor($type),
-                            'barcode_format' => 'code128', 'is_active' => true],
-                    );
+                // A customized or deleted template counts as a configured type.
+                $configured = self::forScope($tenantId)->withTrashed()->distinct()->pluck('type')->all();
+                foreach (array_diff_key($defaults, array_flip($configured)) as $type => [$name, $size]) {
+                    self::create([
+                        'tenant_id' => $tenantId, 'type' => $type, 'is_default' => true,
+                        'name' => $name, 'size' => $size, 'fields_config' => self::defaultFieldsFor($type),
+                        'barcode_format' => 'code128', 'is_active' => true,
+                    ]);
                 }
             }, 3));
         });
