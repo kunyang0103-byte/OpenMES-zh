@@ -2,7 +2,6 @@
 
 namespace App\Services\Execution;
 
-use App\Models\LabelTemplate;
 use App\Models\ProcessTemplatePhoto;
 use App\Models\SerialUnit;
 use App\Models\User;
@@ -213,9 +212,8 @@ class StationTerminalWork
             }
             $job = $this->job($order, $step, $unit, $card);
             $job['waiting'] = $this->initialBlocker($unit, $card, $plan, $step, $station);
-            $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT, $actor->tenant_id);
 
-            return $job + ['mode' => 'confirm_label', 'can_print' => $template && ($template->hasField('barcode') || $template->hasField('qr'))];
+            return $job + ['mode' => 'confirm_label', 'can_print' => $this->labels->printTemplate($actor->tenant_id) !== null];
         }
 
         $steps = $this->assignments->eligibleSteps($unit, $card, $plan, $actor, $station->id, shiftSupport: true);

@@ -69,10 +69,6 @@ class MesExecutionBffShippingTest extends TestCase
             [$url, $payload],
             ["/api/mes/v1/shipping/shipments/{$shipment->id}/scan", ['code' => $item->identifier]],
             ["/api/mes/v1/shipping/shipments/{$shipment->id}/confirm", []],
-            ['/api/mes/v1/shipping/shipments', [
-                'shipment_no' => $shipment->shipment_no, 'sales_order' => 'SO-1',
-                'rows' => [['line' => '1', 'serial' => $unit->serial_no]],
-            ]],
         ] as [$endpoint, $input]) {
             $this->postJson($endpoint, $input, ['Idempotency-Key' => (string) Str::uuid()])->assertNotFound();
             $legacy = $this->recordLegacyReceipt($endpoint, $input, $shipper, ['id' => $shipment->id]);
@@ -129,6 +125,31 @@ class MesExecutionBffShippingTest extends TestCase
         $recorded = $this->postJson($url, $payload, $key)->assertOk()->json();
         $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($recorded);
         $this->assertDatabaseCount('shipment_scans', 1);
+    }
+
+    public function test_create_and_short_confirm_policies_run_before_request_validation(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $operator = User::factory()->create()->assignRole('Operator')->givePermissionTo(Execution::SHIP);
+        $supervisor = User::factory()->create()->assignRole('Supervisor')->givePermissionTo(Execution::SHIP);
+        [$confirm, , $shipment] = $this->shipmentCommand('confirm', null);
+        ShipmentItem::factory()->for($shipment)->create(['loaded_at' => null]);
+        $create = '/api/mes/v1/shipping/shipments';
+        $invalidKey = ['Idempotency-Key' => 'invalid-uuid'];
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+
+        $this->actingAs($operator);
+        $this->postJson($create, [], $invalidKey)->assertForbidden();
+        $this->postJson($create, [], $key)->assertForbidden();
+        $this->postJson($confirm, ['short_reason' => []], $invalidKey)->assertForbidden();
+        $this->postJson($confirm, ['short_reason' => []], $key)->assertForbidden();
+        $this->assertDatabaseCount('station_operations', 0);
+
+        $this->actingAs($supervisor);
+        $this->postJson($create, [], $invalidKey)->assertUnprocessable()->assertJsonValidationErrors('operation');
+        $this->postJson($confirm, [], $key)->assertUnprocessable()->assertJsonValidationErrors('short_reason');
+        $result = $this->postJson($confirm, ['short_reason' => 'Approved partial load'], $key)->assertOk()->json();
+        $this->postJson($confirm, ['short_reason' => 'Approved partial load'], $key)->assertOk()->assertExactJson($result);
     }
 
     #[DataProvider('writes')]

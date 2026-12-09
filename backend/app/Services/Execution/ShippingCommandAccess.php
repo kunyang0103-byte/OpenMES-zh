@@ -15,6 +15,7 @@ class ShippingCommandAccess
     {
         if ($request->routeIs('mes-execution.shipment-create')) {
             Execution::authorize($request->user(), Execution::SHIP);
+            Gate::forUser($request->user())->authorize('create', Shipment::class);
         } elseif ($request->routeIs('mes-execution.shipment-confirm', 'mes-execution.shipment-cancel',
             'mes-execution.shipment-scan', 'mes-execution.shipment-unload')) {
             self::shipmentForCommand($request, (int) $request->route('shipment'));
@@ -30,7 +31,13 @@ class ShippingCommandAccess
         };
 
         if (! $request->attributes->has(Shipment::class)) {
-            $request->attributes->set(Shipment::class, self::shipment($request->user(), $id, $ability));
+            $actor = $request->user();
+            $shipment = self::shipment($actor, $id, $ability);
+            if ($ability === 'confirm' && $shipment->items()->whereNotNull('loaded_at')->exists()
+                && $shipment->items()->whereNull('loaded_at')->exists()) {
+                Gate::forUser($actor)->authorize('confirmShort', $shipment);
+            }
+            $request->attributes->set(Shipment::class, $shipment);
         }
 
         return $request->attributes->get(Shipment::class);

@@ -4,6 +4,7 @@ namespace App\Services\Material;
 
 use App\Models\Material;
 use App\Models\MaterialType;
+use App\Support\TenantContext;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -19,7 +20,8 @@ class MaterialSyncService
     {
         $result = ['created' => 0, 'updated' => 0, 'errors' => []];
 
-        $typeCache = MaterialType::orderByRaw('tenant_id IS NOT NULL')->orderBy('id')->pluck('id', 'code')->toArray();
+        $typeCache = MaterialType::availableTo(app(TenantContext::class)->id())
+            ->orderByRaw('tenant_id IS NOT NULL')->orderBy('id')->pluck('id', 'code')->toArray();
         $defaultTypeId = $typeCache['raw_material'] ?? null;
 
         foreach ($materials as $index => $row) {

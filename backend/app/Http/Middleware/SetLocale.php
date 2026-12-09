@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Support\UiLocale;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -22,17 +23,11 @@ class SetLocale
 {
     public function handle(Request $request, Closure $next): Response
     {
-        $available = config('app.available_locales', []);
+        $locale = UiLocale::resolve($request->session()->get('locale'))
+            ?? UiLocale::resolve($this->systemLanguage())
+            ?? UiLocale::resolve(app()->getLocale());
 
-        $system = $this->systemLanguage();
-        if ($system !== null && array_key_exists($system, $available)) {
-            config(['app.locale' => $system]);
-            app()->setLocale($system);
-        }
-
-        $locale = $request->session()->get('locale', app()->getLocale());
-
-        if (array_key_exists($locale, $available)) {
+        if ($locale !== null) {
             app()->setLocale($locale);
         }
 

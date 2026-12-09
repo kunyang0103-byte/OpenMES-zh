@@ -6,6 +6,7 @@ use App\Console\Commands\ResetPackagingShiftCommand;
 use App\Services\MenuRegistry;
 use App\Services\ModuleManager;
 use App\Services\WidgetRegistry;
+use App\Support\UiLocale;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\App;
@@ -282,6 +283,13 @@ class AppServiceProvider extends ServiceProvider
         // stays for any remaining standalone Blade (module pages, PDFs).
         View::share('menuRegistry', $this->app->make(MenuRegistry::class));
 
+        if ($locale = UiLocale::resolve(config('app.locale'))) {
+            App::setLocale($locale);
+        }
+        if ($locale = UiLocale::resolve(config('app.fallback_locale'))) {
+            App::setFallbackLocale($locale);
+        }
+
         // Set application locale from system_settings. Also override
         // config('app.locale') so that under Octane, where FlushLocaleState
         // resets the locale to the config default on every request, the
@@ -289,9 +297,8 @@ class AppServiceProvider extends ServiceProvider
         // per-session override on top).
         try {
             $row = DB::table('system_settings')->where('key', 'language')->first();
-            $locale = $row ? json_decode($row->value, true) : null;
-            if ($locale && in_array($locale, array_keys($this->availableLocales()))) {
-                config(['app.locale' => $locale]);
+            $locale = $row ? UiLocale::resolve(json_decode($row->value, true)) : null;
+            if ($locale !== null) {
                 App::setLocale($locale);
             }
         } catch (\Throwable) {
@@ -299,7 +306,8 @@ class AppServiceProvider extends ServiceProvider
         }
 
         // Share available locales with views
-        View::share('availableLocales', $this->availableLocales());
+        $locales = config('app.available_locales');
+        View::share('availableLocales', $locales);
         View::share('currentLocale', App::getLocale());
 
         // NOTE: the old Blade-layout View::composers (demoExpiresAt for
@@ -309,7 +317,7 @@ class AppServiceProvider extends ServiceProvider
         // the server fallback comes from HandleInertiaRequests->nav.alertCount.
 
         // Share current language name
-        View::share('currentLocaleName', $this->availableLocales()[App::getLocale()] ?? 'English');
+        View::share('currentLocaleName', $locales[App::getLocale()] ?? 'English');
 
         // (Packaging menu items were registered into MenuRegistry to feed the
         // deleted Blade sidebar; the React sidebar nav is defined in
@@ -329,20 +337,5 @@ class AppServiceProvider extends ServiceProvider
         } catch (\Throwable) {
             // Silent — database may not be available during fresh install
         }
-    }
-
-    /**
-     * Available locales — add new languages here.
-     * Each JSON file in lang/ directory is auto-discovered by Laravel.
-     */
-    private function availableLocales(): array
-    {
-        return [
-            'en' => 'English',
-            'pl' => 'Polski',
-            'tr' => 'Türkçe',
-            'de' => 'Deutsch',
-            'vi' => 'Tiếng Việt',
-        ];
     }
 }

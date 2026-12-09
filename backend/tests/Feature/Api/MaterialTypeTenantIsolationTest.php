@@ -2,15 +2,19 @@
 
 namespace Tests\Feature\Api;
 
+use App\Import\Importers\MaterialImporter;
 use App\Models\InspectionPlan;
 use App\Models\Material;
 use App\Models\MaterialType;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Services\Erp\MaterialImportService;
+use App\Services\Material\MaterialSyncService;
+use App\Services\Settings\ConfigurationImporter;
 use App\Support\TenantContext;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class MaterialTypeTenantIsolationTest extends TestCase
@@ -120,6 +124,78 @@ class MaterialTypeTenantIsolationTest extends TestCase
             $this->assertDatabaseHas('materials', ['id' => $material->id, 'material_type_id' => null]);
         }
         $this->assertDatabaseHas('inspection_plans', ['id' => $foreignPlan->id, 'material_type_id' => null, 'is_active' => false]);
+    }
+
+    public static function materialUpdates(): array
+    {
+        return [
+            'V1' => ['v1'],
+            'web' => ['web'],
+            'CSV backed by ERP import' => ['csv'],
+            'settings import' => ['config'],
+        ];
+    }
+
+    #[DataProvider('materialUpdates')]
+    public function test_omitting_the_category_clears_legacy_foreign_references(string $surface): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        [$owner, $other] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->admin()->create(['tenant_id' => $owner->id]);
+        $foreign = MaterialType::factory()->create(['tenant_id' => $other->id]);
+        $shared = MaterialType::factory()->create();
+        $this->actingAs($admin);
+
+        foreach ([$foreign, $shared] as $type) {
+            $material = Material::factory()->create(['tenant_id' => $owner->id, 'material_type_id' => $type->id]);
+            $values = ['code' => $material->code, 'name' => 'Updated material'];
+            match ($surface) {
+                'v1' => $this->patchJson("/api/v1/materials/$material->id", ['name' => $values['name']])->assertOk(),
+                'web' => $this->put("/admin/materials/$material->id", $values)->assertRedirect()->assertSessionHasNoErrors(),
+                'csv' => app(MaterialImporter::class)->import([$values], []),
+                'config' => app(ConfigurationImporter::class)->import(['materials' => [$values]]),
+            };
+            $this->assertDatabaseHas('materials', ['id' => $material->id, 'name' => $values['name'],
+                'material_type_id' => $type->is($shared) ? $shared->id : null]);
+        }
+    }
+
+    public function test_config_import_clears_an_existing_category_when_the_new_reference_is_rejected(): void
+    {
+        [$owner, $other] = Tenant::factory()->count(2)->create();
+        $admin = User::factory()->create(['tenant_id' => $owner->id]);
+        $own = MaterialType::factory()->create(['tenant_id' => $owner->id]);
+        $foreign = MaterialType::factory()->create(['tenant_id' => $other->id]);
+        $material = Material::factory()->create(['tenant_id' => $owner->id, 'material_type_id' => $own->id]);
+
+        $this->actingAs($admin);
+        app(ConfigurationImporter::class)->import(['materials' => [
+            ['code' => $material->code, 'name' => 'Updated configuration', 'material_type_id' => $foreign->id],
+        ]]);
+        $this->assertDatabaseHas('materials', ['id' => $material->id, 'name' => 'Updated configuration', 'material_type_id' => null]);
+    }
+
+    public function test_material_sync_uses_shared_categories_headlessly_and_prefers_the_callers_own_type(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        [$owner, $other] = Tenant::factory()->count(2)->create();
+        $own = MaterialType::factory()->create(['tenant_id' => $owner->id, 'code' => 'raw_material']);
+        MaterialType::factory()->create(['tenant_id' => $other->id, 'code' => 'raw_material']);
+        $sync = app(MaterialSyncService::class);
+        $row = ['external_code' => 'HEADLESS', 'name' => 'Imported material'];
+        $this->assertFalse(app(TenantContext::class)->isEstablished());
+        $this->assertSame(1, $sync->importFromExternalSystem('test-erp', [$row])['created']);
+        $this->assertDatabaseHas('materials', ['external_code' => 'HEADLESS', 'tenant_id' => null, 'material_type_id' => null]);
+
+        $shared = MaterialType::factory()->create(['code' => 'raw_material']);
+        $this->assertSame(1, $sync->importFromExternalSystem('test-erp', [$row])['updated']);
+        $this->assertDatabaseHas('materials', ['external_code' => 'HEADLESS', 'tenant_id' => null, 'material_type_id' => $shared->id]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $owner->id]))
+            ->postJson('/api/v1/materials/import', [
+                'source_system' => 'test-erp', 'materials' => [['external_code' => 'TENANT-IMPORT', 'name' => 'Tenant material']],
+            ])->assertOk()->assertJsonPath('data.created', 1);
+        $this->assertDatabaseHas('materials', ['external_code' => 'TENANT-IMPORT', 'tenant_id' => $owner->id, 'material_type_id' => $own->id]);
     }
 
     public function test_headless_erp_creates_a_category_in_its_own_scope(): void

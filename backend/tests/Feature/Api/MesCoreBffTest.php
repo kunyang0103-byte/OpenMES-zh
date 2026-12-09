@@ -456,9 +456,11 @@ class MesCoreBffTest extends TestCase
         $this->postJson($base.'/import', ['token' => $token], $importHeaders)->assertOk()->assertExactJson($import->json());
     }
 
-    public function test_shift_correction_requires_a_distinct_reviewer_and_updates_recorded_time(): void
+    public function test_utc_shift_correction_preserves_plant_time_and_requires_a_distinct_reviewer(): void
     {
-        $this->travelTo(now()->setDate(2026, 12, 6)->setTime(19, 0));
+        config(['app.timezone' => 'Asia/Shanghai']);
+        DB::table('system_settings')->updateOrInsert(['key' => 'app_timezone'], ['value' => json_encode('Asia/Shanghai')]);
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-06T19:00:00+08:00'));
         $actor = $this->actor('Supervisor');
         $reviewer = $this->actor('Supervisor', ['tenant_id' => $actor->tenant_id]);
         $unqualified = $this->actor('Admin', ['tenant_id' => $actor->tenant_id]);
@@ -478,26 +480,37 @@ class MesCoreBffTest extends TestCase
         DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
         $card = DB::table('execution_cards')->insertGetId([
             'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
-            'release_id' => $release, 'ordinal' => 1, 'created_at' => '2026-12-06 06:00:00',
+            'release_id' => $release, 'ordinal' => 1, 'created_at' => '2026-12-06 08:25:54',
         ]);
         $pass = DB::table('execution_passes')->insertGetId(['card_id' => $card, 'step_no' => 1, 'cycle' => 1]);
         $base = self::API.'/reports/shift-time';
         $this->actingAs($actor)->postJson(self::API.'/wallboard/staffing', [
             'line_id' => $line->id, 'business_date' => '2026-12-06', 'shift_id' => $shift->id, 'crew_multiplier' => 1.5,
         ], ['Idempotency-Key' => (string) Str::uuid()])->assertCreated();
-        $id = $this->postJson($base.'/corrections', [
+        $correction = [
             'serial_unit_id' => $unit->id, 'pass_id' => $pass, 'kind' => 'person',
-            'started_at' => '2026-12-06T08:00:00', 'ended_at' => '2026-12-06T10:00:00', 'reason' => 'Missed clock-in',
-        ])->assertCreated()->assertJsonPath('data.state', 'pending')->json('data.id');
+            'started_at' => '2026-12-06T00:26:00Z', 'ended_at' => '2026-12-06T02:26:00Z', 'reason' => 'Missed clock-in',
+        ];
+        $started = '2026-12-06T08:26:00+08:00';
+        $ended = '2026-12-06T10:26:00+08:00';
+        $id = $this->postJson($base.'/corrections', $correction)->assertCreated()->assertJsonPath('data.state', 'pending')
+            ->assertJsonPath('data.started_at', $started)->assertJsonPath('data.ended_at', $ended)->json('data.id');
+        $this->postJson($base.'/corrections', [
+            ...$correction, 'started_at' => $started, 'ended_at' => $ended,
+        ])->assertCreated()->assertJsonPath('data.id', $id);
+        $this->assertDatabaseHas('execution_time_corrections', ['id' => $id, 'started_at' => '2026-12-06 08:26:00', 'ended_at' => '2026-12-06 10:26:00']);
         $report = $base."?line_id={$line->id}&business_date=2026-12-06";
-        $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections.0.id', $id);
+        $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections.0.id', $id)
+            ->assertJsonPath('data.pending_corrections.0.started_at', $started)->assertJsonPath('data.pending_corrections.0.ended_at', $ended);
         $approve = $base."/corrections/{$id}/approve";
         $this->postJson($approve)->assertForbidden();
         $this->actingAs($unqualified)->postJson($approve)->assertForbidden();
         $this->actingAs($reviewer)->get($report)->assertOk()->assertJsonPath('data.pending_corrections.0.id', $id);
         $this->postJson($approve, ['note' => 'Verified the bench log'])
-            ->assertOk()->assertJsonPath('data.state', 'approved');
+            ->assertOk()->assertJsonPath('data.state', 'approved')
+            ->assertJsonPath('data.started_at', $started)->assertJsonPath('data.ended_at', $ended);
         $this->get($report)->assertOk()->assertJsonPath('data.pending_corrections', [])
+            ->assertJsonPath('data.shifts.0.segments.0.started_at', $started)->assertJsonPath('data.shifts.0.segments.0.ended_at', $ended)
             ->assertJsonPath('data.shifts.0.labor_seconds', 7200)->assertJsonPath('data.shifts.0.crew_adjusted_labor_seconds', 10800);
     }
 

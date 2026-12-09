@@ -293,6 +293,29 @@ describe('整机追溯', () => {
         expect(revoke).toHaveBeenCalledWith('blob:inspection-7');
     });
 
+    it.each([false, true])('shows standalone bad-part cases with linked rework present: %s', async (hasRework) => {
+        const linked = { id: 7, case_no: 'BP-LINKED', status: 'closed', rework_id: 4 };
+        const standalone = {
+            id: 8, case_no: 'BP-STANDALONE', status: 'closed', rework_id: null,
+            defect_reason: '接插件损坏', disposition: '更换接插件', closed_at: stamp,
+        };
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/after-sales/unit?serial=SN-BAD-PART`);
+            return ok({
+                serial: 'SN-BAD-PART', shipped_at: stamp,
+                reworks: hasRework ? [{ id: 4, target_step: 2, status: 'closed', bad_part_cases: [linked] }] : [],
+                bad_part_cases: hasRework ? [linked, standalone] : [standalone],
+            });
+        }, { path: '/trace', roles: ['After Sales'], permissions: ['trace.after-sales'] });
+        await change(field('出厂 SN'), 'SN-BAD-PART');
+        await click('查询');
+        expect(container.textContent).toContain('坏件 BP-STANDALONE');
+        expect(container.textContent).toContain('接插件损坏');
+        expect(container.textContent).toContain('更换接插件');
+        expect(container.textContent).not.toContain('暂无返工或坏件记录');
+        expect(container.textContent.match(/BP-LINKED/g) ?? []).toHaveLength(hasRework ? 1 : 0);
+    });
+
     it('searches with internal query parameters and links the result to its order', async () => {
         await mount(<TracePage />, (url) => {
             expect(url).toBe(`${apiRoot}/trace/search?q=WO-12&type=work_order`);

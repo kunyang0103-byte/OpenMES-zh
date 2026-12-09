@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Web\Operator;
 use App\Http\Requests\Api\Mes\Execution\ExecutionReplayAuthorization;
 use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Http\Requests\Web\Operator\StationWorkScanRequest;
-use App\Models\LabelTemplate;
 use App\Models\SerialUnit;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
@@ -96,8 +95,8 @@ class StationTerminalWorkController
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))
             ->findOrFail($unit);
         abort_unless($labels->authorizePrint($unit, $actor, null, $station->id, shiftSupport: true), 403);
-        $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT, $actor->tenant_id);
-        abort_unless($template && ($template->hasField('barcode') || $template->hasField('qr')), 422, '请配置包含条码或二维码的整机标签模板。');
+        $template = $labels->printTemplate($actor->tenant_id);
+        abort_unless($template, 422, '请配置包含条码或二维码的整机标签模板。');
 
         $response = $generator->pdfForSerialUnits(collect([$unit]), $template)
             ->stream('label-unit-'.DownloadName::safe($unit->display_id, 'unit').'.pdf');
@@ -156,7 +155,7 @@ class StationTerminalWorkController
         $unit = null;
         if ($unitId = $result['unit'] ?? $data['unit'] ?? null) {
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
-                ->whereIn('work_order_id', (clone $orders)->select('id'))->findOrFail($unitId);
+                ->whereIn('work_order_id', (clone $orders)->select('id'))->lockForUpdate()->findOrFail($unitId);
         }
         if (isset($data['order_id'])) {
             $orders->findOrFail($data['order_id']);
@@ -167,43 +166,81 @@ class StationTerminalWorkController
             Execution::qualify($actor, $station->id, critical: false);
         }
         $focus = $result['focus'] ?? null;
-        if (! $focus && $unit && (int) ($data['unit'] ?? 0) === $unit->id
-            && (($result['status'] ?? null) === 'completed' || ! isset($result['access']))) {
-            $focus = $data;
+        $status = $result['status'] ?? null;
+        // Choosing an operation or issuing a label does not claim a step.
+        if (! $unit || in_array($status, ['choose', 'issued'], true)) {
+            return;
         }
-        if ($unit && isset($focus['step'])) {
-            $card = Execution::card($unit);
-            $release = $focus['release'] ?? null;
-            abort_if($release !== null && (int) $release !== (int) $card->release_id, 403);
-            $step = Execution::unitStep(Execution::plan($card->release_id), (int) $focus['step']);
-            $assignments = app(StationAssignments::class);
-            if (isset($step['stations']) && (! array_key_exists('station_claim', $result) || $result['station_claim'] !== null)) {
-                $cycle = $focus['cycle'] ?? null;
-                $claim = $assignments->record($card, $step, $cycle === null ? null : (int) $cycle);
+        $card = Execution::card($unit);
+        $legacyFocus = ! isset($focus['step']);
+        if ($legacyFocus) {
+            $focus = $this->legacyReplayFocus($request, $data, $unit, $card, $status, $recordedAt);
+        }
+        $release = $focus['release'] ?? null;
+        abort_if($release !== null && (int) $release !== (int) $card->release_id, 403);
+        $step = Execution::unitStep(Execution::plan($card->release_id), (int) $focus['step']);
+        $cycle = isset($focus['cycle']) ? (int) $focus['cycle'] : null;
+        $assignments = app(StationAssignments::class);
+        $operation = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle ?? Execution::stepCycle($card, $step['number'])];
+        abort_if(DB::table('execution_passes')->where($operation)->whereNotNull('invalidated_at')->exists(), 403);
+
+        if (isset($step['stations'])) {
+            $claim = $assignments->record($card, $step, $cycle);
+            $mustHaveClaim = $legacyFocus || ! array_key_exists('station_claim', $result) || $result['station_claim'] !== null;
+            if ($mustHaveClaim) {
                 abort_unless($claim, 403);
-                if ((int) $claim->cycle !== Execution::stepCycle($card, $step['number'])) {
-                    $current = $assignments->record($card, $step);
-                    abort_unless($current?->id === $claim->id, 403);
-                }
+                abort_if((int) $claim->cycle !== Execution::stepCycle($card, $step['number'])
+                    && $assignments->record($card, $step)?->id !== $claim->id, 403);
 
                 if (isset($result['station_claim'])) {
                     abort_unless($result['station_claim'] === $this->claimIdentity($claim), 403);
+                    abort_if($status === 'duplicate' && (int) $claim->workstation_id !== $station->id, 403);
                 } else {
-                    // Older receipts identify the operation without a claim ID. A
-                    // remote signer's terminal can differ from the claimed station.
-                    $remoteSigner = ($result['status'] ?? null) === 'signer' || ($data['kind'] ?? null) === 'sign';
+                    // A remote signer can operate from a different terminal.
+                    $remoteSigner = $status === 'signer' || ($data['kind'] ?? null) === 'sign';
                     abort_if(Carbon::parse($claim->claimed_at)->startOfSecond()->gt($recordedAt)
                         || (! $remoteSigner && (int) $claim->workstation_id !== $station->id), 403);
                 }
-            }
-            if (! isset($result['access'])) {
-                $assignments->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
+            } elseif ($status === 'duplicate') {
+                abort_if($operation['cycle'] !== Execution::stepCycle($card, $step['number'])
+                    || DB::table('execution_station_claims')->where($operation)->exists(), 403);
             }
         }
-        if ($unit && ($data['kind'] ?? null) === 'inspection_sign' && ($data['role'] ?? null) === 'mutual') {
+        if (! isset($result['access'])) {
+            $assignments->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
+        }
+        if (($data['kind'] ?? null) === 'inspection_sign' && ($data['role'] ?? null) === 'mutual') {
             app(ProcessInspectionService::class)->authorizeTerminalMutualReplay($unit, $data['step'], $data['action_id'],
                 $request->attributes->get('stationTerminal'), $actor, $data);
         }
+    }
+
+    private function legacyReplayFocus(Request $request, array $data, SerialUnit $unit, object $card, ?string $status, string $recordedAt): array
+    {
+        if (isset($data['selected_step'])) {
+            return ['step' => $data['selected_step'], 'cycle' => $data['selected_cycle'], 'release' => $data['selected_release']];
+        }
+        if (isset($data['step']) && (int) ($data['unit'] ?? 0) === $unit->id) {
+            return $data;
+        }
+
+        // Barcode-only receipts predate operation focus. Recover it from the
+        // pass that finished with the receipt or the scan presented in this session.
+        $second = Carbon::parse($recordedAt)->startOfSecond();
+        $end = $second->copy()->addSecond();
+        if ($status === 'completed') {
+            $query = DB::table('execution_passes')->where('card_id', $card->id)
+                ->where('finished_by', $request->user()->id)->where('finished_at', '>=', $second)->where('finished_at', '<', $end);
+        } else {
+            $from = $status === 'duplicate' ? $second->copy()->subSeconds(2) : $second;
+            $query = DB::table('station_terminal_step_state')->where([
+                'card_id' => $card->id, 'workstation_id' => $this->station($request)->id, 'presented_session' => $this->session($request),
+            ])->where('scanned_at', '>=', $from)->where('scanned_at', '<', $end);
+        }
+        $operations = $query->limit(2)->get(['step_no', 'cycle']);
+        abort_unless($operations->count() === 1, 403);
+
+        return ['step' => (int) $operations[0]->step_no, 'cycle' => (int) $operations[0]->cycle, 'release' => (int) $card->release_id];
     }
 
     private function receiptClaim(Request $request, array $result): ?array

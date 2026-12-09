@@ -116,16 +116,9 @@ class ShiftReportController extends Controller
                 Execution::order($unit->work_order_id, $actor);
                 $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($unit->id);
             }
-            $corrections->request($unit, $data['pass_id'], $actor, $data);
-            $segment = isset($data['segment_id'])
-                ? DB::table('execution_time_segments')->where('id', $data['segment_id'])->firstOrFail(['user_id'])
-                : null;
-            $person = $segment ? $segment->user_id : ($data['kind'] === 'person' ? ($data['user_id'] ?? $actor->id) : null);
+            $id = $corrections->request($unit, $data['pass_id'], $actor, $data);
 
-            return $this->corrections($actor)->where('x.pass_id', $data['pass_id'])->where('x.requested_by', $actor->id)
-                ->where('x.started_at', Carbon::parse($data['started_at']))->where('x.ended_at', Carbon::parse($data['ended_at']))
-                ->where('x.segment_id', $data['segment_id'] ?? null)->where('x.user_id', $person)
-                ->where('x.state', 'pending')->latest('x.id')->firstOrFail(['x.*']);
+            return $this->corrections($actor)->where('x.id', $id)->firstOrFail(['x.*']);
         }, 3);
 
         return $this->ok($this->present($row), status: 201);
@@ -176,6 +169,8 @@ class ShiftReportController extends Controller
 
     private function iso(?string $date): ?string
     {
-        return $date === null ? null : Carbon::parse($date)->toIso8601String();
+        $timezone = config('app.timezone');
+
+        return $date === null ? null : Carbon::parse($date, $timezone)->setTimezone($timezone)->toIso8601String();
     }
 }

@@ -61,6 +61,7 @@ class ShippedUnitTrace
             'process_inspections' => $this->inspections($unit, $card, $plan),
             'tests' => $this->tests($unit, $card),
             'reworks' => $card ? $this->reworks($unit, $card->id) : [],
+            'bad_part_cases' => $card ? $this->unitBadPartCases($unit, $card->id) : [],
             'shipment' => $this->shipment($unit, $card),
             'packing' => ['carton' => $unit->carton?->carton_no, 'pallet' => $unit->pallet?->pallet_no],
             'shipped_at' => $unit->shipped_at->toIso8601String(),
@@ -308,6 +309,18 @@ class ShippedUnitTrace
         }
 
         return $results->groupBy('rework_id');
+    }
+
+    private function unitBadPartCases(SerialUnit $unit, int $cardId): Collection
+    {
+        $table = 'execution_bad_part_cases';
+
+        return DB::table($table)->where('tenant_id', $unit->tenant_id)
+            ->where('serial_unit_id', $unit->id)->where('card_id', $cardId)->whereNull('deleted_at')
+            ->orderBy('id')->get(array_intersect(
+                ['id', 'case_no', 'status', 'rework_id', 'defect_reason', 'reason', 'disposition', 'closed_at'],
+                Schema::getColumnListing($table),
+            ))->map(fn ($row) => (array) $row + ['reason' => null, 'disposition' => null]);
     }
 
     public function materials(SerialUnit $unit): array

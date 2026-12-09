@@ -14,7 +14,7 @@ class ProductionTimeCorrections
 {
     public function __construct(private ProductionTimeService $time) {}
 
-    public function request(SerialUnit $unit, int $passId, User $actor, array $input): void
+    public function request(SerialUnit $unit, int $passId, User $actor, array $input): int
     {
         $card = Execution::card($unit);
         $pass = $this->pass($card, $passId);
@@ -33,19 +33,22 @@ class ProductionTimeCorrections
         if ($person !== null) {
             User::where('tenant_id', $actor->tenant_id)->where('account_type', '!=', 'workstation')->findOrFail($person);
         }
-        $from = Carbon::parse($input['started_at']);
-        $until = Carbon::parse($input['ended_at']);
+        $from = $this->plantTime($input['started_at']);
+        $until = $this->plantTime($input['ended_at']);
         $this->validateBounds($unit, $card, $pass, $from, $until, $segment);
         $station = $segment?->workstation_id ?? $this->recordedStation($card, $pass);
         $details = ['pass_id' => $passId, 'workstation_id' => $station, 'user_id' => $person,
             'segment_id' => $segment?->id, 'started_at' => $from, 'ended_at' => $until,
             'requested_by' => $actor->id, 'state' => 'pending'];
-        if (DB::table('execution_time_corrections')->where($details)->exists()) {
-            return;
+        $existing = DB::table('execution_time_corrections')->where($details)->value('id');
+        if ($existing !== null) {
+            return (int) $existing;
         }
         $id = DB::table('execution_time_corrections')->insertGetId([...$details, 'reason' => $input['reason'],
             'created_at' => now(), 'updated_at' => now()]);
         Execution::event($unit, $actor, 'production_time_correction_requested', ['correction' => $id, 'step' => $pass->step_no], $station);
+
+        return (int) $id;
     }
 
     public function review(SerialUnit $unit, int $correctionId, User $actor, bool $approve, string $note): void
@@ -82,8 +85,8 @@ class ProductionTimeCorrections
     {
         $segment = $row->segment_id ? DB::table('execution_time_segments')->where('id', $row->segment_id)->lockForUpdate()->firstOrFail() : null;
         Execution::require(! $segment?->superseded_at, '该时段已由其他补正代替，请驳回并重新核对。');
-        $from = Carbon::parse($row->started_at);
-        $until = Carbon::parse($row->ended_at);
+        $from = $this->plantTime($row->started_at);
+        $until = $this->plantTime($row->ended_at);
         $window = $this->validateBounds($unit, $card, $pass, $from, $until, $segment);
 
         if ($row->user_id) {
@@ -119,11 +122,11 @@ class ProductionTimeCorrections
     {
         $end = $pass->finished_at ?? $pass->invalidated_at;
         Execution::require($from->lessThan($until) && $until->lessThanOrEqualTo(now())
-            && $from->greaterThanOrEqualTo(Carbon::parse($card->created_at))
-            && (! $end || $until->lessThanOrEqualTo(Carbon::parse($end))), '补正区间须在整机上线之后、该工序结束之前。');
+            && $from->greaterThanOrEqualTo($this->plantTime($card->created_at))
+            && (! $end || $until->lessThanOrEqualTo($this->plantTime($end))), '补正区间须在整机上线之后、该工序结束之前。');
         if ($segment) {
-            Execution::require($from->greaterThanOrEqualTo(Carbon::parse($segment->shift_started_at))
-                && $until->lessThanOrEqualTo(Carbon::parse($segment->shift_ends_at)),
+            Execution::require($from->greaterThanOrEqualTo($this->plantTime($segment->shift_started_at))
+                && $until->lessThanOrEqualTo($this->plantTime($segment->shift_ends_at)),
                 '补正已有时段时必须使用原班次。另一个班次请另行登记。');
 
             return null;
@@ -132,6 +135,13 @@ class ProductionTimeCorrections
         Execution::require($until->lessThanOrEqualTo($window->end), '请按实际班次拆分补正区间。');
 
         return $window;
+    }
+
+    private function plantTime(string $value): Carbon
+    {
+        $timezone = config('app.timezone');
+
+        return Carbon::parse($value, $timezone)->setTimezone($timezone);
     }
 
     private function pass(object $card, int $id): object

@@ -272,23 +272,33 @@ function defectReasons(value) {
     return [value];
 }
 
-function ReworkHistory({ rows }) {
+function reworkCases(row) {
+    return row.bad_part_cases?.length ? row.bad_part_cases : row.bad_part_case ? [row.bad_part_case] : [];
+}
+
+function BadPartCase({ item }) {
+    return <div className="rounded border-l-4 border-amber-400 bg-amber-50 p-2">
+        <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{badPartStatuses[item.status] ?? '状态未知'}</Badge>
+        <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
+    </div>;
+}
+
+function ReworkHistory({ rows, badPartCases }) {
+    const caseKey = (item) => item.case_no ?? item.id;
+    const linked = new Set(rows.flatMap(reworkCases).map(caseKey));
+    const standalone = badPartCases.filter((item) => !linked.has(caseKey(item)));
+
     return <Card title="返工与坏件记录" className="grid gap-3">
-        {!rows.length && <EmptyState title="暂无返工或坏件记录" />}
-        {rows.map((row) => {
-            const cases = row.bad_part_cases?.length ? row.bad_part_cases : row.bad_part_case ? [row.bad_part_case] : [];
-            return <section key={row.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
-                <h3 className="font-semibold">返工工序 {row.target_step ?? '—'} · 复测工序 {row.test_step ?? '—'} <Badge>{reworkStatuses[row.status] ?? '状态未知'}</Badge></h3>
-                <Facts fields={[
-                    ['开启时间', dateTime(row.created_at ?? row.opened_at)], ['修复时间', dateTime(row.repaired_at)], ['关闭时间', dateTime(row.closed_at)],
-                    ['处理人员', row.actor_name ?? row.claimed_by_name ?? row.opened_by_name], ['返工原因', row.reason], ['修复备注', row.repair_notes],
-                ]} />
-                {cases.map((item, index) => <div className="rounded border-l-4 border-amber-400 bg-amber-50 p-2" key={`${item.id}:${index}`}>
-                    <strong>坏件 {item.case_no ?? `#${item.id}`}</strong> <Badge tone="warning">{badPartStatuses[item.status] ?? '状态未知'}</Badge>
-                    <p className="text-sm">缺陷 {defectReasons(item.defect_reason ?? item.reason).map(displayValue).join('、') || '—'}　处置 {item.disposition ?? '—'}　关闭 {dateTime(item.closed_at)}</p>
-                </div>)}
-            </section>;
-        })}
+        {!rows.length && !standalone.length && <EmptyState title="暂无返工或坏件记录" />}
+        {rows.map((row) => <section key={row.id} className="grid gap-2 rounded-md border border-slate-200 p-3">
+            <h3 className="font-semibold">返工工序 {row.target_step ?? '—'} · 复测工序 {row.test_step ?? '—'} <Badge>{reworkStatuses[row.status] ?? '状态未知'}</Badge></h3>
+            <Facts fields={[
+                ['开启时间', dateTime(row.created_at ?? row.opened_at)], ['修复时间', dateTime(row.repaired_at)], ['关闭时间', dateTime(row.closed_at)],
+                ['处理人员', row.actor_name ?? row.claimed_by_name ?? row.opened_by_name], ['返工原因', row.reason], ['修复备注', row.repair_notes],
+            ]} />
+            {reworkCases(row).map((item, index) => <BadPartCase item={item} key={`${item.id}:${index}`} />)}
+        </section>)}
+        {standalone.map((item) => <BadPartCase item={item} key={caseKey(item)} />)}
     </Card>;
 }
 
@@ -306,7 +316,7 @@ function ShippedDossier({ data }) {
         <MaterialTreeView serial={serial} tree={data.material_tree ?? []} materials={data.materials ?? []} />
         <ProcessInspections process={process} serial={serial} />
         <TestReports tests={data.tests ?? []} serial={serial} />
-        <ReworkHistory rows={data.reworks ?? []} />
+        <ReworkHistory rows={data.reworks ?? []} badPartCases={data.bad_part_cases ?? []} />
         <Card title="发运与随货单据" actions={(data.packing_list_available ?? shipment.packing_list_available) && (
             <a className="mes-button mes-button--secondary" href={fileUrl('packing-list', serial)} target="_blank" rel="noopener"><Download size={16} />下载出厂装箱单 PDF</a>
         )}>

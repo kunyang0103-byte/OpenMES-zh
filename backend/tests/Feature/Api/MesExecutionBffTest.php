@@ -508,10 +508,14 @@ class MesExecutionBffTest extends TestCase
         $this->withCookie(config('session.cookie'), Str::random(40));
         $dispatch = $this->useFixtureRole('shipping')->get("$shipping/dispatch-scan?barcode=$serial")
             ->assertOk()->assertJsonPath('data.rows.0.serial', $serial)->json('data.identifier');
-        $shipment = $this->postJson("$shipping/shipments", ['sales_order' => 'API-SO', 'rows' => [['line' => '10', 'serial' => $serial]]])
+        $this->fixture['users']['supervisor']->assignRole('Supervisor')->givePermissionTo(Execution::SHIP);
+        $shipment = $this->useFixtureRole('supervisor')->withCookie(config('session.cookie'), Str::random(40))
+            ->postJson("$shipping/shipments", ['sales_order' => 'API-SO', 'rows' => [['line' => '10', 'serial' => $serial]]])
             ->assertCreated()->assertJsonPath('data.totals.expected', 1)->json('data.id');
         $url = "$shipping/shipments/$shipment";
-        $item = $this->postJson("$url/scan", ['code' => $dispatch])->assertOk()->assertJsonPath('data.scan.result', 'loaded')->json('data.item.id');
+        $item = $this->useFixtureRole('shipping')->withCookie(config('session.cookie'), Str::random(40))
+            ->postJson("$url/scan", ['code' => $dispatch])->assertOk()
+            ->assertJsonPath('data.scan.result', 'loaded')->json('data.item.id');
         $this->postJson("$url/items/$item/unload")->assertOk()->assertJsonPath('data.scan.result', 'removed');
         $this->postJson("$url/scan", ['code' => $dispatch])->assertOk()->assertJsonPath('data.scan.result', 'loaded');
         $issueDocuments = $this->postJson("$url/confirm")->assertOk()->assertJsonPath('data.shipment.status', 'confirmed')

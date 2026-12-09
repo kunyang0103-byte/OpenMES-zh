@@ -39,6 +39,14 @@ class MaterialType extends Model
         return Rule::exists('material_types', $column)->where(fn ($query) => static::constrainAvailable($query, $tenantId));
     }
 
+    public function scopeAvailableTo(Builder $query, ?int $tenantId): Builder
+    {
+        $query->withoutGlobalScope(TenantScope::class);
+        static::constrainAvailable($query, $tenantId);
+
+        return $query;
+    }
+
     public static function constrainAvailable(Builder|QueryBuilder $query, ?int $tenantId): void
     {
         $query->where(fn ($types) => $types->whereNull('material_types.tenant_id')

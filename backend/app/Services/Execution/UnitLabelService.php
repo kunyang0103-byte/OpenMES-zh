@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\LabelTemplate;
 use App\Models\LotSequence;
 use App\Models\SerialUnit;
 use App\Models\User;
@@ -31,6 +32,18 @@ class UnitLabelService
     public static function labelStep(array $plan): ?array
     {
         return collect($plan['steps'])->first(fn ($step) => self::action($step) !== null);
+    }
+
+    public function printTemplate(?int $tenantId): ?LabelTemplate
+    {
+        $type = LabelTemplate::TYPE_SERIAL_UNIT;
+        $template = LabelTemplate::defaultFor($type, $tenantId);
+        if (! $template && $tenantId === null && ! LabelTemplate::forScope(null)->forType($type)->withTrashed()->exists()) {
+            LabelTemplate::ensureDefaultsForScope(null);
+            $template = LabelTemplate::defaultFor($type);
+        }
+
+        return $template && ($template->hasField('barcode') || $template->hasField('qr')) ? $template : null;
     }
 
     private static function action(array $step): ?array

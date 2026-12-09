@@ -145,6 +145,11 @@ class Material extends Model
         // model so every write path is covered (the BOM-line side is gated in
         // BomService). ValidationException so HTTP surfaces answer 422.
         static::saving(function (self $material): void {
+            if ($material->exists && $material->material_type_id !== null && ! $material->isDirty('material_type_id')
+                && ! MaterialType::availableTo($material->tenant_id)->whereKey($material->material_type_id)->exists()) {
+                $material->material_type_id = null;
+            }
+
             // The column is NOT NULL with a DB default, so a form field that
             // arrives blank (ConvertEmptyStringsToNull) must not be written
             // through as an explicit null.

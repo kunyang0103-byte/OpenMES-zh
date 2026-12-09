@@ -11,6 +11,7 @@ use App\Models\MaterialLot;
 use App\Models\StockMovement;
 use App\Services\Material\MaterialService;
 use App\Services\Material\MaterialSyncService;
+use App\Support\TenantContext;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -126,10 +127,10 @@ class MaterialController extends Controller
 
     public function import(ImportMaterialsRequest $request): JsonResponse
     {
-        $result = $this->syncService->importFromExternalSystem(
+        $result = app(TenantContext::class)->within($request->user()->tenant_id, fn () => $this->syncService->importFromExternalSystem(
             $request->validated('source_system'),
             $request->validated('materials'),
-        );
+        ));
 
         return response()->json([
             'message' => "Import complete: {$result['created']} created, {$result['updated']} updated",

@@ -448,13 +448,13 @@ class UnitProductionService
             if (Execution::holds($card)->where([
                 'card_id' => $card->id, 'step_no' => $step['number'], 'kind' => ProcessInspectionService::HOLD_KIND,
             ])->exists()) {
-                $blockers[] = __('Quality must release the process inspection hold before this operation can finish.');
+                $blockers[] = '质量人员须先解除过程检验冻结后方可继续作业。';
             } elseif ($inspection['ready'] && ($blocker = app(UnitQualityService::class)->inspectionReleaseBlocker($card, $step['number'], $key['cycle'], $actions))) {
                 $blockers[] = $blocker;
             }
         }
         if (! $unit->serial_no && in_array(self::BIND_FINAL_SN, array_column($actions, 'kind'), true)) {
-            $blockers[] = 'Bind and confirm the final serial number before finishing this operation.';
+            $blockers[] = '完工前须先绑定并复扫确认整机最终序列号。';
         }
         if (UnitLabelService::required($plan) && ! app(UnitLabelService::class)->record($card)?->confirmed_at) {
             $blockers[] = UnitLabelService::BLOCKER;

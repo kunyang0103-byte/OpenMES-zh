@@ -275,6 +275,7 @@ class EnrichedAfterSalesTraceTest extends TestCase
 
         $this->get('/after-sales?serial='.$unit->serial_no)->assertOk()->assertInertia(fn (Assert $page) => $page
             ->has('trace.reworks.0.bad_part_cases', 2)
+            ->has('trace.bad_part_cases', 2)
             ->where('trace.reworks.0.bad_part_case.case_no', 'BP-TRACE-1')
             ->where('trace.reworks.0.bad_part_cases.0.id', $first)
             ->where('trace.reworks.0.bad_part_cases.0.status', 'closed')
@@ -282,6 +283,26 @@ class EnrichedAfterSalesTraceTest extends TestCase
             ->where('trace.reworks.0.bad_part_cases.1.id', $second)
             ->where('trace.reworks.0.bad_part_cases.1.status', 'quarantined')
             ->where('trace.reworks.0.bad_part_cases.1.defect_reason', 'Split housing'));
+    }
+
+    public function test_shipped_trace_includes_closed_bad_parts_without_a_rework(): void
+    {
+        $this->actingAs($this->actor);
+        $unit = SerialUnit::factory()->for($this->order)->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $card = $this->card($unit);
+        $case = ['serial_unit_id' => $unit->id, 'tenant_id' => $unit->tenant_id, 'card_id' => $card,
+            'work_order_id' => $this->order->id, 'reported_by' => $this->actor->id, 'reported_at' => now(),
+            'status' => 'closed', 'closed_at' => now()->toDateTimeString(), 'defect_reason' => 'Broken connector',
+            'replacement_identifier' => 'PRIVATE-REPLACEMENT-SN'];
+        $id = DB::table('execution_bad_part_cases')->insertGetId($case + ['case_no' => 'BAD-PART-STANDALONE']);
+        DB::table('execution_bad_part_cases')->insert($case + ['case_no' => 'BAD-PART-DELETED', 'deleted_at' => now()]);
+        $url = '/api/mes/v1/after-sales/unit?serial='.$unit->serial_no;
+
+        $this->getJson($url)->assertOk()->assertJsonPath('data.reworks', [])->assertJsonCount(1, 'data.bad_part_cases')
+            ->assertJsonPath('data.bad_part_cases.0', [
+                'id' => $id, 'case_no' => 'BAD-PART-STANDALONE', 'status' => 'closed', 'rework_id' => null,
+                'defect_reason' => 'Broken connector', 'closed_at' => $case['closed_at'], 'reason' => null, 'disposition' => null,
+            ]);
     }
 
     public function test_material_tree_terminates_ancestry_cycles_and_preserves_the_cycle_edge(): void

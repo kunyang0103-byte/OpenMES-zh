@@ -14,6 +14,7 @@ use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
+use App\Services\Execution\UnitProductionService;
 use App\Services\Media\ImageSanitizer;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -81,6 +82,42 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->assertContains($failure, $gate['missing_photos']);
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'screw_1_torque', 'numeric_value' => 15.2, 'verdict' => 'ng']);
         $this->finish()->assertUnprocessable()->assertJsonValidationErrors('execution');
+    }
+
+    public function test_underscore_app_locale_and_restored_language_keep_inspection_blockers_in_chinese(): void
+    {
+        $appLocale = $_SERVER['APP_LOCALE'] ?? null;
+        $_SERVER['APP_LOCALE'] = 'zh_CN';
+        try {
+            config(['app.locale' => env('APP_LOCALE')]);
+        } finally {
+            if ($appLocale === null) {
+                unset($_SERVER['APP_LOCALE']);
+            } else {
+                $_SERVER['APP_LOCALE'] = $appLocale;
+            }
+        }
+        $this->assertSame('zh_CN', config('app.locale'));
+        DB::table('system_settings')->where('key', 'language')->delete();
+        $this->launch();
+        $this->assertSame('zh-CN', app()->getLocale());
+        $this->assertSame('取消', __('Cancel'));
+
+        $this->record($this->values('15.2'))->assertOk();
+        $this->action('inspection_ng_hold')->assertOk();
+        DB::table('system_settings')->updateOrInsert(['key' => 'language'], ['value' => json_encode('zh_CN')]);
+        app()->setLocale('en');
+        $this->getJson(self::ROOT.'process-inspection/'.$this->unit->id.'/2')->assertOk();
+        $this->assertSame('zh-CN', app()->getLocale());
+
+        $card = Execution::card($this->unit);
+        $plan = Execution::plan($card->release_id);
+        $step = Execution::unitStep($plan, 2);
+        $step['actions'][] = ['id' => 'bind_final', 'kind' => UnitProductionService::BIND_FINAL_SN, 'parameters' => []];
+        $this->unit->serial_no = null;
+        $blockers = app(UnitProductionService::class)->completionBlockers($this->unit, $card, $plan, $step);
+        $this->assertContains('质量人员须先解除过程检验冻结后方可继续作业。', $blockers);
+        $this->assertContains('完工前须先绑定并复扫确认整机最终序列号。', $blockers);
     }
 
     public function test_decimal_strings_preserve_adjacent_values_and_reject_float_inputs(): void

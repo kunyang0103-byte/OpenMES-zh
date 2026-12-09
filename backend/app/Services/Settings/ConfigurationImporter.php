@@ -281,10 +281,14 @@ class ConfigurationImporter
         }
         $fileId = $row['id'] ?? null;
         $references = self::REFERENCES[$table] ?? [];
+        $rejectedMaterialType = false;
 
         foreach ($references as $column => $refTable) {
             if (array_key_exists($column, $row) && $row[$column] !== null) {
                 $row[$column] = $this->resolve($refTable, $row[$column]);
+                if ($table === 'materials' && $column === 'material_type_id') {
+                    $rejectedMaterialType = $row[$column] === null;
+                }
             }
         }
         foreach (self::ID_LIST_REFERENCES[$table] ?? [] as $column => $refTable) {
@@ -376,6 +380,11 @@ class ConfigurationImporter
             $existing = in_array('id', $columns, true) ? $query->orderBy('id')->first() : $query->first();
             if ($existing) {
                 $update = $withTimes(array_diff_key($values, $match), false);
+                if ($table === 'materials' && ($rejectedMaterialType
+                    || (! isset($update['material_type_id']) && $existing->material_type_id !== null
+                        && ! MaterialType::availableTo($existing->tenant_id)->whereKey($existing->material_type_id)->exists()))) {
+                    $update['material_type_id'] = null;
+                }
                 if ($update !== []) {
                     // By id where there is one: only the chosen row changes, not its deleted twin.
                     (isset($existing->id) ? DB::table($table)->where('id', $existing->id) : $matching())->update($update);

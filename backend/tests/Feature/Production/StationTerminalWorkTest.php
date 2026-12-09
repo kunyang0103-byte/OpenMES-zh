@@ -4,6 +4,7 @@ namespace Tests\Feature\Production;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
+use App\Models\LabelTemplate;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\Shift;
@@ -172,6 +173,68 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
         $receipt->update(['result' => Execution::json($storedResult)]);
         $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
+    }
+
+    public function test_direct_print_provisions_the_missing_serial_template_and_respects_admin_changes(): void
+    {
+        LabelTemplate::create([
+            'name' => 'Only Work Order', 'type' => LabelTemplate::TYPE_WORK_ORDER, 'size' => '100x50',
+            'barcode_format' => 'code128', 'fields_config' => [], 'is_default' => true, 'is_active' => true,
+        ]);
+        $worker = $this->worker('70000001');
+        $unit = $this->unit('PARTIAL-LABEL-CATALOG', label: true);
+        $card = Execution::card($unit);
+        app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
+            (string) Str::uuid(), $this->station->id, $worker);
+        $this->pair();
+        $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
+        $headers = ['X-Station-Session' => $session];
+        $url = route('station-terminal.label', $unit->id);
+
+        $this->assertNull(LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT));
+        $this->getJson($url, $headers)->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job.can_print', true);
+
+        $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
+        $template->update(['fields_config' => ['serial' => true]]);
+        $this->getJson($url, $headers)->assertUnprocessable();
+        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job.can_print', false);
+        $template->delete();
+        $this->getJson($url, $headers)->assertUnprocessable();
+        $this->assertSame(1, LabelTemplate::withTrashed()->forType(LabelTemplate::TYPE_SERIAL_UNIT)->count());
+    }
+
+    public function test_presented_duplicate_receipts_keep_focus_and_deny_released_or_reassigned_claims(): void
+    {
+        $worker = $this->worker('70000001');
+        $unit = $this->unit('PRESENTED-DUPLICATE-CLAIM');
+        $other = Workstation::factory()->for($this->station->line)->create();
+        $this->pair();
+        $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
+        $job = $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->json('job');
+        $focus = ['step' => $job['step'], 'cycle' => $job['cycle'], 'release' => $job['release']];
+        $request = [
+            ...$focus, 'code' => $unit->serial_no, 'operation' => (string) Str::uuid(), 'unit' => $unit->id,
+        ];
+        $headers = ['X-Station-Session' => $session];
+        $replay = fn () => $this->postJson('/station-terminal/scan', $request, $headers);
+        $replay()->assertOk()->assertJsonPath('status', 'duplicate')->assertJsonPath('focus', $focus);
+        $replay()->assertOk()->assertJsonPath('replayed', true);
+        $key = ['card_id' => Execution::card($unit)->id, 'step_no' => 1, 'cycle' => 1];
+        $claim = DB::table('execution_station_claims')->where($key);
+        $receipt = DB::table('station_terminal_work_receipts')->where('operation_id', $request['operation']);
+        $result = json_decode($receipt->value('result'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(['id' => (int) $claim->value('id'), 'station' => $this->station->id], $result['station_claim']);
+
+        $claim->update(['released_at' => now()]);
+        $replay()->assertForbidden();
+        $claim->update(['released_at' => null, 'workstation_id' => $other->id, 'claimed_by' => $worker->id]);
+        $replay()->assertForbidden();
+
+        unset($result['focus']);
+        $result['station_claim'] = null;
+        $receipt->update(['result' => Execution::json($result)]);
+        $replay()->assertForbidden();
     }
 
     public function test_direct_badges_handover_and_leave_keep_machine_and_unit_open(): void
@@ -402,9 +465,32 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
 
         $this->travel(2)->seconds();
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed');
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'duplicate');
-        $this->assertDatabaseHas('execution_cards', ['id' => Execution::card($unit)->id, 'completed_at' => null]);
+        $card = Execution::card($unit);
+        $finishId = (string) Str::uuid();
+        $duplicateId = (string) Str::uuid();
+        $this->scan($unit->serial_no, $session, $finishId)->assertOk()->assertJsonPath('status', 'completed');
+        $this->scan($unit->serial_no, $session, $duplicateId)->assertOk()->assertJsonPath('status', 'duplicate')
+            ->assertJsonPath('focus.step', 1)->assertJsonPath('focus.cycle', 1)->assertJsonPath('focus.release', (int) $card->release_id);
+        $this->scan($unit->serial_no, $session, $duplicateId)->assertOk()->assertJsonPath('replayed', true);
+        $this->assertDatabaseHas('execution_cards', ['id' => $card->id, 'completed_at' => null]);
+
+        // Older barcode-only receipts carry the unit but no operation focus.
+        foreach ([$finishId, $duplicateId] as $operation) {
+            $receipt = DB::table('station_terminal_work_receipts')->where('operation_id', $operation);
+            $result = json_decode($receipt->value('result'), true, flags: JSON_THROW_ON_ERROR);
+            unset($result['focus'], $result['station_claim']);
+            $receipt->update(['result' => Execution::json($result)]);
+            $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
+        }
+        $key = ['card_id' => $card->id, 'step_no' => 1, 'cycle' => 1];
+        $claim = DB::table('execution_station_claims')->where($key);
+        $claim->update(['workstation_id' => $secondStation->id]);
+        $this->scan($unit->serial_no, $session, $finishId)->assertForbidden();
+        $this->scan($unit->serial_no, $session, $duplicateId)->assertForbidden();
+        $claim->update(['workstation_id' => $this->station->id]);
+        DB::table('execution_passes')->where($key)->update(['invalidated_at' => now()]);
+        $this->scan($unit->serial_no, $session, $finishId)->assertForbidden();
+        $this->scan($unit->serial_no, $session, $duplicateId)->assertForbidden();
     }
 
     public function test_temporary_shift_assignment_allows_station_work_until_its_original_expiry(): void
