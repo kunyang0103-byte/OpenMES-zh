@@ -3,6 +3,8 @@
 namespace App\Models;
 
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Support\TenantContext;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -39,6 +41,16 @@ class MaterialSublot extends Model
         'status',
         'notes',
     ];
+
+    protected static function booted(): void
+    {
+        static::addGlobalScope('parent_lot_tenant', function (Builder $query) {
+            $tenant = app(TenantContext::class);
+            if ($tenant->isEstablished() || auth()->hasUser()) {
+                $query->whereHas('parentLot', fn (Builder $lot) => $lot->withTrashed());
+            }
+        });
+    }
 
     protected function casts(): array
     {

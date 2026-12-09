@@ -26,7 +26,13 @@ const sections = [
     { value: 'base', label: '基础信息' }, { value: 'bom', label: 'BOM 分配' },
     { value: 'fqc', label: 'FQC 终检清单' }, { value: 'options', label: '产品选配项' },
 ];
-const controlsError = (error) => error.status === 409 && error.code === 'STALE_DRAFT';
+const routeErrorText = (error) => ({
+    INDEPENDENT_REVIEW_REQUIRED: '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。',
+    SIGN_OFF_REQUIRED: '此版本须由独立质量人员确认后，再由工艺人员发布。',
+    STALE_FINGERPRINT: '待审核路线已变更，请刷新状态后重新核对。',
+    FORBIDDEN: '您没有执行此工艺路线操作的权限。',
+    network_error: '网络连接失败，请重试。',
+})[error.code] ?? '工艺路线操作失败，请核对当前状态后重试。';
 const copyId = (prefix) => prefix + newOperationId().replaceAll('-', '');
 const emptyHistory = { past: [], present: null, future: [] };
 
@@ -385,11 +391,11 @@ function RouteEditor({ revisionId }) {
     }
 
     function reportFailure(failure, snapshot = design) {
-        if (controlsError(failure)) {
+        if (failure.code === 'STALE_DRAFT') {
             setConflict(true);
             return;
         }
-        setError(failure.message);
+        setError(routeErrorText(failure));
         if (snapshot) setErrors(routeErrors(failure.details?.errors, snapshot));
     }
 
@@ -452,9 +458,7 @@ function RouteEditor({ revisionId }) {
                 if (kind === 'publish') setNotice('已发布 v' + result.version + ' 只读快照。');
             }
         } catch (failure) {
-            if (kind === 'approve' && failure.status === 403 && failure.message.includes('independent quality reviewer')) {
-                setError('需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。');
-            } else reportFailure(failure);
+            reportFailure(failure);
         } finally {
             setCommand('');
         }

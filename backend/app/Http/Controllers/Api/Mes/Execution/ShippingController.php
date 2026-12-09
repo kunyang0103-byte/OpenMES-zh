@@ -8,9 +8,8 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\Shipment;
 use App\Models\StockDocument;
-use App\Models\Workstation;
-use App\Services\Execution\Execution;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Support\Integration\ShipmentPresenter;
 use Illuminate\Http\Request;
@@ -67,14 +66,11 @@ class ShippingController
     public function change(ExecutionRequest $request, int $shipment, ?int $item = null)
     {
         $actor = $request->user();
-        Execution::authorize($actor, Execution::SHIP);
         $data = $request->validated();
-        $row = $this->find($request, $shipment);
         $permission = match ($request->command()) {
             'shipment-confirm' => 'confirm', 'shipment-cancel' => 'cancel', default => 'load',
         };
-        Gate::authorize($permission, $row);
-        $this->dispatch->authorizeShipmentOrders($row, $actor);
+        $row = ShippingCommandAccess::shipment($actor, $shipment, $permission);
         if ($permission === 'cancel') {
             return ExecutionJson::success($this->shipment($this->loading->cancel($row)));
         }
@@ -97,12 +93,9 @@ class ShippingController
 
             return ExecutionJson::success($result);
         }
-        $station = $data['workstation_id'] ?? $request->session()->get('selected_workstation_id') ?? $actor->workstation_id;
-        if ($station) {
-            Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->findOrFail($station);
-        }
+        $station = ShippingCommandAccess::station($actor, $data['workstation_id'] ?? null, $request->session()->get('selected_workstation_id'));
         $scan = $item !== null
-            ? $this->loading->unload($row->items()->where('tenant_id', $actor->tenant_id)->findOrFail($item), $actor, $station)
+            ? $this->loading->unload(ShippingCommandAccess::item($row, $item), $actor, $station)
             : $this->loading->scan($row, $data['code'], $actor, $station);
 
         return ExecutionJson::success($this->scanResponse($scan, $row, $this->loading)->getData(true)['data']);

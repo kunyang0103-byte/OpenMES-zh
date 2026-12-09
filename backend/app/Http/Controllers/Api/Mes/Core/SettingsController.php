@@ -457,7 +457,7 @@ class SettingsController extends Controller
     {
         return $this->usersInTenant($actor)->with(['worker' => fn ($worker) => $worker->where('tenant_id', $actor->tenant_id)])
             ->where(fn ($users) => $users->whereIn('id', $this->assignedBadges($actor)->select('user_id'))
-                ->orWhere(fn ($operators) => $operators->whereHas('roles', fn ($roles) => $roles->where('name', 'Operator'))->whereNotNull('worker_id')))
+                ->orWhere($this->badges->rosterCandidates(...)))
             ->orderBy('name')->orderBy('id');
     }
 
@@ -468,10 +468,14 @@ class SettingsController extends Controller
 
     private function assignment(User $user): array
     {
+        $canCountersign = $this->badges->canCountersign($user);
+
         return [
             'user_id' => $user->id, 'name' => $user->name, 'username' => $user->username,
             'personnel_code' => $user->worker()->where('tenant_id', $user->tenant_id)->value('code'),
-            'eligible' => $this->badges->eligible($user), 'assigned' => $this->assignedBadges($user)->where('user_id', $user->id)->exists(),
+            'eligible' => $canCountersign,
+            'can_operate_station' => $this->badges->eligible($user), 'can_countersign' => $canCountersign,
+            'assigned' => $this->assignedBadges($user)->where('user_id', $user->id)->exists(),
         ];
     }
 

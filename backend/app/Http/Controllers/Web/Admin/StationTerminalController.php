@@ -32,20 +32,20 @@ class StationTerminalController extends Controller
 
         return Inertia::render('admin/station-terminals/Index', [
             'stations' => $stations->map(fn ($station) => [
-                    ...$station->only('id', 'code', 'name'),
-                    'line' => $station->line->name,
-                    'bound_at' => $bindings->get($station->id)?->bound_at?->toIso8601String(),
-                ]),
+                ...$station->only('id', 'code', 'name'),
+                'line' => $station->line->name,
+                'bound_at' => $bindings->get($station->id)?->bound_at?->toIso8601String(),
+            ]),
             'orphanedBindings' => $bindings->keys()->diff($stations->modelKeys())->values(),
             'thisBrowserStation' => $thisBrowser !== null ? (int) $thisBrowser : null,
             'workers' => User::where('tenant_id', $admin->tenant_id)
                 ->where(fn ($users) => $users->whereIn('id', $badges->keys())
-                    ->orWhere(fn ($operators) => $operators->role('Operator')->whereNotNull('worker_id')))
+                    ->orWhere($this->badges->rosterCandidates(...)))
                 ->with(['worker' => fn ($worker) => $worker->where('tenant_id', $admin->tenant_id)->select('id', 'code')])
                 ->orderBy('name')->get()->map(fn (User $user) => [
                     ...$user->only('id', 'name', 'username'),
                     'personnel_code' => $user->worker?->code,
-                    'eligible' => $this->badges->eligible($user),
+                    'eligible' => $this->badges->canCountersign($user),
                     'assigned' => $badges->has($user->id),
                 ]),
         ])->toResponse($request)->header('Cache-Control', 'private, no-store');

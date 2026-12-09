@@ -5,10 +5,10 @@ namespace App\Http\Controllers\Web\Operator;
 use App\Http\Controllers\Controller;
 use App\Models\Workstation;
 use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\TravelerDownloads;
 use App\Support\UnitSerialisation;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Symfony\Component\HttpFoundation\HeaderUtils;
 use Symfony\Component\HttpFoundation\Response;
 
 class TestReportController extends Controller
@@ -81,14 +81,7 @@ class TestReportController extends Controller
 
     public function original(Request $request, int $report): Response
     {
-        $record = $this->reports->evidence($report, $request->user());
-
-        return response($this->reports->original($record), 200, [
-            'Content-Type' => 'application/octet-stream',
-            'Content-Disposition' => HeaderUtils::makeDisposition('attachment', str_replace('%', '_', $record->filename), 'test-report'),
-            'Cache-Control' => 'private, no-store',
-            'X-Content-Type-Options' => 'nosniff',
-        ]);
+        return app(TravelerDownloads::class)->original($request->user(), $report);
     }
 
     private function message(string $status): string

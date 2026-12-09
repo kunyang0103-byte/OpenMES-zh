@@ -4,50 +4,56 @@ namespace Tests\Feature;
 
 use Tests\TestCase;
 
-/**
- * Every <InlineAlert> must name a severity.
- *
- * The component does `severities[severity].bg`, so a missing or misspelled
- * severity is not a styling slip — it throws TypeError and takes the whole
- * page down with it. That is a white screen, and only on the branch where the
- * alert renders, so it survives a build, a passing suite and a casual click-
- * through: Settings → Data crashed only once sample data had been loaded,
- * because the alert lives in the "already loaded" branch.
- */
 class InlineAlertUsageTest extends TestCase
 {
-    /** The severities the component actually knows. */
     private const SEVERITIES = ['success', 'info', 'warning', 'error'];
 
-    public function test_every_inline_alert_names_a_severity_it_understands(): void
+    private const TONES = ['ok', 'info', 'warning', 'danger'];
+
+    public function test_inline_alerts_follow_the_imported_components_contract(): void
     {
         $bad = [];
 
         foreach ($this->jsxFiles() as $file) {
             $source = file_get_contents($file);
+            $isLegacy = preg_match('/^import\s*\{[^}]*\bInlineAlert\b[^}]*\}\s*from\s*[\x27"]@openmes\/ui[\x27"]/m', $source);
+            $isMes = preg_match('/^import\s+InlineAlert\s+from\s*[\x27"]([^\x27"]*InlineAlert\.jsx)[\x27"]/m', $source, $import)
+                && realpath(dirname($file).'/'.$import[1]) === realpath(resource_path('js/mes/components/ui/InlineAlert.jsx'));
+            if (! $isLegacy && ! $isMes) {
+                continue;
+            }
+            $property = $isMes ? 'tone' : 'severity';
+            $values = $isMes ? self::TONES : self::SEVERITIES;
 
-            // Opening tags only; matches across newlines for multi-line props.
-            preg_match_all('/<InlineAlert\b([^>]*)>/s', $source, $matches, PREG_OFFSET_CAPTURE);
+            // Braced expressions can contain comparisons or nested JSX tags.
+            $tags = <<<'REGEX'
+                ~<InlineAlert\b((?:[^>{'"`]+|"[^"]*"|'[^']*'|(?&expression))*)>(?(DEFINE)(?<expression>\{(?:[^{}'"`]+|"[^"]*"|'[^']*'|`[^`]*`|(?&expression))*\}))~s
+                REGEX;
+            preg_match_all($tags, $source, $matches, PREG_OFFSET_CAPTURE);
 
             foreach ($matches[1] as [$props, $offset]) {
                 $line = substr_count(substr($source, 0, $offset), "\n") + 1;
                 $short = str_replace(base_path().'/', '', $file);
 
-                if (! preg_match('/\bseverity\s*=\s*(?:"([^"]+)"|\{)/', $props, $m)) {
-                    $bad[] = "{$short}:{$line} — no severity";
+                if ($isMes && preg_match('/\bseverity\s*=/', $props)) {
+                    $bad[] = "{$short}:{$line} — MES alerts use tone";
+                }
+
+                if (! preg_match('/\b'.$property.'\s*=\s*(?:([\x27"])(.*?)\1|\{)/s', $props, $m)) {
+                    if ($isLegacy) {
+                        $bad[] = "{$short}:{$line} — no severity";
+                    }
 
                     continue;
                 }
 
-                // A computed severity ({expr}) cannot be checked here; only
-                // literals are.
-                if (isset($m[1]) && $m[1] !== '' && ! in_array($m[1], self::SEVERITIES, true)) {
-                    $bad[] = "{$short}:{$line} — unknown severity \"{$m[1]}\"";
+                if (isset($m[2]) && ! in_array($m[2], $values, true)) {
+                    $bad[] = "{$short}:{$line} — unknown {$property} \"{$m[2]}\"";
                 }
             }
         }
 
-        $this->assertSame([], $bad, "InlineAlert throws without a valid severity:\n".implode("\n", $bad));
+        $this->assertSame([], $bad, "Invalid InlineAlert props:\n".implode("\n", $bad));
     }
 
     /** @return array<int, string> */

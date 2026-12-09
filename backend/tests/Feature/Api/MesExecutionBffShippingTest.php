@@ -13,6 +13,7 @@ use App\Models\ShipmentItem;
 use App\Models\Tenant;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -85,6 +86,24 @@ class MesExecutionBffShippingTest extends TestCase
         $result = $this->postJson($url, $payload, $key)->assertOk()->json();
         $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($result);
         $this->assertNull($item->fresh()->loaded_at);
+    }
+
+    public function test_shipment_replay_revalidates_the_session_station_fallback(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $shipper = User::factory()->create()->assignRole('Operator')->givePermissionTo(Execution::SHIP);
+        $station = Workstation::factory()->for(Line::factory())->create(['is_active' => true]);
+        [$url, $payload] = $this->shipmentCommand('scan', null);
+
+        $this->actingAs($shipper)->withSession(['selected_workstation_id' => $station->id]);
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+        $result = $this->postJson($url, $payload, $key)->assertOk()->json();
+        $this->postJson($url, $payload, $key)->assertOk()->assertExactJson($result);
+
+        $station->update(['is_active' => false]);
+        $this->postJson($url, $payload, $key)->assertNotFound();
+        $this->postJson($url, $payload)->assertNotFound();
+        $this->assertDatabaseCount('shipment_scans', 1);
     }
 
     #[DataProvider('writes')]

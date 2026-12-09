@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\CalendarDate;
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
 use Illuminate\Database\Eloquent\Model;
@@ -31,7 +32,7 @@ class ExecutionShiftStaffing extends Model
     protected function casts(): array
     {
         return [
-            'business_date' => 'date:Y-m-d',
+            'business_date' => CalendarDate::class,
             'crew_multiplier' => 'decimal:3',
             'planned_headcount' => 'integer',
             'actual_headcount' => 'integer',

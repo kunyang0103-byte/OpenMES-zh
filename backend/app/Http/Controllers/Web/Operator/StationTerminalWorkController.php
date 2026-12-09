@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Web\Operator;
 
+use App\Http\Requests\Api\Mes\Execution\ExecutionReplayAuthorization;
 use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\LabelTemplate;
@@ -10,6 +11,7 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ShiftSupport;
+use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
@@ -123,21 +125,56 @@ class StationTerminalWorkController
         $digest = hash_hmac('sha256', Execution::json([
             'path' => $request->path(), 'body' => $data,
         ]), (string) config('app.key'));
-        [$result, $replayed] = DB::transaction(function () use ($identity, $digest, $perform) {
+        [$result, $replayed] = DB::transaction(function () use ($request, $data, $identity, $digest, $perform) {
             $receipt = DB::table('station_terminal_work_receipts')->where($identity)->first();
             if ($receipt) {
                 abort_unless(hash_equals($receipt->digest, $digest), 409, '此请求编号已用于其他扫码或作业。');
+                $result = json_decode($receipt->result, true, 512, JSON_THROW_ON_ERROR);
+                $this->authorizeReplay($request, $data, $result);
+                unset($result['access']);
 
-                return [json_decode($receipt->result, true, 512, JSON_THROW_ON_ERROR), true];
+                return [$result, true];
             }
+            $access = app(ExecutionReplayAuthorization::class)->accessStamp($request->user());
             $result = $perform();
             DB::table('station_terminal_work_receipts')->insert([...$identity, 'digest' => $digest,
-                'result' => Execution::json($result), 'created_at' => now()]);
+                'result' => Execution::json($result + ['access' => $access]), 'created_at' => now()]);
 
             return [$result, false];
         });
 
         return $this->deskResult($request, $result + ['replayed' => $replayed]);
+    }
+
+    private function authorizeReplay(Request $request, array $data, array $result): void
+    {
+        $station = $this->station($request);
+        $actor = $request->user();
+        $orders = $this->work->orders($station, $actor);
+        $unit = null;
+        if ($unitId = $result['unit'] ?? $data['unit'] ?? null) {
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
+                ->whereIn('work_order_id', (clone $orders)->select('id'))->findOrFail($unitId);
+        }
+        if (isset($data['order_id'])) {
+            $orders->findOrFail($data['order_id']);
+        }
+        if (isset($result['access'])) {
+            abort_unless(hash_equals($result['access'], app(ExecutionReplayAuthorization::class)->accessStamp($actor)), 403);
+        } else {
+            // Old receipts predate the access stamp. Recheck the current
+            // permit and any operation focus recorded with the response.
+            Execution::qualify($actor, $station->id, critical: false);
+            if ($unit && ($number = $result['focus']['step'] ?? $data['step'] ?? null)) {
+                $card = Execution::card($unit);
+                $step = Execution::unitStep(Execution::plan($card->release_id), (int) $number);
+                app(StationAssignments::class)->qualify($unit->workOrder, $step, $station->id, $actor, shiftSupport: true);
+            }
+        }
+        if ($unit && ($data['kind'] ?? null) === 'inspection_sign' && ($data['role'] ?? null) === 'mutual') {
+            app(ProcessInspectionService::class)->authorizeTerminalMutualReplay($unit, $data['step'], $data['action_id'],
+                $request->attributes->get('stationTerminal'), $actor, $data);
+        }
     }
 
     private function deskResult(Request $request, array $result): JsonResponse

@@ -144,11 +144,11 @@ class MesEngineeringBffTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('request_id');
         $this->getJson($route.'/draft/receipts/not%20safe')->assertNotFound();
         $this->post($route.'/publish', ['token' => $token])->assertUnprocessable()
-            ->assertJsonPath('code', 'VALIDATION_FAILED')->assertJsonValidationErrors('execution');
+            ->assertJsonPath('code', 'SIGN_OFF_REQUIRED')->assertJsonValidationErrors('execution');
         $approval = ['token' => $token, 'fingerprint' => $save['inspection']['fingerprint']];
         $this->postJson($route.'/approve', $approval)->assertForbidden();
         $engineer->givePermissionTo(Execution::QUALITY);
-        $this->postJson($route.'/approve', $approval)->assertForbidden();
+        $this->postJson($route.'/approve', $approval)->assertForbidden()->assertJsonPath('code', 'INDEPENDENT_REVIEW_REQUIRED');
 
         $cosmetic = [...$design, 'title' => 'Refill production route (display title)', 'notes' => 'Display notes'];
         $this->actingAs($this->actor(Execution::ENGINEER));

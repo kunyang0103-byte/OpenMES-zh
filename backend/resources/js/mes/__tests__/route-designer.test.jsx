@@ -15,6 +15,7 @@ const olderToken = '01JZ0000000000000000000003';
 const design = { title: '首版工艺路线', source: 'trial', steps: [{ id: 'step_a', name: '安装', number: 1 }], bom: [], fqc: [] };
 let container;
 let root;
+let restoreDialog;
 
 const ok = (data) => Response.json({ ok: true, data });
 const session = { user: { id: 2 }, permissions: ['execution.engineer'], tenant_id: 12 };
@@ -31,6 +32,15 @@ beforeEach(() => {
         unobserve() {}
         disconnect() {}
     });
+    const prototype = HTMLDialogElement.prototype;
+    const open = prototype.showModal;
+    const close = prototype.close;
+    prototype.showModal = function () { this.setAttribute('open', ''); };
+    prototype.close = function () { this.removeAttribute('open'); };
+    restoreDialog = () => {
+        prototype.showModal = open;
+        prototype.close = close;
+    };
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -39,15 +49,17 @@ beforeEach(() => {
 afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    restoreDialog();
     vi.unstubAllGlobals();
 });
 
-async function mountEditor(fetchDraft, readDraft = () => draftView, readPreset) {
+async function mountEditor(fetchDraft, readDraft = () => draftView, readPreset, mutate, permissions = session.permissions) {
     const fetcher = vi.fn(async (path, options) => {
-        if (path === '/api/mes/v1/me') return ok(session);
+        if (path === '/api/mes/v1/me') return ok({ ...session, permissions });
         if (path === url && !options.method) return ok(await readDraft());
         if (path === '/api/mes/v1/engineering/inspection-presets') return ok(await readPreset());
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
+        if ([url + '/publish', url + '/approve'].includes(path) && options.method === 'POST') return mutate(path);
         throw new Error('Unexpected request ' + path);
     });
     vi.stubGlobal('fetch', fetcher);
@@ -85,6 +97,21 @@ function receipt(body, token) {
         inspection: { valid: true, requires_quality: false, may_publish: true },
     });
 }
+
+it.each([
+    ['publish', '发布新版本', '确认发布', 'SIGN_OFF_REQUIRED', 422, '此版本须由独立质量人员确认后，再由工艺人员发布。'],
+    ['approve', '质量签核', '确认签核', 'INDEPENDENT_REVIEW_REQUIRED', 403, '需要独立质量人员签核。草稿的最后编辑人无法给自己的修改签核。'],
+])('shows a Chinese error for the structured %s error code', async (command, action, confirm, code, status, message) => {
+    await mountEditor(undefined, () => ({ ...draftView, inspection: { valid: true, may_publish: true, may_approve: true } }), undefined,
+        (path) => {
+            expect(path).toBe(url + '/' + command);
+            return Response.json({ ok: false, code, message: 'A different server message.' }, { status });
+        }, ['execution.engineer', 'execution.quality']);
+    await act(async () => button(action).click());
+    await act(async () => button(confirm).click());
+    expect(container.querySelector('[role="alert"]').textContent).toContain(message);
+    expect(container.textContent).not.toContain('A different server message.');
+});
 
 it('refreshes quality approval on focus or by button while the draft is clean', async () => {
     let reviewed = false;

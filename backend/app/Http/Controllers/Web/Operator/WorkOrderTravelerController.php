@@ -24,6 +24,7 @@ use App\Services\Execution\StationCrafts;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitWorklist;
@@ -237,7 +238,7 @@ class WorkOrderTravelerController extends Controller
                 'rehearsal' => (bool) ($order->extra_data['rehearsal'] ?? false), 'title' => $plan['route_title'] ?? ($order->process_snapshot['template_name'] ?? '工艺流转卡'),
                 'released_by' => $release->released_by ? User::whereKey($release->released_by)->value('name') : null,
                 'released_at' => Carbon::parse($release->created_at)->toIso8601String(),
-                'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists($this->referencePath($order))],
+                'drawings' => $order->frozenEngineeringDocuments(), 'reference_available' => Storage::disk('local')->exists(TravelerDownloads::referencePath($order->id))],
             'plan' => $plan, 'units' => $cards->map(fn ($c) => ['id' => $c->serial_unit_id, 'label' => $c->serial_no ?? $c->psn, 'psn' => $c->psn]),
             'unit' => $card, 'unitLabel' => $unitLabel, 'current' => $current, 'progress' => $progress, 'package' => $package,
             'readyOperations' => array_column($readySteps, 'number'),
@@ -281,17 +282,7 @@ class WorkOrderTravelerController extends Controller
 
     public function reference(Request $request, WorkOrder $workOrder)
     {
-        $order = app(OperatorHandoff::class)->order($request->user(), $workOrder->id);
-        abort_unless($order, 404);
-        $disk = Storage::disk('local');
-        abort_unless($disk->exists($this->referencePath($order)), 404);
-
-        return $disk->response($this->referencePath($order), 'process-chart.png', ['Content-Type' => 'image/png', 'Cache-Control' => 'private, no-store'], 'inline');
-    }
-
-    private function referencePath(WorkOrder $order): string
-    {
-        return 'work-order-travelers/'.$order->id.'/reference.png';
+        return app(TravelerDownloads::class)->reference($request->user(), $workOrder->id);
     }
 
     private function dates(object $row, array $keys): object

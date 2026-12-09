@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Lock, ScanLine } from 'lucide-react';
 import { motion } from 'motion/react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
@@ -99,19 +99,31 @@ function PurchaseIntake({ onIntake }) {
     const [undo, setUndo] = useState(null);
     const [candidates, setCandidates] = useState(null);
     const [busy, setBusy] = useState(false);
+    const [lookingUp, setLookingUp] = useState(false);
+    const pendingLookup = useRef(null);
     const [feedback, setFeedback] = useState(null);
     const locked = Boolean(draft || rows.length);
     const hasHeader = Boolean(header.supplier_code.trim() && header.delivery_no.trim());
+    const stagingBusy = busy || lookingUp;
+
+    useEffect(() => () => pendingLookup.current?.abort(), []);
 
     function notify(status, message, errors = {}) {
         setFeedback({ status, message, errors, feedbackId: newOperationId() });
     }
 
-    function setHeaderField(field, value) {
-        setHeader({ ...header, [field]: value });
+    function changeLookupInput(update) {
+        pendingLookup.current?.abort();
+        pendingLookup.current = null;
+        setLookingUp(false);
+        update();
         setCandidates(null);
-        setUndo(null);
         setFeedback(null);
+    }
+
+    function setHeaderField(field, value) {
+        changeLookupInput(() => setHeader({ ...header, [field]: value }));
+        setUndo(null);
     }
 
     function adoptHeader(incoming) {
@@ -147,26 +159,42 @@ function PurchaseIntake({ onIntake }) {
         setFeedback(null);
     }
 
-    async function findDelivery(barcode = '') {
-        setCandidates(null);
+    async function findDelivery(signal, barcode = '') {
         const params = new URLSearchParams();
         if (barcode) params.set('barcode', barcode);
         if (header.supplier_code.trim()) params.set('supplier_code', header.supplier_code.trim());
         if ((!barcode || locked) && header.delivery_no.trim()) params.set('delivery_no', header.delivery_no.trim());
-        const { data } = await api(`${receiving}/delivery?${params}`);
+        const { data } = await api(`${receiving}/delivery?${params}`, { signal });
+        if (signal.aborted) return;
         const available = (data.rows ?? []).filter((row) => !(data.recorded ?? []).map(String).includes(String(row.delivery_line_no)));
         if (available.length) adoptHeader(data.header);
         setCandidates({ kind: 'delivery', rows: available });
     }
 
-    async function scanDelivery(event) {
-        event.preventDefault();
-        const code = scan.trim();
-        if (!code || busy) return;
-        setBusy(true);
+    async function runLookup(load) {
+        pendingLookup.current?.abort();
+        const controller = new AbortController();
+        pendingLookup.current = controller;
+        setLookingUp(true);
         setFeedback(null);
         setCandidates(null);
         try {
+            await load(controller.signal);
+        } catch (failure) {
+            if (!controller.signal.aborted) notify('error', errorText(failure));
+        } finally {
+            if (pendingLookup.current === controller) {
+                pendingLookup.current = null;
+                setLookingUp(false);
+            }
+        }
+    }
+
+    function scanDelivery(event) {
+        event.preventDefault();
+        const code = scan.trim();
+        if (!code || busy || draft) return;
+        return runLookup(async (signal) => {
             if (code.startsWith('{') || code.startsWith('[')) {
                 let data;
                 try { data = JSON.parse(code); } catch { throw new Error('扫码内容不是有效的送货 JSON。'); }
@@ -184,35 +212,25 @@ function PurchaseIntake({ onIntake }) {
                 if (scannedRows.length === 1) chooseCandidate({ ...scannedRows[0], delivery_line_no: scannedRows[0].delivery_line_no ?? nextLineNumber() }, 'delivery');
                 else setCandidates({ kind: 'delivery', rows: scannedRows });
             } else {
-                await findDelivery(code);
+                await findDelivery(signal, code);
             }
-            setScan('');
-        } catch (failure) {
-            notify('error', errorText(failure));
-        } finally {
-            setBusy(false);
-        }
+            if (!signal.aborted) setScan('');
+        });
     }
 
-    async function lookup(kind) {
-        setBusy(true);
-        setFeedback(null);
-        setCandidates(null);
-        try {
+    function lookup(kind) {
+        return runLookup(async (signal) => {
             if (kind === 'delivery') {
-                await findDelivery();
+                await findDelivery(signal);
             } else {
                 const params = new URLSearchParams({ supplier_code: header.supplier_code.trim(), order_no: po.trim(), per_page: 100 });
-                const { data, meta } = await api(`${receiving}/purchase-lines?${params}`);
+                const { data, meta } = await api(`${receiving}/purchase-lines?${params}`, { signal });
+                if (signal.aborted) return;
                 const matches = data.filter((item) => item.receivable);
                 if (matches.length === 1 && !(meta?.last_page > 1)) chooseCandidate(matches[0], 'po');
                 else setCandidates({ kind, rows: matches, truncated: meta?.last_page > 1 });
             }
-        } catch (failure) {
-            notify('error', errorText(failure));
-        } finally {
-            setBusy(false);
-        }
+        });
     }
 
     function saveDraft(event) {
@@ -248,7 +266,7 @@ function PurchaseIntake({ onIntake }) {
     }
 
     async function submit() {
-        if (!rows.length || draft || busy) return;
+        if (!rows.length || draft || stagingBusy) return;
         setBusy(true);
         setFeedback(null);
         try {
@@ -283,16 +301,18 @@ function PurchaseIntake({ onIntake }) {
                     <Input label="送货日期" type="date" value={header.delivery_date} disabled={locked || busy}
                         onChange={(event) => setHeaderField('delivery_date', event.target.value)} />
                 </div>
-                {locked && <div><Button variant="secondary" disabled={busy} onClick={clear}>清空暂存换单</Button></div>}
+                {locked && <div><Button variant="secondary" disabled={stagingBusy} onClick={clear}>清空暂存换单</Button></div>}
                 <form className="mes-button-row" style={formStrip} onSubmit={scanDelivery}>
-                    <Input label="扫描条码或送货 JSON" scanner value={scan} disabled={busy || Boolean(draft)} onChange={(event) => setScan(event.target.value)} />
+                    <Input label="扫描条码或送货 JSON" scanner value={scan} disabled={busy || Boolean(draft)}
+                        onChange={(event) => changeLookupInput(() => setScan(event.target.value))} />
                     <Button type="submit" disabled={busy || Boolean(draft) || !scan.trim()}><ScanLine size={18} aria-hidden="true" />读取扫码</Button>
                     <Button variant="secondary" disabled={!hasHeader || busy || Boolean(draft)} onClick={() => lookup('delivery')}>查电子送货行</Button>
                 </form>
                 <form className="mes-button-row" style={formStrip} onSubmit={(event) => { event.preventDefault(); if (hasHeader && po.trim() && !busy && !draft) lookup('po'); }}>
-                    <Input label="采购单号查询" maxLength={80} value={po} disabled={busy || Boolean(draft)} onChange={(event) => setPo(event.target.value)} />
+                    <Input label="采购单号查询" maxLength={80} value={po} disabled={busy || Boolean(draft)}
+                        onChange={(event) => changeLookupInput(() => setPo(event.target.value))} />
                     <Button type="submit" variant="secondary" disabled={!hasHeader || !po.trim() || busy || Boolean(draft)}>查采购行</Button>
-                    <Button variant="secondary" disabled={!hasHeader || busy || Boolean(draft) || rows.length >= 100}
+                    <Button variant="secondary" disabled={!hasHeader || stagingBusy || Boolean(draft) || rows.length >= 100}
                         onClick={() => chooseCandidate({ ...emptyRow, delivery_line_no: nextLineNumber(), order_no: po.trim() }, 'delivery')}>手工录入一行</Button>
                 </form>
             </div>
@@ -331,13 +351,13 @@ function PurchaseIntake({ onIntake }) {
                                     <td>{row.material_code} / {row.material_revision || '—'}{errors && <div className="mes-field__error">{errors.join('；')}</div>}</td>
                                     <td className="mes-table__number">{qty(row.expected_qty)}</td>
                                     <td><Input aria-label={`第 ${index + 1} 行实收数量`} className="mes-numeric" type="number" min="0" step=".001"
-                                        disabled={busy || Boolean(draft)} value={row.received_qty} style={{ minWidth: '6rem' }} onChange={(event) => {
+                                        disabled={stagingBusy || Boolean(draft)} value={row.received_qty} style={{ minWidth: '6rem' }} onChange={(event) => {
                                             setRows(rows.map((item) => item.id === row.id ? { ...item, received_qty: event.target.value } : item));
                                             setFeedback(null);
                                         }} /></td>
                                     <td><div className="mes-button-row">
-                                        <Button variant="ghost" disabled={busy || Boolean(draft)} onClick={() => { setDraft(stageData(row)); setEditing(row.id); }}>编辑</Button>
-                                        <Button variant="ghost" disabled={busy || Boolean(draft)} onClick={() => remove(row, index)}>移除</Button>
+                                        <Button variant="ghost" disabled={stagingBusy || Boolean(draft)} onClick={() => { setDraft(stageData(row)); setEditing(row.id); }}>编辑</Button>
+                                        <Button variant="ghost" disabled={stagingBusy || Boolean(draft)} onClick={() => remove(row, index)}>移除</Button>
                                     </div></td>
                                 </motion.tr>;
                             })}
@@ -346,10 +366,10 @@ function PurchaseIntake({ onIntake }) {
                     </table>
                 </div></div>
                 {undo && <div className="mes-button-row"><span>已移除送货行 {undo.row.delivery_line_no}</span>
-                    <Button variant="secondary" disabled={busy || Boolean(draft) || rows.some((row) => row.delivery_line_no === undo.row.delivery_line_no)}
+                    <Button variant="secondary" disabled={stagingBusy || Boolean(draft) || rows.some((row) => row.delivery_line_no === undo.row.delivery_line_no)}
                         onClick={() => { setRows([...rows.slice(0, undo.index), undo.row, ...rows.slice(undo.index)]); setUndo(null); }}>撤销移除</Button>
                 </div>}
-                <div><Button disabled={!rows.length || busy || Boolean(draft) || rows.some((row) => row.received_qty === '')}
+                <div><Button disabled={!rows.length || stagingBusy || Boolean(draft) || rows.some((row) => row.received_qty === '')}
                     onClick={submit}>{busy ? '处理中…' : '整单原子提交'}</Button></div>
             </div>
         </Card>

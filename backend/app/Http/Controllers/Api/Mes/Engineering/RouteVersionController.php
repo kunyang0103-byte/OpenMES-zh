@@ -207,7 +207,9 @@ class RouteVersionController extends Controller
     public function approve(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
         return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor) use ($request) {
-            abort_if((int) $draft->edited_by === $actor->id, 403, 'An independent quality reviewer must approve the route.');
+            if ((int) $draft->edited_by === $actor->id) {
+                return Api::error(403, 'INDEPENDENT_REVIEW_REQUIRED', 'An independent quality reviewer must approve the route.');
+            }
             $this->requireActiveSetup($revision, $actor);
             $fingerprint = $request->validated('fingerprint');
             $inspection = $this->inspect($revision, $draft, $actor);

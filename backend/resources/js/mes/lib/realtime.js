@@ -11,18 +11,21 @@ async function listenForUpdates({ channel, event, echo }, refresh) {
 
 /**
  * @param {(options: {signal: AbortSignal}) => Promise<unknown>} fetcher
- * @param {{intervalMs?: number, enabled?: boolean, deps?: unknown[],
+ * @param {{intervalMs?: number, enabled?: boolean, refreshOnVisible?: boolean, deps?: unknown[],
  *   realtime?: {channel: string, event: string, echo?: object}}} options
  * Use deps to identify the resource, for example [orderId]. Reverb updates
  * trigger a fetch while polling remains active as a fallback.
  */
 export function usePolledResource(fetcher, {
-    intervalMs = 15_000, enabled = true, deps = [], realtime,
+    intervalMs = 15_000, enabled = true, refreshOnVisible = true, deps = [], realtime,
 } = {}) {
     const fetchResource = useEffectEvent(fetcher);
+    const pollingInterval = useEffectEvent(() => intervalMs);
+    const shouldRefreshOnVisible = useEffectEvent(() => refreshOnVisible);
     const resource = useMemo(() => ({}), deps);
     const [state, setState] = useState(null);
     const refreshRef = useRef(null);
+    const scheduleRef = useRef(null);
     const refresh = useCallback(() => refreshRef.current?.(), []);
     const { channel, event, echo } = realtime ?? {};
 
@@ -59,17 +62,24 @@ export function usePolledResource(fetcher, {
             } finally {
                 if (pending === controller) {
                     pending = null;
-                    if (intervalMs > 0) pollingTimer = setTimeout(load, intervalMs);
+                    schedule();
                 }
             }
         };
 
+        const schedule = () => {
+            clearTimeout(pollingTimer);
+            const delay = pollingInterval();
+            if (delay > 0 && !pending && !document.hidden) pollingTimer = setTimeout(load, delay);
+        };
+
         const onVisibilityChange = () => {
             if (document.hidden) pause();
-            else load();
+            else if (shouldRefreshOnVisible()) load();
         };
 
         refreshRef.current = load;
+        scheduleRef.current = schedule;
         document.addEventListener('visibilitychange', onVisibilityChange);
         load();
         if (channel && event) {
@@ -84,11 +94,16 @@ export function usePolledResource(fetcher, {
         return () => {
             active = false;
             refreshRef.current = null;
+            scheduleRef.current = null;
             pause();
             release?.();
             document.removeEventListener('visibilitychange', onVisibilityChange);
         };
-    }, [resource, enabled, intervalMs, channel, event, echo]);
+    }, [resource, enabled, channel, event, echo]);
+
+    useEffect(() => {
+        scheduleRef.current?.();
+    }, [intervalMs]);
 
     return {
         ...(enabled && state?.resource === resource ? state : { data: undefined, error: null, loading: enabled }),

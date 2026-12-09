@@ -10,6 +10,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -72,9 +73,7 @@ class TelemetryOfflineTest extends TestCase
         ];
     }
 
-    /**
-     * @dataProvider unreachableNetworks
-     */
+    #[DataProvider('unreachableNetworks')]
     public function test_an_unreachable_network_costs_the_installation_nothing(\Closure $arrange): void
     {
         $arrange();

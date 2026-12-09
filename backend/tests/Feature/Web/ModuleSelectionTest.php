@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Support\ModuleRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -94,9 +95,8 @@ class ModuleSelectionTest extends TestCase
 
     /**
      * @param  array<int, string>  $gated
-     *
-     * @dataProvider granularModuleProvider
      */
+    #[DataProvider('granularModuleProvider')]
     public function test_granular_module_gates_only_its_own_pages(string $module, array $gated): void
     {
         foreach ($gated as $path) {

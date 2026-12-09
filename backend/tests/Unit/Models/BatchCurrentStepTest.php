@@ -6,6 +6,7 @@ use App\Models\Batch;
 use App\Models\BatchStep;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -48,10 +49,9 @@ class BatchCurrentStepTest extends TestCase
     }
 
     /**
-     * @dataProvider cases
-     *
      * @param  array<int, string>  $statuses
      */
+    #[DataProvider('cases')]
     public function test_loaded_relation_matches_the_query(array $statuses, ?int $expectedStep): void
     {
         $fromQuery = $this->batchWith($statuses)->currentStep();

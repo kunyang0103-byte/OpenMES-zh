@@ -31,15 +31,42 @@ class StationBadgeAccess
 
     public const CODE_RULES = ['string', 'min:1', 'max:128', 'regex:/\A[^\p{C}]+\z/u'];
 
+    public const CHECKER_GRANTS = [Execution::QUALITY, Execution::FINAL];
+
     public function __construct(private ShiftSupport $support, private ProductionTimeService $time) {}
 
     public function eligible(User $user): bool
     {
-        return ! $user->isWorkstationAccount()
-            && $user->hasRole('Operator')
+        return $this->operatorAccount($user) && $this->hasActiveWorker($user);
+    }
+
+    public function canCountersign(User $user): bool
+    {
+        return ($this->operatorAccount($user) || ($user->isUserAccount()
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
-            && Execution::can($user, Execution::OPERATE)
-            && $user->worker()->where('is_active', true)->where('tenant_id', $user->tenant_id)->exists();
+            && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL))))
+            && $this->hasActiveWorker($user);
+    }
+
+    public function rosterCandidates(Builder $users): Builder
+    {
+        $grants = fn (Builder $permissions) => $permissions->whereIn('name', self::CHECKER_GRANTS);
+
+        return $users->whereNotNull('worker_id')->where(fn (Builder $people) => $people
+            ->whereHas('roles', fn (Builder $roles) => $roles->where('name', 'Operator'))
+            ->orWhereHas('permissions', $grants)->orWhereHas('roles.permissions', $grants));
+    }
+
+    private function operatorAccount(User $user): bool
+    {
+        return ! $user->isWorkstationAccount() && $user->hasRole('Operator')
+            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
+            && Execution::can($user, Execution::OPERATE);
+    }
+
+    private function hasActiveWorker(User $user): bool
+    {
+        return $user->worker()->where('is_active', true)->where('tenant_id', $user->tenant_id)->exists();
     }
 
     public function stations(?int $tenantId): Builder
@@ -113,7 +140,7 @@ class StationBadgeAccess
         try {
             DB::transaction(function () use ($admin, $userId, $code) {
                 $user = User::where('tenant_id', $admin->tenant_id)->findOrFail($userId);
-                Execution::require($this->eligible($user), '此人员没有可用于工位刷卡的操作员账号。');
+                Execution::require($this->canCountersign($user), '此人员没有可用于工位作业或互检签核的账号。');
                 $badge = StationBadge::firstOrCreate(['user_id' => $userId], [
                     'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id,
                 ]);
@@ -341,14 +368,15 @@ class StationBadgeAccess
     public function signingUser(?int $tenantId, string $code): ?User
     {
         $badge = StationBadge::where('tenant_id', $tenantId)->where('fingerprint', $this->fingerprint($tenantId, $code))->first();
-        return $badge ? $this->badgeUser($badge, $tenantId) : null;
+
+        return $badge ? $this->badgeUser($badge, $tenantId, forSigning: true) : null;
     }
 
-    private function badgeUser(StationBadge $badge, ?int $tenantId): ?User
+    private function badgeUser(StationBadge $badge, ?int $tenantId, bool $forSigning = false): ?User
     {
         $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
-        return $actor && $this->eligible($actor) ? $actor : null;
+        return $actor && ($forSigning ? $this->canCountersign($actor) : $this->eligible($actor)) ? $actor : null;
     }
 
     private function deadline(User $actor, StationTerminal $terminal, int $accessEnd): int
@@ -412,7 +440,7 @@ class StationBadgeAccess
 
     private function fingerprint(?int $tenantId, string $code): string
     {
-        return hash_hmac('sha256', "station-badge|".($tenantId ?? 'unassigned')."|".$code, config('app.key'));
+        return hash_hmac('sha256', 'station-badge|'.($tenantId ?? 'unassigned').'|'.$code, config('app.key'));
     }
 
     private function authorizeAdmin(User $admin): void

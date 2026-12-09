@@ -14,9 +14,11 @@ use App\Models\SerialUnitComponent;
 use App\Models\Shipment;
 use App\Models\User;
 use App\Services\Execution\Execution;
+use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
-use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\Testing\TestReportService;
@@ -56,7 +58,7 @@ class ExecutionReplayAuthorization
             app(TerminalInlineController::class)->authorizeReplay($request, $saved['body']['data'] ?? []);
         }
         $station = $data['station_id'] ?? $data['station'] ?? $data['workstation_id'] ?? null;
-        if ($station !== null) {
+        if ($station !== null && ! in_array($command, ['shipment-scan', 'shipment-unload'], true)) {
             OrderTravelerController::workstation($actor, (int) $station);
         }
 
@@ -86,6 +88,14 @@ class ExecutionReplayAuthorization
             $row = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($unit);
             $stationActions = $request->command() === 'station-actions';
             $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: $terminal || $stationActions);
+            if ($request->command() === 'store-product') {
+                $bin = OrderTravelerController::finishedBin($actor, $data['bin']);
+                $card = Execution::card($row);
+                $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
+                app(FinishedGoodsService::class)->authorizeStorage($row, $card, $packing, $actor, $data['station_id'] ?? null);
+                abort_unless(DB::table('execution_stock_units')->where('card_id', $card->id)
+                    ->where('location_id', $bin->id)->exists(), 404);
+            }
             if (! $terminal && isset($data['station_id'], $data['step']) && in_array($request->command(), [
                 'start', 'bind', 'remove', 'finish', 'return-station', 'bind-final-sn', 'station-actions',
                 'record', 'evidence-upload', 'evidence-delete', 'mobile-token', 'sign', 'ng-hold',
@@ -168,19 +178,19 @@ class ExecutionReplayAuthorization
     private function authorizeShipment(ExecutionRequest $request, int $id): Shipment
     {
         $actor = $request->user();
-        Execution::authorize($actor, Execution::SHIP);
-        $shipment = Shipment::where('tenant_id', $actor->tenant_id)->findOrFail($id);
         $permission = match ($request->command()) {
             'shipment-create' => 'view',
             'shipment-confirm' => 'confirm',
             'shipment-cancel' => 'cancel',
             default => 'load',
         };
-        Gate::authorize($permission, $shipment);
-        if ($item = $request->route('item')) {
-            $shipment->items()->where('tenant_id', $actor->tenant_id)->findOrFail($item);
+        $shipment = ShippingCommandAccess::shipment($actor, $id, $permission);
+        if ($permission === 'load') {
+            ShippingCommandAccess::station($actor, $request->validated('workstation_id'), $request->session()->get('selected_workstation_id'));
         }
-        app(SalesDispatchService::class)->authorizeShipmentOrders($shipment, $actor);
+        if ($item = $request->route('item')) {
+            ShippingCommandAccess::item($shipment, (int) $item);
+        }
 
         return $shipment;
     }

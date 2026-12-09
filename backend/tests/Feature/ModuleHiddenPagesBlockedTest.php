@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Support\ModuleRegistry;
 use App\Support\TabRegistry;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -38,14 +39,14 @@ class ModuleHiddenPagesBlockedTest extends TestCase
         ];
     }
 
-    /** @dataProvider pages */
+    #[DataProvider('pages')]
     public function test_the_page_belongs_to_its_modules_tab(string $url, string $tab, string $module): void
     {
         $this->assertSame($tab, TabRegistry::tabForPath($url));
         $this->assertSame($module, TabRegistry::moduleFor($tab));
     }
 
-    /** @dataProvider pages */
+    #[DataProvider('pages')]
     public function test_the_page_404s_with_its_module_off(string $url, string $tab, string $module): void
     {
         ModuleRegistry::save(array_values(array_diff(ModuleRegistry::optionalKeys(), [$module])));
@@ -53,7 +54,7 @@ class ModuleHiddenPagesBlockedTest extends TestCase
         $this->actingAs($this->admin)->get($url)->assertNotFound();
     }
 
-    /** @dataProvider pages */
+    #[DataProvider('pages')]
     public function test_the_page_opens_with_its_module_on(string $url): void
     {
         ModuleRegistry::save(ModuleRegistry::optionalKeys());

@@ -11,6 +11,7 @@ use App\Models\ProductType;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteSignOffRequired;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\TabRegistry;
 use Closure;
@@ -106,6 +107,8 @@ class EngineeringEndpoint
             return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
         } catch (TokenMismatchException) {
             return self::error(419, 'CSRF_MISMATCH', 'The session token expired. Refresh it and retry.');
+        } catch (RouteSignOffRequired $exception) {
+            return self::error(422, 'SIGN_OFF_REQUIRED', $exception->getMessage(), ['errors' => $exception->errors()]);
         } catch (ValidationException $exception) {
             return self::error(422, 'VALIDATION_FAILED', $exception->getMessage(), ['errors' => $exception->errors()]);
         } catch (ModelNotFoundException|RecordNotFoundException) {

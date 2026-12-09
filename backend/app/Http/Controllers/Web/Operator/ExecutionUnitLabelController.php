@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\SerialUnit;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Production\OperatorWorkstationSelection;
@@ -66,12 +67,8 @@ class ExecutionUnitLabelController extends Controller
             return $this->labels->authorizeReprint($unit, $station, $data['mode'], $data['scan'] ?? null, $data['reason'],
                 $data['evidence'] ?? null, $data['request_key'], $actor);
         });
-        $parameters = ['serialUnit' => $serialUnit->id, 'receipt' => $receipt];
 
-        return response()->json([
-            'pdf' => route('packaging.labels.serial-unit.pdf', $parameters),
-            'zpl' => route('packaging.labels.serial-unit.zpl', $parameters),
-        ]);
+        return response()->json(TravelerDownloads::labelLinks($serialUnit->id, $receipt));
     }
 
     private function station(Request $request, int $station): int

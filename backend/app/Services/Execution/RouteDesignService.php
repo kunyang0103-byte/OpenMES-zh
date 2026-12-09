@@ -228,8 +228,9 @@ class RouteDesignService
             $fingerprint = RouteCompiler::qualityFingerprint($frozen);
             $required = $this->requiresQuality($revision, $frozen, $previous);
             $approval = $required ? $this->approval($draft, $previous, $fingerprint) : null;
-            Execution::require($this->mayPublish($actor, $draft, $required, $approval),
-                '此版本须由独立质量人员确认后，再由工艺人员发布。');
+            if (! $this->mayPublish($actor, $draft, $required, $approval)) {
+                throw RouteSignOffRequired::withMessages(['execution' => '此版本须由独立质量人员确认后，再由工艺人员发布。']);
+            }
             $version = ($previous->version ?? 0) + 1;
             DB::table('execution_route_versions')->where('id', $draft->id)->update([
                 'version' => $version, 'frozen' => Execution::json($frozen),

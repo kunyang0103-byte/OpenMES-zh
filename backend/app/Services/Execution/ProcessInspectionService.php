@@ -340,7 +340,8 @@ class ProcessInspectionService
     private function qualifyMutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $signer, bool $shiftSupport): void
     {
         abort_unless($signer->isUserAccount() && ! $signer->force_password_change
-            && (Execution::can($signer, Execution::QUALITY) || (isset($sheet['mutual_craft']) && Execution::can($signer, Execution::OPERATE))), 403);
+            && (Execution::can($signer, Execution::QUALITY) || Execution::can($signer, Execution::FINAL)
+                || (isset($sheet['mutual_craft']) && Execution::can($signer, Execution::OPERATE))), 403);
         Execution::order($unit->work_order_id, $signer, lock: false, shiftSupport: $shiftSupport);
         $step = Execution::unitStep(Execution::plan($card->release_id), $stepNo);
         app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true, shiftSupport: $shiftSupport, requireCraft: false);

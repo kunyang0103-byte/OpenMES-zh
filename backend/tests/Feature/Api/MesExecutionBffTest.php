@@ -388,6 +388,18 @@ class MesExecutionBffTest extends TestCase
             ->assertJsonPath('data.stock_document.status', 'posted');
         $this->assertDatabaseCount('execution_stock_units', 1);
 
+        $this->useFixtureRole('operator')->withCookie(config('session.cookie'), Str::random(40));
+        $store = self::API.'/orders/execution/store-product';
+        $storeInput = ['unit_id' => $id, 'bin' => $bin->code, 'station_id' => $stations[1]->id];
+        $key = ['Idempotency-Key' => (string) Str::uuid()];
+        $result = $this->postJson($store, $storeInput, $key)->assertOk()->json();
+        $this->postJson($store, $storeInput, $key)->assertOk()->assertExactJson($result);
+        $bin->update(['is_active' => false]);
+        $this->postJson($store, $storeInput, $key)->assertNotFound();
+        $this->postJson($store, $storeInput)->assertNotFound();
+        $bin->update(['is_active' => true]);
+        $this->assertDatabaseCount('execution_stock_units', 1);
+
         DB::table('execution_sales_lines')->insert(['tenant_key' => $operator->tenant_id ?? 0, 'order_no' => 'API-SO', 'line_no' => '10',
             'customer_code' => 'API-CUSTOMER', 'product_type_id' => $order->product_type_id, 'revision' => 'A', 'quantity' => 1,
             'active' => true, 'snapshot_at' => now()]);

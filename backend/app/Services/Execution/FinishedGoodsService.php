@@ -16,11 +16,7 @@ class FinishedGoodsService
     {
         $card = Execution::card($unit);
         $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
-        if ($packing && Execution::can($actor,Execution::OPERATE)) {
-            $station = app(StationAssignments::class)->at($unit, $card, $packing, $actor, $station);
-        } else {
-            Execution::authorize($actor, InspectionPermissions::RECEIVE);
-        }
+        $station = $this->authorizeStorage($unit, $card, $packing, $actor, $station);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件须通过预装交接办理入库。');
         Execution::eligible($unit, $card);
         Execution::require($unit->serial_no && $card->fqc_at && ($packing || $card->completed_at), '请先完成逐台 FQC 签放行。');
@@ -44,6 +40,16 @@ class FinishedGoodsService
         Execution::event($unit, $actor, 'finished_stock_received', ['document' => $doc->document_no, 'location' => $location->code]);
 
         return $doc;
+    }
+
+    public function authorizeStorage(SerialUnit $unit, object $card, ?array $packing, User $actor, ?int $station): ?int
+    {
+        if ($packing && Execution::can($actor, Execution::OPERATE)) {
+            return app(StationAssignments::class)->at($unit, $card, $packing, $actor, $station);
+        }
+        Execution::authorize($actor, InspectionPermissions::RECEIVE);
+
+        return $station;
     }
 
     public function validateDocument(StockDocument $document): void
@@ -97,9 +103,10 @@ class FinishedGoodsService
         $packing = RouteRequirements::packStep($plan);
         if (! $packing) {
             $this->assertStored($unit);
+
             return null;
         }
-        Execution::eligible($unit,$card);
+        Execution::eligible($unit, $card);
         $pending = Execution::pendingSteps($card, $plan);
         $complete = $pending === [] && $card->completed_at;
         $ready = array_column($pending, 'number') === [$packing['number']] && Execution::readyStep($card, $plan, $packing['number']) !== null;
@@ -107,7 +114,8 @@ class FinishedGoodsService
         if ($ready) {
             app(StationActionSequence::class)->assertReady($unit, $card, $packing, 'pack_to_stock');
         }
-        app(UnitProductionService::class)->verifyFinalAssembly($unit,$plan);
+        app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
+
         return $packing;
     }
 
@@ -123,6 +131,7 @@ class FinishedGoodsService
             $carton?->isOpen() || $pallet?->isOpen() => 'open',
             default => 'sealed',
         };
+
         return ['state' => $state, 'pallet' => $pallet?->pallet_no, 'carton' => $carton?->carton_no,
             'pallet_id' => $pallet?->id, 'carton_id' => $carton?->id, 'carton_open' => $carton?->isOpen() ?? false];
     }
@@ -158,6 +167,6 @@ class FinishedGoodsService
         Execution::require(! \App\Models\PurchaseReceipt::where('stock_document_id', $document->id)->exists(), '采购收货上架单不能脱离原收货记录单独冲销。');
         Execution::require(! DB::table('execution_dispatch_units')->where('issue_document_id', $document->id)->exists()
             && ! DB::table('execution_transfers')->where('stock_document_id', $document->id)->exists()
-            && ! DB::table('execution_returns')->where('stock_document_id',$document->id)->exists(), '关联逐台业务的出库或退料单须从原业务办理。');
+            && ! DB::table('execution_returns')->where('stock_document_id', $document->id)->exists(), '关联逐台业务的出库或退料单须从原业务办理。');
     }
 }

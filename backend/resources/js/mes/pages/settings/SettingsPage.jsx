@@ -128,6 +128,7 @@ function TerminalSettings() {
     const workers = [
         { key: 'name', label: '人员' }, { key: 'username', label: '账号' }, { key: 'personnel_code', label: '人员编号' },
         { key: 'assigned', label: '工牌状态', render: (row) => <Badge tone={row.assigned ? 'ok' : 'neutral'}>{row.assigned ? '已发放' : '未发放'}</Badge> },
+        { key: 'can_operate_station', label: '工牌用途', render: (row) => row.can_operate_station ? '工位作业、互检签核' : row.can_countersign ? '互检签核' : '—' },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex flex-wrap gap-1">
             {row.eligible && <><Button variant="secondary" onClick={() => choose('generate', row)}>生成随机工牌码</Button>
                 <Button variant="ghost" onClick={() => choose('custom', row)}>自定义工牌</Button></>}

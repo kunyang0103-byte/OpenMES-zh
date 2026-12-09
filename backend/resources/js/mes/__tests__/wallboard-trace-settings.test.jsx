@@ -58,6 +58,7 @@ afterEach(async () => {
     container.remove();
     restoreProperties.reverse().forEach((restore) => restore());
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
 });
 
@@ -103,6 +104,37 @@ async function change(element, value) {
 }
 
 describe('生产电视大屏与出勤', () => {
+    it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
+        vi.useFakeTimers();
+        const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
+        const reads = () => requests.mock.calls.filter(([url]) => url.startsWith(`${apiRoot}/wallboard`)).length;
+        const advance = (ms) => act(() => vi.advanceTimersByTimeAsync(ms));
+        await change(field('产线'), '7');
+        const first = container.querySelector('time').dateTime;
+        expect(reads()).toBe(2);
+        await advance(14_999);
+        expect(reads()).toBe(2);
+        await advance(1);
+        expect(reads()).toBe(4);
+        expect(container.querySelector('time').dateTime).not.toBe(first);
+
+        await click('暂停轮询');
+        expect(reads()).toBe(4);
+        await advance(30_000);
+        expect(reads()).toBe(4);
+        await click('手动刷新');
+        expect(reads()).toBe(5);
+
+        await click('恢复轮询');
+        const resumedReads = reads();
+        await advance(15_000);
+        expect(reads()).toBe(resumedReads + 2);
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        await advance(30_000);
+        expect(reads()).toBe(resumedReads + 2);
+    });
+
     it('renders the dark TV KPIs and changes native fullscreen without navigating', async () => {
         let fullscreenElement = null;
         setProperty(document, 'fullscreenElement', { get: () => fullscreenElement });

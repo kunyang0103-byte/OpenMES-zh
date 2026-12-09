@@ -2,8 +2,6 @@
 
 namespace App\Http\Controllers\Api\Mes\Execution;
 
-use App\Http\Controllers\Web\Operator\TestReportController;
-use App\Http\Controllers\Web\Operator\WorkOrderTravelerController;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\BatchStep;
@@ -25,6 +23,7 @@ use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
@@ -151,7 +150,7 @@ class OrderTravelerController
             'packing' => $unit ? app(FinishedGoodsService::class)->packageStatus($unit) : null,
             'putaway' => $card ? self::putawayState($unit, $card) : null,
             'unit_label' => $unitLabel,
-            'reference_url' => Storage::disk('local')->exists('work-order-travelers/'.$workOrder.'/reference.png')
+            'reference_url' => Storage::disk('local')->exists(TravelerDownloads::referencePath($workOrder))
                 ? route('mes-execution.reference', ['workOrder' => $workOrder], false) : null,
         ]);
     }
@@ -178,7 +177,7 @@ class OrderTravelerController
     {
         $order = Execution::order($workOrder, $request->user(), lock: false);
 
-        return app(WorkOrderTravelerController::class)->reference($request, $order);
+        return app(TravelerDownloads::class)->reference($request->user(), $order->id);
     }
 
     public static function unitData(SerialUnit $unit): array
@@ -227,9 +226,9 @@ class OrderTravelerController
         return Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))->findOrFail($id);
     }
 
-    public static function finishedBin(User $actor, string $code): void
+    public static function finishedBin(User $actor, string $code): ReceivingLocation
     {
-        ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $code)->where('is_active', true)
+        return ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $code)->where('is_active', true)
             ->where('is_quarantine', false)
             ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true)->forProducts())
             ->firstOrFail(['id']);
@@ -278,10 +277,8 @@ class OrderTravelerController
 
             $receipt = $this->labels->authorizeReprint($unit, $station, $data['mode'], $data['scan'] ?? null,
                 $data['reason'], $data['evidence'] ?? null, $data['request_key'], $actor);
-            $parameters = ['serialUnit' => $unit->id, 'receipt' => $receipt, 'station_id' => $station];
 
-            return ExecutionJson::success(['receipt_id' => $receipt, 'pdf' => route('packaging.labels.serial-unit.pdf', $parameters, false),
-                'zpl' => route('packaging.labels.serial-unit.zpl', $parameters, false)]);
+            return ExecutionJson::success(['receipt_id' => $receipt, ...TravelerDownloads::labelLinks($unit->id, $receipt, $station, absolute: false)]);
         });
     }
 
@@ -565,6 +562,6 @@ class OrderTravelerController
 
     public function original(Request $request, int $report)
     {
-        return app(TestReportController::class)->original($request, $report);
+        return app(TravelerDownloads::class)->original($request->user(), $report);
     }
 }

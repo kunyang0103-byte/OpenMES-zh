@@ -95,6 +95,61 @@ async function change(label, value, scope = container) {
 }
 
 describe('生产计划与仓库', () => {
+    it('discards a slow delivery response when a newer purchase filter is submitted', async () => {
+        let finishDelivery;
+        let deliverySignal;
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/delivery')) {
+                deliverySignal = options.signal;
+                return new Promise((resolve) => { finishDelivery = resolve; });
+            }
+            if (url.pathname.endsWith('/purchase-lines')) {
+                return json([{ receivable: true, order_no: 'PO-NEW', line_no: '10', material: { code: 'NEW' }, remaining_qty: 1 }]);
+            }
+        });
+
+        await change('供应商编码', 'SUP');
+        await change('送货单号', 'DN-NEW');
+        await change('扫描条码或送货 JSON', 'DN-OLD');
+        await click('读取扫码');
+        await change('采购单号查询', 'PO-NEW');
+        await click('查采购行');
+        expect(deliverySignal.aborted).toBe(true);
+        await act(async () => finishDelivery(json({
+            header: { supplier_code: 'SUP', delivery_no: 'DN-OLD' },
+            rows: [{ delivery_line_no: '20', order_no: 'PO-OLD' }],
+        })));
+
+        expect(field('送货单号').value).toBe('DN-NEW');
+        expect(field('扫描条码或送货 JSON').value).toBe('DN-OLD');
+        expect(field('采购单号').value).toBe('PO-NEW');
+        expect(container.textContent).not.toContain('PO-OLD');
+    });
+
+    it('discards a slow purchase-line response when the purchase filter is edited', async () => {
+        let finishLookup;
+        let signal;
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/purchase-lines')) {
+                signal = options.signal;
+                return new Promise((resolve) => { finishLookup = resolve; });
+            }
+        });
+
+        await change('供应商编码', 'SUP');
+        await change('送货单号', 'DN');
+        await change('采购单号查询', 'PO-OLD');
+        await click('查采购行');
+        await change('采购单号查询', 'PO-NEW');
+        await act(async () => finishLookup(json([
+            { receivable: true, order_no: 'PO-OLD', line_no: '10', material: { code: 'OLD' }, remaining_qty: 1 },
+        ])));
+
+        expect(signal.aborted).toBe(true);
+        expect(field('采购单号查询').value).toBe('PO-NEW');
+        expect(container.textContent).not.toContain('核对待暂存明细');
+    });
+
     it('超销售余量时仍能下达，并链接自动发料单', async () => {
         const auto = { id: 81, voucher_no: 'ISS-202612-RELEASE', status: 'requested' };
         const order = {

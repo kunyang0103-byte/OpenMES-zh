@@ -136,22 +136,14 @@ export default function WallboardPage() {
     if (shift) filters.set('shift', shift);
     if (lineId) filters.set('line_id', lineId);
     const catalog = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard${date ? `?business_date=${date}` : ''}`, { signal, cache: 'no-store' })).data,
-        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), intervalMs: 0 });
+        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused });
     const filtered = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard?${filters}`, { signal, cache: 'no-store' })).data,
-        { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), intervalMs: 0 });
+        { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused });
     const snapshot = shift || lineId ? filtered : catalog;
     const listings = catalog.data?.lines ?? [];
     const shiftNames = [...new Set(['白班', '夜班', ...listings.map((row) => row.shift?.name).filter(Boolean)])];
     const businessDate = date || snapshot.data?.business_date || catalog.data?.business_date || '';
     const lineOptions = listings.map(({ line, shift: lineShift }) => ({ ...line, shift: lineShift }));
-
-    const { refresh, loading, data, error } = snapshot;
-    useEffect(() => {
-        if (paused || loading || (!data && !error)) return;
-        // Keep the interval independent of the loaded snapshot so pausing preserves it.
-        const timer = setInterval(refresh, 15000);
-        return () => clearInterval(timer);
-    }, [paused, loading, data, error, refresh]);
 
     useEffect(() => {
         const sync = () => setFullscreen(document.fullscreenElement === document.documentElement);

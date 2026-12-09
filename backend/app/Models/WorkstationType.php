@@ -35,9 +35,9 @@ class WorkstationType extends Model
     protected static function booted(): void
     {
         static::addGlobalScope('available_workstation_types', function (Builder $query) {
-            $tenantId = auth()->hasUser() ? auth()->user()->tenant_id : app(TenantContext::class)->id();
-            if (auth()->hasUser() || $tenantId !== null) {
-                $query->availableTo($tenantId);
+            $tenant = app(TenantContext::class);
+            if ($tenant->isEstablished() || auth()->hasUser()) {
+                $query->availableTo($tenant->isEstablished() ? $tenant->id() : auth()->user()->tenant_id);
             }
         });
     }

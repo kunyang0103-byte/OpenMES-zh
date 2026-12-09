@@ -42,7 +42,7 @@ class MaterialTypeController extends Controller
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'code' => 'required|string|max:30|unique:material_types,code',
+            'code' => ['required', 'string', 'max:30', Rule::unique('material_types', 'code')->where('tenant_id', $request->user()->tenant_id)],
             'name' => 'required|string|max:100',
         ]);
 
@@ -67,7 +67,8 @@ class MaterialTypeController extends Controller
     public function update(Request $request, MaterialType $materialType)
     {
         $validated = $request->validate([
-            'code' => ['required', 'string', 'max:30', Rule::unique('material_types', 'code')->ignore($materialType->id)],
+            'code' => ['required', 'string', 'max:30', Rule::unique('material_types', 'code')
+                ->where('tenant_id', $materialType->tenant_id)->ignore($materialType->id)],
             'name' => 'required|string|max:100',
         ]);
 
@@ -81,7 +82,7 @@ class MaterialTypeController extends Controller
      */
     public function destroy(MaterialType $materialType)
     {
-        if ($materialType->materials()->exists()) {
+        if ($materialType->materials()->withoutGlobalScope(\App\Scopes\TenantScope::class)->exists()) {
             return redirect()->route('admin.material-types.index')
                 ->with('error', __('Cannot delete a material type assigned to materials. Reassign those materials first.'));
         }

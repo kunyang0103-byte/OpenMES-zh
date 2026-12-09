@@ -6,6 +6,7 @@ use App\Models\Material;
 use App\Models\MaterialType;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Support\TenantContext;
 use App\Support\Units\UnitNormalizer;
 use Illuminate\Support\Str;
 
@@ -250,12 +251,15 @@ class MaterialImportService
      */
     private function resolveTypeId(string $ref): int
     {
-        $byName = MaterialType::where('name', $ref)->value('id');
+        $tenant = app(TenantContext::class);
+        $tenantId = $tenant->isEstablished() ? $tenant->id() : auth()->user()?->tenant_id;
+        $types = MaterialType::where('tenant_id', $tenantId);
+        $byName = (clone $types)->where('name', $ref)->value('id');
 
         if ($byName) {
             return $byName;
         }
 
-        return MaterialType::firstOrCreate(['code' => $ref], ['name' => $ref])->id;
+        return $types->firstOrCreate(['code' => $ref, 'tenant_id' => $tenantId], ['name' => $ref])->id;
     }
 }

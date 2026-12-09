@@ -5,6 +5,7 @@ namespace Tests\Feature\Web;
 use App\Models\Issue;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -61,7 +62,7 @@ class IssueDispositionTest extends TestCase
         ];
     }
 
-    /** @dataProvider dispositionProvider */
+    #[DataProvider('dispositionProvider')]
     public function test_each_disposition_value_is_accepted(string $disposition): void
     {
         $issue = Issue::factory()->create();

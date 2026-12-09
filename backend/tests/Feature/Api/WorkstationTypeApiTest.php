@@ -8,6 +8,7 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Support\TenantContext;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Tests\TestCase;
@@ -17,8 +18,11 @@ class WorkstationTypeApiTest extends TestCase
     use RefreshDatabase;
 
     protected User $admin;
+
     protected User $operator;
+
     protected string $adminToken;
+
     protected string $operatorToken;
 
     protected function setUp(): void
@@ -33,8 +37,15 @@ class WorkstationTypeApiTest extends TestCase
         $this->operatorToken = $this->operator->createToken('test')->plainTextToken;
     }
 
-    private function authAdmin() { return $this->withHeader('Authorization', "Bearer {$this->adminToken}"); }
-    private function authOperator() { return $this->withHeader('Authorization', "Bearer {$this->operatorToken}"); }
+    private function authAdmin()
+    {
+        return $this->withHeader('Authorization', "Bearer {$this->adminToken}");
+    }
+
+    private function authOperator()
+    {
+        return $this->withHeader('Authorization', "Bearer {$this->operatorToken}");
+    }
 
     public function test_anyone_can_list(): void
     {
@@ -87,6 +98,18 @@ class WorkstationTypeApiTest extends TestCase
             'code' => 'WT-1', 'name' => 'Welding station',
         ]);
         $r->assertStatus(201)->assertJsonPath('data.code', 'WT-1');
+    }
+
+    public function test_headless_standalone_sees_shared_and_standalone_types_only(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $shared = WorkstationType::factory()->create();
+        $standalone = WorkstationType::factory()->create(['tenant_key' => 0]);
+        $named = WorkstationType::factory()->create(['tenant_key' => $tenant->id]);
+
+        $context = app(TenantContext::class);
+        $this->assertSame([$shared->id, $standalone->id], $context->within(null, fn () => WorkstationType::orderBy('id')->pluck('id')->all()));
+        $this->assertSame([$shared->id, $named->id], $context->within($tenant->id, fn () => WorkstationType::orderBy('id')->pluck('id')->all()));
     }
 
     public function test_create_requires_unique_code(): void
