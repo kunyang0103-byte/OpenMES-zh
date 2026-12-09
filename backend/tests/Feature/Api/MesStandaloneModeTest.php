@@ -30,6 +30,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Spatie\Permission\Models\Permission;
+use Symfony\Component\Process\Process;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -49,6 +50,31 @@ class MesStandaloneModeTest extends TestCase
         $this->travelTo(now()->setDate(2026, 12, 7)->setTime(10, 0));
     }
 
+    public function test_broadcasting_without_credentials_uses_the_null_driver(): void
+    {
+        $script = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->loadEnvironmentFrom('.env.broadcast-test-unused');
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            $driver = $app->make(Illuminate\Contracts\Broadcasting\Factory::class)->connection();
+            $driver->broadcast(['test'], 'test-event', []);
+            echo get_class($driver);
+            PHP;
+        $ini = php_ini_loaded_file();
+        $php = [PHP_BINARY, ...($ini ? ['-c', $ini] : []), '-r', $script];
+        foreach ([false, 'reverb', 'pusher'] as $connection) {
+            $process = new Process($php, base_path(), [
+                'BROADCAST_CONNECTION' => $connection,
+                'REVERB_APP_ID' => false, 'REVERB_APP_KEY' => false, 'REVERB_APP_SECRET' => false, 'REVERB_HOST' => false,
+                'PUSHER_APP_ID' => false, 'PUSHER_APP_KEY' => false, 'PUSHER_APP_SECRET' => false,
+            ]);
+            $process->mustRun();
+            $this->assertSame(\Illuminate\Broadcasting\Broadcasters\NullBroadcaster::class, $process->getOutput());
+            $this->assertSame('', $process->getErrorOutput());
+        }
+    }
+
     public function test_wallboard_staffing_and_json_import_keep_each_installation_separate(): void
     {
         $tenant = Tenant::findOrFail(1);
@@ -66,8 +92,8 @@ class MesStandaloneModeTest extends TestCase
         $staffing = $path.'/staffing';
         $input = ['business_date' => self::DAY, 'crew_multiplier' => '1.250', 'planned_headcount' => 8,
             'actual_headcount' => 8, 'target_output' => 6];
-        $this->signInAs($supervisor)->putJson($staffing, [...$input, 'line_id' => $standalone->id], $this->idempotencyKey())
-            ->assertCreated()->assertJsonPath('data.headcount', 8);
+        $version = $this->signInAs($supervisor)->putJson($staffing, [...$input, 'line_id' => $standalone->id], $this->idempotencyKey())
+            ->assertCreated()->assertJsonPath('data.headcount', 8)->json('data.version');
 
         $this->signInAs($companyAdmin)->putJson($staffing, [...$input, 'line_id' => $company->id], $this->idempotencyKey())->assertCreated();
         $this->putJson($staffing, [...$input, 'line_id' => $standalone->id], $this->idempotencyKey())->assertNotFound();
@@ -84,6 +110,11 @@ class MesStandaloneModeTest extends TestCase
             ->assertOk()->assertJsonCount(1, 'rows')->assertJsonPath('rows.0.shift_name', ExecutionShiftStaffing::DEFAULT_SHIFT)
             ->json();
         $row = [...$template['rows'][0], 'headcount' => 9, 'planned_headcount' => 8, 'target_output' => 6];
+        $this->postJson($staffing.'/import-preview', ['模板' => 'execution_shift_staffing', 'version' => 1, '行' => [
+            $row, ['产线编码' => $standalone->code, '生产日期' => self::DAY, 'shift_name' => ExecutionShiftStaffing::DEFAULT_SHIFT,
+                'headcount' => -1, '班组系数' => 1],
+        ]])->assertOk()->assertJsonPath('data.can_import', false)
+            ->assertJsonPath('data.rows.1.errors.actual_headcount.0', '实到人数不能小于 0。');
         $this->postJson($staffing.'/import-preview', [...$template, 'rows' => [[...$row, 'line_code' => $company->code]]])
             ->assertOk()->assertJsonPath('data.can_import', false)->assertJsonPath('data.rows.0.line_id', null);
         $token = $this->postJson($staffing.'/import-preview', [...$template, 'rows' => [$row]])
@@ -91,8 +122,11 @@ class MesStandaloneModeTest extends TestCase
 
         $this->signInAs($companyAdmin)->postJson($staffing.'/import', ['token' => $token], $this->idempotencyKey())
             ->assertConflict()->assertJsonPath('code', 'STALE_PREVIEW');
-        $this->signInAs($admin)->postJson($staffing.'/import', ['token' => $token], $this->idempotencyKey())
-            ->assertOk()->assertJsonPath('data.updated', 1)->assertJsonPath('data.rows.0.headcount', 9);
+        $updated = $this->signInAs($admin)->postJson($staffing.'/import', ['token' => $token], $this->idempotencyKey())
+            ->assertOk()->assertJsonPath('data.updated', 1)->assertJsonPath('data.rows.0.headcount', 9)->json('data.rows.0.version');
+        $this->assertGreaterThan($version, $updated);
+        $this->putJson($staffing, [...$input, 'line_id' => $standalone->id, 'version' => $version], $this->idempotencyKey())
+            ->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
         $this->assertDatabaseHas('execution_shift_staffing', ['tenant_id' => null, 'line_id' => $standalone->id, 'actual_headcount' => 9]);
         $this->assertDatabaseHas('execution_shift_staffing', ['tenant_id' => $tenant->id, 'line_id' => $company->id, 'actual_headcount' => 8]);
     }
@@ -202,7 +236,7 @@ class MesStandaloneModeTest extends TestCase
         }
     }
 
-    public function test_standalone_process_quality_can_read_iqc_without_gaining_write_permissions(): void
+    public function test_standalone_process_quality_can_work_iqc_only_in_the_installation(): void
     {
         $actor = User::factory()->create(['tenant_id' => null])->assignRole('Operator');
         $actor->givePermissionTo(Execution::QUALITY);
@@ -214,7 +248,8 @@ class MesStandaloneModeTest extends TestCase
             ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $inspection->id);
         $this->getJson($path.'/'.$inspection->id)->assertOk();
         $this->getJson($path.'/'.$foreign->id)->assertNotFound();
-        $this->postJson($path.'/'.$inspection->id.'/complete')->assertForbidden();
+        $this->postJson($path.'/'.$inspection->id.'/complete')->assertUnprocessable();
+        $this->postJson($path.'/'.$foreign->id.'/complete')->assertNotFound();
     }
 
     public function test_hydration_sample_can_be_seeded_twice_in_standalone_mode(): void

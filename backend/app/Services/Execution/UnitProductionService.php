@@ -13,6 +13,7 @@ use App\Services\Lot\LotService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class UnitProductionService
 {
@@ -446,7 +447,7 @@ class UnitProductionService
             if (Execution::holds($card)->where([
                 'card_id' => $card->id, 'step_no' => $step['number'], 'kind' => ProcessInspectionService::HOLD_KIND,
             ])->exists()) {
-                $blockers[] = 'Quality must release the process inspection hold before this operation can finish.';
+                $blockers[] = __('Quality must release the process inspection hold before this operation can finish.');
             } elseif ($inspection['ready'] && ($blocker = app(UnitQualityService::class)->inspectionReleaseBlocker($card, $step['number'], $key['cycle'], $actions))) {
                 $blockers[] = $blocker;
             }
@@ -602,16 +603,55 @@ class UnitProductionService
         }
     }
 
-    public function verifyRemoval(SerialUnitComponent $component, User $actor, ?int $station, string $reason, bool $shiftSupport = false): void
+    public function removalStation(SerialUnitComponent $component, object $card, array $plan, User $actor): ?int
     {
         $unit = $component->unit;
-        $card = Execution::card($unit);
-        $stepNo = $component->batch_step_id ? \App\Models\BatchStep::findOrFail($component->batch_step_id)->step_number : null;
+        if ($component->unbound_at || $unit->packed_at || in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
+            || ! Execution::can($actor, Execution::OPERATE)) {
+            return null;
+        }
+        try {
+            $number = $this->removalStep($component, $plan);
+            $step = Execution::readyStep($card, $plan, $number);
+            $station = $step ? app(StationAssignments::class)->actual($card, $step) : null;
+            if ($station) {
+                $this->station($unit, $number, $station, $actor, true);
+            }
+
+            return $station;
+        } catch (ValidationException) {
+            return null;
+        }
+    }
+
+    private function removalStep(SerialUnitComponent $component, array $plan): int
+    {
         $approval = $component->substitute_approval_id
             ? DB::table('execution_substitute_approvals')->find($component->substitute_approval_id)
             : null;
-        $item = $this->materials->item(Execution::plan($card->release_id), $approval->primary_material_id ?? $component->material_id, $stepNo);
-        $this->station($unit, $item['step'], (int) $station, $actor, true, shiftSupport: $shiftSupport);
+        $material = $approval->primary_material_id ?? $component->material_id;
+        Execution::require($material !== null, '该组件缺少锁定 BOM 物料记录。');
+
+        return $this->materials->item($plan, $material, $component->batchStep?->step_number)['step'];
+    }
+
+    public function verifyRemoval(SerialUnitComponent $component, User $actor, ?int $station, string $reason, bool $shiftSupport = false, bool $qualityRegistration = false): void
+    {
+        $unit = $component->unit;
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $number = $this->removalStep($component, $plan);
+        if ($qualityRegistration) {
+            Execution::authorize($actor, Execution::QUALITY);
+            app(UnitLabelService::class)->assertConfirmed($card, $plan);
+            $step = Execution::readyStep($card, $plan, $number);
+            Execution::require($step !== null, '前序未完成或该工序已完成。');
+            Execution::require($station && app(StationAssignments::class)->actual($card, $step) === $station,
+                '请在本台本工序实际认领的工位办理。');
+            $this->assertAvailable($unit, $card, $plan, $step, $actor, true);
+        } else {
+            $this->station($unit, $number, (int) $station, $actor, true, shiftSupport: $shiftSupport);
+        }
         Execution::require(trim($reason) !== '', '拆件必须登记原因。');
     }
 }

@@ -36,10 +36,12 @@ class SerialTraceService
         // Tenant comes from the global scope on the lookup and from HasTenant on
         // the insert - naming it here would search "tenant X AND tenant NULL".
         if (! empty($attributes['work_order_id']) && WorkOrder::whereKey($attributes['work_order_id'])->whereNotNull('execution_release_id')->exists()) {
-            $existing = SerialUnit::where('serial_no',$serialNo)->where('work_order_id',$attributes['work_order_id'])->first();
-            \App\Services\Execution\Execution::require((bool)$existing,'受控整机须在首站扫描过程码上线，再到末站绑定成品 SN。');
+            $existing = SerialUnit::where('serial_no', $serialNo)->where('work_order_id', $attributes['work_order_id'])->first();
+            \App\Services\Execution\Execution::require((bool) $existing, '受控整机须在首站扫描过程码上线，再到末站绑定成品 SN。');
+
             return $existing;
         }
+
         return SerialUnit::firstOrCreate(
             ['serial_no' => $serialNo],
             [
@@ -134,6 +136,7 @@ class SerialTraceService
                 if (empty($data['skip_fail_policy'])) {
                     app(\App\Services\Execution\UnitQualityService::class)->capture($unit, $entry, $operator, $evidence, $report, $operationNumber);
                 }
+
                 return $entry;
             }
             // `skip_fail_policy`: a verdict kept as history only (an import of old
@@ -366,20 +369,20 @@ class SerialTraceService
                 ? SerialUnit::where('psn', $psn)->whereNull('serial_no')->when($unit, fn ($q) => $q->whereKeyNot($unit->id))->lockForUpdate()->first()
                 : null;
             $managedUnit = $waiting?->workOrder?->execution_release_id ? $waiting : ($unit?->workOrder?->execution_release_id ? $unit : null);
-            $managedOrder = !empty($context['work_order_id']) ? WorkOrder::find($context['work_order_id']) : null;
+            $managedOrder = ! empty($context['work_order_id']) ? WorkOrder::find($context['work_order_id']) : null;
             if ($managedUnit || $managedOrder?->execution_release_id) {
-                \App\Services\Execution\Execution::authorize($operator,\App\Services\Execution\Execution::OPERATE);
-                \App\Services\Execution\Execution::require($managedUnit && (! $managedOrder || $managedOrder->id===$managedUnit->work_order_id)
-                    && $managedUnit->psn===$psn && (! $managedUnit->serial_no || $managedUnit->serial_no===$serialNo)
-                    && (! $unit || $unit->id===$managedUnit->id), '成品编号必须与本台已上线过程码一对一绑定。');
-                $card=\App\Services\Execution\Execution::card($managedUnit);
-                $plan=\App\Services\Execution\Execution::plan($card->release_id);
+                \App\Services\Execution\Execution::authorize($operator, \App\Services\Execution\Execution::OPERATE);
+                \App\Services\Execution\Execution::require($managedUnit && (! $managedOrder || $managedOrder->id === $managedUnit->work_order_id)
+                    && $managedUnit->psn === $psn && (! $managedUnit->serial_no || $managedUnit->serial_no === $serialNo)
+                    && (! $unit || $unit->id === $managedUnit->id), '成品编号必须与本台已上线过程码一对一绑定。');
+                $card = \App\Services\Execution\Execution::card($managedUnit);
+                $plan = \App\Services\Execution\Execution::plan($card->release_id);
                 Execution::require(UnitProductionService::finalBindingStep($plan) === null,
                     'Bind the final serial number at the configured route operation.');
                 \App\Services\Execution\Execution::require(! \App\Services\Execution\UnitLabelService::required($plan), '本台最终 SN 已在贴标工序锁定，请到工位回扫或办理原号补打。');
-                $last=collect($plan['steps'])->last();
-                $pending=\App\Services\Execution\Execution::pendingSteps($card,$plan);
-                \App\Services\Execution\Execution::eligible($managedUnit,$card);
+                $last = collect($plan['steps'])->last();
+                $pending = \App\Services\Execution\Execution::pendingSteps($card, $plan);
+                \App\Services\Execution\Execution::eligible($managedUnit, $card);
                 \App\Services\Execution\Execution::require($pending === [] || array_column($pending, 'number') === [$last['number']], '请在到达末站后完成贴标。');
                 app(\App\Services\Execution\StationAssignments::class)->at($managedUnit, $card, $last, $operator,
                     (int) ($context['workstation_id'] ?? $operator->workstation_id));
@@ -447,7 +450,7 @@ class SerialTraceService
             }
 
             if ($managedUnit) {
-                \App\Services\Execution\Execution::claim($unit,$serialNo);
+                \App\Services\Execution\Execution::claim($unit, $serialNo);
             }
             $unit->extra_data = array_merge($unit->extra_data ?? [], ['label_applied_at' => now()->toIso8601String()]);
             $unit->save();
@@ -573,6 +576,8 @@ class SerialTraceService
                 $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
                     ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
                 $approvalId = isset($context['substitute_approval_id']) ? (int) $context['substitute_approval_id'] : null;
+                \App\Services\Execution\Execution::require(! $existing || empty($context['reject_duplicate']),
+                    '该批次/条码已绑定到当前工序，请勿重复扫描。');
                 \App\Services\Execution\Execution::require(! $existing || ((float) $existing->quantity === (float) ($context['quantity'] ?? 1)
                     && $existing->substitute_approval_id === $approvalId), '同一部件重复扫码时数量或替代批准不一致。');
                 $context['step_number'] = $current['number'];
@@ -812,6 +817,7 @@ class SerialTraceService
         $actor = User::findOrFail($operator->id);
         abort_unless($actor->isUserAccount() && $actor->hasAnyRole(['Supervisor', 'Admin']) && ! $actor->force_password_change, 403);
         Execution::order((int) $unit->work_order_id, $actor, lock: false);
+
         return [$actor, ['action' => 'unblock-unit', 'serial_unit_id' => $unit->id, 'card_id' => $card->id, 'cycle' => (int) $card->cycle], [
             'note' => $note,
             'workstation' => $workstationId ?? $actor->workstation_id,
@@ -855,9 +861,9 @@ class SerialTraceService
     }
 
     /** @throws BindingException when the product has shipped or been scrapped - its genealogy is final */
-    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $approvedScrapRemoval = false, bool $shiftSupport = false): SerialUnitComponent
+    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $approvedScrapRemoval = false, bool $shiftSupport = false, bool $qualityRegistration = false): SerialUnitComponent
     {
-        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport) {
+        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport, $qualityRegistration) {
             if ($component->unit->workOrder?->execution_release_id || $approvedScrapRemoval) {
                 \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
             }
@@ -870,7 +876,7 @@ class SerialTraceService
                     && DB::table('execution_component_recoveries')->where('binding_id', $component->id)->whereNotNull('approved_at')->exists(),
                     '请由质量预先指定可拆回的已报废整机部件。');
             } elseif ($parent->workOrder?->execution_release_id) {
-                app(\App\Services\Execution\UnitProductionService::class)->verifyRemoval($component, $operator, $workstationId, $reason ?? '', $shiftSupport);
+                app(\App\Services\Execution\UnitProductionService::class)->verifyRemoval($component, $operator, $workstationId, $reason ?? '', $shiftSupport, $qualityRegistration);
             }
             if ($component->unbound_at !== null) {
                 return $component;

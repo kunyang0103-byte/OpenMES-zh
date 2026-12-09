@@ -47,7 +47,7 @@ describe('MES navigation', () => {
         await mount(path, ['execution.engineer']);
         const group = await find('button[title="工艺与主数据"]');
         const groups = container.querySelectorAll('.mes-nav-group__toggle');
-        expect([...groups].map((button) => button.textContent)).toEqual(['工艺与主数据']);
+        expect([...groups].map((button) => button.textContent)).toEqual(['工艺与主数据', '计划与物料']);
         const page = await find('main h1');
         const activeLinks = container.querySelectorAll('nav[aria-label="主导航"] a[aria-current="page"]');
         expect(activeLinks).toHaveLength(1);

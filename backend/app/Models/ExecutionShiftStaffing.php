@@ -27,6 +27,7 @@ class ExecutionShiftStaffing extends Model
         'actual_headcount' => 0,
         'crew_multiplier' => '1.000',
         'source' => 'manual',
+        'version' => 1,
     ];
 
     protected function casts(): array
@@ -38,6 +39,7 @@ class ExecutionShiftStaffing extends Model
             'actual_headcount' => 'integer',
             'target_output' => 'integer',
             'raw_payload' => 'array',
+            'version' => 'integer',
         ];
     }
 }

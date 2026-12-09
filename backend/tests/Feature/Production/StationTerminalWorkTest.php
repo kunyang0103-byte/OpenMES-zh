@@ -265,6 +265,33 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_cards', ['id' => $card->id, 'completed_at' => null]);
     }
 
+    public function test_station_terminal_rejects_a_second_identical_lot_scan_with_an_explicit_message(): void
+    {
+        $worker = $this->worker('70000023');
+        $unit = $this->unit('DUPLICATE-LOT-UNIT', material: true);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $plan['bom'][0]['qty'] = 2;
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        $lot = MaterialLot::factory()->create(['material_id' => $this->fixture['material']->id, 'lot_number' => 'P2-A-M02',
+            'status' => MaterialLot::STATUS_RELEASED, 'extra_data' => ['revision' => 'A']]);
+        $stock = StockDocument::factory()->posted()->create(['work_order_id' => $unit->work_order_id]);
+        DB::table('execution_transfers')->insert(['work_order_id' => $unit->work_order_id, 'release_id' => $card->release_id,
+            'material_lot_id' => $lot->id, 'stock_document_id' => $stock->id, 'quantity' => 2, 'reference' => 'DUPLICATE-SCAN',
+            'issued_by' => $this->admin->id, 'signed_by' => $worker->id, 'signed_at' => now(), 'created_at' => now()]);
+        $this->pair();
+        $session = $this->badge('70000023', 0)->assertOk()->json('worker.session_id');
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
+        $scan = ['code' => $lot->lot_number, 'unit' => $unit->id, 'step' => 1, 'cycle' => 1, 'release' => $card->release_id];
+        $headers = ['X-Station-Session' => $session];
+        $first = [...$scan, 'operation' => (string) Str::uuid()];
+        $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('status', 'material_saved');
+        $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('replayed', true);
+        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
+            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '该批次/条码已绑定到当前工序，请勿重复扫描。');
+        $this->assertSame('1.0000', $unit->components()->installed()->sole()->quantity);
+    }
+
     public function test_work_codes_do_not_spend_or_depend_on_the_badge_guess_quota(): void
     {
         $this->worker('70000009');

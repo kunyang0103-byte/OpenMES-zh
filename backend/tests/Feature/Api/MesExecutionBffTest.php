@@ -4,8 +4,11 @@ namespace Tests\Feature\Api;
 
 use App\Models\ExecutionMaterialVoucher;
 use App\Models\InspectionPlan;
+use App\Models\IssueType;
 use App\Models\Line;
 use App\Models\Pallet;
+use App\Models\PurchaseOrderLine;
+use App\Models\PurchaseReceipt;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\Shipment;
@@ -24,6 +27,7 @@ use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Quality\InboundInspectionService;
+use App\Services\Quality\ReceivingSamplingService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -199,6 +203,7 @@ class MesExecutionBffTest extends TestCase
     {
         $this->seed(RolesAndPermissionsSeeder::class);
         $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        $this->fixture['users']['quality']->syncPermissions([Execution::QUALITY]);
         $base = self::API.'/quality/iqc';
         $material = $this->fixture['material'];
         $plan = $this->useFixtureRole('quality')->postJson("$base/plans", [
@@ -218,19 +223,89 @@ class MesExecutionBffTest extends TestCase
         $this->get(self::API.'/preassembly')->assertOk()->assertJsonPath('meta.total', 0);
     }
 
+    public function test_iqc_quality_only_actor_records_sampling_photo_and_quarantines_failed_material(): void
+    {
+        $this->prepareVoucherFixture();
+        Storage::fake('local');
+        $quality = $this->fixture['users']['quality'];
+        $quality->syncPermissions([Execution::QUALITY]);
+        IssueType::factory()->create(['tenant_id' => $quality->tenant_id, 'code' => 'INBOUND_QC_FAIL']);
+        $material = $this->fixture['material'];
+        $plan = InspectionPlan::where('material_id', $material->id)->sole();
+        $sampling = app(ReceivingSamplingService::class);
+        $sampling->publish($material, $plan, 'A', 'SIP-CDU', '1.0', [
+            ['min' => 1, 'max' => 2, 'size' => 1, 'accept' => 0, 'reject' => 1],
+            ['min' => 3, 'max' => 10, 'size' => 2, 'accept' => 0, 'reject' => 1],
+        ], true, $quality);
+        $purchase = PurchaseOrderLine::where('order_no', 'CDU-PO')->sole();
+        foreach ([0 => 'pass', 1 => 'fail'] as $defects => $verdict) {
+            $delivery = 'API-SIP-'.$defects;
+            $this->useFixtureRole('receiving')->post('/operator/receiving', [
+                'purchase_line_id' => $purchase->id, 'order_no' => 'CDU-PO', 'material_code' => $material->code,
+                'supplier_code' => 'CDU-SUP', 'delivery_no' => $delivery, 'delivery_line_no' => '1', 'received_qty' => 4,
+                'material_revision' => 'A',
+            ])->assertSessionHasNoErrors();
+            $inspection = PurchaseReceipt::where('delivery_no', $delivery)->sole()->inspection;
+            $url = self::API."/quality/iqc/$inspection->id";
+            $result = $inspection->results()->sole();
+            $this->useFixtureRole('quality')->patchJson("$url/results/$result->id", ['value_numeric' => '10'])->assertOk();
+            $this->post("$url/sampling", ['sampled_qty' => 2, 'defective_qty' => $defects, 'defect_category' => $defects ? '外观' : null,
+                'photo' => UploadedFile::fake()->image('sampling.png')], ['Accept' => 'application/json'])->assertCreated();
+            $this->get("$url/sampling/photo")->assertOk()->assertHeader('Content-Type', 'image/png');
+            $this->postJson("$url/complete")->assertOk()->assertJsonPath('data.status', $verdict);
+            $disposition = $defects ? 'quarantine' : 'accept';
+            $this->postJson("$url/disposition", ['disposition' => $disposition, 'notes' => 'SIP evidence verified'])
+                ->assertOk()->assertJsonPath('data.disposition', $disposition);
+        }
+    }
+
+    public function test_bad_part_quality_actor_registers_an_installed_component_without_supplying_the_station(): void
+    {
+        $this->prepareVoucherFixture();
+        $order = $this->releaseOrder(1);
+        $lot = $this->stockLot('QUALITY-BAD-PART');
+        $operator = $this->fixture['users']['operator'];
+        $quality = $this->fixture['users']['quality'];
+        $quality->syncPermissions([Execution::QUALITY]);
+        $voucher = ExecutionMaterialVoucher::where('work_order_id', $order->id)->sole();
+        $vouchers = app(MaterialVoucherService::class);
+        $movement = ['lot' => $lot->lot_number, 'quantity' => 1];
+        $line = $vouchers->issueLine($voucher, $voucher->lines()->sole(), $movement, $this->fixture['users']['receiving']);
+        $vouchers->receiveLine($voucher, $line, $movement, $operator);
+        ProcessInspectionFixture::qualify($this->fixture);
+        DB::table('execution_qualifications')->where('user_id', $quality->id)->delete();
+        $station = $this->fixture['stations'][0]->id;
+        $id = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
+            'psn' => 'QUALITY-BAD-PART-UNIT', 'station_id' => $station,
+        ])->assertCreated()->json('data.id');
+        $this->postJson(self::API.'/orders/execution/bind', ['unit_id' => $id, 'step' => 1, 'station_id' => $station, ...$movement])->assertOk();
+        $binding = SerialUnit::findOrFail($id)->components()->installed()->sole();
+        $this->useFixtureRole('quality')->postJson(self::API.'/orders/execution/remove', [
+            'unit_id' => $id, 'component_id' => $binding->id, 'station_id' => $station, 'reason' => 'Quality registration only',
+        ])->assertForbidden();
+        $this->postJson(self::API.'/quality/bad-parts', [
+            'unit_id' => $id, 'component_id' => $binding->id, 'defect_reason' => 'Incoming part damaged',
+        ])->assertCreated()->assertJsonPath('data.removed_component_id', $binding->id)->assertJsonPath('data.step_no', 1);
+        $this->assertNotNull($binding->refresh()->unbound_at);
+    }
+
     public function test_bad_part_case_runs_from_registration_through_passing_retest_over_json(): void
     {
         $this->prepareVoucherFixture();
+        $bom = DB::table('execution_boms')->where('product_revision_id', $this->fixture['revisions']['A']->id);
+        $bomLines = json_decode($bom->value('materials'), true, flags: JSON_THROW_ON_ERROR);
+        $bomLines[0]['qty'] = 2;
+        $bom->update(['materials' => Execution::json($bomLines)]);
         $order = $this->releaseOrder(1);
         $actor = $this->fixture['users']['operator'];
         $warehouse = $this->fixture['users']['receiving'];
         $quality = $this->fixture['users']['quality'];
         $original = $this->stockLot('API-ORIGINAL');
-        $replacement = $this->stockLot('API-REPLACEMENT');
+        $replacements = [$this->stockLot('API-REPLACEMENT-A'), $this->stockLot('API-REPLACEMENT-B')];
         $materials = app(MaterialVoucherService::class);
         $releaseVoucher = ExecutionMaterialVoucher::where('work_order_id', $order->id)->sole();
-        $line = $materials->issueLine($releaseVoucher, $releaseVoucher->lines()->sole(), ['lot' => $original->lot_number, 'quantity' => 1], $warehouse);
-        $materials->receiveLine($releaseVoucher, $line, ['lot' => $original->lot_number, 'quantity' => 1], $actor);
+        $line = $materials->issueLine($releaseVoucher, $releaseVoucher->lines()->sole(), ['lot' => $original->lot_number, 'quantity' => 2], $warehouse);
+        $materials->receiveLine($releaseVoucher, $line, ['lot' => $original->lot_number, 'quantity' => 2], $actor);
         ProcessInspectionFixture::qualify($this->fixture);
         app(UnitQualityService::class)->assign($this->fixture['users']['tester'], $this->fixture['stations'][1], today()->addMonth()->toDateString(), $this->fixture['users']['supervisor']);
         app(UnitQualityService::class)->certify(DB::table('execution_qualifications')->latest('id')->value('id'), $this->fixture['users']['engineer']);
@@ -242,26 +317,46 @@ class MesExecutionBffTest extends TestCase
             ->assertCreated()->assertJsonPath('data.psn', $serial)->json('data.id');
         $unit = SerialUnit::findOrFail($id);
         $assembly = ['serial' => $serial, 'number' => 1, 'station_id' => $station];
-        $this->postJson(self::API.'/orders/execution/bind', [...$assembly, 'lot' => $original->lot_number, 'quantity' => '1'])->assertOk();
+        $this->postJson(self::API.'/orders/execution/bind', [...$assembly, 'lot' => $original->lot_number, 'quantity' => '2'])->assertOk();
         $component = $unit->components()->installed()->sole();
+        $traveler = self::API."/orders/$order->id/traveler?unit=$id&step=1";
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.materials.0.removal_station_id', $station);
         $this->completeTest($unit, 'API-FAIL', 'fail');
+        $this->useFixtureRole('operator')->getJson($traveler)->assertOk()->assertJsonPath('data.materials.0.removal_station_id', null);
         $base = self::API.'/quality';
         $this->useFixtureRole('quality')->postJson($base.'/rework', [...$assembly, 'test_step' => 2, 'reason' => 'Failed leak test.'])->assertCreated();
         $this->useFixtureRole('operator')->postJson($base.'/rework/claim', [...$assembly, 'scanned_unit' => $serial])->assertOk()
             ->assertJsonPath('data.status', 'claimed');
         $url = $base.'/bad-parts';
-        $case = $this->postJson($url, ['serial_unit_id' => $id, 'step_no' => 1, 'component_id' => $component->id,
-            'station_id' => $station, 'defect_reason' => 'Housing leaked under pressure.'])->assertCreated()
-            ->assertJsonPath('data.status', 'registered')->json('data.id');
+        $badge = $this->badge('operator', 0);
+        $case = $this->postJson(self::INLINE.'/bad-part', ['unit_id' => $id, 'step' => 1,
+            'defective_identifier' => $original->lot_number, 'defect_reason' => 'Housing leaked under pressure.'], $badge)
+            ->assertCreated()->assertJsonPath('data.status', 'registered')
+            ->assertJsonPath('data.removed_component_id', $component->id)->json('data.id');
+        $this->assertNotNull($component->refresh()->unbound_at);
+        $this->useFixtureRole('quality');
         $this->get("$url?status=registered")->assertOk()->assertJsonPath('meta.counts.registered', 1);
-        $this->postJson("$url/$case/quarantine-scan", ['bin_code' => 'QUAR-01', 'code' => $original->lot_number])->assertOk()->assertJsonPath('data.status', 'quarantined');
-        $voucherId = $this->postJson("$url/$case/emergency-reissue", ['notes' => 'Replace the failed pump.'])->assertCreated()
+        $this->postJson("$url/$case/quarantine-scan", ['bin_code' => 'QUAR-01', 'code' => $original->lot_number])->assertOk()
+            ->assertJsonPath('data.status', 'quarantined')->assertJsonPath('data.quarantine_scanned_by', $quality->id);
+        $voucherId = $this->useFixtureRole('operator')->postJson("$url/$case/emergency-reissue", ['notes' => 'Replace the failed pump.'])->assertCreated()
             ->assertJsonPath('data.case.status', 'reissue_requested')->json('data.voucher.id');
         $voucher = ExecutionMaterialVoucher::findOrFail($voucherId);
-        $line = $materials->issueLine($voucher, $voucher->lines()->sole(), ['lot' => $replacement->lot_number, 'quantity' => 1], $warehouse);
-        $materials->receiveLine($voucher, $line, ['lot' => $replacement->lot_number, 'quantity' => 1], $actor);
-        $this->postJson("$url/$case/reinstall", ['station_id' => $station, 'replacement_identifier' => $replacement->lot_number,
-            'repair_notes' => 'Installed replacement pump.'])->assertOk()->assertJsonPath('data.status', 'reinstalled');
+        $lineId = $voucher->lines()->sole()->id;
+        $movement = self::API."/warehouse/vouchers/$voucherId/lines/$lineId";
+        $this->useFixtureRole('receiving')->postJson("$movement/issue", ['lot' => $replacements[0]->lot_number, 'quantity' => 3])
+            ->assertUnprocessable();
+        foreach ($replacements as $lot) {
+            $payload = ['lot' => $lot->lot_number, 'quantity' => 1];
+            $this->useFixtureRole('receiving')->postJson("$movement/issue", $payload)->assertOk();
+            $transfer = DB::table('execution_transfers')->where('material_lot_id', $lot->id)->sole();
+            $this->assertSame($case, $transfer->replacement_case_id);
+            $this->useFixtureRole('operator')->postJson("$movement/receive", [...$payload, 'transfer_id' => $transfer->id])->assertOk();
+        }
+        $this->assertDatabaseCount('execution_extra_requests', 0);
+        $this->postJson("$url/$case/reinstall", [
+            'replacements' => array_map(fn ($lot) => ['replacement_identifier' => $lot->lot_number, 'quantity' => 1], $replacements),
+            'repair_notes' => 'Installed replacement pump.',
+        ])->assertOk()->assertJsonPath('data.status', 'reinstalled')->assertJsonCount(2, 'data.replacement_binding_ids');
 
         $this->completeTest($unit, 'API-PASS', 'pass');
         $test = DB::table('execution_tests')->where('run_key', 'API-PASS')->value('id');
@@ -275,6 +370,7 @@ class MesExecutionBffTest extends TestCase
 
     public function test_terminal_manual_report_fqc_secondary_auth_pack_and_putaway(): void
     {
+        $this->travelTo(now()->startOfSecond());
         $this->seed(RolesAndPermissionsSeeder::class);
         $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
         ProcessInspectionFixture::qualify($this->fixture);
@@ -336,8 +432,15 @@ class MesExecutionBffTest extends TestCase
             'ended_at' => now()->toIso8601String(), 'reason' => 'Manual readings recorded.',
             'measurements' => json_encode([['id' => 'pressure', 'value' => '1.2', 'unit' => 'MPa']])];
         $this->post(self::INLINE.'/test/manual', $body, $badge)->assertUnprocessable()->assertJsonValidationErrors('original');
-        $this->post(self::INLINE.'/test/manual', [...$body, 'original' => UploadedFile::fake()->createWithContent('observations.txt', 'Pressure 1.2 MPa')],
-            $badge)->assertCreated()->assertJsonPath('data.status', 'recorded');
+        $report = $this->post(self::INLINE.'/test/manual', [...$body, 'original' => UploadedFile::fake()->createWithContent('observations.txt', 'Pressure 1.2 MPa')],
+            $badge)->assertCreated()->assertJsonPath('data.status', 'recorded')->json('data.id');
+        $original = self::API."/orders/testing/reports/$report/original";
+        $this->useFixtureRole('operator')->getJson($traveler)->assertOk()->assertJsonPath('data.test_reports.0.reports.0.can_download_original', true);
+        $this->get($original)->assertOk()->assertContent('Pressure 1.2 MPa');
+        $operator->revokePermissionTo(Execution::DEVICE);
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.test_reports.0.reports.0.can_download_original', false);
+        $this->get($original)->assertForbidden();
+        $operator->givePermissionTo(Execution::DEVICE);
 
         $this->useFixtureRole('operator')->postJson(self::API.'/orders/execution/finish', ['serial' => $serial,
             'station_id' => $stations[1]->id, 'step' => 2, 'checks' => []])->assertOk();
@@ -415,6 +518,10 @@ class MesExecutionBffTest extends TestCase
             ->assertJsonPath('data.packing_list.items.0.serial', $serial)->assertJsonCount(1, 'data.issue_documents')
             ->assertJsonStructure(['data' => ['issue_documents' => [['document_no', 'posted_at']]]])->json('data.issue_documents');
         $this->getJson($url)->assertOk()->assertJsonPath('data.issue_documents', $issueDocuments);
+        foreach ([$serial, $dispatch] as $code) {
+            $this->get("$shipping/dispatch-scan?barcode=$code")->assertUnprocessable()
+                ->assertJsonPath('errors.execution.0', '该整机已完成发运，不可重复装车。');
+        }
         $this->useFixtureRole('operator')->withCookie(config('session.cookie'), Str::random(40))
             ->get($url)->assertOk()->assertJsonMissingPath('data.issue_documents');
         $this->assertDatabaseHas('serial_units', ['id' => $id, 'status' => SerialUnit::STATUS_SHIPPED]);
@@ -426,13 +533,15 @@ class MesExecutionBffTest extends TestCase
         $this->actingAs($afterSales, 'web')->withCookie(config('session.cookie'), Str::random(40));
         $trace = $this->get(self::API."/after-sales/unit?serial=$serial")->assertOk()
             ->assertJsonPath('data.shipment.packing_list_available', true)->assertJsonPath('data.product_revision', 'A')->json('data');
-        $this->get($trace['tests'][0]['evidence'])->assertOk()->assertContent('Pressure 1.2 MPa');
+        $this->get($trace['tests'][0]['evidence'])->assertOk()->assertContent('Pressure 1.2 MPa')
+            ->assertHeader('Content-Disposition', 'attachment; filename=observations.txt');
         $this->postJson(self::API.'/auth/logout')->assertOk();
         $evidence = $trace['tests'][0]['evidence'];
         $this->withSession(['url.intended' => $evidence])->postJson(self::API.'/auth/login', [
             'username' => $afterSales->username, 'password' => 'password',
         ])->assertOk()->assertJsonPath('data.session.resume_path', str_replace(url('/'), '', $evidence));
-        $pdf = $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf');
+        $pdf = $this->get($trace['packing_list_url'])->assertOk()->assertHeader('Content-Type', 'application/pdf')
+            ->assertHeader('Content-Disposition', 'attachment; filename="packing-list-'.$serial.'.pdf"');
         $digest = hash('sha256', $pdf->getContent());
         $pdf->assertHeader('X-Content-SHA256', $digest);
         $this->assertDatabaseHas('execution_dispatch_units', ['shipment_id' => $shipment, 'packing_list_pdf_sha256' => $digest]);

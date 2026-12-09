@@ -5,6 +5,7 @@ import { MotionConfig } from 'motion/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider, useAuth } from '../lib/auth.jsx';
+import { canAccessPage, pages } from '../lib/navigation.js';
 import PlanningPage from '../pages/planning/PlanningPage.jsx';
 import ReceivingPage from '../pages/warehouse/ReceivingPage.jsx';
 import MaterialVouchersPage from '../pages/warehouse/MaterialVouchersPage.jsx';
@@ -296,6 +297,29 @@ describe('生产计划与仓库', () => {
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('少一件');
         expect(button('差异待核 1')).toBeTruthy();
         expect(button('取消').disabled).toBe(true);
+    });
+
+    it.each([
+        ['execution.engineer', '工艺审批', '登记替代料'],
+        ['execution.quality', '质量审批', '质量确认'],
+    ])('%s 可进入领料单审批且没有仓库发料或产线签收操作', async (permission, extraAction, substituteAction) => {
+        expect(canAccessPage(pages.issues, { hasAny: (permissions) => permissions.includes(permission) })).toBe(true);
+        const transfer = { id: 9, lot: 'PUMP-LOT', quantity: '1.000', signed_at: null, issued_by: 8 };
+        const voucher = { id: 31, voucher_no: 'V-31', voucher_type: 'auto_on_release', status: 'picking', work_order_id: 22,
+            lines: [{ id: 4, line_no: 1, material_id: 18, material_code: 'PUMP', qty_requested: 2, qty_issued: 1,
+                available_lots: [{ id: 6, lot_number: 'PUMP-LOT', quantity_available: 10 }], execution_transfers: [transfer] }] };
+        await mount(MaterialVouchersPage, [permission], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/extra-requests')) return json([{ id: 11, quantity: 1, status: 'pending' }], listMeta(1));
+            if (url.pathname.endsWith('/substitutes')) return json([{ id: 12, status: 'pending_quality', label: '替代件' }], listMeta(1));
+        }, { path: '/warehouse/issues?voucher=31' });
+        expect(container.textContent).toContain('V-31');
+        expect(container.textContent).not.toMatch(/仓库扫码发料|产线扫码核量签收/);
+        await click('超领申请与审批');
+        expect(button(extraAction)).toBeTruthy();
+        await click('替代料登记与质量确认');
+        expect(button(substituteAction)).toBeTruthy();
     });
 
     it('以已下达工单锁版的 BOM 行发起紧急生产领料', async () => {

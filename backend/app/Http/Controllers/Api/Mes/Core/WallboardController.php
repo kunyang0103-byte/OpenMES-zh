@@ -170,7 +170,7 @@ class WallboardController extends Controller
         $rows = [];
         foreach ($result['rows'] as $row) {
             if ($row['line'] && ! $visible->contains($row['line']['id'])) {
-                $row['errors'] = ['line_code' => ['This line is unavailable.']];
+                $row['errors'] = ['line_code' => ['该产线不可用。']];
             }
             $keys = ['line_id' => $row['line']['id'] ?? null, ...Arr::only($row['data'], ['business_date', 'shift_id', 'shift_name'])];
             $record = $row['errors'] ? null : $this->staffing($actor)->where(Arr::except($keys, 'shift_id'))->first();
@@ -306,9 +306,7 @@ class WallboardController extends Controller
 
     public static function version(ExecutionShiftStaffing $row): int
     {
-        // The legacy writer has no revision column. Include all persisted state
-        // so both legacy writes and changes inside one timestamp tick are seen.
-        return (int) hexdec(substr(hash('sha256', json_encode(Arr::sortRecursive($row->getAttributes()), JSON_THROW_ON_ERROR)), 0, 13)) ?: 1;
+        return $row->version;
     }
 
     private function receipt(WallboardRequest $request, array $input, callable $commit): JsonResponse

@@ -69,7 +69,8 @@ function InspectionDrawer({ id, onChange, can }) {
     if (query.error) return <InlineAlert tone="danger">{qualityError(query.error)}</InlineAlert>;
     if (!row) return <p role="status">正在读取检验要求…</p>;
     const pending = row.status === 'pending';
-    const editable = pending && (can('inspections.perform') || can('inspections.disposition'));
+    const canDispose = can('inspections.disposition') || can('execution.quality');
+    const editable = pending && (can('inspections.perform') || canDispose);
     const results = row.results;
     const completeReady = results.length > 0 && results.every((result) => !result.required || result.is_passed != null)
         && (!row.sample || row.sample.recorded_at);
@@ -121,7 +122,7 @@ function InspectionDrawer({ id, onChange, can }) {
                 <Button type="submit" disabled={busy || !completeReady || dirty.length > 0}>完成检验</Button>
             </form>}
             {!pending && <>
-                {can('inspections.disposition') && <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={(event) => finish(event, 'disposition')}>
+                {canDispose && <form className="grid gap-2 border-t border-mes-border pt-3" onSubmit={(event) => finish(event, 'disposition')}>
                     <Select name="disposition" label="检验处置" required defaultValue={dispositions[row.disposition] ? row.disposition : ''}
                         options={[{ value: '', label: '请选择处置', disabled: true }, ...options(dispositions)]} />
                     <Input name="notes" label="处置说明" maxLength={2000} />
@@ -208,7 +209,8 @@ function Sampling({ sample, path, pending, onSaved }) {
         if (busy) return;
         const formElement = event.currentTarget;
         const form = new FormData(formElement);
-        if (!file) form.delete('photo');
+        if (file) form.set('photo', file);
+        else form.delete('photo');
         setBusy(true);
         setError('');
         try {

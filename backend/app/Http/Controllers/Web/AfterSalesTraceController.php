@@ -5,8 +5,10 @@ namespace App\Http\Controllers\Web;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AfterSalesTraceRequest;
 use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\DownloadName;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
+use Symfony\Component\HttpFoundation\HeaderUtils;
 
 class AfterSalesTraceController extends Controller
 {
@@ -33,7 +35,15 @@ class AfterSalesTraceController extends Controller
             $bytes = $this->verifiedBytes('local', $row->evidence_path, $row->evidence_sha256);
         }
 
-        return $this->download($bytes, 'test-evidence-'.$test.'.bin');
+        $basename = basename(str_replace('\\', '/', $report?->filename ?? $row->evidence_path ?? ''));
+        $original = trim(preg_replace('/[[:cntrl:]%:"<>|?*]/', '_', $basename), ' .');
+        $extension = pathinfo($original, PATHINFO_EXTENSION);
+        $filename = preg_match('/^[a-z0-9]{1,12}$/iD', $extension) && pathinfo($original, PATHINFO_FILENAME) !== ''
+            ? $original
+            : 'test-evidence-'.$test.'.bin';
+        $fallback = DownloadName::safe(pathinfo($filename, PATHINFO_FILENAME), 'test-evidence-'.$test).'.'.pathinfo($filename, PATHINFO_EXTENSION);
+
+        return $this->download($bytes, $filename, $fallback);
     }
 
     public function inspectionEvidence(AfterSalesTraceRequest $request, ShippedUnitTrace $trace, int $id)
@@ -56,10 +66,10 @@ class AfterSalesTraceController extends Controller
         return $bytes;
     }
 
-    private function download(string $bytes, string $filename)
+    private function download(string $bytes, string $filename, string $fallback = '')
     {
         return response($bytes, 200, [
-            'Content-Type' => 'application/octet-stream', 'Content-Disposition' => 'attachment; filename="'.$filename.'"',
+            'Content-Type' => 'application/octet-stream', 'Content-Disposition' => HeaderUtils::makeDisposition('attachment', $filename, $fallback),
             'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
         ]);
     }

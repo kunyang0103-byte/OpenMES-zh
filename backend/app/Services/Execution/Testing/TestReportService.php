@@ -7,9 +7,9 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\QualityDispositionService;
+use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\UnitQualityService;
-use App\Services\Execution\StationActionSequence;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
 use App\Support\UnitSerialisation;
@@ -462,11 +462,12 @@ class TestReportService
                 }
             });
         $rows = $query->orderByDesc('r.id')->limit(50)->get(['r.id', 'r.task_id', 'r.run_key', 'r.source', 'r.intake', 'r.status', 'r.filename',
-            'r.reason', 'r.comparison', 'r.attached_at', 'a.name as attached_by'])->map(function ($row) {
-            $row->comparison = json_decode($row->comparison ?? 'null', true);
+            'r.reason', 'r.comparison', 'r.attached_at', 'r.workstation_id', 'a.name as attached_by'])->map(function ($row) use ($actor, $task) {
+                $row->comparison = json_decode($row->comparison ?? 'null', true);
+                $row->can_download_original = $this->canDownloadOriginal($actor, $row, $row->task_id ? $task : null);
 
-            return $row;
-        });
+                return $row;
+            });
 
         $ended = $tasks->whereNotNull('voided_at')->orderByDesc('voided_at')->limit(10)
             ->get(['id', 'voided_at', 'void_reason', 'void_evidence_id']);
@@ -484,18 +485,28 @@ class TestReportService
             || Execution::can($actor, Execution::FINAL), 403);
         $report = DB::table('execution_test_reports')->where('tenant_key', $actor->tenant_id ?? 0)->find($id);
         abort_unless($report, 404);
+        $task = null;
         if ($report->task_id) {
             $task = $this->tasks($actor)->where('t.id', $report->task_id)->first(['t.*', 'tc.work_order_id']);
             abort_unless($task, 404);
             Execution::order($task->work_order_id, $actor, false);
-            abort_unless(Execution::can($actor, Execution::FINAL) || $task->tester_id === $actor->id
-                || (Execution::can($actor, Execution::QUALITY) && $this->isQualified($actor, $report->workstation_id)), 403);
-        } else {
-            abort_unless((Execution::can($actor, Execution::DEVICE) || Execution::can($actor, Execution::QUALITY))
-                && $this->isQualified($actor, $report->workstation_id), 403);
         }
+        abort_unless($this->canDownloadOriginal($actor, $report, $task), 403);
 
         return $report;
+    }
+
+    private function canDownloadOriginal(User $actor, object $report, ?object $task): bool
+    {
+        $device = Execution::can($actor, Execution::DEVICE);
+        $quality = Execution::can($actor, Execution::QUALITY);
+        $final = Execution::can($actor, Execution::FINAL);
+        if (! $task) {
+            return ($device || $quality) && $this->isQualified($actor, $report->workstation_id);
+        }
+
+        return $final || (($device || $quality) && ($task->tester_id === $actor->id
+            || ($quality && $this->isQualified($actor, $report->workstation_id))));
     }
 
     private function isQualified(User $actor, int $station): bool

@@ -2,7 +2,9 @@
 
 namespace App\Http\Requests\Api\Mes\Execution;
 
+use App\Http\Controllers\Api\Mes\Execution\ShippingController;
 use App\Http\Requests\Execution\InspectionActionRequest;
+use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use App\Support\UnitSerialisation;
@@ -10,6 +12,15 @@ use Illuminate\Foundation\Http\FormRequest;
 
 class ExecutionRequest extends FormRequest
 {
+    public function authorize(): bool
+    {
+        $route = $this->route();
+
+        return $route->getControllerClass() !== ShippingController::class
+            || ! in_array($route->getActionMethod(), ['dispatch', 'create', 'change'], true)
+            || Execution::can($this->user(), Execution::SHIP);
+    }
+
     public function command(): string
     {
         return (string) str($this->route()->getName())->afterLast('.');
@@ -37,7 +48,8 @@ class ExecutionRequest extends FormRequest
             'item_id' => $this->input('field_id'),
             'badge_code' => $this->input('signer_badge'),
             'photo' => $this->file('file'),
-            'component_id' => $this->input('removed_component_id', is_array($binding) && ($binding['kind'] ?? null) === 'component' ? ($binding['id'] ?? null) : null),
+            'component_id' => $this->input('component_binding_id', $this->input('removed_component_id',
+                is_array($binding) && ($binding['kind'] ?? null) === 'component' ? ($binding['id'] ?? null) : null)),
             'carton_id' => $this->input('carton', is_array($container) && ($container['type'] ?? null) === 'carton' ? ($container['id'] ?? null) : null),
             'pallet_id' => $this->input('pallet', is_array($container) && ($container['type'] ?? null) === 'pallet' ? ($container['id'] ?? null) : null),
         ];

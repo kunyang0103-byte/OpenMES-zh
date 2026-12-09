@@ -8,6 +8,7 @@ use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\SerialUnitComponent;
 use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -98,9 +99,10 @@ class OrderTravelerController
             }
             if ($card && ($report = $this->reports->traveler($card, $step, $actor)) !== null) {
                 $report['reports']->each(function ($row) use ($canReadTestDefinitions) {
-                    if ($canReadTestDefinitions) {
+                    if ($row->can_download_original) {
                         $row->original_url = route('mes-execution.test-original', ['report' => $row->id], false);
-                    } else {
+                    }
+                    if (! $canReadTestDefinitions) {
                         unset($row->comparison);
                     }
                 });
@@ -137,7 +139,7 @@ class OrderTravelerController
             'tab' => $request->validated('tab', 'steps'), 'route' => $plan,
             'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
-            'materials' => $unit?->components()->with('material:id,code,name')->orderBy('id')->get() ?? [],
+            'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],
             'remaining_bom' => $materials,
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
             'test_tasks' => $card ? DB::table('execution_test_tasks')->where('card_id', $card->id)->orderBy('opened_at')->get() : [],
@@ -153,6 +155,19 @@ class OrderTravelerController
             'reference_url' => Storage::disk('local')->exists(TravelerDownloads::referencePath($workOrder))
                 ? route('mes-execution.reference', ['workOrder' => $workOrder], false) : null,
         ]);
+    }
+
+    private function travelerMaterials(SerialUnit $unit, object $card, array $plan, User $actor)
+    {
+        return $unit->components()->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get()
+            ->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor) {
+                $component->setRelation('unit', $unit);
+
+                return $component->attributesToArray() + [
+                    'material' => $component->material,
+                    'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
+                ];
+            });
     }
 
     private function edges(array $plan): array

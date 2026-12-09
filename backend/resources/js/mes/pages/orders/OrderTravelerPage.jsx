@@ -882,11 +882,12 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
                                         {row.actual_revision && ` · 版本 ${row.actual_revision}`}</p>
                                     {row.substitute_approval_id && <Badge tone="info">代料批准 #{row.substitute_approval_id}</Badge>}
                                 </div>
-                                {operate && <Button variant="secondary" onClick={() => setAction({
+                                {operate && <Button variant="secondary" disabled={!row.removal_station_id}
+                                    title={!row.removal_station_id ? '整机或工序当前状态不允许拆除该组件' : undefined} onClick={() => setAction({
                                     title: '拆除实装组件', context, path: `${orders}/execution/remove`,
-                                    fields: <>{stationField}<Input label="拆除原因" name="reason" maxLength={1500} required /></>,
-                                    // The traveler contains bindings for the entire unit. Removal validates the binding's actual operation on the server.
-                                    body: (values) => ({ unit_id: identity.unit_id, release: identity.release, component_id: row.id, ...values }),
+                                    fields: <Input label="拆除原因" name="reason" maxLength={1500} required />,
+                                    body: (values) => ({ unit_id: identity.unit_id, release: identity.release, component_id: row.id,
+                                        station_id: row.removal_station_id, ...values }),
                                 })}>拆除组件</Button>}
                             </div>
                         );
@@ -1011,7 +1012,9 @@ function TestingPanel({ data, identity, stationField, setAction }) {
                             {row.reason && <p>{row.reason}</p>}
                             {row.comparison?.issues?.length > 0 && <ul className="list-disc pl-5">{row.comparison.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul>}
                             <div className="mes-button-row">
-                                <a className="mes-button mes-button--secondary" href={row.original_url ?? `${testBase}/reports/${row.id}/original`} download><Download size={16} />下载原始文件</a>
+                                {row.can_download_original
+                                    ? <a className="mes-button mes-button--secondary" href={row.original_url ?? `${testBase}/reports/${row.id}/original`} download><Download size={16} />下载原始文件</a>
+                                    : <span className="mes-muted">仅授权测试/质量可下载原件</span>}
                                 {row.status === 'pending' && row.run_key && reportSet.mine && reportSet.started && <Button variant="secondary" onClick={() => matchRun(row.run_key)}>匹配本报告</Button>}
                                 {row.status === 'review' && reportSet.can_review && <Button variant="secondary" onClick={() => command(`reports/${row.id}/review`, '质量差异复核',
                                     <Input name="reason" label="复核依据" required maxLength={1500} />, (values) => values)}>质量差异复核</Button>}

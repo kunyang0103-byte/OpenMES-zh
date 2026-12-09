@@ -104,6 +104,7 @@ class SalesDispatchService
             $unit = Execution::lookup($barcode, $actor);
             Execution::require((bool) $unit, '未找到该条码。请扫描已封箱或封托的标签，也可扫描整机 SN。');
             $this->shippingOrder((int) $unit->work_order_id, $actor);
+            $this->assertNotDispatched($unit);
             app(FinishedGoodsService::class)->requireSealedPackage($unit);
             $carton = $unit->carton;
             $pallet = $unit->pallet ?? $carton?->pallet;
@@ -114,13 +115,13 @@ class SalesDispatchService
         $remaining = 's.quantity - (select count(*) from execution_dispatch_units d where d.sales_line_id = s.id)';
         foreach ($units as $unit) {
             $order = $this->shippingOrder((int) $unit->work_order_id, $actor);
+            $this->assertNotDispatched($unit);
             Execution::require($order->execution_release_id && $unit->serial_no, '容器内存在没有成品 SN 的逐台整机或普通物料。');
             $finished = app(FinishedGoodsService::class);
             $package = $finished->requireSealedPackage($unit);
             $finished->assertStored($unit);
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
-            Execution::require(! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '该容器已列入发运清单，请从待装车清单继续。');
             $matches = DB::table('execution_sales_lines as s')->where('s.tenant_key', $actor->tenant_id ?? 0)
                 ->where('s.active', true)->where('s.product_type_id', $order->product_type_id)->where('s.revision', $plan['revision'])
                 ->when($order->customer_order_no, fn ($q) => $q->where('s.order_no', $order->customer_order_no))
@@ -136,6 +137,15 @@ class SalesDispatchService
         $container = $this->container($package);
 
         return [...$container, 'rows' => $rows];
+    }
+
+    private function assertNotDispatched(SerialUnit $unit): void
+    {
+        $dispatch = DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+            ->where('c.serial_unit_id', $unit->id)->first(['d.issue_document_id']);
+        Execution::require($unit->status !== SerialUnit::STATUS_SHIPPED && ! $unit->shipped_at && ! $dispatch?->issue_document_id,
+            '该整机已完成发运，不可重复装车。');
+        Execution::require(! $dispatch, '该容器已列入发运清单，请从待装车清单继续。');
     }
 
     public static function newShipmentNumber(): string

@@ -143,6 +143,41 @@ async function submit(fields = {}) {
 }
 
 describe('电子流转卡', () => {
+    it('renders a download only for the reports the user may open', async () => {
+        await mount('/mes/orders/18?unit=101&step=30&tab=testing', async (url) => {
+            const response = await traveler(url).json();
+            response.data.test_reports = [{ step: 30, cycle: 1, reports: [
+                { id: 1, filename: 'restricted.txt', status: 'recorded', can_download_original: false },
+                { id: 2, filename: 'authorized.txt', status: 'recorded', can_download_original: true },
+            ] }];
+            return Response.json(response);
+        }, ['execution.operate']);
+        const status = await find(() => [...container.querySelectorAll('span')].find((node) => node.textContent === '仅授权测试/质量可下载原件'));
+        expect(status.closest('section').textContent).toContain('restricted.txt');
+        expect([...container.querySelectorAll('a[download]')].map((link) => link.getAttribute('href'))).toEqual([
+            `${base}/orders/testing/reports/2/original`,
+        ]);
+    });
+
+    it('disables removal for bindings whose operation cannot be changed', async () => {
+        await mount('/mes/orders/18?unit=101&step=20&tab=materials', async (url) => {
+            if (url.pathname.includes('/trace/')) return json({ materials: [] });
+            const response = await traveler(url).json();
+            response.data.materials = [
+                { id: 1, identifier: 'LOT-LOCKED', quantity: 1, removal_station_id: null },
+                { id: 2, identifier: 'LOT-ACTIVE', quantity: 1, removal_station_id: 8 },
+            ];
+            return Response.json(response);
+        }, ['execution.operate']);
+        const buttons = await find(() => {
+            const matches = [...container.querySelectorAll('button')].filter((row) => row.textContent.trim() === '拆除组件');
+            return matches.length === 2 && matches;
+        });
+        expect(buttons[0].disabled).toBe(true);
+        expect(buttons[0].title).toContain('当前状态不允许');
+        expect(buttons[1].disabled).toBe(false);
+    });
+
     it('saves a station action group through the focused MES JSON endpoint', async () => {
         const saveGroup = vi.fn(() => json({ unit: units[0], result: null }));
         await mount('/mes/orders/18?unit=101&step=20&tab=steps', async (url, options) => {

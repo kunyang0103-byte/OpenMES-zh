@@ -1,5 +1,11 @@
 <?php
 
+$configured = static fn (string $prefix): bool => filled(env($prefix.'_APP_ID'))
+    && filled(env($prefix.'_APP_KEY')) && filled(env($prefix.'_APP_SECRET'));
+$reverb = $configured('REVERB') && filled(env('REVERB_HOST'));
+$pusher = $configured('PUSHER');
+$connection = env('BROADCAST_CONNECTION', $reverb ? 'reverb' : ($pusher ? 'pusher' : 'null'));
+
 return [
 
     /*
@@ -15,7 +21,11 @@ return [
     |
     */
 
-    'default' => env('BROADCAST_CONNECTION', 'reverb'),
+    'default' => match ($connection) {
+        'reverb' => $reverb ? 'reverb' : 'null',
+        'pusher' => $pusher ? 'pusher' : 'null',
+        default => $connection ?? 'null',
+    },
 
     /*
     |--------------------------------------------------------------------------
@@ -32,11 +42,9 @@ return [
 
         'reverb' => [
             'driver' => 'reverb',
-            // Defaults keep `composer install`/package:discover working at image
-            // build time (no env yet); override in production via REVERB_APP_*.
-            'key' => env('REVERB_APP_KEY', 'openmeskey'),
-            'secret' => env('REVERB_APP_SECRET', 'openmessecret'),
-            'app_id' => env('REVERB_APP_ID', 'openmes'),
+            'key' => env('REVERB_APP_KEY'),
+            'secret' => env('REVERB_APP_SECRET'),
+            'app_id' => env('REVERB_APP_ID'),
             'options' => [
                 'host' => env('REVERB_HOST'),
                 'port' => env('REVERB_PORT', 443),

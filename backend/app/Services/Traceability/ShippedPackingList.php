@@ -7,6 +7,7 @@ use App\Models\SerialUnit;
 use App\Models\Shipment;
 use App\Models\ShipmentItem;
 use App\Services\Execution\Execution;
+use App\Support\DownloadName;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Dompdf\Adapter\CPDF;
 use Illuminate\Support\Carbon;
@@ -72,7 +73,8 @@ class ShippedPackingList
             }
 
             return response($bytes, 200, ['Content-Type' => 'application/pdf',
-                'Content-Disposition' => 'inline; filename="packing-list.pdf"', 'X-Content-SHA256' => $pdfDigest]);
+                'Content-Disposition' => 'attachment; filename="packing-list-'.DownloadName::safe($unit->serial_no).'.pdf"',
+                'X-Content-SHA256' => $pdfDigest]);
         });
     }
 

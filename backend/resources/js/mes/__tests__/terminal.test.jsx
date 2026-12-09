@@ -152,6 +152,44 @@ describe('fixed station terminal', () => {
         expect(document.activeElement).toBe(scanner);
     });
 
+    it('retains the focused torque input through each keystroke and submits only on save', async () => {
+        await mountTerminal({ job: { ...jobBase, inspection: sheet() } }, (path) => {
+            if (path.endsWith('/inspection/record')) return data({});
+        });
+        const selector = 'input[aria-label="螺钉 1 扭矩"]';
+        const field = await until(() => container.querySelector(selector));
+        await act(async () => field.focus());
+        for (const digit of ['1', '9', '.', '5']) {
+            await write(selector, field.value + digit);
+            await act(async () => window.dispatchEvent(new Event('focus')));
+            expect(container.querySelector(selector)).toBe(field);
+            expect(document.activeElement).toBe(field);
+        }
+        expect(field.value).toBe('19.5');
+        expect(calls('/station-terminal/inline/inspection/record')).toHaveLength(0);
+        expect(calls('/station-terminal/scan')).toHaveLength(0);
+        await click('保存检验记录');
+        expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body).items[0].value).toBe('19.5');
+    });
+
+    it('reports the selected installed component binding from the quick bad-part dialog', async () => {
+        await mountTerminal({ job: { ...jobBase, installed_components: [{ id: 94, identifier: 'P2-A-M02', quantity: '2.0000' }] } }, (path) => {
+            if (path.endsWith('/bad-part')) return data({ id: 31, removed_component_id: 94 });
+        });
+        await click('快速报坏件');
+        const select = await until(() => container.querySelector('dialog[open] select'));
+        await act(async () => {
+            select.value = '94';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await write('dialog[open] textarea[name="reason"]', '螺纹破损');
+        await click('登记坏件');
+        const [call] = calls('/station-terminal/inline/bad-part');
+        expect(JSON.parse(call[1].body)).toEqual({
+            unit_id: 7, step: 4, cycle: 2, release: 41, component_binding_id: 94, defect_reason: '螺纹破损', defect_category: null,
+        });
+    });
+
     it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
         const state = { job: { ...jobBase, inspection: sheet({ gate: { missing_items: [reference] } }) } };
         await mountTerminal(state, (path, options) => {

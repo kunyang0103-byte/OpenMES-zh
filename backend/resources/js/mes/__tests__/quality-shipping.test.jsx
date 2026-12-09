@@ -6,8 +6,10 @@ import { MotionConfig } from 'motion/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BadPartClosedLoopTab from '../pages/quality/BadPartClosedLoopTab.jsx';
 import IqcTab from '../pages/quality/IqcTab.jsx';
+import QualityPage from '../pages/quality/QualityPage.jsx';
 import SecondaryAuthModal from '../pages/quality/SecondaryAuthModal.jsx';
 import ShippingPage from '../pages/shipping/ShippingPage.jsx';
+import { AuthProvider } from '../lib/auth.jsx';
 
 let root;
 let container;
@@ -41,7 +43,7 @@ function mockApi(respond) {
             path: new URL(url, 'https://mes.test').pathname,
             query: new URL(url, 'https://mes.test').searchParams,
             method: init.method ?? 'GET',
-            body: init.body == null ? null : JSON.parse(init.body),
+            body: init.body instanceof FormData ? init.body : init.body == null ? null : JSON.parse(init.body),
         };
         requests.push(request);
         const response = respond(request);
@@ -50,8 +52,8 @@ function mockApi(respond) {
     }));
 }
 
-async function mount(element) {
-    await act(async () => root.render(<MemoryRouter><MotionConfig reducedMotion="never">{element}</MotionConfig></MemoryRouter>));
+async function mount(element, path = '/') {
+    await act(async () => root.render(<MemoryRouter initialEntries={[path]}><MotionConfig reducedMotion="never">{element}</MotionConfig></MemoryRouter>));
 }
 
 function button(text) {
@@ -91,6 +93,75 @@ async function waitFor(find) {
 }
 
 describe('质量工作台', () => {
+    it('在 FQC 深链接保留访问受限提示并允许切换到有权访问的工作项', async () => {
+        mockApi(({ path }) => {
+            if (path === `${base}/me`) return { id: 5, permissions: ['execution.quality'], roles: [] };
+            if (path === `${quality}/summary`) return {};
+            if (path === `${quality}/bad-parts`) return [];
+            throw new Error(`意外请求 ${path}`);
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=fqc');
+        await waitFor(() => container.textContent.includes('访问受限'));
+        expect(container.querySelector('[role="tabpanel"]')).toBeNull();
+        expect(requests.some(({ path }) => path === `${quality}/bad-parts` || path.endsWith('/fqc-queue'))).toBe(false);
+        await click(button('坏件闭环'));
+        await waitFor(() => container.querySelector('[role="tabpanel"]'));
+        expect(container.textContent).not.toContain('访问受限');
+    });
+
+    it('质量账号登记原装件并确认隔离，工位可由案件的工序自动确定', async () => {
+        const path = `${quality}/bad-parts`;
+        let row;
+        const can = (permission) => permission === 'execution.quality';
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === path && method === 'GET') return row ? [row] : [];
+            if (requested === path && method === 'POST') {
+                expect(body).toMatchObject({ unit_id: '15', component_id: '28', defect_reason: '裂纹' });
+                expect(body.station_id).toBeUndefined();
+                return row = { id: 7, case_no: 'BP-007', status: 'registered' };
+            }
+            if (requested === `${path}/7/quarantine-scan`) {
+                expect(body).toEqual({ bin_code: 'QUAR-01' });
+                return row = { ...row, status: 'quarantined' };
+            }
+            throw new Error(`意外请求 ${requested}`);
+        });
+        await mount(<BadPartClosedLoopTab can={can} />);
+        await click(button('+ 登记坏件'));
+        await change(field('整机 ID'), '15');
+        await change(field('原装件绑定 ID'), '28');
+        await change(field('缺陷描述'), '裂纹');
+        await submit(field('缺陷描述'));
+        await change(await waitFor(() => field('待处理隔离库位')), 'QUAR-01');
+        await submit(field('待处理隔离库位'));
+        expect(container.querySelector('ol [aria-current="step"]').textContent).toContain('发起紧急补发单');
+    });
+
+    it('提交两个补发批次和安装工位后显示复检关闭操作', async () => {
+        const path = `${quality}/bad-parts`;
+        let row = { id: 8, case_no: 'BP-008', status: 'reissued' };
+        mockApi(({ path: requested, body }) => {
+            if (requested === path) return [row];
+            if (requested === `${path}/8/reinstall`) {
+                expect(body).toEqual({ station_id: 3, replacements: [
+                    { replacement_identifier: 'LOT-A', quantity: '1' },
+                    { replacement_identifier: 'LOT-B', quantity: '1' },
+                ] });
+                return row = { ...row, status: 'reinstalled', replacement_binding_ids: [41, 42] };
+            }
+            throw new Error(`意外请求 ${requested}`);
+        });
+        await mount(<BadPartClosedLoopTab />);
+        await click(button('添加批次'));
+        await change(field('安装工位 ID（留空使用本台工序认领工位）'), '3');
+        await change(container.querySelector('[name="part-0"]'), 'LOT-A');
+        await change(container.querySelector('[name="part-1"]'), 'LOT-B');
+        await change(container.querySelector('[name="qty-0"]'), '1');
+        await change(container.querySelector('[name="qty-1"]'), '1');
+        await submit(container.querySelector('[name="part-0"]'));
+        expect(button('复检关闭')).toBeTruthy();
+    });
+
     it('显示六步流程，隔离扫码成功后发起紧急补发', async () => {
         const path = `${quality}/bad-parts`;
         let row = { id: 7, case_no: 'BP-007', status: 'registered', serial_unit_id: 15, quantity: '2', defect_reason: '接口破损' };
@@ -213,6 +284,48 @@ describe('质量工作台', () => {
         expect(button('完成检验').disabled).toBe(true);
         await submit(visual);
         expect(button('完成检验').disabled).toBe(false);
+    });
+
+    it('仅有过程质量权限也可上传 SIP 抽样照片和提交隔离处置', async () => {
+        const path = `${quality}/iqc`;
+        let row = { id: 4, status: 'pending', lot_number: 'LOT-SIP', results: [{ id: 8, required: true, is_passed: true,
+            criterion_name: '外观', criterion_type: 'visual', value_boolean: true }],
+        sample: { id: 9, required_qty: 2, accept_count: 0, reject_count: 1 } };
+        vi.stubGlobal('URL', class extends URL {
+            static createObjectURL() { return 'blob:http://localhost/sip'; }
+            static revokeObjectURL() {}
+        });
+        mockApi(({ path: requested, body }) => {
+            if (requested === path) return [row];
+            if (requested === `${path}/4`) return row;
+            if (requested === `${path}/4/sampling`) {
+                expect(body.get('sampled_qty')).toBe('2');
+                expect(body.get('photo').name).toBe('sample.png');
+                return row.sample = { ...row.sample, recorded_at: '2026-12-10', sampled_qty: 2, defective_qty: 1, photo: { url: 'photo' } };
+            }
+            if (requested === `${path}/4/complete`) return row = { ...row, status: 'fail' };
+            if (requested === `${path}/4/disposition`) {
+                expect(body.disposition).toBe('quarantine');
+                return row = { ...row, disposition: 'quarantine' };
+            }
+            if (requested.endsWith('/receiving/receipts')) return [];
+            throw new Error(`意外请求 ${requested}`);
+        });
+        await mount(<IqcTab can={(permission) => permission === 'execution.quality'} />);
+        await click(button('打开检验'));
+        await change(field('不良数'), '1');
+        await change(field('不良类别'), '外观');
+        const photo = field('抽样照片');
+        await act(async () => {
+            Object.defineProperty(photo, 'files', { value: [new File(['test'], 'sample.png', { type: 'image/png' })] });
+            photo.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await submit(photo);
+        expect(container.querySelector('img[alt="已上传抽样照片"]')).toBeTruthy();
+        await click(button('完成检验'));
+        await change(field('检验处置'), 'quarantine');
+        await submit(field('检验处置'));
+        expect(requests.some(({ path }) => path === `${quality}/iqc/4/disposition`)).toBe(true);
     });
 });
 

@@ -650,7 +650,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $url = route('operator.work-order.traveler', ['workOrder' => $this->order->id, 'unit' => $unit->id, 'tab' => '生产记录']);
         $this->get('/operator/execution?area=trace&serial=UI-001')->assertRedirect($url);
         $this->get($url)->assertOk()->assertInertia(fn ($page) => $page->component('production/WorkOrderTraveler')
-            ->where('desk.launched',1)->where('unit.psn','UI-001')->has('firstTask'));
+            ->where('desk.launched', 1)->where('unit.psn', 'UI-001')->has('firstTask'));
         $this->getJson($panel)->assertOk()->assertJsonPath('serial_work.tasks.0.unit', $unit->id);
         $this->asRole('tester')->getJson($panel)->assertJsonCount(0, 'serial_work.tasks');
         $this->get('/operator/work-order/'.$this->order->id.'/traveler?unit=0')->assertNotFound();
@@ -943,6 +943,7 @@ class SerialExecutionWorkflowTest extends TestCase
 
     public function test_batch_hold_and_quality_supplement_need_independent_clearance_and_evidence(): void
     {
+        $this->travelTo(now()->startOfSecond());
         Storage::fake('local');
         $this->setupOrder(2);
         $r = $this->receive(2, 10, '1');

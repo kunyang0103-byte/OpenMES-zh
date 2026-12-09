@@ -335,6 +335,9 @@ class StationTerminalWork
         }
         $materials = $this->production->materialProgress($unit, $plan, $step['number'], includeIdentifiers: true);
         $job['materials'] = $materials;
+        $job['installed_components'] = $unit->components()->where('tenant_id', $unit->tenant_id)->installed()
+            ->whereRelation('batchStep', 'step_number', $step['number'])->orderBy('id')
+            ->get(['id', 'identifier', 'quantity']);
         $rows = $this->sequence->progress($unit, $card, $step, $materials);
         $routeTasks = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => Execution::stepCycle($card, $step['number'])])->get();

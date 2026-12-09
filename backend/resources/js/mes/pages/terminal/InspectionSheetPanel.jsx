@@ -115,7 +115,7 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                     const min = displayInspectionDecimal(item.min, item.precision);
                     const max = displayInspectionDecimal(item.max, item.precision);
                     return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1} data-highlighted={highlight?.id === rowId || undefined}>
-                        <Pulse key={rowId + (highlight?.id === rowId ? highlight.sequence : '') + row.verdict}
+                        <Pulse
                             className="st-inspection-body" active={highlight?.id === rowId || row.verdict === 'ng'}
                             danger={row.verdict === 'ng'}>
                             <div className="st-heading">

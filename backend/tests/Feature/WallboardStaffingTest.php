@@ -75,6 +75,7 @@ class WallboardStaffingTest extends TestCase
             ...$identity, 'planned_headcount' => 7, 'actual_headcount' => 5, 'crew_multiplier' => 3, 'target_output' => 60,
         ], $this->actor);
         $this->assertSame($first->id, $second->id);
+        $this->assertGreaterThan($first->version, $second->version);
         $this->assertSame('manual', $second->source);
         $this->assertSame($this->actor->id, $second->updated_by);
         $line = $this->wallboard->snapshot($this->actor->tenant_id, '2026-12-06')['lines'][0];
@@ -95,6 +96,7 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame($this->actor->id, $second->fresh()->deleted_by_id);
         $replacement = $this->wallboard->upsertStaffing($this->actor->tenant_id, $identity, $this->actor);
         $this->assertNotSame($second->id, $replacement->id);
+        $this->assertGreaterThan($second->version, $replacement->version);
         $this->assertSame(1, ExecutionShiftStaffing::count());
     }
 
@@ -202,7 +204,7 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame($padded->id, $preview['rows'][1]['line']['id']);
         $this->assertNull($preview['rows'][2]['line']);
         $this->assertNull($preview['rows'][3]['line']);
-        $this->assertStringContainsString('ambiguous', $preview['rows'][3]['errors']['line_code'][0]);
+        $this->assertSame('该编码对应多个产线。', $preview['rows'][3]['errors']['line_code'][0]);
         $this->assertSame(2, $preview['valid_count']);
     }
 

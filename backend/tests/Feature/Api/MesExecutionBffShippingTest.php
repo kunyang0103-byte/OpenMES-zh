@@ -120,6 +120,8 @@ class MesExecutionBffShippingTest extends TestCase
         [$url, $payload] = $this->shipmentCommand($command, $tenantId);
         [$foreignUrl, $foreignPayload] = $this->shipmentCommand($command, $foreignId);
         $this->actingAs($operator)->postJson($url, $payload)->assertForbidden();
+        $this->postJson($url, [])->assertForbidden();
+        $this->postJson('/api/mes/v1/shipping/shipments', [])->assertForbidden();
 
         // A receipt recorded before the permission check was introduced still
         // carries the current access stamp for an actor lacking the grant.

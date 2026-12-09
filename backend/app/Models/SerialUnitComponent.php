@@ -70,6 +70,11 @@ class SerialUnitComponent extends Model
         return $this->belongsTo(Material::class);
     }
 
+    public function batchStep(): BelongsTo
+    {
+        return $this->belongsTo(BatchStep::class);
+    }
+
     public function workstation(): BelongsTo
     {
         return $this->belongsTo(Workstation::class);

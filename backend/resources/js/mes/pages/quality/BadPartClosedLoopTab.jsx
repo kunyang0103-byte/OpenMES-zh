@@ -128,6 +128,7 @@ function RegisterBadPart({ onSaved }) {
             <Input name="material_id" label="物料 ID" type="number" min="1" />
             <Input name="material_revision" label="物料版本" maxLength={80} />
             <Input name="step" label="工序号" type="number" min="1" />
+            <Input name="station_id" label="安装工位 ID（留空使用本台工序认领工位）" type="number" min="1" />
             <Input name="retest_step_no" label="复检工序号" type="number" min="1" />
             <Input name="quantity" label="坏件数量" type="number" min="0.001" step="0.001" />
             <Input name="defective_identifier" label="坏件条码" maxLength={128} scanner />
@@ -146,7 +147,7 @@ function BadPartCase({ row, onChange, can }) {
     const [voucher, setVoucher] = useState(null);
     const voucherId = row.emergency_voucher_id ?? voucher?.id;
     const canOperate = can('execution.operate');
-    const canQuarantine = canOperate || can('receiving.receive');
+    const canQuarantine = canOperate || can('receiving.receive') || can('execution.quality');
     const canClose = can('execution.quality');
 
     async function advance(action, body) {
@@ -229,11 +230,13 @@ function ReinstallForm({ onSubmit, busy }) {
             ...(form.get(`substitute-${id}`) && { substitute_approval_id: Number(form.get(`substitute-${id}`)) }),
         }));
         const notes = form.get('repair_notes').trim();
-        onSubmit({ replacements, ...(notes && { repair_notes: notes }) });
+        const station = form.get('station_id');
+        onSubmit({ replacements, ...(station && { station_id: Number(station) }), ...(notes && { repair_notes: notes }) });
     }
 
     return (
         <form className="grid gap-3 rounded-lg border border-mes-border p-3" onSubmit={submit}>
+            <Input name="station_id" label="安装工位 ID（留空使用本台工序认领工位）" type="number" min="1" />
             {rows.map((id) => <div className="flex flex-wrap items-end gap-2" key={id}>
                 <Input label="新件条码 / 批号" name={`part-${id}`} maxLength={128} scanner required />
                 <Input label="本批数量" name={`qty-${id}`} type="number" min="0.001" step="0.001" required={rows.length > 1} />

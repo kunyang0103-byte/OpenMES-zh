@@ -85,8 +85,9 @@ class BadPartWorkflowService
             }
 
             if ($component && ! $component->unbound_at) {
-                $station = isset($payload['station_id']) ? (int) $payload['station_id'] : null;
-                $this->trace->unbindComponent($component, $actor, $reason, $station);
+                $station = $this->installationStation($card, $step, $payload);
+                $this->trace->unbindComponent($component, $actor, $reason, $station,
+                    qualityRegistration: Execution::can($actor, Execution::QUALITY));
             }
             $rework = Execution::openRework($card);
             if ($payload['raise_hold'] ?? false) {
@@ -128,7 +129,7 @@ class BadPartWorkflowService
 
     public function scanToQuarantine(BadPartCase $case, string $binCode, User $actor): BadPartCase
     {
-        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, InspectionPermissions::RECEIVE), 403);
+        abort_unless(self::canQuarantine($actor), 403);
         $binCode = trim($binCode);
         Execution::require($binCode !== '' && mb_strlen($binCode) <= 128, 'Scan a valid quarantine bin code.');
 
@@ -152,6 +153,23 @@ class BadPartWorkflowService
 
             return $case;
         });
+    }
+
+    public static function canQuarantine(User $actor): bool
+    {
+        return Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
+            || Execution::can($actor, InspectionPermissions::RECEIVE);
+    }
+
+    private function installationStation(object $card, ?int $step, array $payload): ?int
+    {
+        if (isset($payload['station_id'])) {
+            return (int) $payload['station_id'];
+        }
+
+        return $step === null ? null : app(StationAssignments::class)->actual(
+            $card, Execution::unitStep(Execution::plan($card->release_id), $step),
+        );
     }
 
     public function requestEmergencyReissue(BadPartCase $case, User $actor, ?string $notes = null): Voucher
@@ -198,14 +216,14 @@ class BadPartWorkflowService
             $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('bad_part_case_id', $case->id)->firstOrFail();
             $line = $voucher->lines()->where('tenant_id', $actor->tenant_id)->sole();
             $card = Execution::card($unit);
-            $station = isset($payload['station_id']) ? (int) $payload['station_id'] : null;
+            $station = $this->installationStation($card, $case->step_no, $payload);
             $defaultQuantity = count($entries) === 1 ? $line->qty_requested : 1;
             $bindings = collect($entries)->map(function (array $entry) use ($unit, $case, $actor, $station, $defaultQuantity) {
                 if (isset($entry['replacement_binding_id'])) {
                     return $unit->components()->where('tenant_id', $actor->tenant_id)->installed()->findOrFail($entry['replacement_binding_id']);
                 }
                 $identifier = trim((string) ($entry['replacement_identifier'] ?? ''));
-                Execution::require($identifier !== '' && $station !== null, 'Scan each replacement identifier at its installation station.');
+                Execution::require($identifier !== '' && $station !== null, '请在本台本工序实际认领的安装工位扫描新件。');
 
                 return $this->trace->bindComponent($unit, $identifier, $actor, [
                     'step_number' => $case->step_no,

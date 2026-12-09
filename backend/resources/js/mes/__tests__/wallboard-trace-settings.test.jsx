@@ -182,18 +182,18 @@ describe('生产电视大屏与出勤', () => {
             if (url.endsWith('/import-preview')) {
                 const bad = JSON.parse(options.body).行.length > 1;
                 const rows = [{ row: 1, action: 'insert', entry, errors: {} }];
-                if (bad) rows.push({ row: 2, action: 'error', entry: null, errors: { line_code: ['无此产线'] } });
+                if (bad) rows.push({ row: 2, action: 'error', entry: null, errors: { actual_headcount: ['实到人数不能小于 0。'] } });
                 return ok({ can_import: !bad, token: bad ? null : token, rows });
             }
             expect(url).toBe(`${apiRoot}/wallboard/staffing/import`);
             return ok({ inserted: 1, updated: 0, unchanged: 0, rows: [] });
         });
-        const template = { 模板: 'execution_shift_staffing', 版本: 1, 行: [{ 产线编码: 'L07' }, { 产线编码: 'UNKNOWN' }] };
+        const template = { 模板: 'execution_shift_staffing', 版本: 1, 行: [{ 产线编码: 'L07' }, { 产线编码: 'L07', headcount: -1 }] };
         await change(field('粘贴 JSON'), JSON.stringify(template));
         await click('预览校验');
         expect(container.querySelector('.mes-badge--ok').textContent).toContain('有效');
         expect(container.querySelector('.mes-badge--danger').textContent).toBe('错误');
-        expect(container.textContent).toContain('无此产线');
+        expect(container.textContent).toContain('实到人数不能小于 0。');
         expect(button('确认原子导入').disabled).toBe(true);
         await change(field('粘贴 JSON'), JSON.stringify({ ...template, 行: template.行.slice(0, 1) }));
         await click('预览校验');

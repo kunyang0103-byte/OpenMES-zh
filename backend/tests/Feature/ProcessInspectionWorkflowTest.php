@@ -302,6 +302,11 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->check('self')->assertOk();
         $this->check('mutual', 'quality')->assertOk();
         $this->finish()->assertUnprocessable();
+        app()->setLocale('zh-CN');
+        $card = Execution::card($this->unit);
+        $plan = Execution::plan($card->release_id);
+        $this->assertContains('质量人员须先解除过程检验冻结后方可继续作业。',
+            app(\App\Services\Execution\UnitProductionService::class)->completionBlockers($this->unit, $card, $plan, Execution::unitStep($plan, 2)));
         $this->approveReinspection($release);
         // Releases made before this migration retain their proof in the quality signature.
         DB::table('execution_reworks')->where('inspection_hold_id', $hold)->update(['inspection_release' => null]);

@@ -30,7 +30,7 @@ export const pages = {
     lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
     planning: { path: '/planning', title: '生产计划', icon: ClipboardList, permissions: [planning, 'edit work orders'] },
     receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close', disposition, quality] },
-    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive, operate] },
+    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive, operate, engineer, quality] },
     inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse,
         permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },

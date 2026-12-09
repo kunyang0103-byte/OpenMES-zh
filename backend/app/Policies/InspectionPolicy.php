@@ -4,6 +4,7 @@ namespace App\Policies;
 
 use App\Models\Inspection;
 use App\Models\User;
+use App\Services\Execution\Execution;
 use App\Support\InspectionPermissions;
 
 /**
@@ -48,13 +49,14 @@ class InspectionPolicy
      */
     public function disposition(User $user, Inspection $inspection): bool
     {
-        return $user->checkPermissionTo(InspectionPermissions::DISPOSITION);
+        return $user->checkPermissionTo(InspectionPermissions::DISPOSITION) || Execution::can($user, Execution::QUALITY);
     }
 
     /** Disposition is the higher right and includes performing. */
     private function canPerform(User $user): bool
     {
         return $user->checkPermissionTo(InspectionPermissions::PERFORM)
-            || $user->checkPermissionTo(InspectionPermissions::DISPOSITION);
+            || $user->checkPermissionTo(InspectionPermissions::DISPOSITION)
+            || Execution::can($user, Execution::QUALITY);
     }
 }

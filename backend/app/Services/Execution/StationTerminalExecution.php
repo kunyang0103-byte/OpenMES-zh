@@ -373,7 +373,7 @@ class StationTerminalExecution
         Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
         try {
             $this->trace->bindComponent($unit, $code, $actor, [
-                'workstation_id' => $station->id, 'step_number' => $job['step'], 'quantity' => $quantity,
+                'workstation_id' => $station->id, 'step_number' => $job['step'], 'quantity' => $quantity, 'reject_duplicate' => true,
             ], shiftSupport: true);
         } catch (BindingException $exception) {
             Execution::require(false, $exception->getMessage());

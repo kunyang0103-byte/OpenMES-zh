@@ -69,7 +69,8 @@ export default function QualityPage() {
         iqc: hasAny(['execution.quality', 'inspections.perform', 'inspections.disposition']),
         routes: can('execution.quality'),
     })[value]);
-    const selected = available.find(({ value }) => value === params.get('tab')) ?? available[0];
+    const requested = params.get('tab');
+    const selected = requested === null ? available[0] : available.find(({ value }) => value === requested);
 
     useEffect(() => {
         if (!canSummary) return;
@@ -99,8 +100,8 @@ export default function QualityPage() {
                 ))}
             </div>}
             {summary.error && <InlineAlert tone="danger" title="质量总览读取失败">{qualityError(summary.error)}</InlineAlert>}
-            {selected ? <>
-                <AnimatedTabs tabs={available} value={selected.value} onChange={select} label="质量工作台" id="quality" />
+            {!!available.length && <AnimatedTabs tabs={available} value={selected?.value} onChange={select} label="质量工作台" id="quality" />}
+            {selected ? (
                 <AnimatePresence initial={false} mode="wait">
                     <motion.section key={selected.value} role="tabpanel" id={`quality-panel-${selected.value}`}
                         aria-labelledby={`quality-tab-${selected.value}`} initial={{ opacity: 0, y: 5 }}
@@ -110,7 +111,9 @@ export default function QualityPage() {
                         </Suspense>
                     </motion.section>
                 </AnimatePresence>
-            </> : <EmptyState title="当前账号没有可用的质量工作项" />}
+            ) : requested !== null
+                ? <InlineAlert tone="warning" title="访问受限">当前账号无法访问所选质量工作项。</InlineAlert>
+                : <EmptyState title="当前账号没有可用的质量工作项" />}
         </PageTransition>
     );
 }

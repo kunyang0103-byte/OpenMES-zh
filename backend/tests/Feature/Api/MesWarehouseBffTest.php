@@ -268,11 +268,23 @@ class MesWarehouseBffTest extends TestCase
         $this->postJson($reconcile, ['erp_reference' => 'CROSS-TENANT'])->assertNotFound();
     }
 
-    public function test_extra_and_substitute_requests_require_their_respective_approvers(): void
+    public function test_material_voucher_review_allows_extra_and_substitute_approvals_without_stock_movement(): void
     {
         $order = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data.orders.0');
         $material = $this->fixture['material'];
         $extraPath = self::WAREHOUSE.'/extra-requests';
+        $voucher = \App\Models\ExecutionMaterialVoucher::where('work_order_id', $order['id'])->sole();
+        $voucherPath = self::WAREHOUSE."/vouchers/$voucher->id";
+        $lineId = $voucher->lines()->sole()->id;
+        foreach (['engineer' => Execution::ENGINEER, 'quality' => Execution::QUALITY] as $role => $permission) {
+            $this->fixture['users'][$role]->syncPermissions([$permission]);
+            $this->useFixtureRole($role)->getJson(self::WAREHOUSE.'/vouchers')->assertOk()->assertJsonPath('data.vouchers.0.id', $voucher->id);
+            $this->getJson($voucherPath)->assertOk()->assertJsonPath('data.id', $voucher->id);
+            $this->getJson($extraPath.'?work_order_id='.$order['id'])->assertOk();
+            $this->getJson(self::WAREHOUSE.'/substitutes?work_order_id='.$order['id'])->assertOk();
+            $this->postJson("$voucherPath/lines/$lineId/issue", ['lot' => 'LOT', 'quantity' => 1])->assertForbidden();
+            $this->postJson("$voucherPath/lines/$lineId/receive", ['lot' => 'LOT', 'quantity' => 1])->assertForbidden();
+        }
         $operator = $this->useFixtureRole('operator');
         $extra = $operator->postJson($extraPath, [
             'work_order_id' => $order['id'], 'material_id' => $material->id, 'material_revision' => 'A',

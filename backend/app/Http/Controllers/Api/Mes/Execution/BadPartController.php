@@ -85,6 +85,14 @@ class BadPartController
                 abort_unless(isset($data['step']), 422, 'Select the affected operation.');
                 $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
                 app(StationAssignments::class)->at($unit, $card, $step, $actor, $terminal->id);
+                if (! isset($data['component_id']) && filled($data['defective_identifier'] ?? null)) {
+                    $identifier = app(UnitSerialisation::class)->normalize($data['defective_identifier']);
+                    $bindings = $unit->components()->where('tenant_id', $actor->tenant_id)->installed()
+                        ->whereRelation('batchStep', 'step_number', $step['number'])->where('identifier', $identifier)
+                        ->limit(2)->pluck('id');
+                    Execution::require($bindings->count() < 2, '该条码对应多个在装件，请选择原装件绑定。');
+                    $data['component_id'] = $bindings->first();
+                }
             }
             $case = $this->workflow->register([
                 ...$data, 'serial_unit_id' => $unit->id, 'step_no' => $data['step'] ?? null,
@@ -103,7 +111,7 @@ class BadPartController
         $data = $request->validated();
         $command = $request->command();
         abort_unless(match ($command) {
-            'quarantine-scan' => Execution::can($actor, Execution::OPERATE) || Execution::can($actor, InspectionPermissions::RECEIVE),
+            'quarantine-scan' => BadPartWorkflowService::canQuarantine($actor),
             'bad-part-close' => Execution::can($actor, Execution::QUALITY),
             default => Execution::can($actor, Execution::OPERATE),
         }, 403);

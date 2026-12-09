@@ -82,8 +82,8 @@ function StationCockpit({ model }) {
     const focusScanner = useCallback((force = true) => {
         if (document.querySelector('dialog[open]')) return;
         const active = document.activeElement;
-        if (!force && active !== scanner.current
-            && active?.matches('input, textarea, select, [contenteditable="true"], [data-highlighted="true"]')) return;
+        if (active !== scanner.current && active?.matches('input, textarea, select, [contenteditable="true"]')) return;
+        if (!force && active?.matches('[data-highlighted="true"]')) return;
         scanner.current?.focus({ preventScroll: true });
     }, []);
 

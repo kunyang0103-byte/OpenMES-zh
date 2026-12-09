@@ -312,6 +312,22 @@ class WallboardService
                 ...self::OCCURRENCE_RULES, 'shift_name' => self::OCCURRENCE_RULES['shift_name'].'|prohibits:shift_code',
                 'shift_code' => self::OCCURRENCE_RULES['shift_code'].($listKey === 'rows' ? '|required_without:shift_name' : ''),
                 ...self::STAFFING_RULES,
+            ], [
+                'required' => '请填写:attribute。',
+                'required_without' => '请填写:attribute或:values。',
+                'date_format' => ':attribute须为 YYYY-MM-DD 格式的有效日期。',
+                'integer' => ':attribute须为整数。',
+                'numeric' => ':attribute须为数字。',
+                'string' => ':attribute须为文本。',
+                'prohibits' => ':attribute和:other只能填写一项。',
+                'min' => ':attribute不能小于 :min。',
+                'max' => ':attribute不能超过 :max。',
+                'decimal' => ':attribute最多保留 :max 位小数。',
+                'between' => ':attribute须在 :min 至 :max 之间。',
+            ], [
+                'business_date' => '生产日期', 'line_code' => '产线编码', 'shift_code' => '班次编码', 'shift_name' => '班次',
+                'planned_headcount' => '计划人数', 'actual_headcount' => '实到人数', 'crew_multiplier' => '班组系数',
+                'target_output' => '目标产量', 'notes' => '备注',
             ])->errors()->toArray());
             $lineCode = $data['line_code'] ?? null;
             $matches = is_string($lineCode) ? $lines->filter(fn (Line $line) => $line->code === $lineCode) : collect();
@@ -324,7 +340,7 @@ class WallboardService
             }
             $line = $matches->count() === 1 ? $matches->first() : null;
             if (! $line && ! isset($rowErrors['line_code'])) {
-                $rowErrors['line_code'][] = $matches->isEmpty() ? 'No active line matches this code.' : 'The line is ambiguous.';
+                $rowErrors['line_code'][] = $matches->isEmpty() ? '该编码没有对应的启用产线。' : '该编码对应多个产线。';
             }
             if ($line && ! array_intersect_key($rowErrors, self::OCCURRENCE_RULES)) {
                 try {
@@ -342,7 +358,7 @@ class WallboardService
             ->groupBy(fn (array $row) => json_encode([$row['line']['id'], $row['data']['business_date'], $row['data']['shift_name']], JSON_THROW_ON_ERROR));
         foreach ($occurrences->filter(fn (Collection $group) => $group->count() > 1) as $group) {
             foreach ($group as $row) {
-                $rows[$row['index']]['errors']['line_code'][] = 'This line, date, and shift appear more than once.';
+                $rows[$row['index']]['errors']['line_code'][] = '同一产线、生产日期和班次重复出现。';
             }
         }
         $invalidRows = collect($rows)->where('errors', '!=', [])->count();
@@ -433,9 +449,9 @@ class WallboardService
             $alias = mb_strtolower(trim((string) $key));
             $field = $aliases[$alias] ?? null;
             if ($field === null) {
-                $errors['unknown'][] = 'Unknown field: '.$key;
+                $errors['unknown'][] = '无法识别字段「'.$key.'」。';
             } elseif (array_key_exists($field, $data)) {
-                $errors[$field][] = 'Multiple keys were supplied for this field.';
+                $errors[$field][] = '字段「'.$key.'」与「'.$keys[$field].'」重复。';
             } else {
                 $data[$field] = is_string($value) && $field !== 'notes' ? trim($value) : $value;
                 $keys[$field] = $alias;
@@ -467,7 +483,7 @@ class WallboardService
             }
         }
 
-        throw ValidationException::withMessages([$field => 'The shift could not be resolved uniquely for this line and business date.']);
+        throw ValidationException::withMessages([$field => '无法根据该产线和生产日期唯一确定班次。']);
     }
 
     private function lines(?int $tenantId): Builder
@@ -482,11 +498,17 @@ class WallboardService
 
     private function saveStaffing(?int $tenantId, array $data, User $actor, string $source): ExecutionShiftStaffing
     {
-        return $this->staffing($tenantId)->updateOrCreate([
+        $identity = [
             'tenant_id' => $tenantId, 'business_date' => $data['business_date'], 'line_id' => $data['line_id'], 'shift_name' => $data['shift_name'],
-        ], [
+        ];
+        $row = $this->staffing($tenantId)->lockForUpdate()->firstOrNew($identity);
+        $row->fill([
             ...$data, 'source' => $source, 'updated_by' => $actor->id, 'shift_id' => $data['shift_id'] ?? null,
             'template_name' => $data['template_name'] ?? null, 'raw_payload' => $data['raw_payload'] ?? null,
         ]);
+        $row->version = 1 + ($row->exists ? $row->version : (int) $this->staffing($tenantId)->onlyTrashed()->where($identity)->max('version'));
+        $row->save();
+
+        return $row;
     }
 }

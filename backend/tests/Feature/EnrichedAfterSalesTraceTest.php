@@ -230,7 +230,14 @@ class EnrichedAfterSalesTraceTest extends TestCase
                 ->where('trace.tests.2.sha256', null)
                 ->where('trace.tests.3.filename', null)->where('trace.tests.3.evidence', null)
                 ->where('trace.tests.3.sha256', null));
-        $this->get('/after-sales/evidence/'.$tests[0].'?serial='.$unit->serial_no)->assertOk()->assertContent('Evidence for RUN-1');
+        $url = '/after-sales/evidence/'.$tests[0].'?serial='.$unit->serial_no;
+        $this->get($url)->assertOk()->assertContent('Evidence for RUN-1')->assertHeader('Content-Disposition', 'attachment; filename=RUN-1.json');
+        $report = DB::table('execution_test_reports')->where('run_key', 'RUN-1');
+        $report->update(['filename' => '../压力测试.txt']);
+        $this->get($url)->assertOk()->assertContent('Evidence for RUN-1')
+            ->assertHeader('Content-Disposition', 'attachment; filename=test-evidence-'.$tests[0].".txt; filename*=utf-8''".rawurlencode('压力测试.txt'));
+        $report->update(['filename' => 'original-without-extension']);
+        $this->get($url)->assertOk()->assertHeader('Content-Disposition', 'attachment; filename=test-evidence-'.$tests[0].'.bin');
         foreach (array_slice($tests, 1) as $test) {
             $this->get('/after-sales/evidence/'.$test.'?serial='.$unit->serial_no)->assertNotFound();
         }
