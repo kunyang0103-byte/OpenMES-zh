@@ -418,7 +418,7 @@ class EngineeringChangeService
 
     private function graphSteps(array $plan): array
     {
-        $bom = collect($plan['bom'])->groupBy('step');
+        $bom = collect($plan['bom'] ?? [])->groupBy('step');
         $direct = collect(Execution::directBom($plan))->groupBy('step');
         $conditions = $this->optionConditions($plan);
         $steps = [];
@@ -487,7 +487,7 @@ class EngineeringChangeService
         $after = collect($target['steps'])->keyBy('number');
         foreach ($before->keys()->merge($after->keys())->unique()->sort() as $number) {
             if ($before->get($number) != $after->get($number)
-                || collect($prior['bom'])->where('step', $number)->values()->all() != collect($target['bom'])->where('step', $number)->values()->all()) {
+                || collect($prior['bom'] ?? [])->where('step', $number)->values()->all() != collect($target['bom'] ?? [])->where('step', $number)->values()->all()) {
                 return (int) $number;
             }
         }

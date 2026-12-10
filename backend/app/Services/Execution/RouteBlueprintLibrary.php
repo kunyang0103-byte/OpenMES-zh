@@ -39,7 +39,7 @@ class RouteBlueprintLibrary
                 'id' => $id, 'name' => $blueprint['name'], 'summary' => $blueprint['summary'],
                 'stage_count' => count($stages), 'step_count' => count($steps), 'stage_counts' => $stages,
                 'preview' => [
-                    'doc_code' => 'JRNKZD-STD', 'trial_bom' => $blueprint['bom'],
+                    'doc_code' => 'SOP-CDU-STD', 'trial_bom' => $blueprint['bom'],
                     'inspection_item_count' => array_sum(array_map(fn ($step) => count($step['items']), $steps)),
                     'steps' => array_map(fn ($step) => array_intersect_key($step, array_flip(['id', 'name', 'stage', 'depends_on'])), $steps),
                 ],
@@ -84,7 +84,7 @@ class RouteBlueprintLibrary
         }
 
         return [
-            'title' => $blueprint['name'], 'notes' => $blueprint['summary'], 'doc_code' => 'JRNKZD-STD', 'doc_revision' => 'A0',
+            'title' => $blueprint['name'], 'notes' => $blueprint['summary'], 'doc_code' => 'SOP-CDU-STD', 'doc_revision' => 'A0',
             'general_standards' => '按批准的图纸和作业标准核对物料、工具校准状态及工装。开工前落实防护、区域隔离和能量管控。按顺序确认自检与专检；异常停作并按不合格流向复检。作业结束清理工位并保留过程记录。',
             'line_id' => $line?->id, 'source' => $source, 'trial_ref' => $source === 'trial' ? $id : null,
             'steps' => $steps, 'graph' => ['version' => 1, 'edges' => $edges], 'bom' => $bom,

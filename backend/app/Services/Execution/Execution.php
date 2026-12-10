@@ -67,7 +67,7 @@ class Execution
 
     public static function directBom(array $plan): array
     {
-        return $plan['direct_bom'] ?? $plan['bom'];
+        return $plan['direct_bom'] ?? $plan['bom'] ?? [];
     }
 
     public static function requiresMaterialBinding(array $item): bool
