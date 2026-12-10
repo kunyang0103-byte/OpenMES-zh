@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../lib/api.js';
-import { AnimatedDrawer, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -91,6 +91,113 @@ function ProductEditor({ editor, templates, mutation, onClose, onSave }) {
     );
 }
 
+function QuickStartModal({ open, products, onClose }) {
+    const navigate = useNavigate();
+    const [blueprints, setBlueprints] = useState([]);
+    const [lines, setLines] = useState([]);
+    const [loadingMeta, setLoadingMeta] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [reuse, setReuse] = useState(false);
+    const [blueprint, setBlueprint] = useState('');
+
+    useEffect(() => {
+        if (!open) return;
+        const controller = new AbortController();
+        setLoadingMeta(true);
+        setError(null);
+        Promise.all([
+            api(`${ENGINEERING_API}/route-blueprints`, { signal: controller.signal }).then((res) => res.data ?? []),
+            api(`${ENGINEERING_API}/lines?per_page=100`, { signal: controller.signal }).then((res) => res.data ?? []),
+        ]).then(([nextBlueprints, nextLines]) => {
+            if (controller.signal.aborted) return;
+            setBlueprints(nextBlueprints);
+            setLines(nextLines.filter((line) => line.is_active !== false));
+        }).catch((failure) => {
+            if (!controller.signal.aborted) setError(failure);
+        }).finally(() => {
+            if (!controller.signal.aborted) setLoadingMeta(false);
+        });
+        return () => controller.abort();
+    }, [open]);
+
+    async function submit(event) {
+        event.preventDefault();
+        if (busy) return;
+        const form = new FormData(event.currentTarget);
+        const body = {
+            code: String(form.get('code') ?? '').trim(),
+            name: String(form.get('name') ?? '').trim(),
+            revision_code: String(form.get('revision_code') ?? '').trim(),
+            unit_of_measure: String(form.get('unit_of_measure') ?? '').trim() || 'pcs',
+            reuse_existing_product: reuse,
+        };
+        const templateName = String(form.get('template_name') ?? '').trim();
+        const description = String(form.get('description') ?? '').trim();
+        const lineId = form.get('line_id');
+        if (templateName) body.template_name = templateName;
+        if (description) body.description = description;
+        if (lineId) body.line_id = Number(lineId);
+        if (blueprint) body.blueprint = blueprint;
+        setBusy(true);
+        setError(null);
+        try {
+            const { data } = await api(`${ENGINEERING_API}/products/quick-start`, { method: 'POST', body });
+            onClose();
+            navigate(`/engineering/routes/${data.route_revision_id}`);
+        } catch (failure) {
+            setError(failure);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    const activeProducts = products.filter((item) => item.is_active);
+    const chosenBlueprint = blueprints.find((item) => item.id === blueprint);
+
+    return (
+        <AnimatedModal open={open} title="新产品一键向导" onClose={() => { if (!busy) onClose(); }}>
+            {open && <form className="mes-form" onSubmit={submit}>
+                <EngineeringError error={error} title="一键建档失败" />
+                {loadingMeta && <p className="mes-muted" role="status">正在加载工艺蓝图与产线…</p>}
+                <fieldset className="mes-form" disabled={busy}>
+                    <label className="flex items-center gap-2 text-sm">
+                        <input type="checkbox" checked={reuse} onChange={(event) => setReuse(event.target.checked)} />
+                        基于已有启用产品新增版本与路线
+                    </label>
+                    {reuse && activeProducts.length > 0 ? (
+                        <Select label="已有产品编码" name="code" required options={[
+                            { value: '', label: '请选择已有产品' },
+                            ...activeProducts.map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })),
+                        ]} />
+                    ) : (
+                        <Input label="产品编码" name="code" maxLength={50} placeholder="如 CDU-300" required />
+                    )}
+                    <Input label="产品名称" name="name" maxLength={255} placeholder="如 3.0MW 液冷 CDU" required />
+                    <div className="grid grid-cols-2 gap-3">
+                        <Input label="版本编码" name="revision_code" defaultValue="A0" maxLength={50} pattern="[A-Za-z0-9.\-]+" required />
+                        <Input label="计量单位" name="unit_of_measure" defaultValue="pcs" maxLength={20} />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                        <Input label="工艺模板名称（可选）" name="template_name" maxLength={255} placeholder="默认同产品名称" />
+                        <Select label="默认产线（可选）" name="line_id" options={[
+                            { value: '', label: '自动匹配或暂不指定' },
+                            ...lines.map((line) => ({ value: line.id, label: `${line.code} · ${line.name}` })),
+                        ]} />
+                    </div>
+                    <Select label="初始工艺蓝图" name="blueprint" value={blueprint} onChange={(event) => setBlueprint(event.target.value)} options={[
+                        { value: '', label: '空白工艺路线（从零编排）' },
+                        ...blueprints.map((item) => ({ value: item.id, label: `${item.name}（${item.step_count} 工序）` })),
+                    ]} />
+                    {chosenBlueprint && <InlineAlert title={chosenBlueprint.name}>{chosenBlueprint.summary}</InlineAlert>}
+                    <Input label="产品说明（可选）" name="description" maxLength={255} />
+                </fieldset>
+                <SaveActions busy={busy} onCancel={onClose} />
+            </form>}
+        </AnimatedModal>
+    );
+}
+
 export function ProductsPage() {
     const permissions = useEngineeringPermissions();
     const products = useEngineeringData(permissions.read ? '/products' : null, { list: true });
@@ -103,6 +210,7 @@ export function ProductsPage() {
     const [bomTemplate, setBomTemplate] = useState(null);
     const [bomOpen, setBomOpen] = useState(false);
     const [materialsOpen, setMaterialsOpen] = useState(false);
+    const [quickStartOpen, setQuickStartOpen] = useState(false);
 
     const term = query.trim().toLowerCase();
     const visibleProducts = (products.data ?? []).filter((product) => (
@@ -232,9 +340,14 @@ export function ProductsPage() {
         <PageTransition className="mes-stack mes-numeric">
             <header className="mes-page-heading mes-page-heading--row">
                 <h1>产品主数据</h1>
-                <Button variant="secondary" disabled={!permissions.materialRead || busy}
-                    title={!permissions.materialRead ? '需要物料读取权限' : undefined}
-                    onClick={() => setMaterialsOpen(true)}>物料主数据</Button>
+                <div className="mes-button-row">
+                    {permissions.productEngineering && (
+                        <Button disabled={busy} onClick={() => setQuickStartOpen(true)}>新产品一键向导</Button>
+                    )}
+                    <Button variant="secondary" disabled={!permissions.materialRead || busy}
+                        title={!permissions.materialRead ? '需要物料读取权限' : undefined}
+                        onClick={() => setMaterialsOpen(true)}>物料主数据</Button>
+                </div>
             </header>
             {!permissions.read ? <AccessDenied title="产品主数据" /> : <>
                 <InlineAlert title="新产品投产流程">
@@ -325,6 +438,7 @@ export function ProductsPage() {
             {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={bomTemplate} products={products.data ?? []}
                 onClose={() => setBomOpen(false)} />}
             <MaterialsDrawer open={materialsOpen} onClose={() => setMaterialsOpen(false)} />
+            <QuickStartModal open={quickStartOpen} products={products.data ?? []} onClose={() => setQuickStartOpen(false)} />
         </PageTransition>
     );
 }

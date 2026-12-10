@@ -22,7 +22,7 @@ export function layoutRoute(steps, edges) {
 }
 
 function StepNode({ data, selected }) {
-    const { step, binding, parallel, counters, problems } = data;
+    const { step, binding, parallel, badges, counters, problems } = data;
     return <article className={'rd-node' + (selected ? ' rd-node--selected' : '') + (problems.length ? ' rd-node--invalid' : '')}
         style={{ width: nodeWidth, minHeight: nodeHeight }} title={problems.join('\n')}>
         <Handle type="target" position={Position.Left} />
@@ -31,6 +31,7 @@ function StepNode({ data, selected }) {
         <div className="rd-node-pills">
             <span className="rd-pill">{binding}</span>
             {parallel && <span className="rd-pill rd-pill--teal"><GitFork size={12} />{parallel}</span>}
+            {badges.map(([label, tone]) => <span key={label} className={'rd-pill' + (tone ? ` rd-pill--${tone}` : '')}>{label}</span>)}
         </div>
         <div className="rd-node-counters">{counters.map(([Icon, label]) => <span key={label}><Icon size={13} />{label}</span>)}</div>
         <Handle type="source" position={Position.Right} />
@@ -60,12 +61,19 @@ export default function RouteFlowCanvas({
             || graph.edges.some(({ from, to }) => to === step.id && graph.edges.some((edge) => edge.from === from && edge.to !== to));
         const binding = step.station_id ? '工位 · ' + nameOf(data.stations, step.station_id)
             : step.capability_id ? '能力 · ' + nameOf(data.capabilities, step.capability_id) : '待设置工位';
+        const badges = [
+            step.stage === 'offline' && ['离线预装', 'teal'],
+            step.join_mode === 'any' && ['任一汇聚', ''],
+            (step.min_operators ?? 1) > 1 && [`≥${step.min_operators}人协同`, ''],
+            (step.required_certifications?.length ?? 0) > 0 && [`持证(${step.required_certifications.length})`, ''],
+            step.failure_routing?.mode === 'route_back' && ['NG回退', 'danger'],
+        ].filter(Boolean);
         return {
             id: step.id, type: 'step', position: graph.positions[step.id] ?? defaultPositions[step.id],
             selected: selected === step.id,
             ariaLabel: '工序 ' + (step.name || step.id),
             data: {
-                step, binding, parallel: hasPreassembly ? '预装' : hasParallel ? '并行' : '',
+                step, binding, badges, parallel: hasPreassembly ? '预装' : hasParallel ? '并行' : '',
                 problems: problems[step.id] ?? [],
                 counters: [
                     [Box, '物料 ' + materialCount], [ClipboardCheck, '检验表 ' + sheets],
@@ -117,12 +125,27 @@ export default function RouteFlowCanvas({
         };
     }, [focusRequest, selected]);
 
-    const edges = useMemo(() => graph.edges.map((edge) => ({
-        id: edgeKey(edge), source: edge.from, target: edge.to, type: 'smoothstep',
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#0d9488' },
-        style: { stroke: '#0d9488', strokeWidth: 2 },
-        ariaLabel: edge.from + ' → ' + edge.to,
-    })), [graph.edges]);
+    const stepIds = useMemo(() => new Set(steps.map(({ id }) => id)), [steps]);
+    const edges = useMemo(() => {
+        const dagEdges = graph.edges.map((edge) => ({
+            id: edgeKey(edge), source: edge.from, target: edge.to, type: 'smoothstep',
+            markerEnd: { type: MarkerType.ArrowClosed, color: '#0d9488' },
+            style: { stroke: '#0d9488', strokeWidth: 2 },
+            ariaLabel: edge.from + ' → ' + edge.to,
+        }));
+        const ngEdges = steps.flatMap((step) => {
+            const target = step.failure_routing?.target_step_id;
+            if (step.failure_routing?.mode !== 'route_back' || !target || !stepIds.has(target)) return [];
+            return [{
+                id: `ng-back:${step.id}->${target}`, source: step.id, target, type: 'smoothstep',
+                selectable: false, animated: false, label: 'NG回退',
+                markerEnd: { type: MarkerType.ArrowClosed, color: '#dc2626' },
+                style: { stroke: '#dc2626', strokeWidth: 1.75, strokeDasharray: '6 4' },
+                ariaLabel: `${step.id} NG回退 → ${target}`,
+            }];
+        });
+        return [...dagEdges, ...ngEdges];
+    }, [graph.edges, steps, stepIds]);
 
     return <div ref={canvas} className="rd-canvas" aria-label="工艺路线画布"
         onDragOver={(event) => {
@@ -143,7 +166,7 @@ export default function RouteFlowCanvas({
             onNodesChange={handleNodesChange}
             onNodeClick={(_event, node) => onSelect(node.id)}
             onPaneClick={() => onSelect(null)}
-            onEdgeClick={(_event, edge) => { if (!readOnly) onRemoveEdge(edge.id); }}
+            onEdgeClick={(_event, edge) => { if (!readOnly && !String(edge.id).startsWith('ng-back:')) onRemoveEdge(edge.id); }}
             onConnect={({ source, target }) => onConnect({ from: source, to: target })}
             nodesDraggable={!readOnly} nodesConnectable={!readOnly} edgesReconnectable={false}
             deleteKeyCode={null} multiSelectionKeyCode={null} fitView minZoom={0.15} maxZoom={2}

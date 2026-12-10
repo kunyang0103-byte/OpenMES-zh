@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { X } from 'lucide-react';
+import { Plus, Trash2, X } from 'lucide-react';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { newOperationId } from '../../lib/api.js';
 import { ActionParameters, choices, moveItem, numberOrNull, OrderButtons, referenceChoices } from './InspectionSheetBuilder.jsx';
+import RouteSopMediaSection from './RouteSopMediaSection.jsx';
 
 export const actionLabels = {
     inspection_sheet: '过程检验表', bind_final_sn: '贴最终 SN', material_bind: '物料扫码安装',
@@ -120,7 +121,122 @@ function ActionEntry({ action, version, frozen, testReport, step, index, readOnl
     </section>;
 }
 
-function Inspector({ step, data, design, problems, readOnly, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate, onPresetStart }) {
+const omitEmpty = (obj, key, value) => {
+    const empty = value == null || value === '' || (Array.isArray(value) && value.length === 0);
+    if (empty) {
+        const next = { ...obj };
+        delete next[key];
+        return next;
+    }
+    return { ...obj, [key]: value };
+};
+
+function ConditionEditor({ step, graph, condition, onCondition }) {
+    const options = graph.options ?? [];
+    if (!options.length) return null;
+    const isMulti = Boolean(condition?.rules);
+    const rules = isMulti ? condition.rules
+        : condition?.option ? [{ option: condition.option, operator: 'eq', equals: condition.equals }] : [];
+    const optMap = new Map(options.map((entry) => [entry.id, entry]));
+
+    function applyRules(nextRules, nextMatch = condition?.match ?? 'all') {
+        const valid = nextRules.filter((rule) => rule.option && rule.equals);
+        if (!valid.length) {
+            onCondition(null);
+            return;
+        }
+        if (valid.length === 1 && (valid[0].operator ?? 'eq') === 'eq' && nextMatch === 'all') {
+            onCondition({ step_id: step.id, option: valid[0].option, equals: valid[0].equals });
+            return;
+        }
+        onCondition({
+            step_id: step.id,
+            match: nextMatch,
+            rules: valid.map((rule) => ({ option: rule.option, equals: rule.equals, operator: rule.operator ?? 'eq' })),
+        });
+    }
+
+    if (!isMulti && rules.length <= 1) {
+        const currentOption = optMap.get(condition?.option);
+        return <div className="rd-fields">
+            <Select label="适用选配项" value={condition?.option ?? ''} options={[{ value: '', label: '所有产品配置' },
+                ...options.map(({ id, label }) => ({ value: id, label: label || id }))]}
+                onChange={(event) => {
+                    const next = optMap.get(event.target.value);
+                    onCondition(next ? { step_id: step.id, option: next.id, equals: next.selected ?? next.values?.[0]?.id ?? '' } : null);
+                }} />
+            {currentOption && <div className="rd-row">
+                <Select label="适用选配值" value={condition.equals}
+                    options={(currentOption.values ?? []).map(({ id, label }) => ({ value: id, label: label || id }))}
+                    onChange={(event) => onCondition({ ...condition, equals: event.target.value })} />
+                <Button variant="ghost" onClick={() => onCondition({
+                    step_id: step.id, match: 'all', rules: [{ option: condition.option, operator: 'eq', equals: condition.equals }],
+                })}>升级多条件</Button>
+            </div>}
+        </div>;
+    }
+
+    return <details className="rd-box rd-fields" open>
+        <summary>多条件选配规则（{rules.length} 条）</summary>
+        <Select label="条件匹配方式" value={condition?.match ?? 'all'}
+            options={choices({ all: '同时满足以下全部条件 (AND)', any: '满足以下任一条件即可 (OR)' })}
+            onChange={(event) => applyRules(rules, event.target.value)} />
+        {rules.map((rule, index) => {
+            const opt = optMap.get(rule.option) ?? options[0];
+            const updateRule = (changes) => applyRules(rules.map((entry, idx) => idx === index ? { ...entry, ...changes } : entry));
+            return <div key={index} className="rd-box rd-fields">
+                <Select label={'选配项 #' + (index + 1)} value={rule.option}
+                    options={options.map(({ id, label }) => ({ value: id, label: label || id }))}
+                    onChange={(event) => {
+                        const nextOpt = optMap.get(event.target.value);
+                        updateRule({ option: event.target.value, equals: nextOpt?.selected ?? nextOpt?.values?.[0]?.id ?? '' });
+                    }} />
+                <div className="rd-grid">
+                    <Select label="判断" value={rule.operator ?? 'eq'} options={choices({ eq: '等于', neq: '不等于' })}
+                        onChange={(event) => updateRule({ operator: event.target.value })} />
+                    <Select label="选配值" value={rule.equals}
+                        options={(opt?.values ?? []).map(({ id, label }) => ({ value: id, label: label || id }))}
+                        onChange={(event) => updateRule({ equals: event.target.value })} />
+                </div>
+                <Button variant="ghost" onClick={() => applyRules(rules.filter((_, idx) => idx !== index))}>移除此条件</Button>
+            </div>;
+        })}
+        <Button variant="secondary" disabled={rules.length >= 12 || !options.length} onClick={() => {
+            const first = options[0];
+            applyRules([...rules, { option: first.id, operator: 'eq', equals: first.selected ?? first.values?.[0]?.id ?? '' }]);
+        }}><Plus size={14} />增加一条规则</Button>
+    </details>;
+}
+
+function StringListEditor({ label, items = [], onChange, placeholder, quickItems = [], addLabel = '添加' }) {
+    const [draft, setDraft] = useState('');
+    const add = (value) => {
+        const cleaned = value.trim();
+        if (!cleaned || items.includes(cleaned)) return;
+        onChange([...items, cleaned]);
+        setDraft('');
+    };
+    return <div className="rd-fields">
+        <span className="text-sm font-medium">{label}</span>
+        {items.length > 0 && <div className="flex flex-wrap gap-1">
+            {items.map((entry) => <span key={entry} className="rd-pill rd-pill--teal">
+                {entry}
+                <button type="button" aria-label={`移除 ${entry}`} onClick={() => onChange(items.filter((item) => item !== entry))}>×</button>
+            </span>)}
+        </div>}
+        <div className="rd-row">
+            <Input aria-label={label} placeholder={placeholder} maxLength={80} value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); add(draft); } }} />
+            <Button variant="secondary" disabled={!draft.trim()} onClick={() => add(draft)}>{addLabel}</Button>
+        </div>
+        {quickItems.length > 0 && <div className="mes-button-row">
+            {quickItems.map((quick) => <Button key={quick} variant="ghost" disabled={items.includes(quick)} onClick={() => add(quick)}>+ {quick}</Button>)}
+        </div>}
+    </div>;
+}
+
+function Inspector({ step, revisionId, data, design, problems, readOnly, onClose, onChange, onRename, onRemove, onCondition, onSaveTemplate, onPresetStart }) {
     const reduced = useReducedMotion();
     const [binding, setBinding] = useState(step.station_id ? 'station' : 'capability');
     const [actionId, setActionId] = useState('');
@@ -128,11 +244,11 @@ function Inspector({ step, data, design, problems, readOnly, onClose, onChange, 
     const graph = design.graph;
     const frozen = data.published?.steps?.find(({ id }) => id === step.id);
     const condition = graph.conditions.find(({ step_id }) => step_id === step.id);
-    const option = graph.options.find(({ id }) => id === condition?.option);
     const stations = byStation(data.stations, design.line_id);
     const patch = (changes) => onChange((current) => ({
         ...current, ...(typeof changes === 'function' ? changes(current) : changes),
     }));
+    const patchClean = (key, value) => patch((current) => omitEmpty(current, key, value));
     const field = (key) => ({ value: step[key] ?? '', onChange: (event) => patch({ [key]: event.target.value }) });
     const actions = data.actions ?? [];
     const addAction = () => {
@@ -141,6 +257,10 @@ function Inspector({ step, data, design, problems, readOnly, onClose, onChange, 
         patch({ actions: [...step.actions, { id: 'act_' + newOperationId().replaceAll('-', ''), action_version_id: version.id }] });
         setActionId('');
     };
+    const otherSteps = design.steps.filter((other) => other.id !== step.id);
+    const tools = step.tools ?? [];
+    const consumables = step.consumables ?? [];
+    const failureRouting = step.failure_routing;
 
     return <motion.aside className="rd-inspector" aria-label="工序属性" initial={reduced ? false : { x: 24, opacity: 0 }}
         animate={{ x: 0, opacity: 1 }} exit={{ x: 24, opacity: 0 }} transition={{ duration: 0.18 }}>
@@ -180,16 +300,126 @@ function Inspector({ step, data, design, problems, readOnly, onClose, onChange, 
                     ? <ReferenceSelect label="工位能力（推荐用于多产线）" rows={data.capabilities} value={step.capability_id}
                         onChange={(capability_id) => patch({ capability_id })} />
                     : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id} onChange={(station_id) => patch({ station_id })} />}
-                <Select label="适用选配项" value={condition?.option ?? ''} options={[{ value: '', label: '所有产品配置' },
-                    ...graph.options.map(({ id, label }) => ({ value: id, label: label || id }))]}
-                    onChange={(event) => {
-                        const next = graph.options.find(({ id }) => id === event.target.value);
-                        onCondition(next && { step_id: step.id, option: next.id, equals: next.selected ?? next.values?.[0]?.id ?? '' });
-                    }} />
-                {option && <Select label="适用选配值" value={condition.equals} options={(option.values ?? []).map(({ id, label }) => ({ value: id, label: label || id }))}
-                    onChange={(event) => onCondition({ ...condition, equals: event.target.value })} />}
+                <div className="rd-grid">
+                    <Select label="生产阶段" value={step.stage ?? 'online'}
+                        options={choices({ online: '在线组装', offline: '离线预装' })}
+                        onChange={(event) => patchClean('stage', event.target.value === 'online' ? null : event.target.value)} />
+                    <Select label="前置汇聚方式" value={step.join_mode ?? 'all'}
+                        options={choices({ all: '全部前置完工', any: '任一前置完工 (OR)' })}
+                        onChange={(event) => patchClean('join_mode', event.target.value === 'all' ? null : event.target.value)} />
+                </div>
+                <ConditionEditor step={step} graph={graph} condition={condition} onCondition={onCondition} />
                 <Input label="IPQC 巡检频率" hint="每生产 N 台巡检一次，0 表示关闭。" type="number" min="0" max="999999"
                     value={step.ipqc_every ?? 0} onChange={(event) => patch({ ipqc_every: numberOrNull(event.target.value) })} />
+
+                <details className="rd-box rd-fields">
+                    <summary><strong>富图文 SOP、工具与辅料</strong></summary>
+                    <label className="mes-field">安全注意事项<textarea className="mes-input" rows="2" maxLength={2000}
+                        value={step.safety_notes ?? ''} onChange={(event) => patchClean('safety_notes', event.target.value)}
+                        placeholder="如 高压测试需双人协同，严禁带电触碰端子" /></label>
+                    <StringListEditor label="防护用品 (PPE)" items={step.ppe ?? []}
+                        onChange={(list) => patchClean('ppe', list)}
+                        quickItems={['绝缘手套', '安全帽', '防砸鞋', '护目镜']} placeholder="如 绝缘鞋" />
+                    <div className="rd-fields">
+                        <span className="text-sm font-medium">工装与扭矩工具</span>
+                        {tools.map((tool, idx) => <div key={idx} className="rd-box rd-fields">
+                            <div className="rd-grid">
+                                <Input label="工具名称" maxLength={100} value={tool.name ?? ''}
+                                    onChange={(e) => patchClean('tools', tools.map((t, i) => i === idx ? { ...t, name: e.target.value } : t))} />
+                                <Input label="型号 / 规格" maxLength={100} value={tool.model ?? ''}
+                                    onChange={(e) => patchClean('tools', tools.map((t, i) => i === idx ? omitEmpty(t, 'model', e.target.value) : t))} />
+                            </div>
+                            <div className="rd-row">
+                                <Input label="数量" type="number" min="1" max="999" value={tool.quantity ?? 1}
+                                    onChange={(e) => patchClean('tools', tools.map((t, i) => i === idx ? { ...t, quantity: numberOrNull(e.target.value) ?? 1 } : t))} />
+                                <Button variant="ghost" onClick={() => patchClean('tools', tools.filter((_, i) => i !== idx))}><Trash2 size={14} />删除</Button>
+                            </div>
+                        </div>)}
+                        <Button variant="secondary" disabled={tools.length >= 30}
+                            onClick={() => patchClean('tools', [...tools, { name: '', quantity: 1 }])}>添加工具</Button>
+                    </div>
+                    <div className="rd-fields">
+                        <span className="text-sm font-medium">辅料清单</span>
+                        {consumables.map((item, idx) => <div key={idx} className="rd-box rd-fields">
+                            <div className="rd-grid">
+                                <Input label="辅料名称" maxLength={120} value={item.name ?? ''}
+                                    onChange={(e) => patchClean('consumables', consumables.map((c, i) => i === idx ? { ...c, name: e.target.value } : c))} />
+                                <Input label="辅料编码（可选）" maxLength={80} value={item.code ?? ''}
+                                    onChange={(e) => patchClean('consumables', consumables.map((c, i) => i === idx ? omitEmpty(c, 'code', e.target.value) : c))} />
+                            </div>
+                            <div className="rd-row">
+                                <Input label="用量说明" maxLength={80} value={item.qty_note ?? ''} placeholder="如 按需 / 2 ml"
+                                    onChange={(e) => patchClean('consumables', consumables.map((c, i) => i === idx ? omitEmpty(c, 'qty_note', e.target.value) : c))} />
+                                <Button variant="ghost" onClick={() => patchClean('consumables', consumables.filter((_, i) => i !== idx))}><Trash2 size={14} />删除</Button>
+                            </div>
+                        </div>)}
+                        <Button variant="secondary" disabled={consumables.length >= 40}
+                            onClick={() => patchClean('consumables', [...consumables, { name: '' }])}>添加辅料</Button>
+                    </div>
+                    <RouteSopMediaSection revisionId={revisionId} stepId={step.id} selectedIds={step.sop_media_ids ?? []}
+                        readOnly={readOnly} onChangeIds={(ids) => patchClean('sop_media_ids', ids)} />
+                </details>
+
+                <details className="rd-box rd-fields">
+                    <summary><strong>安全定岗与持证门禁</strong></summary>
+                    <div className="rd-grid">
+                        <Input label="最少上岗人数（双人监护设为 2）" type="number" min="1" max="10"
+                            value={step.min_operators ?? 1}
+                            onChange={(e) => {
+                                const count = numberOrNull(e.target.value);
+                                patchClean('min_operators', !count || count <= 1 ? null : count);
+                            }} />
+                        <Input label="岗位定编人数（可选）" type="number" min="1" max="50"
+                            value={step.role_headcount ?? ''}
+                            onChange={(e) => patchClean('role_headcount', numberOrNull(e.target.value))} />
+                    </div>
+                    <StringListEditor label="上岗必持资质证书" items={step.required_certifications ?? []}
+                        onChange={(list) => patchClean('required_certifications', list)}
+                        quickItems={['电工证', '焊工证', '行车工证']} placeholder="如 ELECTRICIAN" />
+                    <StringListEditor label="可交叉顶岗工位（可选）" items={step.cross_role_stations ?? []}
+                        onChange={(list) => patchClean('cross_role_stations', list)} placeholder="如 管路预装岗" />
+                </details>
+
+                <details className="rd-box rd-fields">
+                    <summary><strong>NG 异常流转与级联重检</strong></summary>
+                    <Select label="NG 触发后处置路由" value={failureRouting?.mode ?? ''}
+                        options={choices({ '': '默认（冻结待质量处理）', quality_review: '进入质量评审冻结', direct_recheck: '原位复检关闭', route_back: '回退到指定前置工序' })}
+                        onChange={(event) => {
+                            const mode = event.target.value;
+                            if (!mode) { patchClean('failure_routing', null); return; }
+                            patchClean('failure_routing', {
+                                ...(failureRouting ?? {}),
+                                mode,
+                                ...(mode === 'route_back' ? {} : { target_step_id: undefined }),
+                            });
+                        }} />
+                    {failureRouting?.mode === 'route_back' && (
+                        <Select label="回退目标工序" value={failureRouting.target_step_id ?? ''}
+                            options={[{ value: '', label: '请选择目标工序' }, ...otherSteps.map((s) => ({ value: s.id, label: `${s.number} · ${s.name || s.id}` }))]}
+                            onChange={(e) => patchClean('failure_routing', omitEmpty(failureRouting, 'target_step_id', e.target.value))} />
+                    )}
+                    {failureRouting && <>
+                        <div className="rd-fields">
+                            <span className="text-sm font-medium">联动失效重检工序（Cascade Recheck）</span>
+                            {otherSteps.length === 0 && <small className="mes-muted">需有其他工序才可配置联动重检。</small>}
+                            {otherSteps.map((other) => {
+                                const selectedList = failureRouting.cascade_recheck_step_ids ?? [];
+                                const checked = selectedList.includes(other.id);
+                                return <label key={other.id} className="rd-check">
+                                    <input type="checkbox" checked={checked} onChange={(e) => {
+                                        const nextList = e.target.checked ? [...selectedList, other.id] : selectedList.filter((id) => id !== other.id);
+                                        patchClean('failure_routing', omitEmpty(failureRouting, 'cascade_recheck_step_ids', nextList));
+                                    }} />{other.number} · {other.name || other.id}
+                                </label>;
+                            })}
+                        </div>
+                        <label className="rd-check">
+                            <input type="checkbox" checked={Boolean(failureRouting.allow_concession)}
+                                onChange={(e) => patchClean('failure_routing', { ...failureRouting, allow_concession: e.target.checked })} />
+                            允许主管/质量凭证受控让步放行（需写审批单号）
+                        </label>
+                    </>}
+                </details>
             </fieldset>
             <h3>动作列表</h3>
             {step.actions.map((action, index) => <ActionEntry key={action.id} {...{ action, index, step, readOnly, data, stations }}

@@ -1,8 +1,19 @@
 export const edgeKey = ({ from, to }) => `${from}--${to}`;
 
 export function normalizeDesign(design = {}) {
-    const steps = (design.steps ?? []).map((step) => ({ ...step, actions: step.actions ?? [] }));
-    const ids = new Set(steps.map(({ id }) => id));
+    const rawSteps = (design.steps ?? []).map((step) => ({ ...step, actions: step.actions ?? [] }));
+    const ids = new Set(rawSteps.map(({ id }) => id));
+    const steps = rawSteps.map((step) => {
+        if (!step.failure_routing) return step;
+        const failureRouting = { ...step.failure_routing };
+        if (failureRouting.target_step_id && !ids.has(failureRouting.target_step_id)) {
+            failureRouting.target_step_id = null;
+        }
+        if (Array.isArray(failureRouting.cascade_recheck_step_ids)) {
+            failureRouting.cascade_recheck_step_ids = failureRouting.cascade_recheck_step_ids.filter((id) => ids.has(id) && id !== step.id);
+        }
+        return { ...step, failure_routing: failureRouting };
+    });
     const graph = design.graph ?? {};
     // Legacy routes execute in step order, with any additional declared prerequisites.
     const legacyEdges = () => steps.flatMap((step, index) => [
@@ -23,6 +34,32 @@ export function normalizeDesign(design = {}) {
             positions: Object.fromEntries(Object.entries(graph.positions ?? {}).filter(([id]) => ids.has(id))),
             options: graph.options ?? [],
             conditions: (graph.conditions ?? []).filter(({ step_id }) => ids.has(step_id)),
+        },
+    };
+}
+
+export function renameStepReferences(design, oldId, newId) {
+    const rename = (key) => key === oldId ? newId : key;
+    return {
+        ...design,
+        steps: design.steps.map((step) => {
+            const next = { ...step, id: rename(step.id), depends_on: step.depends_on?.map(rename) };
+            if (step.failure_routing) {
+                next.failure_routing = {
+                    ...step.failure_routing,
+                    ...(step.failure_routing.target_step_id ? { target_step_id: rename(step.failure_routing.target_step_id) } : {}),
+                    ...(step.failure_routing.cascade_recheck_step_ids
+                        ? { cascade_recheck_step_ids: step.failure_routing.cascade_recheck_step_ids.map(rename) } : {}),
+                };
+            }
+            return next;
+        }),
+        bom: design.bom.map((row) => ({ ...row, step_id: rename(row.step_id) })),
+        graph: {
+            ...design.graph,
+            edges: design.graph.edges.map(({ from, to }) => ({ from: rename(from), to: rename(to) })),
+            positions: Object.fromEntries(Object.entries(design.graph.positions).map(([key, position]) => [rename(key), position])),
+            conditions: design.graph.conditions.map((condition) => ({ ...condition, step_id: rename(condition.step_id) })),
         },
     };
 }

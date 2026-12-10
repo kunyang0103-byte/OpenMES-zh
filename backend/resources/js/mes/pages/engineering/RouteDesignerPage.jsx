@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, GitBranch, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Undo2 } from 'lucide-react';
+import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Undo2 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -9,12 +9,13 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
+import ExcelImportModal from './ExcelImportModal.jsx';
 import { choices, numberOrNull, referenceChoices } from './InspectionSheetBuilder.jsx';
 import RouteFlowCanvas, { layoutRoute, routePaletteType } from './RouteFlowCanvas.jsx';
 import RouteSimulateModal from './RouteSimulateModal.jsx';
 import StandardActionsDrawer from './StandardActionsDrawer.jsx';
 import StepInspectorDrawer from './StepInspectorDrawer.jsx';
-import { connectionProblem, edgeKey, localStepIssues, normalizeDesign, routeErrors } from './routeGraphHelper.js';
+import { connectionProblem, edgeKey, localStepIssues, normalizeDesign, renameStepReferences, routeErrors } from './routeGraphHelper.js';
 
 const routesPath = '/engineering/routes';
 const engineeringApi = MES_API + '/engineering';
@@ -86,38 +87,70 @@ function RoutesIndex() {
     </PageTransition>;
 }
 
+const supplyModeOptions = choices({
+    factory_bind: '主材扫码绑定 (factory_bind)',
+    factory_consumable: '工厂领料辅料 (factory_consumable)',
+    supplier_provided: '供应商随件 (免扫码)',
+});
+
 function BomConfig({ design, data, update }) {
     const { bom, steps, source } = design;
     const stepOptions = [...none, ...steps.map(({ id, name, number }) => ({ value: id, label: number + ' · ' + (name || id) }))];
     const assign = (index, changes) => update({ bom: bom.map((row, i) => i === index ? { ...row, ...changes } : row) });
     if (source === 'erp') {
         const rows = data.erp_rows ?? [];
+        const updateErpRow = (key, changes) => {
+            const byKey = new Map(bom.map((entry) => [entry.key, entry]));
+            const current = byKey.get(key) ?? { key, step_id: null };
+            byKey.set(key, { ...current, ...changes });
+            update({ bom: rows.map((row) => byKey.get(row.key) ?? { key: row.key, step_id: null }) });
+        };
         return <div className="rd-fields">
             <strong>ERP BOM 分配</strong>
             {!rows.length && <p>此产品版本暂无 ERP BOM 快照。</p>}
-            {rows.map((row) => <div className="rd-box rd-fields" key={row.key}>
-                <strong>{row.code} · {row.qty}</strong>
-                <Select label="安装工序" value={bom.find(({ key }) => key === row.key)?.step_id ?? ''} options={stepOptions}
-                    onChange={(event) => {
-                        const byKey = new Map(bom.map((assignment) => [assignment.key, assignment.step_id]));
-                        byKey.set(row.key, event.target.value || null);
-                        update({ bom: rows.map(({ key }) => ({ key, step_id: byKey.get(key) ?? null })) });
-                    }} />
-            </div>)}
+            {rows.map((row) => {
+                const entry = bom.find(({ key }) => key === row.key);
+                const mode = entry?.supply_mode ?? 'factory_bind';
+                return <div className="rd-box rd-fields" key={row.key}>
+                    <strong>{row.code} · {row.qty}</strong>
+                    <Select label="安装工序" value={entry?.step_id ?? ''} options={stepOptions}
+                        onChange={(event) => updateErpRow(row.key, { step_id: event.target.value || null })} />
+                    <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
+                        onChange={(event) => {
+                            const nextMode = event.target.value;
+                            updateErpRow(row.key, nextMode === 'factory_bind' ? { supply_mode: undefined } : { supply_mode: nextMode });
+                        }} />
+                </div>;
+            })}
         </div>;
     }
     return <div className="rd-fields">
         <strong>试制 BOM 分配</strong>
-        {bom.map((row, index) => <div className="rd-box rd-fields" key={index}>
-            <Select label="物料" value={row.id ?? ''} options={[...none, ...referenceChoices(data.materials)]}
-                onChange={(event) => assign(index, { id: numberOrNull(event.target.value) })} />
-            <div className="rd-grid">
-                <Input label="物料版本" maxLength={80} value={row.revision ?? ''} onChange={(event) => assign(index, { revision: event.target.value })} />
-                <Input label="单台用量" inputMode="decimal" value={row.qty ?? ''} onChange={(event) => assign(index, { qty: event.target.value })} />
-            </div>
-            <Select label="安装工序" value={row.step_id ?? ''} options={stepOptions} onChange={(event) => assign(index, { step_id: event.target.value || null })} />
-            <Button variant="ghost" onClick={() => update({ bom: bom.filter((_, i) => i !== index) })}>删除物料分配</Button>
-        </div>)}
+        {bom.map((row, index) => {
+            const mode = row.supply_mode ?? 'factory_bind';
+            return <div className="rd-box rd-fields" key={index}>
+                <Select label="物料" value={row.id ?? ''} options={[...none, ...referenceChoices(data.materials)]}
+                    onChange={(event) => assign(index, { id: numberOrNull(event.target.value) })} />
+                <div className="rd-grid">
+                    <Input label="物料版本" maxLength={80} value={row.revision ?? ''} onChange={(event) => assign(index, { revision: event.target.value })} />
+                    <Input label={mode === 'supplier_provided' ? '工厂领料用量 (可为 0)' : '单台用量'} inputMode="decimal"
+                        value={row.qty ?? ''} onChange={(event) => assign(index, { qty: event.target.value })} />
+                </div>
+                <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
+                    onChange={(event) => {
+                        const supply_mode = event.target.value;
+                        assign(index, supply_mode === 'supplier_provided'
+                            ? { supply_mode, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
+                            : { supply_mode: supply_mode === 'factory_bind' ? undefined : supply_mode, supplier_qty: undefined });
+                    }} />
+                {mode === 'supplier_provided' && (
+                    <Input label="供应商随件用量" inputMode="decimal" value={row.supplier_qty ?? ''}
+                        onChange={(event) => assign(index, { supplier_qty: event.target.value })} />
+                )}
+                <Select label="安装工序" value={row.step_id ?? ''} options={stepOptions} onChange={(event) => assign(index, { step_id: event.target.value || null })} />
+                <Button variant="ghost" onClick={() => update({ bom: bom.filter((_, i) => i !== index) })}>删除物料分配</Button>
+            </div>;
+        })}
         <Button variant="secondary" disabled={bom.length >= 500} onClick={() => update({ bom: [...bom, { id: null, qty: '1', step_id: null }] })}>添加试制物料</Button>
     </div>;
 }
@@ -214,7 +247,16 @@ function RoutePalette({ design, data, readOnly, onInsert, onUpdate }) {
             <fieldset disabled={readOnly} className="rd-fields" role="tabpanel" id={'route-config-panel-' + tab} aria-labelledby={'route-config-tab-' + tab}>
                 {tab === 'base' && <>
                     <Input label="路线名称" maxLength={120} {...field('title')} />
-                    <label className="mes-field">备注<textarea className="mes-input" maxLength={1500} rows="3" {...field('notes')} /></label>
+                    <div className="rd-grid">
+                        <Input label="SOP 文件编号" maxLength={80} placeholder="如 SOP-CDU-001" {...field('doc_code')} />
+                        <Input label="文件版次" maxLength={40} placeholder="如 A/1" {...field('doc_revision')} />
+                    </div>
+                    <Select label="路线终点模式" value={design.end_mode ?? 'standard'}
+                        options={choices({ standard: '成品入库放行（默认 FQC）', semi_finished: '半成品 / 子总成完工出站' })}
+                        onChange={(event) => update({ end_mode: event.target.value === 'standard' ? undefined : event.target.value })} />
+                    <label className="mes-field">整机通用作业与检验标准<textarea className="mes-input" maxLength={6000} rows="3" {...field('general_standards')}
+                        placeholder="如 整机无划痕、紧固件防松标记线完整" /></label>
+                    <label className="mes-field">备注<textarea className="mes-input" maxLength={1500} rows="2" {...field('notes')} /></label>
                     <Select label="BOM 来源" value={design.source} options={choices({ erp: 'ERP 已发布 BOM', trial: '试制 BOM' })}
                         onChange={(event) => {
                             const source = event.target.value;
@@ -261,6 +303,10 @@ function RouteEditor({ revisionId }) {
     const [confirmation, setConfirmation] = useState(null);
     const [showActions, setShowActions] = useState(false);
     const [simulate, setSimulate] = useState(false);
+    const [excelOpen, setExcelOpen] = useState(false);
+    const [blueprintOpen, setBlueprintOpen] = useState(false);
+    const [blueprints, setBlueprints] = useState([]);
+    const [blueprintId, setBlueprintId] = useState('');
     const lastSave = useRef(null);
     const viewRequest = useRef(null);
     const editRevisionRef = useRef(0);
@@ -533,17 +579,7 @@ function RouteEditor({ revisionId }) {
     }
 
     function renameStep(id) {
-        const rename = (key) => key === selected ? id : key;
-        update((current) => ({
-            ...current,
-            steps: current.steps.map((step) => ({ ...step, id: rename(step.id), depends_on: step.depends_on?.map(rename) })),
-            bom: current.bom.map((row) => ({ ...row, step_id: rename(row.step_id) })),
-            graph: {
-                ...current.graph, edges: current.graph.edges.map(({ from, to }) => ({ from: rename(from), to: rename(to) })),
-                positions: Object.fromEntries(Object.entries(current.graph.positions).map(([key, position]) => [rename(key), position])),
-                conditions: current.graph.conditions.map((condition) => ({ ...condition, step_id: rename(condition.step_id) })),
-            },
-        }));
+        update((current) => renameStepReferences(current, selected, id));
         setSelected(id);
     }
 
@@ -560,6 +596,38 @@ function RouteEditor({ revisionId }) {
             });
         });
         setSelected(null);
+    }
+
+    async function openBlueprintModal() {
+        setBlueprintOpen(true);
+        if (blueprints.length) return;
+        try {
+            const { data: list } = await api(engineeringApi + '/route-blueprints');
+            setBlueprints(list ?? []);
+            if (list?.[0]?.id) setBlueprintId(list[0].id);
+        } catch (failure) {
+            setError(failure.message);
+        }
+    }
+
+    async function applyBlueprint() {
+        if (!blueprintId || busy) return;
+        setCommand('blueprint');
+        setError('');
+        setNotice('');
+        try {
+            await api(endpoint + '/apply-blueprint', {
+                method: 'POST',
+                body: { blueprint: blueprintId, ...(design?.line_id ? { line_id: design.line_id } : {}) },
+            });
+            setBlueprintOpen(false);
+            await load(0);
+            setNotice('已套用选定工艺蓝图到当前草稿。');
+        } catch (failure) {
+            reportFailure(failure);
+        } finally {
+            setCommand('');
+        }
     }
 
     function changeStep(next) {
@@ -631,6 +699,8 @@ function RouteEditor({ revisionId }) {
                     <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={() => confirmMutation(
                         'discard', '删除草稿？', '此操作会删除服务器草稿及当前未保存的修改。', '删除草稿',
                     )}>删除草稿</Button>
+                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={openBlueprintModal}><Layers size={16} />套用工艺蓝图</Button>
+                    <Button variant="secondary" disabled={busy || conflict || Boolean(saving)} onClick={() => setExcelOpen(true)}><FileSpreadsheet size={16} />导入 Excel</Button>
                 </>}
                 {design && <Button variant="secondary" disabled={busy} onClick={() => setSimulate(true)}>校验 / 试运行</Button>}
                 {quality && draft && <Button variant="secondary"
@@ -662,7 +732,7 @@ function RouteEditor({ revisionId }) {
                 onRemoveEdge={(id) => update((current) => ({
                     ...current, graph: { ...current.graph, edges: current.graph.edges.filter((edge) => edgeKey(edge) !== id) },
                 }))} />
-            <StepInspectorDrawer step={step} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
+            <StepInspectorDrawer step={step} revisionId={revisionId} data={data} design={design} readOnly={readOnly || busy} problems={problems[step?.id] ?? []}
                 onPresetStart={beginPreset}
                 onClose={() => selectStep(null)} onChange={changeStep} onRename={renameStep} onSaveTemplate={saveTemplate} onRemove={removeStep}
                 onCondition={(rule) => update((current) => ({
@@ -675,6 +745,21 @@ function RouteEditor({ revisionId }) {
             onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
         {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={design} onErrors={setErrors}
             onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
+        {design && <ExcelImportModal open={excelOpen} design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
+        <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" onClose={() => setBlueprintOpen(false)}>
+            {blueprintOpen && <div className="rd-fields">
+                <InlineAlert tone="warning">套用蓝图将使用选中模板的工序、检验项、辅料及自由流转网络替换当前草稿内容。</InlineAlert>
+                <Select label="选择工艺蓝图" value={blueprintId} onChange={(e) => setBlueprintId(e.target.value)}
+                    options={blueprints.map((item) => ({ value: item.id, label: `${item.name}（${item.step_count} 工序）` }))} />
+                {blueprints.find((item) => item.id === blueprintId) && (
+                    <p className="text-sm mes-muted">{blueprints.find((item) => item.id === blueprintId).summary}</p>
+                )}
+                <div className="mes-button-row">
+                    <Button disabled={!blueprintId || busy} onClick={applyBlueprint}>{command === 'blueprint' ? '套用中…' : '确认套用并重载草稿'}</Button>
+                    <Button variant="secondary" disabled={busy} onClick={() => setBlueprintOpen(false)}>取消</Button>
+                </div>
+            </div>}
+        </AnimatedModal>
         <ConfirmDialog open={Boolean(confirmation)} title={confirmation?.title} confirmLabel={confirmation?.label}
             destructive={confirmation?.destructive} onCancel={() => setConfirmation(null)} onConfirm={() => {
                 confirmation.action();
@@ -703,6 +788,7 @@ const styles = `
         color: #334e68; font-size: .73rem; font-weight: 700; overflow-wrap: anywhere;
     }
     .rd-pill--teal { background: #d9f2ed; color: #115e59; }
+    .rd-pill--danger { background: #fee2e2; color: #b91c1c; }
     .rd-dirty { display: inline-flex; align-items: center; gap: .4rem; color: #92400e; font-size: .875rem; }
     .rd-dirty i { width: 8px; height: 8px; border-radius: 50%; background: #d97706; }
     .rd-workbench {
