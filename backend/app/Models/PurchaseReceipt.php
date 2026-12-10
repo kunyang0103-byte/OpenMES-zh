@@ -53,6 +53,11 @@ class PurchaseReceipt extends Model
         return $this->belongsTo(StockDocument::class);
     }
 
+    public function receivedBy(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'received_by_id');
+    }
+
     public function resolution(): ?object
     {
         $resolution = \Illuminate\Support\Facades\DB::table('receiving_resolutions')->where('purchase_receipt_id', $this->id)->first();
@@ -99,7 +104,8 @@ class PurchaseReceipt extends Model
             return false;
         }
         if (! $this->inspection) {
-            return $this->intakeStandard?->mode === PurchaseIntakeStandard::MODE_ORDINARY;
+            return $this->intakeStandard === null
+                || $this->intakeStandard->mode === PurchaseIntakeStandard::MODE_ORDINARY;
         }
         if ($resolution = $this->resolution()) {
             return ! $this->inspection->isRejected() && $resolution->accepted_qty > 0

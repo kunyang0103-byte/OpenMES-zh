@@ -6,8 +6,10 @@ use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
 use App\Models\Line;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\OpeningStockCount;
+use App\Models\PurchaseDeliveryLine;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
 use App\Models\StockDocument;
@@ -338,6 +340,42 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->getJson(self::WAREHOUSE.'/receiving/receipts?status=held')->assertOk()->assertJsonCount(0, 'data');
         $warehouse->getJson(self::WAREHOUSE.'/receiving/delivery?barcode='.$rows[0]['lot_code'])->assertOk()->assertJsonCount(2, 'data.receipts');
         $warehouse->getJson(self::WAREHOUSE.'/receiving/purchase-lines?q=CDU-SUP')->assertOk()->assertJsonPath('data.0.remaining_qty', '92.000');
+        $tenantKey = $this->fixture['users']['receiving']->tenant_id ?? 0;
+        PurchaseDeliveryLine::create([
+            'tenant_key' => $tenantKey,
+            'supplier_code' => 'CDU-SUP',
+            'delivery_no' => 'SHD-00000001',
+            'delivery_line_no' => '1.1',
+            'source_line' => [
+                'organization_code' => 'ORG-1',
+                'order_no' => 'CDU-PO',
+                'purchase_line_no' => '10',
+                'material_code' => 'CDU-PUMP',
+                'material_revision' => 'A',
+                'expected_qty' => '2.000',
+            ],
+            'snapshot_at' => now(),
+        ]);
+        PurchaseDeliveryLine::create([
+            'tenant_key' => $tenantKey,
+            'supplier_code' => 'CDU-SUP',
+            'delivery_no' => 'BFF-DELIVERY',
+            'delivery_line_no' => '1',
+            'source_line' => [
+                'organization_code' => 'ORG-1',
+                'order_no' => 'CDU-PO',
+                'purchase_line_no' => '10',
+                'material_code' => 'CDU-PUMP',
+                'material_revision' => 'A',
+                'expected_qty' => '4.000',
+            ],
+            'snapshot_at' => now(),
+        ]);
+        $warehouse->getJson(self::WAREHOUSE.'/receiving/purchase-lines?order_no=CDU-PO')
+            ->assertOk()
+            ->assertJsonCount(1, 'meta.electronic_deliveries')
+            ->assertJsonPath('meta.electronic_deliveries.0.delivery_no', 'SHD-00000001')
+            ->assertJsonPath('meta.electronic_deliveries.0.pending_lines', 1);
         $warehouse->postJson(self::WAREHOUSE."/receiving/receipts/{$rows[0]['id']}/put-away", [
             'lot_code' => $rows[0]['lot_code'], 'location_code' => 'CDU-R01',
         ])->assertOk()->assertJsonPath('data.receipt.status', 'put_away');
@@ -376,6 +414,108 @@ class MesWarehouseBffTest extends TestCase
         $this->getJson(self::WAREHOUSE.'/bins?q=BFF-BIN')->assertOk()->assertJsonPath('data.0.is_quarantine', false)
             ->assertJsonPath('data.0.warehouse_id', $this->fixture['line']->warehouse_id)
             ->assertJsonFragment($otherWarehouse->only('id', 'code', 'name'));
+    }
+
+    public function test_unconfigured_ordinary_intake_direct_putaway_and_today_ledger_summary(): void
+    {
+        $tenantId = $this->fixture['users']['receiving']->tenant_id;
+        $material = Material::factory()->create([
+            'tenant_id' => $tenantId,
+            'code' => 'NO-PLAN-MAT',
+            'name' => '免检直入物料',
+            'unit_of_measure' => 'EA',
+            'is_active' => true,
+        ]);
+        $poLine = PurchaseOrderLine::create([
+            'tenant_id' => $tenantId,
+            'organization_code' => 'ORG-1',
+            'order_no' => 'PO-NO-STD',
+            'line_no' => '1',
+            'material_id' => $material->id,
+            'supplier_code' => 'SUP-NO-STD',
+            'project_no' => 'PRJ-88',
+            'revision' => null,
+            'ordered_qty' => 20,
+            'snapshot_at' => now(),
+        ]);
+
+        $intake = self::WAREHOUSE.'/receiving/intake-delivery';
+        $warehouse = $this->useFixtureRole('receiving');
+
+        // 1. No intake standard and no inspection plan -> goes straight to pending_putaway (not standard_pending).
+        $plainRow = [
+            'delivery_line_no' => '1',
+            'order_no' => 'PO-NO-STD',
+            'purchase_line_no' => '1',
+            'organization_code' => 'ORG-1',
+            'material_code' => 'NO-PLAN-MAT',
+            'material_revision' => null,
+            'expected_qty' => '5.000',
+            'received_qty' => '5.000',
+        ];
+        $warehouse->postJson($intake, [
+            'header' => ['supplier_code' => 'SUP-NO-STD', 'delivery_no' => 'DN-PENDING-PUTAWAY'],
+            'rows' => [$plainRow],
+        ])->assertCreated()
+            ->assertJsonPath('data.receipts.0.status', 'pending_putaway')
+            ->assertJsonPath('data.receipts.0.can_put_away', true)
+            ->assertJsonPath('data.receipts.0.intake_hold', null)
+            ->assertJsonPath('data.summary.pending_putaway', 1);
+
+        // 2. Invalid location_code rolls back the entire delivery intake.
+        $warehouse->postJson($intake, [
+            'header' => ['supplier_code' => 'SUP-NO-STD', 'delivery_no' => 'DN-BAD-BIN', 'location_code' => 'MISSING-BIN'],
+            'rows' => [$plainRow],
+        ])->assertUnprocessable()->assertJsonValidationErrors(['location_code']);
+        $this->assertDatabaseMissing('purchase_receipts', ['delivery_no' => 'DN-BAD-BIN']);
+
+        // 3. Valid location_code completes intake + put-away in a single atomic transaction, and replays idempotently.
+        $directPayload = [
+            'header' => ['supplier_code' => 'SUP-NO-STD', 'delivery_no' => 'DN-DIRECT-BIN', 'location_code' => 'CDU-R01'],
+            'rows' => [$plainRow],
+        ];
+        $directRes = $warehouse->postJson($intake, $directPayload)->assertCreated()
+            ->assertJsonPath('data.receipts.0.status', 'put_away')
+            ->assertJsonPath('data.receipts.0.location.code', 'CDU-R01')
+            ->assertJsonPath('data.summary.put_away', 1)
+            ->json('data.receipts.0');
+        $this->assertNotEmpty($directRes['stock_document_no']);
+        $warehouse->postJson($intake, $directPayload)->assertOk()
+            ->assertJsonPath('data.receipts.0.stock_document_id', $directRes['stock_document_id']);
+        $this->assertSame(1, StockDocument::where('id', $directRes['stock_document_id'])->count());
+
+        // 4. Today ledger returns counts, today_summary, bins, and enriched fields.
+        $warehouse->getJson(self::WAREHOUSE.'/receiving/receipts?range=today&status=all')
+            ->assertOk()
+            ->assertJsonPath('meta.counts.all', 2)
+            ->assertJsonPath('meta.counts.pending_putaway', 1)
+            ->assertJsonPath('meta.counts.put_away', 1)
+            ->assertJsonPath('meta.today_summary.received_lines', 2)
+            ->assertJsonPath('meta.today_summary.put_away_lines', 1)
+            ->assertJsonPath('meta.today_summary.pending_putaway', 1)
+            ->assertJsonPath('data.0.material.code', 'NO-PLAN-MAT')
+            ->assertJsonPath('data.0.location.code', 'CDU-R01')
+            ->assertJsonPath('data.0.project_no', 'PRJ-88')
+            ->assertJsonFragment(['code' => 'CDU-R01']);
+
+        // 5. Explicit MODE_QUALITY without inspection plan still enters standard_pending, and publishing ordinary with receipt_id resolves it in 1 step.
+        $this->useFixtureRole('quality')->postJson(self::WAREHOUSE."/receiving/purchase-lines/{$poLine->id}/standard", [
+            'mode' => 'iqc',
+        ])->assertCreated();
+        $heldId = $this->useFixtureRole('receiving')->postJson($intake, [
+            'header' => ['supplier_code' => 'SUP-NO-STD', 'delivery_no' => 'DN-HELD-STD'],
+            'rows' => [$plainRow],
+        ])->assertCreated()
+            ->assertJsonPath('data.receipts.0.status', 'held')
+            ->assertJsonPath('data.receipts.0.intake_hold', 'standard_pending')
+            ->json('data.receipts.0.id');
+
+        $this->useFixtureRole('quality')->postJson(self::WAREHOUSE."/receiving/purchase-lines/{$poLine->id}/standard", [
+            'mode' => 'ordinary',
+            'receipt_id' => $heldId,
+        ])->assertCreated()
+            ->assertJsonPath('data.receipt.status', 'pending_putaway')
+            ->assertJsonPath('data.receipt.can_put_away', true);
     }
 
     private function planInput(int $quantity = 4): array

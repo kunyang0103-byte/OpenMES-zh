@@ -40,6 +40,7 @@ afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
     restoreDialog();
+    sessionStorage.clear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
@@ -100,30 +101,30 @@ describe('生产计划与仓库', () => {
         let finishDelivery;
         let deliverySignal;
         await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([], { ...listMeta(0), counts: { all: 0 }, today_summary: { received_lines: 0, put_away_lines: 0, pending_putaway: 0 }, bins: [] });
             if (url.pathname.endsWith('/delivery')) {
                 deliverySignal = options.signal;
                 return new Promise((resolve) => { finishDelivery = resolve; });
             }
             if (url.pathname.endsWith('/purchase-lines')) {
-                return json([{ receivable: true, order_no: 'PO-NEW', line_no: '10', material: { code: 'NEW' }, remaining_qty: 1 }]);
+                const orderNo = url.searchParams.get('order_no');
+                if (orderNo === 'DN-OLD') return json([]);
+                return json([{ receivable: true, order_no: 'PO-NEW', line_no: '10', supplier_code: 'SUP', material: { code: 'NEW' }, remaining_qty: 1 }]);
             }
         });
 
-        await change('供应商编码', 'SUP');
-        await change('送货单号', 'DN-NEW');
-        await change('扫描条码或送货 JSON', 'DN-OLD');
-        await click('读取扫码');
-        await change('采购单号查询', 'PO-NEW');
-        await click('查采购行');
+        await change('采购单号 / 电子送货单号', 'DN-OLD');
+        await click('查单');
+        await change('采购单号 / 电子送货单号', 'PO-NEW');
+        await click('查单');
         expect(deliverySignal.aborted).toBe(true);
         await act(async () => finishDelivery(json({
             header: { supplier_code: 'SUP', delivery_no: 'DN-OLD' },
-            rows: [{ delivery_line_no: '20', order_no: 'PO-OLD' }],
+            rows: [{ delivery_line_no: '20', order_no: 'PO-OLD', material_code: 'OLD', expected_qty: '1.000' }],
         })));
 
-        expect(field('送货单号').value).toBe('DN-NEW');
-        expect(field('扫描条码或送货 JSON').value).toBe('DN-OLD');
-        expect(field('采购单号').value).toBe('PO-NEW');
+        expect(field('采购单号 / 电子送货单号').value).toBe('PO-NEW');
+        expect(container.textContent).toContain('PO-NEW');
         expect(container.textContent).not.toContain('PO-OLD');
     });
 
@@ -131,24 +132,23 @@ describe('生产计划与仓库', () => {
         let finishLookup;
         let signal;
         await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([], { ...listMeta(0), counts: { all: 0 }, today_summary: { received_lines: 0, put_away_lines: 0, pending_putaway: 0 }, bins: [] });
             if (url.pathname.endsWith('/purchase-lines')) {
                 signal = options.signal;
                 return new Promise((resolve) => { finishLookup = resolve; });
             }
         });
 
-        await change('供应商编码', 'SUP');
-        await change('送货单号', 'DN');
-        await change('采购单号查询', 'PO-OLD');
-        await click('查采购行');
-        await change('采购单号查询', 'PO-NEW');
+        await change('采购单号 / 电子送货单号', 'PO-OLD');
+        await click('查单');
+        await change('采购单号 / 电子送货单号', 'PO-NEW');
         await act(async () => finishLookup(json([
             { receivable: true, order_no: 'PO-OLD', line_no: '10', material: { code: 'OLD' }, remaining_qty: 1 },
         ])));
 
         expect(signal.aborted).toBe(true);
-        expect(field('采购单号查询').value).toBe('PO-NEW');
-        expect(container.textContent).not.toContain('核对待暂存明细');
+        expect(field('采购单号 / 电子送货单号').value).toBe('PO-NEW');
+        expect(container.textContent).not.toContain('PO-OLD');
     });
 
     it('超销售余量时仍能下达，并链接自动发料单', async () => {
@@ -204,6 +204,7 @@ describe('生产计划与仓库', () => {
             organization_code: 'CN', received_qty: '2.000', expected_qty: '2.000',
         };
         await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([], { ...listMeta(0), counts: { all: 0 }, today_summary: { received_lines: 0, put_away_lines: 0, pending_putaway: 0 }, bins: [] });
             if (!url.pathname.endsWith('/intake-delivery')) return;
             const input = JSON.parse(options.body);
             expect(input.header).toEqual(scanHeader);
@@ -215,25 +216,24 @@ describe('生产计划与仓库', () => {
         });
 
         for (const delivery_line_no of ['10', '20']) {
-            await change('扫描条码或送货 JSON', JSON.stringify({ header: scanHeader, row: { ...row, delivery_line_no } }));
-            await click('读取扫码');
+            await change('采购单号 / 电子送货单号', JSON.stringify({ header: scanHeader, row: { ...row, delivery_line_no } }));
+            await click('查单');
             expect(field('供应商编码').disabled).toBe(true);
             expect(field('送货日期').disabled).toBe(true);
             expect(container.textContent).toContain('送货单抬头已锁定');
-            await click('暂存该行');
         }
 
         await click('移除');
         await click('撤销移除');
         expect(field('送货单号').value).toBe('DN-24');
-        await click('整单原子提交');
+        await click('确认收货（2 行）');
         expect(container.querySelector('[role="alert"]').textContent).toContain('已回滚。请修正第 2 行');
         const failed = container.querySelector('tr[aria-invalid="true"]');
         expect(failed.cells[0].textContent).toBe('2');
         expect(failed.cells[1].textContent).toBe('20');
         expect(failed.textContent).toContain('供应商批次数量合计与实收不符');
         expect(field('送货单号').disabled).toBe(true);
-        await click('清空暂存换单');
+        await click('清空换单');
         expect(field('送货单号').disabled).toBe(false);
         expect(field('送货单号').value).toBe('');
     });
@@ -375,7 +375,7 @@ describe('生产计划与仓库', () => {
             }
         }, { path: '/warehouse/receiving' });
 
-        await click('待核与扫码上架');
+        await click('收货与入库台账');
         expect(container.querySelector('a[href="/operator/receiving/95/label"]').rel).toBe('noopener noreferrer');
         await click('扫码上架');
         const modal = container.querySelector('dialog[open]');
@@ -396,6 +396,7 @@ describe('生产计划与仓库', () => {
     it('凭预览票据确认期初盘点并刷新最近登记', async () => {
         let counts = [];
         await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) return json([], { ...listMeta(0), counts: { all: 0 }, today_summary: { received_lines: 0, put_away_lines: 0, pending_putaway: 0 }, bins: [] });
             if (url.pathname.endsWith('/opening-stock/preview')) {
                 expect(JSON.parse(options.body)).toEqual({ source_reference: 'DEC-COUNT', source_row: '3', quality_state: 'pending', no_revision: false });
                 return json({ token: 'opening-preview', expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
@@ -415,10 +416,188 @@ describe('生产计划与仓库', () => {
         await change('来源行号', '3');
         await click('预览并生成 30 分钟凭据');
         expect(container.textContent).toMatch(/剩余 (30:00|29:59)/);
-        await click('采购扫码收货');
+        await click('扫码收货');
         await click('期初库存登记');
         await click('确认过账');
         expect(container.querySelector('table[aria-label="期初盘点"]').textContent).toContain('DEC-COUNT / 3');
+    });
+
+    it('仅填采购单号即可查单，连扫物料条码直接勾选不弹窗，支持一步入库并在今日记录立即显示', async () => {
+        let submitted = null;
+        let todayReceipts = [];
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/receipts')) {
+                return json(todayReceipts, {
+                    ...listMeta(todayReceipts.length),
+                    counts: { all: todayReceipts.length, pending_putaway: 0, pending_iqc: 0, held: 0, put_away: todayReceipts.length },
+                    today_summary: {
+                        date: '2026-12-10',
+                        received_lines: todayReceipts.length,
+                        received_deliveries: todayReceipts.length ? 1 : 0,
+                        received_qty: todayReceipts.length ? '3.000' : '0.000',
+                        put_away_lines: todayReceipts.length,
+                        put_away_qty: todayReceipts.length ? '3.000' : '0.000',
+                        pending_putaway: 0,
+                        pending_iqc: 0,
+                        held: 0,
+                    },
+                    bins: [{ id: 1, code: 'RM-A01', name: 'RM-A01', warehouse: { id: 1, code: 'RM-WH', name: '原料仓' } }],
+                });
+            }
+            if (url.pathname.endsWith('/purchase-lines')) {
+                expect(url.searchParams.get('order_no')).toBe('PO-SCAN-1');
+                return json([
+                    {
+                        id: 101, receivable: true, order_no: 'PO-SCAN-1', line_no: '1', supplier_code: 'SUP-AUTO',
+                        organization_code: 'ORG-1', project_no: 'PRJ-A', ordered_qty: '3.000', remaining_qty: '3.000',
+                        material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA' },
+                    },
+                    {
+                        id: 102, receivable: true, order_no: 'PO-SCAN-1', line_no: '2', supplier_code: 'SUP-AUTO',
+                        organization_code: 'ORG-1', project_no: 'PRJ-A', ordered_qty: '5.000', remaining_qty: '5.000',
+                        material: { code: 'MAT-02', name: '继电器', unit_of_measure: 'EA' },
+                    },
+                ]);
+            }
+            if (url.pathname.endsWith('/intake-delivery') && options.method === 'POST') {
+                submitted = JSON.parse(options.body);
+                todayReceipts = [{
+                    id: 901,
+                    supplier_code: submitted.header.supplier_code,
+                    delivery_no: submitted.header.delivery_no,
+                    delivery_line_no: '1',
+                    received_qty: '3.000',
+                    status: 'put_away',
+                    put_away_at: '2026-12-10T07:45:00Z',
+                    received_at: '2026-12-10T07:45:00Z',
+                    row: { order_no: 'PO-SCAN-1', material_code: 'MAT-01' },
+                    material: { code: 'MAT-01', name: '开关电源', unit_of_measure: 'EA' },
+                    location: { code: 'RM-A01' },
+                    stock_document_no: 'MR/2026/0001',
+                }];
+                return json({
+                    header: submitted.header,
+                    receipts: todayReceipts,
+                    summary: { total: 1, put_away: 1, pending_putaway: 0, pending_iqc: 0, held: 0 },
+                });
+            }
+        });
+
+        await change('采购单号 / 电子送货单号', 'PO-SCAN-1');
+        await click('查单');
+
+        expect(field('供应商编码').value).toBe('SUP-AUTO');
+        expect(container.textContent).toContain('MAT-01');
+        expect(container.textContent).toContain('开关电源');
+        expect(container.textContent).toContain('MAT-02');
+
+        await change('扫描物料条码（物料编码）', 'UNKNOWN-MAT');
+        await click('匹配物料');
+        expect(container.querySelector('[role="alert"]').textContent).toContain('不在当前采购单/送货单待收明细中');
+
+        await change('扫描物料条码（物料编码）', 'MAT-01');
+        await click('匹配物料');
+        expect(field('勾选 MAT-01 行 1').checked).toBe(true);
+        expect(field('MAT-01 行 1 实收数量').value).toBe('3.000');
+        expect(container.querySelector('dialog[open]')).toBeNull();
+
+        await change('直接上架库位（选填，一步入库）', 'RM-A01');
+        await click('确认收货并入库（1 行）');
+
+        expect(submitted.header.supplier_code).toBe('SUP-AUTO');
+        expect(submitted.header.delivery_no).toMatch(/^PO-PO-SCAN-1-\d{14}$/);
+        expect(submitted.header.location_code).toBe('RM-A01');
+        expect(submitted.rows).toHaveLength(1);
+        expect(submitted.rows[0].material_code).toBe('MAT-01');
+
+        const todayTable = container.querySelector('table[aria-label="今日收货与入库记录"]');
+        expect(todayTable.textContent).toContain('MR/2026/0001');
+        expect(todayTable.textContent).toContain('RM-A01');
+        expect(todayTable.textContent).toContain('已上架入库');
+    });
+
+    it('支持直扫 SHD 电子送货单与台账今日汇总，上架弹窗支持一键填入条码', async () => {
+        let receiptStatus = 'pending_putaway';
+        let putAwayBody = null;
+        await mount(ReceivingPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/purchase-lines')) {
+                return json([]);
+            }
+            if (url.pathname.endsWith('/delivery')) {
+                expect(url.searchParams.get('barcode')).toBe('SHD-00000001');
+                return json({
+                    header: { supplier_code: 'SUP-ELEC', delivery_no: 'SHD-00000001' },
+                    recorded: [],
+                    rows: [{
+                        delivery_line_no: '1.1',
+                        order_no: 'PO-ELEC-1',
+                        purchase_line_no: '1',
+                        organization_code: 'ORG-1',
+                        material_code: 'MAT-ELEC',
+                        material_name: '传感器',
+                        expected_qty: '2.000',
+                    }],
+                });
+            }
+            if (url.pathname.endsWith('/receipts')) {
+                return json([{
+                    id: 77,
+                    supplier_code: 'SUP-ELEC',
+                    delivery_no: 'SHD-00000001',
+                    delivery_line_no: '1.1',
+                    received_qty: '2.000',
+                    status: receiptStatus,
+                    can_put_away: receiptStatus === 'pending_putaway',
+                    lot_code: 'RCV-77',
+                    received_at: '2026-12-10T07:45:00Z',
+                    put_away_at: receiptStatus === 'put_away' ? '2026-12-10T07:50:00Z' : null,
+                    row: { order_no: 'PO-ELEC-1', material_code: 'MAT-ELEC' },
+                    material: { code: 'MAT-ELEC', name: '传感器', unit_of_measure: 'EA' },
+                    location: receiptStatus === 'put_away' ? { code: 'RM-01' } : null,
+                    stock_document_no: receiptStatus === 'put_away' ? 'MR/2026/0002' : null,
+                }], {
+                    ...listMeta(1),
+                    counts: { all: 1, pending_putaway: receiptStatus === 'pending_putaway' ? 1 : 0, pending_iqc: 0, held: 0, put_away: receiptStatus === 'put_away' ? 1 : 0 },
+                    today_summary: {
+                        date: '2026-12-10', received_lines: 1, received_deliveries: 1, received_qty: '2.000',
+                        put_away_lines: receiptStatus === 'put_away' ? 1 : 0, put_away_qty: receiptStatus === 'put_away' ? '2.000' : '0.000',
+                        pending_putaway: receiptStatus === 'pending_putaway' ? 1 : 0, pending_iqc: 0, held: 0,
+                    },
+                    bins: [{ id: 12, code: 'RM-01', name: '原料区' }],
+                });
+            }
+            if (url.pathname.endsWith('/opening-stock')) {
+                return json({ bins: [{ id: 12, code: 'RM-01', name: '原料区' }], materials: [{ code: 'MAT-ELEC', tracking_type: 'batch' }] });
+            }
+            if (url.pathname.endsWith('/receipts/77/put-away')) {
+                putAwayBody = JSON.parse(options.body);
+                receiptStatus = 'put_away';
+                return json({ receipt: { id: 77, status: 'put_away' } });
+            }
+        });
+
+        await change('采购单号 / 电子送货单号', 'SHD-00000001');
+        await click('查单');
+        expect(field('供应商编码').value).toBe('SUP-ELEC');
+        expect(field('送货单号').value).toBe('SHD-00000001');
+
+        await change('扫描物料条码（物料编码）', 'MAT-ELEC');
+        await click('匹配物料');
+        expect(field('勾选 MAT-ELEC 行 1.1').checked).toBe(true);
+
+        await click('查看完整台账');
+        expect(container.textContent).toContain('全部 (1)');
+        expect(container.textContent).toContain('今日收货');
+
+        await click('扫码上架');
+        const modal = container.querySelector('dialog[open]');
+        await click('填入本行条码', modal);
+        expect(field('扫描上架批次条码', modal).value).toBe('RCV-77');
+        await change('扫描库位条码', 'RM-01', modal);
+        await click('确认', modal);
+
+        expect(putAwayBody).toEqual({ lot_code: 'RCV-77', location_code: 'RM-01' });
+        expect(container.textContent).toContain('扫码上架已完成');
     });
 
     it('标明隔离区，并保存人工对账，同时库存单继续等待 ERP 回执', async () => {

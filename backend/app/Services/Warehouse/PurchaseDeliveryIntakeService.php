@@ -110,6 +110,8 @@ class PurchaseDeliveryIntakeService
             if ($receipt->intake_hold !== 'standard_pending') {
                 throw ValidationException::withMessages(['standard' => '当前收货行没有待核对的收货标准。']);
             }
+            $receipt->intake_standard_id = null;
+            $receipt->unsetRelation('intakeStandard');
             $this->prepareInspection($receipt, $receipt->purchaseOrderLine, $actor);
             $receipt->save();
         }, 3);
@@ -212,7 +214,9 @@ class PurchaseDeliveryIntakeService
                     $receipt->intake_code, count($receipt->supplier_lots) === 1 ? $receipt->supplier_lots[0]['reference'] : null);
                 $receipt->inspection_id = $inspection->id;
             } catch (ValidationException) {
-                $receipt->intake_hold = 'standard_pending';
+                if ($standard !== null) {
+                    $receipt->intake_hold = 'standard_pending';
+                }
             }
         }
     }
