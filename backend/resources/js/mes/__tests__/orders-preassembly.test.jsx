@@ -436,4 +436,66 @@ describe('办公室工单与预装', () => {
         await find(() => container.textContent.includes(allocate ? 'new-demand' : '暂无匹配记录'));
         expect(container.textContent).not.toContain('old-demand');
     });
+
+    it('renders rich SOP, crew check-in, strict > spec, IPQC verify, supervisor signature, and concession hold clear on traveler', async () => {
+        const strictInspection = {
+            step: 20, cycle: 2, release: 92,
+            items: [{ action_id: 'dimension', item_id: 'width', inspector_role: 'self', numeric_value: '2.00', verdict: 'ok' }],
+            ipqc_items: [{ action_id: 'dimension', item_id: 'width', inspector_role: 'ipqc', numeric_value: '2.10', verdict: 'ok' }],
+            evidences: [], signatures: [], previous_cycles: [],
+            sheets: [{
+                id: 'dimension', kind: 'inspection_sheet',
+                parameters: {
+                    title: '绝缘验证表', sign_policy: 'self', supervisor_sign: true,
+                    items: [{ id: 'width', label: '绝缘电阻', type: 'numeric', precision: 2, unit: 'MΩ',
+                        min: '2.00', min_inclusive: false, ipqc_verify: true, photo_policy: 'none', required: true }],
+                },
+            }],
+        };
+        const posts = [];
+        await mount('/mes/orders/18?unit=102&step=20', (url, options) => {
+            if (options.method === 'POST') {
+                const body = JSON.parse(options.body);
+                posts.push([url.pathname.slice(base.length), body]);
+                if (url.pathname.endsWith('/holds/clear/signature')) {
+                    return json({ challenge: 'ch-hold', expires_at: new Date(Date.now() + 120_000).toISOString(), methods: ['password'] });
+                }
+                return json({ result: {} });
+            }
+            if (url.pathname.endsWith('/trace/search')) return json({ history: [] });
+            return json({
+                order, units, unit: units[1], current: nodes[1],
+                route: { steps: nodes, revision: 'B', route_version: 4 },
+                graph: { nodes, edges }, inspections: [strictInspection],
+                holds: [{ id: 88, kind: 'process_inspection', step_no: 20, inspection_cycle: 2, reason: '耐压微瑕' }],
+                steps: nodes.map((row) => ({
+                    number: row.number, release: 92, station_id: 8, station_choices: [8], cycle: 2,
+                    state: row.number === 20 ? 'active' : 'waiting',
+                    min_operators: 2, safety_notes: '双人作业注意高压', ppe: ['绝缘鞋'],
+                    tools: [{ name: '耐压仪', spec: '5kV' }], consumables: [{ name: '绝缘胶带', qty_note: '1卷' }],
+                    crew_checkins: [],
+                })),
+            });
+        }, ['execution.operate', 'execution.quality', 'execution.supervise']);
+
+        await find(() => container.textContent.includes('双人作业注意高压'));
+        expect(container.textContent).toContain('绝缘鞋');
+        expect(container.textContent).toContain('限值 > 2.00');
+        expect(container.textContent).toContain('IPQC 复核');
+
+        await click('主管签认');
+        await find(() => dialog());
+        await submit({});
+        expect(posts.some(([path, body]) => path.endsWith('/inspection/sign') && body.role === 'supervisor' && body.quality_method === 'session')).toBe(true);
+
+        await click('质量与返工');
+        await click('解除冻结');
+        const activeDialog = await find(() => dialog());
+        await select(activeDialog.querySelector('select[name="disposition"]'), 'concession');
+        await submit({ concession_ref: 'CON-2026-08', reason: '技术评审让步接收' });
+        await find(() => dialog()?.querySelector('input[name="quality_credential"]'));
+        await submit({ quality_credential: 'secret' });
+        expect(posts.some(([path, body]) => path === '/quality/holds/clear/signature' && body.disposition === 'concession' && body.concession_ref === 'CON-2026-08')).toBe(true);
+        expect(posts.some(([path, body]) => path === '/quality/holds/clear' && body.disposition === 'concession' && body.concession_ref === 'CON-2026-08')).toBe(true);
+    });
 });

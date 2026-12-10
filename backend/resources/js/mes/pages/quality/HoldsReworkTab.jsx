@@ -7,6 +7,7 @@ import Card from '../../components/ui/Card.jsx';
 import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
@@ -14,6 +15,22 @@ import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 
 const reason = { name: 'reason', label: '原因 / 说明', maxLength: 1000 };
 const serialField = { name: 'serial', label: '整机 SN / PSN', scanner: true, maxLength: UNIT_IDENTIFIER_MAX_LENGTH };
+const clearDispositionField = {
+    name: 'disposition',
+    label: '处置方式',
+    type: 'select',
+    defaultValue: '',
+    options: [
+        { value: '', label: '标准解冻' },
+        { value: 'concession', label: '受控让步放行' },
+    ],
+};
+const concessionRefField = {
+    name: 'concession_ref',
+    label: '让步审批单号',
+    maxLength: 200,
+    showWhen: (values) => values.disposition === 'concession',
+};
 const orderField = { name: 'order_id', label: '工单 ID', type: 'number' };
 const stepField = { name: 'step', label: '工序号', type: 'number' };
 const stationField = { name: 'station_id', label: '实际工位 ID', type: 'number', required: false };
@@ -84,7 +101,10 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
         { key: 'action', label: '操作', sortable: false, render: (row) => (
             ['ipqc', 'process_inspection'].includes(row.kind) ? <Button variant="secondary" onClick={() => setAction({
                 title: '解冻', subject: `冻结 #${row.id} · ${row.reason}`, path: '/holds/clear', signed: true,
-                fields: [serialField, { ...reason, label: '解冻原因' }], fixed: { hold_id: row.id },
+                fields: row.kind === 'process_inspection'
+                    ? [serialField, clearDispositionField, concessionRefField, { ...reason, label: '解冻原因' }]
+                    : [serialField, { ...reason, label: '解冻原因' }],
+                fixed: { hold_id: row.id },
             })}>解冻</Button> : <span className="mes-muted">按原处置流程解除</span>
         ) },
     ];
@@ -197,13 +217,17 @@ function QualityAction({ action, onClose, onDone }) {
     const [signing, setSigning] = useState(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    const [values, setValues] = useState(() => Object.fromEntries(action.fields.map((field) => [
+        field.name, action.defaults?.[field.name] ?? field.defaultValue ?? '',
+    ])));
+    const visibleFields = action.fields.filter((field) => !field.showWhen || field.showWhen(values));
 
     async function submit(event) {
         event.preventDefault();
         if (busy) return;
         const form = new FormData(event.currentTarget);
         const body = { ...action.fixed };
-        for (const field of action.fields) {
+        for (const field of visibleFields) {
             const value = form.get(field.name)?.trim();
             if (value) body[field.name] = field.type === 'number' ? Number(value) : value;
         }
@@ -229,8 +253,12 @@ function QualityAction({ action, onClose, onDone }) {
         <AnimatedModal open title={action.title} onClose={() => { if (!busy) onClose(); }}>
             <form className="grid gap-3" onSubmit={submit}>
                 {action.subject && <p className="mes-numeric">{action.subject}</p>}
-                {action.fields.map((field) => <Input key={field.name} required min={field.type === 'number' ? 1 : undefined}
-                    defaultValue={action.defaults?.[field.name] ?? ''} {...field} />)}
+                {visibleFields.map(({ showWhen, defaultValue, ...field }) => field.type === 'select'
+                    ? <Select key={field.name} name={field.name} label={field.label} options={field.options}
+                        value={values[field.name] ?? ''}
+                        onChange={(event) => setValues((prev) => ({ ...prev, [field.name]: event.target.value }))} />
+                    : <Input key={field.name} required min={field.type === 'number' ? 1 : undefined}
+                        defaultValue={action.defaults?.[field.name] ?? ''} {...field} />)}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 <Button type="submit" disabled={busy}>{action.signed ? '进入签署' : action.title}</Button>
             </form>
@@ -238,7 +266,7 @@ function QualityAction({ action, onClose, onDone }) {
         <SecondaryAuthModal open={Boolean(signing)} title={action.title} endpoint={signing?.endpoint} payload={signing?.body}
             summary={<div className="grid gap-1 text-sm">
                 {action.subject && <strong className="mes-numeric">{action.subject}</strong>}
-                {action.fields.map((field) => signing?.body[field.name] != null && (
+                {visibleFields.map((field) => signing?.body[field.name] != null && (
                     <p key={field.name}>{field.label} · {signing.body[field.name]}</p>
                 ))}
             </div>}

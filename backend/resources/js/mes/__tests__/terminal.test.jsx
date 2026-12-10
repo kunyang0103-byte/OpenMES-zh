@@ -431,3 +431,57 @@ describe('label document preview', () => {
         expect(fetcher.mock.calls[0][0]).toBe(path);
     });
 });
+
+describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-track IPQC', () => {
+    it('displays rich SOP, safety PPE, tools, consumables, crew check-in, strict > bound and supervisor/IPQC actions', async () => {
+        const strictSheet = {
+            cycle: 1,
+            items: [{ id: 1, action_id: 'sheet', item_id: 'insul', inspector_role: 'self', numeric_value: '2.00', recorded_by: worker.user_id, verdict: 'ng' }],
+            ipqc_items: [{ id: 2, action_id: 'sheet', item_id: 'insul', inspector_role: 'ipqc', numeric_value: '2.50', recorded_by: 99, verdict: 'ok' }],
+            evidences: [], signatures: [], previous_cycles: [],
+            gate: { ready: false, missing_items: [], missing_photos: [], invalid_evidence: [], ng_items: [{ action_id: 'sheet', item_id: 'insul' }],
+                missing_ipqc_items: [], ng_ipqc_items: [], missing_signatures: [{ action_id: 'sheet', role_type: 'supervisor' }], stale_signatures: [] },
+            sheets: [{
+                kind: 'inspection_sheet', id: 'sheet',
+                parameters: { title: '安规测试', sign_policy: 'self', supervisor_sign: true, items: [
+                    { id: 'insul', label: '绝缘电阻', type: 'numeric', min: '2.00', min_inclusive: false, precision: 2,
+                        required: true, unit: 'MΩ', ipqc_verify: true, category: '安规', standard: 'GB4793', method: '兆欧表', photo_policy: 'none', sign_policy: 'none' },
+                ] },
+            }],
+        };
+        const richJob = {
+            ...jobBase,
+            doc_code: 'SOP-CDU-01', safety_notes: '高压危险，必须双人监护',
+            ppe: ['绝缘手套', '护目镜'], tools: [{ name: '兆欧表', spec: '500V', qty: 1 }],
+            consumables: [{ name: '热缩管', qty_note: '按需' }], general_standards: ['带电禁止触碰'],
+            min_operators: 2, crew_checkins: [{ id: 5, user_id: 22, role: 'guardian' }],
+            next: { ...next, independent_available: true },
+            inspection: strictSheet,
+        };
+        const requests = [];
+        await mountTerminal({ job: richJob }, (path, options) => {
+            requests.push([path, JSON.parse(options.body)]);
+            return Response.json({ crew_checkins: [], job: richJob, waiting: null });
+        });
+        await act(async () => container.querySelector('.st-stepper button').click());
+        await until(() => container.textContent.includes('高压危险，必须双人监护'));
+        expect(container.textContent).toContain('绝缘手套');
+        expect(container.textContent).toContain('兆欧表');
+        expect(container.textContent).toContain('热缩管');
+
+        await act(async () => [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '进入本站作业').click());
+        await until(() => container.textContent.includes('当前在岗 2 / 要求 ≥ 2 人'));
+        expect(container.textContent).toContain('> 2.00 MΩ');
+        expect(container.textContent).toContain('IPQC 复核');
+
+        await act(async () => [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '协作者签到').click());
+        const crewModal = container.querySelector('dialog[open]');
+        const badgeInput = crewModal.querySelector('input');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(badgeInput, 'CREW-99');
+            badgeInput.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => crewModal.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        expect(requests.some(([path, body]) => path === '/station-terminal/crew-checkin' && body.badge_code === 'CREW-99')).toBe(true);
+    });
+});

@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BadPartClosedLoopTab from '../pages/quality/BadPartClosedLoopTab.jsx';
+import HoldsReworkTab from '../pages/quality/HoldsReworkTab.jsx';
 import IqcTab from '../pages/quality/IqcTab.jsx';
 import QualityPage from '../pages/quality/QualityPage.jsx';
 import SecondaryAuthModal from '../pages/quality/SecondaryAuthModal.jsx';
@@ -326,6 +327,41 @@ describe('质量工作台', () => {
         await change(field('检验处置'), 'quarantine');
         await submit(field('检验处置'));
         expect(requests.some(({ path }) => path === `${quality}/iqc/4/disposition`)).toBe(true);
+    });
+
+    it('supports concession disposition with required concession_ref when clearing process_inspection holds, while omitting both on standard clear', async () => {
+        const holds = [{ id: 19, card_id: 7, kind: 'process_inspection', step_no: 10, reason: '压降临界值' }];
+        let sentPayload = null;
+        mockApi(({ path, body }) => {
+            if (path === `${quality}/holds`) return holds;
+            if (path === `${quality}/holds/clear/signature`) {
+                sentPayload = body;
+                return { challenge: 'ch-1', expires_at: new Date(Date.now() + 60_000).toISOString(), methods: ['pin'] };
+            }
+            return {};
+        });
+        await mount(<HoldsReworkTab />);
+        await waitFor(() => button('解冻'));
+        await click(button('解冻'));
+        const modal = container.querySelector('dialog[open]');
+        const select = modal.querySelector('select[name="disposition"]');
+        expect(select).toBeTruthy();
+        await change(field('整机 SN / PSN'), 'SN-CDU-19');
+        await change(field('解冻原因'), '复核合格');
+        await submit(field('解冻原因'));
+        expect(sentPayload).toEqual({ hold_id: 19, serial: 'SN-CDU-19', reason: '复核合格' });
+
+        await click(button('解冻'));
+        const modal2 = container.querySelector('dialog[open]');
+        await change(modal2.querySelector('select[name="disposition"]'), 'concession');
+        await waitFor(() => field('让步审批单号'));
+        await change(field('整机 SN / PSN'), 'SN-CDU-19');
+        await change(field('让步审批单号'), 'MRB-2026-09');
+        await change(field('解冻原因'), '研发签批让步');
+        await submit(field('解冻原因'));
+        expect(sentPayload).toEqual({
+            hold_id: 19, serial: 'SN-CDU-19', disposition: 'concession', concession_ref: 'MRB-2026-09', reason: '研发签批让步',
+        });
     });
 });
 

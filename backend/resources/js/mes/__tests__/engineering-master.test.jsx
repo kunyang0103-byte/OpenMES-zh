@@ -368,6 +368,29 @@ describe('工程主数据', () => {
         expect(createStation).toHaveBeenCalledTimes(1);
     });
 
+    it('creates a product, template, revision and blueprint route through quick-start and navigates to route designer', async () => {
+        const quickStart = vi.fn(({ body }) => {
+            expect(JSON.parse(body)).toEqual({
+                code: 'CDU-300', name: '3.0MW CDU', revision_code: 'A0', unit_of_measure: 'pcs',
+                reuse_existing_product: false, line_id: 1, blueprint: 'cdu_125_full',
+            });
+            return { product_id: 9, template_id: 31, route_revision_id: 42 };
+        });
+        await mount(ProductsPage, {
+            [`GET ${bomPath}`]: [],
+            'GET /route-blueprints': [{ id: 'cdu_125_full', name: '1.25MW 液冷 CDU 标准整机工艺', step_count: 18, summary: '含离线预装+主线合流+FQC' }],
+            'POST /products/quick-start': quickStart,
+        });
+        await click('新产品一键向导');
+        const modal = await dialog('新产品一键向导');
+        await find(() => modal.querySelector('option[value="cdu_125_full"]'), 'blueprint option');
+        await select(modal, '默认产线（可选）', '1');
+        await select(modal, '初始工艺蓝图', 'cdu_125_full');
+        await submit(modal, { code: 'CDU-300', name: '3.0MW CDU' });
+        expect(quickStart).toHaveBeenCalledTimes(1);
+        await heading('版本 B.1 工艺路线');
+    });
+
     it('allows production configuration while guarding revision and snapshot permissions', async () => {
         await mount(ProductsPage, { [`GET ${bomPath}`]: [] }, ['tab:production']);
         expect((await button('新建产品')).disabled).toBe(false);

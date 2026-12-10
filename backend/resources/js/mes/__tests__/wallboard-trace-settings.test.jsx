@@ -327,6 +327,30 @@ describe('整机追溯', () => {
         expect(container.querySelector('[role="tablist"]')).toBeNull();
         expect(container.querySelector('a[href="/orders/12"]').textContent).toBe('打开生产工单');
     });
+
+    it('renders strict bounds, ipqc_items, supervisor signature, and concession release records on trace', async () => {
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/after-sales/unit?serial=SN-CONC`);
+            return ok({
+                serial: 'SN-CONC', shipped_at: stamp,
+                process_inspections: {
+                    inspection_results: [{ id: 1, step_no: 2, cycle: 1, item_label: '绝缘电阻', numeric_value: '2.50',
+                        spec_min: 2, spec_min_inclusive: false, unit: 'MΩ', category: '安规', standard_text: 'GB4793', verdict: 'ok' }],
+                    ipqc_items: [{ id: 2, step_no: 2, cycle: 1, item_label: '绝缘电阻', numeric_value: '2.60',
+                        spec_min: 2, spec_min_inclusive: false, unit: 'MΩ', verdict: 'ok' }],
+                    inspection_signatures: [{ id: 3, step_no: 2, cycle: 1, role_type: 'supervisor', signer_name: '张主管', signed_at: stamp }],
+                    concessions: [{ id: 4, step_no: 2, concession_ref: 'CON-99', approver_name: '李质量', cleared_at: stamp, clear_reason: '工程特采' }],
+                },
+            });
+        }, { path: '/trace', roles: ['After Sales'], permissions: ['trace.after-sales'] });
+        await change(field('出厂 SN'), 'SN-CONC');
+        await click('查询');
+        expect(container.textContent).toContain('>2');
+        expect(container.textContent).toContain('IPQC 专检复核记录');
+        expect(container.textContent).toContain('主管');
+        expect(container.textContent).toContain('受控让步放行记录');
+        expect(container.textContent).toContain('让步 CON-99');
+    });
 });
 
 describe('系统设置与总览', () => {
@@ -417,5 +441,38 @@ describe('系统设置与总览', () => {
         expect(container.querySelector('[aria-label="420"]')).toBeTruthy();
         expect(container.querySelector('nav a[href="/orders"]').textContent).toBe('生产工单');
         expect(container.querySelector('a[href="/orders/88"]').textContent).toBe('WO-88');
+    });
+
+    it('manages employee certifications on SettingsPage without issuing /settings/users calls', async () => {
+        let rows = [{ id: 1, user_id: 9, cert_code: 'electrician', cert_name: '电工证', cert_no: 'E-001', valid_until: '2028-12-31' }];
+        const requests = await mount(<SettingsPage />, (url, options = {}) => {
+            if (url.endsWith('/wallboard')) return ok(board);
+            if (url.endsWith('/reports/shift-time?line_id=7&business_date=' + date)) return ok({ line, recorded_man_hours: 0, crew_adjusted_man_hours: 0, shifts: [], pending_corrections: [] });
+            if (url.endsWith('/settings/certifications') && (!options.method || options.method === 'GET')) return ok(rows);
+            if (url.endsWith('/settings/certifications') && options.method === 'POST') {
+                const payload = JSON.parse(options.body);
+                rows = [...rows, { id: 2, ...payload }];
+                return ok(rows[1]);
+            }
+            if (url.endsWith('/settings/certifications/1') && options.method === 'DELETE') {
+                rows = rows.filter((row) => row.id !== 1);
+                return ok({ id: 1 });
+            }
+            throw new Error(`Unexpected request ${url}`);
+        }, { path: '/settings', roles: ['Supervisor'], permissions: ['execution.supervise'] });
+
+        await click('人员资质证书');
+        expect(container.textContent).toContain('electrician');
+        await change(field('员工用户 ID'), '12');
+        await change(field('资质代码'), 'welder');
+        await change(field('资质名称'), '焊工证');
+        await change(field('有效期至'), '2029-01-01');
+        await click('保存资质证书');
+        expect(container.textContent).toContain('welder');
+        expect(container.textContent).toContain('资质证书已保存。');
+        await click('删除');
+        await click('确认');
+        expect(container.textContent).not.toContain('E-001');
+        expect(requests.mock.calls.some(([url]) => url.includes('/settings/users'))).toBe(false);
     });
 });

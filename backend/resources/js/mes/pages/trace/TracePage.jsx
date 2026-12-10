@@ -157,16 +157,31 @@ function InspectionPhoto({ photo, serial, onOpen }) {
     </button>;
 }
 
+function formatTraceSpec(row) {
+    const min = displayInspectionDecimal(row.spec_min, row.precision);
+    const max = displayInspectionDecimal(row.spec_max, row.precision);
+    const minPrefix = min != null && row.spec_min_inclusive === false ? '>' : '≥';
+    const maxPrefix = max != null && row.spec_max_inclusive === false ? '<' : '≤';
+    if (min == null && max == null) return '—';
+    return `${min != null ? `${minPrefix}${min}` : '—'} / ${max != null ? `${maxPrefix}${max}` : '—'}`;
+}
+
 const inspectionColumns = [
-    { key: 'item_label', label: '检验项', value: (row) => row.item_label ?? row.item_id },
+    { key: 'item_label', label: '检验项', render: (row) => <>
+        <span>{row.item_label ?? row.item_id}</span>
+        {(row.category || row.standard_text || row.method_tool) && (
+            <small className="block text-xs mes-muted">
+                {[row.category, row.standard_text, row.method_tool].filter(Boolean).join(' · ')}
+            </small>
+        )}
+    </> },
     { key: 'value', label: '记录值', numeric: true, render: (row) => {
         const value = displayInspectionDecimal(row.numeric_value, row.precision) ?? row.text_value;
         const answer = row.item_type === 'boolean' && ['false', 'true', '0', '1'].includes(String(value).toLowerCase())
             ? ['true', '1'].includes(String(value).toLowerCase()) : value;
         return `${displayValue(answer)}${row.unit ? ` ${row.unit}` : ''}`;
     } },
-    { key: 'spec', label: '规格下限 / 上限', numeric: true, render: (row) =>
-        `${displayInspectionDecimal(row.spec_min, row.precision) ?? '—'} / ${displayInspectionDecimal(row.spec_max, row.precision) ?? '—'}` },
+    { key: 'spec', label: '规格下限 / 上限', numeric: true, render: (row) => formatTraceSpec(row) },
     { key: 'verdict', label: '判定', render: (row) => <Verdict value={row.verdict} /> },
     { key: 'recorded_at', label: '记录时间', value: (row) => dateTime(row.recorded_at) },
     { key: 'note', label: '备注', render: (row) => <>{row.note ?? '—'} {row.invalidated_at && <Badge tone="warning">已失效</Badge>}</> },
@@ -175,10 +190,10 @@ const inspectionColumns = [
 function traceGroups(process) {
     const groups = new Map();
     for (const [key, rows] of Object.entries({ passes: process.passes, results: process.inspection_results,
-        photos: process.inspection_evidences, signatures: process.inspection_signatures, ipqc: process.ipqc })) {
+        ipqcItems: process.ipqc_items, photos: process.inspection_evidences, signatures: process.inspection_signatures, ipqc: process.ipqc })) {
         for (const row of rows ?? []) {
             const id = `${row.step_no}:${row.cycle}`;
-            if (!groups.has(id)) groups.set(id, { id, step: row.step_no, cycle: row.cycle, passes: [], results: [], photos: [], signatures: [], ipqc: [] });
+            if (!groups.has(id)) groups.set(id, { id, step: row.step_no, cycle: row.cycle, passes: [], results: [], ipqcItems: [], photos: [], signatures: [], ipqc: [] });
             groups.get(id)[key].push(row);
         }
     }
@@ -197,13 +212,14 @@ function CheckAnswers({ checks }) {
 
 function ProcessInspections({ process, serial }) {
     const groups = traceGroups(process);
+    const concessions = process.concessions ?? [];
     const [expanded, setExpanded] = useState(() => groups.find((group) => group.photos.length)?.id ?? groups[0]?.id);
     const [photo, setPhoto] = useState(null);
     const [zoomed, setZoomed] = useState(false);
     const id = useId();
 
     return <Card title="过程检验与原图画廊" className="grid gap-3">
-        {!groups.length && <EmptyState title="暂无过程检验记录" />}
+        {!groups.length && !concessions.length && <EmptyState title="暂无过程检验记录" />}
         {groups.map((group) => {
             const open = expanded === group.id;
             const panel = `${id}-step-${group.id}`;
@@ -218,7 +234,11 @@ function ProcessInspections({ process, serial }) {
                         <CheckAnswers checks={pass.checks} />
                     </div>)}
                     {group.results.length > 0 && <DataTable label="过程检验项" searchable={false} columns={inspectionColumns} rows={group.results} />}
-                    {group.signatures.map((sign) => <p key={sign.id} className="text-sm"><Badge tone="info">{sign.role_label ?? ({ self: '自检', mutual: '互检' }[sign.role_type] ?? sign.role_type)}</Badge> {sign.signer_name ?? '—'} · {dateTime(sign.signed_at)} {sign.invalidated_at && <Badge tone="warning">已失效</Badge>}</p>)}
+                    {group.ipqcItems.length > 0 && <div className="grid gap-2">
+                        <strong className="text-sm">IPQC 专检复核记录</strong>
+                        <DataTable label="IPQC 专检复核" searchable={false} columns={inspectionColumns} rows={group.ipqcItems} />
+                    </div>}
+                    {group.signatures.map((sign) => <p key={sign.id} className="text-sm"><Badge tone="info">{{ self: '自检', mutual: '互检', supervisor: '主管' }[sign.role_type] ?? sign.role_label ?? sign.role_type}</Badge> {sign.signer_name ?? '—'} · {dateTime(sign.signed_at)} {sign.invalidated_at && <Badge tone="warning">已失效</Badge>}</p>)}
                     {group.ipqc.map((entry) => <p key={entry.id} className="text-sm">IPQC <Verdict value={entry.passed} /> {entry.inspector_name ?? '—'} · {dateTime(entry.created_at)} {entry.observations}</p>)}
                     {group.photos.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2">
                         {group.photos.map((item) => <InspectionPhoto key={item.id} photo={item} serial={serial} onOpen={(selection) => { setZoomed(false); setPhoto(selection); }} />)}
@@ -226,6 +246,14 @@ function ProcessInspections({ process, serial }) {
                 </div>}</div>
             </section>;
         })}
+        {concessions.length > 0 && <div className="grid gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm">
+            <strong>受控让步放行记录</strong>
+            {concessions.map((item) => (
+                <p key={item.id}>
+                    <Badge tone="warning">让步 {item.concession_ref ?? '—'}</Badge> 工序 {item.step_no ?? '—'} · 批准人 {item.approver_name ?? '—'} · {dateTime(item.cleared_at)}{item.clear_reason ? ` · ${item.clear_reason}` : ''}
+                </p>
+            ))}
+        </div>}
         <div className="grid gap-2 rounded-md bg-slate-50 p-3"><p><strong>FQC 放行</strong> · {process.fqc_by_name ?? '—'} · {dateTime(process.fqc_at)}</p><CheckAnswers checks={process.fqc_results} /></div>
         <AnimatedModal open={Boolean(photo)} title={photo?.name} onClose={() => setPhoto(null)}>
             {photo && <div className="mes-trace-photo grid gap-2">

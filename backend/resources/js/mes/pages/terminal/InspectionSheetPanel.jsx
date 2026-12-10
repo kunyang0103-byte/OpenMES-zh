@@ -6,7 +6,7 @@ import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import MutualSignModal from './MutualSignModal.jsx';
-import { inspectionModel, inspectionRoles, inspectionRowId, itemKey, roleName } from './inspectionState.js';
+import { inspectionModel, inspectionRoles, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, multipart } from './terminalApi.js';
 import { countdownText, Pulse, StationModal, useCountdown, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
@@ -71,14 +71,38 @@ function InspectionInput({ item, row, edited, editable, update }) {
         onChange={(event) => update(event.target.value, row.note)} />;
 }
 
+function formatNumericSpec(item) {
+    const min = displayInspectionDecimal(item.min, item.precision);
+    const max = displayInspectionDecimal(item.max, item.precision);
+    const nominal = displayInspectionDecimal(item.nominal, item.precision);
+    const tol = displayInspectionDecimal(item.tolerance, item.precision);
+    const minOp = item.min_inclusive === false ? '>' : '≥';
+    const maxOp = item.max_inclusive === false ? '<' : '≤';
+    let range = '实测值';
+    if (min != null && max != null) {
+        range = item.min_inclusive === false || item.max_inclusive === false
+            ? `${minOp} ${min} 且 ${maxOp} ${max}`
+            : `${min}–${max}`;
+    } else if (min != null) {
+        range = `${minOp} ${min}`;
+    } else if (max != null) {
+        range = `${maxOp} ${max}`;
+    }
+    const target = nominal != null ? `（名义 ${nominal}${tol != null ? ` ± ${tol}` : ''}）` : '';
+    return `${range}${item.unit ? ' ' + item.unit : ''}${target}`;
+}
+
 export function InspectionSheetPanel({ inspection, actionId, model: givenModel, drafts, onDraft, onSaved, busy, editable, signable,
-    photoEditable = editable, worker, request, refresh, highlight }) {
+    independentAvailable = false, photoEditable = editable, worker, request, refresh, highlight }) {
     const [zoom, setZoom] = useState(null);
     const [qr, setQr] = useState(null);
     const [invalidation, setInvalidation] = useState(null);
     const [mutual, setMutual] = useState(null);
     const [historyOpen, setHistoryOpen] = useState(false);
-    const model = givenModel ?? inspectionModel(inspection, drafts);
+    const [ipqcDrafts, setIpqcDrafts] = useState({});
+    const model = givenModel && Object.keys(ipqcDrafts).length === 0
+        ? givenModel
+        : inspectionModel(inspection, drafts, ipqcDrafts);
     const activeSheets = model.sheets.filter((sheet) => sheet.id === actionId);
     const sessionId = worker?.session_id;
 
@@ -94,9 +118,12 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
         {activeSheets.map(({ id, parameters: sheet }) => {
             const changed = model.unrecorded.filter((ref) => ref.action_id === id);
             const badFormat = model.invalid_values.some((ref) => ref.action_id === id);
+            const ipqcChanged = Object.keys(ipqcDrafts).filter((key) => key.startsWith(id + ':')).map((key) => key.slice(id.length + 1));
+            const ipqcBadFormat = model.ipqc_invalid_values?.some((ref) => ref.action_id === id);
             const stale = model.stale_signatures.some((ref) => ref.action_id === id)
                 || (changed.length > 0 && inspection.signatures.some((row) => row.action_id === id));
-            const missing = [...model.missing_items, ...model.missing_photos, ...model.invalid_evidence].some((ref) => ref.action_id === id);
+            const missing = [...model.missing_items, ...(model.missing_ipqc_items ?? []), ...model.missing_photos, ...model.invalid_evidence]
+                .some((ref) => ref.action_id === id);
             const recorded = sheet.items.filter((item) => {
                 const verdict = model.items[itemKey(id, item.id)].saved?.verdict;
                 return verdict === 'ok' || verdict === 'ng';
@@ -108,28 +135,33 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                 {sheet.items.map((item) => {
                     const key = itemKey(id, item.id);
                     const row = model.items[key];
+                    const ipqcRow = model.ipqcItems?.[key];
                     const rowId = inspectionRowId(id, item.id);
                     const missingPhoto = model.missing_photos.some((ref) => ref.action_id === id && ref.item_id === item.id);
                     const edited = Object.hasOwn(drafts ?? {}, key);
                     const update = (value, note) => onDraft(key, { value, note });
-                    const min = displayInspectionDecimal(item.min, item.precision);
-                    const max = displayInspectionDecimal(item.max, item.precision);
+                    const ipqcEdited = Object.hasOwn(ipqcDrafts, key);
+                    const canIpqcEdit = Boolean(item.ipqc_verify && independentAvailable && !editable && row.saved && row.saved.verdict !== 'pending');
+                    const updateIpqc = (value, note) => setIpqcDrafts((prev) => ({ ...prev, [key]: { value, note } }));
                     return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1} data-highlighted={highlight?.id === rowId || undefined}>
                         <Pulse
                             className="st-inspection-body" active={highlight?.id === rowId || row.verdict === 'ng'}
                             danger={row.verdict === 'ng'}>
                             <div className="st-heading">
-                                <strong>{item.label} {item.required && <span className="st-required">必填</span>}</strong>
+                                <strong>{item.label} {item.required && <span className="st-required">必填</span>}
+                                    {item.ipqc_verify && <> <Badge tone="info">IPQC 复核</Badge></>}
+                                    {item.category && <> <Badge tone="neutral">{item.category}</Badge></>}
+                                </strong>
                                 {row.verdict !== 'pending' && <Badge tone={row.verdict === 'ok' ? 'ok' : 'danger'}>
                                     {row.verdict === 'invalid' ? '格式有误' : row.verdict.toUpperCase()}
                                 </Badge>}
                             </div>
+                            {(item.standard || item.method) && <p className="mes-muted text-sm">
+                                {[item.standard && `标准：${item.standard}`, item.method && `工具/方法：${item.method}`].filter(Boolean).join(' · ')}
+                            </p>}
                             <div className="st-inspection-fields">
                                 <div className="st-field">
-                                    {item.type === 'numeric' && <span className="st-spec">
-                                        {min != null && max != null ? min + '–' + max
-                                            : min != null ? '≥ ' + min : max != null ? '≤ ' + max : '实测值'} {item.unit}
-                                    </span>}
+                                    {item.type === 'numeric' && <span className="st-spec">{formatNumericSpec(item)}</span>}
                                     <InspectionInput item={item} row={row} edited={edited} editable={editable && !busy} update={update} />
                                 </div>
                                 <label className="st-field">备注
@@ -140,6 +172,36 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                                         )} />
                                 </label>
                             </div>
+                            {item.ipqc_verify && <div className="st-subpanel st-stack">
+                                <div className="st-heading">
+                                    <span className="text-sm font-semibold">IPQC 专检复核</span>
+                                    {ipqcRow?.verdict && ipqcRow.verdict !== 'pending'
+                                        ? <Badge tone={ipqcRow.verdict === 'ok' ? 'ok' : 'danger'}>
+                                            {ipqcRow.verdict === 'invalid' ? '格式有误' : ipqcRow.verdict.toUpperCase()}
+                                        </Badge>
+                                        : <Badge tone="neutral">待 IPQC 复核</Badge>}
+                                </div>
+                                {ipqcRow?.saved && ipqcRow.saved.verdict !== 'pending' && !canIpqcEdit && (
+                                    <p className="text-sm mes-muted">
+                                        复核值：{itemValue(item, ipqcRow.saved) || '—'}{item.unit ? ` ${item.unit}` : ''}
+                                        {ipqcRow.saved.note ? ` · ${ipqcRow.saved.note}` : ''}
+                                    </p>
+                                )}
+                                {canIpqcEdit && <div className="st-inspection-fields">
+                                    <div className="st-field">
+                                        <span className="st-spec">专检实测（{item.label}）</span>
+                                        <InspectionInput item={{ ...item, label: `${item.label} IPQC复核` }} row={ipqcRow ?? { value: '', note: '', verdict: 'pending' }}
+                                            edited={ipqcEdited} editable={!busy} update={updateIpqc} />
+                                    </div>
+                                    <label className="st-field">IPQC 复核备注
+                                        <input type="text" aria-label={`${item.label} IPQC复核备注`} maxLength={2000} value={ipqcRow?.note ?? ''}
+                                            disabled={busy} onChange={(event) => updateIpqc(
+                                                item.type === 'numeric' && !ipqcEdited ? displayInspectionDecimal(ipqcRow?.value, item.precision) : (ipqcRow?.value ?? ''),
+                                                event.target.value,
+                                            )} />
+                                    </label>
+                                </div>}
+                            </div>}
                             {item.photo_policy !== 'none' && <div className="st-photo-slot">
                                 <p className={missingPhoto ? 'st-required' : 'mes-muted'}>
                                     {item.photo_policy === 'required' ? '必拍照片' : item.photo_policy === 'required_on_ng' ? 'NG 时必拍' : '选拍照片'}
@@ -177,6 +239,15 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                     });
                     if (await request('/inspection/record', { action_id: id, items })) onSaved(changed.map((ref) => itemKey(id, ref.item_id)));
                 }}>保存检验记录</Button>}
+                {!editable && independentAvailable && ipqcChanged.length > 0 && <Button disabled={ipqcBadFormat || busy} onClick={async () => {
+                    const items = ipqcChanged.map((item_id) => {
+                        const { value, note } = ipqcDrafts[itemKey(id, item_id)];
+                        return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: (note ?? '').trim() || null };
+                    });
+                    if (await request('/inspection/record', { action_id: id, inspector_role: 'ipqc', items })) {
+                        setIpqcDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !key.startsWith(id + ':'))));
+                    }
+                }}>保存 IPQC 复核</Button>}
                 {inspectionRoles(sheet).length > 0 && <div className="st-signatures st-stack" id={inspectionRowId(id)} tabIndex={-1}
                     data-highlighted={highlight?.id === inspectionRowId(id) || undefined}>
                     <Pulse key={highlight?.id === inspectionRowId(id) ? highlight.sequence : 'signatures'}
@@ -188,12 +259,12 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                             {inspectionRoles(sheet).map((role) => {
                                 const signed = inspection.signatures.find((row) => row.action_id === id && row.role_type === role && !row.invalidated_at);
                                 const valid = signed && !changed.length && !model.stale_signatures.some((ref) => ref.action_id === id && ref.role_type === role);
-                                const allowed = role === 'self' ? editable : signable;
+                                const allowed = role === 'self' ? editable : role === 'supervisor' ? (signable && independentAvailable) : signable;
                                 return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {String(signed.signer_id) === String(worker?.user_id)
                                     ? worker.name : '员工 #' + signed.signer_id}</Badge>
                                     : <Button key={role} variant="secondary" disabled={!allowed || !recorded || missing || changed.length > 0 || busy}
-                                        onClick={() => role === 'self' ? request('/inspection/sign', { action_id: id, role, quality_method: 'session' })
-                                            : setMutual(id)}>{roleName(role)}签认</Button>;
+                                        onClick={() => role === 'mutual' ? setMutual(id)
+                                            : request('/inspection/sign', { action_id: id, role, quality_method: 'session' })}>{roleName(role)}签认</Button>;
                             })}
                         </div>
                     </Pulse>

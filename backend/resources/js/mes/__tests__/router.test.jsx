@@ -33,7 +33,7 @@ async function mount(path, permissions, { authenticated = true, role = 'engineer
 }
 
 async function find(selector) {
-    for (let index = 0; index < 40; index++) {
+    for (let index = 0; index < 200; index++) {
         const element = container.querySelector(selector);
         if (element) return element;
         await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
@@ -133,7 +133,7 @@ describe('MES navigation', () => {
             return Response.json({ data: { lines: [] } });
         } });
         expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
-        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['班报与工时补正', '账号安全']);
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['班报与工时补正', '人员资质证书', '账号安全']);
         expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
     });
 

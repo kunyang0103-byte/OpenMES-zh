@@ -117,6 +117,14 @@ function StationCockpit({ model }) {
         return run(stationWrite(session, path, values, method), { expected: session, ...options });
     }
 
+    function crewCheckin(values) {
+        return write('/crew-checkin', { ...focusOf(job), ...values }, 'POST', { recoverable: false });
+    }
+
+    function crewCheckout(userId) {
+        return write('/crew-checkout', { ...focusOf(job), user_id: userId }, 'POST', { recoverable: false });
+    }
+
     function action(kind, values = {}) {
         return write('/action', { ...focusOf(job), kind, ...values }, 'POST', {
             recoverable: !['fqc_prepare', 'fqc'].includes(kind),
@@ -310,7 +318,8 @@ function StationCockpit({ model }) {
                 <WaitingQueue {...{ job, waiting: desk?.waiting, busy: locked, action, focusScanner, previewUnit, issue }} />
                 {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
                     {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
-                        focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked }} />
+                        focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
+                        crewCheckin, crewCheckout }} />
                     : <Card className="st-empty"><ScanBarcode size={38} /><h2>等待本站作业</h2><p>{desk?.waiting || '请扫描实物标签。'}</p></Card>}
             </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
         </div>

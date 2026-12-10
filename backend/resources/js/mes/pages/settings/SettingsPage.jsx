@@ -447,6 +447,109 @@ function AccountSecurity() {
     return <div className="mes-stack"><PasswordSettings /><PinSettings /></div>;
 }
 
+function CertificationsSettings() {
+    const [filterUserId, setFilterUserId] = useState('');
+    const query = filterUserId.trim() ? `certifications?user_id=${encodeURIComponent(filterUserId.trim())}` : 'certifications';
+    const resource = useSettingsResource(query);
+    const [userId, setUserId] = useState('');
+    const [certCode, setCertCode] = useState('');
+    const [certName, setCertName] = useState('');
+    const [certNo, setCertNo] = useState('');
+    const [validUntil, setValidUntil] = useState('');
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+
+    async function saveCert(event) {
+        event.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        setNotice('');
+        try {
+            await api(`${endpoint}/certifications`, {
+                method: 'POST',
+                body: {
+                    user_id: Number(userId),
+                    cert_code: certCode.trim(),
+                    cert_name: certName.trim(),
+                    cert_no: certNo.trim() || null,
+                    valid_until: validUntil,
+                },
+            });
+            setUserId('');
+            setCertCode('');
+            setCertName('');
+            setCertNo('');
+            setValidUntil('');
+            setNotice('资质证书已保存。');
+            resource.refresh();
+        } catch (failure) {
+            setError(failure.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function confirmDelete() {
+        if (!pendingDelete || busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            await api(`${endpoint}/certifications/${pendingDelete.id}`, { method: 'DELETE' });
+            setPendingDelete(null);
+            setNotice('资质证书已删除。');
+            resource.refresh();
+        } catch (failure) {
+            setError(failure.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const columns = [
+        { key: 'user_id', label: '员工 ID', numeric: true },
+        { key: 'cert_code', label: '资质代码' },
+        { key: 'cert_name', label: '资质名称' },
+        { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—' },
+        { key: 'valid_until', label: '有效期至', numeric: true },
+        { key: 'status', label: '状态', render: (row) => {
+            const valid = String(row.valid_until ?? '') >= todayStr;
+            return <Badge tone={valid ? 'ok' : 'danger'}>{valid ? '有效' : '已过期'}</Badge>;
+        } },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => (
+            <Button variant="ghost" disabled={busy} onClick={() => setPendingDelete(row)}>删除</Button>
+        ) },
+    ];
+
+    return <div className="mes-stack">
+        <ResourceError resource={resource} />
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+        <Card title="录入 / 更新人员资质证书">
+            <form onSubmit={saveCert} className="grid gap-3">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
+                    <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="如 electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
+                    <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="如 特种电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
+                    <Input label="证书编号（可选）" maxLength={100} disabled={busy} value={certNo} onChange={(event) => setCertNo(event.target.value)} />
+                    <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
+                </div>
+                <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button></div>
+            </form>
+        </Card>
+        <Card title="人员资质证书名册" actions={<Input aria-label="按员工 ID 筛选" placeholder="按员工 ID 筛选" type="number" min="1"
+            value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)} />}>
+            <DataTable label="人员资质证书名册" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false} />
+        </Card>
+        <ConfirmDialog open={Boolean(pendingDelete)} title="删除资质证书" onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} busy={busy} destructive>
+            <p>确认删除员工 #{pendingDelete?.user_id} 的「{pendingDelete?.cert_name}（{pendingDelete?.cert_code}）」资质记录吗？</p>
+        </ConfirmDialog>
+    </div>;
+}
+
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
     const [selected, setSelected] = useState('');
@@ -456,6 +559,7 @@ export default function SettingsPage() {
     const tabs = [
         { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
+        { value: 'certifications', label: '人员资质证书', component: CertificationsSettings, allowed: admin || supervisor },
         { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },
         { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },

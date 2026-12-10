@@ -472,6 +472,55 @@ function scanFields(rows, prefix) {
         hint={prefix === 'stock' ? '多件可用空格分隔扫描码' : undefined} />);
 }
 
+function CrewCheckinFields({ stationField }) {
+    const [method, setMethod] = useState('badge');
+    const [role, setRole] = useState('assistant');
+    return <>
+        {stationField}
+        <Select name="role" label="协同角色" value={role} onChange={(event) => setRole(event.target.value)}
+            options={[{ value: 'assistant', label: '协作者' }, { value: 'guardian', label: '安全监护人' }]} />
+        <Select name="method" label="核验方式" value={method} onChange={(event) => setMethod(event.target.value)}
+            options={[{ value: 'badge', label: '扫描员工牌' }, { value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' }]} />
+        {method === 'badge' ? <Input name="badge_code" label="协同人员工牌" scanner required maxLength={100} /> : <>
+            <Input name="user_id" label="协同人员用户 ID" type="number" min="1" required />
+            <Input name="credential" label={method === 'pin' ? '个人 PIN' : '个人密码'} type="password" autoComplete="off" required maxLength={512} />
+        </>}
+    </>;
+}
+
+function formatSpecLine(item) {
+    const min = displayInspectionDecimal(item.min, item.precision);
+    const max = displayInspectionDecimal(item.max, item.precision);
+    const minOp = item.min_inclusive === false ? '>' : '≥';
+    const maxOp = item.max_inclusive === false ? '<' : '≤';
+    const range = min != null && max != null
+        ? (item.min_inclusive === false || item.max_inclusive === false ? `${minOp} ${min} 且 ${maxOp} ${max}` : `${min} 至 ${max}`)
+        : min != null ? `${minOp} ${min}` : max != null ? `${maxOp} ${max}` : '';
+    return `${item.unit ? `${item.unit} · ` : ''}${range ? `限值 ${range} · ` : ''}最多 ${item.precision ?? 6} 位小数`;
+}
+
+function SupervisorSignFields() {
+    const [method, setMethod] = useState('session');
+    return <>
+        <Select name="quality_method" label="主管签署核验方式" value={method} onChange={(event) => setMethod(event.target.value)}
+            options={[{ value: 'session', label: '当前登录会话' }, { value: 'password', label: '个人密码' },
+                { value: 'pin', label: '个人 PIN' }, { value: 'badge', label: '员工卡' }]} />
+        {method === 'badge' && <Input name="badge_code" label="主管工牌" scanner required maxLength={100} />}
+        {['password', 'pin'].includes(method) && <Input name="quality_credential"
+            label={method === 'pin' ? '主管个人 PIN' : '主管个人密码'} type="password" autoComplete="off" required maxLength={512} />}
+    </>;
+}
+
+function HoldClearFields({ allowConcession }) {
+    const [disposition, setDisposition] = useState('');
+    return <>
+        {allowConcession && <Select name="disposition" label="处置方式" value={disposition} onChange={(event) => setDisposition(event.target.value)}
+            options={[{ value: '', label: '标准解冻' }, { value: 'concession', label: '受控让步放行' }]} />}
+        {allowConcession && disposition === 'concession' && <Input name="concession_ref" label="让步审批单号" maxLength={200} required />}
+        <Input label="解冻依据" name="reason" maxLength={1500} required />
+    </>;
+}
+
 function ExecutionPanel({ data, identity, progress, stationField, operate, setAction, setPreview }) {
     const step = data.current;
     if (!step) return <EmptyState title="请选择工序" />;
@@ -486,6 +535,13 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
     const stockFeeders = meta.stock_feeders ?? [];
     const feeders = meta.feeders ?? [];
     const savedStock = record.stock_feeders;
+    const crewCheckins = progress?.crew_checkins ?? [];
+    const minOperators = progress?.min_operators ?? step.min_operators ?? 1;
+    const safetyNotes = progress?.safety_notes ?? step.safety_notes;
+    const ppe = progress?.ppe ?? step.ppe ?? [];
+    const tools = progress?.tools ?? step.tools ?? [];
+    const consumables = progress?.consumables ?? step.consumables ?? [];
+    const sopMedia = progress?.sop_media ?? [];
     const actionTitle = (title, command, config) => setAction({
         title, path: `${orders}/execution/${command}`, context: `${serial(data.unit)} · 工序 ${step.number}`, ...config,
     });
@@ -517,8 +573,24 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
         <>
             <Card title="作业指导与过站">
                 <div className="grid gap-3">
+                    {safetyNotes && <InlineAlert tone="warning" title="安全警示">{safetyNotes}</InlineAlert>}
+                    {ppe.length > 0 && <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold">劳保防护：</span>
+                        {ppe.map((item) => <Badge key={item} tone="warning">{item}</Badge>)}
+                    </div>}
                     {step.instruction && <p className="whitespace-pre-wrap">{step.instruction}</p>}
+                    {sopMedia.length > 0 && <PhotoThumbnails
+                        photos={sopMedia.map((media) => ({ ...media, filename: media.caption || '工艺指导图' }))}
+                        setPreview={setPreview} />}
                     {data.reference_url && <a className="text-teal-800 underline" href={data.reference_url} target="_blank" rel="noreferrer">查看工序参考图</a>}
+                    {tools.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-semibold">工装：</span>
+                        {tools.map((tool, idx) => <Badge key={idx}>{tool.name}{tool.spec || tool.model ? ` (${tool.spec || tool.model})` : ''}</Badge>)}
+                    </div>}
+                    {consumables.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-semibold">辅料：</span>
+                        {consumables.map((item, idx) => <Badge key={idx} tone="neutral">{item.name}{item.qty_note ? ` · ${item.qty_note}` : ''}</Badge>)}
+                    </div>}
                     {(fields.checks.length > 0 || fields.fields.length > 0) && (
                         <div className="flex flex-wrap gap-2">
                             {fields.checks.map((item) => <Badge key={item.key}>{item.label}</Badge>)}
@@ -534,6 +606,28 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                     {passes.length > 0 && <ul className="grid gap-1 text-sm text-slate-600">
                         {passes.map((row) => <li key={row.id}>第 {row.cycle} 轮 · 开工 {row.started_at ?? '—'} · 完工 {row.finished_at ?? '—'}{row.invalidated_at && ' · 历史轮次'}</li>)}
                     </ul>}
+                    {(minOperators > 1 || crewCheckins.length > 0) && <div className="grid gap-2 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <strong>协同 / 监护人员</strong>
+                            <Badge tone={crewCheckins.length + 1 >= minOperators ? 'ok' : 'warning'}>要求 ≥ {minOperators} 人 · 协作者 {crewCheckins.length} 人</Badge>
+                        </div>
+                        {crewCheckins.map((member) => <div key={member.id ?? member.user_id} className="flex items-center justify-between gap-2">
+                            <span>员工 #{member.user_id} · {member.role === 'guardian' ? '安全监护人' : '协作者'}</span>
+                            {working && <Button variant="ghost" onClick={() => actionTitle('协作者签退', 'crew-checkout', {
+                                fields: <>{stationField}<p>确认员工 #{member.user_id} 签退当前工序。</p></>,
+                                body: (values) => ({ ...identity, station_id: values.station_id, user_id: member.user_id }),
+                            })}>签退</Button>}
+                        </div>)}
+                        {working && <div><Button variant="secondary" onClick={() => actionTitle('协同 / 监护人员签到', 'crew-checkin', {
+                            idempotent: true,
+                            fields: <CrewCheckinFields stationField={stationField} />,
+                            body: (values) => ({
+                                ...identity, station_id: values.station_id, role: values.role, method: values.method,
+                                ...(values.method === 'badge' ? { badge_code: values.badge_code }
+                                    : { user_id: Number(values.user_id), credential: values.credential }),
+                            }),
+                        })}>协作者签到</Button></div>}
+                    </div>}
                     <div className="mes-button-row">
                         {working && progress?.state === 'ready' && <Button onClick={() => actionTitle('开工', 'start', {
                             fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
@@ -590,7 +684,9 @@ function inspectVerdict(item, value) {
         if (exact == null) return 'invalid';
         const min = item.min == null ? null : scaledDecimal(item.min);
         const max = item.max == null ? null : scaledDecimal(item.max);
-        return (min != null && exact < min) || (max != null && exact > max) ? 'ng' : 'ok';
+        const minFail = min != null && (item.min_inclusive === false ? exact <= min : exact < min);
+        const maxFail = max != null && (item.max_inclusive === false ? exact >= max : exact > max);
+        return minFail || maxFail ? 'ng' : 'ok';
     }
     if (item.type === 'boolean') return value === true || value === 'true' ? 'ok' : 'ng';
     if (item.type === 'enum') return item.ok_values?.includes(value) ? 'ok' : 'ng';
@@ -604,7 +700,7 @@ function Verdict({ value }) {
 }
 
 const recordedValue = (row, item) => displayInspectionDecimal(row?.numeric_value, item?.precision) ?? row?.text_value ?? '';
-const roleLabel = (role) => role === 'self' ? '自检签名' : '互检签名';
+const roleLabel = (role) => role === 'self' ? '自检签名' : role === 'supervisor' ? '主管签认' : '互检签名';
 
 function PhotoThumbnails({ photos, setPreview, onInvalidate }) {
     if (!photos.length) return null;
@@ -674,13 +770,16 @@ function InspectionHistory({ state, setPreview }) {
     );
 }
 
-function InspectionSheet({ sheet, state, working, failedItems, mutual, stationField, actionConfig, setAction, setPreview }) {
+function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }) {
     const [draft, setDraft] = useState({});
+    const [ipqcDraft, setIpqcDraft] = useState({});
     const params = sheet.parameters;
     const roles = [params.sign_policy, ...params.items.map((item) => item.sign_policy)];
     const signatureRoles = ['self', 'mutual'].filter((role) => roles.includes(role) || roles.includes('both'));
+    if (params.supervisor_sign) signatureRoles.push('supervisor');
     const signatures = (state.signatures ?? []).filter((row) => row.action_id === sheet.id);
     const changed = params.items.filter((row) => Object.hasOwn(draft, row.id));
+    const ipqcChanged = params.items.filter((row) => row.ipqc_verify && Object.hasOwn(ipqcDraft, row.id));
 
     function save() {
         const items = changed.map((item) => ({
@@ -692,6 +791,19 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
             <>{stationField}<p>记录 {items.length} 项检验结果。</p></>,
             (values) => ({ ...values, action_id: sheet.id, items }),
             { onSuccess: () => setDraft({}) },
+        ));
+    }
+
+    function saveIpqc() {
+        const items = ipqcChanged.map((item) => ({
+            item_id: item.id,
+            value: ipqcDraft[item.id] === '' ? null : ipqcDraft[item.id],
+            note: state.ipqc_items?.find((row) => row.action_id === sheet.id && row.item_id === item.id)?.note ?? undefined,
+        }));
+        setAction(actionConfig('record', '保存 IPQC 复核',
+            <>{stationField}<p>专检复核 {items.length} 项。</p></>,
+            (values) => ({ ...values, action_id: sheet.id, inspector_role: 'ipqc', items }),
+            { onSuccess: () => setIpqcDraft({}) },
         ));
     }
 
@@ -713,19 +825,30 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
             <div className="grid gap-4">
                 {params.items.map((item) => {
                     const row = state.items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
+                    const ipqcRow = state.ipqc_items?.find((record) => record.action_id === sheet.id && record.item_id === item.id);
                     const edited = Object.hasOwn(draft, item.id);
                     const value = edited ? draft[item.id] : String(recordedValue(row, item));
-                    const min = displayInspectionDecimal(item.min, item.precision);
-                    const max = displayInspectionDecimal(item.max, item.precision);
                     const verdict = edited ? inspectVerdict(item, value) : row?.verdict;
+                    const ipqcEdited = Object.hasOwn(ipqcDraft, item.id);
+                    const ipqcValue = ipqcEdited ? ipqcDraft[item.id] : String(recordedValue(ipqcRow, item));
+                    const ipqcVerdict = ipqcEdited ? inspectVerdict(item, ipqcValue) : ipqcRow?.verdict;
                     const choices = item.type === 'enum' ? item.options : item.type === 'boolean' ? ['true', 'false'] : null;
                     const photos = (state.evidences ?? []).filter((photo) => photo.action_id === sheet.id && photo.item_id === item.id);
                     const canCapture = working || failedItems.some((row) => row.action_id === sheet.id && row.item_id === item.id);
                     return (
                         <div key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
-                            <div className="mes-button-row"><strong>{item.label}</strong><Verdict value={verdict} />{item.required && <Badge>必检</Badge>}</div>
+                            <div className="mes-button-row">
+                                <strong>{item.label}</strong>
+                                <Verdict value={verdict} />
+                                {item.required && <Badge>必检</Badge>}
+                                {item.ipqc_verify && <Badge tone="info">IPQC 复核</Badge>}
+                                {item.category && <Badge tone="neutral">{item.category}</Badge>}
+                            </div>
+                            {(item.standard || item.method) && (
+                                <p className="mes-muted text-sm">{[item.standard && `标准：${item.standard}`, item.method && `工具：${item.method}`].filter(Boolean).join(' · ')}</p>
+                            )}
                             {item.type === 'numeric' && (
-                                <p className="mes-muted text-sm">{item.unit && `${item.unit} · `}{min != null || max != null ? `限值 ${min ?? '不限'} 至 ${max ?? '不限'} · ` : ''}最多 {item.precision ?? 6} 位小数</p>
+                                <p className="mes-muted text-sm">{formatSpecLine(item)}</p>
                             )}
                             {working && choices && <div className="mes-button-row" role="group" aria-label={item.label}>
                                 {choices.map((choice) => <Button key={choice} variant={choice === value ? 'primary' : 'secondary'} aria-pressed={choice === value}
@@ -738,6 +861,27 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                                 onChange={(event) => setDraft((old) => ({ ...old, [item.id]: event.target.value }))} />}
                             {!working && <p>{value || '—'}</p>}
                             {row?.note && <p className="mes-muted">{row.note}</p>}
+                            {item.ipqc_verify && (
+                                <div className="grid gap-2 rounded-md border border-slate-200 bg-slate-50 p-2 text-sm">
+                                    <div className="mes-button-row">
+                                        <span>IPQC 复核</span>
+                                        <Verdict value={ipqcVerdict} />
+                                        {!canIpqc && ipqcValue && <span>{ipqcValue}{item.unit ? ` ${item.unit}` : ''}</span>}
+                                    </div>
+                                    {canIpqc && row && row.verdict !== 'pending' && (choices ? (
+                                        <div className="mes-button-row" role="group" aria-label={`${item.label} IPQC 复核`}>
+                                            {choices.map((choice) => <Button key={choice} variant={choice === ipqcValue ? 'primary' : 'secondary'} aria-pressed={choice === ipqcValue}
+                                                onClick={() => setIpqcDraft((old) => ({ ...old, [item.id]: choice }))}>
+                                                {item.type === 'boolean' ? choice === 'true' ? '是 / OK' : '否 / NG' : choice}
+                                            </Button>)}
+                                        </div>
+                                    ) : (
+                                        <Input aria-label={`${item.label} IPQC 复核`} value={ipqcValue} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
+                                            maxLength={item.type === 'numeric' ? 20 : 2000} aria-invalid={ipqcVerdict === 'invalid'}
+                                            onChange={(event) => setIpqcDraft((old) => ({ ...old, [item.id]: event.target.value }))} />
+                                    ))}
+                                </div>
+                            )}
                             <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={working ? (photo) => setAction(actionConfig(
                                 `evidence/${photo.id}`, '作废检验照片', <>{stationField}<Input name="reason" label="作废原因" required maxLength={1500} /></>,
                                 (values) => ({ ...values, action_id: sheet.id, item_id: item.id }), { method: 'DELETE' },
@@ -761,10 +905,12 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                 })}
                 <div className="mes-button-row">
                     {working && <Button disabled={!changed.length || changed.some((item) => inspectVerdict(item, draft[item.id]) === 'invalid')} onClick={save}>保存过程检验</Button>}
+                    {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id]) === 'invalid')} onClick={saveIpqc}>保存 IPQC 复核</Button>}
                     {signatureRoles.map((role) => {
                         const signed = signatures.find((row) => row.role_type === role && !row.invalidated_at);
                         if (signed) return <Badge key={role} tone="ok">{roleLabel(role)} · #{signed.signer_id} · {signed.signed_at}</Badge>;
-                        if (role === 'self' ? !working : !mutual) return null;
+                        const enabled = role === 'self' ? working : role === 'supervisor' ? canSupervise : mutual;
+                        if (!enabled) return null;
                         return (
                             <Button key={role} variant="secondary" onClick={() => setAction(actionConfig(
                                 'sign', roleLabel(role), <>
@@ -774,7 +920,13 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, stationFi
                                         <Select name="quality_method" label="本人核验方式" options={[{ value: 'password', label: '个人密码' }, { value: 'pin', label: '个人 PIN' }]} />
                                         <Input name="quality_credential" label="互检人员的个人密码 / PIN" type="password" autoComplete="off" required maxLength={512} />
                                     </>}
-                                </>, (values) => ({ quality_method: role === 'self' ? 'session' : 'badge', ...values, action_id: sheet.id, role }),
+                                    {role === 'supervisor' && <SupervisorSignFields />}
+                                </>, (values) => ({
+                                    quality_method: role === 'mutual' ? 'badge' : 'session',
+                                    ...values,
+                                    action_id: sheet.id,
+                                    role,
+                                }),
                             ))}>{roleLabel(role)}</Button>
                         );
                     })}
@@ -792,7 +944,10 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
     ));
     const failures = fromJson(hold?.inspection_failures);
     const failedItems = Array.isArray(failures) ? failures : [];
-    const mutual = (operate || auth.can('execution.quality')) && ['active', 'ready'].includes(progress?.state);
+    const openState = ['active', 'ready'].includes(progress?.state);
+    const mutual = (operate || auth.can('execution.quality')) && openState;
+    const canIpqc = auth.can('execution.quality') && openState;
+    const canSupervise = auth.can('execution.supervise') && openState;
     const actionConfig = (command, title, fields, body, extra) => ({
         title, path: `${orders}/units/${identity.unit_id}/inspection/${command}`, fields,
         context: `${serial(data.unit)} · 工序 ${identity.step} · 第 ${identity.cycle} 轮`,
@@ -807,7 +962,7 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
     });
     return (
         <>
-            {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, stationField, actionConfig, setAction, setPreview }} />)}
+            {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }} />)}
             {(state.items ?? []).some((row) => row.verdict === 'ng') && working && (
                 <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
                     <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结', <>{stationField}<p>冻结本台并通知质量处理。</p></>, (values) => values))}>NG 冻结</Button>
@@ -1073,12 +1228,20 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                                 <Badge tone={hold.cleared_at ? 'neutral' : 'danger'}>{hold.cleared_at ? '已解除' : '冻结中'}</Badge>
                                 <strong>{holdLabels[hold.kind] ?? '质量冻结'} #{hold.id}</strong>
                                 <span>{hold.step_no ? `工序 ${hold.step_no}` : '整台 / 批次'}</span>
+                                {hold.disposition_type === 'concession' && hold.concession_ref && <Badge tone="warning">让步 {hold.concession_ref}</Badge>}
                             </div>
                             <p>{hold.reason} · {hold.created_at}</p>
                             {hold.cleared_at && <p>解除 · {hold.clear_reason} · {hold.cleared_at}</p>}
                             {!hold.cleared_at && canQuality && ['ipqc', 'process_inspection'].includes(hold.kind) && <div><Button variant="secondary" onClick={() => command(
-                                'holds/clear', '解除冻结', <Input label="解冻依据" name="reason" maxLength={1500} required />,
-                                (values) => ({ unit_id: unitId, hold_id: hold.id, ...values }), true,
+                                'holds/clear', '解除冻结', <HoldClearFields allowConcession={hold.kind === 'process_inspection'} />,
+                                (values) => ({
+                                    unit_id: unitId,
+                                    hold_id: hold.id,
+                                    reason: values.reason,
+                                    ...(values.disposition === 'concession'
+                                        ? { disposition: 'concession', concession_ref: values.concession_ref }
+                                        : {}),
+                                }), true,
                             )}>解除冻结</Button></div>}
                         </div>
                     ))}

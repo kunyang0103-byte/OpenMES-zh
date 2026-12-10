@@ -48,19 +48,50 @@ function Sop({ job, sessionId }) {
     const [zoom, setZoom] = useState(null);
     const instructions = job.actions?.filter((row) => ['instruction', 'check_item'].includes(row.kind)) ?? [];
     const photos = job.reference_photos ?? [];
+    const sopMedia = job.sop_media ?? [];
+    const ppe = job.ppe ?? [];
+    const tools = job.tools ?? [];
+    const consumables = job.consumables ?? [];
+    const standards = job.general_standards ?? [];
     const parts = [job.sop, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters.text)]
         .filter(Boolean).filter((text, index, all) => all.indexOf(text) === index).map(instructionParts);
+    const hasRichSop = Boolean(job.safety_notes || ppe.length || tools.length || consumables.length || standards.length || sopMedia.length);
     return <div className="st-stack">
         <h3>作业指导（SOP）</h3>
-        {parts.length === 0 && instructions.length === 0 && photos.length === 0 && <p className="mes-muted">本工序未配置作业指导。</p>}
+        {job.doc_code && <p className="mes-muted text-sm">工艺文件 {job.doc_code}{job.doc_revision ? ` · ${job.doc_revision}` : ''}</p>}
+        {job.safety_notes && <InlineAlert tone="warning" title="安全警示">{job.safety_notes}</InlineAlert>}
+        {ppe.length > 0 && <div className="mes-button-row" aria-label="劳保防护要求">
+            <span className="text-sm font-semibold">劳保要求：</span>
+            {ppe.map((item) => <Badge key={item} tone="warning">{item}</Badge>)}
+        </div>}
+        {parts.length === 0 && instructions.length === 0 && photos.length === 0 && !hasRichSop && <p className="mes-muted">本工序未配置作业指导。</p>}
+        {standards.length > 0 && <div className="st-subpanel st-stack">
+            <strong className="text-sm">通用工艺标准</strong>
+            <ul className="st-sop-list">{standards.map((line, idx) => <li key={idx}>{line}</li>)}</ul>
+        </div>}
         {parts.map(({ images, wording }, index) => <div key={index} className="st-stack">
             {wording.trim() && <ul className="st-sop-list">{wording.split('\n').map((line) => line.trim()).filter(Boolean)
                 .map((line, lineIndex) => <li key={lineIndex}>{line.replace(/^[-*]\s+/, '')}</li>)}</ul>}
             <div className="mes-button-row">{images.map((photo) => <button key={photo.url} type="button" className="st-thumbnail"
                 onClick={() => setZoom(photo)}><img src={photo.url} alt={photo.title} /></button>)}</div>
         </div>)}
-        {photos.length > 0 && <div className="mes-button-row">
-            {photos.map((photo) => <ReferencePhoto key={photo.id} photo={photo} sessionId={sessionId} onZoom={setZoom} />)}
+        {(photos.length > 0 || sopMedia.length > 0) && <div className="mes-button-row">
+            {photos.map((photo) => <ReferencePhoto key={`ref-${photo.id}`} photo={photo} sessionId={sessionId} onZoom={setZoom} />)}
+            {sopMedia.map((media) => <ReferencePhoto key={`sop-${media.id}`} photo={media} sessionId={sessionId} onZoom={setZoom} />)}
+        </div>}
+        {tools.length > 0 && <div className="st-subpanel st-stack">
+            <strong className="text-sm">工装设备 / 量具</strong>
+            <ul className="st-materials">{tools.map((tool, idx) => <li key={idx}>
+                <span>{tool.name}</span>
+                <small>{[tool.spec || tool.model, tool.qty ? `×${tool.qty}` : ''].filter(Boolean).join(' · ') || '—'}</small>
+            </li>)}</ul>
+        </div>}
+        {consumables.length > 0 && <div className="st-subpanel st-stack">
+            <strong className="text-sm">车间辅料（非扫码绑定）</strong>
+            <ul className="st-materials">{consumables.map((item, idx) => <li key={idx}>
+                <span>{item.name}</span>
+                <small>{[item.code, item.qty_note].filter(Boolean).join(' · ') || '—'}</small>
+            </li>)}</ul>
         </div>}
         {instructions.length > 0 && <ul className="st-materials">
             {instructions.map((row) => <li key={row.id}><span>{row.parameters.label || row.name}</span>
@@ -68,6 +99,82 @@ function Sop({ job, sessionId }) {
         </ul>}
         <PhotoPreview url={zoom?.url} title={zoom?.title} close={() => setZoom(null)} />
     </div>;
+}
+
+function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
+    const [open, setOpen] = useState(false);
+    const [method, setMethod] = useState('badge');
+    const [role, setRole] = useState('assistant');
+    const [badge, setBadge] = useState('');
+    const [userId, setUserId] = useState('');
+    const [credential, setCredential] = useState('');
+    const crew = job.crew_checkins ?? [];
+    const minOps = job.min_operators ?? 1;
+    if (!job.unit || (minOps <= 1 && crew.length === 0)) return null;
+    const totalActive = crew.length + (job.mine ? 1 : 0);
+
+    async function submit(event) {
+        event.preventDefault();
+        const body = method === 'badge'
+            ? { method, badge_code: badge.trim(), role }
+            : { method, user_id: Number(userId), credential, role };
+        const result = await crewCheckin?.(body);
+        if (result) {
+            setOpen(false);
+            setBadge('');
+            setUserId('');
+            setCredential('');
+        }
+    }
+
+    return <section className="st-subpanel st-stack" aria-label="协同作业人员">
+        <div className="st-heading">
+            <strong>多人协同与安全监护</strong>
+            <Badge tone={totalActive >= minOps ? 'ok' : 'warning'}>
+                当前在岗 {totalActive} / 要求 ≥ {minOps} 人
+            </Badge>
+        </div>
+        {crew.length > 0 && <ul className="st-materials">
+            {crew.map((member) => <li key={member.id ?? member.user_id}>
+                <span>员工 #{member.user_id} · {member.role === 'guardian' ? '安全监护人' : '协同操作员'}</span>
+                {job.mine && <Button variant="secondary" disabled={busy} onClick={() => crewCheckout?.(member.user_id)}>签退</Button>}
+            </li>)}
+        </ul>}
+        {job.mine && <div>
+            <Button variant="secondary" disabled={busy} onClick={() => setOpen(true)}>协作者签到</Button>
+        </div>}
+        <StationModal open={open} title="协同 / 监护人员签到" onClose={() => setOpen(false)}>
+            <form className="mes-form" onSubmit={submit}>
+                <label className="st-field">角色
+                    <select value={role} onChange={(event) => setRole(event.target.value)}>
+                        <option value="assistant">协作者 (assistant)</option>
+                        <option value="guardian">监护人 (guardian)</option>
+                    </select>
+                </label>
+                <label className="st-field">核验方式
+                    <select value={method} onChange={(event) => setMethod(event.target.value)}>
+                        <option value="badge">刷员工卡 (badge)</option>
+                        <option value="pin">个人 PIN</option>
+                        <option value="password">个人密码</option>
+                    </select>
+                </label>
+                {method === 'badge' ? <label className="st-field">协同人员工牌码
+                    <input autoFocus required maxLength={100} type="password" autoComplete="off" value={badge}
+                        onChange={(event) => setBadge(event.target.value)} />
+                </label> : <>
+                    <label className="st-field">协同人员用户 ID
+                        <input autoFocus required type="number" min="1" value={userId}
+                            onChange={(event) => setUserId(event.target.value)} />
+                    </label>
+                    <label className="st-field">{method === 'pin' ? '个人 PIN' : '个人密码'}
+                        <input required type="password" maxLength={512} autoComplete="off" value={credential}
+                            onChange={(event) => setCredential(event.target.value)} />
+                    </label>
+                </>}
+                <Button type="submit" disabled={busy || (method === 'badge' ? !badge.trim() : (!userId || !credential))}>确认签到</Button>
+            </form>
+        </StationModal>
+    </section>;
 }
 
 function ManualFields({ next, busy, action }) {
@@ -156,18 +263,19 @@ function OtherActions({ job, action, busy }) {
 }
 
 const gapLabels = {
-    missing_items: '缺少实测记录', missing_photos: '缺少照片', invalid_evidence: '照片无法核验',
+    missing_items: '缺少实测记录', missing_ipqc_items: '缺少 IPQC 复核', missing_photos: '缺少照片', invalid_evidence: '照片无法核验',
     missing_signatures: '缺少签认', stale_signatures: '签认已过期', unrecorded: '尚未保存', invalid_values: '数值格式有误',
 };
 
 function FinishStep({ job, model, busy, goToGap, action, request, openBadPart, focusScanner, packing }) {
-    const gaps = Object.entries(gapLabels).flatMap(([type, label]) => model[type].map((ref) => ({ ...ref, label, type })));
+    const gaps = Object.entries(gapLabels).flatMap(([type, label]) => (model[type] ?? []).map((ref) => ({ ...ref, label, type })));
     const named = (ref) => {
         const sheet = model.sheets.find((sheet) => sheet.id === ref.action_id)?.parameters;
         return ref.item_id ? sheet?.items.find((item) => item.id === ref.item_id)?.label ?? ref.item_id
             : (sheet?.title ?? ref.action_id) + ' · ' + roleName(ref.role_type);
     };
-    const ready = !gaps.length && !model.ng_items.length && job.mine && job.next?.kind === 'finish';
+    const allNg = [...model.ng_items, ...(model.ng_ipqc_items ?? [])];
+    const ready = !gaps.length && !allNg.length && job.mine && job.next?.kind === 'finish';
     const canHold = job.mine && !model.unrecorded.length;
     const packingMode = packagingScanMode(job, packing);
     return <section className="st-stack">
@@ -175,10 +283,10 @@ function FinishStep({ job, model, busy, goToGap, action, request, openBadPart, f
         {model.sheets.length > 0 && <AnimatedProgressBar value={Object.values(model.items).filter(({ verdict }) => verdict === 'ok').length}
             max={Object.keys(model.items).length} label="完工条件进度" />}
         {job.mode === 'inspection_hold' ? <InlineAlert tone="danger" title="已冻结">等待质量人员处置。</InlineAlert>
-            : model.ng_items.length > 0 && <>
-                <Pulse active danger key={model.ng_items.map((ref) => itemKey(ref.action_id, ref.item_id)).join(',')}>
+            : allNg.length > 0 && <>
+                <Pulse active danger key={allNg.map((ref) => itemKey(ref.action_id, ref.item_id)).join(',')}>
                     <InlineAlert tone="danger" title="存在 NG，完工已阻止">
-                        {model.ng_items.map((ref) => <Button key={itemKey(ref.action_id, ref.item_id)} variant="ghost"
+                        {allNg.map((ref, idx) => <Button key={`${itemKey(ref.action_id, ref.item_id)}-${idx}`} variant="ghost"
                             onClick={() => goToGap(ref)}>{named(ref)} · NG</Button>)}
                     </InlineAlert>
                 </Pulse>
@@ -202,14 +310,14 @@ function FinishStep({ job, model, busy, goToGap, action, request, openBadPart, f
         {packingMode && <InlineAlert tone="info" title={packingMode === 'bin' ? '扫描成品库位码' : '回扫整机 SN 装箱 / 装托'}>
             <Button onClick={focusScanner}>恢复扫码</Button>
         </InlineAlert>}
-        {!ready && !gaps.length && !model.ng_items.length && !packingMode && job.mode !== 'inspection_hold'
+        {!ready && !gaps.length && !allNg.length && !packingMode && job.mode !== 'inspection_hold'
             && <InlineAlert tone="warning" title="等待当前工序">请完成本站作业或扫描实物接手。</InlineAlert>}
         {job.finish_requested && <Button variant="secondary" disabled={busy} onClick={() => action('cancel_finish')}>撤销待完工</Button>}
     </section>;
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    packing, selection, select, pack, openBadPart, setInspectionGate }) {
+    packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout }) {
     const [step, setStep] = useState(job.next?.kind === 'finish' ? 3 : job.mode === 'work' || job.mode === 'fqc' || job.mode === 'inspection_hold' ? 2 : 1);
     const [drafts, setDrafts] = useState({});
     const [highlight, setHighlight] = useState(null);
@@ -222,7 +330,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
     const completedSheets = model.sheets.filter((sheet) =>
         job.actions?.some((row) => row.id === sheet.id && row.state === 'done'));
     const canEdit = job.mine && shownAction && (shownAction === inspectionAction || completedSheets.some((sheet) => sheet.id === shownAction));
-    const blocked = Boolean(model.ng_items.length || model.unrecorded.length || Object.keys(gapLabels).some((key) => model[key].length));
+    const blocked = Boolean(model.ng_items.length || (model.ng_ipqc_items?.length ?? 0) || model.unrecorded.length || Object.keys(gapLabels).some((key) => (model[key] ?? []).length));
 
     useEffect(() => {
         setInspectionGate(blocked);
@@ -285,6 +393,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                     {['preparation', 'issue_label', 'launch_process'].includes(job.mode) && <InlineAlert tone="info">请在待作业栏完成工单准备。</InlineAlert>}
                     {next?.kind === 'bind_final_sn' && <InlineAlert tone="info">请在待作业栏登记最终 SN 并回扫确认。</InlineAlert>}
                     {job.mode === 'work' && !job.mine && <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>}
+                    <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
                     {next?.kind === 'material' && job.mine && <MaterialBindChecklist {...{ materials, scans, busy, batchScan, focusScanner }} />}
                     {completedSheets.length > 0 && <div className="mes-button-row">
                         {completedSheets.filter((sheet) => sheet.id !== inspectionAction).map((sheet) => <Button key={sheet.id}
@@ -300,6 +409,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                         editable={canEdit}
                         photoEditable={canEdit || (job.mode === 'inspection_hold' && job.presented)}
                         signable={job.presented && shownAction === inspectionAction && job.mode !== 'inspection_hold'}
+                        independentAvailable={Boolean(next?.independent_available)}
                         {...{ busy, worker, request, refresh, highlight }} />}
                     {next?.kind === 'test' && <InlineTestPanel {...{ job, busy, action, request }} />}
                     {packing.enabled && <InlinePackagingPanel {...{ job, packing, selection, select, busy, pack, focusScanner }} />}

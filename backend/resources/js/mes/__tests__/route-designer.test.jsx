@@ -307,4 +307,85 @@ describe('draft save governance', () => {
         await act(async () => latest.resolve(receipt(latest.body, olderToken)));
         expect(container.textContent).not.toContain('未保存修改');
     });
+
+    it('supports strict bounds, ipqc_verify, supervisor_sign, 3-mode BOM, SOP media, Excel import and blueprint application', async () => {
+        const appliedBlueprintDesign = {
+            title: 'CDU 标准蓝图', doc_code: 'SOP-CDU-STD', doc_revision: 'A0', end_mode: 'finished', source: 'trial',
+            general_standards: ['穿戴绝缘手套'],
+            steps: [{ id: 'step_a', name: '高压绝缘测试', number: 10, stage: 'online', join_mode: 'all', min_operators: 2,
+                ppe: ['绝缘手套'], failure_routing: { mode: 'route_back', target_step_id: 'step_a', allow_concession: true } }],
+            bom: [], fqc: [],
+        };
+        let uploadedMedia = [];
+        let currentView = {
+            ...draftView,
+            actions: [{ id: 4, kind: 'inspection_sheet', name: '过程检验表', parameters: { title: '过程检验表', items: [] } }],
+            materials: [{ id: 55, code: 'PUMP-01', name: '循环泵', revision: 'A' }],
+        };
+        const fetcher = vi.fn(async (path, options = {}) => {
+            if (path === '/api/mes/v1/me') return ok(session);
+            if ((path === url || path === url + '?version=0') && !options.method) return ok(currentView);
+            if (path === '/api/mes/v1/engineering/inspection-presets') {
+                return ok([{ id: 'electrical_safety_cdu', name: '安规耐压与绝缘测试', parameters: {
+                    title: '安规耐压与绝缘测试', sign_policy: 'both', supervisor_sign: true,
+                    items: [{ id: 'insul', label: '绝缘电阻', type: 'numeric', min: '2.0', min_inclusive: false, precision: 2, unit: 'MΩ', required: true, ipqc_verify: true, photo_policy: 'none', sign_policy: 'none' }],
+                } }]);
+            }
+            if (path === url + '/sop-media' && !options.method) return ok(uploadedMedia);
+            if (path === url + '/sop-media' && options.method === 'POST') {
+                const created = { id: 91, caption: '接线参考', filename: 'wire.png', url: '/api/mes/v1/engineering/routes/34/sop-media/91' };
+                uploadedMedia = [created];
+                return ok(created);
+            }
+            if (path === '/api/mes/v1/engineering/import/inspection-excel') {
+                return ok({ summary: { sheet_count: 1 }, sheets: [{ name: '水路巡检', item_count: 1, drafts: [{ step_name: '安装', parameters: { title: 'Excel导入检验表', sign_policy: 'self', items: [{ id: 'tight', label: '卡箍紧固', type: 'boolean', required: true, photo_policy: 'none', sign_policy: 'none' }] } }] }] });
+            }
+            if (path === '/api/mes/v1/engineering/route-blueprints') return ok([{ id: 'cdu_125_full', name: '1.25MW 蓝图', step_count: 1, summary: '标准整机' }]);
+            if (path === url + '/apply-blueprint') {
+                currentView = { ...draftView, design: appliedBlueprintDesign, draft: { token: newerToken, design: appliedBlueprintDesign }, draft_token: newerToken };
+                return ok(currentView);
+            }
+            throw new Error('Unexpected request ' + path);
+        });
+        vi.stubGlobal('fetch', fetcher);
+        await act(async () => root.render(
+            <MemoryRouter initialEntries={['/engineering/routes/34']}>
+                <AuthProvider><Routes><Route path="/engineering/routes/:revisionId?" element={<RouteDesignerPage />} /></Routes></AuthProvider>
+            </MemoryRouter>,
+        ));
+
+        await act(async () => container.querySelector('[aria-label="工序 安装"]').click());
+        const actionSelect = field('标准动作版本');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(actionSelect, '4');
+            actionSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await act(async () => button('添加动作').click());
+        const presetSelect = container.querySelector('select[aria-label="更多巡检样板库"]');
+        await act(async () => presetSelect.click());
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(presetSelect, 'electrical_safety_cdu');
+            presetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await act(async () => button('应用样板').click());
+        expect(container.textContent).toContain('安规耐压与绝缘测试');
+        expect([...container.querySelectorAll('label')].find((el) => el.textContent.includes('需主管三级签认'))?.querySelector('input')?.checked).toBe(true);
+
+        await act(async () => button('导入 Excel').click());
+        const importModal = container.querySelector('dialog[open]');
+        const fileInput = importModal.querySelector('input[type="file"]');
+        Object.defineProperty(fileInput, 'files', { value: [new File(['xlsx'], 'inspect.xlsx')] });
+        await act(async () => fileInput.dispatchEvent(new Event('change', { bubbles: true })));
+        await act(async () => importModal.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        expect(importModal.textContent).toContain('识别 1 个检验工序');
+        await act(async () => [...importModal.querySelectorAll('button')].find((b) => b.textContent.includes('应用到当前草稿')).click());
+        expect(importModal.textContent).toContain('追加到已有工序 1 处');
+        await act(async () => importModal.querySelector('button[aria-label="关闭"]').click());
+
+        await act(async () => button('套用工艺蓝图').click());
+        const bpModal = [...container.querySelectorAll('dialog[open]')].at(-1);
+        await act(async () => [...bpModal.querySelectorAll('button')].find((b) => b.textContent.includes('确认套用并重载草稿')).click());
+        expect(field('SOP 文件编号').value).toBe('SOP-CDU-STD');
+        expect(container.textContent).toContain('≥2人协同');
+    });
 });
