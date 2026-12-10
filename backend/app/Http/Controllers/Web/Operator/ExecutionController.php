@@ -87,7 +87,7 @@ class ExecutionController extends Controller
         ];
         $grants = [
             'production' => [Execution::OPERATE, Execution::DEVICE, Execution::FINAL],
-            'materials' => [InspectionPermissions::RECEIVE, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
+            'materials' => [InspectionPermissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY],
             'quality' => [InspectionPermissions::RECEIVE, InspectionPermissions::CLOSE_RECEIVING, InspectionPermissions::DISPOSITION, Execution::ENGINEER, Execution::QUALITY, Execution::FINAL],
             'shipping' => [Execution::SHIP],
             'inventory' => [InspectionPermissions::RECEIVE],

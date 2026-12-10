@@ -5,6 +5,7 @@ import {
 import { matchPath } from 'react-router-dom';
 
 const operate = 'execution.operate';
+const materialSign = 'execution.material_sign';
 const engineer = 'execution.engineer';
 const supervise = 'execution.supervise';
 const quality = 'execution.quality';
@@ -30,7 +31,7 @@ export const pages = {
     lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
     planning: { path: '/planning', title: '生产计划', icon: ClipboardList, permissions: [planning, 'edit work orders'] },
     receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close', disposition, quality] },
-    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive, operate, engineer, quality] },
+    issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen, permissions: [warehouse, 'warehouse.issue', receive, operate, materialSign, engineer, quality] },
     inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse,
         permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
@@ -39,7 +40,7 @@ export const pages = {
     quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
     shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
-    terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, 'execution.device', supervise], roles: ['operator'] },
+    terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, materialSign, 'execution.device', supervise], roles: ['operator'] },
     wallboard: { path: '/wallboard', title: '电视大屏', icon: LayoutDashboard, permissions: [supervise], roles: ['supervisor'] },
     settings: { path: '/settings', title: '系统设置', icon: Settings, permissions: ['manage system settings', supervise], roles: ['admin', 'supervisor'] },
 };

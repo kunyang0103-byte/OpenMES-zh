@@ -55,7 +55,7 @@ class MaterialVoucherService
 
     public function createProductionRequest(WorkOrder $wo, array $lines, User $actor, ?string $notes = null, string $priority = 'normal'): Voucher
     {
-        Execution::authorize($actor, Execution::OPERATE);
+        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::MATERIAL_SIGN), 403);
         Execution::require($lines !== [] && in_array($priority, ['normal', 'urgent'], true), 'Provide materials and a valid priority.');
 
         return DB::transaction(function () use ($wo, $lines, $actor, $notes, $priority) {
@@ -174,7 +174,7 @@ class MaterialVoucherService
 
     public function receiveLine(Voucher $voucher, VoucherLine $line, array $payload, User $receiver): VoucherLine
     {
-        Execution::authorize($receiver, Execution::OPERATE);
+        Execution::authorize($receiver, Execution::MATERIAL_SIGN);
         $quantity = $this->quantity($payload['quantity'] ?? null, allowZero: true);
 
         return DB::transaction(function () use ($voucher, $line, $payload, $receiver, $quantity) {
@@ -279,7 +279,9 @@ class MaterialVoucherService
 
     public function cancelVoucher(Voucher $voucher, User $actor, string $reason): Voucher
     {
-        abort_unless(Execution::can($actor, InspectionPermissions::RECEIVE) || Execution::can($actor, Execution::OPERATE), 403);
+        abort_unless(Execution::can($actor, InspectionPermissions::RECEIVE)
+            || Execution::can($actor, Execution::OPERATE)
+            || Execution::can($actor, Execution::MATERIAL_SIGN), 403);
         Execution::require(trim($reason) !== '', 'Enter a cancellation reason.');
 
         return DB::transaction(function () use ($voucher, $actor, $reason) {

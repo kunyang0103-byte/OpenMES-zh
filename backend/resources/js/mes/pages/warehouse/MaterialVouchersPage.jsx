@@ -35,6 +35,7 @@ const commands = {
 };
 const qty = (value) => Number(value ?? 0).toFixed(3);
 const round = (value) => Math.round(value * 1000) / 1000;
+const normalizeLot = (value) => String(value ?? '').replace(/\s+/g, '').toUpperCase();
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
 const orderLink = (id) => `/orders/${id}`;
@@ -211,18 +212,42 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const selectedLot = available.find((row) => row.lot_number === lot.trim());
     const approvals = selectedLot?.substitute_approval_ids ?? [];
     const primary = selectedLot && selectedLot.material_id === line.material_id && (selectedLot.revision ?? null) === (line.material_revision ?? null);
-    const transfers = (line.execution_transfers ?? []).filter((row) => !row.signed_at && String(row.issued_by) !== String(user?.id));
-    const matching = transfers.filter((row) => row.lot === lot.trim());
+    const allLineTransfers = line.execution_transfers ?? [];
+    const transfers = allLineTransfers.filter((row) => !row.signed_at && String(row.issued_by) !== String(user?.id));
+    const normalizedInput = normalizeLot(lot);
+    const matching = normalizedInput ? transfers.filter((row) => normalizeLot(row.lot) === normalizedInput) : [];
     const transfer = matching.length === 1 ? matching[0] : matching.find((row) => String(row.id) === transferId);
+    const mismatchHint = !issuing && lot.trim() && !matching.length ? (
+        lot.includes('·') || /\s/.test(lot.trim())
+            ? '请只保留批次号本体（· 符号前面的部分），不要把后面的数量一起复制或带入空格。'
+            : allLineTransfers.some((row) => normalizeLot(row.lot) === normalizedInput && row.signed_at)
+                ? '该批次在本行已完成签收，如需补签差异请到下方「差异补签/核销」页签操作。'
+                : allLineTransfers.some((row) => normalizeLot(row.lot) === normalizedInput && !row.signed_at && String(row.issued_by) === String(user?.id))
+                    ? '该批次由当前登录账号发料，系统要求由另一位产线签收人员扫码签收。'
+                    : '未在本行待签收发料记录中匹配到此批次号，请核对是否属于其他物料行或发料单。'
+    ) : '';
     const short = transfer && amount !== '' && Number(amount) < Number(transfer.quantity);
     const maximumIssue = selectedLot ? primary && !approval
         ? Math.min(Number(selectedLot.quantity_available), round(Number(line.qty_requested) - Number(line.qty_issued)
             + (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0))) : selectedLot.quantity_available : undefined;
 
-    function changeLot(value) {
+    function changeLot(value, pickedTransfer = null) {
         setLot(value);
         setApproval('');
+        setError('');
+        if (pickedTransfer) {
+            setTransferId(String(pickedTransfer.id));
+            setAmount(String(Number(pickedTransfer.quantity)));
+            return;
+        }
         setTransferId('');
+        if (!issuing) {
+            const nextNorm = normalizeLot(value);
+            const nextMatches = nextNorm ? transfers.filter((row) => normalizeLot(row.lot) === nextNorm) : [];
+            if (nextMatches.length === 1) {
+                setAmount(String(Number(nextMatches[0].quantity)));
+            }
+        }
     }
 
     async function submit(event) {
@@ -238,7 +263,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             const { data } = await api(`${vouchers}/${voucher.id}/lines/${line.id}/${action}`, {
                 method: 'POST',
                 body: issuing ? { lot: lot.trim(), quantity: amount, reference, ...(approval && { substitute_approval_id: Number(approval) }) }
-                    : { lot: lot.trim(), quantity: amount, transfer_id: transfer.id, ...(short && { discrepancy_reason: reason.trim() }) },
+                    : { lot: transfer.lot, quantity: amount, transfer_id: transfer.id, ...(short && { discrepancy_reason: reason.trim() }) },
             });
             onSaved(issuing ? '仓库发料已登记' : '产线签收已登记', data);
         } catch (failure) {
@@ -261,14 +286,25 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                 </Button>)}
                 {!available.length && <p className="mes-muted">当前没有可用的放行批次。</p>}
             </div>}
+            {!issuing && <div className="mes-button-row" aria-label="待签收批次">
+                {transfers.map((row) => <Button key={row.id} variant={transfer?.id === row.id ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot, row)}>
+                    <span className="mes-numeric">{row.lot} · {qty(row.quantity)}</span>
+                </Button>)}
+                {!transfers.length && <p className="mes-muted">当前没有可由您签收的待签发料记录。</p>}
+            </div>}
             <Input label="扫描批次条码" scanner required maxLength={100} value={lot} onChange={(event) => changeLot(event.target.value)}
                 onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.form?.elements.namedItem('scan-quantity')?.focus(); } }} />
+            {mismatchHint && <InlineAlert tone="warning" title="未匹配到本行待签收批次">{mismatchHint}</InlineAlert>}
             {issuing && approvals.length > 0 && <Select label="替代料批准" required={!primary} value={approval}
                 onChange={(event) => setApproval(event.target.value)}>
                 <option value="">{primary ? '按锁定原料发料' : '请选择已批准的替代料'}</option>
                 {approvals.map((id) => <option key={id} value={id}>{approvalNames[id] ?? `批准 #${id}`}</option>)}
             </Select>}
-            {!issuing && matching.length > 1 && <Select label="本次签收的发料记录" required value={transferId} onChange={(event) => setTransferId(event.target.value)}>
+            {!issuing && matching.length > 1 && <Select label="本次签收的发料记录" required value={transferId} onChange={(event) => {
+                const chosen = matching.find((row) => String(row.id) === event.target.value);
+                setTransferId(event.target.value);
+                if (chosen) setAmount(String(Number(chosen.quantity)));
+            }}>
                 <option value="">选择发料记录</option>
                 {matching.map((row) => <option key={row.id} value={row.id}>{row.reference ?? `#${row.id}`} · 发 {qty(row.quantity)}</option>)}
             </Select>}
@@ -413,6 +449,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const { can, user } = useAuth();
     const receive = can('receiving.receive');
     const operate = can('execution.operate');
+    const materialSign = can('execution.material_sign');
     const engineer = can('execution.engineer');
     const quality = can('execution.quality');
     const [tab, setTab] = useState('differences');
@@ -462,7 +499,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             {receive && !closed && Number(line.qty_requested) > Number(line.qty_issued)
                 - (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
-            {operate && !closed && (line.execution_transfers ?? []).some((row) => !row.signed_at && String(row.issued_by) !== String(user?.id)) &&
+            {materialSign && !closed && (line.execution_transfers ?? []).some((row) => !row.signed_at && String(row.issued_by) !== String(user?.id)) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
         </div> },
     ];
@@ -473,7 +510,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true, nowrap: true,
             render: (row) => qty(tab === 'differences' ? transferShortage(row) : transferRemaining(row)) },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            {tab === 'differences' && operate && !closed && String(row.issued_by) !== String(user?.id) &&
+            {tab === 'differences' && materialSign && !closed && String(row.issued_by) !== String(user?.id) &&
                 <Button variant="secondary" onClick={() => action('supplement', { transfer: row })}>补签</Button>}
             {tab === 'differences' && receive && !closed && <Button className="whitespace-nowrap" variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
             {tab === 'returns' && receive && <Button variant="secondary" onClick={() => action('return', { transfer: row })}>登记退料</Button>}
@@ -550,7 +587,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                         searchable={false} label={tab === 'differences' ? '待核差异' : '可登记退料批次'} />}
                     {(tab === 'extra' || tab === 'substitutes') && <>
                         <div className="mes-button-row">
-                            {tab === 'extra' && operate && !closed && <Button onClick={() => action('extra')}>申请超领</Button>}
+                            {tab === 'extra' && (operate || materialSign) && !closed && <Button onClick={() => action('extra')}>申请超领</Button>}
                             {tab === 'substitutes' && engineer && <Button onClick={() => action('substitute')}>登记替代料</Button>}
                         </div>
                         {workflow.error && <InlineAlert tone="danger" title="无法读取记录">{errorText(workflow.error)}</InlineAlert>}
@@ -648,7 +685,7 @@ export default function MaterialVouchersPage() {
         <style>{queueStyles}</style>
         <header className="mes-page-heading mes-page-heading--row mes-voucher-screen">
             <h1>领退料单</h1>
-            {can('execution.operate') && <Button onClick={() => setCreate(true)}><Plus size={18} aria-hidden="true" />生产发起领料单</Button>}
+            {(can('execution.operate') || can('execution.material_sign')) && <Button onClick={() => setCreate(true)}><Plus size={18} aria-hidden="true" />生产发起领料单</Button>}
         </header>
         <div className="mes-voucher-screen mes-voucher-status">
             <AnimatedTabs id="voucher-queue-status" tabs={queueTabs} value={filter} label="发料单队列状态" onChange={(value) => { setFilter(value); setPage(1); }} />

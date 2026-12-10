@@ -13,6 +13,8 @@ class Execution
 {
     public const OPERATE = 'execution.operate';
 
+    public const MATERIAL_SIGN = 'execution.material_sign';
+
     public const ENGINEER = 'execution.engineer';
 
     public const QUALITY = 'execution.quality';
@@ -25,10 +27,10 @@ class Execution
 
     public const DEVICE = 'execution.device';
 
-    public const GRANTS = [self::OPERATE, self::ENGINEER, self::QUALITY, self::FINAL, self::SUPERVISE, self::SHIP, self::DEVICE];
+    public const GRANTS = [self::OPERATE, self::MATERIAL_SIGN, self::ENGINEER, self::QUALITY, self::FINAL, self::SUPERVISE, self::SHIP, self::DEVICE];
 
     public const LABELS = [
-        self::OPERATE => '逐台生产与签收', self::ENGINEER => '工艺路线与工程审批',
+        self::OPERATE => '逐台生产作业', self::MATERIAL_SIGN => '产线物料签收', self::ENGINEER => '工艺路线与工程审批',
         self::QUALITY => '巡检、返工与质量审批', self::FINAL => '成品逐台签放行',
         self::SUPERVISE => '工位人员授权', self::SHIP => '按销售单发运', self::DEVICE => '测试设备上报',
     ];

@@ -59,7 +59,7 @@ class SerialExecutionFixture
         foreach ([
             'pmc' => ['PMC 计划员', ['create work orders']],
             'receiving' => ['仓库收货员', [InspectionPermissions::RECEIVE, InspectionPermissions::PERFORM]],
-            'operator' => ['装配操作员', [Execution::OPERATE]],
+            'operator' => ['装配操作员', [Execution::OPERATE, Execution::MATERIAL_SIGN]],
             'tester' => ['气密测试工位', [Execution::DEVICE]],
             'quality' => ['过程质量员', [Execution::QUALITY, InspectionPermissions::DISPOSITION]],
             'fqc' => ['成品质检员', [Execution::FINAL]],

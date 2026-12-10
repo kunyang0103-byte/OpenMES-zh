@@ -28,7 +28,7 @@ class MaterialHandoffService
 
     public function extra(WorkOrder $order, int $material, float $qty, string $reason, User $actor, ?string $revision = null): void
     {
-        Execution::authorize($actor, Execution::OPERATE);
+        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::MATERIAL_SIGN), 403);
         $plans = DB::table('execution_releases')->where('work_order_id', $order->id)->pluck('plan');
         $versions = $plans->flatMap(fn ($p) => Execution::directBom(json_decode($p, true, 512, JSON_THROW_ON_ERROR)))
             ->where('id', $material)->pluck('revision')->unique()->values();
@@ -137,7 +137,7 @@ class MaterialHandoffService
 
     public function sign(WorkOrder $order, int $id, string $code, float $qty, User $actor): void
     {
-        Execution::authorize($actor, Execution::OPERATE);
+        Execution::authorize($actor, Execution::MATERIAL_SIGN);
         $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
         $lot = $this->lot($order, $code);
         Execution::require($row->issued_by !== $actor->id && $row->material_lot_id === $lot->id, '请由产线人员另行扫码并核对实收批次。');
@@ -157,7 +157,7 @@ class MaterialHandoffService
 
     public function adjustDiscrepancy(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor, bool $writeOff): void
     {
-        Execution::authorize($actor, $writeOff ? InspectionPermissions::RECEIVE : Execution::OPERATE);
+        Execution::authorize($actor, $writeOff ? InspectionPermissions::RECEIVE : Execution::MATERIAL_SIGN);
         $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
         $lot = $this->lot($order, $code);
         Execution::require($row->material_lot_id === $lot->id && ($writeOff || $row->issued_by !== $actor->id), '请核对原发料批次并由对应岗位登记。');

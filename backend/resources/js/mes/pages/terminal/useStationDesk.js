@@ -16,8 +16,8 @@ export default function useStationDesk() {
         displayed.current = { ...displayed.current, ...patch };
         setState(displayed.current);
     }, []);
-    const report = useCallback((message, status = 'error') => {
-        setFeedback({ message, status, feedbackId: ++sequence.current });
+    const report = useCallback((message, status = 'error', code = null) => {
+        setFeedback({ message, status, code, feedbackId: ++sequence.current });
     }, []);
     const refresh = useCallback(async (afterWrite = false) => {
         if ((writing.current && !afterWrite) || document.hidden) return;
@@ -31,9 +31,13 @@ export default function useStationDesk() {
             const session = await api(stationRoot + '/session', { cache: 'no-store', signal });
             if (signal.aborted) return;
             const sameSession = sessionKey(previous.session) === sessionKey(session);
-            update({ session, error: null, ...(!sameSession || !session.worker ? { desk: null } : {}) });
+            update({
+                session,
+                error: null,
+                ...(!sameSession || !session.worker || session.worker.can_operate === false ? { desk: null } : {}),
+            });
             if (!sameSession) setRetry(null);
-            if (!session.worker || session.personal_login) return;
+            if (!session.worker || session.personal_login || session.worker.can_operate === false) return;
             const desk = await readDesk(session, sameSession ? focusOf(previous.desk?.job) : {}, signal);
             if (!signal.aborted) update({ desk, error: null });
         } catch (error) {
@@ -81,7 +85,7 @@ export default function useStationDesk() {
                 report('暂未收到操作结果。可用原请求编号重试。');
             } else {
                 const validation = error.details?.errors && Object.values(error.details.errors).flat()[0];
-                report(validation || error.message);
+                report(validation || error.message, 'error', error.code ?? null);
             }
             return null;
         } finally {

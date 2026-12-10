@@ -19,7 +19,8 @@ import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 const endpoint = `${MES_API}/settings`;
 const localTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const grantOptions = [
-    ['execution.operate', '逐台生产与签收'], ['execution.engineer', '工艺路线与工程审批'], ['execution.quality', '巡检、返工与质量审批'],
+    ['execution.operate', '逐台生产作业'], ['execution.material_sign', '产线物料签收'],
+    ['execution.engineer', '工艺路线与工程审批'], ['execution.quality', '巡检、返工与质量审批'],
     ['execution.fqc', '成品逐台放行'], ['execution.supervise', '生产监督'], ['execution.ship', '成品发运'], ['execution.device', '设备测试'],
 ];
 
@@ -125,7 +126,11 @@ function TerminalSettings() {
     const workers = [
         { key: 'name', label: '人员' }, { key: 'username', label: '账号' }, { key: 'personnel_code', label: '人员编号' },
         { key: 'assigned', label: '工牌状态', render: (row) => <Badge tone={row.assigned ? 'ok' : 'neutral'}>{row.assigned ? '已发放' : '未发放'}</Badge> },
-        { key: 'can_operate_station', label: '工牌用途', render: (row) => row.can_operate_station ? '工位作业、互检签核' : row.can_countersign ? '互检签核' : '—' },
+        { key: 'can_operate_station', label: '工牌用途', render: (row) => [
+            row.can_operate_station && '工位作业',
+            row.can_material_sign && '产线物料签收',
+            row.can_countersign && '互检签核',
+        ].filter(Boolean).join('、') || '—' },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex flex-wrap gap-1">
             {row.eligible && <><Button variant="secondary" onClick={() => choose('generate', row)}>生成随机工牌码</Button>
                 <Button variant="ghost" onClick={() => choose('custom', row)}>自定义工牌</Button></>}

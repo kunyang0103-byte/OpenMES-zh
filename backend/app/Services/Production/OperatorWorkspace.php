@@ -116,7 +116,7 @@ class OperatorWorkspace
                 }
             }
         }
-        if ($steps->isEmpty() && ! Execution::can($user, Execution::ENGINEER) && ! Execution::can($user, Execution::QUALITY)
+        if ($steps->isEmpty() && ! Execution::can($user, Execution::MATERIAL_SIGN) && ! Execution::can($user, Execution::ENGINEER) && ! Execution::can($user, Execution::QUALITY)
             && ! WorkOrderPlanService::canPlan($user) && ! Execution::can($user, Execution::SUPERVISE)
             && ! $user->checkPermissionTo('approve work order changes')) {
             $request->attributes->set($key, null);
@@ -126,6 +126,7 @@ class OperatorWorkspace
 
         $has = fn (string $permission) => Execution::can($user, $permission);
         $operate = $has(Execution::OPERATE);
+        $materialSign = $has(Execution::MATERIAL_SIGN);
         $device = $has(Execution::DEVICE);
         $fqc = $has(Execution::FINAL);
         $quality = $has(Execution::QUALITY);
@@ -139,23 +140,21 @@ class OperatorWorkspace
         $plan = WorkOrderPlanService::canPlan($user);
         $changeApprover = $has('approve work order changes');
         $floor = ($operate || $device || $fqc) && $assigned->isNotEmpty();
-        if (! $floor && ($operate || $device || $fqc) && ! ($quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
+        $canSignMaterial = $materialSign && $assigned->isNotEmpty();
+        if (! $floor && ! $canSignMaterial && ($operate || $device || $fqc || $materialSign)
+            && ! ($quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
             $tab = ['key' => 'lines', 'label' => '我的产线', 'url' => '/operator/select-line', 'prefixes' => ['/operator/select-line'], 'workspace' => true];
             $profile = ['tabs' => [$tab], 'home' => $tab, 'line' => null];
             $request->attributes->set($key, $profile);
 
             return $profile;
         }
-        if (! ($floor || $quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
+        if (! ($floor || $canSignMaterial || $quality || $engineering || $supervise || $ship || $receive || $buyer || $inspect || $plan || $changeApprover)) {
             $request->attributes->set($key, null);
 
             return null;
         }
 
-        $qualified = DB::table('execution_qualifications')->where('user_id', $user->id)
-            ->whereDate('valid_until', '>=', today())->whereIn('workstation_id', $steps->pluck('workstation_id'))->pluck('workstation_id');
-        $starts = $steps->groupBy('process_template_id')->map(fn ($route) => $route->first()->workstation_id);
-        $canSignMaterial = $operate && $qualified->intersect($starts)->isNotEmpty();
         $entries = [];
         $add = function (string $key, string $label, string $url, array $prefixes, ?string $area = null) use (&$entries) {
             $entries[$key] = compact('key', 'label', 'url', 'prefixes', 'area') + ['workspace' => true];
@@ -200,6 +199,7 @@ class OperatorWorkspace
 
         $priority = match (true) {
             $receive => ['receiving'], $ship => ['shipping'], $floor => ['queue'],
+            $canSignMaterial => ['materials'],
             $plan => ['setup'], $buyer => ['receiving'], $inspect => ['inspections'],
             $quality => ['quality'], default => ['setup', 'trace'],
         };
@@ -216,6 +216,6 @@ class OperatorWorkspace
         $url = $profile['home']['url'];
         $params = array_filter(['line' => $profile['line'], 'workstation' => $station]);
 
-        return url($url).($params ? (str_contains($url,'?') ? '&' : '?').http_build_query($params) : '');
+        return url($url).($params ? (str_contains($url, '?') ? '&' : '?').http_build_query($params) : '');
     }
 }

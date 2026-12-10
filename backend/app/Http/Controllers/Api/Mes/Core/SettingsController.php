@@ -563,7 +563,9 @@ class SettingsController extends Controller
             'user_id' => $user->id, 'name' => $user->name, 'username' => $user->username,
             'personnel_code' => $user->worker()->where('tenant_id', $user->tenant_id)->value('code'),
             'eligible' => $this->badges->canIssue($user),
-            'can_operate_station' => $this->badges->eligible($user), 'can_countersign' => $canCountersign,
+            'can_operate_station' => $this->badges->eligible($user),
+            'can_material_sign' => $this->badges->canMaterialSign($user),
+            'can_countersign' => $canCountersign,
             'assigned' => $this->assignedBadges($user)->where('user_id', $user->id)->exists(),
         ];
     }

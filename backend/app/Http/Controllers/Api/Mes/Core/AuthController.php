@@ -210,6 +210,7 @@ class AuthController extends Controller
             Execution::can($user, Execution::QUALITY), Execution::can($user, Execution::FINAL),
             $user->checkPermissionTo(InspectionPermissions::PERFORM), $user->checkPermissionTo(InspectionPermissions::DISPOSITION) => '/mes/quality',
             Execution::can($user, Execution::ENGINEER) => '/mes/engineering/products',
+            Execution::can($user, Execution::MATERIAL_SIGN) && ! Execution::can($user, Execution::OPERATE) => '/mes/warehouse/issues',
             $user->isWorkstationAccount() => '/mes/terminal',
             $user->hasAnyRole(['Operator', 'Tester']), Execution::can($user, Execution::DEVICE) => '/mes/orders',
             default => '/mes',

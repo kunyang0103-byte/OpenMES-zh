@@ -22,7 +22,7 @@ class LineOperatorAssignment
 {
     public function eligibleMembers(Line $line): Builder
     {
-        $permissions = [Execution::OPERATE, Execution::QUALITY, Execution::FINAL, Execution::DEVICE];
+        $permissions = [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::QUALITY, Execution::FINAL, Execution::DEVICE];
         $floorDuties = fn (Builder $query) => $query->where('guard_name', 'web')->whereIn('name', $permissions);
         $role = fn (string $name) => fn (Builder $query) => $query->where('guard_name', 'web')->where('name', $name);
 

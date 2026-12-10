@@ -68,7 +68,9 @@ class MaterialVoucherWorkflowTest extends TestCase
         $service = app(MaterialVoucherService::class);
         $warehouse = $this->fixture['users']['receiving'];
         $operator = $this->fixture['users']['operator'];
-        $warehouse->givePermissionTo(Execution::OPERATE);
+        $warehouse->givePermissionTo(Execution::MATERIAL_SIGN);
+        $plainOperator = \App\Models\User::factory()->create(['tenant_id' => $order->tenant_id])->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
+        $plainOperator->lines()->syncWithoutDetaching([$order->line_id]);
         $lot = $this->stockLot('VOUCHER-LOT');
         $voucher = $service->createProductionRequest($order, [['material_id' => $lot->material_id, 'qty_requested' => 4]], $operator, 'Stage next batch', 'urgent');
         $this->assertSame('production_request', $voucher->voucher_type);
@@ -98,6 +100,13 @@ class MaterialVoucherWorkflowTest extends TestCase
 
         $receipt = ['lot' => $lot->lot_number, 'quantity' => 2, 'transfer_id' => $firstTransfer->id];
         try {
+            $service->receiveLine($voucher, $line, $receipt, $plainOperator);
+            $this->fail('An operator without execution.material_sign signed material receipt.');
+        } catch (HttpException $exception) {
+            $this->assertSame(403, $exception->getStatusCode());
+            $this->assertNull(DB::table('execution_transfers')->where('id', $firstTransfer->id)->value('signed_at'));
+        }
+        try {
             $service->receiveLine($voucher, $line, $receipt, $warehouse);
             $this->fail('The issuing actor signed their own delivery.');
         } catch (ValidationException) {
@@ -125,6 +134,14 @@ class MaterialVoucherWorkflowTest extends TestCase
         $this->assertSame(1, $queue['counts']['urgent']);
         $this->assertTrue($queue['vouchers']->sole()->is($voucher));
 
+        try {
+            app(\App\Services\Execution\MaterialHandoffService::class)->adjustDiscrepancy(
+                $order, $line->linked_transfer_ids[1], $lot->lot_number, 1, 'SUPPLEMENT-DENIED', 'Plain operator', $plainOperator, false
+            );
+            $this->fail('An operator without execution.material_sign supplemented material discrepancy.');
+        } catch (HttpException $exception) {
+            $this->assertSame(403, $exception->getStatusCode());
+        }
         $this->executionAction('operator', 'supplement-material', [
             'order_id' => $order->id, 'lot' => $lot->lot_number, 'transfer_id' => $line->linked_transfer_ids[1],
             'quantity' => 1, 'reference' => 'SUPPLEMENT', 'reason' => 'Count confirmed',

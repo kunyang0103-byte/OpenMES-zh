@@ -37,13 +37,17 @@ class StationTerminalExecution
         if (! $normalized) {
             return false;
         }
+        $compact = strtoupper(str_replace(' ', '', $normalized));
 
         return Execution::lookup($normalized, $actor) !== null
             || (PreassemblyInventory::isStockCode($normalized) && DB::table(PreassemblyInventory::PARTS.' as p')
                 ->join(PreassemblyInventory::BATCHES.' as b', 'b.id', '=', 'p.preassembly_batch_id')
                 ->where('b.tenant_key', $actor->tenant_id ?? 0)->where('p.code', strtoupper($normalized))->exists())
             || MaterialLot::where('tenant_id', $actor->tenant_id)
-                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $normalized))])->exists()
+                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [$compact])->exists()
+            || DB::table('execution_material_vouchers')->where('tenant_id', $actor->tenant_id)
+                ->whereNull('deleted_at')
+                ->whereRaw("UPPER(REPLACE(voucher_no, ' ', '')) = ?", [$compact])->exists()
             || ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('is_active', true)->where('code', $normalized)->exists()
             || DB::table('execution_identifiers as i')->join('serial_units as u', 'u.id', '=', 'i.serial_unit_id')
                 ->where('i.tenant_key', $actor->tenant_id ?? 0)->where('u.tenant_id', $actor->tenant_id)

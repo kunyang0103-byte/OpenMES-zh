@@ -297,14 +297,37 @@ class MesWarehouseBffTest extends TestCase
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/cancel", ['reason' => 'Cancel issued material'])->assertUnprocessable();
         $receive = ['lot' => $lot->lot_number, 'quantity' => '3.000', 'transfer_id' => $transfer, 'discrepancy_reason' => 'One unit missing'];
         $warehouse->postJson($path.'/receive', $receive)->assertForbidden();
-        $this->fixture['users']['receiving']->givePermissionTo(Execution::OPERATE);
+        $plainOperator = \App\Models\User::factory()->create([
+            'tenant_id' => $this->fixture['users']['operator']->tenant_id,
+            'force_password_change' => false,
+        ])->assignRole('Operator')->givePermissionTo(Execution::OPERATE);
+        $plainOperator->lines()->syncWithoutDetaching([$this->fixture['line']->id]);
+        $this->fixture['users']['plain_operator'] = $plainOperator;
+        $this->useFixtureRole('plain_operator')->postJson($path.'/receive', $receive)->assertForbidden();
+
+        $pureSigner = \App\Models\User::factory()->create([
+            'tenant_id' => $this->fixture['users']['operator']->tenant_id,
+            'force_password_change' => false,
+        ])->assignRole('Operator')->givePermissionTo(Execution::MATERIAL_SIGN);
+        $pureSigner->lines()->syncWithoutDetaching([$this->fixture['line']->id]);
+        $this->fixture['users']['pure_signer'] = $pureSigner;
+        $this->useFixtureRole('pure_signer')->getJson('/api/mes/v1/me')->assertOk()
+            ->assertJsonPath('data.default_home', '/mes/warehouse/issues');
+
+        $this->fixture['users']['receiving']->givePermissionTo(Execution::MATERIAL_SIGN);
         $this->useFixtureRole('receiving')->postJson($wrongParent.'/receive', $receive)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
         $this->postJson($path.'/receive', $receive)->assertUnprocessable()->assertJsonValidationErrors(['execution']);
         $this->assertDatabaseHas('execution_transfers', ['id' => $transfer, 'signed_at' => null, 'signed_by' => null]);
-        $this->useFixtureRole('operator')->postJson($path.'/receive', $receive)->assertOk()->assertJsonPath('data.status', 'discrepancy')
+        $this->useFixtureRole('pure_signer')->postJson($path.'/receive', $receive)->assertOk()->assertJsonPath('data.status', 'discrepancy')
             ->assertJsonPath('data.lines.0.qty_discrepancy', '1.0000');
-        $this->getJson(self::WAREHOUSE.'/vouchers?status=discrepancy&priority=urgent')->assertOk()
-            ->assertJsonPath('data.counts.discrepancy', 1)->assertJsonPath('data.counts.urgent', 1);
+        $this->useFixtureRole('plain_operator')->postJson(self::WAREHOUSE."/transfers/$transfer/supplement", [
+            'lot' => $lot->lot_number, 'quantity' => '1.000', 'reference' => 'SUP-NO-SIGN', 'reason' => 'Plain operator denied',
+        ])->assertForbidden();
+        $this->useFixtureRole('pure_signer')->postJson(self::WAREHOUSE."/transfers/$transfer/supplement", [
+            'lot' => $lot->lot_number, 'quantity' => '1.000', 'reference' => 'SUP-BY-SIGNER', 'reason' => 'Confirmed by signer',
+        ])->assertOk();
+        $this->useFixtureRole('operator')->getJson(self::WAREHOUSE.'/vouchers?status=discrepancy&priority=urgent')->assertOk()
+            ->assertJsonPath('data.counts.discrepancy', 0)->assertJsonPath('data.counts.urgent', 0);
         $warehouse = $this->useFixtureRole('receiving');
         $warehouse->postJson(self::WAREHOUSE."/vouchers/$id/erp-voucher", ['erp_voucher_no' => 'VOUCHER-ERP-1', 'erp_sync_status' => 'posted'])
             ->assertOk()->assertJsonPath('data.stock_documents.0.erp_reference', 'VOUCHER-ERP-1');

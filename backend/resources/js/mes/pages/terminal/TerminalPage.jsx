@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut } from 'lucide-react';
+import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -12,6 +12,7 @@ import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import LabelPrintQueueDrawer, { useLabelQueue } from './LabelPrintQueueDrawer.jsx';
 import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
 import { materialKey } from './MaterialBindChecklist.jsx';
+import MaterialSignDesk from './MaterialSignDesk.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
 import TerminalJob from './TerminalJob.jsx';
 import WaitingQueue from './WaitingQueue.jsx';
@@ -66,8 +67,12 @@ function StationCockpit({ model }) {
     const [preview, setPreview] = useState(null);
     const [badPartFocus, setBadPartFocus] = useState(null);
     const [inspectionBlocked, setInspectionBlocked] = useState(false);
+    const [materialSignOpen, setMaterialSignOpen] = useState(false);
     const scanner = useRef(null);
+    const materialScanRef = useRef(null);
     const expiry = useCountdown(worker?.expires_at);
+    const materialSignOnly = Boolean(worker && worker.can_operate === false && worker.can_material_sign);
+    const pendingMaterialSignCount = Number(session.pending_material_sign_count ?? 0);
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
     const select = (values) => setSelection({ key: focusKey, values });
@@ -108,6 +113,7 @@ function StationCockpit({ model }) {
         setChoices(null);
         setPreview(null);
         setBadPartFocus(null);
+        setMaterialSignOpen(false);
         setLedger(null);
         setSelection(null);
         if (scanner.current) scanner.current.value = '';
@@ -240,7 +246,9 @@ function StationCockpit({ model }) {
     async function badgeScan(code, badgeIntent) {
         const result = await write('/badge', { code, intent: badgeIntent, revision: session.revision }, 'POST', { recoverable: false });
         if (!result) return;
-        if (result.status === 'not_badge') return workScan(code);
+        if (result.status === 'not_badge') {
+            return materialSignOnly ? materialScanRef.current?.(code) : workScan(code);
+        }
         if (result.status === 'choose') {
             setChoices({ type: 'badge', code, intent: result.badge_intent });
             return;
@@ -267,6 +275,11 @@ function StationCockpit({ model }) {
                 : job?.next?.kind === 'material' ? '扫描物料批次码 / 序列号' : '回扫整机 SN';
     const queueCount = queue.jobs.filter((label) => label.status !== 'printed').length;
     const openBadPart = () => setBadPartFocus(focusKey);
+    const closeMaterialSign = () => {
+        setMaterialSignOpen(false);
+        refresh(true);
+        setTimeout(() => focusScanner(), 0);
+    };
     const switchIntent = (next) => {
         setIntent(next);
         setMasked(true);
@@ -286,51 +299,92 @@ function StationCockpit({ model }) {
                 </div>
                 <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('enter')}><Repeat2 size={17} />换人交接</Button>
                 <Button variant="ghost" disabled={!worker || locked} onClick={() => switchIntent('leave')}><LogOut size={17} />离岗</Button>
-                <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>
-                <Button variant="secondary" disabled={!job?.unit || !worker || locked} onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>
+                {materialSignOnly ? (
+                    <Badge tone="teal">线边物料签收专台</Badge>
+                ) : (
+                    <>
+                        <Button variant="secondary" disabled={!worker || locked} onClick={() => setMaterialSignOpen(true)}>
+                            <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 ? ` (${pendingMaterialSignCount})` : ''}
+                        </Button>
+                        <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>
+                        <Button variant="secondary" disabled={!job?.unit || !worker || locked} onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>
+                    </>
+                )}
             </div>
         </header>
         <div className="st-workstation">
-            <section className="st-scan" aria-label="工位扫码">
-                <div className="st-scan-label">
-                    <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
-                    <div><label htmlFor="st-scan">{scannerLabel}</label>
-                        <button type="button" className="st-beacon" data-ready={scannerReady}
-                            onClick={() => focusScanner()}><span />{scannerReady ? '扫码枪就绪' : '点击恢复扫码'}</button>
+            {materialSignOnly ? (
+                <MaterialSignDesk
+                    variant="fullscreen"
+                    session={session}
+                    intent={intent}
+                    onResetIntent={() => switchIntent('auto')}
+                    onBadgeScan={badgeScan}
+                    onRegisterMaterialScan={(fn) => { materialScanRef.current = fn; }}
+                    onRefreshSession={refresh}
+                    externalFeedback={feedback}
+                    retry={retry}
+                    onRetryWrite={model.retryWrite}
+                    onDismissRetry={model.dismissRetry}
+                />
+            ) : <>
+                <section className="st-scan" aria-label="工位扫码">
+                    <div className="st-scan-label">
+                        <span className="st-scanner-icon"><ScanBarcode size={26} /></span>
+                        <div><label htmlFor="st-scan">{scannerLabel}</label>
+                            <button type="button" className="st-beacon" data-ready={scannerReady}
+                                onClick={() => focusScanner()}><span />{scannerReady ? '扫码枪就绪' : '点击恢复扫码'}</button>
+                        </div>
                     </div>
-                </div>
-                <form className="st-scan-form" onSubmit={scan}>
-                    <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
-                        maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
-                        onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
-                    <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
-                    <Button type="submit" disabled={locked}>确认</Button>
-                    {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
-                </form>
-            </section>
-            {retry && <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
-                <Button disabled={busy} onClick={model.retryWrite}>重试原请求</Button>
-                <Button variant="secondary" disabled={busy} onClick={model.dismissRetry}>放弃重试并刷新</Button>
-            </div>}>重试会沿用原操作编号。</InlineAlert>}
-            {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
-            <ScanFeedbackBanner {...feedback} />
-            {worker ? <div className="st-columns">
-                <WaitingQueue {...{ job, waiting: desk?.waiting, busy: locked, action, focusScanner, previewUnit, issue }} />
-                {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
-                    {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
-                        focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
-                        crewCheckin, crewCheckout }} />
-                    : <Card className="st-empty"><ScanBarcode size={38} /><h2>等待本站作业</h2><p>{desk?.waiting || '请扫描实物标签。'}</p></Card>}
-            </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
+                    <form className="st-scan-form" onSubmit={scan}>
+                        <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
+                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
+                            onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
+                        <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
+                        <Button type="submit" disabled={locked}>确认</Button>
+                        {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
+                    </form>
+                </section>
+                {retry && <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
+                    <Button disabled={busy} onClick={model.retryWrite}>重试原请求</Button>
+                    <Button variant="secondary" disabled={busy} onClick={model.dismissRetry}>放弃重试并刷新</Button>
+                </div>}>重试会沿用原操作编号。</InlineAlert>}
+                {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
+                <ScanFeedbackBanner {...feedback} />
+                {feedback?.code === 'STATION_OCCUPIED_USE_MATERIAL_SIGN' && worker && (
+                    <div className="mes-button-row">
+                        <Button variant="primary" onClick={() => setMaterialSignOpen(true)}>
+                            <PackageCheck size={17} />打开「物料签收」临时刷卡弹窗
+                        </Button>
+                    </div>
+                )}
+                {worker ? <div className="st-columns">
+                    <WaitingQueue {...{ job, waiting: desk?.waiting, busy: locked, action, focusScanner, previewUnit, issue }} />
+                    {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
+                        {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
+                            focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
+                            crewCheckin, crewCheckout }} />
+                        : <Card className="st-empty"><ScanBarcode size={38} /><h2>等待本站作业</h2><p>{desk?.waiting || '请扫描实物标签。'}</p></Card>}
+                </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
+            </>}
         </div>
         <AnimatedModal title={choices?.type === 'badge' ? '确认扫码用途' : '选择本次工序'} open={Boolean(choices)} onClose={() => setChoices(null)}>
             {choices?.type === 'badge' ? <div className="mes-button-row">
                 <Button disabled={locked} onClick={() => { setChoices(null); badgeScan(choices.code, choices.intent); }}>
                     {choices.intent === 'leave' ? '刷卡离岗' : '刷卡上岗 / 交接'}
                 </Button>
-                {worker && <Button variant="secondary" disabled={locked} onClick={() => { setChoices(null); workScan(choices.code); }}>办理工位作业</Button>}
+                {worker && <Button variant="secondary" disabled={locked} onClick={() => {
+                    setChoices(null);
+                    if (materialSignOnly) materialScanRef.current?.(choices.code);
+                    else workScan(choices.code);
+                }}>{materialSignOnly ? '作为物料签收码扫描' : '办理工位作业'}</Button>}
             </div> : <div className="st-stack">{choices?.options.map((choice) => <Button key={choice.step} disabled={locked}
                 onClick={() => { setChoices(null); workScan(choices.code, choice); }}>{choice.name} · 第 {choice.cycle} 轮</Button>)}</div>}
+        </AnimatedModal>
+        <AnimatedModal title="产线物料签收" open={materialSignOpen && Boolean(worker) && !materialSignOnly} onClose={closeMaterialSign}>
+            {materialSignOpen && worker && !materialSignOnly && (
+                <MaterialSignDesk variant="modal" session={session} onClose={closeMaterialSign} />
+            )}
         </AnimatedModal>
         <LabelPrintQueueDrawer open={drawer} close={() => setDrawer(false)} queue={queue} preview={preview} show={setPreview}
             sessionId={worker?.session_id} mark={markLabel} busy={locked} />

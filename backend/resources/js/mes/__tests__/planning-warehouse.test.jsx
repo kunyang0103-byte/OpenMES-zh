@@ -252,7 +252,7 @@ describe('生产计划与仓库', () => {
         };
         let voucher = { ...base, lines: [line], execution_transfers: [] };
         const movement = { id: 66, voucher_line_id: 51, lot: 'LOT-9', quantity: '10.000', issued_by: 8, signed_at: null };
-        await mount(MaterialVouchersPage, ['receiving.receive', 'execution.operate'], (url, options) => {
+        await mount(MaterialVouchersPage, ['receiving.receive', 'execution.material_sign'], (url, options) => {
             if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
             if (url.pathname.endsWith('/vouchers')) return json({
                 vouchers: [{ ...base, status: voucher.status }],
@@ -410,6 +410,56 @@ describe('生产计划与仓库', () => {
         await click('确认发起领料', modal);
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('ISS-202612-PROD');
         expect(button('取消').disabled).toBe(true);
+    });
+
+    it('仅拥有 execution.operate 的普通装配工看不到产线签收与补签按钮，且签收抽屉提示不匹配原因并支持快捷待签批次', async () => {
+        const movement = { id: 66, voucher_line_id: 51, lot: 'RCV-ABC123', quantity: '4.000', issued_by: 8, signed_at: null };
+        const shortage = { id: 67, voucher_line_id: 51, lot: 'RCV-SHORT', quantity: '3.000', received_qty: '2.000', issued_by: 8, signed_at: '2026-12-04T00:18:00Z' };
+        const base = {
+            id: 31, voucher_no: 'ISS-202612-01', voucher_type: 'auto_on_release', status: 'discrepancy', priority: 'normal',
+            work_order_id: 22, work_order: { id: 22, order_no: 'WO-22' },
+            lines: [{
+                id: 51, line_no: 1, material_code: 'SIM125-M02', material_name: '关键阀体', material_id: 3, material_revision: 'SIM-A', step_no: 1,
+                qty_requested: '7.0000', qty_issued: '7.0000', qty_received: '2.0000', qty_discrepancy: '1.0000', uom: '件',
+                available_lots: [], execution_transfers: [movement, shortage],
+            }],
+            execution_transfers: [movement, shortage],
+        };
+        await mount(MaterialVouchersPage, ['execution.operate'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [base], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(base);
+        }, { path: '/warehouse/issues?voucher=31' });
+        const buttonLabels = [...container.querySelectorAll('button')].map((el) => el.textContent.trim());
+        expect(buttonLabels).not.toContain('产线扫码核量签收');
+        expect(buttonLabels).not.toContain('补签');
+
+        await act(async () => root.unmount());
+        container.remove();
+        container = document.createElement('div');
+        document.body.append(container);
+        root = createRoot(container);
+
+        await mount(MaterialVouchersPage, ['execution.material_sign'], (url, options) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [base], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(base);
+            if (url.pathname.endsWith('/lines/51/receive')) {
+                expect(JSON.parse(options.body)).toEqual({ lot: 'RCV-ABC123', quantity: '4', transfer_id: 66 });
+                const signed = { ...movement, signed_at: '2026-12-04T00:25:00Z', received_qty: '4.000' };
+                return json({ ...base, lines: [{ ...base.lines[0], execution_transfers: [signed, shortage] }], execution_transfers: [signed, shortage] });
+            }
+        }, { path: '/warehouse/issues?voucher=31' });
+
+        await click('产线扫码核量签收');
+        const receive = [...container.querySelectorAll('dialog[open]')].find((node) => node.textContent.includes('产线签收员'));
+        await change('扫描批次条码', 'RCV-ABC123 · 4.000', receive);
+        expect(receive.textContent).toContain('未匹配到本行待签收批次');
+        expect(receive.textContent).toContain('不要把后面的数量一起复制');
+        expect(button('确认产线签收', receive).disabled).toBe(true);
+
+        await change('扫描批次条码', 'rcv-abc123', receive);
+        expect(receive.textContent).toContain('仓库实发 4.000');
+        expect(field('实点签收数量', receive).value).toBe('4');
+        await click('确认产线签收', receive);
     });
 
     it('扫码上架时按供应商批次校验序列号并只提交到有效库位', async () => {

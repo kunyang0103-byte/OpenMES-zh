@@ -41,6 +41,9 @@ class StationTerminalWorkController
 
     public function work(StationTerminalWorkRequest $request): JsonResponse
     {
+        if (! Execution::can($request->user(), Execution::OPERATE)) {
+            return $this->json(['job' => null, 'waiting' => '当前工牌仅具产线物料签收权限，请在物料签收台操作。']);
+        }
         $focus = $request->validated();
 
         return $this->json($this->work->desk($this->station($request), $request->user(),
@@ -49,6 +52,7 @@ class StationTerminalWorkController
 
     public function scan(StationWorkScanRequest $request): JsonResponse
     {
+        Execution::authorize($request->user(), Execution::OPERATE);
         $data = $request->validated();
 
         return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
@@ -56,6 +60,7 @@ class StationTerminalWorkController
 
     public function action(StationTerminalWorkRequest $request): JsonResponse
     {
+        Execution::authorize($request->user(), Execution::OPERATE);
         $data = $request->validated();
         $perform = fn () => $this->execution->action($this->station($request), $request->user(), $request, $data, $this->session($request));
 
@@ -73,6 +78,7 @@ class StationTerminalWorkController
 
     public function crew(CrewCheckinRequest $request, StepCrew $crew): JsonResponse
     {
+        Execution::authorize($request->user(), Execution::OPERATE);
         $station = $this->station($request);
         $actor = $request->user();
         $data = $request->validated();

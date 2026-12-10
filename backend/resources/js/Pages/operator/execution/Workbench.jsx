@@ -43,6 +43,7 @@ export default function Workbench() {
     } = page;
     const allowed = (permission) => permissions.includes(permission);
     const operator = allowed('execution.operate'),
+        materialSign = allowed('execution.material_sign'),
         engineer = allowed('execution.engineer'),
         quality = allowed('execution.quality');
     const changeApprover = allowed('approve work order changes');
@@ -292,18 +293,18 @@ export default function Workbench() {
                                     optional: true,
                                 }] : [])],
                             )}
-                        {order && operator && pendingTransfers.length > 0 && (
+                        {order && materialSign && pendingTransfers.length > 0 && (
                             <MaterialSign pending={pendingTransfers} orderId={order.id} />
                         )}
                         {order && (engineer || quality) && (
                             <SubstituteApprovals order={order} engineer={engineer} quality={quality} person={roleId} today={page.today} />
                         )}
-                        {order && operator && !pendingTransfers.length && (
+                        {order && materialSign && !pendingTransfers.length && (
                             <p className="text-sm text-om-muted">
                                 当前没有待签收的发料。仓库发料后，在这里扫描实收批次。
                             </p>
                         )}
-                        {operator && supplemental.length > 0 && actions(
+                        {materialSign && supplemental.length > 0 && actions(
                             '补签待核数量', 'supplement-material', { ...selectedOrder, reference: page.operations.supplement },
                             [choice('transfer_id', '原发料记录', supplemental), lot, amount, reason], { collapsible: true },
                         )}
@@ -322,7 +323,7 @@ export default function Workbench() {
                                 { collapsible: true },
                             )}
                         {order &&
-                            operator &&
+                            (operator || materialSign) &&
                             !['DONE', 'CANCELLED'].includes(order.status) &&
                             actions(
                                 '申请超领',

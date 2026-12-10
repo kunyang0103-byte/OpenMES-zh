@@ -1,0 +1,605 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, FilterX, KeyRound, PackageCheck, ScanBarcode, ShieldAlert, SlidersHorizontal } from 'lucide-react';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
+import { countdownText, useCountdown } from './TerminalUI.jsx';
+import { materialSignRead, materialSignWrite } from './terminalApi.js';
+
+function formatQty(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return String(value ?? '0');
+    return String(Number(num.toFixed(3)));
+}
+
+function errorMessageOf(error) {
+    const validation = error?.details?.errors && Object.values(error.details.errors).flat()[0];
+    return validation || error?.message || '操作失败，请重试。';
+}
+
+export default function MaterialSignDesk({
+    variant = 'fullscreen',
+    session,
+    intent = 'auto',
+    onResetIntent,
+    onBadgeScan,
+    onRegisterMaterialScan,
+    onClose,
+    onRefreshSession,
+    externalFeedback,
+    retry,
+    onRetryWrite,
+    onDismissRetry,
+}) {
+    const worker = session?.worker;
+    const directAuthorized = Boolean(worker?.can_material_sign);
+    const [delegation, setDelegation] = useState(null);
+    const [badgeCode, setBadgeCode] = useState('');
+    const [authBusy, setAuthBusy] = useState(false);
+    const [authError, setAuthError] = useState('');
+    const [queueData, setQueueData] = useState(null);
+    const [loadingQueue, setLoadingQueue] = useState(false);
+    const [scanBusy, setScanBusy] = useState(false);
+    const [mode, setMode] = useState('quick');
+    const [lockedVoucher, setLockedVoucher] = useState(null);
+    const [banner, setBanner] = useState(null);
+    const [pendingChoice, setPendingChoice] = useState(null);
+    const [pendingVerify, setPendingVerify] = useState(null);
+    const [verifyQty, setVerifyQty] = useState('');
+    const [verifyReason, setVerifyReason] = useState('');
+    const [scannerReady, setScannerReady] = useState(false);
+    const [masked, setMasked] = useState(false);
+    const scanInput = useRef(null);
+    const badgeInput = useRef(null);
+    const sessionRef = useRef(session);
+    sessionRef.current = session;
+    const lockedVoucherIdRef = useRef(null);
+    lockedVoucherIdRef.current = lockedVoucher?.id ?? null;
+    const delegationTokenRef = useRef(null);
+    delegationTokenRef.current = delegation?.token ?? null;
+    const lastExternalFeedbackIdRef = useRef(null);
+    const delegationSeconds = useCountdown(delegation?.expires_at);
+    const authorized = directAuthorized || Boolean(delegation?.token);
+    const signerName = delegation?.signer?.name ?? worker?.name;
+    const busy = authBusy || scanBusy;
+
+    const focusScan = useCallback(() => {
+        if (!authorized || pendingChoice || pendingVerify) return;
+        const active = document.activeElement;
+        if (active !== scanInput.current && active?.matches('input, textarea, select, [contenteditable="true"]')) return;
+        scanInput.current?.focus({ preventScroll: true });
+    }, [authorized, pendingChoice, pendingVerify]);
+
+    const loadQueue = useCallback(async (voucherId = lockedVoucherIdRef.current, token = delegationTokenRef.current) => {
+        const currentSession = sessionRef.current;
+        if (!currentSession?.worker || (!directAuthorized && !token)) return;
+        setLoadingQueue(true);
+        try {
+            const path = voucherId ? `/queue?voucher_id=${encodeURIComponent(voucherId)}` : '/queue';
+            const data = await materialSignRead(currentSession, path, token);
+            setQueueData(data);
+        } catch (error) {
+            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && !directAuthorized) {
+                setDelegation(null);
+                setQueueData(null);
+                setAuthError(errorMessageOf(error));
+            } else {
+                setBanner({ tone: 'danger', title: '无法读取待签发料队列', detail: errorMessageOf(error) });
+            }
+        } finally {
+            setLoadingQueue(false);
+        }
+    }, [directAuthorized]);
+
+    useEffect(() => {
+        setDelegation(null);
+        setQueueData(null);
+        setLockedVoucher(null);
+        setPendingChoice(null);
+        setPendingVerify(null);
+        setBanner(null);
+        setAuthError('');
+    }, [worker?.session_id]);
+
+    useEffect(() => {
+        if (!authorized || !directAuthorized || delegationTokenRef.current) return;
+        loadQueue(null, null);
+    }, [authorized, worker?.session_id, directAuthorized, loadQueue]);
+
+    useEffect(() => {
+        if (delegation && delegationSeconds === 0) {
+            setDelegation(null);
+            setQueueData(null);
+            setPendingChoice(null);
+            setPendingVerify(null);
+            setAuthError('临时签收授权已过期，请重新刷签收员工牌。');
+        }
+    }, [delegation, delegationSeconds]);
+
+    useEffect(() => {
+        if (intent !== 'auto') setMasked(true);
+        else setMasked(false);
+        if (variant === 'fullscreen' && authorized) {
+            if (scanInput.current) scanInput.current.value = '';
+            scanInput.current?.focus({ preventScroll: true });
+        }
+    }, [intent, variant, authorized]);
+
+    useEffect(() => {
+        if (!externalFeedback?.message || externalFeedback.feedbackId === lastExternalFeedbackIdRef.current) return;
+        lastExternalFeedbackIdRef.current = externalFeedback.feedbackId;
+        setBanner(null);
+    }, [externalFeedback?.feedbackId, externalFeedback?.message]);
+
+    useEffect(() => {
+        if (!authorized) {
+            badgeInput.current?.focus({ preventScroll: true });
+            return;
+        }
+        focusScan();
+    }, [authorized, focusScan, pendingChoice, pendingVerify]);
+
+    const applyScanResult = useCallback((result) => {
+        if (result.queue) setQueueData(result.queue);
+        setPendingChoice(null);
+        setPendingVerify(null);
+
+        if (result.status === 'voucher_selected') {
+            setLockedVoucher({ id: result.voucher_id, voucher_no: result.voucher_no, order_no: result.order_no });
+            setBanner({
+                tone: 'info',
+                title: result.message,
+                detail: '请逐批扫描该单实物批次条码；系统不允许未见实物整单盲签。',
+            });
+            return;
+        }
+        if (result.status === 'already_signed') {
+            setBanner({
+                tone: 'warning',
+                title: result.message,
+                detail: result.signed ? `工单 ${result.signed.order_no} · 实收 ${formatQty(result.signed.received_qty)} ${result.signed.uom}` : '',
+            });
+            return;
+        }
+        if (result.status === 'choose_transfer') {
+            setPendingChoice({ code: result.candidates?.[0]?.lot_number ?? '', candidates: result.candidates ?? [] });
+            setBanner({ tone: 'info', title: result.message, detail: '请在下方点选对应的发料单与工单记录。' });
+            return;
+        }
+        if (result.status === 'verify_required') {
+            setPendingVerify({ code: result.transfer.lot_number, transfer: result.transfer });
+            setVerifyQty(String(result.transfer.quantity));
+            setVerifyReason('');
+            setBanner({ tone: 'info', title: result.message, detail: `${result.transfer.material_code} · 批次 ${result.transfer.lot_number}` });
+            return;
+        }
+        if (result.status === 'signed') {
+            const signed = result.signed;
+            setBanner({
+                tone: result.discrepancy ? 'warning' : 'ok',
+                title: result.message,
+                detail: signed ? `发料单 ${signed.voucher_no} · 工单 ${signed.order_no} · 批次 ${signed.lot_number} · 签收人 ${signed.signer_name}` : '',
+            });
+            if (variant === 'fullscreen') onRefreshSession?.(true);
+        }
+    }, [variant, onRefreshSession]);
+
+    const performMaterialScan = useCallback(async (code, extra = {}) => {
+        const trimmed = String(code ?? '').trim();
+        if (!trimmed || scanBusy) return;
+        setScanBusy(true);
+        try {
+            const send = materialSignWrite(sessionRef.current, '/scan', {
+                code: trimmed,
+                mode,
+                ...(lockedVoucher ? { voucher_id: lockedVoucher.id } : {}),
+                ...extra,
+            }, delegation?.token ?? null);
+            const result = await send();
+            applyScanResult(result);
+        } catch (error) {
+            if (error?.code === 'MATERIAL_SIGN_AUTH_REQUIRED' && !directAuthorized) {
+                setDelegation(null);
+                setQueueData(null);
+                setAuthError(errorMessageOf(error));
+            } else {
+                setBanner({ tone: 'danger', title: '扫码签收未通过', detail: errorMessageOf(error) });
+            }
+        } finally {
+            setScanBusy(false);
+            setTimeout(() => scanInput.current?.focus({ preventScroll: true }), 0);
+        }
+    }, [scanBusy, mode, lockedVoucher, delegation?.token, applyScanResult, directAuthorized]);
+
+    useEffect(() => {
+        onRegisterMaterialScan?.(performMaterialScan);
+        return () => onRegisterMaterialScan?.(null);
+    }, [onRegisterMaterialScan, performMaterialScan]);
+
+    async function authorizeWithBadge(event) {
+        event.preventDefault();
+        const code = badgeCode.trim();
+        if (!code || authBusy) return;
+        setAuthBusy(true);
+        setAuthError('');
+        try {
+            const send = materialSignWrite(sessionRef.current, '/authorize', { badge_code: code }, null, { includeOperation: false });
+            const result = await send();
+            setBadgeCode('');
+            setDelegation({ token: result.token, signer: result.signer, expires_at: result.expires_at });
+            setQueueData({
+                pending_count: result.pending_count,
+                vouchers: result.vouchers ?? [],
+                active_voucher: result.active_voucher ?? null,
+                recent_signed: result.recent_signed ?? [],
+            });
+            setBanner({
+                tone: 'info',
+                title: `签收授权已开启（${result.signer.name}）`,
+                detail: `当前在岗操作员 ${worker.name} 保持不变，请直接扫描物料批次条码或发料单号。`,
+            });
+        } catch (error) {
+            setAuthError(errorMessageOf(error));
+        } finally {
+            setAuthBusy(false);
+        }
+    }
+
+    function submitScanForm(event) {
+        event.preventDefault();
+        if (busy) return;
+        const code = scanInput.current?.value.trim() ?? '';
+        if (!code) return;
+        scanInput.current.value = '';
+        if (variant === 'fullscreen' && onBadgeScan) {
+            onBadgeScan(code, intent);
+            return;
+        }
+        performMaterialScan(code);
+    }
+
+    function submitVerify(event) {
+        event.preventDefault();
+        if (!pendingVerify || scanBusy) return;
+        const transfer = pendingVerify.transfer;
+        const qtyValue = Number(verifyQty);
+        const issuedValue = Number(transfer.quantity);
+        if (qtyValue < issuedValue && !verifyReason.trim()) {
+            setBanner({ tone: 'danger', title: '请填写差异原因', detail: '实收数量小于仓发数量时必须说明差异原因。' });
+            return;
+        }
+        performMaterialScan(transfer.lot_number, {
+            mode: 'verify',
+            transfer_id: transfer.transfer_id,
+            quantity: verifyQty,
+            ...(qtyValue < issuedValue ? { discrepancy_reason: verifyReason.trim() } : {}),
+        });
+    }
+
+    function clearVoucherFilter() {
+        setLockedVoucher(null);
+        loadQueue(null);
+        scanInput.current?.focus({ preventScroll: true });
+    }
+
+    function selectVoucherFilter(voucher) {
+        if (lockedVoucher?.id === voucher.id) {
+            clearVoucherFilter();
+            return;
+        }
+        setLockedVoucher({ id: voucher.id, voucher_no: voucher.voucher_no, order_no: voucher.order_no });
+        setBanner({
+            tone: 'info',
+            title: `已筛选发料单 ${voucher.voucher_no}（工单 ${voucher.order_no}）`,
+            detail: '请逐批扫描实物批次条码完成签收。',
+        });
+        scanInput.current?.focus({ preventScroll: true });
+    }
+
+    const vouchers = queueData?.vouchers ?? [];
+    const visibleVouchers = lockedVoucher ? vouchers.filter((row) => row.id === lockedVoucher.id) : vouchers;
+    const visibleItems = visibleVouchers.flatMap((voucher) => voucher.items ?? []);
+    const recentSigned = queueData?.recent_signed ?? [];
+    const verifyShortage = pendingVerify && verifyQty !== '' && Number(verifyQty) < Number(pendingVerify.transfer.quantity);
+
+    if (!authorized) {
+        return <div className="st-stack" data-testid="material-sign-auth-gate">
+            <InlineAlert tone="info" title={`当前工位操作员 ${worker?.name ?? ''} 保持在岗`}>
+                不会顶掉当前装配员和工时。请产线物料签收专员或班组长刷本人有效工牌临时开启签收台。
+            </InlineAlert>
+            {authError && <InlineAlert tone="danger" title="工牌核验未通过">{authError}</InlineAlert>}
+            <form className="mes-form" onSubmit={authorizeWithBadge}>
+                <Input
+                    ref={badgeInput}
+                    label="扫描物料签收员工牌"
+                    scanner
+                    type="password"
+                    autoComplete="off"
+                    maxLength={128}
+                    required
+                    disabled={authBusy}
+                    value={badgeCode}
+                    onChange={(event) => setBadgeCode(event.target.value)}
+                />
+                <div className="mes-button-row">
+                    <Button type="submit" disabled={authBusy || !badgeCode.trim()}>
+                        <KeyRound size={17} />{authBusy ? '正在核验…' : '核验工牌并进入签收'}
+                    </Button>
+                    {onClose && <Button variant="secondary" onClick={onClose}>取消</Button>}
+                </div>
+            </form>
+        </div>;
+    }
+
+    return <div className={`st-sign-desk st-sign-desk--${variant}`}>
+        <section className="st-scan" aria-label="物料签收扫码区">
+            <div className="st-scan-label">
+                <span className="st-scanner-icon"><PackageCheck size={26} /></span>
+                <div>
+                    <label htmlFor={`st-sign-scan-${variant}`}>
+                        {intent === 'enter' ? '扫描接班员工牌'
+                            : intent === 'leave' ? '扫描当前员工牌离岗'
+                                : '扫描物料批次条码或发料单号（ISS-…）'}
+                    </label>
+                    <button type="button" className="st-beacon" data-ready={scannerReady}
+                        onClick={() => scanInput.current?.focus({ preventScroll: true })}>
+                        <span />{scannerReady ? '签收扫码枪就绪' : '点击恢复扫码'}
+                    </button>
+                </div>
+            </div>
+            <form className="st-scan-form" onSubmit={submitScanForm}>
+                <Input
+                    id={`st-sign-scan-${variant}`}
+                    ref={scanInput}
+                    scanner
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    maxLength={UNIT_IDENTIFIER_MAX_LENGTH}
+                    type={masked ? 'password' : 'text'}
+                    placeholder="扫批次条码（一扫即签）或 ISS-发料单号"
+                    readOnly={busy}
+                    onFocus={() => setScannerReady(true)}
+                    onBlur={() => setScannerReady(false)}
+                />
+                {variant === 'fullscreen' && intent !== 'auto' && (
+                    <Button variant="ghost" onClick={onResetIntent}>取消</Button>
+                )}
+                <Button type="submit" disabled={busy}>{scanBusy ? '处理中…' : '确认'}</Button>
+            </form>
+        </section>
+
+        <div className="st-sign-toolbar">
+            <div className="mes-button-row" role="group" aria-label="签收模式切换">
+                <Button
+                    variant={mode === 'quick' ? 'primary' : 'secondary'}
+                    aria-pressed={mode === 'quick'}
+                    onClick={() => { setMode('quick'); setPendingVerify(null); }}
+                >
+                    <CheckCircle2 size={17} />极速快签（一扫即签）
+                </Button>
+                <Button
+                    variant={mode === 'verify' ? 'primary' : 'secondary'}
+                    aria-pressed={mode === 'verify'}
+                    onClick={() => setMode('verify')}
+                >
+                    <SlidersHorizontal size={17} />实收有差异 / 核量签收
+                </Button>
+            </div>
+            <div className="mes-button-row">
+                <Badge tone="teal">签收人 · {signerName}</Badge>
+                {delegation && delegationSeconds != null && (
+                    <Badge tone={delegationSeconds < 60 ? 'warning' : 'info'}>临时授权剩余 {countdownText(delegationSeconds)}</Badge>
+                )}
+                <Button variant="secondary" disabled={loadingQueue} onClick={() => loadQueue()}>刷新队列</Button>
+                {variant === 'modal' && onClose && (
+                    <Button variant="primary" onClick={onClose}>完成并退出签收</Button>
+                )}
+            </div>
+        </div>
+
+        {mode === 'verify' && (
+            <InlineAlert tone="warning" title="当前处于「核量签收」模式">
+                扫描物料批次后将停下来弹出实收数量框，可修改实收数量并填写差异原因。
+            </InlineAlert>
+        )}
+
+        {lockedVoucher && (
+            <div className="st-sign-filter" role="status">
+                <span>
+                    已锁定发料单 <strong className="mes-numeric">{lockedVoucher.voucher_no}</strong>
+                    {lockedVoucher.order_no ? `（工单 ${lockedVoucher.order_no}）` : ''}
+                    · 请逐批扫描实物批次条码签收
+                </span>
+                <Button variant="ghost" onClick={clearVoucherFilter}><FilterX size={16} />清除筛选</Button>
+            </div>
+        )}
+
+        {retry && onRetryWrite && (
+            <InlineAlert tone="warning" title="操作结果待确认" actions={<div className="mes-button-row">
+                <Button disabled={busy} onClick={onRetryWrite}>重试原请求</Button>
+                <Button variant="secondary" disabled={busy} onClick={onDismissRetry}>放弃重试并刷新</Button>
+            </div>}>重试会沿用原操作编号。</InlineAlert>
+        )}
+
+        {externalFeedback?.message && !banner && (
+            <div className={`st-sign-banner st-sign-banner--${externalFeedback.status === 'success' ? 'ok' : 'danger'}`} role="status">
+                <strong>{externalFeedback.message}</strong>
+            </div>
+        )}
+
+        {banner && (
+            <div className={`st-sign-banner st-sign-banner--${banner.tone}`} role={banner.tone === 'danger' ? 'alert' : 'status'}>
+                <div className="st-sign-banner__title">{banner.title}</div>
+                {banner.detail && <div className="st-sign-banner__detail">{banner.detail}</div>}
+            </div>
+        )}
+
+        {pendingChoice && (
+            <Card className="st-sign-panel" title="多笔待签发料消歧">
+                <div className="st-stack">
+                    <p>{pendingChoice.candidates.length} 笔待签发料记录匹配同一批次，请选择本次签收的工单与发料单：</p>
+                    <div className="st-stack">
+                        {pendingChoice.candidates.map((candidate) => (
+                            <Button
+                                key={candidate.transfer_id}
+                                variant="secondary"
+                                disabled={scanBusy}
+                                onClick={() => performMaterialScan(candidate.lot_number, { transfer_id: candidate.transfer_id })}
+                            >
+                                <span className="mes-numeric">
+                                    工单 {candidate.order_no} · 发料单 {candidate.voucher_no} · 仓发 {formatQty(candidate.quantity)} {candidate.uom}
+                                    {candidate.issued_by_name ? ` · 发料人 ${candidate.issued_by_name}` : ''}
+                                </span>
+                            </Button>
+                        ))}
+                    </div>
+                    <div>
+                        <Button variant="ghost" onClick={() => { setPendingChoice(null); scanInput.current?.focus({ preventScroll: true }); }}>取消</Button>
+                    </div>
+                </div>
+            </Card>
+        )}
+
+        {pendingVerify && (
+            <Card className="st-sign-panel" title="核量与差异签收确认">
+                <form className="mes-form" onSubmit={submitVerify}>
+                    <div className="mes-button-row">
+                        <strong>{pendingVerify.transfer.material_code} {pendingVerify.transfer.material_name}</strong>
+                        <Badge>{pendingVerify.transfer.material_revision ?? '无版本'}</Badge>
+                        <Badge tone="teal">批次 {pendingVerify.transfer.lot_number}</Badge>
+                    </div>
+                    <p className="mes-numeric">
+                        发料单 {pendingVerify.transfer.voucher_no} · 工单 {pendingVerify.transfer.order_no} · 仓库实发 {formatQty(pendingVerify.transfer.quantity)} {pendingVerify.transfer.uom}
+                    </p>
+                    <Input
+                        label="实点签收数量"
+                        type="number"
+                        required
+                        autoFocus
+                        min="0"
+                        max={pendingVerify.transfer.quantity}
+                        step=".001"
+                        value={verifyQty}
+                        onChange={(event) => setVerifyQty(event.target.value)}
+                    />
+                    {verifyShortage && (
+                        <>
+                            <InlineAlert tone="warning" title="实收短缺差异">
+                                <span className="mes-numeric">
+                                    仓发 {formatQty(pendingVerify.transfer.quantity)} / 实收 {formatQty(verifyQty)} / 差异 {formatQty(Number(pendingVerify.transfer.quantity) - Number(verifyQty))} {pendingVerify.transfer.uom}
+                                </span>
+                            </InlineAlert>
+                            <Input
+                                label="差异原因"
+                                required
+                                maxLength={1500}
+                                value={verifyReason}
+                                onChange={(event) => setVerifyReason(event.target.value)}
+                            />
+                        </>
+                    )}
+                    <div className="mes-button-row">
+                        <Button type="submit" disabled={scanBusy}>{scanBusy ? '正在提交…' : '确认核量签收'}</Button>
+                        <Button variant="ghost" onClick={() => { setPendingVerify(null); scanInput.current?.focus({ preventScroll: true }); }}>取消</Button>
+                    </div>
+                </form>
+            </Card>
+        )}
+
+        <div className="st-sign-grid">
+            <Card title={`待签发料单 (${vouchers.length})`}>
+                <div className="st-stack">
+                    {lockedVoucher && (
+                        <Button variant="ghost" onClick={clearVoucherFilter}>查看全部待签发料单</Button>
+                    )}
+                    {vouchers.map((voucher) => (
+                        <Button
+                            key={voucher.id}
+                            variant={lockedVoucher?.id === voucher.id ? 'primary' : 'secondary'}
+                            onClick={() => selectVoucherFilter(voucher)}
+                        >
+                            <div className="st-sign-voucher-btn">
+                                <strong className="mes-numeric">{voucher.voucher_no}</strong>
+                                <span>工单 {voucher.order_no} · 待签 {voucher.pending_count} 笔</span>
+                                {voucher.priority === 'urgent' && <Badge tone="danger">紧急</Badge>}
+                            </div>
+                        </Button>
+                    ))}
+                    {loadingQueue && !queueData && <p role="status">正在读取待签发料队列…</p>}
+                    {!loadingQueue && !vouchers.length && <p className="mes-muted">本产线当前没有待签收发料单。</p>}
+                </div>
+            </Card>
+
+            <Card title={`待签批次明细 (${visibleItems.length})`}>
+                {visibleItems.length > 0 ? <ul className="st-materials">
+                    {visibleItems.map((item) => (
+                        <li key={item.transfer_id}>
+                            <div>
+                                <strong>{item.material_code} {item.material_name}</strong>
+                                <small className="mes-numeric">
+                                    版本 {item.material_revision ?? '无版本'} · 工序 {item.step_no ?? '—'} · 批次 {item.lot_number}
+                                </small>
+                                <small className="mes-numeric">
+                                    发料单 {item.voucher_no} · 工单 {item.order_no} · 仓发 {formatQty(item.quantity)} {item.uom}
+                                    {item.issued_by_name ? ` · 发料人 ${item.issued_by_name}` : ''}
+                                </small>
+                                {!item.can_sign && (
+                                    <small className="st-sign-blocked">
+                                        <ShieldAlert size={14} /> {item.blocked_reason}
+                                    </small>
+                                )}
+                            </div>
+                            <div className="mes-button-row">
+                                <Badge tone={item.can_sign ? 'teal' : 'danger'}>
+                                    {item.can_sign ? `${formatQty(item.quantity)} ${item.uom}` : '不可签'}
+                                </Badge>
+                                {item.can_sign && (
+                                    <Button
+                                        variant="secondary"
+                                        disabled={scanBusy}
+                                        onClick={() => {
+                                            setPendingChoice(null);
+                                            setPendingVerify({ code: item.lot_number, transfer: item });
+                                            setVerifyQty(String(item.quantity));
+                                            setVerifyReason('');
+                                        }}
+                                    >
+                                        核量
+                                    </Button>
+                                )}
+                            </div>
+                        </li>
+                    ))}
+                </ul> : <div className="st-empty">
+                    <ScanBarcode size={34} />
+                    <h2>{lockedVoucher ? '该发料单暂无待签批次' : '暂无待签物料'}</h2>
+                    <p>{lockedVoucher ? '该单发料可能已全部签完，或请先清除发料单筛选。' : '仓库扫码发料后，本产线待签批次会实时显示在这里。'}</p>
+                </div>}
+            </Card>
+        </div>
+
+        {recentSigned.length > 0 && (
+            <Card title={`今日已签记录 (${recentSigned.length})`}>
+                <ul className="st-materials">
+                    {recentSigned.map((row) => (
+                        <li key={row.transfer_id}>
+                            <div>
+                                <strong>{row.material_code} · 批次 {row.lot_number}</strong>
+                                <small className="mes-numeric">
+                                    发料单 {row.voucher_no} · 工单 {row.order_no} · 实收 {formatQty(row.received_qty)} / 仓发 {formatQty(row.issued_qty)} {row.uom}
+                                </small>
+                            </div>
+                            <Badge tone={row.received_qty < row.issued_qty ? 'warning' : 'ok'}>
+                                {row.received_qty < row.issued_qty ? '差异已签' : '已签收'}
+                            </Badge>
+                        </li>
+                    ))}
+                </ul>
+            </Card>
+        )}
+    </div>;
+}

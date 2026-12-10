@@ -46,6 +46,20 @@ export function stationWrite(session, path, body, method = 'POST') {
     return () => api(stationRoot + path, { method, stationSession: session, headers, body: requestBody });
 }
 
+export async function materialSignRead(session, path, signToken, signal) {
+    const headers = { ...stationHeaders(session) };
+    if (signToken) headers['X-Material-Sign-Token'] = signToken;
+    return api(stationRoot + '/material-sign' + path, { headers, cache: 'no-store', signal });
+}
+
+export function materialSignWrite(session, path, body, signToken, { includeOperation = true } = {}) {
+    const operation = newOperationId();
+    const headers = { ...stationHeaders(session) };
+    if (signToken) headers['X-Material-Sign-Token'] = signToken;
+    const requestBody = includeOperation ? { ...body, operation } : body;
+    return () => api(stationRoot + '/material-sign' + path, { method: 'POST', stationSession: session, headers, body: requestBody });
+}
+
 export function isUncertain(error) {
     return error.code === 'network_error' || error.code === 'invalid_json' || error.status >= 500
         || (error.code === 'unexpected_response' && error.status >= 200 && error.status < 300);

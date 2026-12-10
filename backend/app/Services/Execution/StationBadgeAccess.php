@@ -41,6 +41,21 @@ class StationBadgeAccess
         return $this->operatorAccount($user) && $this->hasActiveWorker($user);
     }
 
+    public function canMaterialSign(User $user): bool
+    {
+        return $this->materialSignerAccount($user) && $this->hasActiveWorker($user);
+    }
+
+    public function canEnterTerminal(User $user): bool
+    {
+        return $this->eligible($user) || $this->canMaterialSign($user);
+    }
+
+    public function hasLineAccess(User $actor, StationTerminal $terminal): bool
+    {
+        return $this->lineAccessEnd($actor, $terminal) > now()->timestamp;
+    }
+
     public function canCountersign(User $user): bool
     {
         return $this->badgeAccount($user) && $this->hasActiveWorker($user);
@@ -48,12 +63,15 @@ class StationBadgeAccess
 
     public function canIssue(User $user): bool
     {
-        return $this->badgeAccount($user) && ($user->worker_id === null || $this->hasActiveWorker($user));
+        return ($this->badgeAccount($user) || $this->materialSignerAccount($user))
+            && ($user->worker_id === null || $this->hasActiveWorker($user));
     }
 
     public function rosterCandidates(Builder $users): Builder
     {
-        $grants = fn (Builder $permissions) => $permissions->whereIn('name', [Execution::OPERATE, ...self::CHECKER_GRANTS]);
+        $grants = fn (Builder $permissions) => $permissions->whereIn('name', [
+            Execution::OPERATE, Execution::MATERIAL_SIGN, ...self::CHECKER_GRANTS,
+        ]);
 
         return $users->where('account_type', 'user')
             ->whereDoesntHave('roles', fn (Builder $roles) => $roles->whereIn('name', ['Admin', 'Supervisor']))
@@ -65,6 +83,13 @@ class StationBadgeAccess
         return $this->operatorAccount($user) || ($user->isUserAccount()
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL)));
+    }
+
+    private function materialSignerAccount(User $user): bool
+    {
+        return $user->isUserAccount()
+            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
+            && Execution::can($user, Execution::MATERIAL_SIGN);
     }
 
     private function operatorAccount(User $user): bool
@@ -150,7 +175,7 @@ class StationBadgeAccess
         try {
             DB::transaction(function () use ($admin, $userId, $code) {
                 $user = User::where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($userId);
-                Execution::require($this->canIssue($user), '此人员没有可用于工位作业或互检签核的账号。');
+                Execution::require($this->canIssue($user), '此人员没有可用于工位作业、产线物料签收或互检签核的账号。');
                 if ($user->worker_id === null) {
                     $worker = new Worker([
                         'code' => 'MES-U'.$user->id.'-'.Str::ulid(),
@@ -243,6 +268,14 @@ class StationBadgeAccess
                 }
                 if ($terminal->revision !== $revision) {
                     return [409, ['message' => '工位人员已变化，请重新刷卡。', ...$this->state($terminal, $current)]];
+                }
+                if ($intent !== 'leave' && ! $workScan && $current && $actor && $actor->id !== $current->id
+                    && $this->eligible($current) && ! $this->eligible($actor) && $this->canMaterialSign($actor)) {
+                    return [409, [
+                        'code' => 'STATION_OCCUPIED_USE_MATERIAL_SIGN',
+                        'message' => '当前工位有装配员在岗，请点击顶部「物料签收」刷卡临时签收，以免顶掉在岗人员。',
+                        ...$this->state($terminal, $current),
+                    ]];
                 }
                 if ($intent === 'auto') {
                     if ($workScan || ! $actor) {
@@ -352,6 +385,29 @@ class StationBadgeAccess
         $terminal->update(['expires_at' => $this->deadline($actor, $terminal, $accessEnd)]);
     }
 
+    public function verifyMaterialSignerBadge(StationTerminal $terminal, string $code, ?string $clientIp = null): ?array
+    {
+        $rateKey = $clientIp === null ? null : 'station-badge:'.($terminal->token_hash ?? $clientIp);
+        if ($rateKey !== null && RateLimiter::tooManyAttempts($rateKey, self::BADGE_ATTEMPTS_PER_MINUTE)) {
+            $this->rejectScanLimit($rateKey);
+        }
+
+        $badge = StationBadge::where('fingerprint', $this->fingerprint($terminal->tenant_id, $code))
+            ->where('tenant_id', $terminal->tenant_id)->first();
+        $actor = $badge
+            ? User::where('tenant_id', $terminal->tenant_id)->where('worker_id', $badge->worker_id)->find($badge->user_id)
+            : null;
+        if (! $actor || ! $this->canMaterialSign($actor) || ! $this->hasLineAccess($actor, $terminal)) {
+            if ($rateKey !== null) {
+                RateLimiter::hit($rateKey);
+            }
+
+            return null;
+        }
+
+        return ['user' => $actor, 'badge' => $badge];
+    }
+
     public function state(?StationTerminal $terminal, ?User $worker): array
     {
         $station = $terminal?->workstation;
@@ -364,7 +420,12 @@ class StationBadgeAccess
             'worker' => $worker ? [
                 'id' => $worker->worker_id, 'user_id' => $worker->id, 'name' => $worker->name,
                 'session_id' => $terminal->session_id, 'expires_at' => now()->setTimestamp($terminal->expires_at)->toIso8601String(),
+                'can_operate' => $this->eligible($worker),
+                'can_material_sign' => $this->canMaterialSign($worker),
             ] : null,
+            'pending_material_sign_count' => $station && $worker
+                ? app(TerminalMaterialSignService::class)->pendingCount($station, $worker)
+                : null,
             'revision' => $station ? $terminal->revision : null,
         ];
     }
@@ -395,7 +456,7 @@ class StationBadgeAccess
     {
         $actor = User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id);
 
-        return $actor && ($forSigning ? $this->canCountersign($actor) : $this->eligible($actor)) ? $actor : null;
+        return $actor && ($forSigning ? $this->canCountersign($actor) : $this->canEnterTerminal($actor)) ? $actor : null;
     }
 
     private function deadline(User $actor, StationTerminal $terminal, int $accessEnd): int

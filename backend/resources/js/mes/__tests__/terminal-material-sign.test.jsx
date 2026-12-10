@@ -1,0 +1,296 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import { TerminalPage } from '../pages/terminal/TerminalPage.jsx';
+
+let root;
+let container;
+let fetcher;
+
+const dialog = HTMLDialogElement.prototype;
+const nativeShow = Object.getOwnPropertyDescriptor(dialog, 'showModal');
+const nativeClose = Object.getOwnPropertyDescriptor(dialog, 'close');
+
+beforeAll(() => {
+    Object.defineProperty(dialog, 'showModal', { configurable: true, value() { this.setAttribute('open', ''); } });
+    Object.defineProperty(dialog, 'close', { configurable: true, value() { this.removeAttribute('open'); } });
+});
+
+afterAll(() => {
+    if (nativeShow) Object.defineProperty(dialog, 'showModal', nativeShow);
+    else delete dialog.showModal;
+    if (nativeClose) Object.defineProperty(dialog, 'close', nativeClose);
+    else delete dialog.close;
+});
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    localStorage.clear();
+    sessionStorage.clear();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+function stub(handler) {
+    fetcher = vi.fn(async (url, options) => {
+        const path = new URL(url, location.origin).pathname;
+        const response = handler(path, options, new URL(url, location.origin).search);
+        if (!response) throw Error('Unexpected request ' + path);
+        return response;
+    });
+    vi.stubGlobal('fetch', fetcher);
+}
+
+async function until(read) {
+    for (let i = 0; i < 45; i++) {
+        const result = read();
+        if (result) return result;
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    throw Error('Timed out waiting for element.');
+}
+
+async function button(label) {
+    return until(() => [...container.querySelectorAll('button')].find((el) => el.textContent.trim().includes(label)));
+}
+
+async function click(label) {
+    const el = await button(label);
+    expect(el.disabled).toBe(false);
+    await act(async () => el.click());
+}
+
+async function write(selector, value) {
+    const el = await until(() => (typeof selector === 'string' ? container.querySelector(selector) : selector));
+    await act(async () => {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return el;
+}
+
+function inputByLabel(label, scope = container) {
+    const lbl = [...scope.querySelectorAll('label')].find((el) => el.textContent.includes(label));
+    if (!lbl) return null;
+    const forId = lbl.getAttribute('for');
+    return lbl.querySelector('input') ?? lbl.control ?? (forId ? document.getElementById(forId) : null);
+}
+
+function calls(path) {
+    return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
+}
+
+describe('fixed terminal material sign-off', () => {
+    const station = { id: 3, code: 'S03', name: '线边签收台', line_id: 9, line_name: '组装一线' };
+    const transferA = {
+        transfer_id: 101, voucher_id: 11, voucher_no: 'ISS-202612-AAA', voucher_line_id: 21, line_no: 1,
+        work_order_id: 31, order_no: 'WO-1001', material_id: 5, material_code: 'SIM125-M02', material_name: '关键阀体',
+        material_revision: 'SIM-A', step_no: 1, uom: '件', lot_number: 'RCV-LOT-1', quantity: 5,
+        issued_by_name: '仓管甲', can_sign: true, blocked_reason: null,
+    };
+    const transferB = {
+        ...transferA, transfer_id: 102, voucher_id: 12, voucher_no: 'ISS-202612-BBB', work_order_id: 32, order_no: 'WO-1002',
+        lot_number: 'RCV-LOT-2', quantity: 4,
+    };
+
+    it('纯签收专员刷卡直入全屏签收台：不请求 work，支持扫发料单定位、一扫即签、核量短签及刷卡离岗', async () => {
+        let queuePayload = {
+            signer: { user_id: 8, name: '李物料' },
+            pending_count: 2,
+            vouchers: [
+                { id: 11, voucher_no: 'ISS-202612-AAA', voucher_type: 'auto_on_release', status: 'issued', priority: 'urgent', work_order_id: 31, order_no: 'WO-1001', pending_count: 1, signable_count: 1, items: [transferA] },
+                { id: 12, voucher_no: 'ISS-202612-BBB', voucher_type: 'auto_on_release', status: 'issued', priority: 'normal', work_order_id: 32, order_no: 'WO-1002', pending_count: 1, signable_count: 1, items: [transferB] },
+            ],
+            recent_signed: [],
+        };
+        let sessionState = {
+            station,
+            worker: { id: 88, user_id: 8, name: '李物料', session_id: 'sign-sess', expires_at: '2099-01-01T00:00:00Z', can_operate: false, can_material_sign: true },
+            pending_material_sign_count: 2,
+            revision: 5,
+            personal_login: false,
+        };
+
+        stub((path, options) => {
+            if (path === '/station-terminal/session') return Response.json(sessionState);
+            if (path === '/station-terminal/material-sign/queue') return Response.json(queuePayload);
+            if (path === '/station-terminal/badge') {
+                const body = JSON.parse(options.body);
+                if (body.code === 'CLERK-BADGE') {
+                    sessionState = { ...sessionState, worker: null, pending_material_sign_count: null, revision: 6 };
+                    return Response.json({ status: 'left', ...sessionState });
+                }
+                return Response.json({ status: 'not_badge', ...sessionState });
+            }
+            if (path === '/station-terminal/material-sign/scan') {
+                const body = JSON.parse(options.body);
+                if (body.code === 'ISS-202612-AAA') {
+                    return Response.json({
+                        status: 'voucher_selected', voucher_id: 11, voucher_no: 'ISS-202612-AAA', order_no: 'WO-1001',
+                        message: '已锁定发料单 ISS-202612-AAA（工单 WO-1001），请逐批扫描物料条码签收。',
+                        queue: queuePayload,
+                    });
+                }
+                if (body.code === 'RCV-LOT-1' && body.mode === 'quick') {
+                    expect(body.voucher_id).toBe(11);
+                    queuePayload = {
+                        ...queuePayload,
+                        pending_count: 1,
+                        vouchers: [queuePayload.vouchers[1]],
+                        recent_signed: [{ transfer_id: 101, voucher_no: 'ISS-202612-AAA', order_no: 'WO-1001', material_code: 'SIM125-M02', material_revision: 'SIM-A', lot_number: 'RCV-LOT-1', issued_qty: 5, received_qty: 5, uom: '件' }],
+                    };
+                    return Response.json({
+                        status: 'signed', discrepancy: false, message: '已签收 SIM125-M02（SIM-A）× 5 件',
+                        signed: { ...transferA, received_qty: 5, signer_name: '李物料' },
+                        queue: queuePayload,
+                    });
+                }
+                if (body.code === 'RCV-LOT-2' && body.mode === 'verify' && !body.transfer_id) {
+                    return Response.json({ status: 'verify_required', message: '请核对实收数量并确认签收。', transfer: transferB, queue: queuePayload });
+                }
+                if (body.code === 'RCV-LOT-2' && body.mode === 'verify' && body.transfer_id === 102) {
+                    expect(body.quantity).toBe('3');
+                    expect(body.discrepancy_reason).toBe('少 1 件');
+                    queuePayload = { ...queuePayload, pending_count: 0, vouchers: [] };
+                    return Response.json({
+                        status: 'signed', discrepancy: true, message: '已差异签收 SIM125-M02（SIM-A）实收 3 / 仓发 4 件',
+                        signed: { ...transferB, received_qty: 3, signer_name: '李物料' },
+                        queue: queuePayload,
+                    });
+                }
+            }
+        });
+
+        await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        await until(() => container.textContent.includes('ISS-202612-AAA'));
+        expect(calls('/station-terminal/work')).toHaveLength(0);
+        expect(container.textContent).toContain('线边物料签收专台');
+
+        const scanInput = await until(() => container.querySelector('#st-sign-scan-fullscreen'));
+        await write(scanInput, 'ISS-202612-AAA');
+        await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await until(() => container.textContent.includes('已锁定发料单'));
+
+        await write(scanInput, 'RCV-LOT-1');
+        await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await until(() => container.textContent.includes('已签收 SIM125-M02（SIM-A）× 5 件'));
+
+        await click('清除筛选');
+        await click('实收有差异 / 核量签收');
+        await write(scanInput, 'RCV-LOT-2');
+        await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await until(() => container.textContent.includes('核量与差异签收确认'));
+
+        await write(inputByLabel('实点签收数量'), '3');
+        await write(inputByLabel('差异原因'), '少 1 件');
+        await click('确认核量签收');
+        await until(() => container.textContent.includes('已差异签收 SIM125-M02（SIM-A）实收 3 / 仓发 4 件'));
+
+        await write(scanInput, 'CLERK-BADGE');
+        await act(async () => scanInput.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await until(() => container.textContent.includes('刷卡上岗'));
+    });
+
+    it('装配工在岗终端点击「物料签收」临时刷卡签收，不顶掉在岗人员且关闭后清理令牌', async () => {
+        let queuePayload = {
+            signer: { user_id: 8, name: '李物料' },
+            pending_count: 1,
+            vouchers: [{ id: 11, voucher_no: 'ISS-202612-AAA', voucher_type: 'auto_on_release', status: 'issued', priority: 'normal', work_order_id: 31, order_no: 'WO-1001', pending_count: 1, signable_count: 1, items: [transferA] }],
+            recent_signed: [],
+        };
+        const opSession = {
+            station,
+            worker: { id: 12, user_id: 4, name: '王师傅', session_id: 'op-sess', expires_at: '2099-01-01T00:00:00Z', can_operate: true, can_material_sign: false },
+            pending_material_sign_count: 1,
+            revision: 19,
+            personal_login: false,
+        };
+
+        stub((path, options) => {
+            if (path === '/station-terminal/session') return Response.json(opSession);
+            if (path === '/station-terminal/work') return Response.json({ job: null, waiting: '等待扫码作业' });
+            if (path === '/station-terminal/material-sign/authorize') {
+                expect(JSON.parse(options.body)).toEqual({ badge_code: 'CLERK-001' });
+                return Response.json({
+                    token: 'MEM-SIGN-TOKEN',
+                    signer: { user_id: 8, name: '李物料' },
+                    expires_at: '2099-01-01T00:05:00Z',
+                    ...queuePayload,
+                });
+            }
+            if (path === '/station-terminal/material-sign/scan') {
+                const headers = new Headers(options.headers);
+                expect(headers.get('X-Material-Sign-Token')).toBe('MEM-SIGN-TOKEN');
+                expect(headers.get('X-Station-Session')).toBe('op-sess');
+                queuePayload = { ...queuePayload, pending_count: 0, vouchers: [] };
+                return Response.json({
+                    status: 'signed', discrepancy: false, message: '已签收 SIM125-M02（SIM-A）× 5 件',
+                    signed: { ...transferA, received_qty: 5, signer_name: '李物料' },
+                    queue: queuePayload,
+                });
+            }
+        });
+
+        await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        await click('物料签收 (1)');
+        const modal = await until(() => container.querySelector('dialog[open]'));
+        expect(modal.textContent).toContain('不会顶掉当前装配员和工时');
+
+        await write(inputByLabel('扫描物料签收员工牌', modal), 'CLERK-001');
+        await click('核验工牌并进入签收');
+        await until(() => modal.textContent.includes('ISS-202612-AAA'));
+        expect(JSON.stringify(Object.entries(localStorage))).not.toContain('MEM-SIGN-TOKEN');
+        expect(sessionStorage.length).toBe(0);
+
+        const modalScan = await until(() => modal.querySelector('#st-sign-scan-modal'));
+        await write(modalScan, 'RCV-LOT-1');
+        await act(async () => modalScan.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        await until(() => modal.textContent.includes('已签收 SIM125-M02（SIM-A）× 5 件'));
+        expect(calls('/station-terminal/badge')).toHaveLength(0);
+
+        await click('完成并退出签收');
+        await until(() => container.querySelector('dialog[open]') === null);
+        expect(container.textContent).toContain('王师傅');
+    });
+
+    it('兼岗班组长在岗时免二次刷卡直入签收台', async () => {
+        const leadSession = {
+            station,
+            worker: { id: 15, user_id: 9, name: '张班长', session_id: 'lead-sess', expires_at: '2099-01-01T00:00:00Z', can_operate: true, can_material_sign: true },
+            pending_material_sign_count: 1,
+            revision: 22,
+            personal_login: false,
+        };
+        stub((path) => {
+            if (path === '/station-terminal/session') return Response.json(leadSession);
+            if (path === '/station-terminal/work') return Response.json({ job: null, waiting: '等待扫码作业' });
+            if (path === '/station-terminal/material-sign/queue') {
+                return Response.json({
+                    signer: { user_id: 9, name: '张班长' },
+                    pending_count: 1,
+                    vouchers: [{ id: 11, voucher_no: 'ISS-202612-AAA', voucher_type: 'auto_on_release', status: 'issued', priority: 'normal', work_order_id: 31, order_no: 'WO-1001', pending_count: 1, signable_count: 1, items: [transferA] }],
+                    recent_signed: [],
+                });
+            }
+        });
+
+        await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        await click('物料签收 (1)');
+        const modal = await until(() => container.querySelector('dialog[open]'));
+        await until(() => modal.textContent.includes('ISS-202612-AAA'));
+        expect(calls('/station-terminal/material-sign/authorize')).toHaveLength(0);
+    });
+});
