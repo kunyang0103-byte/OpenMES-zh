@@ -83,7 +83,7 @@ function Sop({ job, sessionId }) {
             <strong className="text-sm">工装设备 / 量具</strong>
             <ul className="st-materials">{tools.map((tool, idx) => <li key={idx}>
                 <span>{tool.name}</span>
-                <small>{[tool.spec || tool.model, tool.qty ? `×${tool.qty}` : ''].filter(Boolean).join(' · ') || '—'}</small>
+                <small>{[tool.model || tool.spec, (tool.quantity ?? tool.qty) ? `×${tool.quantity ?? tool.qty}` : ''].filter(Boolean).join(' · ') || '—'}</small>
             </li>)}</ul>
         </div>}
         {consumables.length > 0 && <div className="st-subpanel st-stack">

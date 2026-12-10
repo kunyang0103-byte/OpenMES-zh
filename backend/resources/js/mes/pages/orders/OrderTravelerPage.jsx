@@ -585,7 +585,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                     {data.reference_url && <a className="text-teal-800 underline" href={data.reference_url} target="_blank" rel="noreferrer">查看工序参考图</a>}
                     {tools.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
                         <span className="font-semibold">工装：</span>
-                        {tools.map((tool, idx) => <Badge key={idx}>{tool.name}{tool.spec || tool.model ? ` (${tool.spec || tool.model})` : ''}</Badge>)}
+                        {tools.map((tool, idx) => <Badge key={idx}>{tool.name}{tool.model || tool.spec ? ` (${tool.model || tool.spec})` : ''}{(tool.quantity ?? tool.qty) > 1 ? ` ×${tool.quantity ?? tool.qty}` : ''}</Badge>)}
                     </div>}
                     {consumables.length > 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
                         <span className="font-semibold">辅料：</span>
