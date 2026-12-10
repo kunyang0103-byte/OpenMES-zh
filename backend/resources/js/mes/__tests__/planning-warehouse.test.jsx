@@ -278,6 +278,7 @@ describe('生产计划与仓库', () => {
         expect(button('紧急补发 2')).toBeTruthy();
         expect(button('待备料 3')).toBeTruthy();
         expect(button('取消').disabled).toBe(false);
+        expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('工序 2');
         await click('仓库扫码发料');
         const issue = container.querySelector('dialog[open]');
         await click('LOT-9 · 12.000', issue);
@@ -297,6 +298,48 @@ describe('生产计划与仓库', () => {
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('少一件');
         expect(button('差异待核 1')).toBeTruthy();
         expect(button('取消').disabled).toBe(true);
+    });
+
+    it('在发料明细、扫码和审批表单显示锁版工序与工位', async () => {
+        const line = { id: 4, name: 'CDU 装配线' };
+        const voucher = {
+            id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', status: 'requested', work_order_id: 22,
+            line, lines: [{ id: 51, line_no: 1, material_code: 'PUMP', material_revision: 'A', step_no: 30,
+                step_name: '换热补水预装', step_stage: 'offline', qty_requested: 2, qty_issued: 0,
+                workstations: [{ id: 6, name: '换热补水预装工位', line }, { id: 7, name: '备用预装工位', line }] }],
+        };
+        await mount(MaterialVouchersPage, ['receiving.receive', 'execution.operate', 'execution.engineer'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/extra-requests') || url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
+        }, { path: '/warehouse/issues?voucher=31' });
+
+        const document = container.querySelector('.mes-print-voucher');
+        const table = document.querySelector('table[aria-label="发料单明细"]');
+        expect(document.textContent).toContain('产线 CDU 装配线');
+        expect([...table.querySelectorAll('th')].map((heading) => heading.textContent.trim()).slice(1, 3))
+            .toEqual(['物料 / 版本', '发料工序 / 工位']);
+        expect(table.querySelector('th:last-child').textContent).toBe('扫码');
+        const destination = table.querySelector('[title="工序编号 30"]');
+        expect(destination.querySelector('strong').textContent).toBe('换热补水预装');
+        expect(destination.querySelector('.mes-badge--teal').textContent).toBe('离线预装');
+        expect(destination.textContent).toContain('工位：换热补水预装工位、备用预装工位');
+        expect(table.textContent).not.toContain('工序 30');
+
+        await click('仓库扫码发料');
+        const drawer = container.querySelector('dialog[open]');
+        expect(drawer.textContent).toContain('发料去向：CDU 装配线 · 换热补水预装（离线预装） · 换热补水预装工位、备用预装工位');
+        await act(async () => drawer.querySelector('[aria-label="关闭"]').click());
+
+        for (const [tab, action] of [['超领申请与审批', '申请超领'], ['替代料登记与质量确认', '登记替代料']]) {
+            await click(tab);
+            await click(action);
+            const modal = [...container.querySelectorAll('dialog[open]')].find((dialog) => dialog.querySelector('select'));
+            const select = field('锁定物料行', modal);
+            expect(select.selectedOptions[0].textContent.trim()).toBe('PUMP / A · 换热补水预装（换热补水预装工位、备用预装工位）');
+            expect(select.textContent).not.toContain('工序 30');
+            await act(async () => modal.querySelector('[aria-label="关闭"]').click());
+        }
     });
 
     it.each([
@@ -330,7 +373,13 @@ describe('生产计划与仓库', () => {
         await mount(MaterialVouchersPage, ['execution.operate', 'view work orders'], (url, options) => {
             if (url.pathname.endsWith('/planning/orders')) return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38 }], listMeta(1));
             if (url.pathname.endsWith('/orders/22/traveler')) return json({
-                route: { bom: [{ id: 99, code: 'PREASSEMBLY', step: 1 }], direct_bom: [{ id: 18, code: 'PUMP', revision: 'B', step: 2 }] },
+                order: { line: { id: 4, name: 'CDU 装配线' } },
+                workstations: [{ id: 6, name: '换热补水预装工位', line: { id: 5, name: '预装产线' } }],
+                route: {
+                    bom: [{ id: 99, code: 'PREASSEMBLY', step: 1 }],
+                    steps: [{ number: 30, name: '换热补水预装', stage: 'offline', stations: ['6'] }],
+                    direct_bom: [{ id: 18, code: 'PUMP', revision: 'B', step: 2 }, { id: 19, code: 'TUBE', step: 30 }],
+                },
             });
             if (url.pathname.endsWith('/vouchers') && options.method === 'POST') {
                 expect(JSON.parse(options.body)).toEqual({
@@ -348,6 +397,13 @@ describe('生产计划与仓库', () => {
         await change('领料工单', '22', modal);
         expect(modal.textContent).toContain('PUMP');
         expect(modal.textContent).not.toContain('PREASSEMBLY');
+        const bom = modal.querySelector('table[aria-label="锁定 BOM"]');
+        expect(bom.querySelector('th').textContent).toBe('发料工序 / 工位');
+        expect(bom.querySelector('[title="工序编号 2"]').textContent).toBe('工序 2');
+        const destination = bom.querySelector('[title="工序编号 30"]');
+        expect(destination.textContent).toContain('换热补水预装');
+        expect(destination.textContent).toContain('工位：预装产线 / 换热补水预装工位');
+        expect(field('TUBE 工序 30 请领数量', modal)).toBeTruthy();
         await change('PUMP 工序 2 请领数量', '3.125', modal);
         await change('领料优先级', 'urgent', modal);
         await change('领料备注（选填）', '试产补料', modal);

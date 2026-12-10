@@ -6,14 +6,17 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\VoucherRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
 use App\Models\ExecutionMaterialVoucher as Voucher;
+use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialVoucherService;
+use App\Services\Execution\StationAssignments;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Database\Eloquent\Builder;
@@ -53,7 +56,11 @@ class MaterialVoucherController extends Controller
         $page = $query->when(isset($filters['status']), fn ($q) => $q->where('status', $filters['status']),
             fn ($q) => $q->where('status', '!=', Voucher::CANCELLED))
             ->when($filters['priority'] ?? null, fn ($q, $priority) => $q->where('priority', $priority))
-            ->with('workOrder:id,order_no')->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
+            ->with([
+                'workOrder:id,order_no,line_id',
+                'workOrder.line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
+                'line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
+            ])->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
             ->paginate($request->perPage(), page: $request->pageNumber());
 
         return Json::success(['vouchers' => $page->getCollection()->map($this->header(...)), 'counts' => $counts], meta: [
@@ -350,7 +357,7 @@ class MaterialVoucherController extends Controller
 
     private function header(Voucher $voucher): array
     {
-        $voucher->loadMissing('workOrder:id,order_no');
+        $voucher->loadMissing('workOrder:id,order_no,line_id');
 
         return [
             ...$voucher->only('id', 'voucher_no', 'voucher_type', 'status', 'priority', 'work_order_id', 'line_id',
@@ -358,7 +365,20 @@ class MaterialVoucherController extends Controller
                 'requested_at', 'issued_by', 'issued_at', 'received_by', 'received_at', 'erp_voucher_no', 'erp_sync_status',
                 'erp_synced_at', 'erp_notes', 'cancelled_reason', 'exception_reason', 'created_at', 'updated_at', 'lines_count'),
             'work_order' => $voucher->workOrder?->only('id', 'order_no'), 'release_id' => $voucher->execution_release_id,
+            'line' => $this->voucherLine($voucher)?->only('id', 'code', 'name'),
         ];
+    }
+
+    private function voucherLine(Voucher $voucher): ?Line
+    {
+        $voucher->loadMissing(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')]);
+        if ($voucher->line === null && $voucher->workOrder?->line_id !== null) {
+            $voucher->workOrder->loadMissing(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')]);
+
+            return $voucher->workOrder->line;
+        }
+
+        return $voucher->line;
     }
 
     private function detail(Voucher $voucher, User $actor): array
@@ -373,21 +393,104 @@ class MaterialVoucherController extends Controller
             ->get(['id', 'document_no', 'type', 'status', 'erp_reference', 'erp_synced_at', 'posted_at']);
         $badPart = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $voucher->work_order_id)
             ->first(['id', 'case_no', 'status']);
-        $approvals = $this->approvals->list($voucher->workOrder, $voucher->execution_release_id);
+        $releaseId = $voucher->execution_release_id ?? $voucher->workOrder?->execution_release_id;
+        $approvals = $releaseId === null ? collect() : $this->approvals->list($voucher->workOrder, $releaseId);
+        $header = $this->header($voucher);
+        $locations = $this->stepLocations($voucher, $lines, $actor);
+        $unknownLocation = ['step_name' => null, 'step_stage' => null, 'step_responsible' => null, 'workstations' => [], 'step_location' => null];
         $lots = $this->availableLots($voucher, $lines, $approvals, $actor);
         $byLine = $transfers->groupBy('voucher_line_id');
 
         return [
-            ...$this->header($voucher), 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
+            ...$header, 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
             'lines' => $lines->map(fn ($line) => [
                 ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
                     'supply_mode', 'is_consumable'),
+                ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
                 'available_lots' => $lots->get($line->id, []),
                 'execution_transfers' => $byLine->get($line->id, collect()),
             ]),
             'execution_transfers' => $transfers, 'stock_documents' => $documents,
         ];
+    }
+
+    private function stepLocations(Voucher $voucher, Collection $lines, User $actor): array
+    {
+        $releaseId = $voucher->execution_release_id ?? $voucher->workOrder?->execution_release_id;
+        if ($releaseId === null) {
+            return [];
+        }
+
+        $raw = DB::table('execution_releases')->where('id', $releaseId)->where('work_order_id', $voucher->work_order_id)->value('plan');
+        if (! is_string($raw)) {
+            return [];
+        }
+
+        $plan = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $steps = collect($plan['steps'] ?? [])->keyBy(fn (array $step) => (int) $step['number']);
+        $card = $voucher->serial_unit_id === null ? null : DB::table('execution_cards')
+            ->where('serial_unit_id', $voucher->serial_unit_id)->where('work_order_id', $voucher->work_order_id)->first();
+        $stationIdsByStep = [];
+        foreach ($lines->pluck('step_no')->whereNotNull()->unique() as $stepNo) {
+            $step = $steps->get((int) $stepNo);
+            if ($step === null) {
+                continue;
+            }
+
+            $stationIds = array_values(array_unique(array_filter(
+                array_map('intval', $step['stations'] ?? (isset($step['station']) ? [$step['station']] : [])),
+                fn (int $id) => $id > 0,
+            )));
+            if ($card && count($stationIds) > 1) {
+                $claimed = app(StationAssignments::class)->actual($card, $step);
+                if ($claimed !== null && $claimed > 0) {
+                    $stationIds = [$claimed];
+                }
+            }
+            $stationIdsByStep[(int) $stepNo] = $stationIds;
+        }
+
+        $allStationIds = array_values(array_unique(array_merge(...array_values($stationIdsByStep))));
+        $stations = $allStationIds === [] ? collect() : Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $allStationIds)->with(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')])
+            ->get(['id', 'line_id', 'code', 'name'])->keyBy('id');
+        $voucherLine = $this->voucherLine($voucher);
+        $locations = [];
+        foreach ($stationIdsByStep as $stepNo => $stationIds) {
+            $step = $steps->get($stepNo);
+            $workstations = [];
+            $labels = [];
+            $prefixed = false;
+            foreach ($stationIds as $id) {
+                $station = $stations->get($id);
+                if ($station === null) {
+                    continue;
+                }
+
+                $workstations[] = [...$station->only('id', 'code', 'name'), 'line' => $station->line?->only('id', 'code', 'name')];
+                $label = $station->name ?: $station->code;
+                if (filled($station->line?->name) && (int) $station->line->id !== (int) $voucherLine?->id) {
+                    $label = $station->line->name.' / '.$label;
+                    $prefixed = true;
+                }
+                $labels[] = $label;
+            }
+
+            $stationText = implode('、', array_unique(array_filter($labels, fn ($label) => filled($label))));
+            $locationParts = $prefixed ? [$stationText] : [$voucherLine?->name, $stationText];
+            $location = implode(' · ', array_unique(array_filter($locationParts, fn ($part) => filled($part))));
+            $stage = $step['stage'] ?? null;
+            $locations[$stepNo] = [
+                'step_name' => filled($step['name'] ?? null) ? trim((string) $step['name']) : null,
+                'step_stage' => in_array($stage, ['online', 'offline'], true) ? $stage : null,
+                'step_responsible' => filled($step['traveler']['responsible'] ?? null) ? trim((string) $step['traveler']['responsible']) : null,
+                'workstations' => $workstations,
+                'step_location' => $location !== '' ? $location : null,
+            ];
+        }
+
+        return $locations;
     }
 
     private function availableLots(Voucher $voucher, Collection $lines, Collection $approvals, User $actor): Collection

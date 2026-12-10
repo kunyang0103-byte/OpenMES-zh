@@ -79,15 +79,20 @@ class SubstituteApprovals
 
     public function list(WorkOrder $order, int $releaseId, bool $includeInactive = false): Collection
     {
-        $rows = $this->scoped($order, $releaseId)->orderByDesc('id')->get();
+        $release = $this->release($order, $releaseId);
+        $plan = $this->plan($release);
+        $steps = collect($plan['steps'] ?? [])->keyBy(fn (array $step) => (int) $step['number']);
+        $rows = $this->scopedRelease($order, $release, $plan)->orderByDesc('id')->get();
         $materials = Material::withTrashed()->where('tenant_id', $order->tenant_id)->whereIn('id', $rows->pluck('actual_material_id')->merge($rows->pluck('primary_material_id')))
             ->get(['id', 'code', 'is_active', 'deleted_at'])->keyBy('id');
 
-        return $rows->map(function ($row) use ($materials) {
+        return $rows->map(function ($row) use ($materials, $steps) {
             $primary = $materials->get($row->primary_material_id);
             $actual = $materials->get($row->actual_material_id);
+            $step = $steps->get((int) $row->step_no);
             $row->usable = $this->active($row) && $actual?->is_active && ! $actual->trashed();
-            $row->label = '工序 '.$row->step_no.' · '.$primary?->code.' '.($row->primary_revision ?? '无版号')
+            $row->step_name = filled($step['name'] ?? null) ? trim((string) $step['name']) : null;
+            $row->label = ($row->step_name ?? ('工序 '.$row->step_no)).' · '.$primary?->code.' '.($row->primary_revision ?? '无版号')
                 .' → '.$actual?->code.' '.($row->actual_revision ?? '无版号')
                 .' · '.(float) $row->primary_quantity.' : '.(float) $row->actual_quantity
                 .' · '.($row->temporary_release_id ? '本工单' : '长期');
@@ -163,10 +168,15 @@ class SubstituteApprovals
     {
         $release = $this->release($order, $releaseId);
 
+        return $this->scopedRelease($order, $release, $this->plan($release));
+    }
+
+    private function scopedRelease(WorkOrder $order, object $release, array $plan): Builder
+    {
         return DB::table('execution_substitute_approvals')->where('tenant_id', $order->tenant_id)
             ->where('product_revision_id', $release->product_revision_id)
-            ->where('plan_fingerprint', $this->fingerprint($this->plan($release)))
-            ->where(fn ($query) => $query->whereNull('temporary_release_id')->orWhere('temporary_release_id', $releaseId));
+            ->where('plan_fingerprint', $this->fingerprint($plan))
+            ->where(fn ($query) => $query->whereNull('temporary_release_id')->orWhere('temporary_release_id', $release->id));
     }
 
     private function release(WorkOrder $order, int $releaseId): object

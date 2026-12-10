@@ -5,6 +5,7 @@ namespace Tests\Feature\Api;
 use App\Enums\ApiScope;
 use App\Models\ApiKey;
 use App\Models\AuditLog;
+use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\MaterialLot;
@@ -12,11 +13,14 @@ use App\Models\OpeningStockCount;
 use App\Models\PurchaseDeliveryLine;
 use App\Models\PurchaseOrderLine;
 use App\Models\PurchaseReceipt;
+use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialVoucherService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\Events\QueryExecuted;
@@ -25,6 +29,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\DB;
 use Tests\Support\MaterialVoucherFixture;
+use Tests\Support\ProcessInspectionFixture;
 use Tests\TestCase;
 
 class MesWarehouseBffTest extends TestCase
@@ -88,6 +93,78 @@ class MesWarehouseBffTest extends TestCase
             ->assertOk()->assertJsonPath('data.removed_qty', 1);
         $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers?q=BFF-WO')
             ->assertOk()->assertJsonPath('data.vouchers.0.id', $released['voucher_ids'][0])->assertJsonPath('data.counts.requested', 1);
+    }
+
+    public function test_vouchers_and_traveler_expose_the_frozen_operation_and_physical_destinations(): void
+    {
+        $order = $this->releaseOrder(1);
+        $line = $this->fixture['line'];
+        [$first, $second] = $this->fixture['stations'];
+        $offlineLine = Line::factory()->create(['name' => '预装产线']);
+        $offlineStation = Workstation::factory()->for($offlineLine)->create(['name' => '换热补水预装工位']);
+        $auto = Voucher::where('work_order_id', $order->id)->sole();
+        $material = $auto->lines()->sole();
+        $lot = $this->stockLot('DESTINATION-LOT');
+        $vouchersService = app(MaterialVoucherService::class);
+        $issued = $vouchersService->issueLine($auto, $material, ['lot' => $lot->lot_number, 'quantity' => 1], $this->fixture['users']['receiving']);
+        $vouchersService->receiveLine($auto, $issued, ['lot' => $lot->lot_number, 'quantity' => 1], $this->fixture['users']['operator']);
+        ProcessInspectionFixture::qualify($this->fixture);
+        $this->executionAction('operator', 'launch', ['order_id' => $order->id, 'station_id' => $first->id, 'psn' => 'DESTINATION-UNIT']);
+        $unit = SerialUnit::where('psn', 'DESTINATION-UNIT')->sole()->id;
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit)->sole();
+
+        $plan = Execution::plan($card->release_id);
+        $plan['steps'][0] = [...$plan['steps'][0], 'stage' => 'online', 'stations' => [$second->id, $first->id]];
+        $plan['steps'][] = [...$plan['steps'][0], 'id' => 'offline-30', 'number' => 30, 'name' => ' 换热补水预装 ',
+            'stage' => 'offline', 'station' => $offlineStation->id, 'stations' => null, 'traveler' => ['responsible' => ' 预装员 ']];
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        DB::table('execution_station_claims')->insert([
+            'card_id' => $card->id, 'step_no' => 1, 'cycle' => Execution::stepCycle($card, 1),
+            'workstation_id' => $first->id, 'claimed_by' => $this->fixture['users']['operator']->id, 'claimed_at' => now(),
+        ]);
+
+        $auto->lines()->save($material->replicate()->fill(['line_no' => 2, 'step_no' => 30]));
+        $emergency = $auto->replicate()->fill([
+            'voucher_no' => 'ISS-EMERGENCY-DESTINATION', 'voucher_type' => Voucher::EMERGENCY_REISSUE,
+            'source_key' => null, 'serial_unit_id' => $unit,
+        ]);
+        $emergency->save();
+        $emergency->lines()->save($material->replicate());
+        $auto->update(['line_id' => null, 'execution_release_id' => null]);
+        $offlineLine->delete();
+        $this->assertSoftDeleted($offlineStation);
+
+        $lineData = $line->only('id', 'code', 'name');
+        $offlineLineData = $offlineLine->only('id', 'code', 'name');
+        $stationData = fn (Workstation $station, array $parent) => [...$station->only('id', 'code', 'name'), 'line' => $parent];
+        $firstData = $stationData($first, $lineData);
+        $secondData = $stationData($second, $lineData);
+        $offlineData = $stationData($offlineStation, $offlineLineData);
+        $vouchers = self::WAREHOUSE.'/vouchers';
+        $warehouse = $this->useFixtureRole('receiving');
+        $warehouse->getJson("$vouchers?work_order_id=$order->id")->assertOk()
+            ->assertJsonCount(2, 'data.vouchers')->assertJsonPath('data.vouchers.0.line', $lineData)
+            ->assertJsonPath('data.vouchers.1.line', $lineData);
+        $warehouse->getJson("$vouchers/$auto->id")->assertOk()
+            ->assertJsonPath('data.line', $lineData)
+            ->assertJsonPath('data.lines.0.step_name', $plan['steps'][0]['name'])
+            ->assertJsonPath('data.lines.0.step_stage', 'online')
+            ->assertJsonPath('data.lines.0.workstations', [$secondData, $firstData])
+            ->assertJsonPath('data.lines.0.step_location', "$line->name · {$second->name}、$first->name")
+            ->assertJsonPath('data.lines.1.step_name', '换热补水预装')
+            ->assertJsonPath('data.lines.1.step_stage', 'offline')
+            ->assertJsonPath('data.lines.1.step_responsible', '预装员')
+            ->assertJsonPath('data.lines.1.workstations', [$offlineData])
+            ->assertJsonPath('data.lines.1.step_location', "$offlineLine->name / $offlineStation->name");
+        $warehouse->getJson("$vouchers/$emergency->id")->assertOk()
+            ->assertJsonPath('data.voucher_type', Voucher::EMERGENCY_REISSUE)
+            ->assertJsonPath('data.lines.0.workstations', [$firstData])
+            ->assertJsonPath('data.lines.0.step_location', "$line->name · $first->name");
+
+        $traveler = $this->useFixtureRole('operator')->getJson("/api/mes/v1/orders/$order->id/traveler")->assertOk()
+            ->assertJsonCount(3, 'data.workstations')->json('data.workstations');
+        $this->assertEquals([...$offlineData, 'line_id' => $offlineLine->id], collect($traveler)->firstWhere('id', $offlineStation->id));
+        $this->assertEquals([...$secondData, 'line_id' => $line->id], collect($traveler)->firstWhere('id', $second->id));
     }
 
     public function test_work_order_plan_options_encode_only_the_second_sorted_line_as_a_list(): void
@@ -275,7 +352,7 @@ class MesWarehouseBffTest extends TestCase
         $order = $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput())->assertCreated()->json('data.orders.0');
         $material = $this->fixture['material'];
         $extraPath = self::WAREHOUSE.'/extra-requests';
-        $voucher = \App\Models\ExecutionMaterialVoucher::where('work_order_id', $order['id'])->sole();
+        $voucher = Voucher::where('work_order_id', $order['id'])->sole();
         $voucherPath = self::WAREHOUSE."/vouchers/$voucher->id";
         $lineId = $voucher->lines()->sole()->id;
         foreach (['engineer' => Execution::ENGINEER, 'quality' => Execution::QUALITY] as $role => $permission) {
@@ -310,7 +387,9 @@ class MesWarehouseBffTest extends TestCase
         $this->postJson("$path/$approved/confirm-quality", ['quality_reference' => 'QUALITY-1'])->assertForbidden();
         $quality = $this->useFixtureRole('quality');
         $quality->postJson("$path/$approved/confirm-quality", ['quality_reference' => 'QUALITY-1'])->assertOk()->assertJsonPath('data.status', 'active');
-        $quality->getJson("$path?work_order_id={$order['id']}")->assertOk()->assertJsonPath('data.0.id', $approved);
+        $row = $quality->getJson("$path?work_order_id={$order['id']}&q=装泵")->assertOk()
+            ->assertJsonPath('data.0.id', $approved)->assertJsonPath('data.0.step_name', '装泵')->json('data.0');
+        $this->assertStringStartsWith('装泵 · ', $row['label']);
         $quality->postJson("$path/$approved/revoke", ['reason' => 'Use primary material'])->assertOk()->assertJsonPath('data.status', 'revoked');
         $quality->getJson("$path?work_order_id={$order['id']}&include_inactive=true")->assertOk()->assertJsonPath('data.0.status', 'revoked');
     }

@@ -167,7 +167,11 @@ class MesStandaloneModeTest extends TestCase
         $request = ['work_order_id' => $order->id, 'lines' => [['material_id' => $lot->material_id, 'quantity' => '1.000']]];
         $voucher = $this->postJson($vouchers, $request)->assertCreated()->assertJsonPath('data.voucher_type', 'production_request')->json('data.id');
         $this->postJson($vouchers, [...$request, 'work_order_id' => $foreignOrder->id])->assertNotFound();
-        $this->getJson($vouchers.'/'.$voucher)->assertOk()->assertJsonPath('data.id', $voucher);
+        $line = $fixture['line']->only('id', 'code', 'name');
+        $station = $fixture['stations'][0]->only('id', 'code', 'name');
+        $this->getJson($vouchers.'/'.$voucher)->assertOk()->assertJsonPath('data.id', $voucher)
+            ->assertJsonPath('data.line', $line)->assertJsonPath('data.lines.0.step_name', 'Operation 1')
+            ->assertJsonPath('data.lines.0.workstations', [[...$station, 'line' => $line]]);
         $this->assertDatabaseHas('execution_material_vouchers', ['id' => $voucher, 'tenant_id' => null]);
         $this->assertContains($voucher, app(MaterialVoucherService::class)->listQueue(null, [])['vouchers']->modelKeys());
 

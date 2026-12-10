@@ -81,6 +81,11 @@ class OrderTravelerController
         $card = $unit ? Execution::card($unit) : null;
         $release = $card?->release_id ?? $order->execution_release_id;
         $plan = Execution::plan($release);
+        $stationIds = collect($plan['steps'])->flatMap(fn (array $step) => $step['stations'] ?? (isset($step['station']) ? [$step['station']] : []))
+            ->map(fn ($id) => (int) $id)->filter(fn (int $id) => $id > 0)->unique()->values();
+        $workstations = $stationIds->isEmpty() ? collect() : Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $stationIds)->with(['line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name')])
+            ->get(['id', 'line_id', 'code', 'name']);
         $media = RouteSopMedia::forRelease($release, $actor->tenant_id, $plan['steps']);
         foreach ($plan['steps'] as &$step) {
             $step['sop_media'] = RouteSopMedia::references($step, $media, fn (int $id) => route('mes-execution.sop-media', [
@@ -149,6 +154,9 @@ class OrderTravelerController
             ]),
             'unit' => $unit ? self::unitData($unit) : null, 'units' => $units->map(self::unitData(...)),
             'tab' => $request->validated('tab', 'steps'), 'route' => $plan,
+            'workstations' => $workstations->map(fn (Workstation $station) => [
+                ...$station->only('id', 'code', 'name', 'line_id'), 'line' => $station->line?->only('id', 'code', 'name'),
+            ]),
             'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
             'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],

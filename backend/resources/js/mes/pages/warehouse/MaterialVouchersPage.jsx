@@ -27,6 +27,7 @@ const detailTabs = [
     { value: 'extra', label: '超领申请与审批' }, { value: 'substitutes', label: '替代料登记与质量确认' },
 ];
 const substituteStatuses = { active: '生效', pending_quality: '待质量确认', inactive: '待生效', expired: '过期', revoked: '已撤销' };
+const stepStages = { offline: '离线预装', online: '在线' };
 const commands = {
     erp: '登记 ERP 凭证号', close: '关闭发料单', cancel: '取消发料单', supplement: '差异补签', 'write-off': '差异核销',
     return: '产线退料', extra: '发起超领申请', approve: '审批超领申请', substitute: '登记替代料',
@@ -45,6 +46,54 @@ const transferRemaining = (row) => row.signed_at ? round(Number(row.received_qty
 function Status({ value }) {
     const tone = ['discrepancy', 'cancelled'].includes(value) ? 'danger' : ['closed', 'received'].includes(value) ? 'ok' : 'info';
     return <Badge tone={tone}>{statusLabels[value] ?? value}</Badge>;
+}
+
+function crossLine(station, voucherLineId) {
+    return voucherLineId != null && station.line?.id != null && String(station.line.id) !== String(voucherLineId) && station.line.name;
+}
+
+function stationText(workstations = [], voucherLineId = null) {
+    const labels = workstations.map((station) => {
+        const name = station.name || station.code;
+        return name && (crossLine(station, voucherLineId) ? `${station.line.name} / ${name}` : name);
+    });
+    return [...new Set(labels.filter(Boolean))].join('、');
+}
+
+function StepDestination({ line, voucherLine }) {
+    const stations = stationText(line.workstations, voucherLine?.id);
+    const location = stations || line.step_location;
+    const stage = stepStages[line.step_stage];
+    return <div title={line.step_no != null ? `工序编号 ${line.step_no}` : undefined}>
+        {line.step_name || location ? <>
+            <strong>{line.step_name || location}</strong>{stage && <> <Badge tone={line.step_stage === 'offline' ? 'teal' : 'neutral'}>{stage}</Badge></>}
+        </> : <span>工序 {line.step_no ?? '—'}</span>}
+        {line.step_name && location ? <div className="mes-muted">{stations ? `工位：${stations}` : location}</div>
+            : !location && line.step_responsible && <div className="mes-muted">岗位：{line.step_responsible}</div>}
+    </div>;
+}
+
+function destinationShort(line, voucherLine) {
+    const location = stationText(line.workstations, voucherLine?.id) || line.step_location;
+    if (line.step_name && location && line.step_name !== location) return `${line.step_name}（${location}）`;
+    return line.step_name || location || `工序 ${line.step_no ?? '—'}`;
+}
+
+function destinationSummary(line, voucherLine) {
+    const stations = stationText(line.workstations, voucherLine?.id);
+    const stage = stepStages[line.step_stage];
+    const step = line.step_name && (stage ? `${line.step_name}（${stage}）` : line.step_name);
+    const lineName = voucherLine?.name;
+    const prefix = `${lineName} · `;
+    const location = stations || (lineName && line.step_location?.startsWith(prefix)
+        ? line.step_location.slice(prefix.length) : line.step_location);
+    const otherLine = line.workstations?.some((station) => crossLine(station, voucherLine?.id));
+    const summary = [otherLine ? null : lineName, step, location !== line.step_name ? location : null];
+    return [...new Set(summary.filter(Boolean))].join(' · ') || `工序 ${line.step_no ?? '—'}`;
+}
+
+function destinationSortValue(line, voucherLine) {
+    return [line.step_name, stationText(line.workstations, voucherLine?.id) || line.step_location, line.step_no].join(' ');
 }
 
 function ProductionRequest({ onCreated }) {
@@ -66,6 +115,15 @@ function ProductionRequest({ onCreated }) {
     });
     const plan = route.data?.data?.route;
     const bom = plan?.direct_bom ?? plan?.bom ?? [];
+    const voucherLine = route.data?.data?.order?.line;
+    const stationsById = new Map((route.data?.data?.workstations ?? []).map((station) => [String(station.id), station]));
+    const destinations = new Map((plan?.steps ?? []).map((step) => [String(step.number), {
+        step_no: step.number,
+        step_name: step.name?.trim(),
+        step_stage: step.stage,
+        step_responsible: step.traveler?.responsible?.trim(),
+        workstations: (step.stations ?? [step.station]).map((id) => stationsById.get(String(id))).filter(Boolean),
+    }]));
     const lines = bom.flatMap((item, index) => Number(amounts[index]) > 0 ? [{
         material_id: item.id, material_revision: item.revision ?? null, step_no: item.step, quantity: amounts[index],
     }] : []);
@@ -116,9 +174,10 @@ function ProductionRequest({ onCreated }) {
             <fieldset className="mes-form" disabled={busy}>
                 <div className="mes-table"><div className="mes-table__scroll" style={{ maxHeight: '36vh' }}>
                     <table aria-label="锁定 BOM">
-                        <thead><tr><th scope="col">工序</th><th scope="col">物料 / 版本</th><th scope="col">请领数量</th></tr></thead>
+                        <thead><tr><th scope="col">发料工序 / 工位</th><th scope="col">物料 / 版本</th><th scope="col">请领数量</th></tr></thead>
                         <tbody>{bom.map((item, index) => <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
-                            <td>{item.step}</td><td>{item.code} {item.name}<br />{item.revision ?? '无版本'}</td>
+                            <td><StepDestination line={destinations.get(String(item.step)) ?? { step_no: item.step }} voucherLine={voucherLine} /></td>
+                            <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}</td>
                             <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min=".001" max="999999999999.999"
                                 step=".001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
                         </tr>)}</tbody>
@@ -193,6 +252,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
         <div className="mes-button-row"><strong>{line.material_code} · {line.material_revision ?? '无版本'}</strong>
             <Badge tone={issuing ? 'teal' : 'info'}>{issuing ? '仓库发料员' : '产线签收员'}</Badge>
         </div>
+        <p className="mes-muted">发料去向：{destinationSummary(line, voucher.line)}</p>
         {!issuing && <p className="mes-muted">请由与发料人不同的产线人员扫码并核对实收数量。</p>}
         <fieldset className="mes-form" disabled={busy}>
             {issuing && <div className="mes-button-row" aria-label="可发料批次">
@@ -243,7 +303,7 @@ function VoucherAction({ voucher, task, onSaved }) {
     const materialChoice = <Select label="锁定物料行" required {...useValue('lineId')}>
         <option value="">选择物料</option>
         {voucher.lines.map((line) => <option key={line.id} value={line.id}>
-            {line.material_code} / {line.material_revision ?? '无版本'} · 工序 {line.step_no ?? '—'}
+            {line.material_code} / {line.material_revision ?? '无版本'} · {destinationShort(line, voucher.line)}
         </option>)}
     </Select>;
 
@@ -387,7 +447,9 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const lineColumns = [
         { key: 'line_no', label: '行号', numeric: true, nowrap: true },
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
-            <br />{line.material_revision ?? '无版本'} · 工序 {line.step_no ?? '—'}</> },
+            <br />{line.material_revision ?? '无版本'}</> },
+        { key: 'destination', label: '发料工序 / 工位', value: (line) => destinationSortValue(line, voucher.line),
+            render: (line) => <StepDestination line={line} voucherLine={voucher.line} /> },
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>
             <span>{qty(line.qty_requested)} / {qty(line.qty_issued)} / {qty(line.qty_received)} / </span>
             <span className="whitespace-nowrap"><strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}</span>
@@ -464,6 +526,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             </header>
             <div className="mes-button-row">
                 <Link to={orderLink(voucher.work_order_id)}>工单 {voucher.work_order?.order_no ?? `#${voucher.work_order_id}`}</Link>
+                {voucher.line?.name && <Badge>产线 {voucher.line.name}</Badge>}
                 {(voucher.bad_part_case || voucher.bad_part_case_id) && <Badge tone="warning">坏件单 {voucher.bad_part_case?.case_no ?? `#${voucher.bad_part_case_id}`}</Badge>}
                 {voucher.erp_voucher_no && <Badge>ERP 凭证 {voucher.erp_voucher_no}</Badge>}
             </div>

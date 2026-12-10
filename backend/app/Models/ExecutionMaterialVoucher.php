@@ -56,6 +56,11 @@ class ExecutionMaterialVoucher extends Model
         return $this->belongsTo(WorkOrder::class);
     }
 
+    public function line(): BelongsTo
+    {
+        return $this->belongsTo(Line::class);
+    }
+
     public function badPartCase(): BelongsTo
     {
         return $this->belongsTo(ExecutionBadPartCase::class, 'bad_part_case_id');
