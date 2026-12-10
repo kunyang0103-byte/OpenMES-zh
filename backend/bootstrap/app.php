@@ -17,7 +17,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->trimStrings(except: [
-            'quality_credential', 'quality_challenge', 'badge_code',
+            'quality_credential', 'quality_challenge', 'badge_code', 'credential',
             fn (\Illuminate\Http\Request $request) => $request->is('station-terminal/badge', 'api/mes/v1/auth/change-password'),
         ]);
         $middleware->trustProxies(at: ['127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']);
@@ -111,7 +111,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->shouldRenderJsonWhen(fn (\Illuminate\Http\Request $request, \Throwable $e) => EnsureMesJsonResponse::appliesTo($request) || $request->expectsJson());
-        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code']);
+        $exceptions->dontFlash([...\App\Services\Execution\UnitQualitySignature::PRIVATE_FIELDS, 'pin', 'code', 'recovery_code', 'badge_code', 'credential']);
         // Count faults so we can tell whether a release broke somebody's plant
         // without waiting for them to email us. Only the class, file and line
         // are kept — never the message, which in this system routinely names

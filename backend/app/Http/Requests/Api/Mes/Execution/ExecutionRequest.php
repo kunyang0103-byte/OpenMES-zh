@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Api\Mes\Execution;
 
 use App\Http\Controllers\Api\Mes\Execution\ShippingController;
+use App\Http\Requests\Execution\CrewCheckinRequest;
 use App\Http\Requests\Execution\InspectionActionRequest;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
@@ -135,19 +136,20 @@ class ExecutionRequest extends FormRequest
             'route-task' => [...$work, 'kind' => 'required|in:feeder,signer', 'key' => 'required|string|max:48', 'reference' => 'nullable|string|max:100',
                 'notes' => 'nullable|string|max:500'],
             'finish' => [...$work, ...$checks, ...$entries],
+            'crew-checkin', 'crew-checkout' => [...$work, ...CrewCheckinRequest::fields($this->command() === 'crew-checkin')],
             'station-actions' => [...$serial, ...$station, ...$focus, ...$checks,
                 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],
             'return-station' => [...$work, 'reason' => $reason],
             'store-product' => [...$serial, 'station_id' => $optionalId, 'bin' => $text, ...$entries,
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200'],
             'inspection' => ['step' => $requiredId, 'cycle' => $optionalId, 'action_id' => 'sometimes|string|max:40'],
-            'record' => [...$action, 'items' => 'required|array|list|min:1|max:100', 'items.*' => 'array:item_id,value,note',
+            'record' => [...$action, 'inspector_role' => 'sometimes|in:self,ipqc', 'items' => 'required|array|list|min:1|max:100', 'items.*' => 'array:item_id,value,note',
                 'items.*.item_id' => [...$key, 'distinct:strict'], 'items.*.value' => ['present', InspectionDefinition::exactDecimalRule(...)],
                 'items.*.note' => 'nullable|string|max:2000'],
             'evidence-upload' => [...$action, 'item_id' => $key, 'photo' => ProcessInspectionService::PHOTO_RULE],
             'evidence-delete' => [...$inspection, 'action_id' => 'sometimes|string|max:40', 'item_id' => 'sometimes|string|max:40', 'reason' => $reason],
             'mobile-token' => [...$action, 'item_id' => $key],
-            'sign' => [...$action, 'role' => 'required|in:self,mutual',
+            'sign' => [...$action, 'role' => 'required|in:self,mutual,supervisor',
                 'quality_method' => 'sometimes|in:session,badge,password,pin',
                 'signer_id' => $optionalId, 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
                 'quality_challenge' => 'sometimes|string|max:4096',

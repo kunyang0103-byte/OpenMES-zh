@@ -24,6 +24,7 @@ use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StepCrew;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
@@ -127,6 +128,7 @@ class OrderTravelerController
                 },
                 'station_id' => $card ? $assignments->actual($card, $step) : null,
                 'station_choices' => StationAssignments::stationIds($step), 'actions' => $actions,
+                'crew_checkins' => $card ? app(StepCrew::class)->active($card->id, $stepNumber, $cycle) : [],
                 'sop_media' => $step['sop_media'], ...RouteRequirements::stepSop($step),
             ];
         }
@@ -365,6 +367,9 @@ class OrderTravelerController
                 'route-task' => app(RouteRequirements::class)->record($unit, $number, $data['kind'], $data['key'], $station, $data['reference'] ?? null, $data['notes'] ?? null, $actor),
                 'finish' => $this->production->finish($unit, $number, $station, $data['checks'], $actor, $data['feeders'] ?? [],
                     $data['records'] ?? [], stockScans: $data['stock_feeders'] ?? []),
+                'crew-checkin', 'crew-checkout' => ['crew_checkins' => app(StepCrew::class)->change(
+                    $unit, $data, $station, $actor, $command === 'crew-checkin',
+                )],
                 'station-actions' => $this->production->recordStationActions($unit, $number, $station, $data['checks'],
                     $data['records'] ?? [], $actor, shiftSupport: true),
                 'return-station' => $this->production->returnStation($unit, $number, $station, $actor, $data['reason']),
@@ -402,7 +407,8 @@ class OrderTravelerController
     public function inspection(ExecutionRequest $request, int $serialUnit)
     {
         $actor = $request->user();
-        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
+        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
+            || Execution::can($actor, Execution::SUPERVISE), 403);
         $unit = self::unit($actor, $serialUnit);
         $card = Execution::card($unit);
         $step = (int) $request->validated('step');
@@ -421,7 +427,7 @@ class OrderTravelerController
             $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
         }
         $present = function (array $state) use ($unit, $action, $terminal) {
-            foreach (['items', 'signatures', 'evidences'] as $key) {
+            foreach (['items', 'ipqc_items', 'signatures', 'evidences'] as $key) {
                 $state[$key] = $state[$key]->filter(fn ($row) => $action === null || $row->action_id === $action)->values();
             }
             $state['evidences'] = $state['evidences']->map(fn ($row) => self::photoData($row, $unit->id, $terminal));
@@ -471,7 +477,8 @@ class OrderTravelerController
             }
             switch ($request->command()) {
                 case 'record':
-                    $this->sheets->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor, $terminal);
+                    $this->sheets->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor, $terminal,
+                        $data['inspector_role'] ?? 'self');
                     break;
                 case 'evidence-upload':
                     $row = $this->sheets->uploadEvidence($unit, $step, $cycle, $action, $item, $photo, $station, $actor,

@@ -228,6 +228,12 @@ class ShippedUnitTrace
             ->where('h.disposition_type', 'concession')->whereNotNull('h.cleared_at')->orderBy('h.id')
             ->get(['h.id', 'h.kind', 'h.step_no', 'h.inspection_cycle', 'h.disposition_type', 'h.concession_ref',
                 'h.concession_approved_by', 'approver.name as approver_name', 'h.cleared_at', 'h.clear_reason'])->all() : [];
+        $inspectionResults = $card ? $this->inspectionQuery(ProcessInspectionService::RESULTS, $unit, $card->id)
+            ?->leftJoinSub(clone $actors, 'recorder', 'recorder.id', '=', ProcessInspectionService::RESULTS.'.recorded_by')->get([
+                ProcessInspectionService::RESULTS.'.id', 'step_no', 'cycle', 'action_id', 'item_id', 'item_label', 'item_type',
+                'numeric_value', 'text_value', 'unit', 'inspector_role', 'spec_min', 'spec_max', 'spec_min_inclusive', 'spec_max_inclusive',
+                'standard_text', 'method_tool', 'category', 'required', 'verdict', 'note', 'recorded_at', 'invalidated_at', 'recorder.name as recorder_name',
+            ])->map(fn ($row) => (object) [...(array) $row, 'precision' => $precision[$row->step_no][$row->action_id][$row->item_id] ?? null]) : null;
 
         return [
             'passes' => $passes,
@@ -236,10 +242,9 @@ class ShippedUnitTrace
             'fqc_at' => $card?->fqc_at,
             'fqc_by_name' => $card?->fqc_by ? (clone $actors)->where('id', $card->fqc_by)->first()?->name : null,
             'fqc_results' => json_decode($card?->fqc_results ?? '[]', true),
-            'inspection_results' => $card ? $this->inspectionQuery('execution_inspection_results', $unit, $card->id)?->get([
-                'id', 'step_no', 'cycle', 'action_id', 'item_id', 'item_label', 'item_type', 'numeric_value', 'text_value', 'unit',
-                'spec_min', 'spec_max', 'required', 'verdict', 'note', 'recorded_at', 'invalidated_at',
-            ])->map(fn ($row) => (object) [...(array) $row, 'precision' => $precision[$row->step_no][$row->action_id][$row->item_id] ?? null])->all() ?? [] : [],
+            'inspection_results' => $inspectionResults?->where('inspector_role', 'self')->values()->all() ?? [],
+            'ipqc_items' => $inspectionResults?->where('inspector_role', 'ipqc')->values()->all() ?? [],
+            'crew_checkins' => $card ? $this->inspectionQuery('execution_step_crew_checkins', $unit, $card->id)?->get()->all() ?? [] : [],
             'inspection_evidences' => $card ? $this->inspectionQuery('execution_inspection_evidences', $unit, $card->id)?->get([
                 'id', 'step_no', 'cycle', 'action_id', 'item_id', 'mime_type', 'size_bytes', 'sha256', 'original_name', 'source', 'uploaded_at', 'invalidated_at',
             ])->map(fn ($row) => [...(array) $row, 'download_url' => route('after-sales.inspection-evidence', [

@@ -230,6 +230,7 @@ class UnitQualityService
             $inspection = app(ProcessInspectionService::class);
             $actions = StationActionSequence::actions($step);
             $gate = $inspection->evaluateGate($card, $hold->step_no, $payload['inspection_cycle'], $actions);
+            Execution::require($gate['ng_ipqc_items'] === [], 'IPQC 验证不合格，须复检合格后方可放行。');
             Execution::require($gate['missing_photos'] === [] && $gate['invalid_evidence'] === [], '请先补齐并核验过程检验照片。');
             $payload['inspection_digests'] = $inspection->sheetDigests($card, $hold->step_no, $payload['inspection_cycle'], $actions);
         }
@@ -392,8 +393,9 @@ class UnitQualityService
         }
         if ($structuredHold) {
             $gate = app(ProcessInspectionService::class)->evaluateGate($card, $retest, Execution::stepCycle($card, $retest), StationActionSequence::actions($test));
+            $failures = collect([...$gate['ng_items'], ...$gate['ng_ipqc_items']]);
             $failedPhotos = array_filter([...$gate['missing_photos'], ...$gate['invalid_evidence']],
-                fn ($item) => in_array(['action_id' => $item['action_id'], 'item_id' => $item['item_id']], $gate['ng_items'], true));
+                fn ($item) => $failures->where('action_id', $item['action_id'])->contains('item_id', $item['item_id']));
             Execution::require($failedPhotos === [], 'Upload the required photos of the failed items before beginning rework.');
         }
         if ($disposition === null && ! $inspectionHold && collect($plan['steps'])->contains(fn (array $step) => ! empty($step['quality_disposition']))) {

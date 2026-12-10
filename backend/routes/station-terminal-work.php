@@ -10,6 +10,8 @@ Route::prefix('station-terminal')->name('station-terminal.')->controller(Station
         Route::get('work', 'work')->name('work');
         Route::post('scan', 'scan')->name('scan');
         Route::post('action', 'action')->name('action');
+        Route::post('crew-checkin', 'crew')->name('crew-checkin');
+        Route::post('crew-checkout', 'crew')->name('crew-checkout');
         Route::get('label/{unit}', 'label')->whereNumber('unit')->name('label');
         Route::get('inspection-photos/{evidence}', 'inspectionPhoto')->whereNumber('evidence')->name('inspection-photo');
         Route::get('sop-media/{media}', 'sopMedia')->where('media', '[1-9][0-9]{0,15}')->name('sop-media');

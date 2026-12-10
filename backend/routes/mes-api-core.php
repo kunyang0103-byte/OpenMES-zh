@@ -55,6 +55,9 @@ Route::prefix('api/mes/v1')
                     Route::match(['put', 'patch'], 'users/{user}', 'saveUser')->name('user-update');
                     Route::put('users/{user}/roles', 'saveUser')->name('user-roles');
                     Route::get('roles', 'roles')->name('roles');
+                    Route::get('certifications', 'certifications')->name('certifications');
+                    Route::post('certifications', 'saveCertification')->name('certifications.save');
+                    Route::delete('certifications/{id}', 'deleteCertification')->where('id', '[1-9][0-9]{0,15}')->name('certifications.delete');
                     Route::get('label-templates', 'labelTemplates')->name('label-templates');
                     Route::get('erp-sync', 'erpSync')->name('erp-sync');
                     Route::get('audit-logs', 'auditLogs')->name('audit-logs');

@@ -141,6 +141,7 @@ class StationTerminalExecution
         if (! $current['mine']) {
             if (in_array($current['next']['kind'] ?? null, ['sign', 'ipqc'], true)
                 || ($current['next']['mutual_available'] ?? false)
+                || ($current['next']['independent_available'] ?? false)
                 || ($current['next']['review_pending'] ?? false)) {
                 $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
@@ -291,10 +292,11 @@ class StationTerminalExecution
 
     private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, StationTerminal $terminal, ?InspectionPhotoUpload $photo): array
     {
-        $mutualCheck = $data['kind'] === 'inspection_sign' && $data['role'] === 'mutual';
+        $checker = ($data['kind'] === 'inspection_sign' && in_array($data['role'], ['mutual', 'supervisor'], true))
+            || ($data['kind'] === 'inspection_record' && ($data['inspector_role'] ?? 'self') === 'ipqc');
         $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
             ['inspection_photo', 'inspection_invalidate_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
-        Execution::require($this->mayChangeInspection($job, $mutualCheck, $heldPhoto), 'Scan the unit before changing or signing its inspection.');
+        Execution::require($this->mayChangeInspection($job, $checker, $heldPhoto), 'Scan the unit before changing or signing its inspection.');
         $step = $job['step'];
         $cycle = $job['cycle'];
         if ($data['kind'] === 'inspection_ng_hold') {
@@ -306,7 +308,8 @@ class StationTerminalExecution
         $extra = [];
         switch ($data['kind']) {
             case 'inspection_record':
-                $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station->id, $actor, shiftSupport: true);
+                $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station->id, $actor,
+                    shiftSupport: true, inspectorRole: $data['inspector_role'] ?? 'self');
                 break;
             case 'inspection_photo':
                 Execution::require($photo !== null, 'Retry the photo upload with an active station session.');
@@ -332,18 +335,18 @@ class StationTerminalExecution
             ?? $this->result('recorded', 'Process inspection updated.', $unit, $job)) + $extra;
     }
 
-    public function authorizeInspection(SerialUnit $unit, Workstation $station, User $actor, array $focus, string $session, bool $mutual, bool $heldPhoto): void
+    public function authorizeInspection(SerialUnit $unit, Workstation $station, User $actor, array $focus, string $session, bool $checker, bool $heldPhoto): void
     {
         $job = $this->work->forUnit($unit, $station, $actor, (int) $focus['step'], $session);
         abort_unless($job && $job['step'] === (int) $focus['step'] && $job['cycle'] === (int) $focus['cycle']
             && $job['release'] === (int) $focus['release'], 409, 'The unit or operation focus has changed.');
-        abort_unless($this->mayChangeInspection($job, $mutual, $heldPhoto && $job['mode'] === 'inspection_hold'),
+        abort_unless($this->mayChangeInspection($job, $checker, $heldPhoto && $job['mode'] === 'inspection_hold'),
             403, 'Scan the unit before changing or signing its inspection.');
     }
 
-    private function mayChangeInspection(array $job, bool $mutual, bool $heldPhoto): bool
+    private function mayChangeInspection(array $job, bool $checker, bool $heldPhoto): bool
     {
-        return ($job['mine'] ?? false) || (($mutual || $heldPhoto) && ($job['presented'] ?? false));
+        return ($job['mine'] ?? false) || (($checker || $heldPhoto) && ($job['presented'] ?? false));
     }
 
     private function orderAction(Workstation $station, User $actor, array $data): array

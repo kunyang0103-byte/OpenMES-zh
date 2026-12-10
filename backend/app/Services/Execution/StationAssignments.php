@@ -72,6 +72,13 @@ class StationAssignments
         }
         Execution::qualify($actor, $station, $critical ?? $step['critical']);
         Execution::require(! $requireCraft || StationCrafts::permitted($actor, $step, $station), '操作人缺少该工位当前工序所需的作业工种授权。');
+        if ($required = $step['required_certifications'] ?? []) {
+            $certifications = DB::table('execution_user_certifications')
+                ->where(['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $actor->id])
+                ->where('valid_until', '>=', today()->toDateString())->get(['cert_code', 'cert_name']);
+            $missing = array_diff($required, [...$certifications->pluck('cert_code')->all(), ...$certifications->pluck('cert_name')->all()]);
+            Execution::require($missing === [], '操作人缺少该工序要求的有效特种/上岗资质：'.implode('、', $missing));
+        }
     }
 
     private function key(object $card, array $step): array

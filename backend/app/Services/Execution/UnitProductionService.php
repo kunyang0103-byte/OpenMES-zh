@@ -339,6 +339,9 @@ class UnitProductionService
                 app(ProductionTimeService::class)->returnUnused($pass, $actor);
                 DB::table('execution_passes')->where('id', $pass->id)->update(['started_at' => null, 'started_by' => null, 'production_record' => null]);
             }
+            app(StepCrew::class)->close(DB::table(StepCrew::TABLE)->where([
+                'card_id' => $card->id, 'step_no' => $number, 'cycle' => Execution::stepCycle($card, $number), 'workstation_id' => $station,
+            ]), $actor, 'returned', now());
         }, 3);
     }
 
@@ -406,7 +409,7 @@ class UnitProductionService
             $required[] = '已阅读作业指导';
         }
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
-        $blockers = $this->completionBlockers($unit, $card, $plan, $step);
+        $blockers = $this->completionBlockers($unit, $card, $plan, $step, actor: $actor, shiftSupport: $shiftSupport);
         Execution::require($blockers === [], $blockers[0] ?? '');
         if (! empty($step['traveler']['stock_feeders']) || $stockScans !== []) {
             $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station,
@@ -435,7 +438,7 @@ class UnitProductionService
         return $this->stepMaterials->progress($plan, $number, $unit->id, $inventory ?? $this->stepMaterials->forOrder($unit->workOrder), $includeIdentifiers);
     }
 
-    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null): array
+    public function completionBlockers(SerialUnit $unit, object $card, array $plan, array $step, ?array $inventory = null, ?User $actor = null, bool $shiftSupport = false): array
     {
         $key = ['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])];
         $blockers = [];
@@ -464,6 +467,13 @@ class UnitProductionService
         }
         if ($step['timed'] && ! DB::table('execution_passes')->where($key)->whereNull('invalidated_at')->whereNotNull('started_at')->exists()) {
             $blockers[] = '等待登记本工位开工。';
+        }
+        $minOperators = $step['min_operators'] ?? 1;
+        if ($minOperators > 1) {
+            $count = app(StepCrew::class)->countOperators($unit, $card, $step, $actor, $shiftSupport);
+            if ($count < $minOperators) {
+                $blockers[] = '本工序须至少 '.$minOperators.' 名人员协同/监护作业，当前已到位 '.$count.' 人。';
+            }
         }
         foreach ($this->materialProgress($unit, $plan, $step['number'], $inventory) as $material) {
             if ($material['invalid']) {

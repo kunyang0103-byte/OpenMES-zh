@@ -273,7 +273,8 @@ class StationTerminalWork
                 $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
                 $kind = $job['next']['kind'] ?? null;
                 $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor);
-                if ($kind === 'sign' || ($kind === InspectionDefinition::KIND && ($job['next']['mutual_available'] ?? false))
+                if ($kind === 'sign' || ($kind === InspectionDefinition::KIND
+                    && (($job['next']['mutual_available'] ?? false) || ($job['next']['independent_available'] ?? false)))
                     || ($quality && ($kind === 'ipqc' || ($job['next']['review_pending'] ?? false)))) {
                     $available[] = $job;
                 }
@@ -368,7 +369,7 @@ class StationTerminalWork
         $job['actions'] = $rows;
         $job['next'] = $this->nextAction($unit, $card, $step, $job, $rows, $materials, $routeTasks, $station, $actor);
         if (($job['next']['kind'] ?? null) === 'finish') {
-            $blockers = $this->production->completionBlockers($unit, $card, $plan, $step);
+            $blockers = $this->production->completionBlockers($unit, $card, $plan, $step, actor: $actor, shiftSupport: true);
             if ($blockers !== []) {
                 $job['next'] = ['kind' => 'wait', 'name' => $blockers[0]];
             }
@@ -397,8 +398,14 @@ class StationTerminalWork
                 && in_array('mutual', InspectionDefinition::roles($sheet), true)
                 && (Execution::can($actor, Execution::QUALITY) || (isset($sheet['mutual_craft']) && Execution::can($actor, Execution::OPERATE)))
                 && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft']], $station->id));
+            $quality = Execution::can($actor, Execution::QUALITY);
+            $canReview = (($sheet['supervisor_sign'] ?? false) && ($quality || Execution::can($actor, Execution::SUPERVISE))
+                    || ($quality && in_array(true, array_column($sheet['items'], 'ipqc_verify'), true)))
+                && $this->assignments->actual($card, $step) === $station->id
+                && $this->qualified($unit->workOrder, $step, $station, $actor, requireCraft: false);
 
-            return ['kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'action_id' => $row['id'], 'mutual_available' => $canMutual];
+            return ['kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'action_id' => $row['id'],
+                'mutual_available' => $canMutual, 'independent_available' => $canReview];
         }
         if (($row['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN) {
             return ['kind' => UnitProductionService::BIND_FINAL_SN, 'name' => $row['name'], 'action_id' => $row['id'],
@@ -485,10 +492,10 @@ class StationTerminalWork
             'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])]);
     }
 
-    private function qualified(WorkOrder $order, array $step, Workstation $station, User $actor, ?bool $critical = null): bool
+    private function qualified(WorkOrder $order, array $step, Workstation $station, User $actor, ?bool $critical = null, bool $requireCraft = true): bool
     {
         try {
-            $this->assignments->qualify($order, $step, $station->id, $actor, $critical, shiftSupport: true);
+            $this->assignments->qualify($order, $step, $station->id, $actor, $critical, shiftSupport: true, requireCraft: $requireCraft);
 
             return true;
         } catch (ValidationException) {
@@ -539,6 +546,7 @@ class StationTerminalWork
         return ['order_id' => $order->id, 'order_no' => $order->order_no, 'release' => (int) ($card->release_id ?? $order->execution_release_id), 'product' => $order->productType?->name,
             'step' => $step['number'], 'step_name' => $step['name'], 'sop' => $step['instruction'] ?? null,
             'unit' => $unit?->id, 'serial' => $unit?->display_id, 'cycle' => $card ? Execution::stepCycle($card, $step['number']) : null,
+            'crew_checkins' => $card ? app(StepCrew::class)->active($card->id, $step['number'], Execution::stepCycle($card, $step['number'])) : [],
             'waiting' => null, 'active' => false, 'mine' => false, 'finish_requested' => false];
     }
 }

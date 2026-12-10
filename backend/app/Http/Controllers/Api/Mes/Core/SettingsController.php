@@ -24,6 +24,7 @@ use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
@@ -38,6 +39,63 @@ class SettingsController extends Controller
     use RespondsWithMesJson;
 
     public function __construct(private StationBadgeAccess $badges) {}
+
+    public function certifications(Request $request): JsonResponse
+    {
+        $actor = $request->user();
+        $people = $this->certificationUsers($actor);
+        $data = $request->validate(['user_id' => 'sometimes|integer|min:1']);
+        if (isset($data['user_id'])) {
+            $people->whereKey($data['user_id'])->firstOrFail();
+        }
+
+        return $this->ok(DB::table('execution_user_certifications')->where('tenant_key', $actor->tenant_id ?? 0)
+            ->whereIn('user_id', $people->select('users.id'))->orderBy('user_id')->orderBy('cert_code')->get());
+    }
+
+    public function saveCertification(Request $request): JsonResponse
+    {
+        $actor = $request->user();
+        $people = $this->certificationUsers($actor);
+        $data = $request->validate([
+            'user_id' => 'required|integer|min:1',
+            'cert_code' => 'required|string|max:64',
+            'cert_name' => 'required|string|max:100',
+            'cert_no' => 'nullable|string|max:100',
+            'valid_until' => 'required|date_format:Y-m-d',
+        ]);
+        $certification = DB::transaction(function () use ($actor, $people, $data) {
+            $target = $people->whereKey($data['user_id'])->lockForUpdate()->firstOrFail();
+            $key = ['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $target->id, 'cert_code' => $data['cert_code']];
+            $certifications = DB::table('execution_user_certifications');
+            $certifications->upsert([[...$key, 'cert_name' => $data['cert_name'], 'cert_no' => $data['cert_no'] ?? null,
+                'valid_until' => $data['valid_until'], 'verified_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+            ]], array_keys($key), ['cert_name', 'cert_no', 'valid_until', 'verified_by', 'updated_at']);
+
+            return $certifications->where($key)->firstOrFail();
+        });
+
+        return $this->ok($certification);
+    }
+
+    public function deleteCertification(Request $request, int $id): JsonResponse
+    {
+        $actor = $request->user();
+        $people = $this->certificationUsers($actor);
+        $deleted = DB::table('execution_user_certifications')->where(['tenant_key' => $actor->tenant_id ?? 0, 'id' => $id])
+            ->whereIn('user_id', $people->select('users.id'))->delete();
+        abort_unless($deleted, 404);
+
+        return $this->ok(['id' => $id]);
+    }
+
+    private function certificationUsers(User $actor): Builder
+    {
+        abort_unless($actor->isUserAccount() && ! $actor->force_password_change
+            && ($actor->hasRole('Admin') || Execution::can($actor, Execution::SUPERVISE)), 403);
+
+        return $this->usersInTenant($actor)->where('account_type', 'user');
+    }
 
     public function accountPin(AccountPinRequest $request): JsonResponse
     {

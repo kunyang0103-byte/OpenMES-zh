@@ -28,14 +28,14 @@ class InspectionActionRequest extends FormRequest
         $item = [...$action, 'item_id' => $key];
 
         return match ($kind) {
-            'inspection_record' => [...$action, 'items' => 'required|array|list|min:1|max:100',
+            'inspection_record' => [...$action, 'inspector_role' => 'sometimes|in:self,ipqc', 'items' => 'required|array|list|min:1|max:100',
                 'items.*' => 'array:item_id,value,note', 'items.*.item_id' => [...$key, 'distinct:strict'],
                 'items.*.value' => ['present', InspectionDefinition::exactDecimalRule(...)], 'items.*.note' => 'nullable|string|max:2000'],
             'inspection_photo' => [...$item, 'photo' => ProcessInspectionService::PHOTO_RULE],
             'inspection_invalidate_photo' => [...$item, 'evidence_id' => $id, 'reason' => 'required|string|max:1500'],
             'inspection_issue_token' => $item,
             'inspection_revoke_token' => ['token_id' => $id],
-            'inspection_sign' => [...$action, 'role' => 'required|in:self,mutual', 'quality_method' => 'sometimes|in:session,badge,password,pin',
+            'inspection_sign' => [...$action, 'role' => 'required|in:self,mutual,supervisor', 'quality_method' => 'sometimes|in:session,badge,password,pin',
                 'signer_id' => 'sometimes|integer|min:1', 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
                 'badge_code' => 'required_if:quality_method,badge|string|max:100'],
             'inspection_ng_hold' => [],

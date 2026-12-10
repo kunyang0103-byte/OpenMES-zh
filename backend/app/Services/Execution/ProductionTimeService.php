@@ -25,6 +25,7 @@ class ProductionTimeService
             if ($newShift || $run->state === 'handoff') {
                 Execution::require($newShift && $mode === 'scan', '请由下一班在本工位扫码接续。');
                 $this->close($run, $now, 'shift_end');
+                app(StepCrew::class)->close($this->crewForPass($pass), $actor, 'shift_end', $now);
                 $action = 'takeover';
             } elseif ($run->state === 'active') {
                 if ($this->open($run->id)->where('user_id', $actor->id)->exists()) {
@@ -51,7 +52,61 @@ class ProductionTimeService
             $this->addSegment($run->id, null, $window, $now, $mode);
         }
         $this->addSegment($run->id, $actor->id, $window, $now, $mode);
+        if ($action !== 'join') {
+            foreach ($this->crewForPass($pass)->where('workstation_id', $station)->whereNull('checked_out_at')
+                ->where('user_id', '!=', $actor->id)->distinct()->orderBy('user_id')->pluck('user_id') as $member) {
+                $this->addCrewSegment($run->id, (int) $member, $window, $now);
+            }
+        }
         $this->event($unit, $pass, $actor, $run->id, $station, $action, ['entry' => $mode]);
+    }
+
+    public function coordinator(?object $pass): ?int
+    {
+        $run = $pass ? $this->latest($pass->id) : null;
+
+        return $run && in_array($run->state, ['active', 'paused', 'handoff'], true) ? (int) $run->coordinator_id : null;
+    }
+
+    public function activeCrew(object $pass): array
+    {
+        $run = $this->latest($pass->id);
+
+        return $run?->state === 'active'
+            ? $this->open($run->id)->whereNotNull('user_id')->where('shift_ends_at', '>', now())->pluck('user_id')->all()
+            : [];
+    }
+
+    public function joinCrew(SerialUnit $unit, object $pass, int $station, int $member): void
+    {
+        $run = $this->latest($pass->id, true);
+        if ($run?->state !== 'active') {
+            return;
+        }
+        $now = now()->startOfSecond();
+        $window = $this->window((int) $unit->workOrder->line_id, $now);
+        Execution::require((int) $run->workstation_id === $station && $this->sameShift($run, $window), '请先在本工位扫码接续当前班次，再登记协作人员。');
+        if (! $this->open($run->id)->where('user_id', $member)->exists()) {
+            $this->addCrewSegment($run->id, $member, $window, $now);
+        }
+    }
+
+    private function addCrewSegment(int $run, int $member, ShiftWindow $window, Carbon $now): void
+    {
+        $this->assertWorkerAvailable($member, $now, $window->end);
+        $this->addSegment($run, $member, $window, $now, 'crew_checkin');
+    }
+
+    public function leaveCrew(object $pass, int $member): void
+    {
+        if ($run = $this->latest($pass->id, true)) {
+            $this->close($run, now()->startOfSecond(), 'crew_checkout', $member);
+        }
+    }
+
+    private function crewForPass(object $pass): Builder
+    {
+        return DB::table(StepCrew::TABLE)->where(['card_id' => $pass->card_id, 'step_no' => $pass->step_no, 'cycle' => $pass->cycle]);
     }
 
     public function finish(SerialUnit $unit, object $card, object $pass, int $station, User $actor, Carbon $finishedAt): void
@@ -69,6 +124,7 @@ class ProductionTimeService
         DB::table('execution_passes')->where('id', $pass->id)->update([
             'completion_shift' => Execution::json($this->shiftSnapshot($window)),
         ]);
+        app(StepCrew::class)->close($this->crewForPass($pass), $actor, 'finish', $finishedAt);
     }
 
     public function returnUnused(object $pass, User $actor): void
@@ -92,6 +148,9 @@ class ProductionTimeService
                 ]);
             if ($updated) {
                 $unit = SerialUnit::withoutGlobalScope(TenantScope::class)->findOrFail($segment->serial_unit_id);
+                app(StepCrew::class)->close(DB::table(StepCrew::TABLE)->where(['serial_unit_id' => $unit->id,
+                    'step_no' => $segment->step_no, 'cycle' => $segment->cycle, 'user_id' => $actor->id, 'workstation_id' => $stationId,
+                ]), $actor, $reason, $at->min($shiftEnd));
                 $this->event($unit, $segment, $actor, $segment->run_id, $stationId, 'leave', ['reason' => $reason]);
             }
         }
@@ -134,6 +193,7 @@ class ProductionTimeService
         foreach ($passes as $pass) {
             $this->stopPass($pass, $actor, 'interrupted');
         }
+        app(StepCrew::class)->close(DB::table(StepCrew::TABLE)->whereIn('card_id', (clone $cards)->select('id')), $actor, 'interrupted', now());
     }
 
     private function stopPass(object $pass, User $actor, string $reason): void
@@ -172,6 +232,7 @@ class ProductionTimeService
         if ($action === 'leave') {
             if ($participating) {
                 $this->close($run, $now, 'leave', $actor->id);
+                app(StepCrew::class)->close($this->crewForPass($pass)->where('user_id', $actor->id), $actor, 'leave', $now);
                 $this->event($unit, $pass, $actor, $runId, $run->workstation_id, 'leave');
             }
 
@@ -181,6 +242,9 @@ class ProductionTimeService
         Execution::require($participating || $coordinating, '请由参与人员处理暂停或交接。');
         Execution::require($run->state === 'active' || ($run->state === 'paused' && $action === 'handoff'), '当前作业状态已变化，请刷新流转卡。');
         $this->close($run, $now, $action);
+        if ($action === 'handoff') {
+            app(StepCrew::class)->close($this->crewForPass($pass), $actor, 'handoff', $now);
+        }
         $this->setState($run, $action, $now, $action === 'handoff' ? $note : null);
         $this->event($unit, $pass, $actor, $runId, $run->workstation_id, $action, ['note' => $note]);
     }

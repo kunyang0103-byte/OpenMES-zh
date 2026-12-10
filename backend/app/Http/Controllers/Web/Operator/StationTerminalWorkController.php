@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web\Operator;
 
 use App\Http\Requests\Api\Mes\Execution\ExecutionReplayAuthorization;
+use App\Http\Requests\Execution\CrewCheckinRequest;
 use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\SerialUnit;
@@ -15,6 +16,7 @@ use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
+use App\Services\Execution\StepCrew;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Packaging\LabelGenerator;
 use App\Support\DownloadName;
@@ -67,6 +69,20 @@ class StationTerminalWorkController
     public function inspectionPhoto(Request $request, int $evidence, ProcessInspectionService $inspection)
     {
         return $inspection->streamEvidence($evidence, $request->user(), $this->station($request));
+    }
+
+    public function crew(CrewCheckinRequest $request, StepCrew $crew): JsonResponse
+    {
+        $station = $this->station($request);
+        $actor = $request->user();
+        $data = $request->validated();
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
+            ->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))->findOrFail($data['unit']);
+        $members = $crew->change($unit, $data, $station->id, $actor, $request->routeIs('station-terminal.crew-checkin'), shiftSupport: true);
+
+        $focus = isset($data['cycle'], $data['release']) ? $data : null;
+
+        return $this->json(['crew_checkins' => $members, ...$this->work->desk($station, $actor, $unit->id, $this->session($request), $focus)]);
     }
 
     public function sopMedia(Request $request, int $media)

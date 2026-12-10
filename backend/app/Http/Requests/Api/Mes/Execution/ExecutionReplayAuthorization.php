@@ -98,7 +98,7 @@ class ExecutionReplayAuthorization
             }
             if (! $terminal && isset($data['station_id'], $data['step']) && in_array($request->command(), [
                 'start', 'bind', 'remove', 'finish', 'return-station', 'bind-final-sn', 'station-actions',
-                'record', 'evidence-upload', 'evidence-delete', 'mobile-token', 'sign', 'ng-hold',
+                'record', 'evidence-upload', 'evidence-delete', 'mobile-token', 'sign', 'ng-hold', 'crew-checkin',
             ], true)) {
                 $card = Execution::card($row);
                 if ($stationActions) {
@@ -112,7 +112,8 @@ class ExecutionReplayAuthorization
                 abort_unless($actual === (int) $data['station_id'] || ($actual === null && $request->command() === 'return-station'), 403);
                 $assignments->qualify($order, $step, (int) $data['station_id'], $actor,
                     shiftSupport: $stationActions,
-                    requireCraft: ! ($request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'));
+                    requireCraft: ! (($request->command() === 'sign' && in_array($data['role'] ?? null, ['mutual', 'supervisor'], true))
+                        || ($request->command() === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc')));
             }
         }
         foreach (array_filter([$request->route('workOrder'), $data['order_id'] ?? null, $data['target_order'] ?? null]) as $order) {

@@ -60,7 +60,8 @@ class TerminalInlineController
         $command = $request->command();
         app(StationTerminalExecution::class)->authorizeInspection($unit, $station, $request->user(), $data,
             hash('sha256', $request->attributes->get('stationTerminal')->session_id),
-            in_array($command, ['sign', 'sign-prepare'], true) && ($data['role'] ?? null) === 'mutual',
+            (in_array($command, ['sign', 'sign-prepare'], true) && in_array($data['role'] ?? null, ['mutual', 'supervisor'], true))
+                || ($command === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc'),
             in_array($command, ['evidence-upload', 'evidence-delete', 'mobile-token', 'ng-hold'], true));
 
         return [$unit, $station];

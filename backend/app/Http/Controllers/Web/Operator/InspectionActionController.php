@@ -53,7 +53,8 @@ class InspectionActionController
             $action = $data['action_id'] ?? null;
 
             return match ($data['kind']) {
-                'inspection_record' => ['gate' => $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor)],
+                'inspection_record' => ['gate' => $this->inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $actor,
+                    inspectorRole: $data['inspector_role'] ?? 'self')],
                 'inspection_photo' => ['evidence' => $this->inspection->uploadEvidence($unit, $step, $cycle, $action, $data['item_id'], $photo, $station, $actor)],
                 'inspection_invalidate_photo' => $this->inspection->invalidateEvidence($unit, $step, $cycle, $action, $data['item_id'], $data['evidence_id'], $data['reason'], $station, $actor),
                 'inspection_issue_token' => ['photo_token' => $this->tokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station, $actor)],

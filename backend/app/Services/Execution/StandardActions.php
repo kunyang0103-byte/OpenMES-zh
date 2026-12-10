@@ -24,6 +24,7 @@ class StandardActions
             'title' => 'Title', 'items' => 'Items', 'sign_policy' => 'Signature policy',
             'self_role' => 'Self-check role', 'mutual_role' => 'Mutual-check role',
             'mutual_craft' => 'Mutual-check craft', 'mutual_reauth' => 'Require mutual-check reauthentication',
+            'supervisor_sign' => 'Require supervisor signature',
         ]],
         UnitProductionService::BIND_FINAL_SN => ['label' => 'Bind final serial number', 'trace' => true, 'parameters' => ['rescan' => 'Require physical rescan']],
         'pack_to_stock' => ['label' => '包装入库', 'trace' => true, 'parameters' => []],
@@ -98,7 +99,7 @@ class StandardActions
     public static function parameterRules(string $prefix): array
     {
         return [
-            $prefix => 'nullable|array:text,label,title,items,sign_policy,self_role,mutual_role,mutual_craft,mutual_reauth,rescan',
+            $prefix => 'nullable|array:text,label,title,items,sign_policy,self_role,mutual_role,mutual_craft,mutual_reauth,supervisor_sign,rescan',
             $prefix.'.text' => 'nullable|string|max:4000',
             $prefix.'.label' => 'nullable|string|max:100',
             $prefix.'.rescan' => 'sometimes|boolean',

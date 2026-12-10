@@ -43,21 +43,28 @@ class ProcessInspectionService
     }
 
     /** Resolve the sheet and current cycle exclusively from the frozen release. */
-    public function context(SerialUnit $unit, int $stepNo, int $cycle, string $actionId, int $station, User $actor, bool $shiftSupport = false, bool $mutual = false, ?string $photoItem = null): array
+    public function context(SerialUnit $unit, int $stepNo, int $cycle, string $actionId, int $station, User $actor, bool $shiftSupport = false, bool $mutual = false, ?string $photoItem = null, ?string $independentRole = null): array
     {
         abort_unless($actor->isUserAccount() && ! $actor->force_password_change && $actor->tenant_id === $unit->tenant_id, 403);
         $production = app(UnitProductionService::class);
         $card = Execution::card($unit);
         $held = $photoItem !== null ? self::activeHold($card, $stepNo, $cycle) : null;
-        if ($mutual || $held) {
-            abort_unless(Execution::can($actor, Execution::OPERATE) || ($mutual && Execution::can($actor, Execution::QUALITY)), 403);
+        if ($mutual || $held || $independentRole !== null) {
+            if ($independentRole !== null) {
+                abort_unless(Execution::can($actor, Execution::QUALITY)
+                    || ($independentRole === 'supervisor' && Execution::can($actor, Execution::SUPERVISE)), 403);
+            } else {
+                abort_unless(Execution::can($actor, Execution::OPERATE) || ($mutual && Execution::can($actor, Execution::QUALITY)), 403);
+            }
             $plan = Execution::plan($card->release_id);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $step = Execution::readyStep($card, $plan, $stepNo);
             Execution::require($step !== null, 'The inspection operation is no longer available.');
-            app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, shiftSupport: $shiftSupport, requireCraft: ! $mutual);
+            app(StationAssignments::class)->at($unit, $card, $step, $actor, $station,
+                shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null);
             if ($held) {
-                Execution::require(in_array(['action_id' => $actionId, 'item_id' => $photoItem], json_decode($held->inspection_failures, true, flags: JSON_THROW_ON_ERROR), true)
+                $failures = collect(json_decode($held->inspection_failures, true, flags: JSON_THROW_ON_ERROR));
+                Execution::require($failures->where('action_id', $actionId)->contains('item_id', $photoItem)
                     && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), 'This held inspection accepts photos for the failed items.');
             } else {
                 $production->assertAvailable($unit, $card, $plan, $step, $actor);
@@ -77,11 +84,15 @@ class ProcessInspectionService
         return [$card, $action['parameters'], $key];
     }
 
-    public function recordItems(SerialUnit $unit, int $step, int $cycle, string $actionId, array $values, int $station, User $actor, bool $shiftSupport = false): array
+    public function recordItems(SerialUnit $unit, int $step, int $cycle, string $actionId, array $values, int $station, User $actor, bool $shiftSupport = false, string $inspectorRole = 'self'): array
     {
-        return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $values, $station, $actor, $shiftSupport) {
+        Execution::require(in_array($inspectorRole, ['self', 'ipqc'], true), 'Select a supported inspector role.');
+        $ipqc = $inspectorRole === 'ipqc';
+
+        return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $values, $station, $actor, $shiftSupport, $inspectorRole, $ipqc) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport);
+            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
+                independentRole: $ipqc ? 'ipqc' : null);
             $changed = [];
             $ids = [];
             foreach ($values as $entry) {
@@ -91,16 +102,30 @@ class ProcessInspectionService
                 $item = $this->item($sheet, $id);
                 [$numeric, $text, $verdict] = $this->evaluateValue($item, $entry['value'] ?? null);
                 $note = $entry['note'] ?? null;
-                $location = [...$key, 'item_id' => $id];
-                $row = $this->active(self::RESULTS, $location)->first();
-                $measurementChanged = ! $row || $this->storedDecimal($row) !== $numeric || $row->text_value !== $text;
+                $itemKey = [...$key, 'item_id' => $id];
+                $location = [...$itemKey, 'inspector_role' => $inspectorRole];
+                if ($ipqc) {
+                    Execution::require($item['ipqc_verify'] ?? false, 'This inspection item does not require IPQC verification.');
+                    $self = $this->active(self::RESULTS, [...$itemKey, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')->first();
+                    Execution::require($self !== null, 'Record the self-inspection value before IPQC verification.');
+                    abort_if((int) $self->recorded_by === $actor->id, 403, 'The IPQC verifier must differ from the self-inspection recorder.');
+                }
+                $row = DB::table(self::RESULTS)->where($location)->first();
+                $measurementChanged = ! $row || $row->invalidated_at !== null || $this->storedDecimal($row) !== $numeric || $row->text_value !== $text;
                 if (! $measurementChanged && $row->note === $note) {
                     continue;
                 }
                 $data = ['numeric_value' => $numeric, 'text_value' => $text, 'verdict' => $verdict, 'note' => $note,
-                    'numeric_value_scaled' => $numeric === null ? null : InspectionDefinition::scaled($numeric), 'updated_at' => now()];
+                    'numeric_value_scaled' => $numeric === null ? null : InspectionDefinition::scaled($numeric),
+                    'spec_min_inclusive' => $item['min_inclusive'] ?? true, 'spec_max_inclusive' => $item['max_inclusive'] ?? true,
+                    'standard_text' => $item['standard'] ?? null, 'method_tool' => $item['method'] ?? null, 'category' => $item['category'] ?? null,
+                    'invalidated_at' => null, 'updated_at' => now()];
                 if ($measurementChanged) {
                     $data += ['recorded_by' => $actor->id, 'recorded_at' => now()];
+                    if (! $ipqc && ($item['ipqc_verify'] ?? false)) {
+                        $this->active(self::RESULTS, [...$itemKey, 'inspector_role' => 'ipqc'])
+                            ->update(['invalidated_at' => now(), 'updated_at' => now()]);
+                    }
                 }
                 if ($row) {
                     DB::table(self::RESULTS)->where('id', $row->id)->update($data);
@@ -115,7 +140,7 @@ class ProcessInspectionService
                 $this->invalidateSignatures($key);
                 app(UnitQualityService::class)->reopenReleasedInspection($unit, $card, $step, $cycle, $actor);
                 Execution::event($unit, $actor, 'inspection_items_recorded', ['step' => $step, 'cycle' => $cycle,
-                    'action_id' => $actionId, 'items' => $changed], $station);
+                    'action_id' => $actionId, 'items' => $changed, ...($ipqc ? ['inspector_role' => 'ipqc'] : [])], $station);
             }
 
             return $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
@@ -130,8 +155,10 @@ class ProcessInspectionService
         if ($item['type'] === 'numeric') {
             $decimal = InspectionDefinition::decimal($value, $item['precision']);
             $scaled = InspectionDefinition::scaled($decimal);
-            $ok = (! isset($item['min']) || $scaled >= InspectionDefinition::scaled($item['min']))
-                && (! isset($item['max']) || $scaled <= InspectionDefinition::scaled($item['max']));
+            $min = isset($item['min']) ? InspectionDefinition::scaled($item['min']) : null;
+            $max = isset($item['max']) ? InspectionDefinition::scaled($item['max']) : null;
+            $ok = ($min === null || $scaled > $min || ($scaled === $min && ($item['min_inclusive'] ?? true)))
+                && ($max === null || $scaled < $max || ($scaled === $max && ($item['max_inclusive'] ?? true)));
 
             return [$decimal, null, $ok ? 'ok' : 'ng'];
         }
@@ -217,9 +244,10 @@ class ProcessInspectionService
     public function computeDigest(object $card, int $step, int $cycle, string $actionId): string
     {
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
-        $values = $this->active(self::RESULTS, $key)->orderBy('item_id')
-            ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by'])
-            ->map(fn ($row) => [$row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by])
+        $values = $this->active(self::RESULTS, $key)->orderBy('item_id')->orderBy('inspector_role')
+            ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by', 'inspector_role'])
+            ->map(fn ($row) => [$row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by,
+                ...($row->inspector_role === 'self' ? [] : [$row->inspector_role])])
             ->all();
         $photos = $this->active(self::EVIDENCE, $key)->orderBy('item_id')->orderBy('sha256')->get(['item_id', 'sha256'])
             ->map(fn ($row) => [$row->item_id, $row->sha256])->all();
@@ -252,17 +280,31 @@ class ProcessInspectionService
     {
         DB::transaction(function () use ($unit, $step, $cycle, $actionId, $role, $station, $actor, $credentials, $shiftSupport, $terminal) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, mutual: $role === 'mutual');
+            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
+                mutual: $role === 'mutual', independentRole: $role === 'supervisor' ? $role : null);
             Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), 'This inspection does not require that signature.');
             $gate = $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
-            Execution::require($gate['missing_items'] === [] && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
+            Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
+                && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
                 'Complete the inspection values and verify the photos before signing.');
-            $recorders = $this->active(self::RESULTS, $key)->where('verdict', '!=', 'pending')->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
+            $selfRecorders = $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
+                ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
             $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             if ($role === 'self') {
-                Execution::require($method === 'session' && $recorders === [$actor->id], 'The inspector who recorded the sheet must sign the self-check.');
+                Execution::require($method === 'session' && $selfRecorders === [$actor->id], 'The inspector who recorded the sheet must sign the self-check.');
+            } elseif ($role === 'supervisor') {
+                abort_if(in_array($actor->id, $selfRecorders, true), 403, 'The supervisor must differ from every self-inspection recorder.');
+                abort_if(isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $actor->id, 403);
+                $verifier = app(UnitQualitySignature::class);
+                $signer = match ($method) {
+                    'session' => $actor,
+                    'badge' => $verifier->verifyBadge($actor, $credentials['badge_code'] ?? ''),
+                    'pin', 'password' => $verifier->verifyInspectionCredential($actor, $actor->id, $method, $credentials['quality_credential'] ?? ''),
+                    default => throw ValidationException::withMessages(['quality_method' => 'Select a supported signature method.']),
+                };
+                abort_unless($signer->id === $actor->id, 403);
             } elseif ($terminal) {
                 $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
                 app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
@@ -271,7 +313,7 @@ class ProcessInspectionService
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
             }
             if ($role === 'mutual') {
-                Execution::require($recorders !== [] && ! in_array($signer->id, $recorders, true), 'The mutual checker must be a different person from every recorder.');
+                Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), 'The mutual checker must be a different person from every recorder.');
             }
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
             if ((clone $signature)->where(['signer_id' => $signer->id, 'payload_digest' => $digest])->exists()) {
@@ -279,7 +321,9 @@ class ProcessInspectionService
             }
             $signature->update(['invalidated_at' => now(), 'updated_at' => now()]);
             DB::table(self::SIGNATURES)->insert([...$key, 'role_type' => $role,
-                'role_label' => $sheet[$role.'_role'] ?? ($role === 'self' ? 'Self-check' : 'Mutual check'),
+                'role_label' => $sheet[$role.'_role'] ?? match ($role) {
+                    'self' => 'Self-check', 'mutual' => 'Mutual check', 'supervisor' => 'Supervisor',
+                },
                 'signer_id' => $signer->id, 'station_id' => $station, 'method' => $method, 'payload_digest' => $digest,
                 'signed_at' => now(), 'created_at' => now(), 'updated_at' => now()]);
             Execution::event($unit, $signer, 'inspection_signed', ['step' => $step, 'cycle' => $cycle, 'action_id' => $actionId,
@@ -352,7 +396,7 @@ class ProcessInspectionService
     public function evaluateGate(object $card, int $step, int $cycle, array $frozenActions): array
     {
         $gate = ['missing_items' => [], 'missing_photos' => [], 'invalid_evidence' => [],
-            'ng_items' => [], 'missing_signatures' => [], 'stale_signatures' => []];
+            'ng_items' => [], 'missing_ipqc_items' => [], 'ng_ipqc_items' => [], 'missing_signatures' => [], 'stale_signatures' => []];
         foreach (self::sheets($frozenActions) as $action) {
             $this->evaluateSheet($card, $step, $cycle, $action, $gate);
         }
@@ -364,8 +408,10 @@ class ProcessInspectionService
         $ready = ! array_filter($gate);
         $summary = match (true) {
             $ready => 'Inspection complete.',
+            $gate['ng_ipqc_items'] !== [] => 'IPQC verification contains failed items.',
             $gate['ng_items'] !== [] => 'Process inspection contains failed items.',
             $gate['missing_items'] !== [] => 'Required process inspection values are missing.',
+            $gate['missing_ipqc_items'] !== [] => 'Required IPQC verification is missing.',
             $gate['missing_photos'] !== [] => 'Required process inspection photos are missing.',
             $gate['invalid_evidence'] !== [] => 'Active process inspection evidence could not be verified.',
             default => 'Process inspection signatures are missing or stale.',
@@ -399,7 +445,9 @@ class ProcessInspectionService
         $actionId = $action['id'];
         $sheet = $action['parameters'];
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
-        $results = $this->active(self::RESULTS, $key)->pluck('verdict', 'item_id');
+        $results = $this->active(self::RESULTS, $key)->get(['inspector_role', 'item_id', 'verdict'])->groupBy('inspector_role');
+        $self = $results->get('self', collect())->pluck('verdict', 'item_id');
+        $ipqc = $results->get('ipqc', collect())->pluck('verdict', 'item_id');
         $photos = [];
         foreach ($this->active(self::EVIDENCE, $key)->orderBy('id')->get() as $evidence) {
             if ($file = $this->verifiedEvidence($evidence)) {
@@ -411,7 +459,8 @@ class ProcessInspectionService
         }
         foreach ($sheet['items'] as $item) {
             $id = $item['id'];
-            $verdict = $results[$id] ?? 'pending';
+            $verdict = $self[$id] ?? 'pending';
+            $ipqcVerdict = $ipqc[$id] ?? 'pending';
             $reference = ['action_id' => $actionId, 'item_id' => $id];
             if ($item['required'] && $verdict === 'pending') {
                 $gate['missing_items'][] = $reference;
@@ -419,7 +468,14 @@ class ProcessInspectionService
             if ($verdict === 'ng') {
                 $gate['ng_items'][] = $reference;
             }
-            if (($item['photo_policy'] === 'required' || ($item['photo_policy'] === 'required_on_ng' && $verdict === 'ng'))
+            if ($item['ipqc_verify'] ?? false) {
+                if ($ipqcVerdict === 'ng') {
+                    $gate['ng_ipqc_items'][] = [...$reference, 'inspector_role' => 'ipqc'];
+                } elseif ($ipqcVerdict !== 'ok') {
+                    $gate['missing_ipqc_items'][] = $reference;
+                }
+            }
+            if (($item['photo_policy'] === 'required' || ($item['photo_policy'] === 'required_on_ng' && in_array('ng', [$verdict, $ipqcVerdict], true)))
                 && ! isset($photos[$id])) {
                 $gate['missing_photos'][] = $reference;
             }
@@ -457,9 +513,10 @@ class ProcessInspectionService
             [$card, , $frozen] = app(UnitProductionService::class)->station($unit, $step, $station, $actor, shiftSupport: $shiftSupport);
             Execution::require(Execution::stepCycle($card, $step) === $cycle, 'The inspection cycle has changed.');
             $gate = $this->evaluateGate($card, $step, $cycle, StationActionSequence::actions($frozen));
-            Execution::require($gate['ng_items'] !== [], 'The inspection has no failed items.');
+            $failures = [...$gate['ng_items'], ...$gate['ng_ipqc_items']];
+            Execution::require($failures !== [], 'The inspection has no failed items.');
 
-            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $gate['ng_items'], $station, $actor);
+            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $failures, $station, $actor);
         });
     }
 
@@ -573,7 +630,8 @@ class ProcessInspectionService
             return $item;
         });
 
-        return ['cycle' => $cycle, 'items' => $items,
+        return ['cycle' => $cycle, 'items' => $items->where('inspector_role', 'self')->values(),
+            'ipqc_items' => $items->where('inspector_role', 'ipqc')->values(),
             'evidences' => $this->evidenceRows($query(self::EVIDENCE)),
             'signatures' => $query(self::SIGNATURES)->orderBy('id')->get()];
     }
