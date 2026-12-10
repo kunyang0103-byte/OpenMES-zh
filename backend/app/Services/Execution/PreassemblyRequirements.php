@@ -57,7 +57,7 @@ class PreassemblyRequirements
                 foreach ($rows as $row) {
                     $qty = $this->milli($row['qty']) * (int) $feeder['quantity'];
                     $index = collect($direct)->search(fn ($item) => $item['code'] === $row['code'] && $item['revision'] === $row['revision']
-                        && (int) $item['step'] === $step['number']);
+                        && (int) $item['step'] === $step['number'] && Execution::requiresMaterialBinding($item));
                     Execution::require($index !== false && $this->milli($direct[$index]['qty']) >= $qty,
                         '预装件 '.$feeder['item_code'].' 的 '.$row['code'].' 与并入工序 ERP BOM 的版本或数量不符。');
                     $direct[$index]['qty'] = ($this->milli($direct[$index]['qty']) - $qty) / 1000;
@@ -75,7 +75,7 @@ class PreassemblyRequirements
             Execution::require($this->milli($direct[$index]['qty']) === 0, '模组 '.$code.' 的通用预装应装数必须与 ERP 模组行完全一致。');
         }
 
-        return [$steps, array_values(array_filter($direct, fn ($row) => $this->milli($row['qty']) > 0))];
+        return [$steps, array_values(array_filter($direct, fn ($row) => ! Execution::requiresMaterialBinding($row) || $this->milli($row['qty']) > 0))];
     }
 
     public function slot(int $release, int $step, string $key): array

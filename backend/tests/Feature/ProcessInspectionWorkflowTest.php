@@ -15,7 +15,9 @@ use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\UnitQualityService;
 use App\Services\Media\ImageSanitizer;
+use App\Services\Traceability\ShippedUnitTrace;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -82,6 +84,80 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->assertContains($failure, $gate['missing_photos']);
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'screw_1_torque', 'numeric_value' => 15.2, 'verdict' => 'ng']);
         $this->finish()->assertUnprocessable()->assertJsonValidationErrors('execution');
+    }
+
+    public function test_signed_concession_clears_only_the_signed_ng_and_is_visible_in_shipped_trace(): void
+    {
+        $this->launch();
+        $this->record($this->values('15.2'))->assertOk();
+        $this->requiredPhotos();
+        $this->photo('screw_1_torque')->assertOk();
+        $this->check('self')->assertOk();
+        $this->check('mutual', 'quality')->assertOk();
+        $this->action('inspection_ng_hold')->assertOk();
+        $hold = DB::table('execution_holds')->where('kind', ProcessInspectionService::HOLD_KIND)->sole();
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $this->unit->fresh()->status);
+        $payload = ['unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Approved engineering variance', 'disposition' => 'concession'];
+        $clear = '/api/mes/v1/quality/holds/clear';
+        $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertUnprocessable()->assertJsonValidationErrors('concession_ref');
+        $payload['concession_ref'] = 'CONCESSION-001';
+        $this->fixture['users']['operator']->givePermissionTo(Execution::QUALITY);
+        $this->asRole('operator')->postJson($clear.'/signature', $payload)->assertUnprocessable();
+        $signature = $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
+        $credentials = ['quality_challenge' => $signature, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
+        $this->postJson($clear, [...$payload, ...$credentials, 'concession_ref' => 'OTHER-REF'])->assertConflict();
+        $this->postJson($clear, [...$payload, ...$credentials])->assertOk()->assertJsonPath('data.hold.disposition_type', 'concession')
+            ->assertJsonPath('data.hold.concession_ref', 'CONCESSION-001')->assertJsonPath('data.hold.concession_approved_by', $this->fixture['users']['quality']->id);
+        unset($this->defaultCookies[config('session.cookie')]);
+        $this->assertSame(SerialUnit::STATUS_IN_PRODUCTION, $this->unit->fresh()->status);
+        $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'screw_1_torque', 'verdict' => 'ng']);
+        $this->assertTrue($this->unit->history()->get()->contains(fn ($row) => ($row->parameters['event'] ?? null) === 'concession_released'));
+        $this->finish()->assertRedirect()->assertSessionHasNoErrors();
+
+        $this->unit->update(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);
+        $reviewer = User::factory()->create(['tenant_id' => $this->unit->tenant_id]);
+        $reviewer->assignRole(ShippedUnitTrace::ROLE);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($reviewer)->getJson('/api/mes/v1/after-sales/unit?serial='.$this->unit->serial_no)->assertOk()
+            ->assertJsonPath('data.process_inspections.concessions.0.concession_ref', 'CONCESSION-001');
+    }
+
+    public function test_frozen_failure_routing_can_disable_concession(): void
+    {
+        $this->launch(['mode' => 'quality_review', 'allow_concession' => false]);
+        $this->record($this->values('15.2'))->assertOk();
+        $this->action('inspection_ng_hold')->assertOk();
+        $hold = DB::table('execution_holds')->where('kind', ProcessInspectionService::HOLD_KIND)->sole();
+        $response = $this->asRole('quality')->postJson('/api/mes/v1/quality/holds/clear/signature', [
+            'unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Request disposition',
+            'disposition' => 'concession', 'concession_ref' => 'CONCESSION-002',
+        ])->assertUnprocessable();
+        $this->assertStringContainsString('当前工艺不允许', $response->json('message'));
+    }
+
+    public function test_ipqc_concession_releases_only_the_signed_cycle(): void
+    {
+        $this->launch();
+        $quality = app(UnitQualityService::class);
+        $quality->ipqc($this->unit, 2, false, false, 'First inspection failed', $this->fixture['users']['quality'], $this->station);
+        $card = Execution::card($this->unit);
+        $hold = DB::table('execution_holds')->where('kind', 'ipqc')->sole();
+        $this->assertFalse(UnitQualityService::ipqcAccepted($card, 2, 1));
+        $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $disposition = ['unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Approved limit variance',
+            'disposition' => 'concession', 'concession_ref' => 'CONCESSION-IPQC'];
+        $url = '/api/mes/v1/quality/holds/clear';
+        $challenge = $this->asRole('supervisor')->postJson($url.'/signature', $disposition)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
+        $this->postJson($url, [...$disposition, 'quality_challenge' => $challenge, 'quality_method' => 'password',
+            'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk();
+        $this->assertTrue(UnitQualityService::ipqcAccepted($card, 2, 1));
+        $this->assertFalse(UnitQualityService::ipqcAccepted($card, 2, 2));
+        $quality->ipqc($this->unit->fresh(), 2, false, false, 'Later inspection failed', $this->fixture['users']['quality'], $this->station);
+        $this->assertFalse(UnitQualityService::ipqcAccepted($card, 2, 1));
+        $this->assertSame(SerialUnit::STATUS_BLOCKED, $this->unit->fresh()->status);
     }
 
     public function test_underscore_app_locale_and_restored_language_keep_inspection_blockers_in_chinese(): void
@@ -571,9 +647,13 @@ class ProcessInspectionWorkflowTest extends TestCase
         ]);
     }
 
-    private function launch(): void
+    private function launch(?array $failureRouting = null): void
     {
-        ProcessInspectionFixture::publish($this->fixture, $this->design());
+        $design = $this->design();
+        if ($failureRouting !== null) {
+            $design['steps'][1]['failure_routing'] = $failureRouting;
+        }
+        ProcessInspectionFixture::publish($this->fixture, $design);
         [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'INSPECTION-WORKFLOW');
         $serial = 'INSPECTION-SN';
         $station = $this->fixture['stations'][0]->id;

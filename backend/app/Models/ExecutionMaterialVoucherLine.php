@@ -16,6 +16,7 @@ class ExecutionMaterialVoucherLine extends Model
     protected function casts(): array
     {
         return [
+            'is_consumable' => 'boolean',
             'qty_requested' => 'decimal:4',
             'qty_issued' => 'decimal:4',
             'qty_received' => 'decimal:4',

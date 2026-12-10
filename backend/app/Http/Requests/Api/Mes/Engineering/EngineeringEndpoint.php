@@ -27,13 +27,14 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Throwable;
 
-/** The engineering endpoints use the web session and always answer in JSON. */
+/** Authenticate engineering endpoints with the web session and return JSON errors. */
 class EngineeringEndpoint
 {
-    public function handle(Request $request, Closure $next, string $grant = 'engineer'): JsonResponse
+    public function handle(Request $request, Closure $next, string $grant = 'engineer'): Response
     {
         $request->headers->set('Accept', 'application/json');
 
@@ -141,6 +142,11 @@ class EngineeringEndpoint
             }
             $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
             abort_if($id === false, 404);
+            if ($name === 'media') {
+                $route->setParameter($name, $id);
+
+                continue;
+            }
             $query = match ($name) {
                 'product' => ProductType::where('tenant_id', $tenantId),
                 'revision' => ProductRevision::whereHas('productType', fn ($products) => $products->where('tenant_id', $tenantId)),

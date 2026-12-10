@@ -10,6 +10,39 @@ use Illuminate\Support\Facades\Validator;
 
 class RouteRequirements
 {
+    public static function routeSop(array $route): array
+    {
+        return self::filledKeys($route, ['doc_code', 'doc_revision', 'general_standards']);
+    }
+
+    public static function stepSop(array $step): array
+    {
+        $sop = self::filledKeys($step, [
+            'stage', 'safety_notes', 'ppe', 'tools', 'consumables', 'sop_media_ids', 'min_operators',
+            'required_certifications', 'role_headcount', 'cross_role_stations',
+        ]);
+        foreach (['min_operators', 'role_headcount'] as $key) {
+            if (isset($sop[$key])) {
+                $sop[$key] = (int) $sop[$key];
+            }
+        }
+        foreach (['ppe', 'tools', 'consumables', 'required_certifications', 'cross_role_stations'] as $key) {
+            if (isset($sop[$key])) {
+                $sop[$key] = array_values($sop[$key]);
+            }
+        }
+        if (isset($sop['sop_media_ids'])) {
+            $sop['sop_media_ids'] = array_values(array_unique(array_map('intval', $sop['sop_media_ids'])));
+        }
+
+        return $sop;
+    }
+
+    private static function filledKeys(array $source, array $keys): array
+    {
+        return array_filter(array_intersect_key($source, array_flip($keys)), fn ($value) => filled($value));
+    }
+
     /** Validate the template's traveler metadata before quality approves the recipe. */
     public function freeze(array $meta, int $lineId): array
     {

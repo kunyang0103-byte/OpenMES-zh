@@ -107,32 +107,57 @@ class StationTerminalWork
 
     private function deskJob(array $job, Workstation $station, User $actor, ?string $waiting = null): array
     {
-        $job['reference_photos'] = $this->referencePhotos($job, $station, $actor)->map(fn (ProcessTemplatePhoto $photo) => [
+        $plan = Execution::plan($job['release']);
+        $step = Execution::step($plan, $job['step']);
+        $job['reference_photos'] = $this->referencePhotos($job, $station, $actor, $step)->map(fn (ProcessTemplatePhoto $photo) => [
             'id' => $photo->id, 'caption' => $photo->caption,
             'url' => route('station-terminal.reference-photo', [
                 'order' => $job['order_id'], 'step' => $job['step'], 'photo' => $photo->id, 'unit' => $job['unit'],
             ], false),
         ])->all();
+        $job += RouteRequirements::stepSop($step) + RouteRequirements::routeSop($plan);
+        $job['sop_media'] = RouteSopMedia::references(
+            $step, $this->sopMedia($job, $station, $actor, $step),
+            fn (int $id) => route('station-terminal.sop-media', [
+                'media' => $id, 'unit' => $job['unit'], 'order' => $job['order_id'], 'step' => $job['step'],
+            ], false),
+        );
 
         return compact('job', 'waiting');
     }
 
-    public function referencePhotos(array $job, Workstation $station, User $actor): Collection
+    public function sopMedia(array $job, Workstation $station, User $actor, ?array $step = null): Collection
     {
-        $order = $this->orders($station, $actor)->find($job['order_id']);
-        if (! $order) {
+        $step ??= Execution::step(Execution::plan($job['release']), $job['step']);
+        if (empty($step['sop_media_ids']) || ! $this->canReadReference($job, $step, $station, $actor)) {
             return collect();
         }
-        $step = Execution::step(Execution::plan($job['release']), $job['step']);
-        if (! $this->qualified($order, $step, $station, $actor)) {
-            return collect();
+
+        return RouteSopMedia::forRelease($job['release'], $actor->tenant_id, [$step]);
+    }
+
+    private function canReadReference(array $job, array $step, Workstation $station, User $actor): bool
+    {
+        $order = $this->orders($station, $actor)->find($job['order_id']);
+        if (! $order || ! $this->qualified($order, $step, $station, $actor)) {
+            return false;
         }
         if ($job['unit'] !== null) {
             $card = DB::table('execution_cards')->where('serial_unit_id', $job['unit'])
                 ->where('work_order_id', $order->id)->where('release_id', $job['release'])->first();
             if (! $card || (($assigned = $this->assignments->actual($card, $step)) !== null && $assigned !== $station->id)) {
-                return collect();
+                return false;
             }
+        }
+
+        return true;
+    }
+
+    public function referencePhotos(array $job, Workstation $station, User $actor, ?array $step = null): Collection
+    {
+        $step ??= Execution::step(Execution::plan($job['release']), $job['step']);
+        if (! $this->canReadReference($job, $step, $station, $actor)) {
+            return collect();
         }
 
         $template = DB::table('execution_releases as r')->join('product_revisions as v', 'v.id', '=', 'r.product_revision_id')
@@ -294,6 +319,7 @@ class StationTerminalWork
     private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?string $session): ?array
     {
         if (! $unit->serial_no || $card->fqc_at || ! Execution::can($actor, Execution::FINAL)
+            || (empty($plan['fqc']) && ($plan['end_mode'] ?? null) === 'semi_finished')
             || ! $this->permanent($unit->workOrder, $actor) || PreassemblyInventory::isBranchOrder($unit->work_order_id)) {
             return null;
         }
@@ -401,8 +427,7 @@ class StationTerminalWork
                 'measurement_definitions' => $canEnterManually ? $policy['measurements'] : []];
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
-            && ! DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'],
-                'cycle' => Execution::stepCycle($card, $step['number'])])->latest('id')->value('passed')) {
+            && ! UnitQualityService::ipqcAccepted($card, $step['number'], Execution::stepCycle($card, $step['number']))) {
             $canInspect = Execution::can($actor, Execution::QUALITY) && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor);
 
             return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成本台必检巡检'];

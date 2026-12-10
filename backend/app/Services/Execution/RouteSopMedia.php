@@ -1,0 +1,68 @@
+<?php
+
+namespace App\Services\Execution;
+
+use Closure;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class RouteSopMedia
+{
+    public static function forRevision(int $revision, ?int $tenantId): Builder
+    {
+        return DB::table('execution_route_sop_media')->where('tenant_id', $tenantId)->where('product_revision_id', $revision);
+    }
+
+    public static function validateSteps(int $revision, ?int $tenantId, array $steps): void
+    {
+        $ids = self::ids($steps);
+        if ($ids !== []) {
+            Execution::require(self::forRevision($revision, $tenantId)->whereIn('id', $ids)->count() === count($ids),
+                '作业指导图片不存在，或不属于当前组织的产品版本。');
+        }
+    }
+
+    public static function ids(array $steps): array
+    {
+        return array_values(array_unique(array_merge(...array_column($steps, 'sop_media_ids'))));
+    }
+
+    public static function forRelease(int $release, ?int $tenantId, array $steps): Collection
+    {
+        $ids = self::ids($steps);
+        if ($ids === []) {
+            return collect();
+        }
+
+        $revision = DB::table('execution_releases')->where('id', $release)->value('product_revision_id');
+        if ($revision === null) {
+            return collect();
+        }
+
+        return self::forRevision($revision, $tenantId)->whereIn('id', $ids)->orderBy('sort_order')->orderBy('id')->get()->keyBy('id');
+    }
+
+    public static function references(array $step, Collection $media, Closure $url): array
+    {
+        return $media->only($step['sop_media_ids'] ?? [])->map(fn ($row) => [
+            'id' => $row->id, 'caption' => $row->caption, 'url' => $url($row->id),
+        ])->values()->all();
+    }
+
+    public static function stream(object $media): StreamedResponse
+    {
+        $bytes = Storage::disk($media->disk)->get($media->path);
+        abort_unless(is_string($bytes) && strlen($bytes) === (int) $media->size_bytes
+            && hash_equals($media->sha256, hash('sha256', $bytes)), 404);
+
+        return response()->stream(fn () => print ($bytes), 200, [
+            'Content-Type' => $media->mime_type,
+            'Content-Length' => (string) $media->size_bytes,
+            'X-Content-Type-Options' => 'nosniff',
+            'Cache-Control' => 'private, no-store',
+        ]);
+    }
+}

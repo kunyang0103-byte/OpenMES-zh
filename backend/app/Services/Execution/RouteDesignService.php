@@ -48,17 +48,17 @@ class RouteDesignService
             ->findOrFail($id);
     }
 
-    public function start(ProductRevision $revision, User $actor, ?int $version): void
+    public function start(ProductRevision $revision, User $actor, ?int $version, ?string $blueprint = null): void
     {
         Execution::authorize($actor, Execution::ENGINEER);
         Execution::require($revision->isReleased() && (bool) $revision->process_template_id, '请先通过产品模板发布产品版本。');
-        DB::transaction(function () use ($revision, $actor, $version) {
+        DB::transaction(function () use ($revision, $actor, $version, $blueprint) {
             ProcessTemplate::whereKey($revision->process_template_id)->lockForUpdate()->firstOrFail();
             $revision = $this->lockRevision($revision, $actor);
             $query = self::versions($revision->id);
             Execution::require(! (clone $query)->where('version', 0)->exists(), '该产品已有一份草稿，请先完成或删除当前草稿。');
             $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : self::latest($revision->id);
-            $design = $source ? self::definition($source) : $this->seed($revision);
+            $design = $source ? self::definition($source) : $this->seedBlueprint($revision, $blueprint);
             DB::table('execution_route_versions')->insert([
                 'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
                 'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),
@@ -67,6 +67,15 @@ class RouteDesignService
                 'created_at' => now(), 'updated_at' => now(),
             ]);
         });
+    }
+
+    protected function seedBlueprint(ProductRevision $revision, ?string $blueprint): array
+    {
+        if ($blueprint !== null) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['blueprint' => 'The selected route blueprint is unavailable.']);
+        }
+
+        return $this->seed($revision);
     }
 
     private function seed(ProductRevision $revision): array

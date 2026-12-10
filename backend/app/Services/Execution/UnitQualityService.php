@@ -28,7 +28,7 @@ class UnitQualityService
             // Structured inspection release signs off the entire sheet, including its photos and signatures.
             $hold = DB::table('execution_holds')->where([
                 'id' => $structuredHoldId, 'card_id' => $card->id, 'kind' => 'process_inspection',
-            ])->whereNotNull('cleared_at')->firstOrFail();
+            ])->whereNotNull('cleared_at')->whereNull('disposition_type')->firstOrFail();
             Execution::require(($rework->inspection_hold_id ?? null) === $hold->id && $rework->test_step === $hold->step_no
                 && ! Execution::unitStep($plan, $hold->step_no)['test']
                 && $hold->inspection_cycle !== null && Execution::stepCycle($card, $hold->step_no) > $hold->inspection_cycle
@@ -100,16 +100,16 @@ class UnitQualityService
         DB::table('execution_ipqc')->insert(['card_id' => $card->id, 'step_no' => $number, 'cycle' => $cycle, 'passed' => $passed,
             'observations' => $notes, 'inspector_id' => $actor->id, 'created_at' => now()]);
         if (! $passed) {
-            $this->hold($card, $number, $batchScope, 'ipqc', $notes, $actor);
+            $this->hold($card, $number, $batchScope, 'ipqc', $notes, $actor, $cycle);
         }
         Execution::event($unit, $actor, 'ipqc', ['step' => $number, 'pass' => $passed, 'scope' => $batchScope ? 'batch' : 'unit', 'notes' => $notes], $station);
     }
 
-    private function hold(object $card, int $step, bool $batchScope, string $kind, string $reason, User $actor): void
+    private function hold(object $card, int $step, bool $batchScope, string $kind, string $reason, User $actor, ?int $cycle = null): void
     {
         $key = ['batch_id' => $card->batch_id, 'card_id' => $batchScope ? null : $card->id, 'kind' => $kind, 'step_no' => $step];
         if (! DB::table('execution_holds')->where($key)->whereNull('cleared_at')->exists()) {
-            DB::table('execution_holds')->insert([...$key, 'reason' => $reason, 'raised_by' => $actor->id, 'created_at' => now()]);
+            DB::table('execution_holds')->insert([...$key, 'inspection_cycle' => $cycle, 'reason' => $reason, 'raised_by' => $actor->id, 'created_at' => now()]);
         }
         $this->applyHold($card, $batchScope, $actor);
     }
@@ -161,8 +161,25 @@ class UnitQualityService
         } else {
             $hold = $holds->where('id', $data['hold_id'])->whereIn('kind', ['ipqc', ProcessInspectionService::HOLD_KIND])->lockForUpdate()->firstOrFail();
             $payload = ['reason' => $data['reason']];
-            if ($hold->kind === ProcessInspectionService::HOLD_KIND && ! $hold->cleared_at) {
-                $payload += $this->processInspectionRelease($card, $hold);
+            if (($data['disposition'] ?? null) === 'concession') {
+                $payload = $this->concessionPayload($card, $hold, $actor, $data['reason'], $data['concession_ref']);
+            } elseif (! $hold->cleared_at) {
+                if ($hold->kind === ProcessInspectionService::HOLD_KIND) {
+                    $payload += $this->processInspectionRelease($card, $hold);
+                } elseif ($hold->card_id !== null) {
+                    $plan = Execution::plan($card->release_id);
+                    $step = Execution::unitStep($plan, $hold->step_no);
+                    $work = Execution::openRework($card);
+                    $configuredRecheck = in_array($step['failure_routing']['mode'] ?? null, [QualityDispositionRule::DIRECT_RECHECK, QualityDispositionRule::ROUTE_BACK], true);
+                    if ($configuredRecheck || $work?->inspection_hold_id === $hold->id) {
+                        $cycle = Execution::stepCycle($card, $hold->step_no);
+                        $this->assertCascadeRechecked($card, $plan, $step);
+                        $last = DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $hold->step_no, 'cycle' => $cycle])->latest('id')->first();
+                        Execution::require($work?->inspection_hold_id === $hold->id && $work->status === 'awaiting_retest' && $last?->passed,
+                            '请先完成返工并取得本轮合格巡检记录。');
+                        $payload += ['inspection_cycle' => $cycle, 'ipqc_id' => $last->id];
+                    }
+                }
             }
         }
 
@@ -181,13 +198,68 @@ class UnitQualityService
         }
         if ($hold) {
             Execution::require(! $hold->cleared_at, '该巡检冻结已解除。');
-            $this->clearInspectionHold($unit, $card, $hold, $payload, $actor, $signatureId);
+            if (($payload['disposition'] ?? null) === 'concession') {
+                $this->releaseConcession($unit, $card, $hold, $payload, $actor, $signatureId);
+            } else {
+                $this->clearInspectionHold($unit, $card, $hold, $payload, $actor, $signatureId);
+            }
         } else {
             Execution::require(! $card->fqc_at, '本台已完成 FQC 放行。');
             $this->signFinal($unit, $card, $plan, $inspectionSteps, $packing, $data['checks'], $actor, $signatureId, $station);
         }
 
         return null;
+    }
+
+    private function concessionPayload(object $card, object $hold, User $actor, string $reason, string $reference): array
+    {
+        Execution::require(filled($reference) && mb_strlen($reference) <= 200, '请填写让步接收批准单号。');
+        Execution::require((int) $hold->raised_by !== $actor->id, '让步接收必须由独立的质量人员批准。');
+        $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)
+            ->when($hold->card_id, fn ($q) => $q->where('id', $hold->card_id))->pluck('release_id')->unique();
+        foreach ($cards as $releaseId) {
+            $step = Execution::unitStep(Execution::plan($releaseId), $hold->step_no);
+            Execution::require($step['failure_routing']['allow_concession'] ?? true, '当前工艺不允许对此工序让步接收。');
+        }
+        $payload = ['reason' => $reason, 'disposition' => 'concession', 'concession_ref' => $reference,
+            'inspection_cycle' => (int) ($hold->inspection_cycle ?? Execution::stepCycle($card, $hold->step_no))];
+        Execution::require($hold->card_id === null || ($payload['inspection_cycle'] === Execution::stepCycle($card, $hold->step_no)
+            && ! Execution::openRework($card)), '返工已开始或检验周期已变化，不能让步放行原检验。');
+        if ($hold->kind === ProcessInspectionService::HOLD_KIND) {
+            $step = Execution::unitStep(Execution::plan($card->release_id), $hold->step_no);
+            $inspection = app(ProcessInspectionService::class);
+            $actions = StationActionSequence::actions($step);
+            $gate = $inspection->evaluateGate($card, $hold->step_no, $payload['inspection_cycle'], $actions);
+            Execution::require($gate['missing_photos'] === [] && $gate['invalid_evidence'] === [], '请先补齐并核验过程检验照片。');
+            $payload['inspection_digests'] = $inspection->sheetDigests($card, $hold->step_no, $payload['inspection_cycle'], $actions);
+        }
+
+        return $payload;
+    }
+
+    private function releaseConcession(SerialUnit $unit, object $card, object $hold, array $payload, User $actor, string $signatureId): void
+    {
+        DB::table('execution_holds')->where('id', $hold->id)->update([
+            'disposition_type' => 'concession', 'concession_ref' => $payload['concession_ref'], 'concession_approved_by' => $actor->id,
+            'inspection_cycle' => $payload['inspection_cycle'], 'cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $payload['reason'],
+        ]);
+        $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when($hold->card_id, fn ($q) => $q->where('id', $hold->card_id))->get();
+        foreach ($cards as $affected) {
+            $this->syncStatus($affected);
+        }
+        Execution::event($unit, $actor, 'concession_released', ['hold' => $hold->id, 'step' => $hold->step_no, 'signature_id' => $signatureId, ...$payload]);
+    }
+
+    public static function ipqcAccepted(object $card, int $step, int $cycle): bool
+    {
+        $last = DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle])->latest('id')->first();
+        if (! $last || $last->passed) {
+            return (bool) $last;
+        }
+        $hold = DB::table('execution_holds')->where(['batch_id' => $card->batch_id, 'step_no' => $step, 'kind' => 'ipqc', 'inspection_cycle' => $cycle])
+            ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->latest('id')->first();
+
+        return $hold?->disposition_type === 'concession' && $hold->cleared_at >= $last->created_at;
     }
 
     private function clearInspectionHold(SerialUnit $unit, object $card, object $hold, array $payload, User $actor, string $signatureId): void
@@ -206,6 +278,10 @@ class UnitQualityService
             return;
         }
         DB::table('execution_holds')->where('id', $hold->id)->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => $reason]);
+        if (isset($payload['ipqc_id'])) {
+            DB::table('execution_reworks')->where('id', Execution::openRework($card)->id)
+                ->update(['status' => 'closed', 'closed_at' => now(), 'updated_at' => now()]);
+        }
         $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when($hold->card_id, fn ($q) => $q->where('id', $hold->card_id))->get();
         foreach ($cards as $affected) {
             $this->syncStatus($affected);
@@ -219,11 +295,14 @@ class UnitQualityService
         $cycle = Execution::stepCycle($card, $hold->step_no);
         Execution::require($work && $work->inspection_hold_id && $work->test_step === $hold->step_no
             && $work->status === 'awaiting_retest' && $cycle > $hold->inspection_cycle, 'Complete rework and re-inspect the unit before releasing this hold.');
-        $step = Execution::unitStep(Execution::plan($card->release_id), $hold->step_no);
+        $plan = Execution::plan($card->release_id);
+        $step = Execution::unitStep($plan, $hold->step_no);
+        $this->assertCascadeRechecked($card, $plan, $step);
         $actions = ProcessInspectionService::sheets(StationActionSequence::actions($step));
         $inspection = app(ProcessInspectionService::class);
         $gate = $inspection->evaluateGate($card, $hold->step_no, $cycle, $actions);
         Execution::require($actions !== [] && $gate['ready'], $gate['summary']);
+
         return ['inspection_cycle' => $cycle, 'inspection_digests' => $inspection->sheetDigests($card, $hold->step_no, $cycle, $actions)];
     }
 
@@ -297,11 +376,21 @@ class UnitQualityService
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $repairStep = Execution::unitStep($plan, $target);
         $test = Execution::unitStep($plan, $retest);
-        $inspectionHold = $disposition !== null ? null : Execution::holds($card)->where([
+        $structuredHold = $disposition !== null ? null : Execution::holds($card)->where([
             'card_id' => $card->id, 'step_no' => $retest, 'kind' => ProcessInspectionService::HOLD_KIND,
             'inspection_cycle' => Execution::stepCycle($card, $retest),
         ])->value('id');
-        if ($inspectionHold) {
+        $failureRouting = $test['failure_routing'] ?? null;
+        $ipqcHold = $failureRouting && $disposition === null ? Execution::holds($card)->where([
+            'card_id' => $card->id, 'step_no' => $retest, 'kind' => 'ipqc',
+        ])->value('id') : null;
+        $inspectionHold = $structuredHold ?? $ipqcHold;
+        if ($failureRouting && $disposition === null && $failureRouting['mode'] !== QualityDispositionRule::REVIEW) {
+            Execution::require($target === $failureRouting['target_step']
+                && ($inspectionHold || Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $retest, 'kind' => 'test'])->exists()),
+                '返工或复检必须按本台锁定工艺处理实际不合格的工序。');
+        }
+        if ($structuredHold) {
             $gate = app(ProcessInspectionService::class)->evaluateGate($card, $retest, Execution::stepCycle($card, $retest), StationActionSequence::actions($test));
             $failedPhotos = array_filter([...$gate['missing_photos'], ...$gate['invalid_evidence']],
                 fn ($item) => in_array(['action_id' => $item['action_id'], 'item_id' => $item['item_id']], $gate['ng_items'], true));
@@ -320,6 +409,10 @@ class UnitQualityService
         $station = app(StationAssignments::class)->actual($card, $repairStep);
         $policy = $inspectionHold ? ['inspection_hold_id' => $inspectionHold] : [];
         $status = 'open';
+        if ($disposition === null && ($failureRouting['mode'] ?? null) === QualityDispositionRule::DIRECT_RECHECK) {
+            $status = 'awaiting_retest';
+            $policy['repaired_at'] = now();
+        }
         if ($disposition !== null) {
             $mode = $disposition['mode'];
             Execution::require(($test['quality_disposition']['mode'] ?? null) === $mode
@@ -332,9 +425,15 @@ class UnitQualityService
         }
         DB::table('execution_reworks')->insert(['card_id' => $card->id, 'target_step' => $target, 'test_step' => $retest, 'reason' => $reason, 'status' => $status,
             'opened_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(), ...$policy]);
-        $this->invalidateRework($unit, $card, $plan, $target, $actor);
+        $cascade = $this->cascadeSteps($plan, $test);
+        $this->invalidateRework($unit, $card, $plan, $target, $actor, $cascade);
         if (! $inspectionHold) {
             $this->hold($card, $retest, false, 'test', $reason, $actor);
+        }
+        if ($cascade !== []) {
+            Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $retest])
+                ->when($inspectionHold, fn ($q) => $q->where('id', $inspectionHold), fn ($q) => $q->where('kind', 'test'))
+                ->update(['cascade_recheck_steps' => Execution::json($cascade)]);
         }
         app(UnitProductionService::class)->refreshProgress($unit->workOrder, $unit->batch);
         Execution::event($unit, $actor, 'serial_rework_open', ['target' => $target, 'retest' => $retest, 'reason' => $reason], $station);
@@ -347,9 +446,24 @@ class UnitQualityService
             ->update(['status' => 'retest_failed', 'closed_at' => now(), 'updated_at' => now()]) > 0;
     }
 
-    private function invalidateRework(SerialUnit $unit, object $card, array $plan, int $target, User $actor): void
+    private function cascadeSteps(array $plan, array $step): array
     {
-        $numbers = Execution::downstreamNumbers($plan, $target);
+        return array_values(array_intersect($step['failure_routing']['cascade_recheck_steps'] ?? [], array_column(Execution::unitSteps($plan), 'number')));
+    }
+
+    private function assertCascadeRechecked(object $card, array $plan, array $step): void
+    {
+        $required = array_diff($this->cascadeSteps($plan, $step), [$step['number']]);
+        if ($required !== []) {
+            $finished = DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $required)
+                ->whereNull('invalidated_at')->whereNotNull('finished_at')->pluck('step_no')->all();
+            Execution::require(! array_diff($required, $finished), '请先完成本次返工的全部连带复检工序。');
+        }
+    }
+
+    private function invalidateRework(SerialUnit $unit, object $card, array $plan, int $target, User $actor, array $cascade = []): void
+    {
+        $numbers = array_values(array_unique([...Execution::downstreamNumbers($plan, $target), ...$cascade]));
         $graph = Execution::hasGraph($plan);
         app(StationAssignments::class)->interrupt($card, $graph ? $numbers : null);
         app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
@@ -461,14 +575,17 @@ class UnitQualityService
                 && $tested->gte(Carbon::parse($rw->repaired_at)->startOfSecond()),
                 '请在本次返工登记完成后，按工艺顺序测试。');
         }
-        $simulated=($entry->parameters['source'] ?? '') === 'local_training_simulator';
-        Execution::require(! $simulated || LocalTrainingTester::enabledFor($unit),'该现场接口未启用本机演练测试。');
+        $simulated = ($entry->parameters['source'] ?? '') === 'local_training_simulator';
+        Execution::require(! $simulated || LocalTrainingTester::enabledFor($unit), '该现场接口未启用本机演练测试。');
         Execution::require(! $simulated || empty($rw->disposition_mode), '受控复测须记录实际测试报告。');
         if (! empty($step['quality_disposition']) && ! ($report['reviewed'] ?? false)) {
             QualityDispositionService::assertReportIntakeAllowed($card, $step);
         }
         Execution::require(! TestReportPolicy::configured($step) || $report || $simulated, '请通过本台测试任务接收设备报告或按工艺获准手录。');
         $verdict = $report['effective_verdict'] ?? $entry->result;
+        if ($rw && $rw->test_step === $step['number'] && $verdict === 'pass') {
+            $this->assertCascadeRechecked($card, $plan, $step);
+        }
         $source = $report['source'] ?? ($proof ? 'manual' : ($simulated ? 'simulation' : 'device'));
         $last = DB::table('execution_tests')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle])->orderByDesc('tested_at')->orderByDesc('id')->first();
         DB::table('execution_tests')->insert(['card_id' => $card->id, 'history_id' => $entry->id, 'step_no' => $step['number'], 'cycle' => $cycle,
@@ -483,7 +600,7 @@ class UnitQualityService
                 QualityDispositionService::linkFailure($card, $step, (int) $report['id']);
             }
             if ($rw && ! $rw->inspection_hold_id && (empty($rw->disposition_mode) || ! $this->closeConfiguredRetest($card, $step['number']))) {
-                $this->invalidateRework($unit, $card, $plan, $rw->target_step, $actor);
+                $this->invalidateRework($unit, $card, $plan, $rw->target_step, $actor, $this->cascadeSteps($plan, $step));
                 DB::table('execution_reworks')->where('id', $rw->id)->update(['status' => 'open', 'claimed_by' => null, 'claimed_at' => null, 'repaired_at' => null, 'updated_at' => now()]);
                 app(UnitProductionService::class)->refreshProgress($unit->workOrder, $unit->batch);
             }
@@ -510,8 +627,7 @@ class UnitQualityService
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number']])->whereNull('invalidated_at')->whereNotNull('finished_at')->first();
             Execution::require((bool) $pass, '缺少有效的逐台完工记录。');
             if ($step['ipqc_every'] > 0 && (($card->ordinal - 1) % $step['ipqc_every']) === 0) {
-                $last = DB::table('execution_ipqc')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $pass->cycle])->latest('id')->first();
-                Execution::require($last && $last->passed, '该工序最近的必检记录未通过。');
+                Execution::require(self::ipqcAccepted($card, $step['number'], $pass->cycle), '该工序最近的必检记录未通过。');
             }
         }
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');

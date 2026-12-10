@@ -5,8 +5,8 @@ namespace App\Services\Execution;
 use App\Models\SerialUnit;
 use App\Models\User;
 use App\Services\Execution\Testing\TestReportService;
-use Illuminate\Support\Carbon;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 class StationActionSequence
@@ -19,6 +19,7 @@ class StationActionSequence
         if (! isset($step['id'])) {
             return [];
         }
+
         return array_values(array_filter($step['actions'] ?? [], fn ($action) => $action['kind'] !== 'order_preparation'));
     }
 
@@ -43,6 +44,7 @@ class StationActionSequence
         $record ??= json_decode($pass->production_record ?? '{}', true, 512, JSON_THROW_ON_ERROR);
         $signatures = DB::table('execution_route_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'],
             'cycle' => Execution::stepCycle($card, $step['number']), 'kind' => 'signer'])->pluck('task_key')->all();
+
         return $this->rows($step, $record, $signatures, function (string $kind, array $action) use ($unit, $card, $step, $record, $pass, $materials) {
             return match ($kind) {
                 'unit_label_confirm' => (bool) app(UnitLabelService::class)->record($card)?->confirmed_at,
@@ -80,8 +82,7 @@ class StationActionSequence
             $id = $action['id'];
             $kind = $action['kind'];
             $recorded = in_array($kind, self::MANUAL, true) ? isset($record['action_records'][$id]) : $evidence($kind, $action);
-            $pendingSigns = array_values(array_filter($signers, fn ($key) =>
-                in_array($key, [$id.'_1', $id.'_2'], true) && ! in_array($key, $signatures, true)));
+            $pendingSigns = array_values(array_filter($signers, fn ($key) => in_array($key, [$id.'_1', $id.'_2'], true) && ! in_array($key, $signatures, true)));
             $state = $blocked ? 'waiting' : ($recorded && $pendingSigns === [] ? 'done' : 'ready');
             $rows[] = [
                 'id' => $id, 'kind' => $kind, 'name' => $action['name'], 'parameters' => $action['parameters'],
@@ -124,8 +125,15 @@ class StationActionSequence
         $dates = $prerequisites->map(fn ($action) => $record['action_records'][$action['id']]['performed_at'] ?? null)
             ->filter()->values();
         $earlierSteps = Execution::predecessorNumbers($plan, $step['number']);
-        $dates->push(DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $earlierSteps)
-            ->whereNull('invalidated_at')->max('finished_at'));
+        $predecessorPasses = DB::table('execution_passes')->where('card_id', $card->id)->whereIn('step_no', $earlierSteps)
+            ->whereNull('invalidated_at');
+        if (Execution::hasGraph($plan) && ($step['join_mode'] ?? 'all') === 'any') {
+            $doneAtTest = $predecessorPasses->where('finished_at', '<=', $tested->copy()->endOfSecond())->pluck('step_no')->all();
+            Execution::require(collect(Execution::readyAfter($plan, $doneAtTest))->contains('number', $step['number']),
+                '测试实际时间早于前序动作的完成时间。');
+        } else {
+            $dates->push($predecessorPasses->max('finished_at'));
+        }
         $kinds = $prerequisites->pluck('kind');
         if ($kinds->contains('unit_label_confirm')) {
             $dates->push(app(UnitLabelService::class)->record($card)?->confirmed_at);

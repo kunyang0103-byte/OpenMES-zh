@@ -70,6 +70,11 @@ class Execution
         return $plan['direct_bom'] ?? $plan['bom'];
     }
 
+    public static function requiresMaterialBinding(array $item): bool
+    {
+        return ($item['supply_mode'] ?? 'factory_bind') === 'factory_bind';
+    }
+
     public static function step(array $plan, int $number): array
     {
         $step = collect($plan['steps'])->firstWhere('number', $number);
@@ -180,7 +185,14 @@ class Execution
 
         $pendingIds = array_column($pending, 'id');
 
-        return array_values(array_filter($pending, fn (array $step) => ! array_intersect($step['depends_on'], $pendingIds)));
+        return array_values(array_filter($pending, function (array $step) use ($pendingIds) {
+            $parents = $step['depends_on'];
+            $waiting = array_intersect($parents, $pendingIds);
+
+            return $parents === [] || (($step['join_mode'] ?? 'all') === 'any'
+                ? count($waiting) < count($parents)
+                : $waiting === []);
+        }));
     }
 
     public static function readyStep(object $card, array $plan, int $number): ?array

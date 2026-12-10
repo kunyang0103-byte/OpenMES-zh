@@ -117,7 +117,12 @@ class MaterialHandoffService
                 && $this->substitutes->projectMilliunits($approval, $before + $physical)->getDenominator()->isEqualTo(1),
                 'A fractional top-up must complete an installable quantity in the original written-off lot.');
         }
-        $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, $approval, $replacementCase !== null, $fractionalRedelivery);
+        if ($voucherLine?->is_consumable) {
+            Execution::require($approval === null && collect(Execution::directBom($plan))->contains(fn (array $line) => ($line['supply_mode'] ?? null) === 'factory_consumable' && $line['id'] === $lot->material_id
+                && $line['revision'] === $revision && $line['step'] === $voucherLine->step_no), '领料单与锁定 BOM 的工厂耗材不符。');
+        } else {
+            $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, $approval, $replacementCase !== null, $fractionalRedelivery);
+        }
         $available = app(WarehouseStockService::class)->available(['warehouse_id' => $lot->warehouse_id, 'material_id' => $lot->material_id, 'material_lot_id' => $lot->id]);
         Execution::require(min((float) $lot->quantity_available, $available) >= $qty, '所扫库位或批次库存不足。');
         $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_ISSUE, $actor, $ref);
@@ -272,7 +277,7 @@ class MaterialHandoffService
         $primary = (int) ($approval->primary_material_id ?? $actualId);
         $revision = $approval ? $approval->primary_revision : $actualRevision;
         $matches = fn (array $plan) => collect(Execution::directBom($plan))->where('id', $primary)
-            ->filter(fn ($line) => $line['revision'] === $revision);
+            ->filter(fn ($line) => $line['revision'] === $revision && Execution::requiresMaterialBinding($line));
         $counts = DB::table('execution_cards')->where('work_order_id', $order->id)->groupBy('release_id')
             ->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
         $currentReleaseId = (int) $order->execution_release_id;
@@ -284,7 +289,9 @@ class MaterialHandoffService
         Execution::require($capacity->isPositive(), '料号或版本未列入锁定 BOM。请注明差异并交工艺按原渠道取得替代批准。');
         // Trace-backed replacements have their own per-removal cap and never
         // consume capacity reserved for the original BOM quantities.
-        $budgeted = $this->postedTransfers($order->id)->whereNull('t.replacement_case_id');
+        $budgeted = $this->postedTransfers($order->id)->whereNull('t.replacement_case_id')
+            ->whereNotIn('t.id', DB::table('execution_transfers as issued')->join('execution_material_voucher_lines as vl', 'vl.id', '=', 'issued.voucher_line_id')
+                ->where('issued.work_order_id', $order->id)->where('vl.is_consumable', true)->select('issued.id'));
         $normal = (clone $budgeted)->join('material_lots as l', 't.material_lot_id', '=', 'l.id')
             ->where('t.work_order_id', $order->id)->where('l.material_id', $primary)->whereNull('t.substitute_approval_id')
             ->groupBy('l.id')->selectRaw('l.id, sum(t.quantity - t.returned_qty - t.written_off_qty) as net')->get();

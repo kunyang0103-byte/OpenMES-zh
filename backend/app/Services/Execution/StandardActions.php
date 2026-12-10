@@ -99,7 +99,7 @@ class StandardActions
     {
         return [
             $prefix => 'nullable|array:text,label,title,items,sign_policy,self_role,mutual_role,mutual_craft,mutual_reauth,rescan',
-            $prefix.'.text' => 'nullable|string|max:1500',
+            $prefix.'.text' => 'nullable|string|max:4000',
             $prefix.'.label' => 'nullable|string|max:100',
             $prefix.'.rescan' => 'sometimes|boolean',
             ...InspectionDefinition::rules($prefix),

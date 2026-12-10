@@ -381,7 +381,8 @@ class MaterialVoucherController extends Controller
             ...$this->header($voucher), 'lines_count' => $lines->count(), 'bad_part_case' => $badPart,
             'lines' => $lines->map(fn ($line) => [
                 ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
-                    'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes'),
+                    'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
+                    'supply_mode', 'is_consumable'),
                 'available_lots' => $lots->get($line->id, []),
                 'execution_transfers' => $byLine->get($line->id, collect()),
             ]),

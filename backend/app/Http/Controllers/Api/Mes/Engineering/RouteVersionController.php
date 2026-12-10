@@ -297,7 +297,8 @@ class RouteVersionController extends Controller
         $levels = [];
         foreach ($steps as $step) {
             $parents = $step['depends_on'];
-            $depth = $parents === [] ? 0 : 1 + max(array_map(fn ($parent) => $depths[$parent], $parents));
+            $parentDepths = array_map(fn ($parent) => $depths[$parent], $parents);
+            $depth = $parents === [] ? 0 : 1 + (($step['join_mode'] ?? 'all') === 'any' ? min($parentDepths) : max($parentDepths));
             $depths[$step['id']] = $depth;
             $levels[$depth][] = $step['id'];
         }
@@ -455,6 +456,7 @@ class RouteVersionController extends Controller
         return [
             ...$row, 'revision' => $row['revision'] ?? null,
             'qty' => rtrim(rtrim(number_format((float) $row['qty'], 3, '.', ''), '0'), '.'),
+            ...(isset($row['supplier_qty']) ? ['supplier_qty' => rtrim(rtrim(number_format((float) $row['supplier_qty'], 3, '.', ''), '0'), '.')] : []),
         ];
     }
 }

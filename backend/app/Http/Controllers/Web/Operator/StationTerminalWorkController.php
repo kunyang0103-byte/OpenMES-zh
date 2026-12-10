@@ -10,6 +10,7 @@ use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationTerminalExecution;
@@ -66,6 +67,28 @@ class StationTerminalWorkController
     public function inspectionPhoto(Request $request, int $evidence, ProcessInspectionService $inspection)
     {
         return $inspection->streamEvidence($evidence, $request->user(), $this->station($request));
+    }
+
+    public function sopMedia(Request $request, int $media)
+    {
+        $data = $request->validate([
+            'order' => 'required|integer|min:1', 'step' => 'required|integer|min:1', 'unit' => 'nullable|integer|min:1',
+        ]);
+        $station = $this->station($request);
+        $actor = $request->user();
+        $order = $this->work->orders($station, $actor)->findOrFail($data['order']);
+        $stepNumber = (int) $data['step'];
+        if (isset($data['unit'])) {
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->findOrFail($data['unit']);
+            $job = $this->work->forUnit($unit, $station, $actor, $stepNumber, $this->session($request));
+        } else {
+            $job = $this->work->orderJob($order, $station, $actor);
+        }
+        abort_unless($job && (int) $job['step'] === $stepNumber, 404);
+        $row = $this->work->sopMedia($job, $station, $actor)->get($media);
+        abort_unless($row, 404);
+
+        return RouteSopMedia::stream($row);
     }
 
     public function referencePhoto(Request $request, int $order, int $step, int $photo)

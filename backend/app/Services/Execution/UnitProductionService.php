@@ -238,7 +238,7 @@ class UnitProductionService
             if ($rw->inspection_hold_id) {
                 $otherHolds->whereNot(fn ($query) => $query->where([
                     'card_id' => $card->id, 'step_no' => $rw->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
-                ]));
+                ])->orWhere('id', $rw->inspection_hold_id));
             }
             Execution::require(! \App\Services\Quality\MaterialLotStopService::holds($unit), \App\Services\Quality\MaterialLotStopService::MESSAGE);
             Execution::require(empty($unit->extra_data['hold']) && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
@@ -487,7 +487,7 @@ class UnitProductionService
             }
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0 &&
-            ! DB::table('execution_ipqc')->where($key)->latest('id')->value('passed')) {
+            ! UnitQualityService::ipqcAccepted($card, $step['number'], $key['cycle'])) {
             $blockers[] = '等待质量员完成本台必检巡检。';
         }
 
@@ -561,6 +561,7 @@ class UnitProductionService
             ? $this->substitutes->line($plan, $next['number'], $approval->primary_material_id, $approval->primary_revision)
             : $this->substitutes->line($plan, $next['number'], (int) $actual, $revision);
         Execution::require((bool) $item, '实物料号或版本与当前锁定工序不符。存在差异时请注明原因，交工艺按原渠道办理。');
+        Execution::require(Execution::requiresMaterialBinding($item), '此物料无须逐台扫码安装。');
         app(RouteRequirements::class)->assertFeedersReady($card, $next);
         $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true, shiftSupport: $shiftSupport);
         $qty = (float) ($context['quantity'] ?? 1);

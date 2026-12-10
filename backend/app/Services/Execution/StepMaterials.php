@@ -159,7 +159,7 @@ class StepMaterials
 
     public function progress(array $plan, int $number, ?int $unitId, array $inventory, bool $includeIdentifiers = false): array
     {
-        $bom = Execution::directBom($plan);
+        $bom = array_filter(Execution::directBom($plan), Execution::requiresMaterialBinding(...));
         $installed = $unitId === null ? collect() : $inventory['installed']->get($unitId, collect());
         $occurrences = array_count_values(array_column($bom, 'id'));
         $items = [];

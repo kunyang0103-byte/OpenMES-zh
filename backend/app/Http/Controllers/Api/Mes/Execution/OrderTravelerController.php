@@ -20,6 +20,7 @@ use App\Services\Execution\OperatorHandoff;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
@@ -77,7 +78,15 @@ class OrderTravelerController
         abort_if($id !== null && ! $unit, 404);
         abort_if($request->validated('step') && ! $unit, 422, 'Select a unit before selecting a step.');
         $card = $unit ? Execution::card($unit) : null;
-        $plan = Execution::plan($card?->release_id ?? $order->execution_release_id);
+        $release = $card?->release_id ?? $order->execution_release_id;
+        $plan = Execution::plan($release);
+        $media = RouteSopMedia::forRelease($release, $actor->tenant_id, $plan['steps']);
+        foreach ($plan['steps'] as &$step) {
+            $step['sop_media'] = RouteSopMedia::references($step, $media, fn (int $id) => route('mes-execution.sop-media', [
+                'workOrder' => $workOrder, 'media' => $id, 'unit_id' => $unit?->id,
+            ], false));
+        }
+        unset($step);
         $steps = Execution::unitSteps($plan);
         $ready = $card ? Execution::readySteps($card, $plan) : [];
         $number = $request->validated('step') ?? ($ready[0]['number'] ?? null);
@@ -118,6 +127,7 @@ class OrderTravelerController
                 },
                 'station_id' => $card ? $assignments->actual($card, $step) : null,
                 'station_choices' => StationAssignments::stationIds($step), 'actions' => $actions,
+                'sop_media' => $step['sop_media'], ...RouteRequirements::stepSop($step),
             ];
         }
         $unitLabel = $unit ? $this->labels->forTraveler($unit, $card, $plan, $selected, $actor, $request->integer('station_id') ?: null) : null;
@@ -193,6 +203,24 @@ class OrderTravelerController
         $order = Execution::order($workOrder, $request->user(), lock: false);
 
         return app(TravelerDownloads::class)->reference($request->user(), $order->id);
+    }
+
+    public function sopMedia(Request $request, int $workOrder, int $media)
+    {
+        $actor = $request->user();
+        $order = Execution::order($workOrder, $actor, lock: false);
+        abort_unless($actor->can('view', $order), 403);
+        $data = $request->validate(['unit_id' => 'nullable|integer|min:1']);
+        $release = $order->execution_release_id;
+        if (isset($data['unit_id'])) {
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->findOrFail($data['unit_id']);
+            $release = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->value('release_id');
+        }
+        abort_unless($release, 404);
+        $row = RouteSopMedia::forRelease($release, $actor->tenant_id, Execution::plan($release)['steps'])->get($media);
+        abort_unless($row, 404);
+
+        return RouteSopMedia::stream($row);
     }
 
     public static function unitData(SerialUnit $unit): array

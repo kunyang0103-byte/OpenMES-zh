@@ -8,12 +8,14 @@ use App\Http\Requests\Api\Mes\Engineering\EmptyRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\ProductRequest;
+use App\Http\Requests\Api\Mes\Engineering\QuickStartRequest;
 use App\Http\Requests\Api\Mes\Engineering\RevisionRequest;
 use App\Http\Requests\Api\Mes\Engineering\TemplateRequest;
 use App\Models\BomItem;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -41,6 +43,41 @@ class ProductController extends Controller
         ]);
 
         return Api::ok($this->product($this->products($request)->findOrFail($product->id)), 201);
+    }
+
+    public function quickStart(QuickStartRequest $request, RouteDesignService $routes): JsonResponse
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::ENGINEER);
+        $data = $request->validated();
+
+        return DB::transaction(function () use ($routes, $actor, $data) {
+            $product = ProductType::where('tenant_id', $actor->tenant_id)->where('code', $data['code'])->lockForUpdate()->first();
+            if ($product && (! ($data['reuse_existing_product'] ?? false) || ! $product->is_active)) {
+                return Api::error(409, 'STATE_CONFLICT', 'Use a new product code or select an existing active product for reuse.');
+            }
+            $product ??= ProductType::create([
+                'tenant_id' => $actor->tenant_id, 'code' => $data['code'], 'name' => $data['name'],
+                'unit_of_measure' => $data['unit_of_measure'] ?? 'pcs', 'description' => $data['description'] ?? null, 'is_active' => true,
+            ]);
+            if ($this->revisions($product)->where('revision_code', $data['revision_code'])->exists()) {
+                return Api::error(409, 'STATE_CONFLICT', 'The product already has this revision code.');
+            }
+            $template = $product->processTemplates()->create([
+                'tenant_id' => $actor->tenant_id, 'name' => $data['template_name'] ?? $product->name,
+                'version' => (int) $product->processTemplates()->withTrashed()->max('version') + 1, 'is_active' => true,
+            ]);
+            $revision = ProductRevision::create([
+                'product_type_id' => $product->id, 'process_template_id' => $template->id, 'revision_code' => $data['revision_code'],
+                'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now(), 'released_by_id' => $actor->id,
+            ]);
+            $routes->start($revision, $actor, null, $data['blueprint'] ?? null);
+
+            return Api::ok([
+                'product' => $this->product($product), 'template' => $this->template($template),
+                'revision' => $this->revision($revision), 'route_revision_id' => $revision->id,
+            ], 201);
+        });
     }
 
     public function show(Request $request, ProductType $product): JsonResponse

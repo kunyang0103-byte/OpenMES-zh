@@ -9,13 +9,17 @@ use Illuminate\Validation\Rule;
 
 class RouteDesignInput
 {
-    private const KEY = 'regex:/^[a-z][a-z0-9_]{0,39}$/';
+    public const KEY = 'regex:/^[a-z][a-z0-9_]{0,39}$/D';
 
     public static function route(array $input, ?int $tenantId): array
     {
         return Validator::make($input, [
             'title' => 'nullable|string|max:120',
             'notes' => 'nullable|string|max:1500',
+            'doc_code' => 'nullable|string|max:80',
+            'doc_revision' => 'nullable|string|max:40',
+            'general_standards' => 'nullable|string|max:6000',
+            'end_mode' => 'nullable|in:standard,semi_finished',
             'line_id' => 'nullable|integer|min:1',
             'source' => 'required|in:erp,trial',
             'trial_ref' => 'nullable|string|max:120',
@@ -43,17 +47,25 @@ class RouteDesignInput
             'graph.options.*.values.*.label' => 'nullable|string|max:100',
             'graph.options.*.selected' => ['nullable', self::KEY],
             'graph.conditions' => 'sometimes|array|list|max:60',
-            'graph.conditions.*' => 'array:step_id,option,equals',
+            'graph.conditions.*' => 'array:step_id,option,equals,match,rules',
             'graph.conditions.*.step_id' => ['required', self::KEY],
-            'graph.conditions.*.option' => ['required', self::KEY],
-            'graph.conditions.*.equals' => ['required', self::KEY],
+            'graph.conditions.*.option' => ['required_without:graph.conditions.*.rules', 'prohibits:graph.conditions.*.match,graph.conditions.*.rules', self::KEY],
+            'graph.conditions.*.equals' => ['required_without:graph.conditions.*.rules', 'prohibits:graph.conditions.*.match,graph.conditions.*.rules', self::KEY],
+            'graph.conditions.*.match' => 'required_with:graph.conditions.*.rules|in:all,any',
+            'graph.conditions.*.rules' => 'required_with:graph.conditions.*.match|array|list|min:1|max:12',
+            'graph.conditions.*.rules.*' => 'array:option,equals,operator',
+            'graph.conditions.*.rules.*.option' => ['required', self::KEY],
+            'graph.conditions.*.rules.*.equals' => ['required', self::KEY],
+            'graph.conditions.*.rules.*.operator' => 'sometimes|in:eq,neq',
             'bom' => 'nullable|array|max:500',
-            'bom.*' => 'array:key,id,revision,qty,step_id',
+            'bom.*' => 'array:key,id,revision,qty,step_id,supply_mode,supplier_qty',
             'bom.*.key' => ['nullable', self::KEY],
             'bom.*.id' => 'nullable|integer|min:1',
             'bom.*.revision' => 'nullable|string|max:80',
-            'bom.*.qty' => 'nullable|numeric|decimal:0,3|gt:0|max:999999999',
+            'bom.*.qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
             'bom.*.step_id' => ['nullable', self::KEY],
+            'bom.*.supply_mode' => 'nullable|in:factory_bind,factory_consumable,supplier_provided',
+            'bom.*.supplier_qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
         ])->validate();
     }
 
@@ -68,7 +80,7 @@ class RouteDesignInput
     private static function stepRules(string $path, ?int $tenantId): array
     {
         return [
-            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions,quality_disposition,craft_id',
+            $path => 'required|array:id,name,number,depends_on,station_id,capability_id,responsible,class,ipqc_every,actions,quality_disposition,craft_id,stage,safety_notes,ppe,tools,consumables,sop_media_ids,join_mode,min_operators,required_certifications,role_headcount,cross_role_stations,failure_routing',
             $path.'.id' => ['required', self::KEY],
             $path.'.name' => 'nullable|string|max:120',
             $path.'.number' => 'nullable|integer|min:1|max:9999',
@@ -80,6 +92,35 @@ class RouteDesignInput
             $path.'.responsible' => 'nullable|string|max:100',
             $path.'.class' => 'nullable|in:general,important,key,special',
             $path.'.ipqc_every' => 'nullable|integer|min:0|max:999999',
+            $path.'.stage' => 'nullable|in:online,offline',
+            $path.'.safety_notes' => 'nullable|string|max:2000',
+            $path.'.ppe' => 'nullable|array|max:20',
+            $path.'.ppe.*' => 'required|string|max:80',
+            $path.'.tools' => 'nullable|array|max:30',
+            $path.'.tools.*' => 'array:name,model,quantity',
+            $path.'.tools.*.name' => 'required|string|max:100',
+            $path.'.tools.*.model' => 'nullable|string|max:100',
+            $path.'.tools.*.quantity' => 'nullable|integer|min:1|max:999',
+            $path.'.consumables' => 'nullable|array|max:40',
+            $path.'.consumables.*' => 'array:code,name,qty_note',
+            $path.'.consumables.*.code' => 'nullable|string|max:80',
+            $path.'.consumables.*.name' => 'required|string|max:120',
+            $path.'.consumables.*.qty_note' => 'nullable|string|max:80',
+            $path.'.sop_media_ids' => 'nullable|array|max:20',
+            $path.'.sop_media_ids.*' => 'required|integer|min:1',
+            $path.'.join_mode' => 'nullable|in:all,any',
+            $path.'.min_operators' => 'nullable|integer|min:1|max:10',
+            $path.'.required_certifications' => 'nullable|array|max:10',
+            $path.'.required_certifications.*' => 'required|string|max:80',
+            $path.'.role_headcount' => 'nullable|integer|min:1|max:50',
+            $path.'.cross_role_stations' => 'nullable|array|max:10',
+            $path.'.cross_role_stations.*' => 'required|string|max:100',
+            $path.'.failure_routing' => 'nullable|array:mode,target_step_id,cascade_recheck_step_ids,allow_concession',
+            $path.'.failure_routing.mode' => 'required_with:'.$path.'.failure_routing|in:quality_review,direct_recheck,route_back',
+            $path.'.failure_routing.target_step_id' => ['nullable', self::KEY],
+            $path.'.failure_routing.cascade_recheck_step_ids' => 'nullable|array|list|max:20',
+            $path.'.failure_routing.cascade_recheck_step_ids.*' => ['required', self::KEY],
+            $path.'.failure_routing.allow_concession' => 'sometimes|boolean',
             ...QualityDispositionRule::rules($path.'.quality_disposition'),
             $path.'.actions' => 'nullable|array|max:24',
             $path.'.actions.*' => 'array:id,action_version_id,parameters,depends_on,parallel_preassembly,dual_sign,test_report',

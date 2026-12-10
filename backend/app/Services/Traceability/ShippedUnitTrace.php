@@ -223,10 +223,16 @@ class ShippedUnitTrace
         $ipqc = $card ? DB::table('execution_ipqc as i')->leftJoinSub(clone $actors, 'actor', 'actor.id', '=', 'i.inspector_id')
             ->where('i.card_id', $card->id)->orderBy('i.step_no')->orderBy('i.cycle')->orderBy('i.id')
             ->get(['i.id', 'i.step_no', 'i.cycle', 'i.passed', 'i.observations', 'i.created_at', 'actor.name as inspector_name'])->all() : [];
+        $concessions = $card ? DB::table('execution_holds as h')->leftJoinSub(clone $actors, 'approver', 'approver.id', '=', 'h.concession_approved_by')
+            ->where('h.batch_id', $card->batch_id)->where(fn ($q) => $q->whereNull('h.card_id')->orWhere('h.card_id', $card->id))
+            ->where('h.disposition_type', 'concession')->whereNotNull('h.cleared_at')->orderBy('h.id')
+            ->get(['h.id', 'h.kind', 'h.step_no', 'h.inspection_cycle', 'h.disposition_type', 'h.concession_ref',
+                'h.concession_approved_by', 'approver.name as approver_name', 'h.cleared_at', 'h.clear_reason'])->all() : [];
 
         return [
             'passes' => $passes,
             'ipqc' => $ipqc,
+            'concessions' => $concessions,
             'fqc_at' => $card?->fqc_at,
             'fqc_by_name' => $card?->fqc_by ? (clone $actors)->where('id', $card->fqc_by)->first()?->name : null,
             'fqc_results' => json_decode($card?->fqc_results ?? '[]', true),

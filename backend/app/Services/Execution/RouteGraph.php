@@ -72,10 +72,12 @@ class RouteGraph
         }
         $conditions = [];
         foreach ($graph['conditions'] ?? [] as $condition) {
-            ['step_id' => $step, 'option' => $option, 'equals' => $value] = $condition;
+            $step = $condition['step_id'];
             Execution::require(isset($steps[$step]), '选配条件引用了不存在的工序 '.$step.'。');
             Execution::require(! isset($conditions[$step]), '工序「'.$steps[$step]['name'].'」只能有一项选配条件。');
-            Execution::require(isset($values[$option][$value]), '工序「'.$steps[$step]['name'].'」的选配条件引用了不存在的选项或选配值。');
+            foreach ($condition['rules'] ?? [$condition] as $rule) {
+                Execution::require(isset($values[$rule['option']][$rule['equals']]), '工序「'.$steps[$step]['name'].'」的选配条件引用了不存在的选项或选配值。');
+            }
             $conditions[$step] = $condition;
         }
         ksort($options);
@@ -117,8 +119,7 @@ class RouteGraph
                     }
                     $required = $conditions[$owner] ?? null;
                     Execution::require(isset($this->ancestors[$id][$owner]), $name.'的前置动作 '.$dependency.' 须属于同一工序或沿连线可达的前置工序。');
-                    Execution::require(! $required || ($required['option'] === ($conditions[$id]['option'] ?? null)
-                        && $required['equals'] === ($conditions[$id]['equals'] ?? null)),
+                    Execution::require(self::covers($required, $conditions[$id] ?? null),
                         $name.'的前置动作 '.$dependency.' 可能被产品选配跳过。');
                 }
                 $actionSteps[$action['id']] = $id;
@@ -155,8 +156,9 @@ class RouteGraph
             $predecessors = array_values(array_unique($predecessors));
             sort($predecessors);
             $condition = $conditions[$id] ?? null;
-            if ($condition && $selection[$condition['option']] !== $condition['equals']) {
+            if ($condition && ! self::matches($condition, $selection)) {
                 $redirect[$id] = $predecessors;
+
                 continue;
             }
             $redirect[$id] = [$id];
@@ -179,5 +181,32 @@ class RouteGraph
         ];
 
         return $route;
+    }
+
+    private static function matches(array $condition, array $selection): bool
+    {
+        $any = ($condition['match'] ?? 'all') === 'any';
+        foreach ($condition['rules'] ?? [$condition] as $rule) {
+            $equal = $selection[$rule['option']] === $rule['equals'];
+            $matches = ($rule['operator'] ?? 'eq') === 'neq' ? ! $equal : $equal;
+            if ($matches === $any) {
+                return $any;
+            }
+        }
+
+        return ! $any;
+    }
+
+    public static function covers(?array $required, ?array $owner): bool
+    {
+        return $required === null || ($owner !== null && self::conditionSignature($required) === self::conditionSignature($owner));
+    }
+
+    private static function conditionSignature(array $condition): array
+    {
+        $rules = array_map(fn (array $rule) => [$rule['option'], $rule['equals'], $rule['operator'] ?? 'eq'], $condition['rules'] ?? [$condition]);
+        sort($rules);
+
+        return [count($rules) === 1 ? 'all' : ($condition['match'] ?? 'all'), $rules];
     }
 }

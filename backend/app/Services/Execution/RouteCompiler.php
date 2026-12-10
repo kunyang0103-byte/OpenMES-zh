@@ -56,8 +56,10 @@ class RouteCompiler
         Execution::require($hasLabel || $startsWithPsn, '请在路线中指定一次首次贴码并回扫。');
         $graph?->validate($steps);
         $steps = QualityDispositionRule::freeze($designSteps, $steps, $graph?->design['conditions']);
+        RouteSopMedia::validateSteps($revision->id, $actor->tenant_id, $steps);
         $fqc = array_values($design['fqc'] ?? []);
-        Execution::require(($design['source'] === 'trial' && ! $hasPack) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
+        $semiFinished = ($design['end_mode'] ?? null) === 'semi_finished';
+        Execution::require((! $hasPack && ($design['source'] === 'trial' || $semiFinished)) || $fqc !== [], '正式生产或包装入库路线须设置成品检验项目。');
 
         [$sourceRef, $materials] = $this->materials($revision, $design, $actor, $seenSteps);
         $directMaterials = null;
@@ -67,8 +69,9 @@ class RouteCompiler
         foreach ($steps as &$step) {
             $step['bom_lines'] = array_values(array_filter($materials, fn ($m) => $m['step'] === $step['number']));
             $hasBind = in_array('material_bind', array_column($step['actions'], 'kind'), true);
-            $hasDirect = collect($directMaterials ?? $materials)->contains(fn ($m) => $m['step'] === $step['number']);
-            Execution::require((! $hasDirect || $hasBind) && (! $hasBind || $step['bom_lines'] !== []),
+            $hasDirect = collect($directMaterials ?? $materials)->contains(fn ($m) => $m['step'] === $step['number'] && Execution::requiresMaterialBinding($m));
+            $hasBindableBom = collect($step['bom_lines'])->contains(Execution::requiresMaterialBinding(...));
+            Execution::require((! $hasDirect || $hasBind) && (! $hasBind || $hasDirect || $hasBindableBom),
                 '工序 '.$step['number'].' 的扫码安装动作和 BOM 分配必须同时设置。');
         }
         unset($step);
@@ -79,10 +82,12 @@ class RouteCompiler
             'steps' => $steps, 'bom' => $materials, 'fqc' => $fqc,
             ...($graph ? ['graph' => $graph->design] : []),
             ...($directMaterials === null ? [] : ['direct_bom' => $directMaterials]),
+            ...RouteRequirements::routeSop($design),
+            ...($semiFinished ? ['end_mode' => 'semi_finished'] : []),
         ];
         if ($graph && $design['source'] === 'erp') {
             $active = array_fill_keys(array_column(RouteGraph::applicable($frozen)['steps'], 'number'), true);
-            $omitted = array_values(array_filter($materials, fn ($row) => ! isset($active[$row['step']])));
+            $omitted = array_values(array_filter($materials, fn ($row) => ! isset($active[$row['step']]) && Execution::requiresMaterialBinding($row)));
             if ($omitted !== []) {
                 $first = $omitted[0];
                 Execution::require(false, '当前选配会跳过工序 '.$first['step'].' 的必用 ERP 物料 '.$first['code']
@@ -105,6 +110,8 @@ class RouteCompiler
             'instruction' => null, 'sop' => false, 'timed' => false, 'test' => false,
             'critical' => in_array($traveler['class'], ['key', 'special'], true),
             'ipqc_every' => (int) ($step['ipqc_every'] ?? 0), 'checks' => [], 'actions' => [],
+            ...RouteRequirements::stepSop($step),
+            ...(($step['join_mode'] ?? null) === 'any' ? ['join_mode' => 'any'] : []),
         ];
         if (isset($step['craft_id'])) {
             $craft = StationCrafts::definition($actor, (int) $step['craft_id']);
@@ -275,6 +282,8 @@ class RouteCompiler
         }
 
         foreach ($assignments as $assignment) {
+            $mode = $assignment['supply_mode'] ?? 'factory_bind';
+            $supplierQty = $assignment['supplier_qty'] ?? null;
             $step = $steps[$assignment['step_id'] ?? ''] ?? null;
             Execution::require($step !== null, '每条 BOM 物料都需要选择安装工序。');
             if ($design['source'] === 'erp') {
@@ -282,10 +291,22 @@ class RouteCompiler
                 $row = $source->pull($key);
                 Execution::require((bool) $row, 'ERP 物料行重复或与当前快照不符。');
                 unset($row['key']);
+                Execution::require($mode !== 'factory_bind' || ! isset($assignment['qty']) || $assignment['qty'] > 0,
+                    '扫码安装物料的每台用量必须大于零。');
+                if ($mode !== 'factory_bind' && isset($assignment['qty'])) {
+                    $row['qty'] = (float) $assignment['qty'];
+                }
             } else {
                 $material = $source->get($assignment['id'] ?? 0);
-                Execution::require($material && isset($assignment['qty']), '请填写试制物料和每台数量。');
-                $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) $assignment['qty']];
+                Execution::require($material && (isset($assignment['qty']) || ($mode === 'supplier_provided' && $supplierQty > 0)), '请填写试制物料和每台数量。');
+                $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) ($assignment['qty'] ?? 0)];
+            }
+            Execution::require($mode === 'factory_bind' ? $row['qty'] > 0 : $row['qty'] >= 0, '扫码安装物料的每台用量必须大于零，其他物料用量不能为负。');
+            if ($mode !== 'factory_bind') {
+                $row['supply_mode'] = $mode;
+            }
+            if ($supplierQty !== null && (float) $supplierQty > 0) {
+                $row['supplier_qty'] = (float) $supplierQty;
             }
             $key = $row['id'].':'.$step;
             Execution::require(! isset($seen[$key]), '同一物料在同一道工序只能分配一次。');

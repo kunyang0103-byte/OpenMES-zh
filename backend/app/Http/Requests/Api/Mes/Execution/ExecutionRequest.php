@@ -235,6 +235,8 @@ class ExecutionRequest extends FormRequest
             'hold-impact' => ['lot_id' => $requiredId],
             'clear-hold-prepare', 'clear-hold' => [...$qualityUnit, 'serial' => 'required_without_all:unit_id,stop_id|'.$identifier,
                 'stop_id' => 'sometimes|prohibits:hold_id,serial,unit_id|'.$id, 'hold_id' => 'required_without:stop_id|'.$id, 'reason' => $reason,
+                'disposition' => 'sometimes|in:concession|prohibits:stop_id',
+                'concession_ref' => 'required_if:disposition,concession|prohibited_unless:disposition,concession|string|max:200',
                 ...($this->command() === 'clear-hold' ? $credentials : [])],
             'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason],
             'claim' => [...$qualityUnit, 'scanned_unit' => 'required|'.$identifier],

@@ -12,6 +12,7 @@ Route::prefix('station-terminal')->name('station-terminal.')->controller(Station
         Route::post('action', 'action')->name('action');
         Route::get('label/{unit}', 'label')->whereNumber('unit')->name('label');
         Route::get('inspection-photos/{evidence}', 'inspectionPhoto')->whereNumber('evidence')->name('inspection-photo');
+        Route::get('sop-media/{media}', 'sopMedia')->where('media', '[1-9][0-9]{0,15}')->name('sop-media');
         Route::get('reference-photos/{order}/{step}/{photo}', 'referencePhoto')->whereNumber(['order', 'step', 'photo'])->name('reference-photo');
     });
 });

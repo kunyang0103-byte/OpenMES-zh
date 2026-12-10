@@ -356,6 +356,11 @@ class ProcessInspectionService
         foreach (self::sheets($frozenActions) as $action) {
             $this->evaluateSheet($card, $step, $cycle, $action, $gate);
         }
+        if ($gate['ng_items'] !== []) {
+            $conceded = $this->concededFailures($card, $step, $cycle);
+            $gate['ng_items'] = array_values(array_filter($gate['ng_items'],
+                fn ($item) => ! in_array($item, $conceded, true)));
+        }
         $ready = ! array_filter($gate);
         $summary = match (true) {
             $ready => 'Inspection complete.',
@@ -367,6 +372,26 @@ class ProcessInspectionService
         };
 
         return ['ready' => $ready, ...$gate, 'summary' => $summary];
+    }
+
+    private function concededFailures(object $card, int $step, int $cycle): array
+    {
+        $hold = DB::table('execution_holds')->where([
+            'card_id' => $card->id, 'step_no' => $step, 'inspection_cycle' => $cycle,
+            'kind' => self::HOLD_KIND, 'disposition_type' => 'concession',
+        ])->whereNotNull('cleared_at')->latest('id')->first();
+        if (! $hold) {
+            return [];
+        }
+        $actions = StationActionSequence::actions(Execution::unitStep(Execution::plan($card->release_id), $step));
+        $payload = ['reason' => $hold->clear_reason, 'disposition' => 'concession', 'concession_ref' => $hold->concession_ref,
+            'inspection_cycle' => $cycle, 'inspection_digests' => $this->sheetDigests($card, $step, $cycle, $actions)];
+        $signed = DB::table('execution_signatures')->where([
+            'action' => 'clear-hold', 'card_id' => $card->id, 'hold_id' => $hold->id, 'user_id' => $hold->concession_approved_by,
+            'payload_digest' => hash('sha256', Execution::json($payload)),
+        ])->exists();
+
+        return $signed ? json_decode($hold->inspection_failures, true, flags: JSON_THROW_ON_ERROR) : [];
     }
 
     private function evaluateSheet(object $card, int $step, int $cycle, array $action, array &$gate): void

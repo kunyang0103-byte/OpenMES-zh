@@ -40,11 +40,12 @@ class MaterialVoucherService
             }
 
             $plan = Execution::plan($order->execution_release_id);
-            if (empty($plan['direct_bom'] ?? $plan['bom'] ?? [])) {
+            $bom = array_values(array_filter(Execution::directBom($plan), fn (array $row) => Execution::requiresMaterialBinding($row)
+                || (($row['supply_mode'] ?? null) === 'factory_consumable' && $row['qty'] > 0)));
+            if ($bom === []) {
                 return null;
             }
 
-            $bom = Execution::directBom($plan);
             $materials = Material::withTrashed()->where('tenant_id', $order->tenant_id)->whereKey(array_column($bom, 'id'))->get()->keyBy('id');
             $lines = array_map(fn (array $row) => $this->lineData($materials->get($row['id']), $row, round($row['qty'] * $order->planned_qty, 4)), $bom);
 
@@ -70,7 +71,9 @@ class MaterialVoucherService
                     ->when(isset($line['step_no']), fn ($rows) => $rows->where('step', $line['step_no']))
                     ->when(array_key_exists('material_revision', $line), fn ($rows) => $rows->whereStrict('revision', $line['material_revision']));
                 Execution::require($matches->count() === 1, 'Select one matching material, revision and step from the locked BOM.');
-                $rows[] = $this->lineData($material, $matches->first(), $this->quantity($line['qty_requested'] ?? $line['quantity'] ?? null))
+                $row = $matches->first();
+                Execution::require(($row['supply_mode'] ?? 'factory_bind') !== 'supplier_provided', '供应商随件物料不能申请工厂领料。');
+                $rows[] = $this->lineData($material, $row, $this->quantity($line['qty_requested'] ?? $line['quantity'] ?? null))
                     + ['notes' => $line['notes'] ?? null];
             }
 
@@ -370,6 +373,8 @@ class MaterialVoucherService
 
     private function lineData(?Material $material, array $row, float $quantity): array
     {
+        $mode = $row['supply_mode'] ?? 'factory_bind';
+
         return [
             'material_id' => $row['id'],
             'material_code' => $row['code'] ?? $material?->code,
@@ -378,6 +383,8 @@ class MaterialVoucherService
             'step_no' => $row['step'],
             'uom' => $row['uom'] ?? $material?->unit_of_measure,
             'qty_requested' => $quantity,
+            'supply_mode' => $mode,
+            'is_consumable' => $mode === 'factory_consumable',
         ];
     }
 

@@ -32,7 +32,7 @@ class MaterialReadiness
     /** Unissued warehouse stock, in the exact material revision frozen on the order. */
     public function forPlan(array $plan, User $actor): array
     {
-        $bom = collect(Execution::directBom($plan));
+        $bom = collect(Execution::directBom($plan))->filter(Execution::requiresMaterialBinding(...));
         $master = Material::where('tenant_id', $actor->tenant_id)->whereIn('id', $bom->pluck('id'))->get()->keyBy('id');
         $stock = DB::table('warehouse_stocks as s')->join('material_lots as l', 's.material_lot_id', '=', 'l.id')
             ->join('warehouses as w', 'w.id', '=', 's.warehouse_id')->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')

@@ -18,7 +18,7 @@ use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Support\Facades\Route;
 
-foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
+foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'media', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
     // Parameter constraints are applied to the route groups below.
     $executionIds[$key] = '[1-9][0-9]{0,15}';
 }
@@ -31,6 +31,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::get('orders', 'index')->name('orders');
             Route::get('orders/{workOrder}/traveler', 'traveler')->name('traveler');
             Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
+            Route::get('orders/{workOrder}/sop-media/{media}', 'sopMedia')->name('sop-media');
             Route::post('orders/{workOrder}/units/launch', 'launch')->name('launch');
             Route::post('orders/units/{serialUnit}/label-confirm', 'label')->name('label-confirm');
             Route::post('orders/units/{serialUnit}/label-reprint', 'label')->name('label-reprint');

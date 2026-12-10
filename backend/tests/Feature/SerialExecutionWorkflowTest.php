@@ -358,7 +358,7 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->act('operator', 'sign-material', $signed);
         $this->act('operator', 'sign-material', [...$signed, 'quantity' => 10], false);
         $this->asRole('receiving')->get('/operator/execution?area=materials&order=E2E')
-            ->assertInertia(fn ($page) => $page->where('order.transfers.0.quantity', 10)
+            ->assertInertia(fn ($page) => $page->where('order.transfers.0.quantity', fn ($quantity) => is_numeric($quantity) && (float) $quantity === 10.0)
                 ->where('order.transfers.0.initial_received_qty', 9)->where('order.transfers.0.pending_qty', 1));
         for ($i = 1; $i <= 9; $i++) {
             $this->launch($i);

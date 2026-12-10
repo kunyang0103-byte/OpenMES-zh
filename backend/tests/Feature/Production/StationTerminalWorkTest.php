@@ -68,15 +68,36 @@ class StationTerminalWorkTest extends TestCase
             'mime_type' => 'image/png', 'file_size' => 5, 'width' => 1, 'height' => 1, 'caption' => 'Fixture orientation',
         ]);
         Storage::put($photo->storage_path, 'photo');
+        $referencePath = 'execution-sop-media/fixture.png';
+        Storage::disk('local')->put($referencePath, 'reference');
+        $media = DB::table('execution_route_sop_media')->insertGetId([
+            'product_revision_id' => $this->fixture['revisions']['A']->id, 'step_id' => 'first', 'path' => $referencePath,
+            'mime_type' => 'image/png', 'size_bytes' => 9, 'sha256' => hash('sha256', 'reference'),
+            'original_name' => 'fixture.png', 'caption' => 'Work instruction', 'uploaded_by' => $this->admin->id,
+        ]);
+        $plan = Execution::plan($card->release_id);
+        $plan += ['doc_code' => 'SOP-TEST', 'doc_revision' => 'A.1', 'general_standards' => 'Inspect the fixture.'];
+        $plan['steps'][0] += ['sop_media_ids' => [$media], 'stage' => 'online', 'safety_notes' => 'Wear gloves.'];
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
         app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
             (string) Str::uuid(), $this->station->id, $worker);
         $this->getJson('/station-terminal/work')->assertForbidden();
         $this->pair();
         $badge = $this->badge('70000001', 0)->assertOk()->assertJsonPath('status', 'entered');
         $session = $badge->json('worker.session_id');
-        $photoUrl = $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
+        $desk = $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
             ->assertJsonPath('job.mode', 'confirm_label')->assertJsonPath('job.sop', '核对夹具。')
-            ->assertJsonPath('job.reference_photos.0.caption', 'Fixture orientation')->json('job.reference_photos.0.url');
+            ->assertJsonPath('job.reference_photos.0.caption', 'Fixture orientation')
+            ->assertJsonPath('job.sop_media.0.caption', 'Work instruction')->assertJsonPath('job.doc_code', 'SOP-TEST')
+            ->assertJsonPath('job.safety_notes', 'Wear gloves.')->assertJsonPath('job.general_standards', 'Inspect the fixture.');
+        $photoUrl = $desk->json('job.reference_photos.0.url');
+        $sopUrl = $desk->json('job.sop_media.0.url');
+        $this->get($sopUrl, ['X-Station-Session' => $session])->assertOk()->assertStreamedContent('reference');
+        $this->getJson($sopUrl, ['X-Station-Session' => 'stale-session'])->assertConflict();
+        $this->getJson(str_replace('step=1', 'step=2', $sopUrl), ['X-Station-Session' => $session])->assertNotFound();
+        DB::table('execution_qualifications')->where('user_id', $worker->id)->update(['valid_until' => today()->subDay()]);
+        $this->getJson($sopUrl, ['X-Station-Session' => $session])->assertNotFound();
+        DB::table('execution_qualifications')->where('user_id', $worker->id)->update(['valid_until' => today()->addDay()]);
         $this->get($photoUrl, ['X-Station-Session' => $session])->assertOk()->assertHeader('Content-Type', 'image/png')
             ->assertStreamedContent('photo');
         $this->getJson($photoUrl, ['X-Station-Session' => 'stale-session'])->assertConflict();
@@ -119,6 +140,15 @@ class StationTerminalWorkTest extends TestCase
         $plan['steps'][0]['traveler']['signers'] = [
             ['key' => 'peer', 'station' => $this->station->id, 'label' => 'Peer check', 'responsible' => 'Peer'],
         ];
+        Storage::fake();
+        $path = 'execution-sop-media/remote.png';
+        Storage::disk('local')->put($path, 'remote');
+        $media = DB::table('execution_route_sop_media')->insertGetId([
+            'product_revision_id' => $this->fixture['revisions']['A']->id, 'step_id' => 'remote', 'path' => $path,
+            'mime_type' => 'image/png', 'size_bytes' => 6, 'sha256' => hash('sha256', 'remote'),
+            'original_name' => 'remote.png', 'uploaded_by' => $this->admin->id,
+        ]);
+        $plan['steps'][0]['sop_media_ids'] = [$media];
         DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
         DB::table('execution_qualifications')->insert(['user_id' => $worker->id, 'workstation_id' => $remote->id,
             'assigned_by' => $this->admin->id, 'valid_until' => today()->addDay()]);
@@ -126,7 +156,6 @@ class StationTerminalWorkTest extends TestCase
 
         $template = $this->fixture['revisions']['A']->processTemplate;
         $step = $template->steps()->where('step_number', 1)->sole();
-        Storage::fake();
         $photo = $template->photos()->create([
             'template_step_id' => $step->id, 'original_name' => 'reference.png', 'storage_path' => 'process-template-photos/reference.png',
             'mime_type' => 'image/png', 'file_size' => 5, 'width' => 1, 'height' => 1,
@@ -136,7 +165,9 @@ class StationTerminalWorkTest extends TestCase
         $session = $this->badge('70000001', 0)->assertOk()->json('worker.session_id');
         $operation = (string) Str::uuid();
         $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('status', 'signer')
-            ->assertJsonPath('job.next.kind', 'sign')->assertJsonPath('job.reference_photos', []);
+            ->assertJsonPath('job.next.kind', 'sign')->assertJsonPath('job.reference_photos', [])->assertJsonPath('job.sop_media', []);
+        $this->getJson("/station-terminal/sop-media/{$media}?order={$unit->work_order_id}&step=1&unit={$unit->id}",
+            ['X-Station-Session' => $session])->assertNotFound();
         $this->scan($unit->serial_no, $session, $operation)->assertOk()->assertJsonPath('replayed', true);
 
         $url = route('station-terminal.reference-photo', [

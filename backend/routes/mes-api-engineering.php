@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\Mes\Engineering\BomController;
 use App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController;
 use App\Http\Controllers\Api\Mes\Engineering\ProductController;
+use App\Http\Controllers\Api\Mes\Engineering\RouteSopMediaController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteVersionController;
 use App\Http\Controllers\Api\Mes\Engineering\StandardActionController;
 use App\Http\Middleware\EnsureAfterSalesScope;
@@ -39,6 +40,7 @@ Route::prefix('api/mes/v1/engineering')
                 Route::post('templates/{template}/toggle-active', 'templateToggle');
             });
             Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
+                Route::post('products/quick-start', 'quickStart');
                 Route::post('products/{product}/revisions', 'revisionStore');
                 Route::match(['put', 'patch'], 'revisions/{revision}', 'revisionUpdate');
                 Route::post('revisions/{revision}/associate-template', 'associate')->name('mes.engineering.revisions.associate');
@@ -106,6 +108,13 @@ Route::prefix('api/mes/v1/engineering')
                 Route::post('operation-templates', 'operationStore');
                 Route::post('revisions/{revision}/operation-templates', 'operationStore');
             });
+        });
+
+        Route::prefix('routes/{revision}/sop-media')->controller(RouteSopMediaController::class)->group(function () {
+            Route::get('/', 'index')->middleware(EngineeringEndpoint::class.':route');
+            Route::post('/', 'store')->middleware(EngineeringEndpoint::class);
+            Route::get('{media}', 'show')->middleware(EngineeringEndpoint::class.':read')->name('mes.engineering.sop-media.show');
+            Route::delete('{media}', 'destroy')->middleware(EngineeringEndpoint::class);
         });
 
         Route::controller(RouteVersionController::class)->group(function () {

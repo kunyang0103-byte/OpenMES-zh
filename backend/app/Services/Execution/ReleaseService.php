@@ -27,8 +27,10 @@ class ReleaseService
             Execution::require(isset($steps[$n]) && $steps[$n]->workstation_id && ! isset($seen[$n]), '工序编号重复、没有工位或不在模板内。');
             $seen[$n] = true;
             unset($rules[$index]['traveler']);
-            $meta = app(RouteRequirements::class)->freeze($steps[$n]->config['traveler'] ?? [], (int)$steps[$n]->workstation->line_id);
-            if ($meta) { $rules[$index]['traveler'] = $meta; }
+            $meta = app(RouteRequirements::class)->freeze($steps[$n]->config['traveler'] ?? [], (int) $steps[$n]->workstation->line_id);
+            if ($meta) {
+                $rules[$index]['traveler'] = $meta;
+            }
             $report = $rule['test_report'] ?? null;
             unset($rules[$index]['test_report']);
             if ($report !== null) {
@@ -116,11 +118,11 @@ class ReleaseService
                     '已有生产批次与所选版本或未开工状态不符，请由工艺核对。');
                 foreach ($steps as $step) {
                     $row = $expected->get($step->step_number);
-                    $untouched = in_array($step->status, ['PENDING','READY'], true) || ($step->status === 'SKIPPED' && $step->variant_group && ! $step->skip_reason);
+                    $untouched = in_array($step->status, ['PENDING', 'READY'], true) || ($step->status === 'SKIPPED' && $step->variant_group && ! $step->skip_reason);
                     Execution::require($row && $untouched && ! $step->started_at && ! $step->completed_at && ! $step->confirmed_at
                         && (float) $step->passed_qty === 0.0 && (float) $step->scrap_qty === 0.0 && (float) $step->rework_held_qty === 0.0
-                        && $step->name === $row['name'] && (int)$step->workstation_id === (int)($row['workstation_id'] ?? 0)
-                        && $step->instruction === ($row['instruction'] ?? null) && (bool)$step->requires_confirmation === (bool)($row['requires_confirmation'] ?? false)
+                        && $step->name === $row['name'] && (int) $step->workstation_id === (int) ($row['workstation_id'] ?? 0)
+                        && $step->instruction === ($row['instruction'] ?? null) && (bool) $step->requires_confirmation === (bool) ($row['requires_confirmation'] ?? false)
                         && ($step->config ?? []) == ($row['config'] ?? []), '已有工序与发布版本不符或已经执行，请由工艺核对。');
                 }
             }
@@ -128,15 +130,17 @@ class ReleaseService
             $locked->execution_release_id = $this->release($locked, $revision, $actor, $reason);
             $locked->save();
             $workflow->syncBomSelection($locked, [$revision->process_template_id]);
+
             return $locked;
         });
     }
 
     public static function onlyManagedProducts(?int $tenant): bool
     {
-        $active = \App\Models\ProductType::where('tenant_id',$tenant)->where('is_active',true);
+        $active = \App\Models\ProductType::where('tenant_id', $tenant)->where('is_active', true);
         $managed = self::managedProductIds();
-        return (clone $active)->exists() && ! $active->whereNotIn('id',$managed)->exists();
+
+        return (clone $active)->exists() && ! $active->whereNotIn('id', $managed)->exists();
     }
 
     public function selectedTemplate(array $data): array
@@ -157,6 +161,7 @@ class ReleaseService
         Execution::require($order->product_type_id === $revision->product_type_id && $revision->isReleased(), '产品和已发布版本不匹配。');
         Execution::require((float) $order->planned_qty === floor((float) $order->planned_qty) && $order->planned_qty > 0
             && $order->line_id, '逐台工单需要整数计划量和生产线。');
+
         return $this->persist($order, $revision, $actor, $reason, $this->prepare($order, $revision));
     }
 
@@ -191,6 +196,8 @@ class ReleaseService
                 'bom_source' => $frozen['source'], 'bom_ref' => $frozen['source_ref'],
                 'erp_ref' => $frozen['source'] === 'erp' ? $frozen['source_ref'] : null,
                 'bom' => $frozen['bom'], 'steps' => $steps, 'fqc' => $frozen['fqc'],
+                ...RouteRequirements::routeSop($frozen),
+                ...(isset($frozen['end_mode']) ? ['end_mode' => $frozen['end_mode']] : []),
                 ...(isset($frozen['graph']) ? ['graph' => $frozen['graph']] : []),
                 ...(isset($frozen['direct_bom']) ? ['direct_bom' => $frozen['direct_bom']] : []),
             ]);
@@ -216,7 +223,7 @@ class ReleaseService
         usort($steps, fn ($a, $b) => $a['number'] <=> $b['number']);
         foreach ($steps as $i => $step) {
             if ($step['traveler']['pack_to_stock'] ?? false) {
-                Execution::require($i > 0 && $i===count($steps)-1 && ! $step['timed'] && ! $step['test'], '包装入库必须是质检之后的最后一道非计时工序。');
+                Execution::require($i > 0 && $i === count($steps) - 1 && ! $step['timed'] && ! $step['test'], '包装入库必须是质检之后的最后一道非计时工序。');
             }
         }
         $materials = json_decode($erp->materials, true, 512, JSON_THROW_ON_ERROR);
