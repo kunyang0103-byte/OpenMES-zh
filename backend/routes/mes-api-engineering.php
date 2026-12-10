@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\Mes\Engineering\BomController;
 use App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController;
 use App\Http\Controllers\Api\Mes\Engineering\ProductController;
+use App\Http\Controllers\Api\Mes\Engineering\RouteImportController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteSopMediaController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteVersionController;
 use App\Http\Controllers\Api\Mes\Engineering\StandardActionController;
@@ -110,6 +111,12 @@ Route::prefix('api/mes/v1/engineering')
             });
         });
 
+        Route::prefix('import')->middleware(EngineeringEndpoint::class)->controller(RouteImportController::class)->group(function () {
+            Route::post('inspection-excel', 'inspection');
+            Route::post('picking-excel', 'picking');
+            Route::post('staffing-excel', 'staffing');
+        });
+
         Route::prefix('routes/{revision}/sop-media')->controller(RouteSopMediaController::class)->group(function () {
             Route::get('/', 'index')->middleware(EngineeringEndpoint::class.':route');
             Route::post('/', 'store')->middleware(EngineeringEndpoint::class);
@@ -119,6 +126,8 @@ Route::prefix('api/mes/v1/engineering')
 
         Route::controller(RouteVersionController::class)->group(function () {
             Route::get('routes', 'index')->middleware(EngineeringEndpoint::class.':route');
+            Route::get('route-blueprints', 'blueprints')->middleware(EngineeringEndpoint::class.':read');
+            Route::post('routes/{revision}/apply-blueprint', 'applyBlueprint')->middleware(EngineeringEndpoint::class.':route');
             foreach (['routes/{revision}', 'revisions/{revision}/route'] as $path) {
                 Route::middleware(EngineeringEndpoint::class.':route')->group(function () use ($path) {
                     Route::get($path, 'show');

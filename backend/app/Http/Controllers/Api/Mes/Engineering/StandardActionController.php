@@ -106,12 +106,12 @@ class StandardActionController extends Controller
 
     public static function presets(): array
     {
-        $sheet = InspectionSampleTemplates::waterRefillUnit();
+        $presets = [];
+        foreach (InspectionSampleTemplates::all() as $id => $sheet) {
+            $presets[] = ['id' => $id, 'kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'parameters' => $sheet];
+        }
 
-        return [[
-            'id' => 'water_refill_unit', 'kind' => InspectionDefinition::KIND, 'name' => $sheet['title'],
-            'parameters' => $sheet,
-        ]];
+        return $presets;
     }
 
     public static function operations(User $actor): Builder

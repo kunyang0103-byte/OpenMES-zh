@@ -15,7 +15,7 @@ use Illuminate\Validation\ValidationException;
 
 class RouteDesignService
 {
-    public function __construct(private RouteCompiler $compiler) {}
+    public function __construct(private RouteCompiler $compiler, private RouteBlueprintLibrary $blueprints) {}
 
     public static function versions(int $revisionId): Builder
     {
@@ -48,34 +48,51 @@ class RouteDesignService
             ->findOrFail($id);
     }
 
-    public function start(ProductRevision $revision, User $actor, ?int $version, ?string $blueprint = null): void
+    public function start(ProductRevision $revision, User $actor, ?int $version): void
     {
         Execution::authorize($actor, Execution::ENGINEER);
         Execution::require($revision->isReleased() && (bool) $revision->process_template_id, '请先通过产品模板发布产品版本。');
-        DB::transaction(function () use ($revision, $actor, $version, $blueprint) {
+        DB::transaction(function () use ($revision, $actor, $version) {
             ProcessTemplate::whereKey($revision->process_template_id)->lockForUpdate()->firstOrFail();
             $revision = $this->lockRevision($revision, $actor);
             $query = self::versions($revision->id);
             Execution::require(! (clone $query)->where('version', 0)->exists(), '该产品已有一份草稿，请先完成或删除当前草稿。');
             $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : self::latest($revision->id);
-            $design = $source ? self::definition($source) : $this->seedBlueprint($revision, $blueprint);
-            DB::table('execution_route_versions')->insert([
-                'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
-                'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),
-                'edited_by' => $source?->edited_by ?? $actor->id,
-                'authored_quality_fingerprint' => $source?->quality_fingerprint,
-                'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $design = $source ? self::definition($source) : $this->seed($revision);
+            $this->insertDraft($revision, $actor, $design, $source);
         });
     }
 
-    protected function seedBlueprint(ProductRevision $revision, ?string $blueprint): array
+    public function applyBlueprint(ProductRevision $revision, User $actor, string $blueprint, ?int $lineId = null): object
     {
-        if ($blueprint !== null) {
-            throw \Illuminate\Validation\ValidationException::withMessages(['blueprint' => 'The selected route blueprint is unavailable.']);
-        }
+        Execution::authorize($actor, Execution::ENGINEER);
 
-        return $this->seed($revision);
+        return DB::transaction(function () use ($revision, $actor, $blueprint, $lineId) {
+            $template = ProcessTemplate::where('tenant_id', $actor->tenant_id)->lockForUpdate()->find($revision->process_template_id);
+            $revision = $this->lockRevision($revision, $actor);
+            Execution::require($template && $template->id === $revision->process_template_id && $template->is_active
+                && $revision->productType->is_active, 'An active product and process template are required.');
+            $query = self::versions($revision->id)->where('version', 0);
+            $draft = (clone $query)->lockForUpdate()->first();
+            $definition = $this->blueprints->design($blueprint, $revision, $actor, $lineId, $draft ? self::definition($draft) : []);
+            if ($draft) {
+                $this->save($revision, $definition, $draft->edit_token, $actor);
+            } else {
+                $this->insertDraft($revision, $actor, RouteDesignInput::route($definition, $actor->tenant_id));
+            }
+
+            return $query->first();
+        });
+    }
+
+    private function insertDraft(ProductRevision $revision, User $actor, array $design, ?object $source = null): void
+    {
+        DB::table('execution_route_versions')->insert([
+            'product_revision_id' => $revision->id, 'version' => 0, 'line_id' => $design['line_id'],
+            'source' => $design['source'], 'definition' => Execution::json($design), 'edit_token' => Str::ulid(),
+            'edited_by' => $source?->edited_by ?? $actor->id, 'authored_quality_fingerprint' => $source?->quality_fingerprint,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
     }
 
     private function seed(ProductRevision $revision): array

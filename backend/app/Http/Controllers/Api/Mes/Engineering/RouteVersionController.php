@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteBlueprintLibrary;
 use App\Services\Execution\RouteCompiler;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteGraph;
@@ -124,6 +125,24 @@ class RouteVersionController extends Controller
         return Api::ok(array_intersect_key($this->referenceData($request->user(), $revision), array_flip([
             'lines', 'stations', 'capabilities', 'crafts', 'materials', 'erp_ref', 'erp_rows', 'actions', 'operation_templates',
         ])));
+    }
+
+    public function blueprints(RouteBlueprintLibrary $library): JsonResponse
+    {
+        return Api::ok($library->listing());
+    }
+
+    public function applyBlueprint(Request $request, ProductRevision $revision): JsonResponse
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::ENGINEER);
+        $data = $request->validate([
+            'blueprint' => 'required|string|max:64|in:'.implode(',', RouteBlueprintLibrary::IDS),
+            'line_id' => 'nullable|integer|min:1',
+        ]);
+        $draft = $this->designs->applyBlueprint($revision, $actor, $data['blueprint'], isset($data['line_id']) ? (int) $data['line_id'] : null);
+
+        return Api::ok($this->draft($draft) + ['inspection' => $this->inspect($revision, $draft, $actor)]);
     }
 
     public function start(RouteRequest $request, ProductRevision $revision): JsonResponse
