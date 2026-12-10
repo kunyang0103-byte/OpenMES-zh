@@ -9,7 +9,9 @@ use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Models\Workstation;
+use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
@@ -19,7 +21,9 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class MesEngineeringBffTest extends TestCase
@@ -411,6 +415,106 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseHas('workstations', ['line_id' => $secondLine, 'code' => 'SHARED-STATION', 'tenant_id' => $this->tenant->id]);
     }
 
+    public function test_workstation_code_is_required_on_create_and_optional_but_validated_on_update(): void
+    {
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'code' => 'ASSEMBLY']);
+        $otherStation = Workstation::factory()->create(['line_id' => $line->id, 'code' => 'INSPECTION']);
+        $capability = WorkstationType::factory()->create(['tenant_key' => $this->tenant->id]);
+        $this->actingAs($this->actor(Execution::ENGINEER));
+
+        $this->postJson(self::API."/lines/{$line->id}/workstations", ['name' => 'New station'])
+            ->assertUnprocessable()->assertJsonValidationErrors('code');
+
+        $url = self::API."/workstations/{$station->id}";
+        $this->patchJson($url, [
+            'code' => $station->code,
+            'name' => 'Final assembly',
+            'workstation_type_id' => $capability->id,
+            'execution_capacity' => 4,
+        ])->assertOk()->assertJsonPath('data.code', $station->code)->assertJsonPath('data.name', 'Final assembly')
+            ->assertJsonPath('data.workstation_type_id', $capability->id)->assertJsonPath('data.execution_capacity', 4);
+        $this->putJson($url, ['code' => 'FINAL-ASSEMBLY'])
+            ->assertOk()->assertJsonPath('data.code', 'FINAL-ASSEMBLY');
+        $this->patchJson($url, ['code' => ''])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->patchJson($url, ['code' => $otherStation->code])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->patchJson($url, ['execution_capacity' => 5])
+            ->assertOk()->assertJsonPath('data.execution_capacity', 5)->assertJsonPath('data.code', 'FINAL-ASSEMBLY');
+    }
+
+    public function test_engineer_without_a_tenant_can_patch_a_workstation_code_and_capacity(): void
+    {
+        $engineer = User::factory()->create(['tenant_id' => null])->givePermissionTo(Execution::ENGINEER);
+        $line = Line::factory()->create(['tenant_id' => null]);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'code' => 'BENCH']);
+
+        $this->actingAs($engineer)->patchJson(self::API."/workstations/{$station->id}", [
+            'code' => $station->code,
+            'execution_capacity' => 4,
+        ])->assertOk()->assertJsonPath('data.code', $station->code)->assertJsonPath('data.execution_capacity', 4);
+    }
+
+    #[DataProvider('masterDataCodeResources')]
+    public function test_master_data_code_is_required_on_create_and_optional_but_validated_on_update(string $resource, array $changes): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $collection = self::API.'/'.$resource;
+        $this->postJson($collection, ['name' => 'Missing code'])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $id = $this->postJson($collection, ['code' => 'ORIGINAL', 'name' => 'Original'])->assertCreated()->json('data.id');
+        $this->postJson($collection, ['code' => 'OTHER', 'name' => 'Other'])->assertCreated();
+
+        $url = $collection.'/'.$id;
+        $this->patchJson($url, ['code' => 'ORIGINAL', ...$changes])->assertOk()
+            ->assertJsonPath('data.code', 'ORIGINAL')->assertJson(['data' => $changes]);
+        $this->putJson($url, ['code' => 'RENAMED'])->assertOk()->assertJsonPath('data.code', 'RENAMED');
+        $this->patchJson($url, ['code' => ''])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->patchJson($url, ['code' => 'OTHER'])->assertUnprocessable()->assertJsonValidationErrors('code');
+        $this->patchJson($url, ['name' => 'Updated again'])->assertOk()
+            ->assertJsonPath('data.name', 'Updated again')->assertJsonPath('data.code', 'RENAMED');
+    }
+
+    public static function masterDataCodeResources(): array
+    {
+        return [
+            'lines' => ['lines', ['name' => 'Updated line', 'description' => 'Updated line description']],
+            'products' => ['products', ['name' => 'Updated product']],
+            'capabilities' => ['capabilities', ['name' => 'Updated capability']],
+        ];
+    }
+
+    public function test_revision_code_is_required_on_create_and_optional_but_validated_on_draft_update(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $product = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        $collection = self::API."/products/{$product->id}/revisions";
+        $this->postJson($collection, ['description' => 'Missing code'])->assertUnprocessable()->assertJsonValidationErrors('revision_code');
+        $id = $this->postJson($collection, ['revision_code' => 'A.1'])->assertCreated()->json('data.id');
+        $this->postJson($collection, ['revision_code' => 'A.2'])->assertCreated();
+
+        $url = self::API.'/revisions/'.$id;
+        $this->patchJson($url, ['revision_code' => 'A.1', 'description' => 'Updated draft'])->assertOk()
+            ->assertJsonPath('data.revision_code', 'A.1')->assertJsonPath('data.description', 'Updated draft');
+        $this->putJson($url, ['revision_code' => 'B.1'])->assertOk()->assertJsonPath('data.revision_code', 'B.1');
+        $this->patchJson($url, ['revision_code' => ''])->assertUnprocessable()->assertJsonValidationErrors('revision_code');
+        $this->patchJson($url, ['revision_code' => 'A.2'])->assertUnprocessable()->assertJsonValidationErrors('revision_code');
+        $this->patchJson($url, ['description' => 'Updated again'])->assertOk()
+            ->assertJsonPath('data.description', 'Updated again')->assertJsonPath('data.revision_code', 'B.1');
+    }
+
+    public function test_template_name_is_validated_on_create_and_update(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $product = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        $collection = self::API."/products/{$product->id}/templates";
+        $this->postJson($collection, ['version' => 1])->assertUnprocessable()->assertJsonValidationErrors('name');
+        $id = $this->postJson($collection, ['name' => 'Original template'])->assertCreated()->json('data.id');
+
+        $url = self::API.'/templates/'.$id;
+        $this->patchJson($url, ['name' => 'Updated template'])->assertOk()->assertJsonPath('data.name', 'Updated template');
+        $this->putJson($url, ['name' => 'Renamed template'])->assertOk()->assertJsonPath('data.name', 'Renamed template');
+        $this->patchJson($url, ['name' => ''])->assertUnprocessable()->assertJsonValidationErrors('name');
+    }
+
     public function test_bom_import_resolves_both_component_kinds_and_step_numbers_and_consumes_each_preview_once(): void
     {
         $engineer = $this->actor(Execution::ENGINEER);
@@ -461,6 +565,221 @@ class MesEngineeringBffTest extends TestCase
         $this->postJson($bom.'/import', ['token' => $token], $headers)->assertOk()->assertJsonPath('data.updated', 2);
         $this->assertDatabaseCount('mes_bom_import_commits', 2);
         $this->assertDatabaseCount('bom_items', 2);
+    }
+
+    public function test_admin_can_delete_a_quick_start_product_and_its_draft_data(): void
+    {
+        Storage::fake('local');
+        $engineer = $this->actor(Execution::ENGINEER);
+        $this->actingAs($engineer);
+        $draftProduct = $this->quickStartProduct('DRAFT-PRODUCT');
+        $product = $draftProduct['product']['id'];
+        $revision = $draftProduct['revision']['id'];
+        $template = $draftProduct['template']['id'];
+
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $this->postJson(self::API."/lines/{$line->id}/product-types", ['product_type_ids' => [$product]])
+            ->assertOk()->assertJsonPath('data.product_type_ids', [$product]);
+        $this->postJson(self::API.'/materials', ['code' => 'DRAFT-PART', 'name' => 'Trial part'])->assertCreated();
+        $bom = self::API."/templates/{$template}/bom";
+        $csv = UploadedFile::fake()->createWithContent('bom.csv', "material_code,quantity_per_unit\nDRAFT-PART,1\n");
+        $preview = $this->post($bom.'/import-preview', ['file' => $csv])->assertOk()
+            ->assertJsonPath('data.can_import', true)->json('data.token');
+        $item = $this->postJson($bom.'/import', ['token' => $preview], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertOk()->assertJsonPath('data.created', 1)->json('data.items.0.id');
+        $this->assertDatabaseHas('mes_bom_import_commits', ['process_template_id' => $template, 'preview_token' => $preview]);
+
+        $route = self::API."/revisions/{$revision}/route";
+        $draft = $this->getJson($route)->assertOk()->assertJsonPath('data.selected_version', 0)->json('data.draft');
+        $this->putJson($route.'/draft', [
+            'token' => $draft['token'], 'request_id' => 'draft-product-save',
+            'design' => [...$draft['design'], 'title' => 'Trial route', 'line_id' => $line->id],
+        ])->assertOk()->assertJsonPath('data.save.request_id', 'draft-product-save');
+        $this->assertDatabaseHas('mes_route_save_receipts', ['product_revision_id' => $revision, 'request_id' => 'draft-product-save']);
+        $media = $this->uploadDraftSopPhoto($revision);
+        Storage::disk('local')->assertExists($media->path);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->deleteJson(self::API."/products/{$product}")->assertOk()
+            ->assertJsonPath('data.id', $product)->assertJsonPath('data.deleted', true);
+
+        $this->assertSoftDeleted('product_types', ['id' => $product]);
+        $this->assertSoftDeleted('product_revisions', ['id' => $revision]);
+        $this->assertSoftDeleted('process_templates', ['id' => $template]);
+        $this->assertSoftDeleted('bom_items', ['id' => $item]);
+        $this->assertDatabaseMissing('execution_route_versions', ['product_revision_id' => $revision]);
+        $this->assertDatabaseMissing('mes_route_save_receipts', ['product_revision_id' => $revision]);
+        $this->assertDatabaseMissing('mes_bom_import_commits', ['process_template_id' => $template]);
+        $this->assertDatabaseMissing('execution_route_sop_media', ['product_revision_id' => $revision]);
+        $this->assertDatabaseMissing('line_product_type', ['product_type_id' => $product]);
+        Storage::disk('local')->assertMissing($media->path);
+
+        $this->actingAs($engineer);
+        $replacement = $this->quickStartProduct('DRAFT-PRODUCT');
+        $this->assertSame('DRAFT-PRODUCT', $replacement['product']['code']);
+        $this->assertNotSame($product, $replacement['product']['id']);
+    }
+
+    public function test_admin_without_a_tenant_can_delete_a_quick_start_product_created_without_a_tenant(): void
+    {
+        $engineer = User::factory()->create(['tenant_id' => null])->givePermissionTo(Execution::ENGINEER);
+        $admin = User::factory()->admin()->create(['tenant_id' => null]);
+        $this->actingAs($engineer);
+        $draft = $this->quickStartProduct('NO-TENANT-DRAFT');
+        $product = $draft['product']['id'];
+        $this->assertDatabaseHas('product_types', ['id' => $product, 'tenant_id' => null]);
+
+        $this->actingAs($admin)->deleteJson(self::API."/products/{$product}")->assertOk()->assertJsonPath('data.deleted', true);
+        $this->assertSoftDeleted('product_types', ['id' => $product]);
+        $this->assertSoftDeleted('product_revisions', ['id' => $draft['revision']['id']]);
+        $this->assertSoftDeleted('process_templates', ['id' => $draft['template']['id']]);
+        $this->assertDatabaseMissing('execution_route_versions', ['product_revision_id' => $draft['revision']['id']]);
+    }
+
+    public function test_deleting_a_product_keeps_sop_photos_referenced_by_another_revision(): void
+    {
+        Storage::fake('local');
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $first = $this->quickStartProduct('DRAFT-SHARED-SOP');
+        $second = $this->quickStartProduct('DRAFT-OTHER-SOP');
+        $media = $this->uploadDraftSopPhoto($first['revision']['id']);
+        $shared = (array) $media;
+        unset($shared['id']);
+        $sharedId = DB::table('execution_route_sop_media')->insertGetId([
+            ...$shared, 'product_revision_id' => $second['revision']['id'],
+        ]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->deleteJson(self::API.'/products/'.$first['product']['id'])->assertOk();
+        $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $media->id]);
+        $this->assertDatabaseHas('execution_route_sop_media', ['id' => $sharedId]);
+        Storage::disk('local')->assertExists($media->path);
+
+        DB::transaction(function () use ($second, $media) {
+            $this->deleteJson(self::API.'/products/'.$second['product']['id'])->assertOk();
+            Storage::disk('local')->assertExists($media->path);
+        });
+        $this->assertDatabaseMissing('execution_route_sop_media', ['id' => $sharedId]);
+        Storage::disk('local')->assertMissing($media->path);
+    }
+
+    public function test_product_with_a_published_route_cannot_be_deleted(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $draft = $this->quickStartProduct('PUBLISHED-ROUTE');
+        $revision = $draft['revision']['id'];
+        DB::table('execution_route_versions')->where('product_revision_id', $revision)->where('version', 0)
+            ->update(['version' => 1, 'published_by' => auth()->id(), 'published_at' => now()]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($draft['product']['id']);
+        $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $revision, 'version' => 1]);
+    }
+
+    public function test_product_with_a_live_or_trashed_work_order_cannot_be_deleted(): void
+    {
+        $product = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id]);
+        $order = WorkOrder::create([
+            'order_no' => 'DRAFT-PRODUCT-WO', 'line_id' => $line->id, 'product_type_id' => $product->id,
+            'tenant_id' => $this->tenant->id, 'planned_qty' => 1, 'status' => WorkOrder::STATUS_PENDING,
+        ]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($product->id);
+        $order->delete();
+        $this->assertSoftDeleted($order);
+        $this->assertProductDeletionBlocked($product->id);
+    }
+
+    public function test_product_with_a_bom_snapshot_on_a_trashed_revision_cannot_be_deleted(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $draft = $this->quickStartProduct('FORMAL-BOM');
+        $revision = $draft['revision']['id'];
+        DB::table('execution_boms')->insert([
+            'product_revision_id' => $revision, 'source_ref' => 'ERP-FORMAL-BOM', 'snapshot_at' => now(), 'materials' => '[]',
+        ]);
+        DB::table('product_revisions')->where('id', $revision)->update(['deleted_at' => now()]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($draft['product']['id']);
+        $this->assertDatabaseHas('execution_boms', ['product_revision_id' => $revision]);
+    }
+
+    public function test_product_used_as_a_component_in_another_products_bom_cannot_be_deleted(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $component = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        $assembly = $this->quickStartProduct('ASSEMBLY-WITH-COMPONENT');
+        $this->postJson(self::API.'/templates/'.$assembly['template']['id'].'/bom', [
+            'product_type_id' => $component->id, 'quantity_per_unit' => 1,
+        ])->assertCreated();
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($component->id);
+    }
+
+    public function test_product_with_an_obsolete_revision_cannot_be_deleted(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $draft = $this->quickStartProduct('OBSOLETE-REVISION');
+        $revision = self::API.'/revisions/'.$draft['revision']['id'];
+        $token = $this->getJson($revision.'/route')->assertOk()->json('data.draft.token');
+        $this->deleteJson($revision.'/route/draft', ['token' => $token])->assertOk();
+        $this->postJson($revision.'/obsolete')->assertOk()->assertJsonPath('data.lifecycle_status', 'obsolete');
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($draft['product']['id']);
+    }
+
+    public function test_product_with_a_sales_line_cannot_be_deleted(): void
+    {
+        $product = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        DB::table('execution_sales_lines')->insert([
+            'tenant_key' => $this->tenant->id, 'product_type_id' => $product->id, 'order_no' => 'SALE-001',
+            'line_no' => '1', 'customer_code' => 'BUYER', 'revision' => 'A.1', 'quantity' => 1, 'active' => true, 'snapshot_at' => now(),
+        ]);
+
+        $this->actingAs(User::factory()->admin()->create(['tenant_id' => $this->tenant->id]));
+        $this->assertProductDeletionBlocked($product->id);
+    }
+
+    public function test_product_deletion_requires_the_production_grant_and_is_tenant_scoped(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $draft = $this->quickStartProduct('LOCAL-DRAFT');
+        $product = $draft['product']['id'];
+        $url = self::API."/products/{$product}";
+        $this->deleteJson($url)->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+
+        $other = Tenant::create(['name' => 'Other tenant']);
+        $otherAdmin = User::factory()->admin()->create(['tenant_id' => $other->id]);
+        $this->actingAs($otherAdmin)->deleteJson($url)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        $this->assertNotSoftDeleted('product_types', ['id' => $product]);
+        $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $draft['revision']['id'], 'version' => 0]);
+    }
+
+    private function quickStartProduct(string $code): array
+    {
+        return $this->postJson(self::API.'/products/quick-start', ['code' => $code, 'name' => 'Test product', 'revision_code' => 'A.1'])
+            ->assertCreated()->assertJsonPath('data.revision.lifecycle_status', 'released')->json('data');
+    }
+
+    private function uploadDraftSopPhoto(int $revision): object
+    {
+        $media = $this->post(self::API."/routes/{$revision}/sop-media", [
+            'step_id' => 'inspect', 'photo' => UploadedFile::fake()->image('reference.png'),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.id');
+
+        return DB::table('execution_route_sop_media')->where('id', $media)->firstOrFail();
+    }
+
+    private function assertProductDeletionBlocked(int $product): void
+    {
+        $response = $this->deleteJson(self::API."/products/{$product}")->assertConflict()->assertJsonPath('code', 'STATE_CONFLICT');
+        $this->assertStringContainsString('停用', $response->json('message'));
+        $this->assertNotSoftDeleted('product_types', ['id' => $product]);
     }
 
     private function actor(string ...$permissions): User

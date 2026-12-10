@@ -12,15 +12,19 @@ use App\Http\Requests\Api\Mes\Engineering\QuickStartRequest;
 use App\Http\Requests\Api\Mes\Engineering\RevisionRequest;
 use App\Http\Requests\Api\Mes\Engineering\TemplateRequest;
 use App\Models\BomItem;
+use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
+use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteDesignService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
 class ProductController extends Controller
@@ -108,13 +112,75 @@ class ProductController extends Controller
     {
         return DB::transaction(function () use ($product, $request) {
             $product = ProductType::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($product->id);
-            if ($product->workOrders()->exists() || $product->processTemplates()->exists() || $this->revisions($product)->exists()
-                || BomItem::where('product_type_id', $product->id)->exists()) {
-                return Api::error(409, 'STATE_CONFLICT', 'This product is referenced by production or engineering data. Deactivate it to preserve its history.');
+            $revisions = ProductRevision::withTrashed()
+                ->where('product_type_id', $product->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $templates = ProcessTemplate::withTrashed()
+                ->where('product_type_id', $product->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $revisionIds = $revisions->modelKeys();
+            $templateIds = $templates->modelKeys();
+
+            if ($this->hasProtectedProductReferences($product, $revisions, $revisionIds, $templateIds)) {
+                return Api::error(409, 'STATE_CONFLICT', '该产品已关联工单、已发布工艺路线、正式执行BOM、库存/销售记录或被其他产品引用，无法直接删除，请改为停用产品以保留历史追溯。');
             }
+
+            if ($revisionIds !== []) {
+                $this->deleteDraftRouteMedia($revisionIds);
+                DB::table('execution_route_versions')->whereIn('product_revision_id', $revisionIds)->where('version', 0)->delete();
+                DB::table('mes_route_save_receipts')->whereIn('product_revision_id', $revisionIds)->delete();
+            }
+            if ($templateIds !== []) {
+                DB::table('mes_bom_import_commits')->whereIn('process_template_id', $templateIds)->delete();
+            }
+            $product->lines()->detach();
+            $revisions->whereNull('deleted_at')->each->delete();
+            $templates->whereNull('deleted_at')->each->delete();
             $product->delete();
 
             return Api::ok(['id' => $product->id, 'deleted' => true]);
+        });
+    }
+
+    private function hasProtectedProductReferences(ProductType $product, Collection $revisions, array $revisionIds, array $templateIds): bool
+    {
+        return WorkOrder::withTrashed()->where('product_type_id', $product->id)->exists()
+            || ($revisionIds !== [] && WorkOrder::withTrashed()->whereIn('product_revision_id', $revisionIds)->exists())
+            || ($templateIds !== [] && DB::table('work_order_boms')->whereIn('process_template_id', $templateIds)->exists())
+            || ($revisionIds !== [] && DB::table('execution_releases')->whereIn('product_revision_id', $revisionIds)->exists())
+            || ($revisionIds !== [] && DB::table('execution_preassembly_batches')->whereIn('product_revision_id', $revisionIds)->exists())
+            || ($revisionIds !== [] && DB::table('execution_substitute_approvals')->whereIn('product_revision_id', $revisionIds)->exists())
+            || $revisions->contains(fn (ProductRevision $revision) => $revision->lifecycle_status === RevisionLifecycle::Obsolete)
+            || ($revisionIds !== [] && DB::table('execution_route_versions')->whereIn('product_revision_id', $revisionIds)->where('version', '>', 0)->exists())
+            || ($revisionIds !== [] && DB::table('execution_boms')->whereIn('product_revision_id', $revisionIds)->exists())
+            || ($revisionIds !== [] && DB::table('execution_recipes')->whereIn('product_revision_id', $revisionIds)->exists())
+            || BomItem::where('product_type_id', $product->id)->exists()
+            || ($templateIds !== [] && Material::withTrashed()->whereIn('producing_process_template_id', $templateIds)->exists())
+            || DB::table('warehouse_stocks')->where('product_type_id', $product->id)->exists()
+            || DB::table('stock_document_lines')->where('product_type_id', $product->id)->exists()
+            || DB::table('execution_sales_lines')->where('product_type_id', $product->id)->exists()
+            || DB::table('subassemblies')->where('product_type_id', $product->id)->whereNull('deleted_at')->exists();
+    }
+
+    private function deleteDraftRouteMedia(array $revisionIds): void
+    {
+        $media = DB::table('execution_route_sop_media')->whereIn('product_revision_id', $revisionIds)->get(['id', 'disk', 'path']);
+        if ($media->isEmpty()) {
+            return;
+        }
+
+        DB::table('execution_route_sop_media')->whereIn('id', $media->pluck('id'))->delete();
+        $files = $media->map(fn ($row) => ['disk' => $row->disk, 'path' => $row->path])->uniqueStrict();
+        DB::afterCommit(function () use ($files) {
+            foreach ($files as $file) {
+                if (! DB::table('execution_route_sop_media')->where($file)->exists()) {
+                    Storage::disk($file['disk'])->delete($file['path']);
+                }
+            }
         });
     }
 

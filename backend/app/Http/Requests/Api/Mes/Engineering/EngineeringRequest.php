@@ -33,7 +33,15 @@ abstract class EngineeringRequest extends FormRequest
 
     protected function requiredOnCreate(): string
     {
-        return $this->isMethod('POST') ? 'required' : 'sometimes|required';
+        return implode('|', $this->requiredOnCreateRules());
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function requiredOnCreateRules(): array
+    {
+        return $this->isMethod('POST') ? ['required'] : ['sometimes', 'required'];
     }
 
     protected function uniqueCode(string $table, ?int $id = null): Unique

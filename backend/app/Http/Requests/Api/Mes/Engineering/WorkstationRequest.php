@@ -20,15 +20,15 @@ class WorkstationRequest extends EngineeringRequest
     {
         $actor = $this->user();
         abort_if($this->has('craft_bindings') && ! Execution::can($actor, Execution::SUPERVISE), 403);
-        $required = $this->requiredOnCreate();
+        $required = $this->requiredOnCreateRules();
         $station = $this->route('workstation');
 
         return [
             'line_id' => $this->routeIs('mes.engineering.workstations.store')
                 ? ['required', 'integer', $this->activeTenantReference('lines')]
                 : 'missing',
-            'code' => [$required, 'string', 'max:50', $this->uniqueCode('workstations', $station?->id)],
-            'name' => $required.'|string|max:255',
+            'code' => [...$required, 'string', 'max:50', $this->uniqueCode('workstations', $station?->id)],
+            'name' => [...$required, 'string', 'max:255'],
             'is_active' => 'sometimes|boolean',
             'workstation_type_id' => ['nullable', 'integer', WorkstationType::referenceRule($actor->tenant_id, true, $station?->workstation_type_id)],
             'execution_capability_ids' => 'sometimes|array|list|max:100',

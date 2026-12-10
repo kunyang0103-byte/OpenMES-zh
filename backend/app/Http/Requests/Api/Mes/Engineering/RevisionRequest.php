@@ -22,7 +22,7 @@ class RevisionRequest extends EngineeringRequest
 
         return [
             'revision_code' => [
-                $this->requiredOnCreate(), 'string', 'max:50', 'regex:/^[A-Za-z0-9.\-]+$/',
+                ...$this->requiredOnCreateRules(), 'string', 'max:50', 'regex:/^[A-Za-z0-9.\-]+$/',
                 Rule::unique('product_revisions', 'revision_code')->withoutTrashed()
                     ->where('product_type_id', $productId)->ignore($revision?->id),
             ],
