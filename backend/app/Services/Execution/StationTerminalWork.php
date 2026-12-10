@@ -399,7 +399,8 @@ class StationTerminalWork
                 && (Execution::can($actor, Execution::QUALITY) || (isset($sheet['mutual_craft']) && Execution::can($actor, Execution::OPERATE)))
                 && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft']], $station->id));
             $quality = Execution::can($actor, Execution::QUALITY);
-            $canReview = (($sheet['supervisor_sign'] ?? false) && ($quality || Execution::can($actor, Execution::SUPERVISE))
+            $supervisor = Execution::can($actor, Execution::SUPERVISE);
+            $canReview = (($sheet['supervisor_sign'] ?? false) && $supervisor
                     || ($quality && in_array(true, array_column($sheet['items'], 'ipqc_verify'), true)))
                 && $this->assignments->actual($card, $step) === $station->id
                 && $this->qualified($unit->workOrder, $step, $station, $actor, requireCraft: false);

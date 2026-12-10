@@ -51,8 +51,12 @@ class ProcessInspectionService
         $held = $photoItem !== null ? self::activeHold($card, $stepNo, $cycle) : null;
         if ($mutual || $held || $independentRole !== null) {
             if ($independentRole !== null) {
-                abort_unless(Execution::can($actor, Execution::QUALITY)
-                    || ($independentRole === 'supervisor' && Execution::can($actor, Execution::SUPERVISE)), 403);
+                $allowed = match ($independentRole) {
+                    'ipqc' => Execution::can($actor, Execution::QUALITY),
+                    'supervisor' => Execution::can($actor, Execution::SUPERVISE),
+                    default => false,
+                };
+                abort_unless($allowed, 403);
             } else {
                 abort_unless(Execution::can($actor, Execution::OPERATE) || ($mutual && Execution::can($actor, Execution::QUALITY)), 403);
             }

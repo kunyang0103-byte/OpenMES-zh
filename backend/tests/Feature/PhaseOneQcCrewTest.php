@@ -124,8 +124,13 @@ class PhaseOneQcCrewTest extends TestCase
 
     public function test_ipqc_and_supervisor_are_independent_gates_and_trace_retains_both_results(): void
     {
+        $this->assertTrue(Execution::can($this->person('quality'), Execution::QUALITY));
+        $this->assertFalse(Execution::can($this->person('quality'), Execution::SUPERVISE));
+        $this->assertTrue(Execution::can($this->person('supervisor'), Execution::SUPERVISE));
+        $this->assertFalse(Execution::can($this->person('supervisor'), Execution::QUALITY));
         $this->launch($this->verifiedSheet());
         $this->record('quality', ['length' => '2.05'], 'ipqc')->assertUnprocessable();
+        $this->record('supervisor', ['length' => '2.05'], 'ipqc')->assertForbidden();
         $this->record('operator', ['length' => '2.01'])->assertOk()
             ->assertJsonPath('data.gate.missing_ipqc_items.0.item_id', 'length');
         $this->finish()->assertUnprocessable()->assertJsonPath('message', 'Required IPQC verification is missing.');
@@ -141,6 +146,7 @@ class PhaseOneQcCrewTest extends TestCase
             ->assertJsonPath('data.ipqc_items.0.category', 'Dimensional');
         $this->sign('operator', 'self')->assertOk();
         $this->sign('operator', 'supervisor')->assertForbidden();
+        $this->sign('quality', 'supervisor')->assertForbidden();
         $this->sign('quality', 'mutual')->assertOk();
         $this->finish()->assertUnprocessable();
         $this->sign('supervisor', 'supervisor', ['quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD])
@@ -265,8 +271,14 @@ class PhaseOneQcCrewTest extends TestCase
     {
         $this->launch([...$this->verifiedSheet(), 'sign_policy' => 'self']);
         $this->person('quality')->givePermissionTo(Execution::OPERATE);
+        $this->person('supervisor')->givePermissionTo(Execution::OPERATE);
         $this->assignBadge('operator', 'QC-SELF');
         $this->assignBadge('quality', 'QC-INDEPENDENT');
+        $this->assignBadge('supervisor', 'QC-SUPERVISOR');
+        $this->assertTrue(Execution::can($this->person('quality'), Execution::QUALITY));
+        $this->assertFalse(Execution::can($this->person('quality'), Execution::SUPERVISE));
+        $this->assertTrue(Execution::can($this->person('supervisor'), Execution::SUPERVISE));
+        $this->assertFalse(Execution::can($this->person('supervisor'), Execution::QUALITY));
         $this->pairStation();
         $headers = $this->enterStation('QC-SELF');
         $this->scanStation($headers)->assertOk();
@@ -281,7 +293,50 @@ class PhaseOneQcCrewTest extends TestCase
         $this->scanStation($headers)->assertOk()->assertJsonPath('status', 'signer');
         $action(['kind' => 'inspection_record', 'items' => $items, 'inspector_role' => 'ipqc'], $headers)->assertOk()
             ->assertJsonPath('job.inspection.ipqc_items.0.inspector_role', 'ipqc');
+        $action(['kind' => 'inspection_sign', 'role' => 'supervisor'], $headers)->assertForbidden();
+
+        $headers = $this->enterStation('QC-SUPERVISOR');
+        $this->scanStation($headers)->assertOk()->assertJsonPath('status', 'signer')
+            ->assertJsonPath('job.next.independent_available', true);
         $action(['kind' => 'inspection_sign', 'role' => 'supervisor'], $headers)->assertOk()
+            ->assertJsonPath('job.inspection.signatures.0.role_type', 'supervisor');
+    }
+
+    public function test_terminal_supervisor_availability_does_not_include_quality_only_users(): void
+    {
+        $this->launch(['title' => 'Supervisor-only inspection', 'supervisor_sign' => true,
+            'items' => [$this->numeric('length', ['min' => '2'])]]);
+        $this->person('quality')->givePermissionTo(Execution::OPERATE);
+        $this->person('supervisor')->givePermissionTo(Execution::OPERATE);
+        $this->assignBadge('operator', 'QC-OPERATOR-START');
+        $this->assignBadge('quality', 'QC-QUALITY-ONLY');
+        $this->assignBadge('supervisor', 'QC-SUPERVISOR-ONLY');
+        $this->pairStation();
+
+        $operatorHeaders = $this->enterStation('QC-OPERATOR-START');
+        $this->scanStation($operatorHeaders)->assertOk();
+        $this->postJson('/station-terminal/action', [
+            'unit' => $this->unit->id, ...$this->focus, 'action_id' => self::SHEET,
+            'kind' => 'inspection_record', 'items' => [['item_id' => 'length', 'value' => '2.05']],
+            'operation' => (string) Str::uuid(),
+        ], $operatorHeaders)->assertOk();
+
+        $qualityHeaders = $this->enterStation('QC-QUALITY-ONLY');
+        $this->getJson('/station-terminal/work?unit='.$this->unit->id, $qualityHeaders)->assertOk()
+            ->assertJsonPath('job.next.independent_available', false);
+        $this->scanStation($qualityHeaders)->assertOk()->assertJsonPath('job.next.independent_available', false);
+        $this->postJson('/station-terminal/action', [
+            'unit' => $this->unit->id, ...$this->focus, 'action_id' => self::SHEET,
+            'kind' => 'inspection_sign', 'role' => 'supervisor', 'operation' => (string) Str::uuid(),
+        ], $qualityHeaders)->assertForbidden();
+
+        $supervisorHeaders = $this->enterStation('QC-SUPERVISOR-ONLY');
+        $this->scanStation($supervisorHeaders)->assertOk()->assertJsonPath('status', 'signer')
+            ->assertJsonPath('job.next.independent_available', true);
+        $this->postJson('/station-terminal/action', [
+            'unit' => $this->unit->id, ...$this->focus, 'action_id' => self::SHEET,
+            'kind' => 'inspection_sign', 'role' => 'supervisor', 'operation' => (string) Str::uuid(),
+        ], $supervisorHeaders)->assertOk()
             ->assertJsonPath('job.inspection.signatures.0.role_type', 'supervisor');
     }
 
@@ -432,8 +487,9 @@ class PhaseOneQcCrewTest extends TestCase
         $this->get('/mes/terminal')->assertOk();
     }
 
-    private function enterStation(string $badge, int $revision = 0): array
+    private function enterStation(string $badge, ?int $revision = null): array
     {
+        $revision ??= (int) (StationTerminal::where('workstation_id', $this->station)->value('revision') ?? 0);
         $session = $this->postJson('/station-terminal/badge', ['code' => $badge, 'revision' => $revision, 'intent' => 'enter'])
             ->assertOk()->json('worker.session_id');
 
