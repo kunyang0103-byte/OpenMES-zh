@@ -128,7 +128,7 @@ class RouteRequirements
             }
         } else {
             Execution::require((int) $task['station'] === $station, '任务责任工位与已下达的工艺不符。');
-            Execution::qualify($actor, $station, $critical, $station === (int) $step['station'] ? ($step['capability_id'] ?? null) : null);
+            Execution::qualify($actor, $station, $critical, $station === (int) $step['station'] ? ($step['capability_id'] ?? null) : null, $shiftSupport);
         }
         $identity = ['card_id' => $card->id, 'cycle' => Execution::stepCycle($card, $number), 'step_no' => $number, 'kind' => $kind, 'task_key' => $key];
         $reference = $kind === 'feeder' ? trim((string) $reference) : null;

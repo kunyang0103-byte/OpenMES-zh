@@ -218,7 +218,7 @@ class StationTerminalWorkController
         if ($hasAccessStamp) {
             abort_unless(hash_equals($result['access'], app(ExecutionReplayAuthorization::class)->accessStamp($actor)), 403);
         } elseif ($status !== 'duplicate' || ! $unit) {
-            Execution::qualify($actor, $station->id, critical: false);
+            Execution::qualify($actor, $station->id, critical: false, shiftSupport: true);
         }
         $focus = $result['focus'] ?? null;
         // Choosing an operation or issuing a label does not claim a step.
@@ -273,7 +273,7 @@ class StationTerminalWorkController
                     abort_unless($claim->released_at === null && ($job['next']['kind'] ?? null) === 'sign'
                         && $job['step'] === $step['number'] && $job['cycle'] === $operation['cycle'], 403);
                     try {
-                        Execution::qualify($actor, $station->id, critical: false);
+                        Execution::qualify($actor, $station->id, critical: false, shiftSupport: true);
                     } catch (ValidationException) {
                         abort(403);
                     }

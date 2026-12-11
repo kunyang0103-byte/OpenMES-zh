@@ -140,9 +140,9 @@ class Execution
         ], true) ? '工单当前暂停作业，请由生产管理恢复。' : $order->plannedStartBlocker();
     }
 
-    public static function qualify(User $user, int $station, bool $critical, ?int $capabilityId = null): void
+    public static function qualify(User $user, int $station, bool $critical, ?int $capabilityId = null, bool $shiftSupport = false): void
     {
-        self::require(StationQualifications::qualifiedForStep($user, $station, $capabilityId, $critical),
+        self::require(StationQualifications::qualifiedForStep($user, $station, $capabilityId, $critical, $shiftSupport),
             '操作人缺少该工位有效授权或关键岗位资质确认。');
     }
 

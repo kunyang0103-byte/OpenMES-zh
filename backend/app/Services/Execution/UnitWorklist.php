@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\DB;
 class UnitWorklist
 {
     /** Read-only projection of the assignments and per-unit records for the selected order. */
-    public function forOrder(WorkOrder $order, User $actor, ?int $selectedStation = null, bool $qualityOnly = false): array
+    public function forOrder(WorkOrder $order, User $actor, ?int $selectedStation = null, bool $qualityOnly = false, bool $shiftSupport = false): array
     {
         $plan = Execution::plan($order->execution_release_id);
         $orderBlocker = Execution::orderBlocker($order);
@@ -43,9 +43,9 @@ class UnitWorklist
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
         $stations = Workstation::active()->where('line_id', $order->line_id)
             ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
-            ->get(['id', 'workstation_type_id']);
+            ->get(['id', 'workstation_type_id', 'tenant_id', 'line_id']);
         $activeStations = $stations->keyBy('id');
-        $qualified = StationQualifications::forStations($actor, $stations);
+        $qualified = StationQualifications::forStations($actor, $stations, shiftSupport: $shiftSupport && ! $qualityOnly);
         $candidates = fn ($step, $critical = null) => array_values(array_filter(StationAssignments::stationIds($step),
             fn ($id) => (! isset($step['stations']) || $activeStations->has($id)) && $qualified($id, $critical ?? $step['critical'], $step['capability_id'] ?? null)));
         $crafts = StationCrafts::forUser($actor, $stations);

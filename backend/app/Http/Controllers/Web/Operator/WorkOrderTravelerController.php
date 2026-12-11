@@ -54,11 +54,11 @@ class WorkOrderTravelerController extends Controller
         }
         abort_unless($order->execution_release_id, 404);
         $stations = Workstation::where('line_id', $order->line_id)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-            ->get(['id', 'name', 'code', 'is_active', 'workstation_type_id'])->keyBy('id');
+            ->get(['id', 'name', 'code', 'is_active', 'workstation_type_id', 'tenant_id', 'line_id'])->keyBy('id');
         $requestedStation = $request->has('workstation') ? $request->integer('workstation')
             : app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
         $selectedStation = $isOperatorPage && $stations->get($requestedStation)?->is_active ? $requestedStation : null;
-        $desk = app(UnitWorklist::class)->forOrder($order, $actor, $selectedStation);
+        $desk = app(UnitWorklist::class)->forOrder($order, $actor, $selectedStation, shiftSupport: $isOperatorPage);
         if ($desk['requires_unit_label'] && $selectedStation !== null) {
             $desk['first_stations'] = array_values(array_intersect($desk['first_stations'], [$selectedStation]));
             $desk['preparation_stations'] = array_values(array_intersect($desk['preparation_stations'], [$selectedStation]));
@@ -87,7 +87,7 @@ class WorkOrderTravelerController extends Controller
         $package = null;
         $unitLabel = null;
         $assignments = app(StationAssignments::class);
-        $qualified = StationQualifications::forStations($actor, $stations->where('is_active', true));
+        $qualified = StationQualifications::forStations($actor, $stations->where('is_active', true), shiftSupport: $isOperatorPage);
         $permits = $stations->filter(fn ($station) => $qualified($station->id))
             ->map(fn ($station) => ['workstation_id' => $station->id, 'approved_by' => $qualified($station->id, true)]);
         $crafts = StationCrafts::forUser($actor, $stations);
@@ -149,7 +149,7 @@ class WorkOrderTravelerController extends Controller
             $unit = SerialUnit::findOrFail($card->serial_unit_id);
             $package = app(FinishedGoodsService::class)->packageStatus($unit);
             $unitLabel = app(UnitLabelService::class)->forTraveler(
-                $unit, $card, $plan, $current, $actor, $selectedStation,
+                $unit, $card, $plan, $current, $actor, $selectedStation, shiftSupport: $isOperatorPage,
             );
             if ($current) {
                 $production = app(UnitProductionService::class);

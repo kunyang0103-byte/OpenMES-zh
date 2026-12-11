@@ -48,7 +48,7 @@ Route::prefix('api/mes/v1')
                     Route::get('terminals', 'terminals')->name('terminals');
                     Route::post('terminals/{station}/bind', 'bind')->block()->name('bind');
                     Route::delete('terminals/{station}/binding', 'unbind')->name('unbind');
-                    Route::delete('terminals/bindings/{terminal}', 'unbindTerminal')->whereNumber('terminal')->name('terminal-binding-delete');
+                    Route::delete('terminals/bindings/{terminal}', 'unbindTerminal')->where('terminal', '[1-9][0-9]{0,15}')->name('terminal-binding-delete');
                     Route::post('badges/{user}', 'assignBadge')->name('badge');
                     Route::delete('badges/{user}', 'revokeBadge')->name('revoke');
                     Route::get('users', 'users')->name('users');
@@ -67,8 +67,8 @@ Route::prefix('api/mes/v1')
                     Route::post('qualifications/{qualification}/approve', 'approveQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.approve');
                     Route::delete('qualifications/{qualification}', 'deleteQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.delete');
                     Route::post('capability-qualifications', 'saveCapabilityQualification')->name('capability-qualifications.save');
-                    Route::post('capability-qualifications/{qualification}/approve', 'approveCapabilityQualification')->whereNumber('qualification')->name('capability-qualifications.approve');
-                    Route::delete('capability-qualifications/{qualification}', 'deleteCapabilityQualification')->whereNumber('qualification')->name('capability-qualifications.delete');
+                    Route::post('capability-qualifications/{qualification}/approve', 'approveCapabilityQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('capability-qualifications.approve');
+                    Route::delete('capability-qualifications/{qualification}', 'deleteCapabilityQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('capability-qualifications.delete');
                     Route::get('label-templates', 'labelTemplates')->name('label-templates');
                     Route::prefix('lot-sequences')->name('lot-sequences.')->controller(LotSequenceController::class)
                         ->where(['lotSequence' => '[1-9][0-9]{0,15}'])->group(function () {

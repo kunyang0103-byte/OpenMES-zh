@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\QualityDispositionService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationQualifications;
@@ -149,9 +150,7 @@ class TestReportService
         $stations = Workstation::where('is_active', true)->whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id));
         $station = $code !== null ? $stations->where('code', $code)->first() : $stations->find($byTask ?? $actor->workstation_id);
         Execution::require($station && (! $byTask || $station->id === (int) $byTask), '设备工位与任务不符，或未提供可识别的报告工位。');
-        if ($task) {
-            Execution::qualify($actor, $station->id, true, $this->taskCapability($task));
-        }
+        Execution::require($this->qualifiedForReport($actor, $station, $task), '操作人缺少该工位有效授权或关键岗位资质确认。');
 
         return $station;
     }
@@ -163,7 +162,7 @@ class TestReportService
         [$run, $hint] = $this->decoder->decode($raw);
         $key = DeviceTestReport::hasRunKey($run) ? $run->runId : null;
         $task = $key !== null ? $this->automaticTask($hint, $run, $station->id, $actor) : null;
-        Execution::qualify($actor, $station->id, true, $task ? $this->taskCapability($task) : null);
+        Execution::require($this->qualifiedForReport($actor, $station, $task), '操作人缺少该工位有效授权或关键岗位资质确认。');
         $reason = match (true) {
             ! $run => '报告格式暂无法识别，需核对原文件。',
             $key === null => '报告缺少可识别的唯一运行号。',
@@ -449,10 +448,13 @@ class TestReportService
         $station = isset($step['stations']) ? app(StationAssignments::class)->actual($card, $step) : $step['station'];
         $tasks = DB::table('execution_test_tasks')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number'])]);
         $task = (clone $tasks)->where('active_slot', 1)->first();
-        $qualified = $station && $this->isQualified($actor, $station, $step['capability_id'] ?? null);
+        $bench = $station ? StationQualifications::station($actor, $station) : null;
+        $qualified = $bench && app(ShiftSupport::class)->permanent($actor, $bench->line_id)
+            && StationQualifications::qualifiedForStep($actor, $bench, $step['capability_id'] ?? null, critical: true);
         $canTest = $qualified && Execution::can($actor, Execution::DEVICE);
         $canTest = $canTest && (empty($step['quality_disposition']) || ! QualityDispositionService::blocksReportIntake($card, $step));
         $canReview = $qualified && Execution::can($actor, Execution::QUALITY);
+        $pendingQualified = ($canTest || $canReview) && $this->qualifiedForReport($actor, $bench, null);
         $query = DB::table('execution_test_reports as r')->leftJoin('users as a', 'a.id', '=', 'r.attached_by')
             ->where('r.tenant_key', $actor->tenant_id ?? 0)->where('r.workstation_id', $station)
             ->where(function ($query) use ($task, $canTest, $canReview) {
@@ -467,9 +469,10 @@ class TestReportService
                 }
             });
         $rows = $query->orderByDesc('r.id')->limit(50)->get(['r.id', 'r.task_id', 'r.run_key', 'r.source', 'r.intake', 'r.status', 'r.filename',
-            'r.reason', 'r.comparison', 'r.attached_at', 'r.workstation_id', 'a.name as attached_by'])->map(function ($row) use ($actor, $task, $step) {
+            'r.reason', 'r.comparison', 'r.attached_at', 'r.workstation_id', 'a.name as attached_by'])->map(function ($row) use ($actor, $task, $bench, $qualified, $pendingQualified) {
                 $row->comparison = json_decode($row->comparison ?? 'null', true);
-                $row->can_download_original = $this->canDownloadOriginal($actor, $row, $row->task_id ? $task : null, $step['capability_id'] ?? null);
+                $row->can_download_original = $this->canDownloadOriginal($actor, $bench, $row->task_id ? $task : null,
+                    $row->task_id ? $qualified : $pendingQualified);
 
                 return $row;
             });
@@ -496,27 +499,30 @@ class TestReportService
             abort_unless($task, 404);
             Execution::order($task->work_order_id, $actor, false);
         }
-        abort_unless($this->canDownloadOriginal($actor, $report, $task, $task ? $this->taskCapability($task) : null), 403);
+        $station = StationQualifications::station($actor, $report->workstation_id);
+        abort_unless($this->canDownloadOriginal($actor, $station, $task), 403);
 
         return $report;
     }
 
-    private function canDownloadOriginal(User $actor, object $report, ?object $task, ?int $capabilityId): bool
+    private function canDownloadOriginal(User $actor, ?Workstation $station, ?object $task, ?bool $qualified = null): bool
     {
         $device = Execution::can($actor, Execution::DEVICE);
         $quality = Execution::can($actor, Execution::QUALITY);
         $final = Execution::can($actor, Execution::FINAL);
         if (! $task) {
-            return ($device || $quality) && $this->isQualified($actor, $report->workstation_id, $capabilityId);
+            return $station !== null && ($device || $quality) && ($qualified ?? $this->qualifiedForReport($actor, $station, null));
         }
 
         return $final || (($device || $quality) && ($task->tester_id === $actor->id
-            || ($quality && $this->isQualified($actor, $report->workstation_id, $capabilityId))));
+            || ($quality && $station !== null && ($qualified ?? $this->qualifiedForReport($actor, $station, $task)))));
     }
 
-    private function isQualified(User $actor, int $station, ?int $capabilityId): bool
+    private function qualifiedForReport(User $actor, Workstation $station, ?object $task): bool
     {
-        return StationQualifications::qualifiedForStep($actor, $station, $capabilityId, critical: true);
+        return app(ShiftSupport::class)->permanent($actor, $station->line_id) && ($task
+            ? StationQualifications::qualifiedForStep($actor, $station, $this->taskCapability($task), critical: true)
+            : StationQualifications::canAccessStation($actor, $station, critical: true));
     }
 
     private function taskCapability(object $task): ?int

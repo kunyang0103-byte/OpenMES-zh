@@ -852,6 +852,11 @@ class StationTerminalWorkTest extends TestCase
         $this->postJson($start, $work, $headers)->assertOk()->assertExactJson($originalResponse->json());
         $this->assertDatabaseCount('station_operations', 1);
 
+        $this->station->executionCapabilities()->detach($required->id);
+        $this->postJson($start, $work, $headers)->assertForbidden();
+        $this->station->executionCapabilities()->attach($required->id);
+        $this->postJson($start, $work, $headers)->assertOk()->assertExactJson($originalResponse->json());
+
         $this->asPersonalUser($supervisor)->postJson($qualifications, [...$grant, 'craft_ids' => []])->assertOk();
         $this->asPersonalUser($reviewer)->postJson($approval)->assertOk();
         $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertForbidden();

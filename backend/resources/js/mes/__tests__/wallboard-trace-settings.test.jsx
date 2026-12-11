@@ -637,6 +637,69 @@ describe('系统设置与总览', () => {
         expect(container.querySelector('table[aria-label="工位上岗资格名册"]').textContent).toContain('ST-6 · 终检');
     });
 
+    it('filters, confirms and revokes capability qualifications and preserves crafts on renewal', async () => {
+        const base = `${apiRoot}/settings/qualifications`;
+        const grants = `${apiRoot}/settings/capability-qualifications`;
+        const person = { id: 12, name: '终检员工', username: 'worker12', line_ids: [] };
+        const capability = { id: 82, code: 'FQC', name: '成品终检能力' };
+        const craft = { id: 52, name: '安规检验' };
+        let rows = [{ id: 7, user_id: person.id, user_name: person.name, username: person.username, workstation_type_id: capability.id,
+            capability_code: capability.code, capability_name: capability.name, assigned_by: 999, valid_until: '2099-12-31', craft_ids: [craft.id] }];
+        const save = vi.fn();
+        const requests = await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url.startsWith(base)) return ok({ users: [person], capabilities: [capability], crafts: [craft], capability_items: rows });
+            if (url === grants && options.method === 'POST') {
+                save(JSON.parse(options.body));
+                return Response.json({ message: '提交的数据无效。', errors: { execution: ['请选择已启用的工位能力。'] } }, { status: 422 });
+            }
+            if (url === `${grants}/7/approve`) {
+                expect(options.method).toBe('POST');
+                rows = rows.map((row) => ({ ...row, approved_by: 99, approved_by_name: '独立审批人' }));
+                return ok(rows[0]);
+            }
+            expect([options.method, url]).toEqual(['DELETE', `${grants}/7`]);
+            rows = [];
+            return ok({ id: 7 });
+        });
+        await click('工位上岗资格');
+        await change(container.querySelector('select[aria-label="按员工筛选"]'), '12');
+        await change(container.querySelector('select[aria-label="按能力筛选"]'), '82');
+        expect(requests.mock.calls.map(([url]) => url)).toContain(`${base}?user_id=12&capability_id=82`);
+        await change(field('员工'), '12');
+        await change(field('工位能力'), '82');
+        expect(field(craft.name).checked).toBe(true);
+        await click('授予能力资格');
+        expect(save).toHaveBeenCalledWith(expect.objectContaining({ craft_ids: [52] }));
+        expect(container.textContent).toContain('请选择已启用的工位能力。');
+        await click('关键能力确认', container.querySelector('table[aria-label="能力资格名册"] tbody'));
+        expect(container.textContent).toContain('独立审批人');
+        await click('撤销');
+        await click('确认', container.querySelector('dialog[open]'));
+        expect(container.textContent).toContain('能力资格已撤销。');
+    });
+
+    it.each([
+        ['姓名\t登录账号\t邮箱\t密码\n陈晓\tchen\t\t', null],
+        ['姓名，登录账号，邮箱，密码\n陈晓，chen，，', null],
+        ['"陈晓,chen', '引号未闭合'],
+        [Array.from({ length: 201 }, (_, index) => `陈晓,chen${index}`).join('\n'), '请录入 1 至 200 行待注册用户。'],
+    ])('validates batch import separators and input bounds', async (pasted, error) => {
+        await mountAdminSettings((url) => url === terminalPath ? ok(terminalRoster()) : ok([]));
+        await click('用户与权限');
+        await click('批量注册');
+        const drawer = container.querySelector('dialog[open]');
+        await click('文本粘贴 / CSV 导入', drawer);
+        await change(field('粘贴 Excel 或 CSV 内容', drawer), pasted);
+        await click('解析到待注册列表', drawer);
+        if (error) {
+            expect(drawer.textContent).toContain(error);
+        } else {
+            expect(field('第 1 行 姓名', drawer).value).toBe('陈晓');
+            expect(field('第 1 行 登录账号', drawer).value).toBe('chen');
+        }
+    });
+
     it('allows clearing an existing user email and reloads the user with a null email', async () => {
         let user = {
             id: 12, name: '终检员工', username: 'worker12', email: 'worker12@example.com', account_type: 'user',

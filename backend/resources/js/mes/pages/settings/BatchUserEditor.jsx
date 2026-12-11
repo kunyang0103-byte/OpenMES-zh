@@ -10,13 +10,13 @@ const endpoint = `${MES_API}/settings`;
 const maxRows = 200;
 const fields = [
     ['name', '姓名', 'text', 255],
-    ['username', '登录账号', 'text', 255],
+    ['username', '登录账号', 'text', 50],
     ['email', '邮箱（可选）', 'email', 255],
     ['password', '独立密码（可选）', 'password', 512],
 ];
 const labels = {
     ...Object.fromEntries(fields.map(([key, label]) => [key, label.replace('（可选）', '')])),
-    default_password: '统一初始密码', line_ids: '分配产线', role_ids: '角色',
+    default_password: '统一初始密码', line_ids: '分配产线', role_ids: '角色', roles: '角色',
     execution_grants: '直接执行权限', workstation_id: '固定工位',
     account_type: '账号类型', force_password_change: '下次登录时更新密码', users: '待注册列表',
 };
@@ -94,11 +94,13 @@ export default function BatchUserEditor({ onClose, onSaved, CheckOptions, roles,
     }
 
     async function loadFile(event) {
-        const file = event.currentTarget.files?.[0];
+        const input = event.currentTarget;
+        const file = input.files?.[0];
         if (!file) return;
         setParseError('');
         try { setPasted(await file.text()); }
         catch { setParseError('无法读取 CSV 文件，请重新选择。'); }
+        finally { input.value = ''; }
     }
 
     async function save(event) {

@@ -6,6 +6,7 @@ use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use App\Models\LabelTemplate;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\Validator;
@@ -24,7 +25,7 @@ class SettingsRequest extends CoreRequest
         }
 
         $default = $this->input('default_password');
-        if (is_string($default) && trim($default) === '') {
+        if (is_string($default) && Str::trim($default) === '') {
             $this->merge(['default_password' => null]);
         }
         $rows = $this->input('users');
@@ -35,12 +36,23 @@ class SettingsRequest extends CoreRequest
             if (is_array($row) && is_string($row['email'] ?? null)) {
                 $row['email'] = self::nullableEmail($row['email']);
             }
-            if (is_array($row) && is_string($row['password'] ?? null) && trim($row['password']) === '') {
+            if (is_array($row) && is_string($row['password'] ?? null) && Str::trim($row['password']) === '') {
                 $row['password'] = null;
             }
         }
         unset($row);
         $this->merge(['users' => $rows]);
+    }
+
+    public function attributes(): array
+    {
+        return [
+            'default_password' => '统一初始密码',
+            'users.*.name' => '姓名',
+            'users.*.username' => '登录账号',
+            'users.*.email' => '邮箱',
+            'users.*.password' => '独立密码',
+        ];
     }
 
     public function authorize(): bool
@@ -108,7 +120,7 @@ class SettingsRequest extends CoreRequest
         return [
             ...$this->accountRules(),
             'name' => [...$required, 'string', 'max:255'],
-            'username' => [...$required, 'string', 'max:255', $username],
+            'username' => [...$required, 'string', 'max:50', $username],
             'email' => ['sometimes', 'nullable', 'string', 'email', 'max:255', $email],
             'account_type' => [...$required, 'in:user,workstation'],
             ...($create ? ['password' => ['required', 'string', 'max:512', Password::defaults()]] : []),
@@ -135,7 +147,7 @@ class SettingsRequest extends CoreRequest
             $rules += [
                 $path => 'required|array:'.implode(',', [...$fields, 'name', 'username', 'email', 'password']),
                 "$path.name" => ['required', 'string', 'max:255'],
-                "$path.username" => ['required', 'string', 'max:255', Rule::unique('users', 'username')->withoutTrashed()],
+                "$path.username" => ['required', 'string', 'max:50', Rule::unique('users', 'username')->withoutTrashed()],
                 "$path.email" => ['nullable', 'string', 'email', 'max:255', Rule::unique('users', 'email')->withoutTrashed()],
                 "$path.password" => ['required_without:default_password', 'nullable', 'string', 'max:512', Password::defaults()],
                 ...$this->accountRules("$path."),
@@ -163,6 +175,7 @@ class SettingsRequest extends CoreRequest
                     if (! is_string($value) || $value === '') {
                         continue;
                     }
+                    $value = $field === 'email' ? mb_strtolower($value) : $value;
                     if (isset($values[$value])) {
                         $validator->errors()->add("users.$index.$field", $field === 'email' ? '邮箱在本批次中重复。' : '登录账号在本批次中重复。');
                     }

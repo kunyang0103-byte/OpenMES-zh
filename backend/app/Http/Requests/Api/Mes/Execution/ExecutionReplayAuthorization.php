@@ -13,6 +13,7 @@ use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\Shipment;
 use App\Models\User;
+use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\PreassemblyInventory;
@@ -34,11 +35,29 @@ class ExecutionReplayAuthorization
         abort_if($live->isWorkstationAccount() || $live->force_password_change, 403);
         $qualifications = DB::table('execution_qualifications')->where('user_id', $live->id)
             ->whereDate('valid_until', '>=', today())->orderBy('id')->get(['id', 'workstation_id', 'approved_by', 'valid_until']);
-        $crafts = StationCrafts::forUser($live, collect())['direct']->sortKeys()->map(fn ($ids) => $ids->sort()->values());
+        $crafts = StationCrafts::directGrants($live)->sortKeys()->map(fn ($ids) => $ids->sort()->values());
         $capabilities = StationQualifications::capabilities($live)->orderBy('q.id')
             ->get(['q.id', 'q.workstation_type_id', 'q.approved_by', 'q.valid_until']);
-        $capabilityCrafts = StationCrafts::capabilityGrants($live)->orderBy('q.id')->orderBy('g.craft_id')
-            ->get(['g.capability_qualification_id', 'g.craft_id']);
+        $capabilityAccess = [];
+        if ($capabilities->isNotEmpty()) {
+            $ids = $capabilities->pluck('workstation_type_id');
+            $stations = Workstation::active()->where('tenant_id', $live->tenant_id)
+                ->whereHas('line', fn ($line) => $line->where('tenant_id', $live->tenant_id)->where('is_active', true))
+                ->where(fn ($query) => $query->whereIn('workstation_type_id', $ids)
+                    ->orWhereHas('executionCapabilities', fn ($types) => $types->whereIn('workstation_types.id', $ids)))
+                ->orderBy('id')->get(['id', 'line_id', 'workstation_type_id']);
+            $additional = StationQualifications::additionalCapabilities($stations->pluck('id'));
+            $capabilityAccess = [
+                'capability_qualifications' => $capabilities->all(),
+                'capability_crafts' => StationCrafts::capabilityGrants($live)->orderBy('q.id')->orderBy('g.craft_id')
+                    ->get(['g.capability_qualification_id', 'g.craft_id'])->all(),
+                'capability_stations' => $stations->map(fn (Workstation $station) => [
+                    'id' => $station->id, 'line_id' => $station->line_id,
+                    'primary' => $station->workstation_type_id,
+                    'additional' => $additional->get($station->id, collect())->intersect($ids)->sort()->values()->all(),
+                ])->all(),
+            ];
+        }
 
         // The original command can combine roles, grants, delegated line
         // access and multiple qualified stations. Reuse its authorization
@@ -48,7 +67,7 @@ class ExecutionReplayAuthorization
             'permissions' => $live->getAllPermissions()->pluck('name')->sort()->values()->all(),
             'lines' => $live->lines()->orderBy('lines.id')->pluck('lines.id')->all(),
             'qualifications' => $qualifications->all(), 'crafts' => $crafts->all(),
-            ...($capabilities->isEmpty() ? [] : ['capability_qualifications' => $capabilities->all(), 'capability_crafts' => $capabilityCrafts->all()]),
+            ...$capabilityAccess,
         ]));
     }
 

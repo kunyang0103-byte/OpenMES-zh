@@ -133,15 +133,18 @@ class StationBadgeAccess
         $token = bin2hex(random_bytes(32));
 
         DB::transaction(function () use ($admin, $stationId, $browserToken, $token, $replace, $label, $replaceTerminalId) {
-            $this->stations($admin->tenant_id)->lockForUpdate()->findOrFail($stationId);
+            $this->stations($admin->tenant_id)->findOrFail($stationId);
             $existing = $this->binding($browserToken)->first();
             Execution::require(! $existing || ((int) $existing->workstation_id === $stationId && $existing->tenant_id === $admin->tenant_id),
                 '此浏览器已绑定另一工位，请先解绑原工位。');
+            Execution::require(! $existing || $replaceTerminalId === null || (int) $existing->id === $replaceTerminalId,
+                '当前浏览器已绑定本工位的另一终端，请先解绑或直接替换本机绑定。');
             Execution::require(! $existing || $replace, '此浏览器已绑定本工位，如需刷新绑定请明确选择替换。');
 
             $binding = ['label' => $label === '' ? null : $label, 'token_hash' => $this->tokenHash($token), 'bound_at' => now()];
             $terminalId = $existing?->id ?? $replaceTerminalId;
             if ($terminalId === null) {
+                Execution::require(! $replace || $this->tokenHash($browserToken) === null, '此浏览器的工位绑定已变化，请刷新后重试。');
                 $terminal = StationTerminal::create($binding + [
                     'tenant_id' => $admin->tenant_id, 'workstation_id' => $stationId, 'revision' => 0,
                 ]);
@@ -168,7 +171,7 @@ class StationBadgeAccess
     {
         $this->authorizeAdmin($admin);
         DB::transaction(function () use ($admin, $stationId, $terminalId) {
-            Workstation::withTrashed()->where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($stationId);
+            Workstation::withTrashed()->where('tenant_id', $admin->tenant_id)->findOrFail($stationId);
             $bindings = StationTerminal::where('tenant_id', $admin->tenant_id)->where('workstation_id', $stationId);
             $terminals = (clone $bindings)
                 ->when($terminalId !== null, fn (Builder $query) => $query->whereKey($terminalId), fn (Builder $query) => $query->whereNotNull('token_hash'))

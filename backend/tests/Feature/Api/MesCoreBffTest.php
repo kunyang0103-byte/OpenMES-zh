@@ -605,6 +605,8 @@ class MesCoreBffTest extends TestCase
             ->assertJsonPath('data.stations.0.terminals.1.is_this_browser', true)
             ->assertJsonMissingPath('data.stations.0.terminals.0.token_hash');
         $this->postJson($bind, ['label' => 'Already paired'])->assertConflict();
+        $this->postJson($bind, ['replace' => true, 'replace_terminal_id' => $firstId])
+            ->assertConflict()->assertJsonPath('message', '当前浏览器已绑定本工位的另一终端，请先解绑或直接替换本机绑定。');
         $this->actingAs($foreignAdmin)->deleteJson("$url/bindings/$firstId")->assertNotFound();
 
         $this->actingAs($admin)->withCookie(StationBadgeAccess::COOKIE, '')->postJson($bind, [
@@ -612,12 +614,51 @@ class MesCoreBffTest extends TestCase
         ])->assertOk()->assertJsonPath('data.binding.bound_count', 2)->assertJsonPath('data.terminal.id', $firstId);
         $this->withCookie(StationBadgeAccess::COOKIE, $firstToken)->getJson('/station-terminal/session')
             ->assertOk()->assertJsonPath('station', null);
+        $this->actingAs($admin)->postJson($bind, ['replace' => true])
+            ->assertConflict()->assertJsonPath('message', '此浏览器的工位绑定已变化，请刷新后重试。');
+        $this->assertDatabaseCount('station_terminals', 2);
         $this->withCookie(StationBadgeAccess::COOKIE, $secondToken)->getJson('/station-terminal/session')
             ->assertOk()->assertJsonPath('terminal.id', $secondId);
 
         $this->actingAs($admin)->deleteJson("$url/bindings/$firstId")->assertOk()->assertJsonPath('data.id', $firstId);
         $this->getJson($url)->assertOk()->assertJsonPath('data.stations.0.bound_count', 1)
             ->assertJsonPath('data.stations.0.terminals.0.id', $secondId);
+
+        $this->getJson(self::API.'/settings/station-terminals?bound=1')->assertOk()
+            ->assertJsonPath('data.0.terminals.0.id', $secondId)->assertJsonPath('this_browser_terminal_id', $secondId);
+        $this->deleteJson("$url/{$station->id}/binding", ['terminal_id' => $firstId + $secondId + 100])->assertNotFound();
+        $this->deleteJson("$url/{$station->id}/binding", ['terminal_id' => $secondId])->assertOk()
+            ->assertJsonPath('data.bound_count', 0)->assertCookieExpired(StationBadgeAccess::COOKIE);
+    }
+
+    public function test_precise_binding_and_capability_routes_validate_access_and_numeric_ids(): void
+    {
+        $settings = self::API.'/settings';
+        $paths = [
+            ['GET', "$settings/station-terminals"],
+            ['DELETE', "$settings/terminals/bindings/1"],
+            ['DELETE', "$settings/terminals/1/binding"],
+            ['POST', "$settings/capability-qualifications"],
+            ['POST', "$settings/capability-qualifications/1/approve"],
+            ['DELETE', "$settings/capability-qualifications/1"],
+            ['POST', "$settings/users/batch"],
+        ];
+        foreach ($paths as [$method, $path]) {
+            $this->json($method, $path)->assertUnauthorized();
+        }
+        $this->actingAs($this->actor('Operator'));
+        foreach ($paths as [$method, $path]) {
+            $this->json($method, $path)->assertForbidden();
+        }
+        $this->actingAs($this->actor('Admin'));
+        foreach (['0', '99999999999999999999'] as $id) {
+            $this->deleteJson("$settings/terminals/bindings/$id")->assertNotFound();
+            $this->postJson("$settings/capability-qualifications/$id/approve")->assertNotFound();
+            $this->deleteJson("$settings/capability-qualifications/$id")->assertNotFound();
+        }
+        $this->getJson("$settings/station-terminals?line_id=not-a-line")->assertUnprocessable()->assertJsonValidationErrors('line_id');
+        $this->deleteJson("$settings/terminals/1/binding", ['terminal_id' => 0])->assertUnprocessable()->assertJsonValidationErrors('terminal_id');
+        $this->postJson("$settings/terminals/1/bind", ['label' => str_repeat('长', 81)])->assertUnprocessable()->assertJsonValidationErrors('label');
     }
 
     public function test_audit_logs_and_people_qualifications_four_dimensions_work_across_tenants_and_standalone(): void

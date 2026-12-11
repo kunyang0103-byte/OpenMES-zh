@@ -140,7 +140,7 @@ class MesAccountProvisioningTest extends TestCase
         $this->actingAs($this->admin)->postJson(self::USERS.'/batch', [
             'users' => [
                 $this->account('batchduplicate') + ['email' => ' duplicate@example.test ', 'password' => self::PASSWORD],
-                $this->account('batchduplicate') + ['email' => 'duplicate@example.test', 'tenant_id' => $this->admin->tenant_id],
+                $this->account('batchduplicate') + ['email' => 'DUPLICATE@example.test', 'tenant_id' => $this->admin->tenant_id, 'password' => '　'],
                 $this->account($existing->username) + ['password' => self::PASSWORD],
             ],
         ])->assertUnprocessable()->assertJsonValidationErrors([

@@ -36,7 +36,7 @@ class StationTerminalWork
 
     public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null, ?int $selectedOrderId = null): array
     {
-        if (! StationQualifications::canAccessStation($actor, $station)) {
+        if (! StationQualifications::canAccessStation($actor, $station, shiftSupport: true)) {
             return ['job' => null, 'waiting' => '当前人员缺少本工位有效资质。', 'queue' => []];
         }
 
@@ -67,16 +67,17 @@ class StationTerminalWork
         $occupied = $active->filter(fn ($run) => $run->state === 'active' && $run->other_participants > 0)
             ->keyBy(fn ($run) => $run->serial_unit_id.':'.$run->step_no.':'.$run->cycle);
         if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
-            return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
+            return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
         }
+        $units = SerialUnit::with('workOrder.productType')->whereKey($active->pluck('serial_unit_id')->unique()->all())->get()->keyBy('id');
         $fallback = null;
         foreach ($active as $run) {
-            $unit = SerialUnit::find($run->serial_unit_id);
+            $unit = $units->get($run->serial_unit_id);
             if (! $unit || ! ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))) {
                 continue;
             }
             if ($job['mine']) {
-                return $this->deskJob($job, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
+                return $this->deskJob($job, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
             }
             if (! $occupied->has($run->serial_unit_id.':'.$run->step_no.':'.$run->cycle)) {
                 $fallback ??= $job;
@@ -84,7 +85,7 @@ class StationTerminalWork
         }
 
         if ($focused || $fallback) {
-            return $this->deskJob($focused ?? $fallback, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
+            return $this->deskJob($focused ?? $fallback, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
         }
 
         $collected = $this->queueItems($orders, $station, $actor, $session, $occupied);
@@ -107,7 +108,7 @@ class StationTerminalWork
      *
      * @return array{jobs: array<int, array<string, mixed>>, items: array<int, array<string, mixed>>, waiting: ?string}
      */
-    private function queueItems(Builder $orders, Workstation $station, User $actor, ?string $session, Collection $occupied): array
+    private function queueItems(Builder $orders, Workstation $station, User $actor, ?string $session, Collection $occupied, bool $listOnly = false): array
     {
         $jobs = [];
         $items = [];
@@ -164,11 +165,17 @@ class StationTerminalWork
                 $job = $this->forUnit($unit, $station, $actor, session: $session);
                 if ($job && ($job['mine'] || ! $occupied->has($unit->id.':'.$job['step'].':'.($job['cycle'] ?? '')))) {
                     $push($job);
+                    if ($listOnly && count($items) === 50) {
+                        break 2;
+                    }
                 }
             }
             $orderCandidate = $this->orderJob($order, $station, $actor);
             if ($orderCandidate) {
                 $push($orderCandidate);
+                if ($listOnly && count($items) === 50) {
+                    break;
+                }
             }
         }
 

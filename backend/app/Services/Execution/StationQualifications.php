@@ -33,7 +33,7 @@ class StationQualifications
             ->where('q.valid_until', '>=', today()->toDateString());
     }
 
-    public static function qualifiedForStep(User $actor, Workstation|int $station, ?int $capabilityId, bool $critical): bool
+    public static function qualifiedForStep(User $actor, Workstation|int $station, ?int $capabilityId, bool $critical, bool $shiftSupport = false): bool
     {
         $id = $station instanceof Workstation ? $station->id : $station;
         if (self::direct($actor)->where('workstation_id', $id)->when($critical, fn ($query) => $query->whereNotNull('approved_by'))->exists()) {
@@ -42,25 +42,45 @@ class StationQualifications
 
         $station = $station instanceof Workstation ? $station : self::station($actor, $id);
 
-        return $station !== null && self::capabilities($actor)
+        return $station !== null && self::hasLineAccess($actor, $station, $shiftSupport) && self::capabilities($actor)
             ->whereIn('q.workstation_type_id', self::stepCapabilityIds($station, $capabilityId))
             ->when($critical, fn ($query) => $query->whereNotNull('q.approved_by'))->exists();
     }
 
-    public static function canAccessStation(User $actor, Workstation $station): bool
+    public static function canAccessStation(User $actor, Workstation $station, bool $critical = false, bool $shiftSupport = false): bool
     {
-        return self::direct($actor)->where('workstation_id', $station->id)->exists()
-            || self::capabilities($actor)->whereIn('q.workstation_type_id',
+        return self::direct($actor)->where('workstation_id', $station->id)
+            ->when($critical, fn ($query) => $query->whereNotNull('approved_by'))->exists()
+            || (self::hasLineAccess($actor, $station, $shiftSupport) && self::capabilities($actor)->whereIn('q.workstation_type_id',
                 self::additionalCapabilities(collect([$station->id]))->get($station->id, collect())
-                    ->push($station->workstation_type_id)->filter())->exists();
+                    ->push($station->workstation_type_id)->filter())
+                ->when($critical, fn ($query) => $query->whereNotNull('q.approved_by'))->exists());
     }
 
-    public static function forStations(User $actor, Collection $stations): Closure
+    private static function hasLineAccess(User $actor, Workstation $station, bool $shiftSupport): bool
+    {
+        $support = app(ShiftSupport::class);
+
+        return $station->tenant_id === $actor->tenant_id && ($support->permanent($actor, (int) $station->line_id)
+            || ($shiftSupport && $support->allows($actor, (int) $station->line_id)));
+    }
+
+    public static function forStations(User $actor, Collection $stations, bool $shiftSupport = false): Closure
     {
         $stations = $stations->keyBy('id');
         $direct = self::direct($actor)->get(['workstation_id', 'approved_by'])->keyBy('workstation_id');
         $capabilities = self::capabilities($actor)->get(['q.workstation_type_id', 'q.approved_by'])->keyBy('workstation_type_id');
-        $additional = $capabilities->isEmpty() ? collect() : self::additionalCapabilities($stations->keys());
+        $stations = $stations->whereStrict('tenant_id', $actor->tenant_id);
+        if ($capabilities->isEmpty()) {
+            $stations = collect();
+        } elseif (! $actor->hasAnyRole(['Admin', 'Supervisor'])) {
+            $lines = $actor->lines()->pluck('lines.id');
+            if ($shiftSupport) {
+                $lines = $lines->merge(app(ShiftSupport::class)->active($actor)->pluck('line_id'));
+            }
+            $stations = $stations->whereIn('line_id', $lines);
+        }
+        $additional = self::additionalCapabilities($stations->keys());
 
         return static function (int $stationId, bool $critical = false, ?int $capabilityId = null) use ($stations, $direct, $capabilities, $additional): bool {
             $permit = $direct->get($stationId);
@@ -113,7 +133,7 @@ class StationQualifications
                 'assigned_by' => $actor->id, 'approved_by' => null, 'valid_until' => $expiry,
                 'created_at' => now(), 'updated_at' => now(),
             ]], array_keys($key), ['assigned_by', 'approved_by', 'valid_until', 'updated_at']);
-            $row = DB::table(self::TABLE)->where($key)->firstOrFail();
+            $row = DB::table(self::TABLE)->where($key)->lockForUpdate()->firstOrFail();
 
             if ($craftIds !== null) {
                 $craftIds = array_map('intval', $craftIds);
@@ -142,6 +162,8 @@ class StationQualifications
         return DB::transaction(function () use ($id, $actor) {
             $query = $this->owned($id, $actor);
             $row = (clone $query)->lockForUpdate()->firstOrFail();
+            User::where('tenant_id', $actor->tenant_id)->where('account_type', 'user')->findOrFail($row->user_id);
+            WorkstationType::availableTo($actor->tenant_id)->active()->findOrFail($row->workstation_type_id);
             Execution::require((int) $row->assigned_by !== $actor->id && (int) $row->user_id !== $actor->id,
                 '关键能力确认须由授权人和被授权人之外的人员办理。');
             Execution::require($row->valid_until >= today()->toDateString(), '已过期的能力资格不能确认。');

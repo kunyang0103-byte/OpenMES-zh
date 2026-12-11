@@ -21,6 +21,8 @@ import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 
 const endpoint = `${MES_API}/settings`;
+const validationMessage = (failure) =>
+    Object.values(failure.details?.errors ?? {}).flat().filter(Boolean).join('；') || failure.message;
 const localTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const grantOptions = [
     ['execution.operate', '逐台生产作业'], ['execution.material_sign', '产线物料签收'],
@@ -106,7 +108,7 @@ function TerminalSettings() {
             setCustomCode('');
             setPending(null);
             resource.refresh();
-        } catch (failure) { setError(failure.message); }
+        } catch (failure) { setError(validationMessage(failure)); }
         finally { setBusy(false); }
     }
 
@@ -125,6 +127,7 @@ function TerminalSettings() {
         </div> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex flex-wrap gap-1">
             <Button variant="secondary" disabled={data.this_browser_station != null && data.this_browser_station !== row.station.id}
+                title={data.this_browser_station != null && data.this_browser_station !== row.station.id ? '请先解绑此浏览器当前使用的工位。' : undefined}
                 onClick={() => choose('bind', row)}>{data.this_browser_station === row.station.id ? '替换本机绑定' : '绑定当前浏览器为此工位'}</Button>
         </div> },
     ];
@@ -240,8 +243,8 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
         {error && <InlineAlert tone="danger"><p>{error.message}</p>{details && <ul>{Object.entries(details).map(([key, value]) => <li key={key}>{[value].flat().join(' · ')}</li>)}</ul>}</InlineAlert>}
         <fieldset disabled={busy} className="grid gap-3">
             <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
-            <Input label="登录账号" name="username" maxLength={255} required defaultValue={profile?.username} autoComplete="off" />
-            <Input label="邮箱（可选）" name="email" type="email" maxLength={255} defaultValue={profile?.email} />
+            <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
+            <Input label="邮箱（可选）" name="email" type="email" maxLength={255} defaultValue={profile?.email ?? ''} />
             {!profile && <Input label="初始密码" name="password" type="password" maxLength={512} required autoComplete="new-password" />}
             <Select label="账号类型" value={accountType} onChange={(event) => setAccountType(event.target.value)}>
                 <option value="user">个人账号</option><option value="workstation">工位账号</option>
@@ -617,10 +620,10 @@ function QualificationsSettings() {
 function QualificationRoster({ capabilityMode }) {
     const { role, can, user } = useAuth();
     const canAssign = role === 'admin' || can('execution.supervise');
-    const canApprove = role === 'admin' || can('execution.engineer') || can('execution.quality');
+    const canApprove = (capabilityMode && role === 'admin') || can('execution.engineer') || can('execution.quality');
     const [filterUserId, setFilterUserId] = useState('');
     const [filterStationId, setFilterStationId] = useState('');
-    const [craftIds, setCraftIds] = useState([]);
+    const [craftIds, setCraftIds] = useState(null);
     const params = new URLSearchParams();
     const listPath = capabilityMode ? 'capability-qualifications' : 'qualifications';
     const qualificationName = capabilityMode ? '能力资格' : '工位上岗资格';
@@ -638,6 +641,10 @@ function QualificationRoster({ capabilityMode }) {
     const crafts = payload?.crafts ?? [];
     const [userId, setUserId] = useState('');
     const [stationId, setStationId] = useState('');
+    const existingCraftIds = capabilityMode
+        ? rows.find((row) => String(row.user_id) === userId && String(row.workstation_type_id) === stationId)?.craft_ids
+        : undefined;
+    const selectedCraftIds = craftIds ?? existingCraftIds;
     const [validUntil, setValidUntil] = useState(() => new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10));
     const [pendingDelete, setPendingDelete] = useState(null);
     const [busy, setBusy] = useState(false);
@@ -656,14 +663,17 @@ function QualificationRoster({ capabilityMode }) {
                 body: {
                     user_id: Number(userId), valid_until: validUntil,
                     ...(capabilityMode
-                        ? { workstation_type_id: Number(stationId), ...(crafts.length ? { craft_ids: craftIds } : {}) }
+                        ? { workstation_type_id: Number(stationId), ...(selectedCraftIds ? { craft_ids: selectedCraftIds } : {}) }
                         : { workstation_id: Number(stationId) }),
                 },
             });
             setNotice(`${qualificationName}已授予。`);
+            setCraftIds(null);
+            setUserId('');
+            setStationId('');
             resource.refresh();
         } catch (failure) {
-            setError(failure.message);
+            setError(validationMessage(failure));
         } finally {
             setBusy(false);
         }
@@ -679,7 +689,7 @@ function QualificationRoster({ capabilityMode }) {
             setNotice(`已确认 ${row.user_name} 的${capabilityMode ? '关键能力' : '关键工位资质'} · ${row.capability_code ?? row.workstation_code}。`);
             resource.refresh();
         } catch (failure) {
-            setError(failure.message);
+            setError(validationMessage(failure));
         } finally {
             setBusy(false);
         }
@@ -695,7 +705,7 @@ function QualificationRoster({ capabilityMode }) {
             setNotice(`${qualificationName}已撤销。`);
             resource.refresh();
         } catch (failure) {
-            setError(failure.message);
+            setError(validationMessage(failure));
         } finally {
             setBusy(false);
         }
@@ -708,6 +718,11 @@ function QualificationRoster({ capabilityMode }) {
         : workstations.map((w) => ({ value: String(w.id), label: `${w.line_code ?? ''} · ${w.code} · ${w.name}` }));
     const target = (row) => capabilityMode ? `${row.capability_code} · ${row.capability_name}` : `${row.workstation_code} · ${row.workstation_name}`;
     const craftNames = new Map(crafts.map((craft) => [craft.id, craft.name]));
+    const approvalBlocker = (row) => {
+        if (row.user_id === user?.id || row.assigned_by === user?.id) return '须由授权人和被授权人之外的人员确认。';
+        if (row.valid_until < todayStr) return '请先续期，已过期的资格不能确认。';
+        return undefined;
+    };
     const columns = [
         { key: 'user_name', label: '员工', value: (row) => `${row.user_name} (${row.username} · #${row.user_id})` },
         ...(!capabilityMode ? [{ key: 'line_code', label: '产线', value: (row) => `${row.line_code} · ${row.line_name}` }] : []),
@@ -726,8 +741,7 @@ function QualificationRoster({ capabilityMode }) {
         { key: 'actions', label: '操作', sortable: false, render: (row) => (
             <div className="mes-button-row">
                 {canApprove && !row.approved_by && (
-                    <Button variant="secondary" disabled={busy || (capabilityMode
-                        && (row.user_id === user?.id || row.assigned_by === user?.id || row.valid_until < todayStr))}
+                    <Button variant="secondary" disabled={busy || Boolean(approvalBlocker(row))} title={approvalBlocker(row)}
                         onClick={() => approveQualification(row)}>{approveName}</Button>
                 )}
                 {canAssign && (
@@ -745,14 +759,16 @@ function QualificationRoster({ capabilityMode }) {
             <form onSubmit={saveQualification} className="grid gap-3">
                 {capabilityMode && <p>拥有能力资格的员工，在其已分配产线下所有具备该能力的工位均可上岗。</p>}
                 <div className="grid gap-3 sm:grid-cols-3">
-                    <Select label={capabilityMode ? '员工' : '员工（须已分配目标产线）'} required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
+                    <Select label={capabilityMode ? '员工' : '员工（须已分配目标产线）'} required disabled={busy} value={userId}
+                        onChange={(event) => { setUserId(event.target.value); setCraftIds(null); }}
                         options={[{ value: '', label: '请选择员工' }, ...userOptions]} />
-                    <Select label={targetName} required disabled={busy} value={stationId} onChange={(event) => setStationId(event.target.value)}
+                    <Select label={targetName} required disabled={busy} value={stationId}
+                        onChange={(event) => { setStationId(event.target.value); setCraftIds(null); }}
                         options={[{ value: '', label: `请选择${targetName}` }, ...stationOptions]} />
                     <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
                 </div>
                 {capabilityMode && crafts.length > 0 && <fieldset disabled={busy}>
-                    <CheckOptions title="作业工种（可选）" options={crafts.map(({ id, name }) => [id, name])} selected={craftIds} onChange={setCraftIds} />
+                    <CheckOptions title="作业工种（可选）" options={crafts.map(({ id, name }) => [id, name])} selected={selectedCraftIds ?? []} onChange={setCraftIds} />
                 </fieldset>}
                 <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : `授予${qualificationName}`}</Button></div>
             </form>

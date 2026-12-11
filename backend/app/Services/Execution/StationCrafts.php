@@ -75,17 +75,21 @@ class StationCrafts
 
     public static function forUser(User $actor, ?Collection $stations = null): array
     {
-        $direct = self::validGrants($actor)->get(['q.workstation_id', 'g.craft_id'])
-            ->groupBy('workstation_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
         $capabilities = self::capabilityGrants($actor)->get(['q.workstation_type_id', 'g.craft_id'])
             ->groupBy('workstation_type_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
         $stations = $capabilities->isEmpty() ? collect() : ($stations ?? Workstation::whereHas('line',
             fn ($line) => $line->where('tenant_id', $actor->tenant_id))->get(['id', 'workstation_type_id']))->keyBy('id');
 
         return [
-            'direct' => $direct, 'capabilities' => $capabilities, 'stations' => $stations,
+            'direct' => self::directGrants($actor), 'capabilities' => $capabilities, 'stations' => $stations,
             'additional' => $stations->isEmpty() ? collect() : StationQualifications::additionalCapabilities($stations->keys()),
         ];
+    }
+
+    public static function directGrants(User $actor): Collection
+    {
+        return self::validGrants($actor)->get(['q.workstation_id', 'g.craft_id'])
+            ->groupBy('workstation_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
     }
 
     public static function allows(array $grants, array $step, int $station): bool

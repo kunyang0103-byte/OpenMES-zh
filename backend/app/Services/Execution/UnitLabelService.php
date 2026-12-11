@@ -192,7 +192,7 @@ class UnitLabelService
             abort_unless(Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereKey($approval->workstation_id)->exists(), 403);
             if ($approval->parameters['mode'] === 'readable') {
                 Execution::qualify($actor, $approval->workstation_id, (bool) ($approval->parameters['critical'] ?? false),
-                    $approval->parameters['capability_id'] ?? null);
+                    $approval->parameters['capability_id'] ?? null, shiftSupport: $shiftSupport);
             }
 
             return true;
@@ -214,7 +214,7 @@ class UnitLabelService
         $this->authorizeAtStation($order, $step, $station, $actor, true, $shiftSupport);
     }
 
-    public function forTraveler(SerialUnit $unit, object $card, array $plan, ?array $current, User $actor, ?int $selected): ?array
+    public function forTraveler(SerialUnit $unit, object $card, array $plan, ?array $current, User $actor, ?int $selected, bool $shiftSupport = false): ?array
     {
         if (! self::required($plan) || ! ($label = $this->record($card))) {
             return null;
@@ -224,8 +224,8 @@ class UnitLabelService
         $candidates = $station !== null ? [$station] : StationAssignments::stationIds($step);
         $stations = in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) ? collect()
             : Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereIn('id', $candidates)
-                ->when($selected !== null, fn ($query) => $query->whereKey($selected))->orderBy('id')->get(['id', 'name', 'workstation_type_id']);
-        $qualified = StationQualifications::forStations($actor, $stations);
+                ->when($selected !== null, fn ($query) => $query->whereKey($selected))->orderBy('id')->get(['id', 'name', 'workstation_type_id', 'tenant_id', 'line_id']);
+        $qualified = StationQualifications::forStations($actor, $stations, $shiftSupport);
         $craftGrants = StationCrafts::forUser($actor, $stations);
         $readable = Execution::can($actor, Execution::OPERATE) ? $stations
             ->filter(fn ($bench) => $qualified($bench->id, $step['critical'], $step['capability_id'] ?? null)

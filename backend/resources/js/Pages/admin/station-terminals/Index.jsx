@@ -44,7 +44,7 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
             <form onSubmit={bind} className="max-w-xl space-y-3">
                 <label htmlFor="station-binding" className="block text-sm font-medium">{__('Workstation')}</label>
                 <select id="station-binding" className={selectClass} value={form.data.station} disabled={form.processing || unbinding !== null}
-                    onChange={(event) => form.setData({ ...form.data, station: event.target.value, replace: false })}>
+                    onChange={(event) => form.setData({ ...form.data, station: event.target.value, replace: false, label: '' })}>
                     <option value="">{__('Select workstation')}</option>
                     {stations.map((station) => (
                         <option key={station.id} value={station.id}>{station.code} · {station.name} · {station.line}</option>
@@ -52,7 +52,7 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
                 </select>
                 {selected && !otherBinding && <label className="block text-sm font-medium">
                     终端名称/编号（可选）
-                    <input type="text" className={`${selectClass} block w-full`} maxLength={80} value={form.data.label}
+                    <input type="text" className={`${selectClass} block w-full`} maxLength={80} value={form.data.label} disabled={form.processing || unbinding !== null}
                         onChange={(event) => form.setData('label', event.target.value)} />
                 </label>}
                 {replacesCurrent && (
