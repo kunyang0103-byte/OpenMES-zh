@@ -63,27 +63,27 @@ class LotPatternFormatter
      *
      * @return array<int, array{token: string, label: string, example: string}>
      */
-    public function describe(CarbonInterface $now, int $padSize = 4): array
+    public function describe(CarbonInterface $now, int $padSize = 4, ?string $locale = null): array
     {
         $labels = [
-            'seq' => __('Counter, zero-padded to the pad size'),
-            'year' => __('Year, 4 digits'),
-            'year2' => __('Year, 2 digits'),
-            'year1' => __('Year, last digit'),
-            'month' => __('Month, 2 digits'),
-            'day' => __('Day of month, 2 digits'),
-            'doy' => __('Day of year, 3 digits'),
-            'week' => __('ISO week, 2 digits'),
-            'weekday' => __('Weekday, 1 = Monday … 7 = Sunday'),
-            'hour' => __('Hour, 24h'),
-            'product' => __('Product type code'),
-            'date' => __('Date as YYYYMMDD'),
+            'seq' => __('Counter, zero-padded to the pad size', locale: $locale),
+            'year' => __('Year, 4 digits', locale: $locale),
+            'year2' => __('Year, 2 digits', locale: $locale),
+            'year1' => __('Year, last digit', locale: $locale),
+            'month' => __('Month, 2 digits', locale: $locale),
+            'day' => __('Day of month, 2 digits', locale: $locale),
+            'doy' => __('Day of year, 3 digits', locale: $locale),
+            'week' => __('ISO week, 2 digits', locale: $locale),
+            'weekday' => __('Weekday, 1 = Monday … 7 = Sunday', locale: $locale),
+            'hour' => __('Hour, 24h', locale: $locale),
+            'product' => __('Product type code', locale: $locale),
+            'date' => __('Date as YYYYMMDD', locale: $locale),
         ];
 
         return array_map(fn (string $token) => [
             'token' => $token,
             'label' => $labels[$token],
-            'example' => $token === 'product' ? __('e.g. :code', ['code' => 'PT-01']) : $this->format("[{$token}]", 1, $padSize, null, $now),
+            'example' => $token === 'product' ? __('e.g. :code', ['code' => 'PT-01'], locale: $locale) : $this->format("[{$token}]", 1, $padSize, null, $now),
         ], self::TOKENS);
     }
 
@@ -92,7 +92,7 @@ class LotPatternFormatter
      *
      * @return string[]
      */
-    public function validate(string $pattern): array
+    public function validate(string $pattern, ?string $locale = null): array
     {
         $errors = [];
 
@@ -100,25 +100,25 @@ class LotPatternFormatter
 
         $unknown = array_diff(array_unique($matches[1]), self::TOKENS);
         if ($unknown) {
-            $errors[] = __('Unknown tokens: :tokens. Allowed: :allowed.', ['tokens' => '['.implode('], [', $unknown).']', 'allowed' => '['.implode('], [', self::TOKENS).']']);
+            $errors[] = __('Unknown tokens: :tokens. Allowed: :allowed.', ['tokens' => '['.implode('], [', $unknown).']', 'allowed' => '['.implode('], [', self::TOKENS).']'], locale: $locale);
         }
 
         $seqCount = count(array_keys($matches[1], 'seq', true));
         if ($seqCount !== 1) {
-            $errors[] = __('Pattern must contain exactly one [seq] token.');
+            $errors[] = __('Pattern must contain exactly one [seq] token.', locale: $locale);
         }
 
         // A format argument is only meaningful on [date]
         foreach ($matches[1] as $i => $token) {
             if ($token !== 'date' && ($matches[2][$i] ?? '') !== '') {
-                $errors[] = __('Token [:token] does not accept a format argument.', ['token' => $token]);
+                $errors[] = __('Token [:token] does not accept a format argument.', ['token' => $token], locale: $locale);
             }
         }
 
         // Stray brackets left after removing valid token syntax
         $stripped = preg_replace(self::TOKEN_REGEX, '', $pattern);
         if (str_contains($stripped, '[') || str_contains($stripped, ']')) {
-            $errors[] = __('Pattern contains unmatched or malformed brackets.');
+            $errors[] = __('Pattern contains unmatched or malformed brackets.', locale: $locale);
         }
 
         return $errors;

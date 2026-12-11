@@ -411,7 +411,8 @@ class SettingsController extends Controller
     {
         $fields = ['name', 'username', 'status', 'state', 'account_type', 'workstation_id', 'line_id',
             'worker_id', 'force_password_change', 'is_active', 'is_default', 'planned_qty', 'produced_qty',
-            'planned_headcount', 'actual_headcount', 'crew_multiplier', 'target_output', 'size', 'barcode_format'];
+            'planned_headcount', 'actual_headcount', 'crew_multiplier', 'target_output', 'size', 'barcode_format',
+            'purpose', 'pattern', 'prefix', 'suffix', 'pad_size', 'next_number', 'reset_period', 'product_type_id'];
         $before = Arr::only($log->before_state ?? [], $fields);
         $after = Arr::only($log->after_state ?? [], $fields);
         $changes = [];

@@ -1,5 +1,6 @@
 import React, { useId, useState } from 'react';
 import { Copy, KeyRound, MonitorCheck, Plus, Server, Settings } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -9,11 +10,13 @@ import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
+import Pagination from '../../components/ui/Pagination.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
+import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 
 const endpoint = `${MES_API}/settings`;
@@ -49,15 +52,6 @@ function usePageQuery() {
     const params = new URLSearchParams({ page: String(page), per_page: '25' });
     if (query) params.set('q', query);
     return { params, setPage, search: (term) => { setQuery(term); setPage(1); } };
-}
-
-function Pagination({ meta, onChange }) {
-    if (!meta || meta.last_page < 2) return null;
-    return <nav aria-label="记录分页" className="flex flex-wrap items-center justify-end gap-2 tabular-nums">
-        <span className="mes-muted">第 {meta.page} / {meta.last_page} 页 · 共 {meta.total} 条</span>
-        <Button variant="secondary" disabled={meta.page <= 1} onClick={() => onChange(meta.page - 1)}>上一页</Button>
-        <Button variant="secondary" disabled={meta.page >= meta.last_page} onClick={() => onChange(meta.page + 1)}>下一页</Button>
-    </nav>;
 }
 
 function TerminalSettings() {
@@ -557,29 +551,50 @@ function CertificationsSettings() {
 
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
-    const [selected, setSelected] = useState('');
+    const [searchParams, setSearchParams] = useSearchParams();
+    const selected = searchParams.get('tab');
     const id = useId();
     const admin = role === 'admin';
     const supervisor = role === 'supervisor' || can('execution.supervise');
+    const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
     const tabs = [
         { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'certifications', label: '人员资质证书', component: CertificationsSettings, allowed: admin || supervisor },
         { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },
         { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },
+        { value: 'lot-sequences', label: '发号规则', component: LotSequencesTab, allowed: canManageLotSequences },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
         { value: 'audit', label: '审计日志', component: AuditLogs, allowed: admin },
         { value: 'security', label: '账号安全', component: AccountSecurity, allowed: Boolean(user?.id) },
     ].filter((tab) => tab.allowed);
-    const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : 'security';
-    const active = tabs.find(({ value }) => value === (selected || defaultTab)) ?? tabs[0];
+    const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : canManageLotSequences ? 'lot-sequences' : 'security';
+    const active = tabs.find(({ value }) => value === selected) ?? tabs.find(({ value }) => value === defaultTab) ?? tabs[0];
     const Panel = active?.component;
+    const productId = searchParams.get('product_id') ?? '';
+    const purpose = searchParams.get('purpose') ?? '';
+    const autoCreate = searchParams.get('create') === '1';
+
+    function selectTab(value) {
+        const next = new URLSearchParams(searchParams);
+        next.set('tab', value);
+        if (value !== 'lot-sequences') {
+            next.delete('product_id');
+            next.delete('purpose');
+            next.delete('create');
+        }
+        setSearchParams(next, { replace: true });
+    }
 
     return <PageTransition className="mes-stack">
         <header className="mes-page-heading"><h1 className="flex items-center gap-2"><Settings size={24} />系统设置</h1></header>
         {active ? <>
-            <div className="overflow-x-auto"><div className="min-w-max"><AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={setSelected} /></div></div>
-            <div role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}><Panel /></div>
+            <div className="overflow-x-auto"><div className="min-w-max"><AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} /></div></div>
+            <div role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
+                {active.value === 'lot-sequences'
+                    ? <LotSequencesTab key={`${productId}:${purpose}:${autoCreate}`} initialProductId={productId} initialPurpose={purpose} autoCreate={autoCreate} />
+                    : <Panel />}
+            </div>
         </> : <AccessDenied title="系统设置" />}
     </PageTransition>;
 }

@@ -768,6 +768,12 @@ Require existing line visibility for the display and `execution.supervise` for s
 | POST | `/label-templates/{id}/set-default` | `{}` | `Label` |
 | GET | `/label-templates/{id}/preview` | — | `application/pdf` |
 | DELETE | `/label-templates/{id}` | — | `{id:Id,deleted:true}` |
+| GET | `/lot-sequences` | `List & {purpose?:LotPurpose,product_type_id?:Id,scope?:"all"\|"global"\|"product"}` | `Page<LotSequence>` |
+| GET | `/lot-sequences/options` | — | `LotSequenceOptions` |
+| POST | `/lot-sequences/preview` | `LotSequenceFormat` | `{preview:string}` |
+| POST | `/lot-sequences` | `LotSequenceInput` | `LotSequence` · 201 |
+| PUT, PATCH | `/lot-sequences/{lotSequence}` | `Patch<LotSequenceInput>` | `LotSequence` |
+| DELETE | `/lot-sequences/{lotSequence}` | — | `{id:Id,deleted:true}` |
 | GET | `/erp-sync/status` | — | `ErpSync & {latest_job:JobStatus\|null}` |
 | POST | `/erp-sync/trigger` | `Key`, `{source:"purchase"\|"bom"\|"sales"\|"stock"\|"all"}` | `JobStatus` · 202 |
 | GET | `/erp-sync/jobs/{id}` | — | `JobStatus` |
@@ -790,11 +796,27 @@ LabelInput = {name:S(255),type:LabelType,size:"100x50"|"80x40"|"62x29"|"100x100"
               barcode_format:"code128"|"code39"|"ean13",fields_config?:Partial<Record<LabelField,boolean>>,
               is_default?:boolean,is_active?:boolean}
 Label = LabelInput & {id:Id,fields_config:Record<LabelField,boolean>,is_default:boolean,is_active:boolean}
+LotPurpose = "unit_serial"|"process_serial"|"lot"
+LotResetPeriod = "none"|"yearly"|"monthly"|"daily"|"hourly"
+LotSequenceFormat = {product_type_id?:Id|null,pattern?:S(100)|null,prefix?:S(20)|null,suffix?:S(20)|null,
+                     year_prefix?:boolean|null,pad_size?:1..10|null,next_number?:1..999999999999|null}
+LotSequenceInput = LotSequenceFormat & {name:S(50),purpose?:LotPurpose|null,reset_period?:LotResetPeriod|null}
+LotSequenceProduct = {id:Id,code:string,name:string}
+LotSequence = {id:Id,name:string,product_type_id:Id|null,product_type:(LotSequenceProduct & {is_active:boolean})|null,
+               purpose:LotPurpose,mode:"pattern"|"simple",pattern:string|null,prefix:string,suffix:string|null,
+               year_prefix:boolean,pad_size:integer,next_number:integer,reset_period:LotResetPeriod,
+               last_reset_key:string|null,next_preview:string,updated_at:Time|null}
+LotSequenceOptions = {products:LotSequenceProduct[],pattern_tokens:{token:string,label:string,example:string}[],
+                      purposes:Record<LotPurpose,string>,reset_periods:Record<LotResetPeriod,string>}
 AuditAction = "created"|"updated"|"deleted"
 AuditEntry = {id:Id,entity_type:string,entity_id:Id,user:ActorRef|null,action:AuditAction,created_at:Time,
               changes:{field:string,before:AuditValue,after:AuditValue}[]}
 AuditValue = string|number|boolean|null|AuditValue[]|Record<string,AuditValue>
 ```
+
+Lot sequence settings require a personal account with the Admin role, `execution.engineer`, or `tab:production`. After Sales accounts and accounts awaiting a password change are denied. Lists and writes are scoped to the caller's tenant or standalone installation. Lists sort by name and ID. Search matches the rule name, pattern, prefix, product code, or product name.
+
+Each purpose has at most one active rule per product and one global fallback. A null product selects the global fallback. A pattern must contain exactly one `[seq]` token. Simple mode requires a prefix. Preview renders the supplied counter without saving or applying period resets. Creation defaults to purpose `lot`, 4 digits, counter 1, and no reset. Updates require at least one field. When supplied in an update, purpose, reset period, pad size, next number, and year prefix must be non-null. Updating a counter or changing its reset period initializes the counter for the current period. Deletion is soft and frees the slot. Duplicate rules return 422 with a `product_type_id` error, or 409 on a database uniqueness conflict. Missing or foreign IDs return 404.
 
 Binding and badge administration require Admin and tenant-scoped targets. Bind from the physical station browser, set the device cookie, invalidate the personal session, and return the terminal URL in JSON. The SPA offers the terminal as an explicit next action. Unbind or revoke invalidates active badge work. Return a generated badge code once over the response, and omit raw codes from normal reads and audit. User and role writes apply current user-management policy and role assignment scope, and workstation accounts require an eligible workstation. Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Station and badge administration](../backend/app/Http/Controllers/Web/Admin/StationTerminalController.php) · [User API](../backend/app/Http/Controllers/Api/V1/UserController.php) · [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
 

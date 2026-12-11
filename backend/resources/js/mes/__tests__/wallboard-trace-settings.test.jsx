@@ -68,6 +68,122 @@ function TestLocation() {
     return <output aria-label="路由">{location.pathname}{location.search}</output>;
 }
 
+describe('发号规则设置', () => {
+    const endpoint = `${apiRoot}/settings/lot-sequences`;
+    const product = { id: 2, code: 'CDU125', name: '控制器', is_active: true };
+    const options = {
+        products: [product],
+        pattern_tokens: [
+            { token: 'year2', label: '两位年份', example: '26' },
+            { token: 'month', label: '两位月份', example: '12' },
+            { token: 'seq', label: '流水号', example: '0001' },
+        ],
+        purposes: { unit_serial: '成品序列号（SN）', process_serial: '过程序列号（PSN）', lot: '生产批次号（LOT）' },
+        reset_periods: { none: '不重置', monthly: '按月重置' },
+    };
+    const drawer = () => container.querySelector('dialog[open]');
+
+    it('honors an Admin deep link, previews adjacent tokens, and creates the rule without re-opening the drawer', async () => {
+        vi.useFakeTimers();
+        const listPath = `${endpoint}?page=1&per_page=25&purpose=unit_serial&scope=product&product_type_id=2`;
+        let rows = [];
+        const requests = await mount(<SettingsPage />, (url, request) => {
+            if (url === `${endpoint}/options`) return ok(options);
+            if (url === listPath || url === `${endpoint}?page=1&per_page=25`) return ok(rows);
+            if (url === `${endpoint}/preview`) {
+                expect(request.method).toBe('POST');
+                expect(JSON.parse(request.body)).toEqual({
+                    pattern: 'CDU125-[year2][month]-[seq]', prefix: null, suffix: null, year_prefix: false, pad_size: 4, next_number: 1, product_type_id: 2,
+                });
+                return ok({ preview: 'CDU125-2612-0001' });
+            }
+            if (url.endsWith('/settings/terminals')) return ok({ stations: [], workers: [], lines: [] });
+            expect(url).toBe(endpoint);
+            expect(request.method).toBe('POST');
+            const body = JSON.parse(request.body);
+            expect(body).toEqual({
+                name: '控制器成品规则', product_type_id: 2, purpose: 'unit_serial', pattern: 'CDU125-[year2][month]-[seq]', prefix: '',
+                suffix: null, year_prefix: false, pad_size: 4, next_number: 1, reset_period: 'none',
+            });
+            rows = [{ id: 40, ...body, product_type: product, mode: 'pattern', next_preview: 'CDU125-2612-0001' }];
+            return ok(rows[0]);
+        }, { path: '/settings?tab=lot-sequences&product_id=2&purpose=unit_serial&create=1', roles: ['Admin'], permissions: [] });
+
+        expect(container.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('发号规则');
+        expect(field('适用产品筛选').value).toBe('2');
+        expect(field('适用产品', drawer()).value).toBe('2');
+        expect(field('发号类型', drawer()).value).toBe('unit_serial');
+        await change(field('规则名称', drawer()), '控制器成品规则');
+        const input = field('编码模板', drawer());
+        await change(input, 'CDU125--[seq]');
+        input.setSelectionRange(7, 7);
+        await click('[year2]', drawer());
+        await click('[month]', drawer());
+        input.setSelectionRange(input.value.length - 5, input.value.length);
+        await click('[seq]', drawer());
+        expect(input.value).toBe('CDU125-[year2][month]-[seq]');
+        await act(() => vi.advanceTimersByTimeAsync(249));
+        expect(requests.mock.calls.filter(([url]) => url.endsWith('/preview'))).toHaveLength(0);
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(drawer().textContent).toContain('下一发号预览：CDU125-2612-0001');
+        await click('保存规则', drawer());
+        expect(drawer()).toBeNull();
+        expect(container.querySelector('table[aria-label="发号规则"]').textContent).toContain('控制器成品规则');
+        expect(requests.mock.calls.filter(([url]) => url === listPath)).toHaveLength(2);
+        await click('工位终端与工牌');
+        expect(container.querySelector('output[aria-label="路由"]').textContent).toBe('/settings?tab=terminals');
+        await click('发号规则');
+        expect(drawer()).toBeNull();
+        expect(container.querySelector('output[aria-label="路由"]').textContent).toBe('/settings?tab=lot-sequences');
+        expect(container.querySelector('table[aria-label="发号规则"]').textContent).toContain('控制器成品规则');
+    });
+
+    it('opens by default for an Engineer, preserves a rejected draft, and removes the rule after confirmation', async () => {
+        let rows = [{
+            id: 40, name: '控制器成品规则', product_type_id: 2, product_type: { ...product, is_active: false },
+            purpose: 'unit_serial', mode: 'pattern', pattern: '[product]-[seq]', prefix: '', suffix: null,
+            pad_size: 4, next_number: 1, year_prefix: false, reset_period: 'none', next_preview: 'CDU125-0001',
+        }];
+        let attempts = 0;
+        const requests = await mount(<SettingsPage />, (url, request) => {
+            if (url === `${endpoint}/options`) return ok({ ...options, products: [] });
+            if (url.startsWith(`${endpoint}?`)) return ok(rows);
+            if (url.endsWith('/preview')) return ok({ preview: 'KEEP-0001' });
+            expect(url).toBe(`${endpoint}/40`);
+            if (request.method === 'PATCH') {
+                const body = JSON.parse(request.body);
+                expect(body).toEqual({ pattern: null, prefix: 'KEEP' });
+                if (++attempts === 1) {
+                    return Response.json({ ok: false, message: '提交有误。', errors: { prefix: ['前缀暂不可用，请重试。'] } }, { status: 422 });
+                }
+                rows = [{ ...rows[0], ...body, mode: 'simple', next_preview: 'KEEP-0001' }];
+                return ok(rows[0]);
+            }
+            expect(request.method).toBe('DELETE');
+            rows = [];
+            return ok({ id: 40, deleted: true });
+        }, { path: '/settings', roles: ['Engineer'], permissions: ['execution.engineer'] });
+
+        expect(container.querySelector('[role="tab"][aria-selected="true"]').textContent).toBe('发号规则');
+        expect(container.textContent).toContain('已停用');
+        await click('编辑');
+        expect(field('适用产品', drawer()).value).toBe('2');
+        await click('简单前缀模式', drawer());
+        await change(field('前缀', drawer()), 'KEEP');
+        await click('保存规则', drawer());
+        expect(drawer().textContent).toContain('前缀暂不可用，请重试。');
+        expect(field('前缀', drawer()).value).toBe('KEEP');
+        await click('保存规则', drawer());
+        expect(container.querySelector('table[aria-label="发号规则"]').textContent).toContain('KEEP-0001');
+        await click('删除');
+        expect(drawer().textContent).toContain('确定删除规则「控制器成品规则」吗？');
+        await click('删除', drawer());
+        expect(container.querySelector('table[aria-label="发号规则"]').textContent).not.toContain('控制器成品规则');
+        expect(container.textContent).toContain('发号规则已删除。');
+        expect(requests.mock.calls.filter(([url]) => url.startsWith(`${endpoint}?`))).toHaveLength(3);
+    });
+});
+
 async function mount(children, fetcher, { path = '/wallboard', roles = ['Supervisor'], permissions = ['execution.supervise'], user = {} } = {}) {
     const requests = vi.fn(async (url, options) => {
         if (url === `${apiRoot}/me`) return ok({ user: { id: 4, tenant_id: 9, name: '测试主管', ...user }, roles, permissions });

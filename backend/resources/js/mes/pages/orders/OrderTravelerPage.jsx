@@ -304,6 +304,7 @@ function ReprintFields({ label, station }) {
 function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload }) {
     const { toast } = useToast();
     const auth = useAuth();
+    const canManageLotSequences = auth.role === 'admin' || auth.can('execution.engineer') || auth.can('tab:production');
     const [action, setActionState] = useState(null);
     const [preview, setPreview] = useState(null);
     const { order, unit, unit_label: label, route = {}, current } = data;
@@ -374,6 +375,10 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
                                 <Input name={labelStep ? 'sn' : 'psn'} label={labelStep ? '最终 SN' : '过程码 PSN'} scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} placeholder="留空按发号规则生成" />
+                                {canManageLotSequences && <p className="mes-muted">
+                                    留空时系统按产品或全局默认规则发号。
+                                    <Link className="text-teal-800 underline" to={`/settings?tab=lot-sequences${product?.id ? `&product_id=${product.id}` : ''}&purpose=${labelStep ? 'unit_serial' : 'process_serial'}&create=1`}>前往配置发号规则</Link>
+                                </p>}
                             </>,
                             body: (fields) => ({ station_id: fields.station_id, psn: optional(fields.psn), sn: optional(fields.sn) }),
                             onSuccess: (result) => selectUnit(result.id),

@@ -138,10 +138,19 @@ describe('工程主数据', () => {
         expect((await bySelector('ul[aria-label="产品列表"]')).textContent).toContain(product.code);
         expect((await bySelector('table[aria-label="产品版本"] tbody tr')).textContent).toContain('B.1');
         expect((await bySelector('table[aria-label="工艺模板"] tbody tr')).textContent).toContain(template.name);
+        expect((await bySelector('a[href="/mes/settings?tab=lot-sequences&product_id=2"]')).textContent.trim()).toBe('发号规则');
+        expect(fetch.mock.calls.some(([url]) => url.includes('/settings/lot-sequences'))).toBe(false);
         const link = await bySelector('a[href="/mes/engineering/routes/42"]');
         expect(link.textContent).toBe('设计工艺路线 →');
         await act(async () => link.click());
         expect((await heading('版本 B.1 工艺路线')).textContent).toContain('B.1');
+    });
+
+    it('hides the numbering link from read-only product viewers', async () => {
+        await mount(ProductsPage, {}, ['execution.quality']);
+        await bySelector('table[aria-label="产品版本"] tbody tr');
+        expect(container.querySelector('a[href^="/mes/settings?tab=lot-sequences"]')).toBeNull();
+        expect(fetch.mock.calls.some(([url]) => url.includes('/settings/lot-sequences'))).toBe(false);
     });
 
     it('creates a draft, associates a template and releases the revision', async () => {

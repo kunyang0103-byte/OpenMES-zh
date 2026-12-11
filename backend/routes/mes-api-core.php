@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\Mes\Core\AuthController;
 use App\Http\Controllers\Api\Mes\Core\HomeController;
+use App\Http\Controllers\Api\Mes\Core\LotSequenceController;
 use App\Http\Controllers\Api\Mes\Core\SettingsController;
 use App\Http\Controllers\Api\Mes\Core\ShiftReportController;
 use App\Http\Controllers\Api\Mes\Core\WallboardController;
@@ -59,6 +60,15 @@ Route::prefix('api/mes/v1')
                     Route::post('certifications', 'saveCertification')->name('certifications.save');
                     Route::delete('certifications/{id}', 'deleteCertification')->where('id', '[1-9][0-9]{0,15}')->name('certifications.delete');
                     Route::get('label-templates', 'labelTemplates')->name('label-templates');
+                    Route::prefix('lot-sequences')->name('lot-sequences.')->controller(LotSequenceController::class)
+                        ->where(['lotSequence' => '[1-9][0-9]{0,15}'])->group(function () {
+                            Route::get('/', 'index')->name('index');
+                            Route::get('options', 'options')->name('options');
+                            Route::post('preview', 'preview')->name('preview');
+                            Route::post('/', 'store')->name('store');
+                            Route::match(['put', 'patch'], '{lotSequence}', 'update')->name('update');
+                            Route::delete('{lotSequence}', 'destroy')->name('destroy');
+                        });
                     Route::get('erp-sync', 'erpSync')->name('erp-sync');
                     Route::get('audit-logs', 'auditLogs')->name('audit-logs');
 

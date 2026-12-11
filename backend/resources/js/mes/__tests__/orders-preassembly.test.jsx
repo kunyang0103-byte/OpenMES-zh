@@ -12,7 +12,7 @@ import PreassemblyPage from '../pages/preassembly/PreassemblyPage.jsx';
 
 const base = '/api/mes/v1';
 const order = {
-    id: 18, order_no: 'WO-018', status: 'IN_PROGRESS', productType: { name: '装配控制器' },
+    id: 18, order_no: 'WO-018', status: 'IN_PROGRESS', productType: { id: 2, name: '装配控制器' },
     line: { id: 4, name: '三号线' }, execution_release_id: 92, planned_qty: 3, produced_qty: 1,
 };
 const units = [
@@ -79,11 +79,11 @@ function traveler(url, inspection) {
     });
 }
 
-async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc']) {
+async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator') {
     window.history.replaceState(null, '', path);
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
-        if (url.pathname === `${base}/me`) return json({ user: { id: 7 }, tenant_id: 1, roles: ['operator'], permissions });
+        if (url.pathname === `${base}/me`) return json({ user: { id: 7 }, tenant_id: 1, roles: [role], permissions });
         return handle(url, options);
     }));
     await act(async () => {
@@ -143,6 +143,26 @@ async function submit(fields = {}) {
 }
 
 describe('电子流转卡', () => {
+    it.each([
+        ['admin', ['execution.operate'], true, 'unit_serial'],
+        ['Engineer', ['execution.operate', 'execution.engineer'], false, 'process_serial'],
+        ['operator', ['execution.operate'], false, null],
+    ])('shows the launch numbering shortcut according to %s permissions', async (role, permissions, labelStep, purpose) => {
+        await mount('/mes/orders/18', async (url) => {
+            const response = await traveler(url).json();
+            if (labelStep) response.data.route.steps[0].actions = [{ kind: 'unit_label_confirm' }];
+            return Response.json(response);
+        }, permissions, role);
+        await click('首站发号/建台');
+        const drawer = await find(dialog);
+        const link = [...drawer.querySelectorAll('a')].find((node) => node.textContent === '前往配置发号规则');
+        if (purpose) {
+            expect(link?.getAttribute('href')).toBe(`/mes/settings?tab=lot-sequences&product_id=2&purpose=${purpose}&create=1`);
+        } else {
+            expect(link).toBeUndefined();
+        }
+    });
+
     it('renders a download only for the reports the user may open', async () => {
         await mount('/mes/orders/18?unit=101&step=30&tab=testing', async (url) => {
             const response = await traveler(url).json();

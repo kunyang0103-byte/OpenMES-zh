@@ -7,6 +7,7 @@ DELETE /api/mes/v1/engineering/templates/{template}/bom/{item} App\Http\Controll
 DELETE /api/mes/v1/engineering/workstations/{workstation} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationDestroy
 DELETE /api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence} App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspect
 DELETE /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@revokeBadge
+DELETE /api/mes/v1/settings/lot-sequences/{lotSequence} App\Http\Controllers\Api\Mes\Core\LotSequenceController@destroy
 DELETE /api/mes/v1/settings/station-terminals/{station}/binding App\Http\Controllers\Api\Mes\Core\SettingsController@unbind
 DELETE /api/mes/v1/settings/terminals/{station}/binding App\Http\Controllers\Api\Mes\Core\SettingsController@unbind
 DELETE /api/mes/v1/settings/user-badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@revokeBadge
@@ -75,6 +76,8 @@ GET|HEAD /api/mes/v1/settings/audit-logs App\Http\Controllers\Api\Mes\Core\Setti
 GET|HEAD /api/mes/v1/settings/erp-sync App\Http\Controllers\Api\Mes\Core\SettingsController@erpSync
 GET|HEAD /api/mes/v1/settings/erp-sync/status App\Http\Controllers\Api\Mes\Core\SettingsController@erpSync
 GET|HEAD /api/mes/v1/settings/label-templates App\Http\Controllers\Api\Mes\Core\SettingsController@labelTemplates
+GET|HEAD /api/mes/v1/settings/lot-sequences App\Http\Controllers\Api\Mes\Core\LotSequenceController@index
+GET|HEAD /api/mes/v1/settings/lot-sequences/options App\Http\Controllers\Api\Mes\Core\LotSequenceController@options
 GET|HEAD /api/mes/v1/settings/roles App\Http\Controllers\Api\Mes\Core\SettingsController@roles
 GET|HEAD /api/mes/v1/settings/station-terminals App\Http\Controllers\Api\Mes\Core\SettingsController@stationTerminals
 GET|HEAD /api/mes/v1/settings/terminals App\Http\Controllers\Api\Mes\Core\SettingsController@terminals
@@ -221,6 +224,8 @@ POST /api/mes/v1/quality/scrap/replacement App\Http\Controllers\Api\Mes\Executio
 POST /api/mes/v1/reports/shift-time/corrections App\Http\Controllers\Api\Mes\Core\ShiftReportController@store
 POST /api/mes/v1/reports/shift-time/corrections/{id}/approve App\Http\Controllers\Api\Mes\Core\ShiftReportController@approve
 POST /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@assignBadge
+POST /api/mes/v1/settings/lot-sequences App\Http\Controllers\Api\Mes\Core\LotSequenceController@store
+POST /api/mes/v1/settings/lot-sequences/preview App\Http\Controllers\Api\Mes\Core\LotSequenceController@preview
 POST /api/mes/v1/settings/station-terminals/{station}/bind App\Http\Controllers\Api\Mes\Core\SettingsController@bind
 POST /api/mes/v1/settings/terminals/{station}/bind App\Http\Controllers\Api\Mes\Core\SettingsController@bind
 POST /api/mes/v1/settings/user-badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@assignBadge
@@ -290,5 +295,6 @@ PUT|PATCH /api/mes/v1/engineering/revisions/{revision} App\Http\Controllers\Api\
 PUT|PATCH /api/mes/v1/engineering/templates/{template} App\Http\Controllers\Api\Mes\Engineering\ProductController@templateUpdate
 PUT|PATCH /api/mes/v1/engineering/templates/{template}/bom/{item} App\Http\Controllers\Api\Mes\Engineering\BomController@update
 PUT|PATCH /api/mes/v1/engineering/workstations/{workstation} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationUpdate
+PUT|PATCH /api/mes/v1/settings/lot-sequences/{lotSequence} App\Http\Controllers\Api\Mes\Core\LotSequenceController@update
 PUT|PATCH /api/mes/v1/settings/users/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@saveUser
 PUT|POST /api/mes/v1/wallboard/staffing App\Http\Controllers\Api\Mes\Core\WallboardController@save

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
 import { AnimatedDrawer, AnimatedModal, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -199,7 +200,9 @@ function QuickStartModal({ open, products, onClose }) {
 }
 
 export function ProductsPage() {
+    const { role } = useAuth();
     const permissions = useEngineeringPermissions();
+    const canManageLotSequences = role === 'admin' || permissions.configure;
     const products = useEngineeringData(permissions.read ? '/products' : null, { list: true });
     const mutation = useEngineeringMutation();
     const [query, setQuery] = useState('');
@@ -351,7 +354,7 @@ export function ProductsPage() {
             </header>
             {!permissions.read ? <AccessDenied title="产品主数据" /> : <>
                 <InlineAlert title="新产品投产流程">
-                    1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力
+                    1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力 → 6. 配置成品 SN / 过程码发号规则
                 </InlineAlert>
                 {!editor && !confirmation && <EngineeringError error={mutation.error} title="产品主数据操作失败" />}
                 <div className="grid items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
@@ -396,6 +399,9 @@ export function ProductsPage() {
                                     onClick={() => write(`${productPath}/toggle-active`, 'POST', undefined, products.reload)}>
                                     {selected.is_active ? '停用产品' : '启用产品'}
                                 </Button>
+                                {canManageLotSequences && <Link className="mes-button mes-button--secondary" to={`/settings?tab=lot-sequences&product_id=${selected.id}`}>
+                                    发号规则
+                                </Link>}
                                 <Button variant="ghost" disabled={!permissions.production || busy}
                                     title={!permissions.production ? '需要生产管理权限' : undefined}
                                     onClick={() => ask(productPath, 'DELETE', '删除产品', `确定删除产品 ${selected.code} 吗？`, '删除', products.reload)}>

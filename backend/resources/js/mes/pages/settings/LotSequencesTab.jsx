@@ -1,0 +1,374 @@
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Plus } from 'lucide-react';
+import { AnimatedDrawer } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Pagination from '../../components/ui/Pagination.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { api, MES_API } from '../../lib/api.js';
+import { useAuth } from '../../lib/auth.jsx';
+import { usePolledResource } from '../../lib/realtime.js';
+
+const endpoint = `${MES_API}/settings/lot-sequences`;
+const purposeNames = {
+    unit_serial: '成品序列号（SN）',
+    process_serial: '过程序列号（PSN）',
+    lot: '生产批次号（LOT）',
+};
+const shortPurposes = { unit_serial: '成品 SN', process_serial: '过程码 PSN', lot: '批次号 LOT' };
+const resetNames = { none: '不重置', yearly: '按年重置', monthly: '按月重置', daily: '按日重置', hourly: '按小时重置' };
+const shortResets = { ...resetNames, yearly: '按年', monthly: '按月', daily: '按日', hourly: '按小时' };
+const choices = (labels) => Object.entries(labels).map(([value, label]) => ({ value, label }));
+const productLabel = (product) => `${product.code} · ${product.name}`;
+const productChoice = (product) => ({ value: String(product.id), label: productLabel(product) });
+const validPurpose = (value) => Object.hasOwn(purposeNames, value) ? value : '';
+const chineseMessage = (message, fallback) => /\p{Script=Han}/u.test(message ?? '') ? message : fallback;
+const fieldMessage = (errors, field) => errors[field]?.length
+    ? chineseMessage(errors[field].join(' '), '请检查此字段。') : undefined;
+
+function initialDraft(editing, productId, purpose) {
+    return {
+        name: editing?.name ?? '',
+        product_type_id: String(editing ? editing.product_type_id ?? '' : productId),
+        purpose: editing?.purpose ?? purpose,
+        mode: editing?.mode ?? 'pattern',
+        pattern: editing?.pattern ?? '',
+        prefix: editing?.prefix ?? '',
+        suffix: editing?.suffix ?? '',
+        year_prefix: editing?.year_prefix ?? false,
+        pad_size: String(editing?.pad_size ?? 4),
+        next_number: String(editing?.next_number ?? 1),
+        reset_period: editing?.reset_period ?? 'none',
+    };
+}
+
+function useSequencePreview(draft) {
+    const { mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, product_type_id } = draft;
+    const [result, setResult] = useState(null);
+
+    useEffect(() => {
+        setResult(null);
+        const format = (mode === 'pattern' ? pattern : prefix).trim();
+        if (!format || !pad_size || !next_number) return;
+
+        const controller = new AbortController();
+        const timer = setTimeout(async () => {
+            const body = {
+                pattern: mode === 'pattern' ? format : null,
+                prefix: mode === 'simple' ? format : null,
+                suffix: mode === 'simple' ? suffix.trim() || null : null,
+                year_prefix: mode === 'simple' && year_prefix,
+                pad_size: Number(pad_size),
+                next_number: Number(next_number),
+                product_type_id: product_type_id ? Number(product_type_id) : null,
+            };
+            try {
+                const response = await api(`${endpoint}/preview`, { method: 'POST', body, signal: controller.signal });
+                if (!controller.signal.aborted) setResult({ preview: response.data.preview });
+            } catch (error) {
+                if (controller.signal.aborted) return;
+                const [message] = Object.values(error.details?.errors ?? {}).flat();
+                const fallback = error.status === 404 ? '所选产品不存在或已删除。' : '无法预览，请检查编码格式和流水设置。';
+                setResult({ error: chineseMessage(message ?? error.message, fallback) });
+            }
+        }, 250);
+
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+        };
+    }, [mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, product_type_id]);
+
+    return result;
+}
+
+function SequenceEditor({ selection, options, onClose, onSaved }) {
+    const { editing, productId, purpose } = selection;
+    const [draft, setDraft] = useState(() => initialDraft(editing, productId, purpose));
+    const [failure, setFailure] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const patternInput = useRef(null);
+    const tokenCaret = useRef(null);
+    const templateId = useId();
+    const productFieldId = useId();
+    const products = (options?.products ?? []).map(productChoice);
+    const tokens = options?.pattern_tokens ?? [];
+    const selectedProduct = editing?.product_type;
+
+    if (draft.product_type_id && !products.some(({ value }) => value === draft.product_type_id)) {
+        const label = String(selectedProduct?.id) === draft.product_type_id
+            ? `${productLabel(selectedProduct)}（已停用或已删除）` : `产品 #${draft.product_type_id}`;
+        products.push({ value: draft.product_type_id, label });
+    }
+
+    const result = useSequencePreview(draft);
+    const errors = failure?.details?.errors ?? {};
+    const errorFor = (field) => fieldMessage(errors, field);
+    const patternMode = draft.mode === 'pattern';
+    const patternError = errorFor('pattern') ?? (patternMode ? errorFor('prefix') : undefined);
+
+    useLayoutEffect(() => {
+        if (tokenCaret.current === null) return;
+        patternInput.current?.setSelectionRange(tokenCaret.current, tokenCaret.current);
+        tokenCaret.current = null;
+    });
+
+    function update(field, value) {
+        setDraft((current) => ({ ...current, [field]: value }));
+    }
+
+    function insertToken(token) {
+        const input = patternInput.current;
+        if (!input) return;
+        const text = `[${token}]`;
+        const start = input.selectionStart ?? draft.pattern.length;
+        const end = input.selectionEnd ?? start;
+        const pattern = draft.pattern.slice(0, start) + text + draft.pattern.slice(end);
+        if (pattern.length > input.maxLength) return;
+        input.focus();
+        tokenCaret.current = start + text.length;
+        update('pattern', pattern);
+    }
+
+    async function save(event) {
+        event.preventDefault();
+        if (busy) return;
+        setFailure(null);
+        const fields = {
+            name: draft.name.trim(),
+            product_type_id: draft.product_type_id ? Number(draft.product_type_id) : null,
+            purpose: draft.purpose,
+            pattern: patternMode ? draft.pattern.trim() || null : null,
+            prefix: patternMode ? '' : draft.prefix.trim(),
+            suffix: patternMode ? null : draft.suffix.trim() || null,
+            year_prefix: !patternMode && draft.year_prefix,
+            pad_size: Number(draft.pad_size),
+            next_number: Number(draft.next_number),
+            reset_period: draft.reset_period,
+        };
+        // Keep concurrent number generation intact when only editing other fields.
+        const body = editing ? Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== editing[key])) : fields;
+        if (editing && !Object.keys(body).length) {
+            onClose();
+            return;
+        }
+        setBusy(true);
+        try {
+            await api(editing ? `${endpoint}/${editing.id}` : endpoint, { method: editing ? 'PATCH' : 'POST', body });
+            onSaved(editing ? '发号规则已更新。' : '发号规则已创建。');
+        } catch (error) {
+            setFailure(error);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <AnimatedDrawer open title={editing ? '编辑发号规则' : '新建发号规则'} onClose={() => { if (!busy) onClose(); }}>
+        <form className="mes-stack" onSubmit={save} noValidate>
+            {failure && <InlineAlert tone="danger">{errorFor('_') ?? chineseMessage(failure.message, '保存失败，请检查规则后重试。')}</InlineAlert>}
+            <fieldset className="mes-stack" disabled={busy}>
+                <Input label="规则名称" value={draft.name} onChange={(event) => update('name', event.target.value)}
+                    required maxLength={50} placeholder="如 CDU-125-SOP 成品 SN" error={errorFor('name')} />
+                <Select label="适用产品" id={productFieldId} options={[{ value: '', label: '全局默认（未单独配置的产品回退使用）' }, ...products]}
+                    value={draft.product_type_id} onChange={(event) => update('product_type_id', event.target.value)}
+                    aria-invalid={Boolean(errorFor('product_type_id'))} aria-describedby={errorFor('product_type_id') ? `${productFieldId}-error` : undefined} />
+                {errorFor('product_type_id') && <span className="mes-field__error" id={`${productFieldId}-error`}>{errorFor('product_type_id')}</span>}
+                <Select label="发号类型" options={choices(options?.purposes ?? purposeNames)} value={draft.purpose}
+                    onChange={(event) => update('purpose', event.target.value)} aria-invalid={Boolean(errorFor('purpose'))} />
+                {errorFor('purpose') && <span className="mes-field__error">{errorFor('purpose')}</span>}
+                <div className="mes-button-row" role="group" aria-label="编码模式">
+                    <Button variant={patternMode ? 'primary' : 'secondary'} aria-pressed={patternMode} onClick={() => update('mode', 'pattern')}>模板模式（推荐）</Button>
+                    <Button variant={patternMode ? 'secondary' : 'primary'} aria-pressed={!patternMode} onClick={() => update('mode', 'simple')}>简单前缀模式</Button>
+                </div>
+                {patternMode ? <>
+                    <div className="mes-field">
+                        <label htmlFor={templateId}>编码模板</label>
+                        <input className="mes-input font-mono" id={templateId} ref={patternInput} value={draft.pattern}
+                            onChange={(event) => update('pattern', event.target.value)} placeholder="CDU125-[year2][month]-[seq]"
+                            maxLength={100} required aria-invalid={Boolean(patternError)} aria-describedby={`${templateId}-description`} />
+                        <span id={`${templateId}-description`} className={patternError ? 'mes-field__error' : 'mes-muted'}>
+                            {patternError ?? '点击下方变量插入到光标处。模板须包含且只包含一个 [seq]。'}
+                        </span>
+                    </div>
+                    {tokens.length > 0 && <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
+                        {tokens.map(({ token, label, example }) => <div className="flex flex-wrap items-center gap-2" key={token}>
+                            <dt><Button className="font-mono" variant="secondary" onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => insertToken(token)}>{`[${token}]`}</Button></dt>
+                            <dd className="mes-muted">{label} · <code>{example}</code></dd>
+                        </div>)}
+                    </dl>}
+                </> : <>
+                    <Input label="前缀" required maxLength={20} value={draft.prefix}
+                        onChange={(event) => update('prefix', event.target.value)} error={errorFor('prefix')} />
+                    <Input label="后缀（可选）" maxLength={20} value={draft.suffix}
+                        onChange={(event) => update('suffix', event.target.value)} error={errorFor('suffix')} />
+                    <label className="mes-button-row">
+                        <input type="checkbox" checked={draft.year_prefix} onChange={(event) => update('year_prefix', event.target.checked)} />
+                        包含四位年份
+                    </label>
+                    {errorFor('year_prefix') && <span className="mes-field__error">{errorFor('year_prefix')}</span>}
+                </>}
+                <div className="grid gap-3 sm:grid-cols-3">
+                    <Input label="流水位数" type="number" min={1} max={10} required value={draft.pad_size}
+                        onChange={(event) => update('pad_size', event.target.value)} error={errorFor('pad_size')} />
+                    <Input label="下一序号" type="number" min={1} max={999999999999} required value={draft.next_number}
+                        onChange={(event) => update('next_number', event.target.value)} error={errorFor('next_number')} />
+                    <Select label="计数重置周期" options={choices(options?.reset_periods ?? resetNames)} value={draft.reset_period}
+                        onChange={(event) => update('reset_period', event.target.value)} aria-invalid={Boolean(errorFor('reset_period'))} />
+                </div>
+                {errorFor('reset_period') && <span className="mes-field__error">{errorFor('reset_period')}</span>}
+            </fieldset>
+            {result?.error && <InlineAlert tone="danger">{result.error}</InlineAlert>}
+            {result?.preview != null && <InlineAlert tone="ok">下一发号预览：<code className="font-mono font-semibold">{result.preview}</code></InlineAlert>}
+            <div className="mes-dialog-actions">
+                <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
+                <Button type="submit" disabled={busy}>{busy ? '保存中…' : '保存规则'}</Button>
+            </div>
+        </form>
+    </AnimatedDrawer>;
+}
+
+export default function LotSequencesTab({ initialProductId: productId = '', initialPurpose = '', autoCreate = false }) {
+    const { user } = useAuth();
+    const initialProductId = String(productId ?? '');
+    const [search, setSearch] = useState('');
+    const [query, setQuery] = useState('');
+    const [purposeFilter, setPurposeFilter] = useState(validPurpose(initialPurpose));
+    const [selectedProduct, setSelectedProduct] = useState(null);
+    const [page, setPage] = useState(1);
+    const [editor, setEditor] = useState(null);
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
+    const [notice, setNotice] = useState('');
+    const autoOpened = useRef(false);
+
+    const optionsResource = usePolledResource(({ signal }) => api(`${endpoint}/options`, { signal }), {
+        deps: [user?.id, user?.tenant_id], intervalMs: 0,
+    });
+    const options = optionsResource.data?.data;
+    const products = (options?.products ?? []).map(productChoice);
+    const productFilter = selectedProduct ?? (products.some(({ value }) => value === initialProductId) ? initialProductId : '');
+    const params = new URLSearchParams({ page: String(page), per_page: '25' });
+    if (query) params.set('q', query);
+    if (purposeFilter) params.set('purpose', purposeFilter);
+    if (productFilter === 'global') params.set('scope', 'global');
+    else if (productFilter) {
+        params.set('scope', 'product');
+        params.set('product_type_id', productFilter);
+    }
+    const list = usePolledResource(({ signal }) => api(`${endpoint}?${params}`, { signal }), {
+        deps: [user?.id, user?.tenant_id, params.toString()], intervalMs: 0,
+        enabled: !initialProductId || Boolean(options || optionsResource.error),
+    });
+    const rows = list.data?.data ?? [];
+
+    useEffect(() => {
+        if (autoCreate && !autoOpened.current) {
+            autoOpened.current = true;
+            setEditor({
+                productId: /^[1-9][0-9]*$/.test(initialProductId) ? initialProductId : '',
+                purpose: validPurpose(initialPurpose) || 'unit_serial',
+            });
+        }
+    }, [autoCreate, initialProductId, initialPurpose]);
+
+    function resetFilters() {
+        setSearch('');
+        setQuery('');
+        setPurposeFilter('');
+        setSelectedProduct('');
+        setPage(1);
+    }
+
+    async function remove() {
+        if (!pendingDelete || deleting) return;
+        setDeleteError('');
+        setDeleting(true);
+        try {
+            await api(`${endpoint}/${pendingDelete.id}`, { method: 'DELETE' });
+            setPendingDelete(null);
+            setNotice('发号规则已删除。');
+            if (page > 1 && rows.length === 1) setPage(page - 1);
+            else list.refresh();
+        } catch (error) {
+            setDeleteError(chineseMessage(error.message, '删除失败，请刷新后重试。'));
+        } finally {
+            setDeleting(false);
+        }
+    }
+
+    const columns = [
+        { key: 'name', label: '规则名称' },
+        { key: 'product_type', label: '适用产品', value: (row) => row.product_type?.code, render: (row) => {
+            if (row.product_type) {
+                return <div className="flex flex-wrap items-center gap-1">
+                    {productLabel(row.product_type)}{!row.product_type.is_active && <Badge tone="warning">已停用</Badge>}
+                </div>;
+            }
+            return row.product_type_id ? <Badge tone="warning">产品不可用</Badge> : <Badge tone="info">全局默认</Badge>;
+        } },
+        { key: 'purpose', label: '发号类型', value: (row) => shortPurposes[row.purpose] ?? '—' },
+        { key: 'format', label: '编码格式', sortable: false, render: (row) => <code className="font-mono">
+            {row.mode === 'pattern' ? row.pattern : `${row.prefix}${row.year_prefix ? '-[year]' : ''}-[seq]${row.suffix ? `-${row.suffix}` : ''}`}
+        </code> },
+        { key: 'next_preview', label: '下一发号预览', render: (row) => <code className="font-mono">{row.next_preview}</code> },
+        { key: 'next_number', label: '下一序号', numeric: true },
+        { key: 'pad_size', label: '位数', numeric: true },
+        { key: 'reset_period', label: '重置周期', value: (row) => shortResets[row.reset_period] ?? '—' },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex gap-1">
+            <Button variant="secondary" onClick={() => setEditor({ editing: row })}>编辑</Button>
+            <Button variant="ghost" onClick={() => { setDeleteError(''); setNotice(''); setPendingDelete(row); }}>删除</Button>
+        </div> },
+    ];
+
+    return <div className="mes-stack">
+        <InlineAlert>
+            配置成品序列号（SN）或过程序列号（PSN）后，操作员可在首站发号/建台和固定工位终端留空 SN 或 PSN，由系统发号。
+            每种产品的每个发号类型可配置一条规则。适用产品留空时，该规则作为全局默认。
+        </InlineAlert>
+        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+        <Card title="发号规则" actions={<Button onClick={() => {
+            setNotice('');
+            setEditor({ productId: productFilter === 'global' ? '' : productFilter, purpose: validPurpose(initialPurpose) || purposeFilter || 'unit_serial' });
+        }}><Plus size={16} />新建发号规则</Button>}>
+            <div className="mes-stack">
+                <div className="flex flex-wrap items-end gap-2">
+                    <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(1); }}>
+                        <Input type="search" aria-label="搜索发号规则" placeholder="搜索规则名称、产品编码或编码格式" maxLength={120}
+                            value={search} onChange={(event) => setSearch(event.target.value)} />
+                        <Button type="submit" variant="secondary">搜索</Button>
+                    </form>
+                    <Select label="发号类型筛选" value={purposeFilter} onChange={(event) => { setPurposeFilter(event.target.value); setPage(1); }}
+                        options={[{ value: '', label: '全部类型' }, ...choices(options?.purposes ?? purposeNames)]} />
+                    <Select label="适用产品筛选" value={productFilter} onChange={(event) => { setSelectedProduct(event.target.value); setPage(1); }}
+                        options={[{ value: '', label: '全部产品' }, { value: 'global', label: '仅全局默认' }, ...products]} />
+                    {(query || purposeFilter || productFilter) && <Button variant="ghost" onClick={resetFilters}>查看全部</Button>}
+                </div>
+                {optionsResource.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={optionsResource.refresh}>重试</Button>}>
+                    {chineseMessage(optionsResource.error.message, '无法加载发号规则选项。')}
+                </InlineAlert>}
+                {list.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={list.refresh}>重试</Button>}>
+                    {chineseMessage(list.error.message, '无法加载发号规则。')}
+                </InlineAlert>}
+                <DataTable label="发号规则" columns={columns} rows={rows} loading={list.loading || (!list.data && optionsResource.loading)} searchable={false} />
+                <Pagination meta={list.data?.meta} onChange={setPage} />
+            </div>
+        </Card>
+        {editor && <SequenceEditor selection={editor} options={options} onClose={() => setEditor(null)} onSaved={(message) => {
+            setEditor(null);
+            setNotice(message);
+            list.refresh();
+        }} />}
+        <ConfirmDialog open={Boolean(pendingDelete)} title="删除发号规则" confirmLabel="删除" busy={deleting} destructive
+            onCancel={() => setPendingDelete(null)} onConfirm={remove}>
+            <p>确定删除规则「{pendingDelete?.name}」吗？删除后，产品会按同类型的全局默认规则发号（如已配置）。</p>
+            {deleteError && <InlineAlert tone="danger">{deleteError}</InlineAlert>}
+        </ConfirmDialog>
+    </div>;
+}
