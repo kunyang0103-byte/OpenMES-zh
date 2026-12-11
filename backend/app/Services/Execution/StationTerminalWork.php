@@ -36,9 +36,7 @@ class StationTerminalWork
 
     public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null, ?int $selectedOrderId = null): array
     {
-        $permit = DB::table('execution_qualifications')->where('workstation_id', $station->id)
-            ->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->exists();
-        if (! $permit) {
+        if (! StationQualifications::canAccessStation($actor, $station)) {
             return ['job' => null, 'waiting' => '当前人员缺少本工位有效资质。', 'queue' => []];
         }
 
@@ -53,33 +51,43 @@ class StationTerminalWork
                 }
             }
             $focused ??= $this->forUnit($unit, $station, $actor, session: $session);
-            if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
-                return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session)['items']);
-            }
         }
 
+        $participants = DB::table('execution_time_segments as s')->selectRaw('count(*)')
+            ->whereColumn('s.run_id', 'r.id')->whereNotNull('s.user_id')->whereNull('s.ended_at')
+            ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now());
         $active = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
             ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
             ->where('r.workstation_id', $station->id)->whereIn('r.state', ['active', 'paused', 'handoff'])
             ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
             ->whereIn('c.work_order_id', (clone $orders)->select('id'))
-            ->orderByDesc(DB::table('execution_time_segments as s')->selectRaw('count(*)')
-                ->whereColumn('s.run_id', 'r.id')->where('s.user_id', $actor->id)->whereNull('s.ended_at')
-                ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now()))
-            ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no']);
+            ->select('c.serial_unit_id', 'p.step_no', 'p.cycle', 'r.state')
+            ->selectSub((clone $participants)->where('s.user_id', '!=', $actor->id), 'other_participants')
+            ->orderByDesc($participants->where('s.user_id', $actor->id))->orderBy('r.id')->get();
+        $occupied = $active->filter(fn ($run) => $run->state === 'active' && $run->other_participants > 0)
+            ->keyBy(fn ($run) => $run->serial_unit_id.':'.$run->step_no.':'.$run->cycle);
+        if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
+            return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
+        }
+        $fallback = null;
         foreach ($active as $run) {
             $unit = SerialUnit::find($run->serial_unit_id);
-            if ($unit && ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))
-                && ($job['mine'] || ! $focused)) {
-                return $this->deskJob($job, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session)['items']);
+            if (! $unit || ! ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))) {
+                continue;
+            }
+            if ($job['mine']) {
+                return $this->deskJob($job, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
+            }
+            if (! $occupied->has($run->serial_unit_id.':'.$run->step_no.':'.$run->cycle)) {
+                $fallback ??= $job;
             }
         }
 
-        if ($focused) {
-            return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session)['items']);
+        if ($focused || $fallback) {
+            return $this->deskJob($focused ?? $fallback, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied)['items']);
         }
 
-        $collected = $this->queueItems($orders, $station, $actor, $session);
+        $collected = $this->queueItems($orders, $station, $actor, $session, $occupied);
         $queue = $collected['items'];
         $waiting = $collected['waiting'];
         $primary = null;
@@ -99,7 +107,7 @@ class StationTerminalWork
      *
      * @return array{jobs: array<int, array<string, mixed>>, items: array<int, array<string, mixed>>, waiting: ?string}
      */
-    private function queueItems(Builder $orders, Workstation $station, User $actor, ?string $session): array
+    private function queueItems(Builder $orders, Workstation $station, User $actor, ?string $session, Collection $occupied): array
     {
         $jobs = [];
         $items = [];
@@ -154,7 +162,7 @@ class StationTerminalWork
                 ->orderBy('id')->lazy() as $unit) {
                 $unit->setRelation('workOrder', $order);
                 $job = $this->forUnit($unit, $station, $actor, session: $session);
-                if ($job) {
+                if ($job && ($job['mine'] || ! $occupied->has($unit->id.':'.$job['step'].':'.($job['cycle'] ?? '')))) {
                     $push($job);
                 }
             }
@@ -334,7 +342,7 @@ class StationTerminalWork
                 }
                 $job = $this->stepJob($unit, $card, $plan, $step, $station, $actor, $session);
                 $kind = $job['next']['kind'] ?? null;
-                $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor);
+                $quality = $this->assignments->actual($card, $step) === $station->id && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null);
                 if ($kind === 'sign' || ($kind === InspectionDefinition::KIND
                     && (($job['next']['mutual_available'] ?? false) || ($job['next']['independent_available'] ?? false)))
                     || ($quality && ($kind === 'ipqc' || ($job['next']['review_pending'] ?? false)))) {
@@ -391,7 +399,7 @@ class StationTerminalWork
         $finished = DB::table('execution_passes')->where('card_id', $card->id)->whereNull('invalidated_at')
             ->whereNotNull('finished_at')->pluck('step_no')->all();
         if (! $last || array_diff(array_column($inspection, 'number'), $finished)
-            || $this->assignments->actual($card, $last) !== $station->id || ! $this->qualityPermit($station, $actor)) {
+            || $this->assignments->actual($card, $last) !== $station->id || ! $this->qualityPermit($station, $actor, $last['capability_id'] ?? null)) {
             return null;
         }
 
@@ -456,12 +464,12 @@ class StationTerminalWork
         if (($row['kind'] ?? null) === InspectionDefinition::KIND) {
             $sheet = $row['parameters'];
             $canMutual = $this->assignments->actual($card, $step) === $station->id
-                && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor)
+                && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null)
                 && in_array('mutual', InspectionDefinition::roles($sheet), true)
                 && (Execution::can($actor, Execution::QUALITY)
                     || Execution::can($actor, Execution::FINAL)
                     || Execution::can($actor, Execution::OPERATE))
-                && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft']], $station->id));
+                && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft'], 'capability_id' => $step['capability_id'] ?? null], $station->id));
             $quality = Execution::can($actor, Execution::QUALITY);
             $supervisor = Execution::can($actor, Execution::SUPERVISE);
             $canReview = (($sheet['supervisor_sign'] ?? false) && $supervisor
@@ -500,7 +508,8 @@ class StationTerminalWork
         }
         if ($step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
             && ! UnitQualityService::ipqcAccepted($card, $step['number'], Execution::stepCycle($card, $step['number']))) {
-            $canInspect = Execution::can($actor, Execution::QUALITY) && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor);
+            $canInspect = Execution::can($actor, Execution::QUALITY) && $this->permanent($unit->workOrder, $actor)
+                && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null);
 
             return ['kind' => $canInspect ? 'ipqc' : 'wait', 'name' => '等待质量员完成本台必检巡检'];
         }
@@ -543,7 +552,8 @@ class StationTerminalWork
                 $place = $actual;
             }
             $critical = $step['critical'] || in_array($signer['class'] ?? '', ['key', 'special'], true);
-            if (! $signed && $place === $station->id && (! $critical || $this->qualityPermit($station, $actor))) {
+            $capabilityId = in_array($place, StationAssignments::stationIds($step), true) ? ($step['capability_id'] ?? null) : null;
+            if (! $signed && $place === $station->id && StationQualifications::qualifiedForStep($actor, $station, $capabilityId, $critical)) {
                 return ['kind' => 'sign', 'name' => $signer['label'], 'key' => $signer['key'], 'role' => $signer['responsible']];
             }
         }
@@ -568,10 +578,9 @@ class StationTerminalWork
         }
     }
 
-    private function qualityPermit(Workstation $station, User $actor): bool
+    private function qualityPermit(Workstation $station, User $actor, ?int $capabilityId = null): bool
     {
-        return DB::table('execution_qualifications')->where('user_id', $actor->id)->where('workstation_id', $station->id)
-            ->whereDate('valid_until', '>=', today())->whereNotNull('approved_by')->exists();
+        return StationQualifications::qualifiedForStep($actor, $station, $capabilityId, critical: true);
     }
 
     private function permanent(WorkOrder $order, User $actor): bool

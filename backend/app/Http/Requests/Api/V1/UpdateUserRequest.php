@@ -2,11 +2,14 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
 class UpdateUserRequest extends FormRequest
 {
+    use NormalizesOptionalEmail;
+
     public function authorize(): bool
     {
         return true; // policy enforced in controller
@@ -19,7 +22,7 @@ class UpdateUserRequest extends FormRequest
         return [
             'name' => ['sometimes', 'required', 'string', 'max:255', 'regex:/^[\p{L}\p{N}\s\.\-\']+$/u'],
             'username' => ['sometimes', 'required', 'string', 'max:255', Rule::unique('users', 'username')->ignore($userId)],
-            'email' => ['sometimes', 'required', 'string', 'email', 'max:255', Rule::unique('users', 'email')->ignore($userId)],
+            'email' => ['sometimes', 'nullable', 'string', 'email', 'max:255', Rule::unique('users', 'email')->withoutTrashed()->ignore($userId)],
             'account_type' => ['sometimes', 'required', 'in:user,workstation'],
             'role' => ['sometimes', 'nullable', 'exists:roles,name'],
             'workstation_id' => ['sometimes', 'nullable', 'integer', 'exists:workstations,id'],

@@ -89,6 +89,7 @@ class MobilePhotoTokenService
             return;
         }
         $terminal = StationTerminal::where('tenant_id', $token->tenant_id)->where('workstation_id', $token->station_id)
+            ->where('active_user_id', $token->created_by)
             ->whereNotNull('token_hash')->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))
             ->when($lock, fn ($query) => $query->lockForUpdate())->first();
         $badges = app(StationBadgeAccess::class);

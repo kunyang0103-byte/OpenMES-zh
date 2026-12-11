@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Http\Requests\Concerns\AllowsModuleFields;
+use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use App\Http\Requests\Concerns\ValidatesWorkforceIds;
 use App\Models\User;
 use App\Models\Worker;
@@ -29,6 +30,7 @@ use Illuminate\Validation\Rules\Password;
 class StoreUserRequest extends FormRequest
 {
     use AllowsModuleFields;
+    use NormalizesOptionalEmail;
     use ValidatesWorkforceIds;
 
     public function authorize(): bool
@@ -42,7 +44,7 @@ class StoreUserRequest extends FormRequest
         return $this->withModuleFields([
             'name' => ['required', 'string', 'max:255', 'regex:/^[\p{L}\p{N}\s\.\-\']+$/u'],
             'username' => ['required', 'string', 'max:255', $this->usernameUniqueness()],
-            'email' => ['required', 'string', 'email', 'max:255', $this->emailUniqueness()],
+            'email' => ['nullable', 'string', 'email', 'max:255', $this->emailUniqueness()],
             'password' => $this->passwordRules(),
             'role' => ['bail', 'required_if:account_type,user', 'nullable', 'string', 'exists:roles,name', $this->assignableRole()],
             'account_type' => ['bail', 'required', 'in:user,workstation', $this->assignableAccountType()],
@@ -149,7 +151,7 @@ class StoreUserRequest extends FormRequest
 
     protected function emailUniqueness(): mixed
     {
-        return Rule::unique('users', 'email');
+        return Rule::unique('users', 'email')->withoutTrashed();
     }
 
     protected function workerCodeUniqueness(): mixed

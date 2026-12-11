@@ -38,7 +38,7 @@ class RegisterController extends Controller
         $user = User::create([
             'name' => $request->name,
             'username' => $request->username,
-            'email' => $request->email,
+            'email' => $request->validated('email'),
             'password' => Hash::make($request->password),
             'account_type' => 'user',
             'force_password_change' => false,
@@ -49,7 +49,7 @@ class RegisterController extends Controller
 
         RegistrationLog::create([
             'name' => $request->name,
-            'email' => $request->email,
+            'email' => $request->validated('email'),
             'username' => $request->username,
             'ip_address' => $request->ip(),
             'registered_at' => now(),

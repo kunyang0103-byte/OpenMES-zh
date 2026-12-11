@@ -126,47 +126,84 @@ class StationBadgeAccess
         return $station;
     }
 
-    public function bind(User $admin, int $stationId, mixed $browserToken, bool $replace): string
+    public function bind(User $admin, int $stationId, mixed $browserToken, bool $replace = false, ?string $label = null, ?int $replaceTerminalId = null): string
     {
         $this->authorizeAdmin($admin);
-        $this->stations($admin->tenant_id)->findOrFail($stationId);
-        $existing = $this->binding($browserToken)->first();
-        Execution::require(! $existing || (int) $existing->workstation_id === $stationId,
-            '此浏览器已绑定另一工位，请先解绑原工位。');
+        $label = trim($label ?? '');
         $token = bin2hex(random_bytes(32));
 
-        DB::transaction(function () use ($admin, $stationId, $token, $replace) {
-            $terminal = StationTerminal::firstOrCreate(['workstation_id' => $stationId], ['tenant_id' => $admin->tenant_id]);
-            $terminal = StationTerminal::lockForUpdate()->findOrFail($terminal->id);
-            Execution::require($terminal->token_hash === null || $replace, '此工位已绑定终端，请明确选择替换。');
-            $bound = $terminal->token_hash !== null;
-            $this->close($terminal, 'terminal_replaced');
+        DB::transaction(function () use ($admin, $stationId, $browserToken, $token, $replace, $label, $replaceTerminalId) {
+            $this->stations($admin->tenant_id)->lockForUpdate()->findOrFail($stationId);
+            $existing = $this->binding($browserToken)->first();
+            Execution::require(! $existing || ((int) $existing->workstation_id === $stationId && $existing->tenant_id === $admin->tenant_id),
+                '此浏览器已绑定另一工位，请先解绑原工位。');
+            Execution::require(! $existing || $replace, '此浏览器已绑定本工位，如需刷新绑定请明确选择替换。');
+
+            $binding = ['label' => $label === '' ? null : $label, 'token_hash' => $this->tokenHash($token), 'bound_at' => now()];
+            $terminalId = $existing?->id ?? $replaceTerminalId;
+            if ($terminalId === null) {
+                $terminal = StationTerminal::create($binding + [
+                    'tenant_id' => $admin->tenant_id, 'workstation_id' => $stationId, 'revision' => 0,
+                ]);
+                $this->audit($terminal, 'terminal_bound', $admin->id);
+
+                return;
+            }
+
+            $terminal = StationTerminal::where('tenant_id', $admin->tenant_id)->where('workstation_id', $stationId)
+                ->lockForUpdate()->findOrFail($terminalId);
+            Execution::require(! $existing || $terminal->token_hash === $existing->token_hash, '此浏览器的工位绑定已变化，请刷新后重试。');
+            $this->close($terminal, 'terminal_replaced', bumpRevision: false);
             $terminal->update([
-                'tenant_id' => $admin->tenant_id, 'token_hash' => $this->tokenHash($token),
-                'bound_at' => now(), 'revision' => $terminal->revision + 1,
+                ...$binding, 'revision' => $terminal->revision + 1,
                 'last_badge_id' => null, 'last_badge_at' => null,
             ]);
-            $this->audit($terminal, $bound ? 'terminal_replaced' : 'terminal_bound', $admin->id);
+            $this->audit($terminal, 'terminal_replaced', $admin->id);
         }, 3);
 
         return $token;
     }
 
-    public function unbind(User $admin, int $stationId): void
+    public function unbind(User $admin, int $stationId, ?int $terminalId = null): void
     {
         $this->authorizeAdmin($admin);
-        DB::transaction(function () use ($admin, $stationId) {
-            $terminal = StationTerminal::where('tenant_id', $admin->tenant_id)->where('workstation_id', $stationId)
-                ->lockForUpdate()->firstOrFail();
-            if ($terminal->token_hash !== null) {
-                $this->close($terminal, 'terminal_unbound');
-                $terminal->update([
-                    'token_hash' => null, 'bound_at' => null, 'revision' => $terminal->revision + 1,
-                    'last_badge_id' => null, 'last_badge_at' => null,
-                ]);
-                $this->audit($terminal, 'terminal_unbound', $admin->id);
+        DB::transaction(function () use ($admin, $stationId, $terminalId) {
+            Workstation::withTrashed()->where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($stationId);
+            $bindings = StationTerminal::where('tenant_id', $admin->tenant_id)->where('workstation_id', $stationId);
+            $terminals = (clone $bindings)
+                ->when($terminalId !== null, fn (Builder $query) => $query->whereKey($terminalId), fn (Builder $query) => $query->whereNotNull('token_hash'))
+                ->orderBy('id')->lockForUpdate()->get();
+            abort_if($terminals->isEmpty() && ($terminalId !== null || ! $bindings->exists()), 404);
+            foreach ($terminals as $terminal) {
+                $this->clearBinding($terminal, $admin);
             }
         }, 3);
+    }
+
+    public function unbindTerminal(User $admin, int $terminalId): StationTerminal
+    {
+        $this->authorizeAdmin($admin);
+
+        return DB::transaction(function () use ($admin, $terminalId) {
+            $terminal = StationTerminal::where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($terminalId);
+            $this->clearBinding($terminal, $admin);
+
+            return $terminal;
+        }, 3);
+    }
+
+    private function clearBinding(StationTerminal $terminal, User $admin): void
+    {
+        if ($terminal->token_hash === null) {
+            return;
+        }
+
+        $this->close($terminal, 'terminal_unbound', bumpRevision: false);
+        $terminal->update([
+            'token_hash' => null, 'bound_at' => null, 'revision' => $terminal->revision + 1,
+            'last_badge_id' => null, 'last_badge_at' => null,
+        ]);
+        $this->audit($terminal, 'terminal_unbound', $admin->id);
     }
 
     public function assign(User $admin, int $userId, string $code): void
@@ -417,6 +454,7 @@ class StationBadgeAccess
                 'id' => $station->id, 'code' => $station->code, 'name' => $station->name,
                 'line_id' => $station->line_id, 'line_name' => $station->line?->name,
             ] : null,
+            'terminal' => $terminal?->only('id', 'label'),
             'worker' => $worker ? [
                 'id' => $worker->worker_id, 'user_id' => $worker->id, 'name' => $worker->name,
                 'session_id' => $terminal->session_id, 'expires_at' => now()->setTimestamp($terminal->expires_at)->toIso8601String(),
@@ -489,7 +527,7 @@ class StationBadgeAccess
         }
     }
 
-    private function close(StationTerminal $terminal, string $reason, ?int $cutoff = null): void
+    private function close(StationTerminal $terminal, string $reason, ?int $cutoff = null, bool $bumpRevision = true): void
     {
         if ($terminal->active_user_id === null) {
             return;
@@ -509,7 +547,7 @@ class StationBadgeAccess
             'active_user_id' => null, 'session_id' => null, 'opened_at' => null, 'expires_at' => null,
             'last_activity_at' => null,
             'last_badge_id' => null, 'last_badge_at' => null,
-            'revision' => $terminal->revision + 1,
+            'revision' => $terminal->revision + (int) $bumpRevision,
         ]);
     }
 

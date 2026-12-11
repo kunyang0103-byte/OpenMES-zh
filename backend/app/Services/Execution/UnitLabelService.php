@@ -169,7 +169,7 @@ class UnitLabelService
 
         return $unit->history()->create([
             'operator_id' => $actor->id, 'workstation_id' => $station, 'processed_at' => now(),
-            'parameters' => ['event' => self::REPRINT_EVENT, ...$details, 'critical' => $step['critical']],
+            'parameters' => ['event' => self::REPRINT_EVENT, ...$details, 'critical' => $step['critical'], 'capability_id' => $step['capability_id'] ?? null],
         ])->id;
     }
 
@@ -191,7 +191,8 @@ class UnitLabelService
             abort_if($selectedStation !== null && (int) $approval->workstation_id !== $selectedStation, 403);
             abort_unless(Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereKey($approval->workstation_id)->exists(), 403);
             if ($approval->parameters['mode'] === 'readable') {
-                Execution::qualify($actor, $approval->workstation_id, (bool) ($approval->parameters['critical'] ?? false));
+                Execution::qualify($actor, $approval->workstation_id, (bool) ($approval->parameters['critical'] ?? false),
+                    $approval->parameters['capability_id'] ?? null);
             }
 
             return true;
@@ -223,13 +224,12 @@ class UnitLabelService
         $candidates = $station !== null ? [$station] : StationAssignments::stationIds($step);
         $stations = in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) ? collect()
             : Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereIn('id', $candidates)
-                ->when($selected !== null, fn ($query) => $query->whereKey($selected))->orderBy('id')->get(['id', 'name']);
-        $permitted = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereIn('workstation_id', $stations->pluck('id'))
-            ->whereDate('valid_until', '>=', today())->when($step['critical'], fn ($query) => $query->whereNotNull('approved_by'))
-            ->pluck('workstation_id');
-        $craftGrants = isset($step['craft_id']) ? StationCrafts::forUser($actor) : collect();
-        $readable = Execution::can($actor, Execution::OPERATE) ? $stations->whereIn('id', $permitted)
-            ->filter(fn ($bench) => StationCrafts::allows($craftGrants, $step, $bench->id))->values() : collect();
+                ->when($selected !== null, fn ($query) => $query->whereKey($selected))->orderBy('id')->get(['id', 'name', 'workstation_type_id']);
+        $qualified = StationQualifications::forStations($actor, $stations);
+        $craftGrants = StationCrafts::forUser($actor, $stations);
+        $readable = Execution::can($actor, Execution::OPERATE) ? $stations
+            ->filter(fn ($bench) => $qualified($bench->id, $step['critical'], $step['capability_id'] ?? null)
+                && StationCrafts::allows($craftGrants, $step, $bench->id))->values() : collect();
         $unreadable = Execution::can($actor, Execution::SUPERVISE) ? $stations : collect();
         $canPrint = ! $label->confirmed_at && $readable->isNotEmpty();
         $receipt = ($readable->isNotEmpty() || $unreadable->isNotEmpty())

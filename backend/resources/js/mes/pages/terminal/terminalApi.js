@@ -19,7 +19,7 @@ export function stationHeaders(session) {
 }
 
 export function sessionKey(session) {
-    return JSON.stringify([session?.station?.id, session?.revision, session?.worker?.session_id, session?.personal_login]);
+    return JSON.stringify([session?.station?.id, session?.terminal?.id, session?.revision, session?.worker?.session_id, session?.personal_login]);
 }
 
 export function multipart(values) {

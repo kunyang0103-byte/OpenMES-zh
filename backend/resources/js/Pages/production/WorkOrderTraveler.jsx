@@ -416,9 +416,13 @@ function Detail({ step, feeder, node }) {
     const meta = step.traveler ?? {};
     const [status, tone] = nodeStatus(step, feeder, p);
     const dependencies = prerequisitesFor(step, plan);
-    const permit = (id, critical) =>
-        (!p.selectedOperationStation || Number(p.selectedOperationStation) === Number(id)) &&
-        stationPermits.some((q) => Number(q.workstation_id) === Number(id) && (!critical || q.approved_by));
+    const permit = (id, critical, operation = step) => {
+        if (p.selectedOperationStation && Number(p.selectedOperationStation) !== Number(id)) return false;
+        const assigned = p.stationAssignments?.[operation.number];
+        const scoped = assigned?.[critical ? 'critical_qualified' : 'qualified'];
+        if (assigned?.actual != null && Number(assigned.actual) === Number(id) && scoped != null) return scoped;
+        return stationPermits.some((q) => Number(q.workstation_id) === Number(id) && (!critical || q.approved_by));
+    };
     const cycle = cycleFor(step, p);
     const pass = passes.find((v) => v.step_no === step.number && !v.invalidated_at);
     const relevant = tasks.filter((t) => t.step_no === step.number && t.cycle === (pass?.cycle ?? cycle));
@@ -872,7 +876,7 @@ function Detail({ step, feeder, node }) {
                             inputs={[{ key: 'sn', label: '成品 SN' }]}
                         />
                     )}
-                    {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true) && (
+                    {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true, inspection) && (
                         <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} fixed={{ station_id: inspectionStation }} />
                     )}
                     {unit.fqc_at &&
@@ -931,7 +935,7 @@ function Detail({ step, feeder, node }) {
                                 inputs={[{ key: 'sn', label: '成品 SN' }]}
                             />
                         )}
-                        {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true) && (
+                        {unit.serial_no && !unit.fqc_at && canSignFinal && permit(inspectionStation, true, inspection) && (
                             <Submit node={node} action="fqc" title="签署 FQC 放行" checks={plan.fqc} fixed={{ station_id: inspectionStation }} />
                         )}
                         {unit.fqc_at && !stock && p.canReceive && (

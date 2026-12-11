@@ -176,7 +176,7 @@ class PreassemblyInventory
             Execution::require((int) $card->release_id === (int) $batch->release_id && (int) $card->work_order_id === (int) $batch->work_order_id,
                 '过程码不属于这个预装批次的下达版本。');
             Execution::require($origin === (int) $batch->workstation_id && $handoff !== null, '本件未完成指定预装支线的工位作业。');
-            Execution::qualify($actor, $handoff, $last['critical']);
+            Execution::qualify($actor, $handoff, $last['critical'], $last['capability_id'] ?? null);
             if (DB::table(self::PARTS)->where('source_card_id', $card->id)->exists()) {
                 return;
             }

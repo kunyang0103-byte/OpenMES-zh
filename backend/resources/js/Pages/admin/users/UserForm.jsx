@@ -99,7 +99,7 @@ export default function UserForm({ form, roles = [], workstations = [], crews = 
             <Field label={__("Username")} error={errors.username} required>
                 <input type="text" value={data.username} onChange={(e) => setData('username', e.target.value)} className="form-input w-full" />
             </Field>
-            <Field label={__("Email")} error={errors.email} required>
+            <Field label="邮箱（可选）" error={errors.email}>
                 <input type="email" value={data.email} onChange={(e) => setData('email', e.target.value)} className="form-input w-full" />
             </Field>
 

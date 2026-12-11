@@ -580,6 +580,46 @@ class MesCoreBffTest extends TestCase
         $this->actingAs($admin)->delete(self::API."/settings/terminals/{$station->id}/binding")->assertOk()->assertJsonPath('data.bound', false);
     }
 
+    public function test_two_browser_bindings_can_be_replaced_and_revoked_independently(): void
+    {
+        $admin = $this->actor('Admin');
+        $foreignAdmin = $this->actor('Admin');
+        [$line] = $this->schedule($admin);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $url = self::API.'/settings/terminals';
+        $bind = "$url/{$station->id}/bind";
+        $first = $this->actingAs($admin)->postJson($bind, ['label' => 'Left bench'])->assertOk()
+            ->assertJsonPath('data.binding.bound_count', 1)->assertJsonPath('data.terminal.label', 'Left bench');
+        $firstId = $first->json('data.terminal.id');
+        $firstToken = $first->getCookie(StationBadgeAccess::COOKIE)->getValue();
+        $second = $this->actingAs($admin)->postJson($bind, ['label' => 'Right bench'])->assertOk()
+            ->assertJsonPath('data.binding.bound_count', 2)->assertJsonPath('data.terminal.label', 'Right bench');
+        $secondId = $second->json('data.terminal.id');
+        $secondToken = $second->getCookie(StationBadgeAccess::COOKIE)->getValue();
+        $this->assertNotSame($firstId, $secondId);
+
+        $this->actingAs($admin)->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $secondToken)
+            ->getJson($url)->assertOk()->assertJsonPath('data.this_browser_terminal_id', $secondId)
+            ->assertJsonPath('data.stations.0.bound_count', 2)
+            ->assertJsonPath('data.stations.0.terminals.0.is_this_browser', false)
+            ->assertJsonPath('data.stations.0.terminals.1.is_this_browser', true)
+            ->assertJsonMissingPath('data.stations.0.terminals.0.token_hash');
+        $this->postJson($bind, ['label' => 'Already paired'])->assertConflict();
+        $this->actingAs($foreignAdmin)->deleteJson("$url/bindings/$firstId")->assertNotFound();
+
+        $this->actingAs($admin)->withCookie(StationBadgeAccess::COOKIE, '')->postJson($bind, [
+            'replace_terminal_id' => $firstId, 'label' => 'Left replacement',
+        ])->assertOk()->assertJsonPath('data.binding.bound_count', 2)->assertJsonPath('data.terminal.id', $firstId);
+        $this->withCookie(StationBadgeAccess::COOKIE, $firstToken)->getJson('/station-terminal/session')
+            ->assertOk()->assertJsonPath('station', null);
+        $this->withCookie(StationBadgeAccess::COOKIE, $secondToken)->getJson('/station-terminal/session')
+            ->assertOk()->assertJsonPath('terminal.id', $secondId);
+
+        $this->actingAs($admin)->deleteJson("$url/bindings/$firstId")->assertOk()->assertJsonPath('data.id', $firstId);
+        $this->getJson($url)->assertOk()->assertJsonPath('data.stations.0.bound_count', 1)
+            ->assertJsonPath('data.stations.0.terminals.0.id', $secondId);
+    }
+
     public function test_audit_logs_and_people_qualifications_four_dimensions_work_across_tenants_and_standalone(): void
     {
         $tenantAdmin = $this->actor('Admin');

@@ -2,12 +2,15 @@
 
 namespace App\Http\Requests\Api\V1;
 
+use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
 
 class StoreUserRequest extends FormRequest
 {
+    use NormalizesOptionalEmail;
+
     public function authorize(): bool
     {
         return true; // policy enforced in controller
@@ -18,7 +21,7 @@ class StoreUserRequest extends FormRequest
         return [
             'name' => ['required', 'string', 'max:255', 'regex:/^[\p{L}\p{N}\s\.\-\']+$/u'],
             'username' => ['required', 'string', 'max:255', 'unique:users,username'],
-            'email' => ['required', 'string', 'email', 'max:255', 'unique:users,email'],
+            'email' => ['nullable', 'string', 'email', 'max:255', Rule::unique('users', 'email')->withoutTrashed()],
             'password' => ['required', 'string', Password::defaults()],
             'account_type' => ['required', 'in:user,workstation'],
             'role' => ['required_if:account_type,user', 'nullable', Rule::in(['Operator', 'Supervisor', 'Admin'])],

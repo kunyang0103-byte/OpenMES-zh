@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\StationTerminalBindingRequest;
 use App\Models\StationBadge;
 use App\Models\StationTerminal;
 use App\Models\User;
@@ -23,7 +24,8 @@ class StationTerminalController extends Controller
         $admin = $request->user();
         abort_if($admin->isWorkstationAccount(), 403);
         $bindings = StationTerminal::where('tenant_id', $admin->tenant_id)->whereNotNull('token_hash')
-            ->get(['workstation_id', 'bound_at'])->keyBy('workstation_id');
+            ->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))
+            ->orderBy('id')->get(['workstation_id', 'bound_at'])->groupBy('workstation_id');
         $thisBrowser = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
             ->where('tenant_id', $admin->tenant_id)->value('workstation_id');
         $badges = StationBadge::where('tenant_id', $admin->tenant_id)->whereNotNull('fingerprint')
@@ -34,7 +36,8 @@ class StationTerminalController extends Controller
             'stations' => $stations->map(fn ($station) => [
                 ...$station->only('id', 'code', 'name'),
                 'line' => $station->line->name,
-                'bound_at' => $bindings->get($station->id)?->bound_at?->toIso8601String(),
+                'bound_at' => $bindings->get($station->id)?->first()->bound_at?->toIso8601String(),
+                'bound_count' => $bindings->get($station->id)?->count() ?? 0,
             ]),
             'orphanedBindings' => $bindings->keys()->diff($stations->modelKeys())->values(),
             'thisBrowserStation' => $thisBrowser !== null ? (int) $thisBrowser : null,
@@ -51,10 +54,10 @@ class StationTerminalController extends Controller
         ])->toResponse($request)->header('Cache-Control', 'private, no-store');
     }
 
-    public function bind(Request $request, int $station): RedirectResponse
+    public function bind(StationTerminalBindingRequest $request, int $station): RedirectResponse
     {
-        $data = $request->validate(['replace' => ['sometimes', 'boolean']]);
-        $token = $this->badges->bind($request->user(), $station, $request->cookie(StationBadgeAccess::COOKIE), $data['replace'] ?? false);
+        $token = $this->badges->bind($request->user(), $station, $request->cookie(StationBadgeAccess::COOKIE),
+            $request->boolean('replace'), $request->validated('label'));
 
         // Pair from the actual station browser. Leave it in the scan screen with
         // a device cookie and a fresh guest web session after the admin exits.

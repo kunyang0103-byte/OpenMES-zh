@@ -316,6 +316,18 @@ describe('工程主数据', () => {
         expect((await bySelector('table[aria-label="模板 BOM 明细"]')).textContent).toContain('SUB-001');
     });
 
+    it('shows the paired terminal count separately from workstation capacity', async () => {
+        const workstation = {
+            id: 9, line_id: 1, code: 'WS-01', name: '装配工位', workstation_type_id: assembly.id,
+            execution_capacity: 3, is_active: true, terminal_paired: true, terminal_count: 2, craft_bindings: [],
+        };
+        await mount(LinesWorkstationsPage, { 'GET /lines': [{ ...line1, workstations: [workstation] }] });
+
+        const row = await bySelector('table[aria-label="工位清单"] tbody tr');
+        expect(row.textContent).toContain(workstation.code);
+        expect(row.textContent).toContain('已配对 2 台');
+    });
+
     it('creates line 2, syncs its products, and binds multiple capabilities including a newly created entry', async () => {
         let lines = [line1];
         let capabilities = [assembly, packing];

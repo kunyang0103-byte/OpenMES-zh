@@ -16,6 +16,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Bad-part cases track removed components through quarantine, urgent replacement issue, and passing quality verification. Production can install replacements from multiple received lots, and the warehouse can redeliver quantities written off after a short receipt.
 - Production wallboard metrics and shift staffing with JSON import, template export, and crew-adjusted man-hours.
 - Shipped-unit traces include component trees, inspection and test records, rework details, and shipment documents.
+- A workstation can have multiple browser terminals with optional labels. Administrators can replace or unbind each device individually. The `station-terminals` alias keeps its paginated `data` and `meta` and adds top-level roster fields. The `terminals` endpoint continues to return the roster in its `data` object.
+- Supervisors can grant users a workstation capability qualification and assign its permitted crafts. Critical capability approval is a separate action by an eligible reviewer who is neither the assigner nor the qualified user.
+- Administrators can create up to 200 users atomically through the MES settings API with shared defaults and per-user overrides. Email is optional for account creation and self-registration, and administrators can clear it on update.
 
 ### Fixed
 

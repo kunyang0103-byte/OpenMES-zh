@@ -16,9 +16,12 @@ use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
+use App\Models\WorkstationType;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
+use App\Services\Execution\StationCrafts;
+use App\Services\Execution\StationQualifications;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\AccountRights;
@@ -86,6 +89,10 @@ class SettingsController extends Controller
         if (isset($filters['line_id'])) {
             Line::where('tenant_id', $actor->tenant_id)->findOrFail($filters['line_id']);
         }
+        $types = WorkstationType::availableTo($actor->tenant_id)->active();
+        if (isset($filters['capability_id'])) {
+            (clone $types)->findOrFail($filters['capability_id']);
+        }
 
         $items = DB::table('execution_qualifications as q')
             ->join('users as u', 'u.id', '=', 'q.user_id')
@@ -122,7 +129,54 @@ class SettingsController extends Controller
                 'line_code' => $w->line?->code, 'line_name' => $w->line?->name,
             ])->values();
 
-        return $this->ok(['items' => $items, 'users' => $users, 'workstations' => $workstations]);
+        $capabilityItems = DB::table(StationQualifications::TABLE.' as q')
+            ->join('users as u', 'u.id', '=', 'q.user_id')
+            ->join('workstation_types as t', 't.id', '=', 'q.workstation_type_id')
+            ->leftJoin('users as ab', 'ab.id', '=', 'q.assigned_by')
+            ->leftJoin('users as ap', 'ap.id', '=', 'q.approved_by')
+            ->where('q.tenant_key', $actor->tenant_id ?? 0)->where('u.tenant_id', $actor->tenant_id)
+            ->where('u.account_type', 'user')->whereNull('u.deleted_at')
+            ->where(fn ($types) => $types->whereNull('t.tenant_key')->orWhere('t.tenant_key', $actor->tenant_id ?? 0))
+            ->when($filters['user_id'] ?? null, fn ($query, $id) => $query->where('q.user_id', $id))
+            ->when($filters['capability_id'] ?? null, fn ($query, $id) => $query->where('q.workstation_type_id', $id))
+            ->orderBy('t.code')->orderBy('u.name')->orderBy('q.id')
+            ->get(['q.id', 'q.user_id', 'u.name as user_name', 'u.username', 'q.workstation_type_id',
+                't.code as capability_code', 't.name as capability_name', 'q.valid_until', 'q.assigned_by', 'ab.name as assigned_by_name',
+                'q.approved_by', 'ap.name as approved_by_name', 'q.updated_at']);
+        $crafts = DB::table(StationQualifications::CRAFTS.' as g')->join('execution_crafts as c', 'c.id', '=', 'g.craft_id')
+            ->where('c.tenant_key', $actor->tenant_id ?? 0)->whereIn('g.capability_qualification_id', $capabilityItems->pluck('id'))
+            ->orderBy('g.craft_id')->get(['g.capability_qualification_id', 'g.craft_id'])->groupBy('capability_qualification_id');
+        foreach ($capabilityItems as $row) {
+            $row->craft_ids = $crafts->get($row->id, collect())->pluck('craft_id');
+        }
+
+        return $this->ok([
+            'items' => $items, 'users' => $users, 'workstations' => $workstations,
+            'capability_items' => $capabilityItems, 'capabilities' => $types->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']),
+            'crafts' => StationCrafts::options($actor),
+        ]);
+    }
+
+    public function saveCapabilityQualification(QualificationRequest $request, StationQualifications $qualifications): JsonResponse
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $person = $this->usersInTenant($actor)->where('account_type', 'user')->findOrFail($data['user_id']);
+        $capability = WorkstationType::availableTo($actor->tenant_id)->findOrFail($data['workstation_type_id']);
+
+        return $this->ok($qualifications->assignCapability($person, $capability, $data['valid_until'], $actor, $data['craft_ids'] ?? null));
+    }
+
+    public function approveCapabilityQualification(QualificationRequest $request, int $qualification, StationQualifications $qualifications): JsonResponse
+    {
+        return $this->ok($qualifications->certifyCapability($qualification, $request->user()));
+    }
+
+    public function deleteCapabilityQualification(QualificationRequest $request, int $qualification, StationQualifications $qualifications): JsonResponse
+    {
+        $qualifications->revokeCapability($qualification, $request->user());
+
+        return $this->ok(['id' => $qualification]);
     }
 
     public function saveQualification(QualificationRequest $request, UnitQualityService $quality): JsonResponse
@@ -248,25 +302,26 @@ class SettingsController extends Controller
     {
         $actor = $request->user();
         $stations = $this->stations($request);
-        $bindings = $this->bindings($actor)->whereNotNull('token_hash')->get()->keyBy('workstation_id');
-        $rows = $stations->get()->map(fn ($station) => $this->binding($station, $bindings->get($station->id)));
-        $workers = $this->badgeRoster($actor)->get()->map(fn ($user) => $this->assignment($user));
+        $browser = $this->browserTerminal($request);
+        $bindings = $this->activeBindings($actor)->get()->groupBy('workstation_id');
+        $rows = $stations->get()->map(fn ($station) => $this->binding($station, $bindings->get($station->id, collect()), $browser?->id));
 
-        return $this->ok([
-            'lines' => Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']),
-            'stations' => $rows, 'workers' => $workers,
-            'this_browser_station' => $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
-                ->where('tenant_id', $actor->tenant_id)->value('workstation_id'),
-        ]);
+        return $this->ok($this->terminalRoster($actor, $rows, $browser));
     }
 
     public function stationTerminals(SettingsRequest $request): JsonResponse
     {
         $page = $this->stations($request)->paginate($request->validated('per_page', 25));
-        $bindings = $this->bindings($request->user())->whereIn('workstation_id', $page->getCollection()->modelKeys())
-            ->get()->keyBy('workstation_id');
+        $actor = $request->user();
+        $browser = $this->browserTerminal($request);
+        $bindings = $this->activeBindings($actor)->whereIn('workstation_id', $page->getCollection()->modelKeys())
+            ->get()->groupBy('workstation_id');
+        $rows = $page->getCollection()->mapWithKeys(fn ($station) => [
+            $station->id => $this->binding($station, $bindings->get($station->id, collect()), $browser?->id),
+        ]);
+        $response = $this->page($page, fn ($station) => $rows->get($station->id));
 
-        return $this->page($page, fn ($station) => $this->binding($station, $bindings->get($station->id)));
+        return $response->setData($response->getData(true) + $this->terminalRoster($actor, $rows->values(), $browser));
     }
 
     public function bind(SettingsRequest $request, int $station): JsonResponse
@@ -274,11 +329,13 @@ class SettingsController extends Controller
         $actor = $request->user();
         $target = $this->badges->stations($actor->tenant_id)->findOrFail($station);
         try {
-            $token = $this->badges->bind($actor, $station, $request->cookie(StationBadgeAccess::COOKIE), $request->boolean('replace'));
+            $token = $this->badges->bind($actor, $station, $request->cookie(StationBadgeAccess::COOKIE), $request->boolean('replace'),
+                $request->validated('label'), $request->integer('replace_terminal_id') ?: null);
         } catch (ValidationException $exception) {
             return $this->fail('STATE_CONFLICT', $exception->validator->errors()->first(), 409);
         }
-        $binding = $this->binding($target, $this->bindings($actor)->where('workstation_id', $station)->firstOrFail());
+        $terminal = $this->badges->binding($token)->firstOrFail();
+        $binding = $this->binding($target, $this->activeBindings($actor)->where('workstation_id', $station)->get(), $terminal->id);
         $locale = $request->session()->get('locale');
         Auth::guard('web')->logout();
         $request->session()->invalidate();
@@ -289,6 +346,7 @@ class SettingsController extends Controller
 
         return $this->ok([
             'station' => $binding['station'], 'redirect' => '/mes/terminal', 'binding' => $binding, 'terminal_url' => '/mes/terminal',
+            'terminal' => $terminal->only('id', 'label'),
         ])->header('X-CSRF-TOKEN', $request->session()->token())->withCookie(cookie(
             name: StationBadgeAccess::COOKIE, value: $token, minutes: 60 * 24 * StationBadgeAccess::BINDING_DAYS,
             path: '/', secure: $request->isSecure() || (bool) config('session.secure'), httpOnly: true, sameSite: 'strict',
@@ -299,15 +357,24 @@ class SettingsController extends Controller
     {
         $actor = $request->user();
         $target = Workstation::whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id))->findOrFail($station);
-        $isBrowser = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
-            ->where('tenant_id', $actor->tenant_id)->where('workstation_id', $station)->exists();
-        $this->badges->unbind($actor, $station);
-        $result = $this->ok($this->binding($target, null));
-        if ($isBrowser) {
+        $terminalId = $request->integer('terminal_id') ?: null;
+        $browser = $this->browserTerminal($request);
+        $this->badges->unbind($actor, $station, $terminalId);
+        $result = $this->ok($this->binding($target, $this->activeBindings($actor)->where('workstation_id', $station)->get(), $browser?->id));
+        if ($browser?->workstation_id === $station && ($terminalId === null || $browser->id === $terminalId)) {
             $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, '/'));
         }
 
         return $result;
+    }
+
+    public function unbindTerminal(SettingsRequest $request, int $terminal): JsonResponse
+    {
+        $browser = $this->browserTerminal($request);
+        $binding = $this->badges->unbindTerminal($request->user(), $terminal);
+        $result = $this->ok($binding->only('id', 'workstation_id', 'label'));
+
+        return $browser?->id === $binding->id ? $result->withCookie(cookie()->forget(StationBadgeAccess::COOKIE, '/')) : $result;
     }
 
     public function badges(SettingsRequest $request): JsonResponse
@@ -384,65 +451,128 @@ class SettingsController extends Controller
         $data = $request->validated();
         try {
             $target = DB::transaction(function () use ($actor, $data, $user) {
-                $target = $user === null ? new User(['tenant_id' => $actor->tenant_id])
-                    : $this->usersInTenant($actor)->lockForUpdate()->findOrFail($user);
-                $this->authorize($user === null ? 'create' : 'update', $user === null ? User::class : $target);
-                abort_unless(AccountRights::mayManage($actor, $target), 403);
+                $target = $user === null ? null : $this->usersInTenant($actor)->lockForUpdate()->findOrFail($user);
+                $this->authorize($target === null ? 'create' : 'update', $target ?? User::class);
 
-                $profile = Arr::only($data, ['name', 'username', 'email', 'password', 'worker_id', 'account_type', 'force_password_change']);
-                if (isset($profile['password'])) {
-                    $profile['password'] = Hash::make($profile['password']);
-                }
-                $accountType = $data['account_type'] ?? $target->account_type;
-                $station = array_key_exists('workstation_id', $data) ? $data['workstation_id'] : $target->workstation_id;
-                if ($accountType === 'workstation') {
-                    if (! $station) {
-                        throw ValidationException::withMessages(['workstation_id' => 'Select an active workstation.']);
-                    }
-                    $this->badges->stations($actor->tenant_id)->findOrFail($station);
-                    abort_unless(AccountRights::mayUseWorkstation($actor, $station), 403);
-                } elseif (isset($data['workstation_id'])) {
-                    throw ValidationException::withMessages(['workstation_id' => 'Only workstation accounts can be assigned a workstation.']);
-                }
-                $profile['workstation_id'] = $accountType === 'workstation' ? $station : null;
-                if (isset($data['worker_id'])) {
-                    Worker::where('tenant_id', $actor->tenant_id)->findOrFail($data['worker_id']);
-                }
-                if (isset($data['line_ids'])) {
-                    $lines = Line::where('tenant_id', $actor->tenant_id)->whereKey($data['line_ids'])->pluck('id');
-                    abort_unless($lines->count() === count($data['line_ids']), 404);
-                }
-                $roles = $this->selectedRoles($actor, $target, $accountType, $data);
-                $grants = $data['execution_grants'] ?? $data['permissions'] ?? null;
-                if ($accountType === 'workstation' && $grants) {
-                    throw ValidationException::withMessages(['execution_grants' => 'Workstation accounts cannot hold personal grants.']);
-                }
-                $target->fill($profile)->save();
-                if ($roles !== null) {
-                    $target->syncRoles($roles);
-                }
-                if (isset($lines)) {
-                    $target->lines()->sync($lines);
-                }
-                if ($accountType === 'workstation') {
-                    $target->syncPermissions([]);
-                } elseif ($grants !== null) {
-                    $this->syncGrants($actor, $target, $grants);
-                }
-
-                return $target->load($this->userRelations($actor));
+                return $this->persistUser($actor, $target, $data);
             }, 3);
         } catch (UniqueConstraintViolationException $exception) {
-            if (User::where('username', $data['username'] ?? null)->withoutGlobalScopes()->whereNull('deleted_at')->exists()) {
-                throw ValidationException::withMessages(['username' => 'This username is already in use.']);
-            }
-            if (User::where('email', $data['email'] ?? null)->withoutGlobalScopes()->whereNull('deleted_at')->exists()) {
-                throw ValidationException::withMessages(['email' => 'This email address is already in use.']);
-            }
-            throw $exception;
+            throw $this->userUniqueError($exception, $data, $user);
         }
 
         return $this->ok($this->userData($target), status: $user === null ? 201 : 200);
+    }
+
+    public function batchCreateUsers(SettingsRequest $request): JsonResponse
+    {
+        $this->authorize('create', User::class);
+        $actor = $request->user();
+        $data = $request->validated();
+        $defaults = Arr::except($data, ['users', 'default_password']) + ['account_type' => 'user', 'force_password_change' => true];
+        $index = 0;
+        $profile = [];
+        try {
+            $users = DB::transaction(function () use ($actor, $data, $defaults, &$index, &$profile) {
+                $users = [];
+                foreach ($data['users'] as $index => $row) {
+                    $inherited = $defaults;
+                    foreach ([['role_ids', 'roles', 'role'], ['execution_grants', 'permissions']] as $choices) {
+                        if (Arr::only($row, $choices) !== []) {
+                            $inherited = Arr::except($inherited, $choices);
+                        }
+                    }
+                    $profile = $row + $inherited;
+                    $profile['password'] ??= $data['default_password'];
+                    if ($defaults['account_type'] === 'workstation' && ($row['account_type'] ?? null) === 'user'
+                        && ! array_key_exists('workstation_id', $row)) {
+                        unset($profile['workstation_id']);
+                    }
+                    $users[] = $this->persistUser($actor, null, $profile);
+                }
+
+                return $users;
+            }, 3);
+        } catch (UniqueConstraintViolationException $exception) {
+            $error = $this->userUniqueError($exception, $profile);
+            throw $error instanceof ValidationException ? $this->batchRowError($index, $error) : $error;
+        } catch (ValidationException $exception) {
+            throw $this->batchRowError($index, $exception);
+        }
+
+        return $this->ok(['created_count' => count($users), 'users' => array_map($this->userData(...), $users)], status: 201);
+    }
+
+    private function batchRowError(int $index, ValidationException $exception): ValidationException
+    {
+        $errors = [];
+        foreach ($exception->errors() as $field => $messages) {
+            $errors["users.$index.$field"] = $messages;
+        }
+
+        return ValidationException::withMessages($errors);
+    }
+
+    private function userUniqueError(UniqueConstraintViolationException $exception, array $data, ?int $userId = null): UniqueConstraintViolationException|ValidationException
+    {
+        foreach (['username' => '此登录账号已被使用。', 'email' => '此邮箱已被使用。'] as $field => $message) {
+            if (filled($data[$field] ?? null) && User::withoutGlobalScopes()->whereNull('deleted_at')
+                ->where($field, $data[$field])->when($userId, fn ($users) => $users->whereKeyNot($userId))->exists()) {
+                return ValidationException::withMessages([$field => $message]);
+            }
+        }
+
+        return $exception;
+    }
+
+    private function persistUser(User $actor, ?User $target, array $data): User
+    {
+        $target ??= new User(['tenant_id' => $actor->tenant_id]);
+        abort_unless(AccountRights::mayManage($actor, $target), 403);
+        $profile = Arr::only($data, ['name', 'username', 'email', 'password', 'worker_id', 'account_type', 'force_password_change']);
+        if (! $target->exists) {
+            $profile['email'] = $data['email'] ?? null;
+        }
+        if (isset($profile['password'])) {
+            $profile['password'] = Hash::make($profile['password']);
+        }
+        $accountType = $data['account_type'] ?? $target->account_type;
+        $station = array_key_exists('workstation_id', $data) ? $data['workstation_id'] : $target->workstation_id;
+        if ($accountType === 'workstation') {
+            if (! $station) {
+                throw ValidationException::withMessages(['workstation_id' => '请选择已启用的工位。']);
+            }
+            $this->badges->stations($actor->tenant_id)->findOrFail($station);
+            abort_unless(AccountRights::mayUseWorkstation($actor, $station), 403);
+        } elseif (isset($data['workstation_id'])) {
+            throw ValidationException::withMessages(['workstation_id' => '仅工位账号可以绑定固定工位。']);
+        }
+        $profile['workstation_id'] = $accountType === 'workstation' ? $station : null;
+        if (isset($data['worker_id'])) {
+            Worker::where('tenant_id', $actor->tenant_id)->findOrFail($data['worker_id']);
+        }
+        if (isset($data['line_ids'])) {
+            $lines = Line::where('tenant_id', $actor->tenant_id)->whereKey($data['line_ids'])->pluck('id');
+            abort_unless($lines->count() === count($data['line_ids']), 404);
+        }
+        $roles = $this->selectedRoles($actor, $target, $accountType, $data);
+        $grants = $data['execution_grants'] ?? $data['permissions'] ?? null;
+        if ($accountType === 'workstation' && $grants) {
+            throw ValidationException::withMessages(['execution_grants' => '工位账号不能持有个人执行权限。']);
+        }
+        $target->fill($profile)->save();
+        if ($roles !== null) {
+            $target->syncRoles($roles);
+        }
+        if (isset($lines)) {
+            $target->lines()->sync($lines);
+        }
+        if ($accountType === 'workstation') {
+            $target->syncPermissions([]);
+        } elseif ($grants !== null) {
+            $this->syncGrants($actor, $target, $grants);
+        }
+
+        return $target->load($this->userRelations($actor));
     }
 
     public function roles(SettingsRequest $request): JsonResponse
@@ -563,8 +693,9 @@ class SettingsController extends Controller
         $roles = Role::where('guard_name', 'web');
         if ($type === 'workstation') {
             $operator = (clone $roles)->where('name', 'Operator')->firstOrFail();
+            abort_unless(AccountRights::mayAssignRole($actor, $operator->name, $target), 403);
             if (($ids !== null && array_map('intval', $ids) !== [$operator->id]) || ($names !== null && array_values($names) !== ['Operator'])) {
-                throw ValidationException::withMessages(['roles' => 'Workstation accounts must use the Operator role.']);
+                throw ValidationException::withMessages(['roles' => '工位账号必须使用操作员角色。']);
             }
 
             return collect([$operator]);
@@ -576,7 +707,7 @@ class SettingsController extends Controller
         abort_unless($selected->count() === count($ids ?? $names), 404);
         abort_unless($selected->every(fn (Role $role) => AccountRights::mayAssignRole($actor, $role->name, $target)), 403);
         if ($selected->count() > 1 && $selected->contains('name', ShippedUnitTrace::ROLE)) {
-            throw ValidationException::withMessages(['roles' => 'After-Sales accounts must use a dedicated role.']);
+            throw ValidationException::withMessages(['roles' => '售后账号必须单独使用售后角色。']);
         }
 
         return $selected;
@@ -629,6 +760,29 @@ class SettingsController extends Controller
         return StationTerminal::where('tenant_id', $actor->tenant_id);
     }
 
+    private function activeBindings(User $actor): Builder
+    {
+        return $this->bindings($actor)->whereNotNull('token_hash')
+            ->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))->orderBy('id');
+    }
+
+    private function browserTerminal(SettingsRequest $request): ?StationTerminal
+    {
+        return $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
+            ->where('tenant_id', $request->user()->tenant_id)->first();
+    }
+
+    private function terminalRoster(User $actor, Collection $stations, ?StationTerminal $browser): array
+    {
+        return [
+            'lines' => Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']),
+            'stations' => $stations,
+            'workers' => $this->badgeRoster($actor)->get()->map(fn ($user) => $this->assignment($user)),
+            'this_browser_station' => $browser?->workstation_id,
+            'this_browser_terminal_id' => $browser?->id,
+        ];
+    }
+
     private function stations(SettingsRequest $request): Builder
     {
         $actor = $request->user();
@@ -651,19 +805,25 @@ class SettingsController extends Controller
         return $query;
     }
 
-    private function binding(Workstation $station, ?StationTerminal $terminal): array
+    private function binding(Workstation $station, Collection $bindings, ?int $browserId): array
     {
-        $bound = (bool) ($terminal?->token_hash && $terminal->bound_at?->gt(now()->subDays(StationBadgeAccess::BINDING_DAYS)));
-        $activeWorker = $bound ? $this->badges->currentUser($terminal, persist: false) : null;
+        $terminals = $bindings->map(fn (StationTerminal $terminal) => [
+            ...$terminal->only('id', 'label'),
+            'bound_at' => $terminal->bound_at->toIso8601String(),
+            'expires_at' => $terminal->bound_at->copy()->addDays(StationBadgeAccess::BINDING_DAYS)->toIso8601String(),
+            'active_worker' => $this->badges->currentUser($terminal, persist: false)?->only('id', 'name'),
+            'is_this_browser' => $terminal->id === $browserId,
+        ])->values();
+        $first = $terminals->firstWhere('is_this_browser', true) ?? $terminals->first();
 
         return [
             'station' => [
-                ...$station->only('id', 'line_id', 'code', 'name', 'is_active', 'workstation_type_id'),
+                ...$station->only('id', 'line_id', 'code', 'name', 'is_active', 'workstation_type_id', 'execution_capacity'),
                 'capability_ids' => $station->executionCapabilities()->orderBy('workstation_types.id')->pluck('workstation_types.id'),
             ],
-            'bound' => $bound, 'bound_at' => $terminal?->bound_at?->toIso8601String(),
-            'expires_at' => $terminal?->bound_at?->copy()->addDays(StationBadgeAccess::BINDING_DAYS)->toIso8601String(),
-            'active_worker' => $activeWorker?->only('id', 'name'),
+            'bound' => $first !== null, 'bound_at' => $first['bound_at'] ?? null,
+            'expires_at' => $first['expires_at'] ?? null, 'active_worker' => $first['active_worker'] ?? null,
+            'bound_count' => $terminals->count(), 'terminals' => $terminals,
         ];
     }
 

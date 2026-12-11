@@ -296,7 +296,8 @@ function StationCockpit({ model }) {
         <header className="st-top">
             <div className="st-station">
                 <div className="st-brand"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
-                <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span></h1></div>
+                <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span>
+                    {session.terminal?.label && <Badge tone="teal">{session.terminal.label}</Badge>}</h1></div>
             </div>
             <div className="st-top-actions">
                 <div className="st-operator"><UserRound size={18} /><span>{worker?.name ?? '未上岗'}</span>
@@ -404,7 +405,7 @@ export function TerminalPage() {
     if (!model.session?.station || model.session.personal_login) return <Gate {...model}
         logout={() => model.run(logout, { recoverable: false, message: '已退出个人登录。' })} />;
     return <StationFeedback.Provider value={model}>
-        <StationCockpit key={model.session.station.id} model={model} />
+        <StationCockpit key={model.session.terminal?.id ?? model.session.station.id} model={model} />
     </StationFeedback.Provider>;
 }
 

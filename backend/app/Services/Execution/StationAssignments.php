@@ -65,12 +65,12 @@ class StationAssignments
     public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true, bool $requireCertifications = true): void
     {
         Execution::require(in_array($station, self::stationIds($step), true), '扫描工位不属于本台锁定的工序。');
-        if (isset($step['stations']) || isset($step['craft_id'])) {
+        if (isset($step['stations']) || isset($step['craft_id']) || isset($step['capability_id'])) {
             Execution::require($order->tenant_id === $actor->tenant_id
                 && $this->lineStations($order->line_id, $order->tenant_id)->whereKey($station)->exists(), '工位未启用或不属于本工单产线。');
             Execution::order($order->id, $actor, false, shiftSupport: $shiftSupport);
         }
-        Execution::qualify($actor, $station, $critical ?? $step['critical']);
+        Execution::qualify($actor, $station, $critical ?? $step['critical'], isset($step['capability_id']) ? (int) $step['capability_id'] : null);
         Execution::require(! $requireCraft || StationCrafts::permitted($actor, $step, $station), '操作人缺少该工位当前工序所需的作业工种授权。');
         if ($requireCertifications && ($required = $step['required_certifications'] ?? [])) {
             $certifications = DB::table('execution_user_certifications')

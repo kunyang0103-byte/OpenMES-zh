@@ -40,6 +40,7 @@ function stationIdentity(response) {
     if (session?.station?.id && Number.isInteger(session.revision) && session.personal_login === false) {
         return {
             stationId: session.station.id,
+            terminalId: session.terminal?.id,
             revision: session.revision,
             workerSession: session.worker?.session_id ?? null,
         };
@@ -141,7 +142,7 @@ async function canRetryWrite(path, { actor, station, stationToken }, signal) {
         const current = stationIdentity(await readJson(await request(stationSessionUrl, options), false));
         return Boolean(current
             && (!stationToken || current.workerSession === stationToken)
-            && (!station || (current.stationId === station.stationId
+            && (!station || (current.stationId === station.stationId && current.terminalId === station.terminalId
                 && current.revision === station.revision && current.workerSession === station.workerSession)));
     }
 

@@ -31,10 +31,11 @@ export default function UnitQualityActions() {
     } = usePage().props;
     if (!unit) return null;
     const station = (step) => step?.stations ? stationAssignments[step.number]?.actual : step?.station;
-    const permits = (step, critical) =>
-        step &&
-        (!selectedOperationStation || Number(selectedOperationStation) === Number(station(step))) &&
-        stationPermits.some((p) => Number(p.workstation_id) === Number(station(step)) && (!critical || p.approved_by));
+    const permits = (step, critical) => {
+        if (!step || (selectedOperationStation && Number(selectedOperationStation) !== Number(station(step)))) return false;
+        return stationAssignments[step.number]?.[critical ? 'critical_qualified' : 'qualified']
+            ?? stationPermits.some((p) => Number(p.workstation_id) === Number(station(step)) && (!critical || p.approved_by));
+    };
     const steps = plan.steps.filter((step) => !step.actions?.length ||
         routePreparations.filter((task) => task.step.number === step.number).length !== step.actions.length);
     const toOptions = (rows) => rows.map((s) => option(s.number, s.number + '. ' + s.name));

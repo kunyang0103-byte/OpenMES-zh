@@ -140,11 +140,10 @@ class Execution
         ], true) ? '工单当前暂停作业，请由生产管理恢复。' : $order->plannedStartBlocker();
     }
 
-    public static function qualify(User $user, int $station, bool $critical): void
+    public static function qualify(User $user, int $station, bool $critical, ?int $capabilityId = null): void
     {
-        $permit = DB::table('execution_qualifications')->where('user_id', $user->id)->where('workstation_id', $station)
-            ->whereDate('valid_until', '>=', today()->toDateString())->first();
-        self::require($permit && (! $critical || $permit->approved_by), '操作人缺少该工位有效授权或关键岗位资质确认。');
+        self::require(StationQualifications::qualifiedForStep($user, $station, $capabilityId, $critical),
+            '操作人缺少该工位有效授权或关键岗位资质确认。');
     }
 
     public static function nextStep(object $card, array $plan): ?array

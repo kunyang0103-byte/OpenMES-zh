@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -251,7 +252,8 @@ class LineWorkstationController extends Controller
     {
         $ids = $stations->pluck('id');
         $terminals = DB::table('station_terminals')->where('tenant_id', $actor->tenant_id)->whereIn('workstation_id', $ids)
-            ->whereNotNull('token_hash')->get(['workstation_id', 'bound_at'])->keyBy('workstation_id');
+            ->whereNotNull('token_hash')->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))
+            ->orderBy('id')->get(['workstation_id', 'bound_at'])->groupBy('workstation_id');
         $qualifications = DB::table('execution_qualifications')->whereIn('workstation_id', $ids)
             ->whereIn('user_id', User::where('tenant_id', $actor->tenant_id)->select('id'))
             ->orderBy('id')->get(['id', 'workstation_id']);
@@ -278,7 +280,8 @@ class LineWorkstationController extends Controller
 
     private function station(Workstation $station, array $data): array
     {
-        $terminal = $data['terminals']->get($station->id);
+        $terminals = $data['terminals']->get($station->id, collect());
+        $terminal = $terminals->first();
         $capabilities = $station->executionCapabilities->sortBy('id')->values();
         $primary = $station->workstationType;
         $available = $primary ? $capabilities->toBase()->prepend($primary)->unique('id')->values() : $capabilities;
@@ -289,7 +292,8 @@ class LineWorkstationController extends Controller
             'capability_ids' => $available->pluck('id'),
             'capabilities' => $available->map(self::capability(...)),
             'terminal_paired' => $terminal !== null,
-            'terminal' => ['paired' => $terminal !== null, 'bound_at' => $terminal?->bound_at],
+            'terminal_count' => $terminals->count(),
+            'terminal' => ['paired' => $terminal !== null, 'bound_at' => $terminal?->bound_at, 'count' => $terminals->count()],
             'craft_bindings' => $data['qualifications']->get($station->id, collect())->map(fn ($qualification) => [
                 'qualification_id' => $qualification->id,
                 'craft_ids' => $data['crafts']->get($qualification->id, collect())->pluck('id'),

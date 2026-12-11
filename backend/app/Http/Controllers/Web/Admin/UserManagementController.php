@@ -166,7 +166,7 @@ class UserManagementController extends Controller
             $user = User::create([
                 'name' => $validated['name'],
                 'username' => $validated['username'],
-                'email' => $validated['email'],
+                'email' => $validated['email'] ?? null,
                 'password' => Hash::make($validated['password']),
                 'account_type' => $validated['account_type'],
                 'workstation_id' => $validated['workstation_id'] ?? null,
@@ -190,7 +190,7 @@ class UserManagementController extends Controller
                 $worker = Worker::create([
                     'code' => $validated['worker_code'],
                     'name' => $validated['name'],
-                    'email' => $validated['email'],
+                    'email' => $validated['email'] ?? null,
                     'phone' => $validated['worker_phone'] ?? null,
                     'crew_id' => $validated['worker_crew_id'] ?? null,
                     'wage_group_id' => $validated['worker_wage_group_id'] ?? null,
@@ -272,7 +272,7 @@ class UserManagementController extends Controller
         $updateData = [
             'name' => $validated['name'],
             'username' => $validated['username'],
-            'email' => $validated['email'],
+            ...array_intersect_key($validated, ['email' => true]),
             'account_type' => $validated['account_type'],
             'workstation_id' => $validated['workstation_id'] ?? null,
             'force_password_change' => $request->boolean('force_password_change'),
@@ -340,7 +340,7 @@ class UserManagementController extends Controller
                 } else {
                     $worker = Worker::create(array_merge($workerData, [
                         'name' => $validated['name'],
-                        'email' => $validated['email'],
+                        'email' => $user->email,
                         'is_active' => true,
                     ]));
                     $user->update(['worker_id' => $worker->id]);

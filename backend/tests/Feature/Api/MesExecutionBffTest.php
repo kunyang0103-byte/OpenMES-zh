@@ -117,7 +117,11 @@ class MesExecutionBffTest extends TestCase
         $this->get(self::API."/orders/$order->id/traveler?unit=$unit&step=2")->assertOk()
             ->assertJsonPath('data.unit.sn', $serial)->assertJsonCount(1, 'data.passes')->assertJsonPath('data.inspections.0.step', 2);
 
+        $checker = $this->fixture['users']['quality'];
+        $checker->givePermissionTo(Execution::OPERATE);
+        $otherSession = $this->badge('quality', 1, '70000534')['X-Station-Session'];
         $headers = $this->badge('operator', 1);
+        $this->assertDatabaseHas('station_terminals', ['session_id' => $otherSession, 'active_user_id' => $checker->id]);
         $focus = ['unit' => $unit, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id];
         $record = ['focus' => $focus, 'action_id' => 'water', 'operation' => (string) Str::uuid(),
             'values' => ['screw_1_torque' => '20.000001', 'screw_2_torque' => '20.0', 'screw_3_torque' => '20.0', 'screw_4_torque' => '20.0',
@@ -161,9 +165,6 @@ class MesExecutionBffTest extends TestCase
         $evidence = DB::table(ProcessInspectionService::EVIDENCE)->find($photo);
         $visual = $this->post(self::INLINE.'/inspection/evidence', ['focus' => json_encode($focus), 'action_id' => 'water',
             'item_id' => 'visual_check', 'photo' => UploadedFile::fake()->image('visual.png')], $headers)->assertCreated()->json('data.evidence.id');
-        $checker = $this->fixture['users']['quality'];
-        $checker->givePermissionTo(Execution::OPERATE);
-        $this->assignBadge('quality', '70000534');
         $signature = self::INLINE.'/inspection/sign';
         $mutual = ['focus' => $focus, 'action_id' => 'water', 'role' => 'mutual', 'badge_code' => '70000534'];
         $this->postJson($signature.'/challenge', [...$mutual, 'badge_code' => '70000533'], $headers)->assertForbidden();
@@ -189,12 +190,13 @@ class MesExecutionBffTest extends TestCase
         Storage::disk('local')->assertExists($evidence->path);
 
         $this->travel(2)->seconds();
-        $terminal = StationTerminal::where('workstation_id', $this->fixture['stations'][1]->id)->firstOrFail();
+        $terminal = StationTerminal::where('session_id', $headers['X-Station-Session'])->sole();
         $this->postJson('/station-terminal/badge', ['code' => '70000533', 'revision' => $terminal->revision, 'intent' => 'leave'])
             ->assertOk()->assertJsonPath('status', 'left');
         $this->get($mobile.'/info', ['X-Inspection-Token' => $token])->assertGone();
         $this->post($mobile.'/upload', ['photo' => UploadedFile::fake()->image('late.png')], ['X-Inspection-Token' => $token])->assertGone();
         $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 2);
+        $this->assertDatabaseHas('station_terminals', ['session_id' => $otherSession, 'active_user_id' => $checker->id]);
 
         $otherBench = $this->badge('quality', 0, '70000534', assign: false);
         $this->get(self::INLINE."/inspection/evidence/$visual", $otherBench)->assertNotFound();

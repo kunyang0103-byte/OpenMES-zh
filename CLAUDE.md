@@ -93,6 +93,7 @@ See [`.claude/skills/create-verification-skill/SKILL.md`](.claude/skills/create-
 
 - **Branch from `main`; PRs target `main`.**
 - **Pre-commit hook** (`.githooks/pre-commit`, enabled by `composer install`) runs Vitest + PHPUnit and blocks commits touching `modules/` or `backend/modules/`. Bypass once only in emergencies (`SKIP_TESTS=1 git commit`); `./scripts/agent-verify.sh --full --pgsql` and CI still gate integration.
+- **Multi-agent parallel execution**: For multi-module or multi-slice tasks, actively spawn parallel subagents with non-overlapping file ownership (or parallel read-only subagents for research and Layer 7 review), then reconcile and run the verification gate from the main thread — see [`AGENTS.md`](AGENTS.md).
 - Update `CHANGELOG.md` under `[Unreleased]` for user-visible changes.
 - Versioning: PATCH = fixes/UI, MINOR = new feature, MAJOR = breaking change. Commits: imperative conventional prefixes (`feat:`, `fix:`, `i18n:`, `chore:`).
 

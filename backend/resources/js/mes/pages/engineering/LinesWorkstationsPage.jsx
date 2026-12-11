@@ -121,7 +121,8 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
                     empty="暂无可选能力，可在工位能力字典中创建。" />}
                 {inactiveAdditional && <p className="mes-muted text-sm">更新附加能力时，请取消勾选已停用的能力。</p>}
                 <Input label="并发容量" name="execution_capacity" type="number" min="1" max="1000" step="1"
-                    defaultValue={station?.execution_capacity ?? 1} required />
+                    defaultValue={station?.execution_capacity ?? 1} required
+                    hint="同一工位允许同时在制的整机台数，可在系统设置中为该工位绑定多台工位电脑并行作业。" />
                 {canAssignCrafts && bindings.length > 0 && <>
                     <EngineeringError error={crafts.error} title="读取工种目录" onRetry={crafts.reload} />
                     {crafts.data && bindings.map((binding) => (
@@ -236,7 +237,7 @@ export function LinesWorkstationsPage() {
             ))}</div> : '—';
         } },
         { key: 'terminal_paired', label: '工位终端', render: (station) => (
-            <Badge tone={station.terminal_paired ? 'ok' : 'neutral'}>{station.terminal_paired ? '已配对' : '未配对'}</Badge>
+            <Badge tone={station.terminal_paired ? 'ok' : 'neutral'}>{station.terminal_paired ? `已配对 ${station.terminal_count ?? station.terminal?.count ?? 1} 台` : '未配对'}</Badge>
         ) },
         { key: 'is_active', label: '状态', render: (station) => <ActiveBadge active={station.is_active} /> },
         { key: 'actions', label: '操作', sortable: false, render: (station) => (

@@ -21,6 +21,7 @@ use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationCrafts;
+use App\Services\Execution\StationQualifications;
 use App\Services\Execution\Testing\TestReportService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -33,7 +34,11 @@ class ExecutionReplayAuthorization
         abort_if($live->isWorkstationAccount() || $live->force_password_change, 403);
         $qualifications = DB::table('execution_qualifications')->where('user_id', $live->id)
             ->whereDate('valid_until', '>=', today())->orderBy('id')->get(['id', 'workstation_id', 'approved_by', 'valid_until']);
-        $crafts = StationCrafts::forUser($live)->sortKeys()->map(fn ($ids) => $ids->sort()->values());
+        $crafts = StationCrafts::forUser($live, collect())['direct']->sortKeys()->map(fn ($ids) => $ids->sort()->values());
+        $capabilities = StationQualifications::capabilities($live)->orderBy('q.id')
+            ->get(['q.id', 'q.workstation_type_id', 'q.approved_by', 'q.valid_until']);
+        $capabilityCrafts = StationCrafts::capabilityGrants($live)->orderBy('q.id')->orderBy('g.craft_id')
+            ->get(['g.capability_qualification_id', 'g.craft_id']);
 
         // The original command can combine roles, grants, delegated line
         // access and multiple qualified stations. Reuse its authorization
@@ -43,6 +48,7 @@ class ExecutionReplayAuthorization
             'permissions' => $live->getAllPermissions()->pluck('name')->sort()->values()->all(),
             'lines' => $live->lines()->orderBy('lines.id')->pluck('lines.id')->all(),
             'qualifications' => $qualifications->all(), 'crafts' => $crafts->all(),
+            ...($capabilities->isEmpty() ? [] : ['capability_qualifications' => $capabilities->all(), 'capability_crafts' => $capabilityCrafts->all()]),
         ]));
     }
 

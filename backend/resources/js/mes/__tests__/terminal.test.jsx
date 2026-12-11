@@ -328,6 +328,23 @@ describe('fixed station terminal', () => {
         expect(requests[1][1].body).toBe(requests[0][1].body);
     });
 
+    it('shows the bound terminal label and invalidates a pending retry when only the terminal ID changes', async () => {
+        const stationSession = { ...session, terminal: { id: 31, label: 'S03-PC1' } };
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...stationSession, status: 'not_badge' });
+        }, stationSession);
+        const title = await until(() => container.querySelector('h1'));
+        expect(title.querySelector('.mes-badge')?.textContent).toBe('S03-PC1');
+
+        await scan('SN-1234');
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        stationSession.terminal = { ...stationSession.terminal, id: 32 };
+        await click('重试原请求');
+
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        expect(container.textContent).toContain('工位或操作员已变化，请重新扫码。');
+    });
+
     it('continues an ambiguous work scan with the chosen frozen step, cycle and release', async () => {
         await mountTerminal({ job: null }, (path, options) => {
             if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
@@ -344,12 +361,13 @@ describe('fixed station terminal', () => {
 
     it('obtains a fresh CSRF token and verifies the station session before replaying a 419', async () => {
         let attempts = 0;
+        const stationSession = { ...session, terminal: { id: 31, label: 'S03-PC1' } };
         await mountTerminal({ job: null }, (path) => {
-            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/badge')) return Response.json({ ...stationSession, status: 'not_badge' });
             if (path.endsWith('/csrf-token')) return data({ csrf_token: 'refreshed-terminal-csrf' });
             if (path.endsWith('/scan')) return ++attempts === 1
                 ? Response.json({ message: 'expired' }, { status: 419 }) : Response.json({ status: 'started', message: '已开工' });
-        });
+        }, stationSession);
         await scan('SN-1234');
         const scans = calls('/station-terminal/scan');
         expect(scans).toHaveLength(2);
@@ -359,6 +377,23 @@ describe('fixed station terminal', () => {
         expect(paths.slice(paths.indexOf('/station-terminal/scan'), paths.lastIndexOf('/station-terminal/scan') + 1)).toEqual([
             '/station-terminal/scan', '/api/mes/v1/csrf-token', '/station-terminal/session', '/station-terminal/scan',
         ]);
+    });
+
+    it('rejects an automatic 419 replay when the workstation and worker match but the terminal ID changes', async () => {
+        const stationSession = { ...session, terminal: { id: 31, label: 'S03-PC1' } };
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...stationSession, status: 'not_badge' });
+            if (path.endsWith('/csrf-token')) return data({ csrf_token: 'new-terminal-csrf' });
+            if (path.endsWith('/scan')) {
+                stationSession.terminal = { ...stationSession.terminal, id: 32 };
+                return Response.json({ message: 'expired' }, { status: 419 });
+            }
+        }, stationSession);
+
+        await scan('SN-1234');
+        expect(calls('/api/mes/v1/csrf-token')).toHaveLength(1);
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        expect(container.textContent).toContain('当前登录人员、组织或工位会话已变化或无法确认，请刷新后重新提交。');
     });
 });
 

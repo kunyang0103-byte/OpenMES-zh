@@ -394,7 +394,7 @@ class ProcessInspectionService
         Execution::order($unit->work_order_id, $signer, lock: false, shiftSupport: $shiftSupport);
         $step = Execution::unitStep(Execution::plan($card->release_id), $stepNo);
         app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true, shiftSupport: $shiftSupport, requireCraft: false);
-        Execution::require(! isset($sheet['mutual_craft']) || StationCrafts::permitted($signer, ['craft_id' => $sheet['mutual_craft']], $station),
+        Execution::require(! isset($sheet['mutual_craft']) || StationCrafts::permitted($signer, ['craft_id' => $sheet['mutual_craft'], 'capability_id' => $step['capability_id'] ?? null], $station),
             __('The mutual checker lacks the configured craft qualification.'));
     }
 

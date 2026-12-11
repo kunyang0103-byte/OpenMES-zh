@@ -41,14 +41,14 @@ class UnitWorklist
         $recallHolds = \App\Services\Quality\MaterialLotStopService::heldUnits()->whereIn('u.serial_unit_id', $cards->pluck('serial_unit_id'))
             ->pluck('u.serial_unit_id')->flip();
         $stored = DB::table('execution_stock_units')->whereIn('card_id', $ids)->pluck('card_id')->flip();
-        $permissions = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())->get()->keyBy('workstation_id');
-        $qualified = fn ($station, $critical = false) => ($q = $permissions->get($station)) && (! $critical || $q->approved_by);
-        $activeStations = Workstation::active()->where('line_id', $order->line_id)
+        $stations = Workstation::active()->where('line_id', $order->line_id)
             ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
-            ->pluck('name', 'id');
+            ->get(['id', 'workstation_type_id']);
+        $activeStations = $stations->keyBy('id');
+        $qualified = StationQualifications::forStations($actor, $stations);
         $candidates = fn ($step, $critical = null) => array_values(array_filter(StationAssignments::stationIds($step),
-            fn ($id) => (! isset($step['stations']) || $activeStations->has($id)) && $qualified($id, $critical ?? $step['critical'])));
-        $crafts = StationCrafts::forUser($actor);
+            fn ($id) => (! isset($step['stations']) || $activeStations->has($id)) && $qualified($id, $critical ?? $step['critical'], $step['capability_id'] ?? null)));
+        $crafts = StationCrafts::forUser($actor, $stations);
         $operatorCandidates = fn ($step) => array_values(array_filter($candidates($step),
             fn ($station) => StationCrafts::allows($crafts, $step, $station)));
         $operator = ! $qualityOnly && Execution::can($actor, Execution::OPERATE);
@@ -110,6 +110,7 @@ class UnitWorklist
                         'place' => $step['name'] ?? '质量', 'node' => 'm-'.($step['number'] ?? $steps[0]['number']), 'tab' => '质量与返工',
                         'href' => '/production-containment?'.http_build_query(['serial' => $identifier])];
                 }
+
                 continue;
             }
             $rw = $repairs->get($card->id);
@@ -214,7 +215,7 @@ class UnitWorklist
                 if ($quality && ! empty($step['test_report'])
                     && DB::table('execution_test_tasks as t')->join('execution_test_reports as r', 'r.task_id', '=', 't.id')
                         ->where(['t.card_id' => $card->id, 't.step_no' => $number, 't.cycle' => $cycle, 'r.status' => 'review'])
-                        ->whereIn('t.workstation_id', $permissions->filter(fn ($permit) => $permit->approved_by)->keys())->exists()) {
+                        ->whereIn('t.workstation_id', $candidates($step, true))->exists()) {
                     $add('复核测试报告', $step['name'], $node, at: $actual($step));
                 }
                 if ($quality && $step['ipqc_every'] > 0 && ($card->ordinal - 1) % $step['ipqc_every'] === 0
@@ -234,7 +235,8 @@ class UnitWorklist
                         $pair = StationActionSequence::signerPair($step, $signer['key']);
                         $signingStation = isset($step['stations']) && in_array((int) $signer['station'], StationAssignments::stationIds($step), true)
                             ? $actual($step) : (int) $signer['station'];
-                        if ($operator && $actual($step) && $qualified($signingStation, $step['critical'])
+                        $capability = $signingStation === $actual($step) ? ($step['capability_id'] ?? null) : null;
+                        if ($operator && $actual($step) && $qualified($signingStation, $step['critical'], $capability)
                             && ! $completed->contains(fn ($t) => $t->step_no === $number && $t->kind === 'signer'
                                 && $t->performed_by === $actor->id && ($pair === [] || in_array($t->task_key, $pair, true)))) {
                             $add($signer['label'], $step['name'], $node, at: $signingStation);
@@ -253,7 +255,9 @@ class UnitWorklist
                             $prerequisites = false;
                             $feedersReady = false;
                         }
-                        if (! $isGraph && $operator && $qualified($feeder['station'], $stage['critical'] || in_array($feeder['class'] ?? '', ['key', 'special'], true))) {
+                        $capability = (int) $feeder['station'] === (int) $stage['station'] ? ($stage['capability_id'] ?? null) : null;
+                        if (! $isGraph && $operator && $qualified($feeder['station'],
+                            $stage['critical'] || in_array($feeder['class'] ?? '', ['key', 'special'], true), $capability)) {
                             $add('登记预装', $feeder['label'], 'f-'.$stage['number'].'-'.$feeder['key']);
                         }
                     }
@@ -323,7 +327,8 @@ class UnitWorklist
         }
         foreach ($steps as $step) {
             foreach ($step['traveler']['feeders'] ?? [] as $feeder) {
-                if ($qualified($feeder['station'], $step['critical'] || in_array($feeder['class'] ?? '', ['key', 'special'], true))
+                $capability = (int) $feeder['station'] === (int) $step['station'] ? ($step['capability_id'] ?? null) : null;
+                if ($qualified($feeder['station'], $step['critical'] || in_array($feeder['class'] ?? '', ['key', 'special'], true), $capability)
                     && ! $completed->contains(fn ($t) => $t->step_no === $step['number'] && $t->kind === 'feeder' && $t->task_key === $feeder['key'])) {
                     $add('登记预装', $feeder['label'], 'f-'.$step['number'].'-'.$feeder['key'], at: (int) $feeder['station']);
                 }

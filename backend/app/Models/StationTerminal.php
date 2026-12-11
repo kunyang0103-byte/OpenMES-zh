@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class StationTerminal extends Model
 {
     protected $fillable = [
-        'tenant_id', 'workstation_id', 'token_hash', 'bound_at',
+        'tenant_id', 'workstation_id', 'label', 'token_hash', 'bound_at',
         'active_user_id', 'session_id', 'revision', 'opened_at', 'expires_at',
         'last_badge_id', 'last_badge_at', 'last_activity_at',
     ];

@@ -29,6 +29,24 @@ const lineSnapshot = {
 };
 const board = { business_date: date, as_of: stamp, lines: [lineSnapshot] };
 const ok = (data, meta) => Response.json({ ok: true, data, meta });
+const terminalPath = `${apiRoot}/settings/terminals`;
+const usersPath = `${apiRoot}/settings/users`;
+const station = { id: 6, name: '终检', code: 'ST-6', line_id: 7, execution_capacity: 3 };
+const terminals = [
+    { id: 31, label: 'ST-6-PC1', active_worker: { id: 12, name: '在岗员工' }, expires_at: stamp },
+    { id: 42, label: 'ST-6-PC2', active_worker: null, expires_at: '2026-12-29T08:00:00+08:00' },
+];
+
+function terminalRoster(browserId = null, bindings = terminals) {
+    return {
+        lines: [line], workers: [],
+        this_browser_terminal_id: browserId, this_browser_station: browserId === null ? null : station.id,
+        stations: [{
+            station, bound: bindings.length > 0, bound_count: bindings.length,
+            terminals: bindings.map((terminal) => ({ ...terminal, is_this_browser: terminal.id === browserId })),
+        }],
+    };
+}
 
 let container;
 let root;
@@ -196,6 +214,10 @@ async function mount(children, fetcher, { path = '/wallboard', roles = ['Supervi
     return requests;
 }
 
+function mountAdminSettings(fetcher) {
+    return mount(<SettingsPage />, fetcher, { path: '/settings', roles: ['Admin'], permissions: ['manage system settings'] });
+}
+
 function button(label, scope = container) {
     const found = [...scope.querySelectorAll('button')].find((element) => element.textContent.trim() === label || element.getAttribute('aria-label') === label);
     expect(found, `button ${label}`).toBeDefined();
@@ -203,7 +225,8 @@ function button(label, scope = container) {
 }
 
 function field(label, scope = container) {
-    const found = [...scope.querySelectorAll('label')].find((element) => element.textContent.trim() === label)?.control;
+    const found = [...scope.querySelectorAll('label')].find((element) => element.textContent.trim() === label)?.control
+        ?? scope.querySelector(`input[aria-label="${label}"]`);
     expect(found, `field ${label}`).toBeTruthy();
     return found;
 }
@@ -501,19 +524,232 @@ describe('系统设置与总览', () => {
         expect(container.textContent).not.toContain('审核通过');
     });
 
-    it('restarts the document at the bound terminal after confirmation', async () => {
+    it.each([
+        { browserId: null, action: '绑定当前浏览器为此工位', replace: false, initialLabel: '', label: 'ST-6-PC3' },
+        { browserId: 31, action: '替换本机绑定', replace: true, initialLabel: 'ST-6-PC1', label: 'ST-6-PC1-NEW' },
+    ])('binds the terminals with replace=$replace and opens the returned terminal route', async ({ browserId, action, replace, initialLabel, label }) => {
         const open = vi.spyOn(navigation, 'openBoundTerminal').mockImplementation(() => {});
-        const requests = await mount(<SettingsPage />, (url) => {
-            if (url.endsWith('/settings/terminals')) return ok({ lines: [line], stations: [{ station: { id: 6, name: '终检', code: 'ST-6', line_id: 7 }, bound: false }], workers: [] });
-            expect(url).toBe(`${apiRoot}/settings/terminals/6/bind`);
-            return ok({ terminal_url: '/mes/terminal', station: { id: 6 } });
-        }, { path: '/settings', roles: ['Admin'], permissions: ['manage system settings'] });
-        await click('绑定当前浏览器为此工位');
-        expect(container.querySelector('dialog[open]').textContent).toContain('当前管理员会话将退出');
-        await click('绑定并进入终端');
-        expect(open).toHaveBeenCalledTimes(1);
-        expect(requests.mock.calls.filter(([url]) => url.endsWith('/bind'))).toHaveLength(1);
+        const requests = await mountAdminSettings((url) => {
+            if (url === terminalPath) return ok(terminalRoster(browserId));
+            expect(url).toBe(`${terminalPath}/6/bind`);
+            return ok({ terminal_url: '/mes/terminal', station });
+        });
+
+        await click(action);
+        const dialog = container.querySelector('dialog[open]');
+        expect(dialog.textContent).toContain('退出管理员账号');
+        const name = field('终端名称/编号（可选，如 125-01-PC1）', dialog);
+        expect(name.value).toBe(initialLabel);
+        await change(name, `  ${label}  `);
+        await click('绑定并进入终端', dialog);
+
+        const binds = requests.mock.calls.filter(([url]) => url === `${terminalPath}/6/bind`);
+        expect(binds).toHaveLength(1);
+        expect(binds[0][1].method).toBe('POST');
+        expect(JSON.parse(binds[0][1].body)).toEqual({ replace, label });
+        expect(open).toHaveBeenCalledOnce();
         expect(requests.mock.calls.filter(([url]) => url.endsWith('/me'))).toHaveLength(1);
+    });
+
+    it('shows each terminal’s worker, expiry and browser state, then unbinds only the selected terminal', async () => {
+        let bindings = terminals;
+        const requests = await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster(31, bindings));
+            expect([options.method, url]).toEqual(['DELETE', `${terminalPath}/bindings/42`]);
+            bindings = bindings.filter(({ id }) => id !== 42);
+            return ok({ id: 42 });
+        });
+        const table = container.querySelector('table[aria-label="工位终端"]');
+        const terminalEntry = (label) => [...table.querySelectorAll('strong')]
+            .find((item) => item.textContent === label)?.parentElement;
+        const current = terminalEntry('ST-6-PC1');
+        const other = terminalEntry('ST-6-PC2');
+        const expiry = (value) => `到期 ${new Date(value).toLocaleString('zh-CN', { hour12: false })}`;
+        expect(table.textContent).toContain('2 / 3 台');
+        expect(current.textContent).toContain('当前浏览器');
+        expect(current.textContent).toContain('在岗员工');
+        expect(current.textContent).toContain(expiry(terminals[0].expires_at));
+        expect(other.textContent).not.toContain('当前浏览器');
+        expect(other.textContent).toContain('未上岗');
+        expect(other.textContent).toContain(expiry(terminals[1].expires_at));
+
+        await click('解绑', other);
+        const dialog = container.querySelector('dialog[open]');
+        expect(dialog.textContent).toContain('ST-6-PC2');
+        await click('确认', dialog);
+
+        expect(requests.mock.calls.filter(([, options]) => options.method === 'DELETE').map(([url]) => url))
+            .toEqual([`${terminalPath}/bindings/42`]);
+        expect(table.textContent).toContain('1 / 3 台');
+        expect(terminalEntry('ST-6-PC1').textContent).toContain('当前浏览器');
+        expect(terminalEntry('ST-6-PC2')).toBeUndefined();
+    });
+
+    it('defaults to capability qualifications and switches to workstation grants for an exception', async () => {
+        const person = { id: 12, name: '终检员工', username: 'worker12', line_ids: [line.id] };
+        const capability = { id: 82, code: 'FQC', name: '成品终检能力' };
+        const craft = { id: 52, name: '安规检验' };
+        const validUntil = '2099-12-31';
+        const qualificationPath = `${apiRoot}/settings/qualifications`;
+        const capabilityPath = `${apiRoot}/settings/capability-qualifications`;
+        const payload = {
+            users: [person], capabilities: [capability], crafts: [craft],
+            workstations: [{ ...station, line_code: line.code, line_name: line.name }], items: [], capability_items: [],
+        };
+        const save = vi.fn((url, body) => {
+            const row = { ...body, id: 1, user_name: person.name, username: person.username, assigned_by: 4 };
+            if (url === capabilityPath) {
+                payload.capability_items = [{ ...row, capability_code: capability.code, capability_name: capability.name }];
+            } else {
+                payload.items = [{ ...row, workstation_code: station.code, workstation_name: station.name, line_code: line.code, line_name: line.name }];
+            }
+            return ok(row);
+        });
+        await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (options.method === 'POST' && [qualificationPath, capabilityPath].includes(url)) return save(url, JSON.parse(options.body));
+            if (url === qualificationPath) return ok(payload);
+            throw new Error(`Unexpected request ${url}`);
+        });
+
+        await click('工位上岗资格');
+        expect(button('按能力授权（推荐）').getAttribute('aria-selected')).toBe('true');
+        await change(field('员工'), String(person.id));
+        await change(field('工位能力'), String(capability.id));
+        await change(field('有效期至'), validUntil);
+        await act(async () => field(craft.name).click());
+        await click('授予能力资格');
+
+        const capabilityRoster = container.querySelector('table[aria-label="能力资格名册"]');
+        expect(capabilityRoster.textContent).toContain('FQC · 成品终检能力');
+        expect(capabilityRoster.textContent).toContain(craft.name);
+        await click('按工位直授（特例）');
+        expect(button('按工位直授（特例）').getAttribute('aria-selected')).toBe('true');
+        await change(field('员工（须已分配目标产线）'), String(person.id));
+        await change(field('工位'), String(station.id));
+        await change(field('有效期至'), validUntil);
+        await click('授予工位上岗资格');
+
+        expect(save.mock.calls).toEqual([
+            [capabilityPath, { user_id: person.id, valid_until: validUntil, workstation_type_id: capability.id, craft_ids: [craft.id] }],
+            [qualificationPath, { user_id: person.id, valid_until: validUntil, workstation_id: station.id }],
+        ]);
+        expect(container.querySelector('table[aria-label="工位上岗资格名册"]').textContent).toContain('ST-6 · 终检');
+    });
+
+    it('allows clearing an existing user email and reloads the user with a null email', async () => {
+        let user = {
+            id: 12, name: '终检员工', username: 'worker12', email: 'worker12@example.com', account_type: 'user',
+            roles: [], line_ids: [line.id], execution_grants: [], force_password_change: false,
+        };
+        const save = vi.fn((options) => {
+            user = { ...user, ...JSON.parse(options.body) };
+            return ok(user);
+        });
+        await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok([user]);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([]);
+            if (url === `${usersPath}/12`) return options.method === 'PATCH' ? save(options) : ok(user);
+            throw new Error(`Unexpected request ${url}`);
+        });
+
+        await click('用户与权限');
+        await click('编辑');
+        const email = field('邮箱（可选）', container.querySelector('dialog[open]'));
+        expect(email.value).toBe('worker12@example.com');
+        expect(email.required).toBe(false);
+        await change(email, '');
+        await click('保存用户');
+
+        expect(save).toHaveBeenCalledOnce();
+        expect(JSON.parse(save.mock.calls[0][0].body)).toMatchObject({ username: 'worker12', email: null });
+        const row = container.querySelector('table[aria-label="租户用户"] tbody tr');
+        expect(row.textContent).toContain('worker12');
+        expect(row.cells[3].textContent).toBe('—');
+    });
+
+    it('registers manually entered rows and maps validation errors to row numbers across blank rows', async () => {
+        const submit = vi.fn((body) => body.users[1].username === 'taken'
+            ? Response.json({ message: '验证失败', errors: { 'users.1.username': ['此登录账号已被使用。'] } }, { status: 422 })
+            : ok({ created_count: 2, users: [] }));
+        const requests = await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([{ id: 4, name: '操作员' }]);
+            if (url === `${usersPath}/batch` && options.method === 'POST') return submit(JSON.parse(options.body));
+            throw new Error(`Unexpected request ${url}`);
+        });
+        await click('用户与权限');
+        await click('批量注册');
+        const drawer = container.querySelector('dialog[open]');
+        expect(button('逐行录入', drawer).getAttribute('aria-pressed')).toBe('true');
+        await change(field('统一初始密码', drawer), 'shared-password');
+        await act(async () => field('操作员', drawer).click());
+        await act(async () => field('L07 · 整机装配', drawer).click());
+        await change(field('第 1 行 姓名', drawer), '张三');
+        await change(field('第 1 行 登录账号', drawer), 'zhang3');
+        await change(field('第 3 行 姓名', drawer), '李四');
+        await change(field('第 3 行 登录账号', drawer), 'taken');
+        await change(field('第 3 行 独立密码（可选）', drawer), 'own-password');
+        await click('注册用户', drawer);
+
+        expect(submit).toHaveBeenCalledExactlyOnceWith({
+            default_password: 'shared-password', account_type: 'user', force_password_change: true,
+            line_ids: [line.id], role_ids: [4], execution_grants: [],
+            users: [
+                { name: '张三', username: 'zhang3', email: null, password: null },
+                { name: '李四', username: 'taken', email: null, password: 'own-password' },
+            ],
+        });
+        expect(drawer.textContent).toContain('第 3 行 登录账号：此登录账号已被使用。');
+        expect(field('第 1 行 登录账号', drawer).value).toBe('zhang3');
+
+        await change(field('第 3 行 登录账号', drawer), 'li4');
+        await click('注册用户', drawer);
+
+        expect(submit).toHaveBeenCalledTimes(2);
+        expect(submit.mock.calls[1][0].users[1].username).toBe('li4');
+        expect(container.textContent).toContain('已成功批量注册 2 个用户。');
+        expect(requests.mock.calls.filter(([url]) => url.startsWith(`${usersPath}?`))).toHaveLength(2);
+    });
+
+    it('imports a CSV file into editable rows before registering the parsed users', async () => {
+        const submit = vi.fn(() => ok({ created_count: 2, users: [] }));
+        await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([]);
+            if (url === `${usersPath}/batch` && options.method === 'POST') return submit(JSON.parse(options.body));
+            throw new Error(`Unexpected request ${url}`);
+        });
+        await click('用户与权限');
+        await click('批量注册');
+        const drawer = container.querySelector('dialog[open]');
+        await click('文本粘贴 / CSV 导入', drawer);
+        expect(button('注册用户', drawer).disabled).toBe(true);
+
+        const csv = '\uFEFF姓名,登录账号,邮箱,密码\r\n"陈,小明",chen,chen@example.com,\r\n林晓,lin,,\r\n';
+        const file = new File([csv], 'users.csv', { type: 'text/csv' });
+        Object.defineProperty(file, 'text', { value: async () => csv });
+        const upload = field('上传 CSV 文件', drawer);
+        Object.defineProperty(upload, 'files', { value: [file] });
+        await act(async () => upload.dispatchEvent(new Event('change', { bubbles: true })));
+        await click('解析到待注册列表', drawer);
+        expect(submit).not.toHaveBeenCalled();
+        expect(button('逐行录入', drawer).getAttribute('aria-pressed')).toBe('true');
+        expect(field('第 1 行 姓名', drawer).value).toBe('陈,小明');
+        expect(field('第 2 行 邮箱（可选）', drawer).value).toBe('');
+
+        await change(field('第 2 行 登录账号', drawer), 'linxiao');
+        await change(field('统一初始密码', drawer), 'shared-password');
+        await click('注册用户', drawer);
+        expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            users: [
+                { name: '陈,小明', username: 'chen', email: 'chen@example.com', password: null },
+                { name: '林晓', username: 'linxiao', email: null, password: null },
+            ],
+        }));
     });
 
     it('sets, changes and disables a tester’s PIN using their current password', async () => {

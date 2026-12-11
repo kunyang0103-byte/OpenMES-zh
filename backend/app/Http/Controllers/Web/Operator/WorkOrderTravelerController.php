@@ -21,6 +21,7 @@ use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationCrafts;
+use App\Services\Execution\StationQualifications;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\Testing\TestReportService;
@@ -53,7 +54,7 @@ class WorkOrderTravelerController extends Controller
         }
         abort_unless($order->execution_release_id, 404);
         $stations = Workstation::where('line_id', $order->line_id)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
-            ->get(['id', 'name', 'code', 'is_active'])->keyBy('id');
+            ->get(['id', 'name', 'code', 'is_active', 'workstation_type_id'])->keyBy('id');
         $requestedStation = $request->has('workstation') ? $request->integer('workstation')
             : app(OperatorWorkstationSelection::class)->storedWorkstationId($request);
         $selectedStation = $isOperatorPage && $stations->get($requestedStation)?->is_active ? $requestedStation : null;
@@ -86,19 +87,23 @@ class WorkOrderTravelerController extends Controller
         $package = null;
         $unitLabel = null;
         $assignments = app(StationAssignments::class);
-        $permits = DB::table('execution_qualifications')->where('user_id', $actor->id)->whereDate('valid_until', '>=', today())
-            ->get(['workstation_id', 'approved_by'])->keyBy('workstation_id');
-        $crafts = StationCrafts::forUser($actor);
-        $stationAssignments = collect($plan['steps'])->mapWithKeys(function ($step) use ($card, $assignments, $stations, $permits, $graph, $selectedStation, $crafts) {
+        $qualified = StationQualifications::forStations($actor, $stations->where('is_active', true));
+        $permits = $stations->filter(fn ($station) => $qualified($station->id))
+            ->map(fn ($station) => ['workstation_id' => $station->id, 'approved_by' => $qualified($station->id, true)]);
+        $crafts = StationCrafts::forUser($actor, $stations);
+        $stationAssignments = collect($plan['steps'])->mapWithKeys(function ($step) use ($card, $assignments, $stations, $qualified, $graph, $selectedStation, $crafts) {
             $ids = StationAssignments::stationIds($step);
+            $capability = $step['capability_id'] ?? null;
             $choices = array_values(array_filter($ids, fn ($id) => $stations->get($id)?->is_active
                 && (! $graph || $selectedStation === null || $selectedStation === $id)
-                && ($permit = $permits->get($id)) && (! $step['critical'] || $permit->approved_by)
+                && $qualified($id, $step['critical'], $capability)
                 && StationCrafts::allows($crafts, $step, $id)));
             $actual = $card ? $assignments->actual($card, $step) : null;
 
             return [$step['number'] => ['actual' => $actual, 'choices' => $choices, 'operable' => $actual !== null
-                && StationCrafts::allows($crafts, $step, $actual)]];
+                && $qualified($actual, $step['critical'], $capability) && StationCrafts::allows($crafts, $step, $actual),
+                'qualified' => $actual !== null && $qualified($actual, false, $capability),
+                'critical_qualified' => $actual !== null && $qualified($actual, true, $capability)]];
         })->all();
         $firstTask = collect($desk['tasks'])->firstWhere('unit', $card?->serial_unit_id);
         if ($graph && $card) {

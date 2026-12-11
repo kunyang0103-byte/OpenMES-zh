@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\User;
+use App\Models\Workstation;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -72,21 +73,49 @@ class StationCrafts
             ->get(['g.qualification_id', 'c.id', 'c.name'])->groupBy('qualification_id');
     }
 
-    public static function forUser(User $actor): Collection
+    public static function forUser(User $actor, ?Collection $stations = null): array
     {
-        return self::validGrants($actor)->get(['q.workstation_id', 'g.craft_id'])
+        $direct = self::validGrants($actor)->get(['q.workstation_id', 'g.craft_id'])
             ->groupBy('workstation_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
+        $capabilities = self::capabilityGrants($actor)->get(['q.workstation_type_id', 'g.craft_id'])
+            ->groupBy('workstation_type_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
+        $stations = $capabilities->isEmpty() ? collect() : ($stations ?? Workstation::whereHas('line',
+            fn ($line) => $line->where('tenant_id', $actor->tenant_id))->get(['id', 'workstation_type_id']))->keyBy('id');
+
+        return [
+            'direct' => $direct, 'capabilities' => $capabilities, 'stations' => $stations,
+            'additional' => $stations->isEmpty() ? collect() : StationQualifications::additionalCapabilities($stations->keys()),
+        ];
     }
 
-    public static function allows(Collection $grants, array $step, int $station): bool
+    public static function allows(array $grants, array $step, int $station): bool
     {
-        return ! isset($step['craft_id']) || ($grants->get($station)?->contains((int) $step['craft_id']) ?? false);
+        if (! isset($step['craft_id']) || $grants['direct']->get($station)?->contains((int) $step['craft_id'])) {
+            return true;
+        }
+        $bench = $grants['stations']->get($station);
+
+        return $bench && StationQualifications::stepCapabilityIds($bench, $step['capability_id'] ?? null, $grants['additional']->get($station, collect()))
+            ->contains(fn ($capability) => $grants['capabilities']->get($capability)?->contains((int) $step['craft_id']));
     }
 
     public static function permitted(User $actor, array $step, int $station): bool
     {
-        return ! isset($step['craft_id'])
-            || self::validGrants($actor)->where('q.workstation_id', $station)->where('g.craft_id', $step['craft_id'])->exists();
+        if (! isset($step['craft_id']) || self::validGrants($actor)->where('q.workstation_id', $station)->where('g.craft_id', $step['craft_id'])->exists()) {
+            return true;
+        }
+        $bench = StationQualifications::station($actor, $station);
+
+        return $bench && self::capabilityGrants($actor)->where('g.craft_id', $step['craft_id'])
+            ->whereIn('q.workstation_type_id', StationQualifications::stepCapabilityIds($bench, $step['capability_id'] ?? null))->exists();
+    }
+
+    public static function capabilityGrants(User $actor): Builder
+    {
+        return StationQualifications::capabilities($actor)
+            ->join(StationQualifications::CRAFTS.' as g', 'g.capability_qualification_id', '=', 'q.id')
+            ->join('execution_crafts as c', 'c.id', '=', 'g.craft_id')
+            ->where('c.tenant_key', $actor->tenant_id ?? 0);
     }
 
     private static function validGrants(User $actor): Builder

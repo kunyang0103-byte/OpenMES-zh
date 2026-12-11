@@ -9,18 +9,19 @@ const route = '/admin/station-terminals';
 const selectClass = 'min-h-10 w-full rounded-om-sm border border-om-line bg-om-card px-3 text-sm text-om-ink';
 
 function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
-    const form = useForm({ station: '', replace: false });
+    const form = useForm({ station: '', replace: false, label: '' });
     const { confirm, dialog } = useConfirm();
     const [unbinding, setUnbinding] = useState(null);
     const selected = stations.find((station) => String(station.id) === form.data.station);
     const current = stations.find((station) => station.id === thisBrowserStation);
     const otherBinding = thisBrowserStation && thisBrowserStation !== selected?.id;
+    const replacesCurrent = Boolean(thisBrowserStation && thisBrowserStation === selected?.id);
     const boundStations = stations.filter((station) => station.bound_at);
 
     function unlink(id, name) {
         confirm({
-            title: __('Unbind the terminal at :station?', { station: name }),
-            body: __('The current worker will be signed out. An administrator must bind a browser before scanning can resume.'),
+            title: `解绑 ${name} 的全部终端？`,
+            body: '该工位所有终端的在岗会话将结束。',
             confirmLabel: __('Unbind'),
         }, () => {
             setUnbinding(id);
@@ -30,7 +31,7 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
 
     function bind(event) {
         event.preventDefault();
-        if (!selected || otherBinding || form.processing || unbinding !== null || (selected.bound_at && !form.data.replace)) return;
+        if (!selected || otherBinding || form.processing || unbinding !== null || (replacesCurrent && !form.data.replace)) return;
         form.post(`${route}/${selected.id}/bind`, { preserveScroll: true });
     }
 
@@ -43,22 +44,27 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
             <form onSubmit={bind} className="max-w-xl space-y-3">
                 <label htmlFor="station-binding" className="block text-sm font-medium">{__('Workstation')}</label>
                 <select id="station-binding" className={selectClass} value={form.data.station} disabled={form.processing || unbinding !== null}
-                    onChange={(event) => form.setData({ station: event.target.value, replace: false })}>
+                    onChange={(event) => form.setData({ ...form.data, station: event.target.value, replace: false })}>
                     <option value="">{__('Select workstation')}</option>
                     {stations.map((station) => (
                         <option key={station.id} value={station.id}>{station.code} · {station.name} · {station.line}</option>
                     ))}
                 </select>
-                {selected?.bound_at && !otherBinding && (
+                {selected && !otherBinding && <label className="block text-sm font-medium">
+                    终端名称/编号（可选）
+                    <input type="text" className={`${selectClass} block w-full`} maxLength={80} value={form.data.label}
+                        onChange={(event) => form.setData('label', event.target.value)} />
+                </label>}
+                {replacesCurrent && (
                     <label className="flex items-center gap-2 text-sm">
                         <input type="checkbox" checked={form.data.replace} disabled={form.processing || unbinding !== null}
                             onChange={(event) => form.setData('replace', event.target.checked)} />
-                        {__('Replace the previous terminal and sign out its worker')}
+                        替换本机绑定并结束本机在岗会话
                     </label>
                 )}
                 {selected && otherBinding && <p className="text-sm text-om-muted">{__('Unbind the current workstation before moving this browser to another one.')}</p>}
                 <Button type="submit" loading={form.processing} aria-busy={form.processing}
-                    disabled={!selected || otherBinding || unbinding !== null || (selected.bound_at && !form.data.replace)}>
+                    disabled={!selected || otherBinding || unbinding !== null || (replacesCurrent && !form.data.replace)}>
                     {__('Bind this browser')}
                 </Button>
                 {Object.values(form.errors).map((error) => <p key={error} role="alert" className="text-sm text-om-blocked">{error}</p>)}
@@ -67,7 +73,7 @@ function TerminalBinding({ stations, thisBrowserStation, orphanedBindings }) {
                 <ul className="max-w-xl divide-y divide-om-line border-t border-om-line">
                     {boundStations.map((station) => (
                         <li key={station.id} className="flex items-center justify-between gap-3 py-2">
-                            <span className="text-sm">{station.code} · {station.name}</span>
+                            <span className="text-sm">{station.code} · {station.name} · 已绑定 {station.bound_count} 台</span>
                             <Button size="sm" variant="outline" loading={unbinding === station.id} aria-busy={unbinding === station.id}
                                 disabled={form.processing || unbinding !== null} onClick={() => unlink(station.id, station.code)}>{__('Unbind')}</Button>
                         </li>

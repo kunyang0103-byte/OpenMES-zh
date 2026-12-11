@@ -123,7 +123,7 @@ class UpdateUserRequest extends StoreUserRequest
 
     protected function emailUniqueness(): mixed
     {
-        return Rule::unique('users', 'email')->ignore($this->currentUser()?->id);
+        return Rule::unique('users', 'email')->withoutTrashed()->ignore($this->currentUser()?->id);
     }
 
     protected function workerCodeUniqueness(): mixed

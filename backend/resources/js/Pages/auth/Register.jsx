@@ -27,13 +27,13 @@ export default function Register() {
 
     const submit = (e) => {
         e.preventDefault();
+        form.transform((data) => ({ ...data, email: data.email.trim() || null }));
         form.post('/register');
     };
 
     const isDisabled =
         !form.data.name ||
         !form.data.username ||
-        !form.data.email ||
         !form.data.password ||
         !form.data.password_confirmation;
 
@@ -93,7 +93,7 @@ export default function Register() {
                 {/* Email */}
                 <TextField
                     className="mb-4"
-                    label={__('Email')}
+                    label="邮箱（可选）"
                     type="email"
                     id="email"
                     name="email"
@@ -101,7 +101,6 @@ export default function Register() {
                     onChange={(v) => form.setData('email', v)}
                     error={form.errors.email}
                     autoComplete="email"
-                    required
                 />
 
                 {/* Password */}

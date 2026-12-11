@@ -757,23 +757,29 @@ Require existing line visibility for the display and `execution.supervise` for s
 
 | Method | Path relative to `/api/mes/v1/settings` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/station-terminals` | `List & {line_id?:Id,bound?:boolean}` | `Page<TerminalBinding>` |
-| POST | `/station-terminals/{station}/bind` | `{replace?:boolean}` | `{binding:TerminalBinding,terminal_url:"/mes/terminal"}` |
-| DELETE | `/station-terminals/{station}/binding` | — | `TerminalBinding` |
+| GET | `/terminals` | `TerminalFilters` | `TerminalRoster` |
+| GET | `/station-terminals` | `List & TerminalFilters` | `Page<TerminalBinding>` with top-level `TerminalRoster` keys |
+| POST | `/terminals/{station}/bind` or `/station-terminals/{station}/bind` | `{replace?:boolean,label?:S(80)\|null,replace_terminal_id?:Id\|null}` | `TerminalBindResult` |
+| DELETE | `/terminals/{station}/binding` or `/station-terminals/{station}/binding` | `{terminal_id?:Id\|null}` | `TerminalBinding` |
+| DELETE | `/terminals/bindings/{terminal}` | — | `{id:Id,workstation_id:Id,label:string\|null}` |
 | GET | `/user-badges` | `List & {assigned?:boolean}` | `Page<BadgeAssignment>` |
 | POST | `/user-badges/{user}` | `{badge_code:ScanCode}` or `{generate:true}` | `{assignment:BadgeAssignment,generated_code:string\|null}` |
 | DELETE | `/user-badges/{user}` | — | `BadgeAssignment` |
-| GET | `/users` | `List & {account_type?:AccountType,role?:S(100)}` | `Page<ManagedUser>` |
+| GET | `/users` | `List & {account_type?:AccountType,role?:S(100),line_id?:Id}` | `Page<ManagedUser>` |
 | POST | `/users` | `UserInput` | `ManagedUser` · 201 |
+| POST | `/users/batch` | `BatchUserInput` | `{created_count:Count,users:ManagedUser[]}` · 201 |
 | GET | `/users/{id}` | — | `ManagedUser` |
-| PATCH | `/users/{id}` | `Patch<UserProfile>` | `ManagedUser` |
+| PUT, PATCH | `/users/{id}` | `Patch<UserProfile>` | `ManagedUser` |
 | PUT | `/users/{id}/roles` | `{role_ids:Id[]}` | `ManagedUser` |
 | GET | `/roles` | `List` | `Page<Role>` |
-| GET | `/people` | — | `ActorRef[]` |
-| GET | `/qualifications` | `{workstation_id?:Id,user_id?:Id,line_id?:Id}` | `{items:StationQualification[],users:PersonRef[],workstations:WorkstationRef[]}` |
-| POST | `/qualifications` | `{user_id:Id,workstation_id:Id,valid_until:Date,approve_critical?:boolean}` | `StationQualification` |
-| POST | `/qualifications/{qualification}/approve` | — | `StationQualification` |
+| GET | `/people` | — | `PersonRef[]` |
+| GET | `/qualifications` | `{workstation_id?:Id,user_id?:Id,line_id?:Id,capability_id?:Id}` | `Qualifications` |
+| POST | `/qualifications` | `{user_id:Id,workstation_id:Id,valid_until:Date,approve_critical?:boolean}` | `StationQualification & {created_at:string\|null}` |
+| POST | `/qualifications/{qualification}/approve` | — | `StationQualification & {created_at:string\|null}` |
 | DELETE | `/qualifications/{qualification}` | — | `{id:Id}` |
+| POST | `/capability-qualifications` | `{user_id:Id,workstation_type_id:Id,valid_until:Date,craft_ids?:Id[],approve_critical?:false}` | `CapabilityQualification & {created_at:string}` |
+| POST | `/capability-qualifications/{qualification}/approve` | — | `CapabilityQualification & {created_at:string}` |
+| DELETE | `/capability-qualifications/{qualification}` | — | `{id:Id}` |
 | GET | `/label-templates` | `List & {type?:LabelType,is_active?:boolean}` | `Page<Label>` |
 | POST | `/label-templates` | `LabelInput` | `Label` · 201 |
 | GET | `/label-templates/{id}` | — | `Label` |
@@ -793,15 +799,45 @@ Require existing line visibility for the display and `execution.supervise` for s
 | GET | `/audit-logs` | `List & {entity_type?:S(100),entity_id?:Id,user_id?:Id,action?:AuditAction,start_date?:Date,end_date?:Date}` | `Page<AuditEntry>` |
 
 ```text
-TerminalBinding = {station:Station,bound:boolean,bound_at:Time|null,expires_at:Time|null,active_worker:ActorRef|null}
-BadgeAssignment = {user_id:Id,name:string,username:string,personnel_code:string|null,eligible:boolean,assigned:boolean}
+TerminalFilters = {q?:S(120),line_id?:Id,bound?:boolean}
+TerminalRoster = {lines:CodeRef[],stations:TerminalBinding[],workers:BadgeAssignment[],
+                  this_browser_station:Id|null,this_browser_terminal_id:Id|null}
+TerminalStation = Station & {execution_capacity:Count}
+TerminalDevice = {id:Id,label:string|null}
+TerminalBinding = {station:TerminalStation,bound:boolean,bound_at:Time|null,expires_at:Time|null,
+                   active_worker:ActorRef|null,bound_count:Count,terminals:TerminalDeviceBinding[]}
+TerminalDeviceBinding = TerminalDevice & {bound_at:Time,expires_at:Time,active_worker:ActorRef|null,is_this_browser:boolean}
+TerminalBindResult = {station:TerminalStation,binding:TerminalBinding,terminal:TerminalDevice,
+                      terminal_url:"/mes/terminal",redirect:"/mes/terminal"}
+BadgeAssignment = {user_id:Id,name:string,username:string,personnel_code:string|null,eligible:boolean,assigned:boolean,
+                   can_operate_station:boolean,can_material_sign:boolean,can_countersign:boolean}
 AccountType = "user"|"workstation"
-UserProfile = {name:S(255),username:S(255),email:S(255),account_type:AccountType,workstation_id?:Id|null,
-               worker_id?:Id|null,line_ids?:Id[],force_password_change?:boolean}
-UserInput = UserProfile & {password:S(512),role_ids:Id[]}
-ManagedUser = {id:Id,name:string,username:string,email:string,account_type:AccountType,workstation_id:Id|null,
-               worker_id:Id|null,line_ids:Id[],force_password_change:boolean,roles:Role[],last_login_at:Time|null}
+ExecutionGrant = "execution.operate"|"execution.material_sign"|"execution.engineer"|"execution.quality"|
+                 "execution.fqc"|"execution.supervise"|"execution.ship"|"execution.device"
+UserAssignments = {workstation_id?:Id|null,line_ids?:Id[],force_password_change?:boolean,
+                   role_ids?:Id[],roles?:S(100)[],role?:S(100)|null,
+                   execution_grants?:ExecutionGrant[],permissions?:ExecutionGrant[]}
+UserProfile = UserAssignments & {name:S(255),username:S(255),email?:string|null,account_type:AccountType,worker_id?:Id|null}
+UserInput = UserProfile & {password:S(512)}
+BatchUserDefaults = UserAssignments & {account_type?:AccountType}
+BatchUserRow = BatchUserDefaults & {name:S(255),username:S(255),email?:string|null,password?:string|null}
+BatchUserInput = BatchUserDefaults & {default_password?:string|null,users:BatchUserRow[]}
+ManagedUser = {id:Id,name:string,username:string,email:string|null,account_type:AccountType,workstation_id:Id|null,
+               worker_id:Id|null,line_ids:Id[],lines:CodeRef[],force_password_change:boolean,roles:Role[],
+               execution_grants:ExecutionGrant[],last_login_at:Time|null}
 Role = {id:Id,name:string,permissions:string[]}
+PersonRef = ActorRef & {username:string}
+WorkstationRef = CodeRef & {line_id:Id,line_code:string|null,line_name:string|null}
+Qualification = {id:Id,user_id:Id,assigned_by:Id,approved_by:Id|null,valid_until:Date,updated_at:string|null}
+StationQualification = Qualification & {workstation_id:Id}
+CapabilityQualification = Qualification & {tenant_key:Count,workstation_type_id:Id}
+QualificationNames = {user_name:string,username:string,assigned_by_name:string|null,approved_by_name:string|null}
+StationQualificationItem = StationQualification & QualificationNames &
+                           {workstation_code:string,workstation_name:string,line_id:Id,line_code:string,line_name:string}
+CapabilityQualificationItem = Qualification & QualificationNames &
+                              {workstation_type_id:Id,capability_code:string,capability_name:string,craft_ids:Id[]}
+Qualifications = {items:StationQualificationItem[],users:(PersonRef & {line_ids:Id[]})[],workstations:WorkstationRef[],
+                  capability_items:CapabilityQualificationItem[],capabilities:CodeRef[],crafts:{id:Id,name:string}[]}
 LabelType = "work_order"|"finished_goods"|"workstation_step"|"pallet"|"serial_unit"|"carton"|"material_lot"
 LabelField = "wo_number"|"pallet_no"|"carton_no"|"serial_no"|"psn"|"product"|"quantity"|"barcode"|
              "qr"|"lot"|"material"|"status"|"supplier_lot"|"location"|"prod_date"
@@ -831,7 +867,19 @@ Lot sequence settings require a personal account with the Admin role, `execution
 
 Each purpose has at most one active rule per product and one global fallback. A null product selects the global fallback. A pattern must contain exactly one `[seq]` token. Simple mode requires a prefix. Preview renders the supplied counter without saving or applying period resets. Creation defaults to purpose `lot`, 4 digits, counter 1, and no reset. Updates require at least one field. When supplied in an update, purpose, reset period, pad size, next number, and year prefix must be non-null. Updating a counter or changing its reset period initializes the counter for the current period. Deletion is soft and frees the slot. Duplicate rules return 422 with a `product_type_id` error, or 409 on a database uniqueness conflict. Missing or foreign IDs return 404.
 
-Binding and badge administration require Admin and tenant-scoped targets. Bind from the physical station browser, set the device cookie, invalidate the personal session, and return the terminal URL in JSON. The SPA offers the terminal as an explicit next action. Unbind or revoke invalidates active badge work. Return a generated badge code once over the response, and omit raw codes from normal reads and audit. User and role writes apply current user-management policy and role assignment scope, and workstation accounts require an eligible workstation. Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Station and badge administration](../backend/app/Http/Controllers/Web/Admin/StationTerminalController.php) · [User API](../backend/app/Http/Controllers/Api/V1/UserController.php) · [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
+Terminal and badge administration require Admin and tenant-scoped targets. Both terminal GETs filter active workstations on active lines by `line_id`, code or name (`q`), and whether at least one binding is active (`bound`). Use `bound=1` or `bound=0` as query values. `/terminals` returns the full filtered roster in `data`. `/station-terminals` returns a paginated `data` array and `meta`, with `lines`, `stations`, `workers`, `this_browser_station` and `this_browser_terminal_id` at the top level. On that alias, `stations` repeats the current page, while `lines` and `workers` cover the tenant roster. The browser IDs come from the active binding cookie and may refer to a workstation outside the filter or page. Each station lists its unexpired bindings in terminal ID order. The summary fields `bound_at`, `expires_at` and `active_worker` use the browser's binding when present and the first active binding otherwise. The station reports additional capability IDs in `capability_ids` and its primary type in `workstation_type_id`. [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
+
+Bind from the physical station browser. A browser without an active binding can add a terminal to an already-bound workstation. The label is optional. `replace_terminal_id` explicitly selects a terminal on that workstation to replace. A browser already bound to the target must send `replace:true` to renew its own binding, which takes precedence over `replace_terminal_id`. A browser bound to another workstation must be unbound first. Binding conflicts return 409 `STATE_CONFLICT`. A successful bind sets the 90-day `station_terminal` cookie, invalidates the personal login, rotates CSRF and returns `X-CSRF-TOKEN` and the terminal URL. Replacing or unbinding a terminal closes its active badge session. The station binding DELETE unbinds all its terminals when `terminal_id` is omitted or null and only that terminal when given. The terminal ID DELETE unbinds one device. Either DELETE clears the browser cookie when it removes that browser's own active binding. Badge revocation also ends the affected worker's terminal session. Return a generated badge code once over the response and omit raw codes from normal reads and audit. [Binding service](../backend/app/Services/Execution/StationBadgeAccess.php)
+
+The qualifications GET returns direct workstation grants in `items` and workstation-type grants in `capability_items`. `user_id` filters both lists. `workstation_id` and `line_id` filter `items`, and `capability_id` filters `capability_items`. The selector lists include tenant personal accounts with their line IDs, active workstations on active tenant lines, active capability types available to the tenant, and tenant craft definitions. Capability assignments and deletions require Admin or `execution.supervise`. Assignment upserts by tenant, user and `workstation_type_id`, requires an active capability and an expiry of today or later, and clears any prior approval. Supply up to 1,000 distinct tenant `craft_ids` to replace the craft grants in the same transaction. An empty list clears them and omission preserves them. Fetch `GET /qualifications` for the resulting `craft_ids`. [Qualification request](../backend/app/Http/Requests/Api/Mes/Core/QualificationRequest.php) · [Capability qualification service](../backend/app/Services/Execution/StationQualifications.php)
+
+Critical capability approval uses the separate `/capability-qualifications/{qualification}/approve` write. Sending `approve_critical:true` on assignment returns 422. An Admin or a holder of `execution.engineer` or `execution.quality` may approve a current qualification when another person assigned it and another person holds it. The direct-workstation approval endpoint also requires an independent reviewer with `execution.engineer` or `execution.quality`. Where execution requires qualification, a valid direct workstation grant or a valid grant for the applicable capability can qualify the operator. If a step specifies `capability_id`, a capability grant must match that type on the workstation. Critical work requires approval of the qualifying grant. Operations that enforce a step's craft requirement also check for that craft on a valid direct or applicable capability grant. [Direct qualification service](../backend/app/Services/Execution/UnitQualityService.php) · [Execution assignment checks](../backend/app/Services/Execution/StationAssignments.php) · [Craft checks](../backend/app/Services/Execution/StationCrafts.php)
+
+Email may be omitted, null or blank at user creation, including batch creation and the legacy web registration form. The server trims email strings, stores blank addresses as null, and validates nonempty addresses for format, the 255-character limit and uniqueness across non-deleted accounts. A user update preserves email when the field is omitted and clears it when the value is null or blank. Managed users return `email: null` when unset. User and role writes apply the current user-management policy and tenant scope. Workstation accounts require an eligible active workstation and the `Operator` role, with personal execution grants reserved for personal accounts. [User validation](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Registration validation](../backend/app/Http/Requests/RegisterRequest.php) · [Nullable email migration](../backend/database/migrations/2026_12_11_090200_make_users_email_nullable.php)
+
+`POST /users/batch` is an Admin-only creation request for 1–200 rows. Each row supplies its own `name` and `username` and uses its own password or `default_password`, subject to the configured password rules and 512-character limit. Blank passwords are treated as absent. Common account options can be set at the top level and overridden per row. The defaults are `account_type:"user"` and `force_password_change:true`. A row's role option replaces inherited `role_ids`, `roles` or `role` as a group. Its grant option likewise replaces inherited `execution_grants` or `permissions`. A personal account row that overrides a workstation account default drops the inherited workstation ID. Role lists allow up to 100 entries, and line lists allow up to 1,000 distinct IDs. Duplicate usernames and duplicate nonempty emails within the batch are validation errors. All users, roles, line assignments and direct grants commit in one transaction, with returned users in request order. A failed row rolls back the batch. Row-level validation errors use paths such as `users.0.username` and `users.1.workstation_id`. [Settings request](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
+
+Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
 
 ## Canonical JSON Schemas
 
