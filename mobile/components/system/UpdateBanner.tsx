@@ -32,7 +32,7 @@ export function UpdateBanner() {
             {t('UPDATE AVAILABLE').toUpperCase()}
           </Mono>
           <Text style={styles.versionLine}>
-            OpenMES v{data.latest_version}
+            AxisOne Skip v{data.latest_version}
           </Text>
           <Text style={styles.notes}>
             {t('Tap to view changelog and apply on web.')}

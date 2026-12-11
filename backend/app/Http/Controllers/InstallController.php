@@ -416,7 +416,7 @@ class InstallController extends Controller
         }
 
         $adminConfig = session('install_admin_config', [
-            'site_name' => 'OpenMES',
+            'site_name' => config('app.name'),
             'site_url' => 'http://localhost',
             'admin_username' => '',
             'admin_email' => '',
@@ -448,7 +448,7 @@ class InstallController extends Controller
 
         $validated = $request->validated();
 
-        $validated['site_name'] = $validated['site_name'] ?? 'OpenMES';
+        $validated['site_name'] = $validated['site_name'] ?? config('app.name');
         $validated['site_url'] = $validated['site_url'] ?? 'http://localhost';
 
         session([

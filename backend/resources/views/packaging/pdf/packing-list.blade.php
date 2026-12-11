@@ -100,6 +100,6 @@
 <table class="sig">
     <tr><td>{{ __('Packed by') }}</td><td>{{ __('Checked by') }}</td><td>{{ __('Received by') }}</td></tr>
 </table>
-<div class="foot">{{ __('Packing list') }} {{ $p['pallet_no'] }} · OpenMES</div>
+<div class="foot">{{ __('Packing list') }} {{ $p['pallet_no'] }} · AxisOne Skip</div>
 </body>
 </html>

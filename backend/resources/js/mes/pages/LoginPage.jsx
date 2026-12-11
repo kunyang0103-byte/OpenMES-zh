@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Factory, KeyRound, ScanBarcode } from 'lucide-react';
+import { ArrowRight, KeyRound, ScanBarcode } from 'lucide-react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import { Brand } from '../layouts/MesShell.jsx';
 import { AnimatedTabs, PageTransition } from '../components/MotionPrimitives.jsx';
@@ -100,16 +100,18 @@ export default function LoginPage() {
     return (
         <div className="mes-login">
             <aside className="mes-login__side">
-                <Brand />
+                <Brand variant="dark" />
                 <div className="mes-login__side-content">
-                    <div className="mes-login__side-mark"><Factory size={56} strokeWidth={1.4} aria-hidden="true" /></div>
+                    <div className="mes-login__side-mark">
+                        <img src="/logo_open_mes_mark.png" alt="" aria-hidden="true" className="mes-login__side-emblem" />
+                    </div>
                     <h2>车间生产工作台</h2>
                     <p>查看生产计划、现场作业与质量记录。</p>
                 </div>
             </aside>
             <main className="mes-login__body">
                 <PageTransition className="mes-login__form-wrap">
-                    <div className="mes-login__mobile-brand"><Brand /></div>
+                    <div className="mes-login__mobile-brand"><Brand variant="light" /></div>
                     <h1>{credential.title}</h1>
                     {mode === 'twoFactor' && <p className="mes-muted">输入验证器中的六位验证码，或使用恢复码。</p>}
                     {mode === 'changePassword' && <p className="mes-muted">设置新密码后即可进入工作台。</p>}

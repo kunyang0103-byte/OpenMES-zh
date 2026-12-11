@@ -784,7 +784,7 @@ fn resolve_backend(app: &AppHandle) -> Result<String, String> {
     if let Ok(res) = app.path().resource_dir().map(deverbatim) {
         let bundled = res.join("backend");
         if bundled.join("artisan").is_file() {
-            emit_progress(app, "Rozpakowywanie OpenMES (pierwsze uruchomienie)…");
+            emit_progress(app, "Rozpakowywanie AxisOne Skip (pierwsze uruchomienie)…");
             copy_dir(&bundled, &target).map_err(|e| format!("Kopiowanie backendu: {e}"))?;
             return Ok(target.to_string_lossy().into_owned());
         }
@@ -796,7 +796,7 @@ fn resolve_backend(app: &AppHandle) -> Result<String, String> {
         return Ok(cfg.backend_dir);
     }
     find_backend(app).ok_or_else(|| {
-        "Nie znaleziono backendu OpenMES (brak wbudowanego zasobu).".to_string()
+        "Nie znaleziono backendu AxisOne Skip (brak wbudowanego zasobu).".to_string()
     })
 }
 
@@ -1126,7 +1126,7 @@ fn open_settings_window(app: &AppHandle) {
         "settings",
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("OpenMES Desktop — ustawienia")
+    .title("AxisOne Skip Desktop — ustawienia")
     .inner_size(940.0, 700.0)
     .build();
 }
@@ -1689,7 +1689,7 @@ pub fn run() {
         .setup(|app| {
             // Tray: jedyne miejsce, z którego naprawdę wyłącza się aplikację
             // (i serwer). Zamknięcie okna tylko chowa panel.
-            let show = MenuItem::with_id(app, "show", "Pokaż OpenMES", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Pokaż AxisOne Skip", true, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Ustawienia", true, None::<&str>)?;
             let quit = MenuItem::with_id(
                 app,
@@ -1701,7 +1701,7 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show, &settings, &quit])?;
             TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("OpenMES Desktop")
+                .tooltip("AxisOne Skip Desktop")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| match event.id.as_ref() {

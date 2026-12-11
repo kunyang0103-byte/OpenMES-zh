@@ -3,14 +3,17 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{ __('Offline — OpenMES') }}</title>
+    <title>{{ __('Offline — AxisOne Skip') }}</title>
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
     <link rel="manifest" href="/manifest.json">
-    <meta name="theme-color" content="#1e40af">
+    <meta name="theme-color" content="#fe5d02">
     @vite(['resources/css/app.css'])
 </head>
 <body class="bg-gray-100 min-h-screen flex items-center justify-center p-4">
     <div class="text-center max-w-sm">
-        <img src="/logo_open_mes.png" alt="OpenMES" class="h-14 mx-auto mb-8 opacity-60">
+        <img src="/logo_open_mes.png" alt="AxisOne Skip" class="h-14 mx-auto mb-8 opacity-60">
         <div class="bg-white rounded-xl shadow-md p-8">
             <svg class="w-12 h-12 mx-auto mb-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
-import { Activity, ArrowLeft, Factory, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
+import { Activity, ArrowLeft, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AnimatedNumber, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
@@ -24,7 +24,8 @@ const boardStyle = `
     .mes-tv__header,.mes-tv__controls,.mes-tv__line-head,.mes-tv__details { display:flex; align-items:center; flex-wrap:wrap; gap:.65rem 1rem; }
     .mes-tv__header,.mes-tv__line-head { justify-content:space-between; }
     .mes-tv__title { display:flex; align-items:center; gap:.75rem; font-size:clamp(1.65rem,3vw,3.1rem); font-weight:760; }
-    .mes-tv__title svg,.mes-tv__live { color:var(--tv-accent); }
+    .mes-tv__brand { width: 1.15em; height: 1.15em; object-fit: contain; flex: none; }
+    .mes-tv__live { color:var(--tv-accent); }
     .mes-tv__controls { align-items:flex-end; padding:.85rem; background:var(--tv-panel); border:1px solid var(--tv-border); border-radius:.65rem; }
     .mes-tv .mes-tv__controls .mes-button,.mes-tv .mes-tv__controls .mes-input,.mes-tv__header .mes-button { color:var(--tv-text); background:var(--tv-panel); border:1px solid var(--tv-border); }
     .mes-tv .mes-tv__controls .mes-input::placeholder { color:var(--tv-muted); opacity:1; }
@@ -165,7 +166,7 @@ export default function WallboardPage() {
     return <main className="mes-tv mes-stack" data-theme={theme} data-fullscreen={fullscreen}>
         <style>{boardStyle}</style>
         <header className="mes-tv__header">
-            <h1 className="mes-tv__title"><Factory size={32} aria-hidden="true" />生产电视大屏</h1>
+            <h1 className="mes-tv__title"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" className="mes-tv__brand" />生产电视大屏</h1>
             <div className="mes-tv__details">
                 <span className="mes-tv__live"><Activity size={16} aria-hidden="true" className="inline" /> {paused ? '轮询已暂停' : '实时轮询 · 15s'}</span>
                 <span className="mes-tv__meta">更新 <time dateTime={snapshot.data?.as_of}>{snapshot.data?.as_of ? new Date(snapshot.data.as_of).toLocaleTimeString('zh-CN', { hour12: false }) : '—'}</time></span>

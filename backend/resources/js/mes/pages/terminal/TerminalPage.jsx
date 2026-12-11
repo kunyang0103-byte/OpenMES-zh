@@ -290,7 +290,7 @@ function StationCockpit({ model }) {
     return <main className="st-terminal">
         <header className="st-top">
             <div className="st-station">
-                <div className="st-brand"><ScanBarcode size={23} /></div>
+                <div className="st-brand"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
                 <div><div className="st-kicker">{station.line_name}</div><h1>{station.name} <span>{station.code}</span></h1></div>
             </div>
             <div className="st-top-actions">

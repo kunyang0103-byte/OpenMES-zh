@@ -258,7 +258,7 @@ export function TabletSidebar(props: DrawerContentComponentProps) {
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.scrollInner} showsVerticalScrollIndicator={false}>
         {/* Logo */}
         <View style={[styles.logoWrap, collapsed ? styles.centerX : styles.logoExpanded, !collapsed && styles.logoRow]}>
-          <BrandLogo size={collapsed ? 20 : 24} />
+          <BrandLogo size={collapsed ? 20 : 24} markOnly={collapsed} />
           {!collapsed && appVersion ? (
             <View style={[styles.versionChip, { borderColor: palette.border }]}>
               <Mono size={9} color={palette.textFaint}>{appVersion}</Mono>

@@ -168,12 +168,16 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
 .mes-skip-link { position: fixed; z-index: 15; top: .5rem; left: .5rem; min-height: var(--mes-touch); padding: .6rem 1rem; background: #fff; border-radius: 8px; transform: translateY(-200%); }
 .mes-skip-link:focus { transform: none; }
 .mes-sidebar { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--color-mes-navy); color: #fff; }
-.mes-brand { display: flex; align-items: center; gap: .8rem; }
-.mes-brand__mark { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border-radius: 10px; background: var(--color-mes-teal); color: #fff; }
-.mes-brand__text { display: grid; white-space: nowrap; }
-.mes-brand__text strong { font-size: 1.125rem; font-weight: 780; }
-.mes-brand__text small { font-size: .75rem; color: #bfd1e3; }
-.mes-sidebar > .mes-brand { min-height: 76px; padding: .9rem; border-bottom: 1px solid #ffffff19; }
+.mes-brand { display: flex; align-items: center; }
+.mes-brand__full { display: grid; min-width: 0; gap: .125rem; }
+.mes-brand__logo { display: block; height: 44px; width: auto; max-width: 100%; object-fit: contain; object-position: left center; }
+.mes-brand__sub { font-size: .75rem; color: #bfd1e3; }
+.mes-brand__mark { display: none; width: 40px; height: 40px; flex: none; }
+.mes-brand__mark img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.mes-sidebar > .mes-brand { min-height: 76px; padding: .65rem .9rem; border-bottom: 1px solid #ffffff19; }
+.mes-shell--collapsed .mes-sidebar > .mes-brand { justify-content: center; }
+.mes-shell--collapsed .mes-sidebar .mes-brand__full { display: none; }
+.mes-shell--collapsed .mes-sidebar .mes-brand__mark { display: block; }
 .mes-navigation { display: grid; gap: .35rem; padding: .85rem .65rem; }
 .mes-sidebar .mes-navigation { overflow: auto; }
 .mes-nav-group__toggle, .mes-nav-link { position: relative; isolation: isolate; display: flex; align-items: center; gap: .625rem; width: 100%; min-height: var(--mes-touch); padding: .55rem .65rem; border-radius: 8px; text-align: left; font-size: .875rem; transition: background var(--mes-transition), color var(--mes-transition); }
@@ -187,7 +191,7 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
 .mes-nav-link__active { position: absolute; inset: 0; z-index: -1; border-radius: 8px; background: var(--color-mes-teal-hover); }
 .mes-sidebar__footer { margin-top: auto; padding: .75rem; border-top: 1px solid #ffffff19; }
 .mes-sidebar__footer .mes-button { justify-content: flex-start; gap: .65rem; width: 100%; color: #e6eff8; padding-inline: .55rem; }
-.mes-shell--collapsed .mes-sidebar :is(.mes-brand__text, .mes-nav-label, .mes-nav-group__chevron) {
+.mes-shell--collapsed .mes-sidebar :is(.mes-nav-label, .mes-nav-group__chevron) {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -246,7 +250,8 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
     background-size: auto, 38px 38px, 38px 38px, auto;
 }
 .mes-login__side-content { align-self: center; margin-bottom: 3rem; }
-.mes-login__side-mark { display: grid; place-items: center; width: 96px; height: 96px; margin-bottom: 1.75rem; color: #99f6e4; border: 1px solid #99f6e44d; border-radius: 20px; background: #ffffff0d; }
+.mes-login__side-mark { display: grid; place-items: center; width: 96px; height: 96px; margin-bottom: 1.75rem; border: 1px solid #ffffff26; border-radius: 20px; background: #ffffff12; }
+.mes-login__side-emblem { display: block; width: 76px; height: 76px; object-fit: contain; }
 .mes-login__side h2 { font-size: clamp(1.75rem, 3vw, 2.75rem); font-weight: 700; line-height: 1.3; }
 .mes-login__side p { margin-top: .85rem; color: #d2e1ed; }
 .mes-login__body { display: grid; place-items: center; padding: clamp(1.25rem, 5vw, 4rem); background: #fff; }
@@ -291,7 +296,7 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
     .mes-login { grid-template-columns: minmax(0, 1fr); }
     .mes-login__side { display: none; }
     .mes-login__mobile-brand { display: block; margin-bottom: .6rem; }
-    .mes-login__mobile-brand .mes-brand__text small { color: var(--mes-muted); }
+    .mes-login__mobile-brand .mes-brand__sub { color: var(--mes-muted); }
     .mes-login__body { align-items: start; padding-block: 2rem; }
 }
 

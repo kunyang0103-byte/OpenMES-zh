@@ -42,6 +42,18 @@ async function find(selector) {
 }
 
 describe('MES navigation', () => {
+    it('uses the AxisOne Skip lockup and collapsed sidebar mark', async () => {
+        await mount('/mes/engineering/products', ['execution.engineer']);
+        const logo = await find('.mes-sidebar .mes-brand__full img[alt="AxisOne Skip"]');
+        expect(logo.getAttribute('src')).toBe('/logo_open_mes_dark.png');
+        expect(container.querySelector('.mes-shell--collapsed')).toBeNull();
+
+        const collapse = await find('button[aria-label="收起侧栏"]');
+        await act(async () => collapse.click());
+        const mark = await find('.mes-shell--collapsed .mes-sidebar .mes-brand__mark img[alt="AxisOne Skip"]');
+        expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
+    });
+
     it('toggles a sidebar group without changing the URL or remounting the page', async () => {
         const path = '/mes/engineering/products?q=bolt';
         await mount(path, ['execution.engineer']);
@@ -83,6 +95,16 @@ describe('MES navigation', () => {
         expect(window.location.pathname).toBe('/mes/login');
         expect(window.history.state.usr.from).toBe('/orders/123?tab=inspection');
         expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses the dark lockup and mark on the login side and the light lockup on mobile', async () => {
+        await mount('/mes/login', [], { authenticated: false });
+        const dark = await find('.mes-login__side .mes-brand__logo[alt="AxisOne Skip"]');
+        const light = await find('.mes-login__mobile-brand .mes-brand__logo[alt="AxisOne Skip"]');
+        const mark = await find('.mes-login__side .mes-login__side-emblem[alt=""][aria-hidden="true"]');
+        expect(dark.getAttribute('src')).toBe('/logo_open_mes_dark.png');
+        expect(light.getAttribute('src')).toBe('/logo_open_mes.png');
+        expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
     });
 
     it('keeps an unauthorized trace lookup in its explicitly requested view', async () => {
@@ -144,6 +166,8 @@ describe('MES navigation', () => {
             return Response.json({ station: { id: 1, name: '工位一' }, revision: 0, worker: null });
         } });
         expect((await find('main h1')).textContent).toContain('工位一');
+        const mark = await find('.st-brand img[alt="AxisOne Skip"]');
+        expect(mark.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         expect(container.querySelector('.mes-shell')).toBeNull();
         expect(window.location.pathname).toBe('/mes/terminal');
     });

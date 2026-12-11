@@ -83,7 +83,8 @@ export default function OperatorLayout({ children, flush = false }) {
                     own under the line and the operator, and the bar grows with it. */}
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-[22px] py-2 min-h-[60px]">
                     <Link href={focused ? withCtx(operatorTabs[0].url, operatorTabs[0].key !== 'support-production') : '/operator/select-line'} className="flex items-center gap-[9px] shrink-0">
-                        <img src="/logo_open_mes.png" alt="OpenMES" className="h-7 w-auto" />
+                        <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-7 w-auto dark:hidden" />
+                        <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-7 w-auto dark:block" />
                         <span className="font-mono text-[9px] text-om-faint border border-om-line rounded px-[5px] py-px">{__('OPERATOR')}</span>
                     </Link>
 

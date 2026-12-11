@@ -264,7 +264,7 @@ async function autoDetect(): Promise<DetectedEnv> {
     );
   } else if (!d.backend_dir) {
     showMessage(
-      `Wykryto PHP ${d.php_version} (${d.php_binary}), ale nie znaleziono katalogu backendu OpenMES - wskaż go ręcznie.`,
+      `Wykryto PHP ${d.php_version} (${d.php_binary}), ale nie znaleziono katalogu backendu AxisOne Skip - wskaż go ręcznie.`,
       true,
     );
   } else {
@@ -306,7 +306,7 @@ function humanizeError(raw: string): { title: string; msg: string } {
   if (r.includes("nie odpowiada")) {
     return { title: "Serwer nie wystartował", msg: raw };
   }
-  return { title: "Nie udało się uruchomić OpenMES", msg: raw };
+  return { title: "Nie udało się uruchomić AxisOne Skip", msg: raw };
 }
 
 /// Ekran błędu startu z konkretnymi akcjami - nigdy nie zostawiamy użytkownika
@@ -462,7 +462,7 @@ async function bootFlow() {
 
   const st = await invoke<ServerStatus>("server_status");
   if (!st.running) {
-    setSplash("Uruchamianie OpenMES… (pierwszy start przygotowuje bazę i może chwilę potrwać)");
+    setSplash("Uruchamianie AxisOne Skip… (pierwszy start przygotowuje bazę i może chwilę potrwać)");
     try {
       await invoke("start_server");
     } catch (e) {

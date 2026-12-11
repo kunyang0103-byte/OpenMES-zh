@@ -469,7 +469,8 @@ export default function AppLayout({ children }) {
                         <UiIcon name="menu" size={24} />
                     </button>
                     <span className="flex shrink-0 items-center gap-2.5">
-                        <img src="/logo_open_mes.png" alt="OpenMES" className="h-8 w-auto" />
+                        <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-8 w-auto dark:hidden" />
+                        <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-8 w-auto dark:block" />
                     </span>
                     {/* Below lg the desktop bar is hidden, so the page title lands
                         here beside the logo instead of falling back into the
@@ -653,12 +654,13 @@ function Sidebar({
                         lg:relative lg:inset-auto lg:z-auto lg:translate-x-0 overflow-hidden
                         transition-[width,transform] duration-300 ease-in-out ${translate} ${widthClass}`}
         >
-            {/* Logo / header — split orange/black brand mark + lowercase wordmark */}
+            {/* Brand header */}
             <div className="flex items-center h-11 px-3 shrink-0 border-b border-om-line">
                 <Link href={home ?? navRoot(navLinks)?.href} className="flex items-center gap-2 min-w-0 overflow-hidden">
                     {showLabels ? (
                         <>
-                            <img src="/logo_open_mes.png" alt="OpenMES" className="h-9 w-auto shrink-0" />
+                            <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-9 w-auto shrink-0 dark:hidden" />
+                            <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-9 w-auto shrink-0 dark:block" />
                             {appVersion && (
                                 <span className="shrink-0 rounded border border-om-line px-[5px] py-px font-mono text-[9px] text-om-faint">
                                     {appVersion}
@@ -666,12 +668,9 @@ function Sidebar({
                             )}
                         </>
                     ) : (
-                        // Collapsed: the square brand mark, not the wordmark cropped
-                        // to a square. The full logo is a wide lockup, so clipping it
-                        // to 36px showed the gear and half a letter.
                         <img
                             src="/logo_open_mes_mark.png"
-                            alt="OpenMES"
+                            alt="AxisOne Skip"
                             className="size-9 shrink-0 object-contain"
                         />
                     )}

@@ -1,11 +1,11 @@
 {
-    "name": "OpenMES",
-    "short_name": "OpenMES",
+    "name": "AxisOne Skip",
+    "short_name": "AxisOne Skip",
     "description": "Manufacturing Execution System",
     "start_url": "/",
     "display": "standalone",
-    "background_color": "#111827",
-    "theme_color": "#1e40af",
+    "background_color": "#0f2740",
+    "theme_color": "#fe5d02",
     "orientation": "any",
     "icons": [
         {

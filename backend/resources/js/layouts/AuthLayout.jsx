@@ -20,7 +20,8 @@ export default function AuthLayout({ children }) {
             <div className="w-full max-w-md">
                 {/* Logo / Header — real brand mark, matching the authenticated app shell */}
                 <div className="text-center mb-8">
-                    <img src="/logo_open_mes.png" alt="OpenMES" className="h-9 w-auto mx-auto mb-3" />
+                    <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-9 w-auto mx-auto mb-3 dark:hidden" />
+                    <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-9 w-auto mx-auto mb-3 dark:block" />
                     <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-om-faint">{__("Manufacturing Execution System")}</p>
                 </div>
 

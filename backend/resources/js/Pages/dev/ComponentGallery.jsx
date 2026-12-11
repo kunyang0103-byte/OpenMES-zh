@@ -101,7 +101,8 @@ function GalleryBody() {
                 <div className="mb-2 flex items-end justify-between gap-6">
                     <div>
                         <div className="mb-4 flex items-center gap-2.5">
-                            <img src="/logo_open_mes.png" alt="OpenMES" className="h-6 w-auto" />
+                            <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-6 w-auto dark:hidden" />
+                            <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-6 w-auto dark:block" />
                             <span className="rounded-[5px] border border-om-line px-[7px] py-0.5 font-mono text-[9.5px] text-om-faint">{__("design system")}</span>
                         </div>
                         <h1 className="text-[32px] font-semibold tracking-[-0.025em] text-om-ink">{__("Component gallery")}</h1>

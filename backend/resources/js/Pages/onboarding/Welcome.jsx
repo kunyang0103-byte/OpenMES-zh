@@ -12,12 +12,12 @@ export default function Welcome() {
 
     return (
         <div className="min-h-screen bg-om-bg flex items-start justify-center py-14 px-4">
-            <Head title={__('Welcome to OpenMES')} />
+            <Head title={__('Welcome to AxisOne Skip')} />
 
             <div className="w-full max-w-3xl">
                 <header className="mb-8">
                     <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-om-ink">
-                        {__('Welcome to OpenMES')}
+                        {__('Welcome to AxisOne Skip')}
                     </h1>
                     <p className="text-om-muted text-[13.5px] mt-2 max-w-2xl">
                         {__('The system is empty. Install an example company to have something to look at — lines, products, routings, orders and shift history — or start empty and build your own.')}

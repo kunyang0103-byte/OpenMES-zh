@@ -25,11 +25,12 @@ export default function OnboardingLayout({ children }) {
 
     return (
         <div className="bg-om-bg min-h-screen flex flex-col items-center justify-center p-4 font-sans">
-            <Head title={__("OpenMES — Setup Wizard")} />
+            <Head title={__("AxisOne Skip — Setup Wizard")} />
             <div className="w-full max-w-2xl">
                 {/* Logo */}
                 <div className="text-center mb-8">
-                    <img src="/logo_open_mes.png" alt="OpenMES" className="h-9 w-auto mx-auto mb-3" />
+                    <img src="/logo_open_mes.png" alt="AxisOne Skip" className="h-9 w-auto mx-auto mb-3 dark:hidden" />
+                    <img src="/logo_open_mes_dark.png" alt="AxisOne Skip" className="hidden h-9 w-auto mx-auto mb-3 dark:block" />
                     <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-om-faint">{__('Setup Wizard')}</p>
                 </div>
 

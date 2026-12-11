@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "OpenMES",
+    "name": "AxisOne Skip",
     "slug": "openmes-mobile",
     "version": "1.0.0",
     "orientation": "default",
@@ -15,7 +15,7 @@
       "package": "com.openmes.mobile",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
-        "backgroundColor": "#ffffff"
+        "backgroundColor": "#fe5d02"
       },
       "predictiveBackGestureEnabled": false
     },
@@ -47,7 +47,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "OpenMES uses the camera to scan barcodes and QR codes for work orders and packaging."
+          "cameraPermission": "AxisOne Skip uses the camera to scan barcodes and QR codes for work orders and packaging."
         }
       ],
       "expo-localization"

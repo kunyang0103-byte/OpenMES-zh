@@ -1,11 +1,10 @@
-// Official OpenMES brand lockup — the factory + gear + check mark with the
-// "OPEN MES" wordmark, rendered from the brand asset (was previously a
-// code-drawn split-square placeholder).
 import { Image, type ImageStyle, type StyleProp } from 'react-native';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const LOGO = require('../../assets/images/logo-wide.png');
-const ASPECT = 744 / 390; // intrinsic logo-wide.png dimensions (w/h)
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const MARK = require('../../assets/images/logo-mark.png');
+const ASPECT = 1147 / 417; // Intrinsic dimensions of logo-wide.png.
 
 interface LogoProps {
   /**
@@ -15,23 +14,19 @@ interface LogoProps {
   size?: number;
   /** Kept for API compatibility — the official mark has fixed colors. */
   color?: string;
+  markOnly?: boolean;
   style?: StyleProp<ImageStyle>;
 }
 
-/**
- * OpenMES brand lockup — renders the official logo (assets/images/logo-wide.png).
- * `size` maps to the wordmark cap height; the image scales (keeping aspect)
- * around it. Drop-in for the old code-drawn mark (same size/color/style props).
- */
-export function BrandLogo({ size = 18, style }: LogoProps) {
+export function BrandLogo({ size = 18, markOnly = false, style }: LogoProps) {
   const height = Math.round(size * 1.8);
   return (
     <Image
-      source={LOGO}
+      source={markOnly ? MARK : LOGO}
       resizeMode="contain"
       accessibilityRole="image"
-      accessibilityLabel="OpenMES"
-      style={[{ height, width: Math.round(height * ASPECT) }, style]}
+      accessibilityLabel="AxisOne Skip"
+      style={[{ height, width: markOnly ? height : Math.round(height * ASPECT) }, style]}
     />
   );
 }

@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OpenMES Desktop — panel sterowania",
+        "title": "AxisOne Skip Desktop — panel sterowania",
         "width": 940,
         "height": 700,
         "minWidth": 760,

@@ -108,6 +108,8 @@ describe('生产电视大屏与出勤', () => {
     it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
         const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
+        const mark = container.querySelector('.mes-tv__title .mes-tv__brand[alt="AxisOne Skip"]');
+        expect(mark?.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         const reads = () => requests.mock.calls.filter(([url]) => url.startsWith(`${apiRoot}/wallboard`)).length;
         const advance = (ms) => act(() => vi.advanceTimersByTimeAsync(ms));
         await change(field('产线'), '7');

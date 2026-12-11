@@ -4,13 +4,16 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token() }}">
-    <title>{{ __('Admin Account - Install OpenMES') }}</title>
+    <title>{{ __('Admin Account - Install AxisOne Skip') }}</title>
+    <link rel="icon" href="/favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
     @vite(['resources/css/app.css', 'resources/js/app.js'])
 </head>
 <body class="bg-gradient-to-br from-blue-50 to-indigo-100 min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-2xl">
         <div class="text-center mb-8">
-            <img src="/logo_open_mes.png" alt="OpenMES" class="h-16 md:h-20 mx-auto mb-2">
+            <img src="/logo_open_mes.png" alt="AxisOne Skip" class="h-16 md:h-20 mx-auto mb-2">
             <h1 class="text-2xl font-bold text-gray-800">{{ __('Installation Wizard') }}</h1>
             <p class="text-gray-600 mt-2">{{ __('Step 3 of 3: Create Admin Account') }}</p>
         </div>
@@ -211,9 +214,9 @@
                         >
                         <span class="text-sm text-gray-700">
                             <strong class="text-gray-900">{{ __('Send anonymous usage reports') }}</strong><br>
-                            OpenMES sends information <strong>{{ __('about the software') }}</strong> — versions, which
+                            AxisOne Skip sends information <strong>{{ __('about the software') }}</strong> — versions, which
                             features are switched on, rough size bands, and where errors occur (class, file
-                            and line). It never sends anything you entered into OpenMES: no material or
+                            and line). It never sends anything you entered into AxisOne Skip: no material or
                             product codes, no lot numbers, no order data, no recipes, no personal data, and
                             no error message text.<br>
                             <span class="text-gray-500">You can change this at any time in Settings → System.</span>

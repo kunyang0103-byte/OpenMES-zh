@@ -13,7 +13,7 @@
 .st-station h1 { font-size: 1.24rem; line-height: 1.3; }
 .st-station h1 span { color: #c8e0ef; font-size: .85rem; margin-left: .4rem; }
 .st-brand, .st-scanner-icon { display: grid; place-items: center; width: 45px; height: 45px; border-radius: 8px; }
-.st-brand { background: #234458; color: #82e0d6; }
+.st-brand img { width: 100%; height: 100%; object-fit: contain; }
 .st-top .st-kicker { color: #b5ccdb; }
 .st-top .mes-button--ghost:hover:not(:disabled) { background: #29485b; }
 .st-operator { background: #1d3b50; border-radius: 8px; padding: .45rem .6rem; min-height: 44px; }

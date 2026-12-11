@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { LayoutGroup, motion } from 'motion/react';
 import {
-    Building2, ChevronDown, ChevronRight, ExternalLink, Factory, LogOut, Menu, PanelLeftClose, PanelLeftOpen,
+    Building2, ChevronDown, ChevronRight, ExternalLink, LogOut, Menu, PanelLeftClose, PanelLeftOpen,
 } from 'lucide-react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, roleLabel } from '../lib/auth.jsx';
@@ -12,11 +12,14 @@ import Badge from '../components/ui/Badge.jsx';
 import Button from '../components/ui/Button.jsx';
 import { useToast } from '../components/ui/ToastProvider.jsx';
 
-export function Brand() {
+export function Brand({ variant = 'dark' }) {
     return (
         <div className="mes-brand">
-            <span className="mes-brand__mark"><Factory size={21} aria-hidden="true" /></span>
-            <span className="mes-brand__text"><strong>OpenMES</strong><small>生产执行系统</small></span>
+            <span className="mes-brand__full">
+                <img className="mes-brand__logo" src={variant === 'light' ? '/logo_open_mes.png' : '/logo_open_mes_dark.png'} alt="AxisOne Skip" />
+                <small className="mes-brand__sub">生产执行系统</small>
+            </span>
+            <span className="mes-brand__mark"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></span>
         </div>
     );
 }

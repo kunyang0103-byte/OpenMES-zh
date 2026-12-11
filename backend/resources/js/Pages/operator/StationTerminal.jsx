@@ -1,5 +1,5 @@
 import { Head } from '@inertiajs/react';
-import { Activity, ArrowRight, BadgeCheck, Barcode, CheckCircle2, CircleAlert, ClipboardList, LogOut, Printer, RefreshCw, ScanLine, UserRound } from 'lucide-react';
+import { Activity, ArrowRight, BadgeCheck, CheckCircle2, CircleAlert, ClipboardList, LogOut, Printer, RefreshCw, ScanLine, UserRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import './station-terminal.css';
 
@@ -329,9 +329,9 @@ export default function StationTerminal() {
             <header className="terminal-top">
                 <div className="terminal-shell terminal-top-inner">
                     <div className="terminal-brand">
-                        <div className="terminal-brand-icon"><Barcode aria-hidden="true" size={25} /></div>
+                        <div className="terminal-brand-icon"><img src="/logo_open_mes_mark.png" alt="AxisOne Skip" /></div>
                         <div>
-                            <div className="terminal-caption">OpenMES · 工位终端</div>
+                            <div className="terminal-caption">AxisOne Skip · 工位终端</div>
                             <h1>{station?.name ?? '工位终端'}{station?.code && <span className="terminal-station-code">{station.code}</span>}</h1>
                         </div>
                     </div>
