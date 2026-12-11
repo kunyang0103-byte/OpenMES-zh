@@ -34,6 +34,9 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
             Route::get('orders/{workOrder}/sop-media/{media}', 'sopMedia')->name('sop-media');
             Route::post('orders/{workOrder}/units/launch', 'launch')->name('launch');
+            Route::post('orders/{workOrder}/units/batch-launch', 'batchLaunch')->name('batch-launch');
+            Route::get('orders/{workOrder}/labels/{format}', 'orderLabels')->whereIn('format', ['pdf', 'zpl'])->name('order-labels');
+            Route::post('orders/{workOrder}/preparations', 'completePreparation')->name('order-preparation');
             Route::post('orders/units/{serialUnit}/label-confirm', 'label')->name('label-confirm');
             Route::post('orders/units/{serialUnit}/label-reprint', 'label')->name('label-reprint');
             Route::post('orders/units/{serialUnit}/bind-final-sn', 'label')->name('bind-final-sn');

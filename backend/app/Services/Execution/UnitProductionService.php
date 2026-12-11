@@ -12,9 +12,14 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Lot\LotService;
 use App\Services\WorkOrder\WorkOrderService;
+use App\Support\UnitSerialisation;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Ramsey\Uuid\Uuid;
 
 class UnitProductionService
 {
@@ -153,29 +158,8 @@ class UnitProductionService
         // Keep the internal process identifier aligned with SN for existing scanner and device entry points.
         $sn = $requiresLabel ? $labels->reserveSerial($order, $actor, $sn) : null;
         $psn = $sn ?? $psn;
-        try {
-            $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
-                'serial_no' => $sn, 'status' => SerialUnit::STATUS_IN_PRODUCTION, 'tenant_id' => $order->tenant_id]);
-        } catch (UniqueConstraintViolationException $e) {
-            Execution::require(! $requiresLabel, '该 SN 已被另一台设备占用，请核对现有记录。');
-            throw $e;
-        }
-        Execution::claim($unit, $psn);
-        $cardId = DB::table('execution_cards')->insertGetId(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
-            'serial_unit_id' => $unit->id, 'ordinal' => $count + 1, 'created_at' => now(), 'updated_at' => now()]);
-        $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
-        $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, $count + 1, $plan);
         if ($requiresLabel) {
-            $prepared = $batch->steps()->where('status', '!=', 'DONE');
-            if (Execution::hasGraph($plan)) {
-                $prepared->whereIn('step_number', array_column(array_filter($plan['steps'], Execution::preparationStep(...)), 'number'));
-            } else {
-                $prepared->where('step_number', '<', $labelStep['number']);
-            }
-            $prepared = $prepared->update(['status' => 'DONE']);
-            if ($prepared > 0) {
-                $batch->promoteReadySteps();
-            }
             $labels->recordPreparation($unit, Execution::card($unit), $labelStep, $requestKey, $station, $actor);
         } else {
             Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $station);
@@ -183,6 +167,145 @@ class UnitProductionService
         $planning->linkReplacement($order, $unit, $cardId, $actor);
 
         return $unit;
+    }
+
+    /** @return Collection<int, SerialUnit> */
+    public function batchLaunch(WorkOrder $order, int $quantity, User $actor, ?int $station = null, array $serials = [], ?string $requestKey = null): Collection
+    {
+        abort_unless(UnitLabelService::canBatchManageLabels($actor), 403);
+
+        return DB::transaction(function () use ($order, $quantity, $actor, $station, $serials, $requestKey) {
+            $order = Execution::order($order->id, $actor, lock: true);
+            Execution::require((bool) $order->execution_release_id, '请先下达并接收有效的逐台工单。');
+            Execution::require($quantity >= 1 && $quantity <= 500, '单次批量生成台数须在 1 到 500 之间。');
+            Execution::require($requestKey === null || Str::isUuid($requestKey), '请填写有效的发号请求 UUID。');
+            $baseKey = strtolower($requestKey ?? (string) Str::uuid());
+            $serialisation = app(UnitSerialisation::class);
+            if ($serials !== []) {
+                Execution::require(array_is_list($serials) && count($serials) === $quantity, '请填写与生成台数一致的编号清单。');
+                foreach ($serials as $index => $value) {
+                    $serial = is_string($value) ? $serialisation->normalize($value) : null;
+                    Execution::require(Validator::make(['sn' => $serial], ['sn' => $serialisation->serialRules()])->passes(),
+                        '第 '.($index + 1).' 个编号不符合规则，请核对编号清单。');
+                    $serials[$index] = $serial;
+                }
+                Execution::require(count(array_unique($serials)) === $quantity, '编号清单包含重复编号，请去重后重试。');
+            }
+            $receipt = DB::table('execution_batch_launch_requests')->where(['work_order_id' => $order->id, 'request_key' => $baseKey]);
+            $fingerprint = hash('sha256', Execution::json([$actor->id, $quantity, $station, $serials]));
+            if ($requestKey !== null && ($previous = $receipt->first())) {
+                Execution::require(hash_equals($previous->fingerprint, $fingerprint), '此发号请求已使用，请核对参数或使用新的请求编号。');
+
+                return SerialUnit::hydrate(json_decode($previous->units, true, flags: JSON_THROW_ON_ERROR));
+            }
+
+            Execution::require(in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true), '当前工单状态不允许批量生成设备 SN。');
+            $order->assertProductionAvailable();
+            $blocker = Execution::orderBlocker($order);
+            Execution::require($blocker === null, $blocker ?? '');
+
+            $plan = Execution::plan($order->execution_release_id);
+            $labelStep = UnitLabelService::labelStep($plan);
+            $unitSteps = Execution::unitSteps($plan);
+            Execution::require($unitSteps !== [], '本工单锁定工艺路线中没有生产工序。');
+            $first = $labelStep ?? $unitSteps[0];
+            $allowedStations = StationAssignments::stationIds($first);
+            if ($station !== null) {
+                Execution::require(in_array($station, $allowedStations, true)
+                    && Workstation::active()->where('tenant_id', $actor->tenant_id)->where('line_id', $order->line_id)->whereKey($station)->exists(),
+                    '请选择本工单首道工序的有效候选工位。');
+            }
+            $batchStationId = $station ?? ($first['station'] ?? $allowedStations[0] ?? null);
+
+            $planning = app(WorkOrderPlanService::class);
+            $capacity = $planning->launchCapacity($order);
+            Execution::require($quantity <= $capacity, "剩余可生成台数不足（当前还可生成 {$capacity} 台，请求 {$quantity} 台）。");
+            $lots = app(LotService::class);
+            if ($serials === []) {
+                $purpose = $labelStep ? LotSequence::PURPOSE_UNIT_SERIAL : LotSequence::PURPOSE_PROCESS_SERIAL;
+                Execution::require($lots->previewNext($order->productType, $purpose) !== null,
+                    $labelStep ? '请配置成品 SN 发号规则，或填写指定的 SN 清单。' : '请配置过程码发号规则，或填写指定的过程码清单。');
+            }
+
+            $labels = app(UnitLabelService::class);
+            $units = collect();
+            $count = DB::table('execution_cards')->where('work_order_id', $order->id)->count();
+            $batchCardCount = DB::table('execution_cards')->selectRaw('count(*)')->whereColumn('batch_id', 'batches.id');
+            $batches = $order->batches()->where('snapshot_version', $plan['version'])
+                ->whereNotIn('status', [Batch::STATUS_CANCELLED, Batch::STATUS_DONE])->orderBy('id')
+                ->select('batches.*')->selectSub($batchCardCount, 'card_count')->get();
+            $batchCounts = $batches->pluck('card_count', 'id')->all();
+            $namespace = Uuid::fromString($baseKey);
+
+            for ($i = 0; $i < $quantity; $i++) {
+                $batch = $batches->first(fn (Batch $candidate) => $batchCounts[$candidate->id] < $candidate->target_qty);
+                if ($batch === null) {
+                    $batch = app(WorkOrderService::class)->createBatch($order, $capacity - $i, $batchStationId);
+                    $batches->push($batch);
+                    $batchCounts[$batch->id] = 0;
+                }
+                Execution::require(! DB::table('execution_holds')->where('batch_id', $batch->id)->whereNull('card_id')->whereNull('cleared_at')->exists(),
+                    '该生产批次正处于巡检冻结。');
+                $entered = $serials[$i] ?? null;
+                $sn = $labelStep ? $labels->reserveSerial($order, $actor, $entered) : null;
+                $psn = $sn ?? $entered ?? $lots->generate($order->productType, LotSequence::PURPOSE_PROCESS_SERIAL);
+                if (! $labelStep) {
+                    Execution::require(filled($psn) && mb_strlen($psn) <= UnitSerialisation::IDENTIFIER_MAX_LENGTH,
+                        '过程码为空或过长，请核对发号规则。');
+                    Execution::require(! Execution::lookup($psn, $actor), "编号 {$psn} 已被其他设备占用。");
+                }
+                [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, ++$count, $plan);
+                $batchCounts[$batch->id]++;
+                if ($labelStep) {
+                    $unitKey = Uuid::uuid5($namespace, 'batch-unit:'.$i)->toString();
+                    $labels->recordPreparation($unit, Execution::card($unit), $labelStep, $unitKey, $station, $actor);
+                } else {
+                    Execution::event($unit, $actor, 'unit_started', ['version' => $plan['version'], 'psn' => $psn], $batchStationId);
+                }
+                $planning->linkReplacement($order, $unit, $cardId, $actor);
+                $units->push($unit);
+            }
+
+            if ($requestKey !== null) {
+                $receipt->insert([
+                    'work_order_id' => $order->id, 'request_key' => $baseKey, 'fingerprint' => $fingerprint,
+                    'units' => Execution::json($units->map(fn (SerialUnit $unit) => $unit->getAttributes())->all()),
+                    'launch_capacity' => $planning->launchCapacity($order),
+                ]);
+            }
+
+            return $units;
+        }, 3);
+    }
+
+    private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan): array
+    {
+        try {
+            $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
+                'serial_no' => $sn, 'status' => SerialUnit::STATUS_IN_PRODUCTION, 'tenant_id' => $order->tenant_id]);
+        } catch (UniqueConstraintViolationException $e) {
+            Execution::require($sn === null, '该 SN 已被另一台设备占用，请核对现有记录。');
+            throw $e;
+        }
+        Execution::claim($unit, $psn);
+        $cardId = DB::table('execution_cards')->insertGetId(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
+            'serial_unit_id' => $unit->id, 'ordinal' => $ordinal, 'created_at' => now(), 'updated_at' => now()]);
+        $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
+        $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+        if ($sn !== null) {
+            $prepared = $batch->steps()->where('status', '!=', 'DONE');
+            if (Execution::hasGraph($plan)) {
+                $prepared->whereIn('step_number', array_column(array_filter($plan['steps'], Execution::preparationStep(...)), 'number'));
+            } else {
+                $prepared->where('step_number', '<', UnitLabelService::labelStep($plan)['number']);
+            }
+            $prepared = $prepared->update(['status' => 'DONE']);
+            if ($prepared > 0) {
+                $batch->promoteReadySteps();
+            }
+        }
+
+        return [$unit, $cardId];
     }
 
     public function launchShortages(WorkOrder $order, array $plan, ?array $inventory = null): array

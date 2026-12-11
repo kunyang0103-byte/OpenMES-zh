@@ -92,7 +92,9 @@ class StationTerminalWorkTest extends TestCase
         $this->pair();
         $badge = $this->badge('70000001', 0)->assertOk()->assertJsonPath('status', 'entered');
         $session = $badge->json('worker.session_id');
-        $desk = $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
+        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()
+            ->assertJsonPath('job', null)->assertJsonPath('queue', []);
+        $desk = $this->getJson('/station-terminal/work?unit='.$unit->id, ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id)
             ->assertJsonPath('job.mode', 'confirm_label')->assertJsonPath('job.sop', '核对夹具。')
             ->assertJsonPath('job.reference_photos.0.caption', 'Fixture orientation')
             ->assertJsonPath('job.sop_media.0.caption', 'Work instruction')->assertJsonPath('job.doc_code', 'SOP-TEST')
@@ -130,7 +132,7 @@ class StationTerminalWorkTest extends TestCase
         $this->postJson('/station-terminal/action', [
             'operation' => (string) Str::uuid(), 'kind' => 'manual', 'unit' => $unit->id, 'step' => $job['step'],
             'cycle' => $job['cycle'], 'release' => $job['release'], 'checks' => ['confirm_fixture'],
-        ], ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'completed');
+        ], ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_by' => $worker->id]);
         $this->assertDatabaseHas('execution_time_runs', ['state' => 'completed']);
         $this->assertDatabaseCount('execution_passes', 1);
@@ -234,12 +236,13 @@ class StationTerminalWorkTest extends TestCase
 
         $this->assertNull(LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT));
         $this->getJson($url, $headers)->assertOk()->assertHeader('Content-Type', 'application/pdf');
-        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job.can_print', true);
+        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job', null);
+        $this->getJson('/station-terminal/work?unit='.$unit->id, $headers)->assertOk()->assertJsonPath('job.can_print', true);
 
         $template = LabelTemplate::defaultFor(LabelTemplate::TYPE_SERIAL_UNIT);
         $template->update(['fields_config' => ['serial' => true]]);
         $this->getJson($url, $headers)->assertUnprocessable();
-        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job.can_print', false);
+        $this->getJson('/station-terminal/work?unit='.$unit->id, $headers)->assertOk()->assertJsonPath('job.can_print', false);
         $template->delete();
         $this->getJson($url, $headers)->assertUnprocessable();
         $this->assertSame(1, LabelTemplate::withTrashed()->forType(LabelTemplate::TYPE_SERIAL_UNIT)->count());
@@ -380,7 +383,7 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_time_segments', ['user_id' => $first->id, 'end_reason' => 'badge_handover']);
         $this->assertDatabaseMissing('execution_time_segments', ['user_id' => $second->id]);
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $secondSession])->assertOk()
-            ->assertJsonPath('job.unit', $unit->id)->assertJsonPath('job.mine', false);
+            ->assertJsonPath('job', null);
         $this->scan($unit->serial_no, $secondSession)->assertOk()->assertJsonPath('status', 'started');
         $this->scan($unit->serial_no, $secondSession)->assertOk()->assertJsonPath('status', 'duplicate');
         $this->travel(3)->seconds();
@@ -441,7 +444,7 @@ class StationTerminalWorkTest extends TestCase
 
         $this->pair();
         $session = $this->badge('70000003', 0)->assertOk()->json('worker.session_id');
-        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $ready->id);
+        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job', null);
         $this->scan($shortage->serial_no, $session)->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.next.kind', 'material')
             ->assertJsonPath('job.next.materials.0.bound_identifiers', []);
@@ -452,7 +455,7 @@ class StationTerminalWorkTest extends TestCase
             'unit' => $ready->id, 'step' => $job['step'], 'cycle' => $job['cycle'], 'release' => $job['release']];
         $this->postJson('/station-terminal/scan', [...$lotScan, 'code' => 'WRONG-LOT'], ['X-Station-Session' => $session])->assertUnprocessable();
         $this->postJson('/station-terminal/scan', $lotScan, ['X-Station-Session' => $session])
-            ->assertOk()->assertJsonPath('status', 'completed');
+            ->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
         $this->postJson('/station-terminal/scan', $lotScan, ['X-Station-Session' => $session])
             ->assertOk()->assertJsonPath('replayed', true);
         $this->assertDatabaseHas('serial_unit_components', ['serial_unit_id' => $ready->id, 'material_lot_id' => $lot->id,
@@ -477,7 +480,7 @@ class StationTerminalWorkTest extends TestCase
         $this->getJson('/station-terminal/work?'.http_build_query($focus), ['X-Station-Session' => $session])
             ->assertOk()->assertJsonPath('job.step', 2)->assertJsonPath('job.release', $choice->json('release'));
         $this->travel(2)->seconds();
-        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job.step', 1);
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
         $this->postJson('/station-terminal/scan', $focus + ['code' => $unit->serial_no, 'operation' => (string) Str::uuid()],
             ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'duplicate');
         $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id, 'step_no' => 1]);
@@ -638,7 +641,7 @@ class StationTerminalWorkTest extends TestCase
             'start_time' => '08:00', 'end_time' => '10:10', 'is_active' => true]);
         app(ShiftSupport::class)->grant($this->admin, $this->station->line_id, $worker->id, 'Synthetic temporary assignment');
         $session = $this->badge('70000005', 0)->assertOk()->json('worker.session_id');
-        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job.unit', $unit->id);
+        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job', null);
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started');
         $this->travel(10)->minutes();
         $this->scan($unit->serial_no, $session)->assertUnauthorized();
@@ -723,7 +726,7 @@ class StationTerminalWorkTest extends TestCase
         return $unit;
     }
 
-    public function test_desk_surfaces_blocked_unit_awaiting_reinspection_retest(): void
+    public function test_scanning_blocked_unit_awaiting_reinspection_retest_starts_the_retest_cycle(): void
     {
         $this->pair();
         $worker = $this->worker('70000091');
@@ -744,13 +747,14 @@ class StationTerminalWorkTest extends TestCase
 
         $session = $this->badge('70000091', 0)->assertOk()->json('worker.session_id');
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])
-            ->assertOk()
+            ->assertOk()->assertJsonPath('job', null);
+        $this->scan($unit->serial_no, $session)->assertOk()
+            ->assertJsonPath('status', 'started')
             ->assertJsonPath('job.unit', $unit->id)
-            ->assertJsonPath('job.cycle', 2)
-            ->assertJsonPath('job.mode', 'start');
+            ->assertJsonPath('job.cycle', 2);
     }
 
-    public function test_desk_surfaces_parallel_ready_work_orders_and_switches_by_order_id(): void
+    public function test_desk_stays_blank_until_scanned_restores_only_own_wip_and_allows_scanning_parallel_orders(): void
     {
         $this->pair();
         $this->worker('70000092');
@@ -761,20 +765,24 @@ class StationTerminalWorkTest extends TestCase
         $headers = ['X-Station-Session' => $session];
 
         $this->getJson('/station-terminal/work', $headers)
-            ->assertOk()
-            ->assertJsonPath('job.order_id', $unitA->work_order_id)
-            ->assertJsonCount(2, 'queue')
-            ->assertJsonPath('queue.0.order_id', $unitA->work_order_id)
-            ->assertJsonPath('queue.1.order_id', $unitB->work_order_id);
-
+            ->assertOk()->assertJsonPath('job', null)->assertJsonPath('queue', []);
         $this->getJson('/station-terminal/work?order_id='.$unitB->work_order_id, $headers)
-            ->assertOk()
-            ->assertJsonPath('job.order_id', $unitB->work_order_id)
-            ->assertJsonPath('job.unit', $unitB->id)
-            ->assertJsonCount(2, 'queue');
+            ->assertOk()->assertJsonPath('job', null)->assertJsonPath('queue', []);
+
+        $this->scan($unitA->serial_no, $session)->assertOk()
+            ->assertJsonPath('status', 'started')->assertJsonPath('job.unit', $unitA->id);
+        $this->getJson('/station-terminal/work', $headers)
+            ->assertOk()->assertJsonPath('job.unit', $unitA->id)->assertJsonPath('job.mine', true)->assertJsonPath('queue', []);
+        $this->travel(2)->seconds();
+        $this->scan($unitA->serial_no, $session)->assertOk()
+            ->assertJsonPath('status', 'completed')->assertJsonPath('job', null)->assertJsonPath('queue', []);
+        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job', null);
+
+        $this->scan($unitB->serial_no, $session)->assertOk()
+            ->assertJsonPath('status', 'started')->assertJsonPath('job.unit', $unitB->id);
     }
 
-    public function test_two_terminals_keep_their_own_wip_and_offer_the_unoccupied_order(): void
+    public function test_two_terminals_keep_only_their_own_scanned_wip(): void
     {
         $this->station->update(['execution_capacity' => 2]);
         $first = $this->worker('70000094');
@@ -789,8 +797,7 @@ class StationTerminalWorkTest extends TestCase
         $secondToken = $this->pair();
         $secondSession = $this->badge('70000095', 0)->assertOk()->json('worker.session_id');
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $secondSession])->assertOk()
-            ->assertJsonPath('job.unit', $secondUnit->id)->assertJsonCount(1, 'queue')
-            ->assertJsonPath('queue.0.order_id', $secondUnit->work_order_id);
+            ->assertJsonPath('job', null)->assertJsonPath('queue', []);
         $this->scan($secondUnit->serial_no, $firstSession)->assertConflict();
         $this->scan($secondUnit->serial_no, $secondSession)->assertOk()->assertJsonPath('status', 'started');
 
@@ -799,8 +806,7 @@ class StationTerminalWorkTest extends TestCase
             ->assertOk()->assertJsonPath('job.unit', $firstUnit->id)->assertJsonPath('job.mine', true);
         $focus = http_build_query(array_intersect_key($firstJob, array_flip(['unit', 'step', 'cycle', 'release'])));
         $this->getJson('/station-terminal/work?'.$focus, ['X-Station-Session' => $firstSession])
-            ->assertOk()->assertJsonPath('job.unit', $firstUnit->id)->assertJsonCount(1, 'queue')
-            ->assertJsonPath('queue.0.unit', $firstUnit->id);
+            ->assertOk()->assertJsonPath('job.unit', $firstUnit->id)->assertJsonPath('queue', []);
         $this->withCookie(StationBadgeAccess::COOKIE, $secondToken);
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $secondSession])->assertOk()
             ->assertJsonPath('job.unit', $secondUnit->id)->assertJsonPath('job.mine', true);

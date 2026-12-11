@@ -74,12 +74,12 @@ class StationTerminalExecution
             }
         }
         $found = Execution::lookup($scan, $actor);
-        if (! $found || ! $found->workOrder?->execution_release_id) {
-            Execution::require(isset($data['unit'], $data['step'], $data['cycle']), '未找到匹配的设备。请扫描本工位实物编号。');
+        if (! $found || ($found->material_id !== null && ! $found->workOrder?->execution_release_id && isset($data['unit']))) {
+            $notFound = '未找到编号「'.$scan.'」对应的设备，请核对标签或联系计划员先在后台生成 SN。';
+            Execution::require(isset($data['unit'], $data['step'], $data['cycle']), $notFound);
             $unit = $this->lockUnit($data['unit'], $station, $actor);
             $job = $this->requireStep($unit, $station, $actor, $data, $session);
-            Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true),
-                '未找到匹配的设备，当前也没有等待批次或库位扫描的作业。');
+            Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true), $notFound);
             if ($job['next']['kind'] === 'store') {
                 return $this->store($unit, $job, $station, $actor, $scan);
             }
@@ -105,10 +105,17 @@ class StationTerminalExecution
                 return $this->material($target, $job, $station, $actor, $scan, 1, $session);
             }
         }
+        if ((int) $found->workOrder?->line_id !== (int) $station->line_id
+            || ! $this->work->orders($station, $actor)->whereKey($found->work_order_id)->exists()) {
+            Execution::require(false, $this->work->diagnoseUnitUnavailable($found, $station, $actor));
+        }
         $unit = $this->lockUnit($found->id, $station, $actor);
         $physical = app(UnitSerialisation::class)->normalize($scan);
         Execution::require($physical === ($unit->serial_no ?? $unit->psn), '请扫描本台实物标签上的编号。');
-        $card = Execution::card($unit);
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        if (! $card) {
+            Execution::require(false, $this->work->diagnoseUnitUnavailable($unit, $station, $actor));
+        }
         if ($focus = $this->repeatsPresentedContext($station, $unit, $card, $data, $session)) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $focus);
         }
@@ -117,7 +124,9 @@ class StationTerminalExecution
             && ($focus = $this->repeatsLastScan($station, $card, $data, $session))) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $focus);
         }
-        Execution::require($current !== null, '该设备当前没有可在本工位办理的作业。');
+        if ($current === null) {
+            Execution::require(false, $this->work->diagnoseUnitUnavailable($unit, $station, $actor));
+        }
         if (isset($current['choices'])) {
             $selection = collect($current['choices'])->first(fn (array $choice) => (int) ($data['selected_step'] ?? 0) === $choice['step']
                 && (int) ($data['selected_cycle'] ?? 0) === $choice['cycle']
@@ -367,7 +376,7 @@ class StationTerminalExecution
     {
         $order = $this->work->orders($station, $actor)->whereKey($data['order_id'])->lockForUpdate()->firstOrFail();
         $desk = $this->work->desk($station, $actor);
-        $job = $desk['job'];
+        $job = $desk['job'] === null ? $this->work->orderJob($order, $station, $actor) : null;
         Execution::require($job && $job['order_id'] === $order->id && $job['mode'] === $data['kind'] && ! $job['waiting']
             && $job['release'] === (int) $data['release'],
             '当前工位应执行的作业已变化，请按最新提示操作。');

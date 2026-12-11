@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ReleaseService;
+use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\WorkOrderPlanService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
@@ -75,7 +76,8 @@ class PlanningController extends Controller
 
     public function orders(PlanningRequest $request): JsonResponse
     {
-        $query = $this->visibleOrders($request->user());
+        $actor = $request->user();
+        $query = $this->visibleOrders($actor);
         $filters = $request->validated();
         foreach (['line_id' => 'line_id', 'revision_id' => 'product_revision_id', 'sales_line_id' => 'execution_sales_line_id', 'status' => 'status'] as $filter => $field) {
             $query->when(isset($filters[$filter]), fn ($q) => $q->where($field, $filters[$filter]));
@@ -92,6 +94,7 @@ class PlanningController extends Controller
 
         return Json::page($page, fn ($order) => $this->present(
             $order,
+            $actor,
             $vouchers->get($order->id, collect()),
             $salesLines->get($order->execution_sales_line_id),
         ));
@@ -141,6 +144,7 @@ class PlanningController extends Controller
                 'group_id' => $first->execution_order_group_id,
                 'orders' => $orders->map(fn ($order) => $this->present(
                     $order,
+                    $actor,
                     $vouchers->get($order->id, collect()),
                     $salesLines->get($order->execution_sales_line_id),
                 )),
@@ -187,7 +191,7 @@ class PlanningController extends Controller
         $vouchers = $this->releaseVouchers($actor, [$order->id])->get($order->id, collect());
 
         return Json::success([
-            'order' => $this->present($order, $vouchers), 'previous_target' => $adjustment->prior_target,
+            'order' => $this->present($order, $actor, $vouchers), 'previous_target' => $adjustment->prior_target,
             'new_target' => $adjustment->new_target, 'removed_qty' => $adjustment->prior_target - $adjustment->new_target,
             'request_key' => $adjustment->request_key, 'voucher_ids' => $vouchers->pluck('id'),
         ]);
@@ -223,13 +227,14 @@ class PlanningController extends Controller
         return DB::table('execution_sales_lines')->whereIn('id', $ids)->pluck('line_no', 'id');
     }
 
-    private function present(WorkOrder $order, $vouchers, ?string $salesLineNo = null): array
+    private function present(WorkOrder $order, User $actor, $vouchers, ?string $salesLineNo = null): array
     {
         $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
         $salesLineNo ??= $order->execution_sales_line_id
             ? DB::table('execution_sales_lines')->where('id', $order->execution_sales_line_id)->value('line_no')
             : null;
         $launched = $this->planning->launchedSlots($order);
+        $canManageLabels = UnitLabelService::canBatchManageLabels($actor);
         $held = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
             ->where(fn ($q) => $q->where('u.status', SerialUnit::STATUS_BLOCKED)
@@ -245,6 +250,9 @@ class PlanningController extends Controller
             'release_id' => $order->execution_release_id, 'group_id' => $order->execution_order_group_id,
             'sales_line_id' => $order->execution_sales_line_id, 'sales_line_no' => $salesLineNo, 'sales_order' => $order->customer_order_no,
             'launched_qty' => $launched, 'unlaunched_qty' => max(0, $order->planned_qty - $launched),
+            'launch_capacity' => $this->planning->launchCapacity($order),
+            'can_batch_launch' => $canManageLabels && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
+            'can_print_labels' => $canManageLabels,
             'completed_qty' => WorkOrderPlanService::completedCards($order)->count(), 'held_qty' => $held,
             'vouchers' => $vouchers, 'planned_start_at' => $order->planned_start_at?->toIso8601String(),
         ];

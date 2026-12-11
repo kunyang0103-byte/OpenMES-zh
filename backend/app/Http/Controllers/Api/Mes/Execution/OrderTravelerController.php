@@ -31,6 +31,9 @@ use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
+use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Execution\WorkOrderPreparation;
+use App\Services\Packaging\LabelGenerator;
 use App\Services\Production\OperatorWorkstationSelection;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
@@ -84,6 +87,11 @@ class OrderTravelerController
         $card = $unit ? Execution::card($unit) : null;
         $release = $card?->release_id ?? $order->execution_release_id;
         $plan = Execution::plan($release);
+        $labelMap = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
+            ->where('c.work_order_id', $order->id)->pluck('l.confirmed_at', 'c.serial_unit_id')
+            ->map(fn ($confirmedAt) => $confirmedAt !== null);
+        $presentUnit = fn (SerialUnit $u) => self::unitData($u) + ['label_confirmed' => $labelMap->get($u->id)];
+        $canManageLabels = UnitLabelService::canBatchManageLabels($actor);
         $stationIds = collect($plan['steps'])->flatMap(fn (array $step) => $step['stations'] ?? (isset($step['station']) ? [$step['station']] : []))
             ->map(fn ($id) => (int) $id)->filter(fn (int $id) => $id > 0)->unique()->values();
         $workstations = $stationIds->isEmpty() ? collect() : Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)
@@ -177,7 +185,13 @@ class OrderTravelerController
             'order' => $order->load('productType:id,code,name', 'line:id,code,name')->only([
                 'id', 'order_no', 'line', 'productType', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
             ]),
-            'unit' => $unit ? self::unitData($unit) : null, 'units' => $units->map(self::unitData(...)),
+            'unit' => $unit ? $presentUnit($unit) : null, 'units' => $units->map($presentUnit),
+            'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
+            'requires_label' => UnitLabelService::required($plan),
+            'preparations' => app(WorkOrderPreparation::class)->forTraveler($release, $plan),
+            'can_batch_launch' => $canManageLabels && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
+            'can_print_labels' => $canManageLabels,
+            'has_label_template' => $this->labels->printTemplate($actor->tenant_id) !== null,
             'tab' => $request->validated('tab', 'steps'), 'route' => $plan,
             'workstations' => $workstations->map(fn (Workstation $station) => [
                 ...$station->only('id', 'code', 'name', 'line_id'), 'line' => $station->line?->only('id', 'code', 'name'),
@@ -328,6 +342,90 @@ class OrderTravelerController
         $unit = $this->production->launch($order, $data['psn'] ?? '', $actor, $station, $data['sn'] ?? null, $key);
 
         return ExecutionJson::success(self::unitData($unit), 201);
+    }
+
+    public function batchLaunch(ExecutionRequest $request, int $workOrder)
+    {
+        $actor = $request->user();
+        abort_unless(UnitLabelService::canBatchManageLabels($actor), 403);
+        $order = Execution::order($workOrder, $actor, lock: false);
+        abort_unless($order->execution_release_id, 404);
+        $data = $request->validated();
+        $station = isset($data['station_id']) ? $this->selectedStation($request, (int) $data['station_id']) : null;
+        $key = $data['request_key'] ?? $request->header('Idempotency-Key');
+        $units = $this->production->batchLaunch($order, (int) $data['quantity'], $actor, $station, $data['serials'] ?? [], $key);
+        $ids = $units->pluck('id')->all();
+        $idQuery = '?unit_ids='.implode(',', $ids);
+        $capacity = $key !== null ? DB::table('execution_batch_launch_requests')
+            ->where('work_order_id', $order->id)->where('request_key', strtolower($key))->value('launch_capacity')
+            : app(WorkOrderPlanService::class)->launchCapacity($order->refresh());
+
+        return ExecutionJson::success([
+            'order_id' => $order->id,
+            'count' => $units->count(),
+            'units' => $units->map(self::unitData(...))->values(),
+            'unit_ids' => $ids,
+            'launch_capacity' => (int) $capacity,
+            'label_pdf_url' => route('mes-execution.order-labels', ['workOrder' => $order->id, 'format' => 'pdf'], false).$idQuery,
+            'label_zpl_url' => route('mes-execution.order-labels', ['workOrder' => $order->id, 'format' => 'zpl'], false).$idQuery,
+        ], 201);
+    }
+
+    public function orderLabels(ExecutionRequest $request, int $workOrder, string $format, LabelGenerator $generator)
+    {
+        $actor = $request->user();
+        abort_unless(UnitLabelService::canBatchManageLabels($actor), 403);
+        $order = Execution::order($workOrder, $actor, lock: false);
+        $data = $request->validated();
+        $cards = DB::table('execution_cards as c')->where('c.work_order_id', $order->id)->select('c.serial_unit_id');
+        $excludedStatuses = [SerialUnit::STATUS_COMPLETED, ...SerialUnit::TERMINAL_STATUSES];
+        $query = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+            ->with('workOrder.productType')->orderBy('id');
+        if (isset($data['unit_ids'])) {
+            $requested = array_values(array_unique(explode(',', $data['unit_ids'])));
+            $ids = array_map(intval(...), $requested);
+            abort_unless(array_map(strval(...), $ids) === $requested, 404);
+            $units = $query->whereIn('id', $ids)->whereIn('id', $cards)->get();
+            abort_if($units->count() !== count($ids), 404);
+            Execution::require($units->every(fn (SerialUnit $unit) => ! in_array($unit->status, $excludedStatuses, true)),
+                '包含已完工、已发运或已报废的设备，无法批量打印生产标签。');
+        } else {
+            if (($data['scope'] ?? 'all') === 'unconfirmed') {
+                $cards->join('execution_unit_labels as l', 'l.card_id', '=', 'c.id')->whereNull('l.confirmed_at');
+            }
+            $units = $query->whereIn('id', $cards)->whereNotIn('status', $excludedStatuses)->limit(201)->get();
+        }
+
+        Execution::require($units->isNotEmpty(), '该工单暂无符合条件的在制设备可打印标签。');
+        $template = $this->labels->printTemplate($actor->tenant_id);
+        Execution::require($template !== null, '请配置包含条码或二维码的整机标签模板。');
+        Execution::require($units->count() <= 200, '单次最多批量打印 200 张标签，请分批勾选。');
+        $filename = 'labels-order-'.$order->id;
+        if ($format === 'pdf') {
+            $response = $generator->pdfForSerialUnits($units, $template)->stream($filename.'.pdf');
+            $response->headers->set('Cache-Control', 'private, no-store');
+
+            return $response;
+        }
+
+        return response($generator->zplForSerialUnits($units, $template), 200, [
+            'Content-Type' => 'application/zpl',
+            'Content-Disposition' => 'attachment; filename="'.$filename.'.zpl"',
+            'Cache-Control' => 'private, no-store',
+        ]);
+    }
+
+    public function completePreparation(ExecutionRequest $request, int $workOrder, WorkOrderPreparation $preparation)
+    {
+        $actor = $request->user();
+        $order = Execution::order($workOrder, $actor, lock: false);
+        abort_unless($order->execution_release_id, 404);
+        $data = $request->validated();
+        $station = $this->selectedStation($request, (int) $data['station_id']);
+        $release = (int) $data['release_id'];
+        $preparation->complete($order, $release, $data['action_id'], $station, $actor);
+
+        return ExecutionJson::success(['preparations' => $preparation->forTraveler($release, Execution::plan($release))]);
     }
 
     public function label(ExecutionRequest $request, int $serialUnit)

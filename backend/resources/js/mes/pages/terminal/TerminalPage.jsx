@@ -15,7 +15,6 @@ import { materialKey } from './MaterialBindChecklist.jsx';
 import MaterialSignDesk from './MaterialSignDesk.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
 import TerminalJob from './TerminalJob.jsx';
-import WaitingQueue from './WaitingQueue.jsx';
 import { countdownText, StationFeedback, useCountdown } from './TerminalUI.jsx';
 import { focusOf, inlineFocus, multipart, payload, stationRoot, stationWrite } from './terminalApi.js';
 import useStationDesk from './useStationDesk.js';
@@ -50,7 +49,7 @@ function Gate({ session, error, feedback, busy, refresh, logout }) {
 }
 
 function StationCockpit({ model }) {
-    const { session, desk, busy, feedback, report, refresh, run, retry, error, selectOrder } = model;
+    const { session, desk, busy, feedback, report, refresh, run, retry, error } = model;
     const { station, worker } = session;
     const job = desk?.job;
     const focusKey = contextKey(job);
@@ -165,14 +164,6 @@ function StationCockpit({ model }) {
         queue.add([label]);
         setPreview(label);
     }
-    function issue(kind, values) {
-        const send = stationWrite(session, '/action', { kind, ...values });
-        return run(async () => {
-            const result = await send();
-            if (kind === 'issue_label' && result.job?.mode === 'confirm_label' && result.job.can_print) previewUnit(result.job);
-            return result;
-        }, { expected: session });
-    }
 
     function markLabel(label) {
         if (label.type === 'unit') {
@@ -275,7 +266,7 @@ function StationCockpit({ model }) {
     }
 
     const scannerLabel = intent === 'enter' ? '扫描接班员工牌' : intent === 'leave' ? '扫描当前员工牌离岗'
-        : !worker ? '扫描员工牌上岗' : scanMode === 'bin' ? '扫描成品库位码'
+        : !worker ? '扫描员工牌上岗' : !job ? '请扫描设备 SN 码' : scanMode === 'bin' ? '扫描成品库位码'
             : scanMode === 'unit' ? '回扫整机 SN 装箱 / 装托' : job?.next?.pending_final_sn ? '回扫最终 SN'
                 : job?.next?.kind === 'material' ? '扫描物料批次码 / 序列号' : '回扫整机 SN';
     const queueCount = queue.jobs.filter((label) => label.status !== 'printed').length;
@@ -312,8 +303,10 @@ function StationCockpit({ model }) {
                         <Button variant="secondary" disabled={!worker || locked} onClick={() => setMaterialSignOpen(true)}>
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 ? ` (${pendingMaterialSignCount})` : ''}
                         </Button>
-                        <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>
-                        <Button variant="secondary" disabled={!job?.unit || !worker || locked} onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>
+                        {(Boolean(job?.unit) || queueCount > 0) &&
+                            <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
+                        {Boolean(job?.unit) && <Button variant="secondary" disabled={!worker || locked}
+                            onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                     </>
                 )}
             </div>
@@ -364,13 +357,18 @@ function StationCockpit({ model }) {
                         </Button>
                     </div>
                 )}
-                {worker ? <div className="st-columns">
-                    <WaitingQueue {...{ job, waiting: desk?.waiting, queue: desk?.queue ?? [], onSelect: (entry) => selectOrder?.(entry.order_id), busy: locked, action, focusScanner, previewUnit, issue }} />
+                {worker ? <div className="st-stage">
                     {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
-                            focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
+                            focusScanner, previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
                             crewCheckin, crewCheckout }} />
-                        : <Card className="st-empty"><ScanBarcode size={38} /><h2>等待本站作业</h2><p>{desk?.waiting || '请扫描实物标签。'}</p></Card>}
+                        : <Card className="st-empty st-empty--scan">
+                            <ScanBarcode size={48} aria-hidden="true" />
+                            <h2>请扫描设备 SN 码</h2>
+                            <p className={desk?.waiting ? 'text-amber-700 font-semibold' : 'mes-muted'}>
+                                {desk?.waiting || `当前工位：${station.name}（${station.code}）· 扫码后自动校验设备是否已到达本工序并进入作业流程`}
+                            </p>
+                        </Card>}
                 </div> : <Card className="st-empty"><UserRound size={38} /><h2>刷卡上岗</h2><p>使用扫码枪扫描员工牌。</p></Card>}
             </>}
         </div>

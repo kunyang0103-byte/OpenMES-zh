@@ -6,6 +6,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
 import { AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import InspectionSheetPanel from './InspectionSheetPanel.jsx';
 import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
@@ -327,7 +328,7 @@ function FinishStep({ job, model, busy, goToGap, action, request, openBadPart, f
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout }) {
+    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout }) {
     const [step, setStep] = useState(job.next?.kind === 'finish' ? 3 : job.mode === 'work' || job.mode === 'fqc' || job.mode === 'inspection_hold' ? 2 : 1);
     const [drafts, setDrafts] = useState({});
     const [highlight, setHighlight] = useState(null);
@@ -399,9 +400,31 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                     {job.mode === 'start' && <InlineAlert tone="info" title="回扫整机 SN 开工"><Button onClick={focusScanner}>恢复扫码</Button></InlineAlert>}
                     {job.mode === 'fqc' && <FqcPanel {...{ job, busy, action }} />}
                     {job.mode === 'inspection_hold' && <InlineAlert tone="danger" title="本台设备已冻结">核对异常记录或补充照片。</InlineAlert>}
-                    {job.mode === 'confirm_label' && <InlineAlert tone="info">打印并贴好整机标签，再使用扫码枪回扫标签。</InlineAlert>}
-                    {['preparation', 'issue_label', 'launch_process'].includes(job.mode) && <InlineAlert tone="info">请在待作业栏完成工单准备。</InlineAlert>}
-                    {next?.kind === 'bind_final_sn' && <InlineAlert tone="info">请在待作业栏登记最终 SN 并回扫确认。</InlineAlert>}
+                    {job.mode === 'confirm_label' && <InlineAlert tone="info" actions={previewUnit &&
+                        <Button variant="secondary" disabled={!job.can_print || busy} onClick={() => previewUnit(job)}>打印整机标签</Button>}>
+                        打印并贴好整机标签，再使用扫码枪回扫标签。
+                    </InlineAlert>}
+                    {next?.kind === 'bind_final_sn' && <div className="st-subpanel st-stack">
+                        <h3>绑定最终 SN</h3>
+                        {next.pending_final_sn ? <>
+                            <p className="mes-numeric">{next.pending_final_sn}</p>
+                            <p>请贴标后回扫最终 SN 确认。</p>
+                            <div className="mes-button-row">
+                                <Button disabled={busy} onClick={focusScanner}>回扫最终 SN</Button>
+                                <Button variant="secondary" disabled={busy || !job.mine}
+                                    onClick={() => action('cancel_bind_final_sn')}>取消待确认 SN</Button>
+                            </div>
+                        </> : <form className="st-stack" onSubmit={(event) => {
+                            event.preventDefault();
+                            const code = new FormData(event.currentTarget).get('code').trim();
+                            if (code && !busy && job.mine) action('bind_final_sn', { code });
+                        }}>
+                            <label className="st-field">扫描最终 SN
+                                <input name="code" required autoComplete="off" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || !job.mine} />
+                            </label>
+                            <Button className="st-next" type="submit" disabled={busy || !job.mine}>{next.rescan ? '登记最终 SN' : '绑定最终 SN'}</Button>
+                        </form>}
+                    </div>}
                     {job.mode === 'work' && !job.mine && <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>}
                     <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
                     {next?.kind === 'material' && job.mine && <MaterialBindChecklist {...{ materials, scans, busy, batchScan, focusScanner }} />}

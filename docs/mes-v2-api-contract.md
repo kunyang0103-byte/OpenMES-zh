@@ -225,6 +225,7 @@ For newly structured action parameters, canonicalize nested objects by sorting k
 | Method | Path relative to `/api/mes/v1/planning` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/work-orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
+| GET | `/orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
 | GET | `/work-orders/{id}` | — | `OrderDetail` |
 | GET | `/release-options` | — | `{lines:Line[],revisions:{id:Id,line_ids:Id[],label:string}[]}` |
 | POST | `/work-orders/release` | `ReleaseInput` | `{group_id:Id,orders:Order[],warning:string\|null,voucher_ids:Id[]}` · 201 on creation, 200 on replay |
@@ -235,12 +236,15 @@ For newly structured action parameters, canonicalize nested objects by sorting k
 OrderStatus = "PENDING"|"ACCEPTED"|"IN_PROGRESS"|"BLOCKED"|"PAUSED"|"CHANGE_HOLD"|"DONE"|"REJECTED"|"CANCELLED"
 Order = {id:Id,order_no:string,status:OrderStatus,revision_id:Id|null,product:CodeRef,line_id:Id|null,
          release_id:Id|null,route_version:Id|null,group_id:Id|null,sales_line_id:Id|null,sales_order:string|null,
-         planned_qty:Count,launched_qty:Count,unlaunched_qty:Count,completed_qty:Count,due_date:Date|null}
+         planned_qty:Count,launched_qty:Count,unlaunched_qty:Count,completed_qty:Count,due_date:Date|null,
+         launch_capacity:Count,can_batch_launch:boolean,can_print_labels:boolean}
 OrderDetail = Order & {batches:{id:Id,lot_number:string,target_qty:Count,status:string}[],
                        voucher_ids:Id[],allowed_actions:("adjust_unlaunched"|"view_traveler")[]}
 ReleaseInput = {order_no:S(100),revision_id:Id,sales_order?:S(80)|null,sales_line_id?:Id|null} &
                ({line_id:Id,quantity:Id} | {splits:{line_id:Id,quantity:Id}[]})
 ```
+
+Use `launch_capacity` to determine how many units can be generated. It includes authorized replacements for scrapped units. The two capability flags reflect the caller's batch label permission, and `can_batch_launch` also requires an accepted or in-progress order.
 
 Release requires `create work orders` and the work-order create policy. Each split is a distinct available line compatible with the selected released revision. Quantity is 1–999999 per line. Use the plan reference within tenant as the replay key for the normalized revision, sales line and splits. Create and lock one order per line atomically, sorting lines by ID before assigning suffixes `-01`, `-02`, and so on. A sales line must match the revision and active ERP snapshot. Preserve the service warning for quantities above ERP sales-line remainder. Order release creates the matching `auto_on_release` vouchers in the same transaction, one per order and source warehouse with material demand. Decreasing the plan can trim unissued demand at the same time. Issued and signed stock follows the return workflow. `new_target` must be below the current target and at least the launched quantity. Cancellation sets the target to the launched quantity and retains all launched unit records. The page exposes explicit release, line splits and plan adjustment. It has no auto-scheduling UI. [Work-order planning](../backend/app/Services/Execution/WorkOrderPlanService.php) · [Release snapshots](../backend/app/Services/Execution/ReleaseService.php) · [Existing sales lookup](../backend/app/Http/Controllers/Web/Operator/ExecutionController.php)
 
@@ -372,6 +376,9 @@ Issue and cancellation require `receiving.receive` within the voucher warehouse,
 | --- | --- | --- | --- |
 | GET | `/orders/{id}/traveler` | `{unit?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit` | `Traveler` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
+| POST | `/orders/{workOrder}/units/batch-launch` | `{quantity:Count,station_id?:Id\|null,serials?:S(128)[],request_key?:UUID\|null}` · optional `Idempotency-Key` UUID | `BatchLaunch` · 201 |
+| GET | `/orders/{workOrder}/labels/{format}` | `format=pdf\|zpl`, `{unit_ids?:string,scope?:"all"\|"unconfirmed"}` | `application/pdf` inline or `application/zpl` attachment |
+| POST | `/orders/{workOrder}/preparations` | `{release_id:Id,action_id:S(48),station_id:Id}` | `{preparations:Preparation[]}` |
 | GET | `/orders/units/{serialUnit}/packaging` | `{station_id?:Id}` | `UnitPackagingState` |
 | POST | `/orders/units/{serialUnit}/packaging/cartons` | `{station_id?:Id,code?:string,pallet_id?:Id}` | `{container:Container} & UnitPackagingState` · 201 |
 | POST | `/orders/units/{serialUnit}/packaging/pallets` | `{station_id?:Id,code?:string}` | `{container:Container} & UnitPackagingState` · 201 |
@@ -393,8 +400,15 @@ Issue and cancellation require `receiving.receive` within the voucher warehouse,
 TravelerTab = "steps"|"materials"|"inspection"|"tests"|"rework"|"packing"
 UnitStatus = "in_production"|"completed"|"scrapped"|"shipped"|"blocked"
 Unit = {id:Id,order_id:Id,psn:string|null,sn:string|null,status:UnitStatus}
-Traveler = {order:Order,unit:Unit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
-            units:Unit[],steps:StepProgress[],materials:GenealogyNode[],inspections:SheetRecord[],
+TravelerUnit = Unit & {label_confirmed:boolean|null}
+BatchLaunch = {order_id:Id,count:Count,units:Unit[],unit_ids:Id[],launch_capacity:Count,
+               label_pdf_url:URL,label_zpl_url:URL}
+Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
+               person:string|null,workstation:string|null,performed_at:Time|null}
+Traveler = {order:Order,unit:TravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
+            units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
+            can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
+            steps:StepProgress[],materials:GenealogyNode[],inspections:SheetRecord[],
             tests:TestRun[],reworks:Rework[],packing:PackingList|null,holds:Hold[]}
 StepProgress = {number:Id,cycle:Id,release:Id,station_id:Id|null,station_choices:Id[],
                 state:"waiting"|"ready"|"active"|"completed"|"held",blockers:string[],actions:ActionProgress[]}
@@ -407,7 +421,15 @@ PreassemblyDemand = PreassemblyTarget & {revision_id:Id,station_id:Id,quantity:C
 PreassemblyReservation = PreassemblyTarget & {id:Id,batch_id:Id,quantity:Count}
 ```
 
-An explicit unit outside the selected order returns 404. Use the selected unit's pinned release for route, BOM and cycle. Without a unit the traveler is order-scoped. `tab` defaults to `steps`. Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and batch-scoped allocation UUID replay semantics. `from` identifies the existing reservation to reduce or move. Installation requires a matching released part and target release/step/feeder. Detachment preserves the old edge and places the part into disposition. [Traveler presenter](../backend/app/Http/Controllers/Web/Operator/WorkOrderTravelerController.php) · [Preassembly controller](../backend/app/Http/Controllers/Web/PreassemblyController.php) · [Preassembly inventory](../backend/app/Services/Execution/PreassemblyInventory.php)
+An explicit unit outside the selected order returns 404. Use the selected unit's pinned release for route, BOM and cycle. Without a unit the traveler is order-scoped. `tab` defaults to `steps`. A traveler unit's `label_confirmed` is `null` if it has no initial label record.
+
+Batch generation and printing require production operation, supervision, or work-order planning permission and access to the order's tenant and line. Generate 1–500 units atomically within `launch_capacity`. Supply a list containing exactly `quantity` unique normalized identifiers or use the configured sequence. Label-first routes issue final SNs. Other routes issue process codes. The initial label binds to the supplied candidate station, or to the eligible station that first scan-confirms it. Retry the same request with the same UUID to recover the original 201 response. Batch generation can proceed while materials are being issued. Shop-floor confirmation and start enforce the frozen route's material and preparation gates.
+
+Label downloads accept a comma-separated list of unit IDs from the order. Without an explicit list, `all` selects non-terminal units and `unconfirmed` selects those with an initial label awaiting confirmation. Unknown or out-of-order IDs return 404. An explicit list containing completed, shipped, or scrapped units returns 422. Each download accepts up to 200 labels and uses the tenant's default serial-unit template with barcode or QR. Successful downloads use `Cache-Control: private, no-store`. The generated download URLs target the units created by that request. Split larger selections into groups of at most 200.
+
+Complete preparations in locked route order at the supplied qualified station. Use the order's current `release_id` and the preparation's `id` as `action_id`. The response returns the current preparation checklist. [Execution traveler API](../backend/app/Http/Controllers/Api/Mes/Execution/OrderTravelerController.php)
+
+Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and batch-scoped allocation UUID replay semantics. `from` identifies the existing reservation to reduce or move. Installation requires a matching released part and target release/step/feeder. Detachment preserves the old edge and places the part into disposition. [Preassembly controller](../backend/app/Http/Controllers/Web/PreassemblyController.php) · [Preassembly inventory](../backend/app/Services/Execution/PreassemblyInventory.php)
 
 ### Terminal session and scan transport
 
@@ -433,7 +455,7 @@ ScanCode = S(128), excluding Unicode category C control/format characters
 ScanInput = {operation:UUID,code:ScanCode,focus?:Focus,selection?:{step:Id,cycle:Id,release:Id}}
 ScanIntent = "auto"|"badge"|"unit"|"material"|"preassembly"|"bin"|"carton"|"pallet"|"final_sn"
 ScanResult = {kind:"badge",session:TerminalSession} | {kind:"work",receipt:TerminalReceipt}
-TerminalDesk = {job:TerminalJob|null,waiting:string|null}
+TerminalDesk = {job:TerminalJob|null,waiting:string|null,queue:[]}
 TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,product:string|null,sop:string|null,
                unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
                finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
@@ -457,7 +479,9 @@ TerminalReceipt = TerminalDesk & {operation:UUID,status:WorkOutcome,unit:Id|null
                                   choices:StepChoice[],release:Id|null,print_jobs:PrintJob[]}
 ```
 
-`/smart-scan` uses current station and job state to resolve the code. `badge_revision` is required on the badge branch. Active worker branches require `X-Station-Session`. If a code can resolve to different available commands, require an explicit intent or step choice and preserve job focus. A value too long for the selected underlying barcode type yields 422. An `operation` is scoped to the badge revision for session transitions, or to the worker session for work. The server replays committed receipts for identical input. An expired or switched worker token cannot execute an earlier worker's request. Return the selected or committed unit with the updated desk even if another unit is available. Scan ambiguity in parallel operations uses `choices` and `selection`. Focus checks compare all four IDs before any mutation. [Terminal execution](../backend/app/Services/Execution/StationTerminalExecution.php) · [Work selection](../backend/app/Services/Execution/StationTerminalWork.php) · [Existing work receipt](../backend/app/Http/Controllers/Web/Operator/StationTerminalWorkController.php)
+`GET /work` returns `queue: []`. Without an explicit unit focus it restores the operator's own active unit at this station or returns `job: null`. A completed step returns `job: null`, `waiting: null`, and `queue: []`. Scan the next device or rescan the same device to start its next eligible step. A label scan at an eligible first station can confirm the label and start the step together. An unavailable device scan returns 422 with the relevant route step, station, or blocker when the operator can see the device.
+
+`/smart-scan` uses current station and job state to resolve the code. `badge_revision` is required on the badge branch. Active worker branches require `X-Station-Session`. If a code can resolve to different available commands, require an explicit intent or step choice and preserve job focus. A value too long for the selected underlying barcode type yields 422. An `operation` is scoped to the badge revision for session transitions, or to the worker session for work. The server replays committed receipts for identical input. An expired or switched worker token cannot execute an earlier worker's request. Scan ambiguity in parallel operations uses `choices` and `selection`. Focus checks compare all four IDs before any mutation. [Terminal execution](../backend/app/Services/Execution/StationTerminalExecution.php) · [Work selection](../backend/app/Services/Execution/StationTerminalWork.php) · [Existing work receipt](../backend/app/Http/Controllers/Web/Operator/StationTerminalWorkController.php)
 
 `TerminalAction` has `{operation:UUID,kind}` plus exactly the fields shown for that action. `Focus` is sent as `focus:Focus`. When adapting existing `/scan` or `/action` handlers, map focus and selection to their existing flat fields internally. `Checks` is `{checks:S(200)[]}` with at most 100 distinct entries. `Records` is `{records?:Record<string,S(250)>}` with up to 16 entries. `StockFeeders` is `{stock_feeders:Record<string,S(32)[]>}` with up to 16 keys and 20 scans per key.
 

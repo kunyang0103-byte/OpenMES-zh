@@ -34,7 +34,7 @@ class StationTerminalWork
         return app(ShiftSupport::class)->constrainOrders($orders, $actor);
     }
 
-    public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null, ?int $selectedOrderId = null): array
+    public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null): array
     {
         if (! StationQualifications::canAccessStation($actor, $station, shiftSupport: true)) {
             return ['job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => []];
@@ -53,136 +53,32 @@ class StationTerminalWork
             $focused ??= $this->forUnit($unit, $station, $actor, session: $session);
         }
 
-        $participants = DB::table('execution_time_segments as s')->selectRaw('count(*)')
-            ->whereColumn('s.run_id', 'r.id')->whereNotNull('s.user_id')->whereNull('s.ended_at')
-            ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now());
+        if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
+            return $this->deskJob($focused, $station, $actor);
+        }
+
         $active = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
             ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
-            ->where('r.workstation_id', $station->id)->whereIn('r.state', ['active', 'paused', 'handoff'])
+            ->where('r.workstation_id', $station->id)->where('r.state', 'active')
             ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
             ->whereIn('c.work_order_id', (clone $orders)->select('id'))
-            ->select('c.serial_unit_id', 'p.step_no', 'p.cycle', 'r.state')
-            ->selectSub((clone $participants)->where('s.user_id', '!=', $actor->id), 'other_participants')
-            ->orderByDesc($participants->where('s.user_id', $actor->id))->orderBy('r.id')->get();
-        $occupied = $active->filter(fn ($run) => $run->state === 'active' && $run->other_participants > 0)
-            ->keyBy(fn ($run) => $run->serial_unit_id.':'.$run->step_no.':'.$run->cycle);
-        if (($focused['mine'] ?? false) || ($focused['presented'] ?? false)) {
-            return $this->deskJob($focused, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
-        }
+            ->whereExists(fn ($q) => $q->from('execution_time_segments as s')
+                ->whereColumn('s.run_id', 'r.id')->where('s.user_id', $actor->id)->whereNull('s.ended_at')
+                ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now()))
+            ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no', 'p.cycle']);
         $units = SerialUnit::with('workOrder.productType')->whereKey($active->pluck('serial_unit_id')->unique()->all())->get()->keyBy('id');
-        $fallback = null;
         foreach ($active as $run) {
             $unit = $units->get($run->serial_unit_id);
-            if (! $unit || ! ($job = $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session))) {
-                continue;
-            }
-            if ($job['mine']) {
-                return $this->deskJob($job, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
-            }
-            if (! $occupied->has($run->serial_unit_id.':'.$run->step_no.':'.$run->cycle)) {
-                $fallback ??= $job;
+            $job = $unit ? $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session) : null;
+            if (($job['mine'] ?? false) && $job['step'] === (int) $run->step_no && $job['cycle'] === (int) $run->cycle) {
+                return $this->deskJob($job, $station, $actor);
             }
         }
 
-        if ($focused || $fallback) {
-            return $this->deskJob($focused ?? $fallback, $station, $actor, queue: $this->queueItems($orders, $station, $actor, $session, $occupied, listOnly: true)['items']);
-        }
-
-        $collected = $this->queueItems($orders, $station, $actor, $session, $occupied);
-        $queue = $collected['items'];
-        $waiting = $collected['waiting'];
-        $primary = null;
-        if ($selectedOrderId !== null) {
-            $primary = collect($collected['jobs'])->first(fn (array $candidate) => (int) ($candidate['order_id'] ?? 0) === $selectedOrderId);
-        }
-        $primary ??= $collected['jobs'][0] ?? null;
-        if ($primary !== null) {
-            return $this->deskJob($primary, $station, $actor, $waiting, $queue);
-        }
-
-        return ['job' => null, 'waiting' => $waiting ?? '当前没有分配到本工位的可执行作业。', 'queue' => $queue];
+        return $focused !== null ? $this->deskJob($focused, $station, $actor) : ['job' => null, 'waiting' => null, 'queue' => []];
     }
 
-    /**
-     * Collect runnable unit and order jobs at this workstation in priority order.
-     *
-     * @return array{jobs: array<int, array<string, mixed>>, items: array<int, array<string, mixed>>, waiting: ?string}
-     */
-    private function queueItems(Builder $orders, Workstation $station, User $actor, ?string $session, Collection $occupied, bool $listOnly = false): array
-    {
-        $jobs = [];
-        $items = [];
-        $seen = [];
-        $waiting = null;
-        foreach ((clone $orders)->whereIn('status', [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE])
-            ->byPriority()->orderBy('id')->with('productType')->lazy() as $order) {
-            if (Execution::orderBlocker($order)) {
-                continue;
-            }
-            $push = function (array $candidate) use (&$jobs, &$items, &$seen, &$waiting): void {
-                $key = ($candidate['order_id'] ?? 0).':'.($candidate['unit'] ?? 0).':'.($candidate['step'] ?? 0).':'.($candidate['mode'] ?? '');
-                if (isset($seen[$key])) {
-                    return;
-                }
-                $seen[$key] = true;
-                if (! ($candidate['waiting'] ?? null)) {
-                    $jobs[] = $candidate;
-                } else {
-                    $waiting ??= $candidate['waiting'];
-                }
-                if (count($items) < 50) {
-                    $items[] = [
-                        'key' => $key,
-                        'mode' => $candidate['mode'] ?? 'work',
-                        'order_id' => $candidate['order_id'],
-                        'order_no' => $candidate['order_no'],
-                        'product' => $candidate['product'] ?? null,
-                        'release' => $candidate['release'],
-                        'unit' => $candidate['unit'] ?? null,
-                        'serial' => $candidate['serial'] ?? null,
-                        'step' => $candidate['step'],
-                        'step_name' => $candidate['step_name'],
-                        'cycle' => $candidate['cycle'] ?? null,
-                        'mine' => (bool) ($candidate['mine'] ?? false),
-                        'active' => (bool) ($candidate['active'] ?? false),
-                        'waiting' => $candidate['waiting'] ?? null,
-                    ];
-                }
-            };
-
-            foreach (SerialUnit::where('work_order_id', $order->id)
-                ->whereExists(fn ($query) => $query->from('execution_cards')->whereColumn('serial_unit_id', 'serial_units.id'))
-                ->where(fn ($query) => $query->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
-                    ->orWhere(fn ($retest) => $retest->where('status', SerialUnit::STATUS_BLOCKED)
-                        ->whereExists(fn ($rw) => $rw->from('execution_reworks as rw')
-                            ->join('execution_cards as ec', 'ec.id', '=', 'rw.card_id')
-                            ->whereColumn('ec.serial_unit_id', 'serial_units.id')
-                            ->where('rw.status', 'awaiting_retest')
-                            ->whereNotNull('rw.inspection_hold_id')
-                            ->whereNull('rw.closed_at'))))
-                ->orderBy('id')->lazy() as $unit) {
-                $unit->setRelation('workOrder', $order);
-                $job = $this->forUnit($unit, $station, $actor, session: $session);
-                if ($job && ($job['mine'] || ! $occupied->has($unit->id.':'.$job['step'].':'.($job['cycle'] ?? '')))) {
-                    $push($job);
-                    if ($listOnly && count($items) === 50) {
-                        break 2;
-                    }
-                }
-            }
-            $orderCandidate = $this->orderJob($order, $station, $actor);
-            if ($orderCandidate) {
-                $push($orderCandidate);
-                if ($listOnly && count($items) === 50) {
-                    break;
-                }
-            }
-        }
-
-        return ['jobs' => $jobs, 'items' => $items, 'waiting' => $waiting];
-    }
-
-    private function deskJob(array $job, Workstation $station, User $actor, ?string $waiting = null, array $queue = []): array
+    private function deskJob(array $job, Workstation $station, User $actor): array
     {
         $plan = Execution::plan($job['release']);
         $step = Execution::step($plan, $job['step']);
@@ -200,7 +96,7 @@ class StationTerminalWork
             ], false),
         );
 
-        return compact('job', 'waiting', 'queue');
+        return ['job' => $job, 'waiting' => null, 'queue' => []];
     }
 
     public function sopMedia(array $job, Workstation $station, User $actor, ?array $step = null): Collection
@@ -274,8 +170,8 @@ class StationTerminalWork
             return null;
         }
 
-        $first = UnitLabelService::labelStep($plan) ?? Execution::unitSteps($plan)[0];
-        if (! $this->qualified($order, $first, $station, $actor)) {
+        $first = UnitLabelService::labelStep($plan) ?? (Execution::unitSteps($plan)[0] ?? null);
+        if ($first === null || ! $this->qualified($order, $first, $station, $actor)) {
             return null;
         }
         $job = $this->job($order, $first);
@@ -301,6 +197,13 @@ class StationTerminalWork
         $rework = Execution::openRework($card);
         $reinspection = $rework?->inspection_hold_id && $rework->status === 'awaiting_retest';
         $plan = Execution::plan($card->release_id);
+        if ($unit->status === SerialUnit::STATUS_COMPLETED) {
+            // FQC can mark the unit complete while the route still requires packing.
+            $pack = RouteRequirements::packStep($plan);
+            if (! $pack || ! $card->fqc_at || ! Execution::readyStep($card, $plan, $pack['number'])) {
+                return null;
+            }
+        }
         if (! $reinspection && ($unit->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || $rework)) {
             return $this->heldInspection($unit, $card, $plan, $station, $actor, $preferred, $session);
         }
@@ -308,7 +211,10 @@ class StationTerminalWork
         $label = $needsLabel ? $this->labels->record($card) : null;
         if ($needsLabel && ! $label?->confirmed_at) {
             $step = UnitLabelService::labelStep($plan);
-            if (! $label || (int) $label->workstation_id !== $station->id || ! Execution::can($actor, Execution::OPERATE)
+            if (! $label
+                || ($label->workstation_id !== null && (int) $label->workstation_id !== $station->id)
+                || ($label->workstation_id === null && ! in_array($station->id, StationAssignments::stationIds($step), true))
+                || ! Execution::can($actor, Execution::OPERATE)
                 || ! $this->qualified($order, $step, $station, $actor)) {
                 return null;
             }
@@ -364,6 +270,146 @@ class StationTerminalWork
         }
 
         return $available[0] ?? $waiting;
+    }
+
+    public function diagnoseUnitUnavailable(SerialUnit $unit, Workstation $station, User $actor): string
+    {
+        if ($unit->tenant_id !== $actor->tenant_id) {
+            return '未找到匹配的设备。';
+        }
+        $order = $unit->workOrder;
+        if ($order && $order->tenant_id !== $actor->tenant_id) {
+            return '未找到匹配的设备。';
+        }
+        $sn = $unit->serial_no ?? $unit->psn;
+        if (! $order?->execution_release_id) {
+            return "设备「{$sn}」所属工单尚未下达生效，暂不能进站作业。";
+        }
+        $orderLine = $order->line()->withTrashed()->value('name') ?? '未命名产线';
+        if ((int) $order->line_id !== (int) $station->line_id) {
+            $stationLine = $station->line()->withTrashed()->value('name') ?? '未命名产线';
+
+            return "设备「{$sn}」属于产线「{$orderLine}」（工单 {$order->order_no}），不属于本工位所在产线「{$stationLine}」。";
+        }
+        if (! $this->orders($station, $actor)->whereKey($order->id)->exists()) {
+            return "当前工牌没有产线「{$orderLine}」或工单 {$order->order_no} 的作业权限。";
+        }
+        if ($blocker = Execution::orderBlocker($order)) {
+            return $blocker;
+        }
+        if (MaterialLotStopService::holds($unit)) {
+            return MaterialLotStopService::MESSAGE;
+        }
+        $terminalMessage = match ($unit->status) {
+            SerialUnit::STATUS_COMPLETED => "设备「{$sn}」已完工，无需在本工位重复作业。",
+            SerialUnit::STATUS_SHIPPED => "设备「{$sn}」已发运出库，无法再进站作业。",
+            SerialUnit::STATUS_SCRAPPED => "设备「{$sn}」已报废，无法继续生产。",
+            default => null,
+        };
+        if ($terminalMessage !== null) {
+            return $terminalMessage;
+        }
+        $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+        if (! $card) {
+            return "设备「{$sn}」尚未生成生产流转卡，请先在后台发号建台。";
+        }
+        $plan = Execution::plan($card->release_id);
+        $rework = Execution::openRework($card);
+        $reinspection = false;
+        if ($rework) {
+            $retest = collect(Execution::unitSteps($plan))->firstWhere('number', $rework->test_step);
+            $reinspection = $rework->inspection_hold_id && $rework->status === 'awaiting_retest'
+                && $retest && in_array($station->id, StationAssignments::stationIds($retest), true)
+                && in_array($this->assignments->actual($card, $retest), [null, $station->id], true);
+            if (! $reinspection) {
+                $target = collect($plan['steps'])->firstWhere('number', $rework->target_step);
+                $targetName = $target['name'] ?? '返工工序';
+
+                return "设备「{$sn}」当前处于返工流程（目标工序：{$targetName}），请先完成返工修复或复测放行。";
+            }
+        }
+        if (! $reinspection && ($unit->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists())) {
+            return "设备「{$sn}」当前处于质量冻结状态，请先由质量人员处置放行。";
+        }
+        if (($labelStep = UnitLabelService::labelStep($plan)) && ! ($label = $this->labels->record($card))?->confirmed_at) {
+            if ($label?->workstation_id !== null && (int) $label->workstation_id !== $station->id) {
+                $wsName = $this->stationNames([(int) $label->workstation_id], $actor);
+
+                return "设备「{$sn}」已在工位「{$wsName}」登记贴码，请到该工位回扫确认。";
+            }
+            $allowed = StationAssignments::stationIds($labelStep);
+            if (! in_array($station->id, $allowed, true)) {
+                $allowedNames = $this->stationNames($allowed, $actor);
+
+                return "设备「{$sn}」尚未完成首站贴码确认，请先到「{$labelStep['name']}（{$allowedNames}）」扫码开站。";
+            }
+            if (! $label) {
+                return "设备「{$sn}」缺少首站标签登记，请联系计划员核查 SN。";
+            }
+
+            return "设备「{$sn}」处于「{$labelStep['name']}」，但当前操作员缺少本工位有效资质或工种授权。";
+        }
+
+        $passes = DB::table('execution_passes')->where('card_id', $card->id)
+            ->whereNotNull('finished_at')->whereNull('invalidated_at')->pluck('step_no')->all();
+        $ready = Execution::readyAfter($plan, $passes);
+        if ($ready === []) {
+            if (! $card->fqc_at && ($fqc = RouteRequirements::inspectionStep($plan))
+                && (! empty($plan['fqc']) || ($plan['end_mode'] ?? null) !== 'semi_finished')
+                && ! PreassemblyInventory::isBranchOrder($order->id)) {
+                $actual = $this->assignments->actual($card, $fqc);
+                $fqcWsName = $this->stationNames($actual === null ? StationAssignments::stationIds($fqc) : [$actual], $actor);
+
+                return "设备「{$sn}」全部生产工序已完成，正在等待 FQC 成品终检放行（{$fqcWsName}）。";
+            }
+
+            return "设备「{$sn}」在本工单的全部工序均已完成。";
+        }
+        foreach ($ready as $candidate) {
+            if (! in_array($station->id, StationAssignments::stationIds($candidate), true)) {
+                continue;
+            }
+            $actual = $this->assignments->actual($card, $candidate);
+            if ($actual !== null && $actual !== $station->id) {
+                $actualName = $this->stationNames([$actual], $actor);
+
+                return "设备「{$sn}」的工序「{$candidate['name']}」已由工位「{$actualName}」认领，请到该工位继续或先退回认领。";
+            }
+            if (! Execution::can($actor, Execution::OPERATE) || ! $this->qualified($order, $candidate, $station, $actor)) {
+                return "设备「{$sn}」当前处于工序「{$candidate['name']}」，但当前操作员缺少本工位有效资质或工种授权。";
+            }
+
+            return $this->initialBlocker($unit, $card, $plan, $candidate, $station)
+                ?? "设备「{$sn}」暂不能在本工位办理「{$candidate['name']}」，请核对工序状态和工位占用情况。";
+        }
+
+        $ids = collect($ready)->flatMap(StationAssignments::stationIds(...))->unique()->all();
+        $names = Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $ids)->pluck('name', 'id');
+        $currentDesc = collect($ready)->map(function (array $step) use ($names) {
+            $wsNames = collect(StationAssignments::stationIds($step))->map(fn (int $id) => $names->get($id, '工位 '.$id))->implode('、');
+
+            return "「{$step['name']}（{$wsNames}）」";
+        })->implode('、');
+        $atStation = fn (array $step) => in_array($station->id, StationAssignments::stationIds($step), true);
+        if (collect(Execution::pendingAfter($plan, $passes))->contains($atStation)) {
+            return "设备「{$sn}」尚未流转到本工位，当前应先在{$currentDesc}完成前序工序。";
+        }
+        $finished = collect(Execution::unitSteps($plan))->filter(fn (array $step) => in_array($step['number'], $passes));
+        if ($finished->contains(fn (array $step) => $this->assignments->actual($card, $step) === $station->id)) {
+            return "设备「{$sn}」在本工位的工序已完成，当前处于{$currentDesc}，请流转至对应工位。";
+        }
+        if ($finished->contains($atStation)) {
+            return "设备「{$sn}」在本工位所属工序已完成，当前处于{$currentDesc}，请流转至对应工位。";
+        }
+
+        return "设备「{$sn}」的工艺路线不包含本工位，当前处于{$currentDesc}。";
+    }
+
+    private function stationNames(array $ids, User $actor): string
+    {
+        $names = Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $ids)->pluck('name', 'id');
+
+        return collect($ids)->map(fn (int $id) => $names->get($id, '工位 '.$id))->implode('、');
     }
 
     private function heldInspection(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?int $preferred, ?string $session): ?array

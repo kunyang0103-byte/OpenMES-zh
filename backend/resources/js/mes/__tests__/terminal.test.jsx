@@ -91,11 +91,12 @@ async function mountTerminal(state, extra, stationSession = session) {
     stub((path, options, parsed) => {
         if (path === '/station-terminal/session') return Response.json(stationSession);
         if (path === '/station-terminal/work') {
-            return Response.json({
+            const desk = {
                 job: state.job,
                 waiting: state.waiting ?? null,
                 ...(state.queue ? { queue: state.queue } : {}),
-            });
+            };
+            return state.pendingDesk ? state.pendingDesk.then(() => Response.json(desk)) : Response.json(desk);
         }
         return extra?.(path, options, parsed);
     });
@@ -539,20 +540,55 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         expect(container.textContent).toContain('出厂前完成清洁');
     });
 
-    it('renders parallel work orders in WaitingQueue and switches order focus on click', async () => {
-        const queue = [
-            { key: '20:7:4', order_id: 20, order_no: 'WO-20', product: 'PROD-A', unit: 7, serial: 'SN-1234', step: 4, step_name: '安装补水单元', mine: false, waiting: null },
-            { key: '21:8:1', order_id: 21, order_no: 'WO-21', product: 'PROD-B', unit: 8, serial: 'SN-2101', step: 1, step_name: '总装 10', mine: false, waiting: null },
-        ];
-        const work = { job: { ...jobBase, mine: false, presented: false }, waiting: null, queue };
-        await mountTerminal(work);
-        await until(() => container.textContent.includes('WO-21'));
-        expect(container.textContent).toContain('WO-20');
-        expect(container.querySelector('.st-queue-toggle .mes-badge')?.textContent).toBe('2');
-        const switchBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '切换到此作业');
-        expect(switchBtn).toBeTruthy();
-        await act(async () => switchBtn.click());
-        expect(fetcher.mock.calls.some(([url]) => String(url).includes('order_id=21'))).toBe(true);
+    it('刷卡后等待设备扫码，开工时显示作业操作，完工后清空设备焦点', async () => {
+        const state = { job: null, queue: [] };
+        let allowDeskRefresh;
+        await mountTerminal(state, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ ...session, status: 'not_badge' });
+            if (path.endsWith('/scan')) {
+                const completed = Boolean(state.job);
+                state.job = completed ? null : { ...jobBase, next: { kind: 'finish', name: '回扫完工' } };
+                if (completed) state.pendingDesk = new Promise((resolve) => { allowDeskRefresh = resolve; });
+                return Response.json({ status: completed ? 'completed' : 'started', unit: jobBase.unit, job: state.job, waiting: null, queue: [] });
+            }
+        });
+        const idle = await until(() => container.querySelector('.st-empty--scan h2'));
+        expect(idle.textContent).toBe('请扫描设备 SN 码');
+        for (const text of ['待作业', '切换到此作业', '快速报坏件', '待打标签']) {
+            expect(container.textContent).not.toContain(text);
+        }
+        expect(container.textContent).toContain('物料签收');
+        expect(container.textContent).toContain('换人交接');
+
+        await scan(jobBase.serial);
+        expect(await button('快速报坏件')).toBeTruthy();
+        expect(container.querySelector('.st-job').textContent).toContain(jobBase.serial);
+        await scan(jobBase.serial);
+        expect((await until(() => container.querySelector('.st-empty--scan h2'))).textContent).toBe('请扫描设备 SN 码');
+        expect(container.textContent).not.toContain('快速报坏件');
+        expect(container.querySelector('#st-scan').readOnly).toBe(true);
+        const [refreshUrl] = calls('/station-terminal/work').at(-1);
+        expect(new URL(refreshUrl, location.origin).searchParams.has('unit')).toBe(false);
+        expect(calls('/station-terminal/work').every(([url]) => !String(url).includes('order_id='))).toBe(true);
+        await act(async () => allowDeskRefresh());
+    });
+
+    it('在本站作业内登记最终 SN 并显示待回扫的编号', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'bind_final_sn', rescan: true } }, queue: [] };
+        await mountTerminal(state, (path, options) => {
+            if (!path.endsWith('/action')) return undefined;
+            const { code } = JSON.parse(options.body);
+            state.job = { ...state.job, next: { ...state.job.next, pending_final_sn: code } };
+            return Response.json({ status: 'recorded', job: state.job, waiting: null, queue: [] });
+        });
+        const field = await write('.st-step-content input[name="code"]', '最终-SN-01');
+        expect(container.querySelector('.st-stepper [aria-current="step"]').textContent).toContain('本站作业');
+        await act(async () => field.form.requestSubmit());
+        const [, options] = calls('/station-terminal/action')[0];
+        expect(JSON.parse(options.body)).toMatchObject({ unit: 7, step: 4, cycle: 2, release: 41, kind: 'bind_final_sn', code: '最终-SN-01' });
+        await button('回扫最终 SN');
+        expect(container.querySelector('.st-step-content').textContent).toContain('最终-SN-01');
+        expect(await button('取消待确认 SN')).toBeTruthy();
     });
 
     it('exposes exit bin-scan mode button and ignores unit serial rescan without posting /scan', async () => {

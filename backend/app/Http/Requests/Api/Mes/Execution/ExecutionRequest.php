@@ -8,6 +8,7 @@ use App\Http\Requests\Execution\InspectionActionRequest;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
@@ -16,6 +17,9 @@ class ExecutionRequest extends FormRequest
     public function authorize(): bool
     {
         $route = $this->route();
+        if (in_array($this->command(), ['batch-launch', 'order-labels'], true)) {
+            return UnitLabelService::canBatchManageLabels($this->user());
+        }
 
         return $route->getControllerClass() !== ShippingController::class
             || ! in_array($route->getActionMethod(), ['dispatch', 'create', 'change'], true)
@@ -41,7 +45,7 @@ class ExecutionRequest extends FormRequest
         $binding = $this->input('binding');
         $container = $this->input('container');
         $aliases = [
-            'request_key' => $this->command() === 'label-reprint' ? $this->header('Idempotency-Key') : null,
+            'request_key' => in_array($this->command(), ['label-reprint', 'batch-launch'], true) ? $this->header('Idempotency-Key') : null,
             'unit_id' => $this->input('serial_unit_id', is_array($focus) ? ($focus['unit'] ?? null) : $this->input('unit')),
             'step' => (is_array($focus) ? ($focus['step'] ?? null) : null) ?? $this->input('number', $this->input('step_no')),
             'cycle' => (is_array($focus) ? ($focus['cycle'] ?? null) : null) ?? $this->input('operation_cycle'),
@@ -124,6 +128,22 @@ class ExecutionRequest extends FormRequest
             'traveler' => ['unit_id' => $optionalId, 'step' => 'required_with:cycle|'.$id, 'station_id' => $optionalId,
                 'tab' => 'sometimes|in:steps,materials,inspection,tests,rework,packing'],
             'launch' => [...$station, 'psn' => 'nullable|'.$identifier, 'sn' => 'nullable|'.$identifier, 'request_key' => 'nullable|uuid'],
+            'batch-launch' => [
+                'quantity' => 'required|integer|between:1,500',
+                'station_id' => $optionalId,
+                'serials' => 'sometimes|array|list|max:500',
+                'serials.*' => 'required|'.$identifier.'|distinct:strict',
+                'request_key' => 'nullable|uuid',
+            ],
+            'order-labels' => [
+                'unit_ids' => ['sometimes', 'nullable', 'string', 'max:4000', 'regex:/^[1-9][0-9]*(?:,[1-9][0-9]*)*$/'],
+                'scope' => 'sometimes|in:all,unconfirmed',
+            ],
+            'order-preparation' => [
+                'release_id' => $requiredId,
+                'action_id' => 'required|string|max:48',
+                'station_id' => $requiredId,
+            ],
             'label-confirm' => [...$station, 'scan' => 'required|'.$identifier],
             'label-reprint' => [...$station, 'mode' => 'required|in:readable,unreadable', 'scan' => 'required_if:mode,readable|nullable|'.$identifier,
                 'reason' => 'required|string|max:500', 'evidence' => 'required_if:mode,unreadable|nullable|string|max:500', 'request_key' => 'required|uuid'],
@@ -258,6 +278,31 @@ class ExecutionRequest extends FormRequest
         };
 
         return [...$rules, 'operation' => 'sometimes|uuid', 'focus' => 'sometimes|array:unit,step,cycle,release'];
+    }
+
+    public function messages(): array
+    {
+        return match ($this->command()) {
+            'batch-launch' => [
+                'quantity.*' => '请填写 1 到 500 之间的整数台数。',
+                'station_id.*' => '请选择有效的候选工位。',
+                'serials.array' => '请填写编号列表。',
+                'serials.list' => '请按顺序填写编号列表。',
+                'serials.max' => '单次最多提交 500 个编号。',
+                'serials.*.*' => '每个编号须为非空文本且不能重复，最多 128 字符。',
+                'request_key.*' => '请填写有效的发号请求 UUID。',
+            ],
+            'order-labels' => [
+                'unit_ids.*' => '请使用英文逗号分隔有效的设备 ID，最多 4000 字符。',
+                'scope.*' => '请选择全部非终态设备或待确认标签。',
+            ],
+            'order-preparation' => [
+                'release_id.*' => '请选择有效的工单下达版本。',
+                'action_id.*' => '请选择需要完成的工单准备项。',
+                'station_id.*' => '请选择有效的准备工位。',
+            ],
+            default => [],
+        };
     }
 
     public function after(): array

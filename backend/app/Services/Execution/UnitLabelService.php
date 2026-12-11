@@ -24,6 +24,13 @@ class UnitLabelService
 
     public function __construct(private UnitSerialisation $serials, private LotService $lots) {}
 
+    public static function canBatchManageLabels(User $actor): bool
+    {
+        return Execution::can($actor, Execution::OPERATE)
+            || Execution::can($actor, Execution::SUPERVISE)
+            || WorkOrderPlanService::canPlan($actor);
+    }
+
     public static function required(array $plan): bool
     {
         return self::labelStep($plan) !== null;
@@ -51,7 +58,7 @@ class UnitLabelService
         return collect($step['actions'] ?? [])->firstWhere('kind', self::KIND);
     }
 
-    public function existingPreparation(WorkOrder $order, string $key, ?string $entered, int $station, User $actor): ?SerialUnit
+    public function existingPreparation(WorkOrder $order, string $key, ?string $entered, ?int $station, User $actor): ?SerialUnit
     {
         $prior = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
             ->where('l.work_order_id', $order->id)->where('l.request_key', $key)
@@ -59,7 +66,8 @@ class UnitLabelService
         if (! $prior) {
             return null;
         }
-        Execution::require((int) $prior->prepared_by === $actor->id && (int) $prior->workstation_id === $station
+        $preparedStation = $prior->workstation_id === null ? null : (int) $prior->workstation_id;
+        Execution::require((int) $prior->prepared_by === $actor->id && $preparedStation === $station
             && ($entered === null || $this->serials->normalize($entered) === $prior->serial_no), '此发号请求已用于另一项标签准备。');
 
         return SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($prior->serial_unit_id);
@@ -79,7 +87,7 @@ class UnitLabelService
         return $serial;
     }
 
-    public function recordPreparation(SerialUnit $unit, object $card, array $step, string $key, int $station, User $actor): void
+    public function recordPreparation(SerialUnit $unit, object $card, array $step, string $key, ?int $station, User $actor): void
     {
         DB::table('execution_unit_labels')->insert([
             'card_id' => $card->id, 'work_order_id' => $unit->work_order_id, 'request_key' => $key,
@@ -113,7 +121,7 @@ class UnitLabelService
         $plan = Execution::plan($card->release_id);
         $label = $this->label($unit, $card);
         $step = self::labelStep($plan);
-        Execution::require($step && (int) $label->workstation_id === $station, '请在登记本台 SN 的贴标工位回扫。');
+        Execution::require($step && ($label->workstation_id === null || (int) $label->workstation_id === $station), '请在登记本台 SN 的贴标工位回扫。');
         $this->qualifyLabelStation($unit->workOrder, $step, $station, $actor, $shiftSupport);
         Execution::require($this->serials->normalize($scanned) === $label->serial_no, '实物回扫的 SN 与本台标签不一致。');
         if ($label->confirmed_at !== null) {
@@ -124,7 +132,9 @@ class UnitLabelService
         app(WorkOrderPreparation::class)->assertComplete($card->release_id, $plan);
         app(UnitProductionService::class)->assertMaterialReady($unit, $plan, $step);
         app(StationAssignments::class)->claim($unit, $card, $step, $station, $actor, $shiftSupport);
-        DB::table('execution_unit_labels')->where('card_id', $card->id)->update(['confirmed_at' => now(), 'confirmed_by' => $actor->id]);
+        DB::table('execution_unit_labels')->where('card_id', $card->id)->update([
+            'workstation_id' => $label->workstation_id ?? $station, 'confirmed_at' => now(), 'confirmed_by' => $actor->id,
+        ]);
         Execution::event($unit, $actor, 'unit_label_confirmed', [
             'sn' => $label->serial_no, 'step' => $step['number'], 'action_id' => self::action($step)['id'],
         ], $station);
@@ -154,7 +164,10 @@ class UnitLabelService
         $steps = Execution::readySteps($card, $plan);
         $step = $steps[0] ?? collect($plan['steps'])->last();
         if ($label->confirmed_at === null) {
-            Execution::require((int) $label->workstation_id === $station, '请在登记本台 SN 的贴标工位补打。');
+            $step = self::labelStep($plan);
+            Execution::require($step && ($label->workstation_id === null
+                ? in_array($station, StationAssignments::stationIds($step), true)
+                : (int) $label->workstation_id === $station), '请在登记本台 SN 的贴标工位补打。');
         } else {
             $assignments = app(StationAssignments::class);
             if (Execution::hasGraph($plan) && $steps !== []) {
@@ -198,13 +211,27 @@ class UnitLabelService
             return true;
         }
 
-        Execution::authorize($actor, Execution::OPERATE);
         abort_if($label->confirmed_at !== null, 403, '已确认的实物标签请从工位办理补打。');
-        abort_if($selectedStation !== null && (int) $label->workstation_id !== $selectedStation, 403);
+        abort_if($selectedStation !== null && $label->workstation_id !== null && (int) $label->workstation_id !== $selectedStation, 403);
         $plan = Execution::plan($card->release_id);
         $step = self::labelStep($plan);
         abort_unless($step, 403);
-        $this->qualifyLabelStation($unit->workOrder, $step, (int) $label->workstation_id, $actor, $shiftSupport);
+        if ($label->workstation_id !== null) {
+            Execution::authorize($actor, Execution::OPERATE);
+            $this->qualifyLabelStation($unit->workOrder, $step, (int) $label->workstation_id, $actor, $shiftSupport);
+        } elseif ($selectedStation !== null) {
+            Execution::authorize($actor, Execution::OPERATE);
+            abort_unless(in_array($selectedStation, StationAssignments::stationIds($step), true), 403, '请选择贴标工序的候选工位。');
+            $this->qualifyLabelStation($unit->workOrder, $step, $selectedStation, $actor, $shiftSupport);
+        } elseif (! self::canBatchManageLabels($actor)) {
+            Execution::authorize($actor, Execution::OPERATE);
+            $stations = Workstation::active()->where('tenant_id', $actor->tenant_id)->where('line_id', $unit->workOrder->line_id)
+                ->whereIn('id', StationAssignments::stationIds($step))->get();
+            $qualified = StationQualifications::forStations($actor, $stations, $shiftSupport);
+            $crafts = StationCrafts::forUser($actor, $stations);
+            abort_unless($stations->contains(fn (Workstation $station) => $qualified($station->id, $step['critical'], $step['capability_id'] ?? null)
+                && StationCrafts::allows($crafts, $step, $station->id)), 403, '当前人员缺少贴标工位有效资质。');
+        }
 
         return true;
     }
@@ -219,8 +246,9 @@ class UnitLabelService
         if (! self::required($plan) || ! ($label = $this->record($card))) {
             return null;
         }
-        $step = $current ?? collect($plan['steps'])->last();
-        $station = $label->confirmed_at ? app(StationAssignments::class)->actual($card, $step) : (int) $label->workstation_id;
+        $step = $label->confirmed_at ? ($current ?? collect($plan['steps'])->last()) : self::labelStep($plan);
+        $station = $label->confirmed_at ? app(StationAssignments::class)->actual($card, $step)
+            : ($label->workstation_id === null ? null : (int) $label->workstation_id);
         $candidates = $station !== null ? [$station] : StationAssignments::stationIds($step);
         $stations = in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) ? collect()
             : Workstation::active()->where('line_id', $unit->workOrder->line_id)->whereIn('id', $candidates)

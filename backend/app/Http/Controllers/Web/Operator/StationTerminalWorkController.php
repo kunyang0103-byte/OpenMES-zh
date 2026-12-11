@@ -42,7 +42,7 @@ class StationTerminalWorkController
     public function work(StationTerminalWorkRequest $request): JsonResponse
     {
         if (! Execution::can($request->user(), Execution::OPERATE)) {
-            return $this->json(['job' => null, 'waiting' => '当前工牌仅具产线物料签收权限，请在物料签收台操作。']);
+            return $this->json(['job' => null, 'waiting' => '当前工牌仅具产线物料签收权限，请在物料签收台操作。', 'queue' => []]);
         }
         $focus = $request->validated();
 
@@ -52,7 +52,6 @@ class StationTerminalWorkController
             $request->integer('unit') ?: null,
             $this->session($request),
             isset($focus['step']) ? $focus : null,
-            $request->integer('order_id') ?: null,
         ));
     }
 
@@ -342,6 +341,10 @@ class StationTerminalWorkController
 
     private function deskResult(Request $request, array $result): JsonResponse
     {
+        if (($result['status'] ?? null) === 'completed') {
+            return $this->json($result + ['job' => null, 'waiting' => null, 'queue' => []]);
+        }
+
         return $this->json($result + $this->work->desk(
             $this->station($request), $request->user(), $result['unit'] ?? null, $this->session($request), $result['focus'] ?? null));
     }

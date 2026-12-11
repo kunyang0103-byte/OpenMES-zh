@@ -29,14 +29,7 @@
 .st-scan-form { flex: 1 1 23rem; display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .st-scan-form .mes-field { flex: 1 1 11rem; }
 .st-scan-form .mes-input { min-height: 46px; }
-.st-columns { display: grid; grid-template-columns: minmax(13.5rem, 17rem) minmax(0, 1fr); align-items: start; gap: .9rem; }
-.st-queue { padding: .65rem; }
-.st-queue-toggle { display: flex; align-items: center; justify-content: space-between; gap: .5rem; width: 100%;
-    min-height: 44px; padding: 0 .4rem; font-size: .94rem; font-weight: 700; }
-.st-queue-item { display: grid; gap: .3rem; padding: .65rem .75rem; background: #edf8f6; border-left: 3px solid #188075; border-radius: 6px; }
-.st-queue-item > span { font-size: .85rem; }
-.st-queue-item > strong { overflow-wrap: anywhere; }
-.st-queue > .st-stack { padding: .35rem .25rem; }
+.st-stage { min-width: 0; }
 .st-job { padding: 0; overflow: clip; }
 .st-job-heading { padding: 1rem 1.2rem; }
 .st-job-heading h2 { font-size: clamp(1.25rem, 2.8vw, 1.85rem); }
@@ -91,6 +84,9 @@
 .st-empty { display: grid; justify-items: center; gap: .65rem; padding: 3rem 1rem; text-align: center; }
 .st-empty svg { color: #237e76; }
 .st-empty h2 { font-size: 1.3rem; font-weight: 690; }
+.st-empty--scan { align-content: center; min-height: 16rem; gap: 1rem; padding: clamp(2rem, 5vw, 4rem) 1.5rem; border-color: #d3e0ea; }
+.st-empty--scan h2 { font-size: clamp(1.3rem, 3vw, 1.7rem); }
+.st-empty--scan p { max-width: 38rem; line-height: 1.6; }
 .st-terminal details summary { display: list-item; min-height: 44px; cursor: pointer; padding: .6rem 0; }
 .st-qr { display: grid; justify-items: center; gap: .85rem; }
 .st-pdf { width: 100%; height: min(54dvh, 32rem); border: 1px solid #c5d4df; border-radius: 8px; }
@@ -102,11 +98,9 @@
 @media (min-width: 781px) {
     .st-terminal { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100dvh; }
     .st-workstation { display: flex; flex-direction: column; width: 100%; min-height: 0; margin-block: 0; }
-    .st-columns { flex: 1; min-height: 0; overflow: auto; padding: 2px; scrollbar-gutter: stable; }
-    .st-queue { position: sticky; top: 0; max-height: 100%; overflow: auto; }
+    .st-stage { flex: 1; min-height: 0; overflow: auto; padding: 2px; scrollbar-gutter: stable; }
 }
 @media (max-width: 780px) {
-    .st-columns { grid-template-columns: minmax(0, 1fr); }
     .st-scan { position: sticky; top: 0; z-index: 2; }
     .st-top-actions { gap: .25rem; }
     .st-stepper button > svg { display: none; }

@@ -38,6 +38,8 @@ const unitStates = {
 };
 const same = (first, second) => String(first) === String(second);
 const serial = (unit) => unit?.sn ?? unit?.serial_no ?? unit?.psn;
+const canPrintUnit = (unit) => !['completed', 'shipped', 'scrapped'].includes(unit.status);
+const labelPrintLimit = 200;
 const post = async (path, body, method = 'POST', headers) => (await api(path, { method, body, headers })).data;
 const optional = (value) => value === '' ? undefined : value;
 const activeStep = (data) => data.steps?.find((step) => step.state === 'active')?.number
@@ -89,6 +91,7 @@ function OrderTraveler({ orderId }) {
     const [state, setState] = useState(null);
     const [switching, setSwitching] = useState(false);
     const [refresh, setRefresh] = useState(0);
+    const [batchResult, setBatchResult] = useState(null);
     const data = state?.data;
     const loading = state?.key !== key;
 
@@ -175,8 +178,12 @@ function OrderTraveler({ orderId }) {
             {!data && loading && <p role="status" className="mes-loading">正在读取流转卡…</p>}
             {data && (
                 <TravelerContent data={data} orderId={orderId} tab={tab} loading={loading || switching} selectUnit={selectUnit}
-                    onTab={(value) => selectSecondary('tab', value)} onStep={(value) => selectSecondary('step', value)} reload={reload} />
+                    onTab={(value) => selectSecondary('tab', value)} onStep={(value) => selectSecondary('step', value)}
+                    reload={reload} onBatchResult={setBatchResult} />
             )}
+            <AnimatedModal open={Boolean(batchResult)} title="批量生成结果" onClose={() => setBatchResult(null)}>
+                {batchResult && <BatchLaunchResult orderId={orderId} result={batchResult} />}
+            </AnimatedModal>
         </PageTransition>
     );
 }
@@ -268,7 +275,7 @@ function ActionDialog({ action, onClose, onDone }) {
     );
 }
 
-function StationField({ choices = [], station, name = 'station_id', label = '工位' }) {
+function StationField({ choices = [], station, name = 'station_id', label = '工位', emptyOption }) {
     const wsMap = useContext(WorkstationMapContext);
     const options = choices.filter((choice) => Number(choice?.id ?? choice) > 0)
         .map((choice) => typeof choice === 'object' ? choice : { id: choice });
@@ -277,10 +284,10 @@ function StationField({ choices = [], station, name = 'station_id', label = '工
         const found = wsMap.get(String(choice.id));
         return found ? `${found.code} · ${found.name}` : `工位 #${choice.id}`;
     };
-    if (options.length === 0) return <Input label={`${label} ID`} name={name} type="number" min="1" defaultValue={station} required />;
+    if (options.length === 0 && !emptyOption) return <Input label={`${label} ID`} name={name} type="number" min="1" defaultValue={station} required />;
     return (
-        <Select label={label} name={name} defaultValue={station ?? (options.length === 1 ? options[0].id : '')} required>
-            {options.length > 1 && <option value="" disabled>请选择工位</option>}
+        <Select label={label} name={name} defaultValue={station ?? (!emptyOption && options.length === 1 ? options[0].id : '')} required={!emptyOption}>
+            {emptyOption ? <option value="">{emptyOption}</option> : options.length > 1 && <option value="" disabled>请选择工位</option>}
             {options.map((choice) => <option key={choice.id} value={choice.id}>{stationLabel(choice)}</option>)}
         </Select>
     );
@@ -318,18 +325,104 @@ function ReprintFields({ label, station }) {
     );
 }
 
-function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload }) {
+function LabelDownloads({ orderId, unitIds, result }) {
+    const groups = [];
+    for (let offset = 0; offset < unitIds.length; offset += labelPrintLimit) {
+        groups.push(unitIds.slice(offset, offset + labelPrintLimit));
+    }
+    return groups.map((ids, index) => {
+        const suffix = groups.length > 1 ? ` · 第 ${index + 1} 批（${ids.length} 张）` : '';
+        const pdf = (groups.length === 1 && result?.label_pdf_url) || `${orders}/${orderId}/labels/pdf?unit_ids=${ids.join(',')}`;
+        const zpl = (groups.length === 1 && result?.label_zpl_url) || `${orders}/${orderId}/labels/zpl?unit_ids=${ids.join(',')}`;
+        return <div className="mes-button-row" key={ids[0]}>
+            <a className="mes-button mes-button--primary" href={pdf} target="_blank" rel="noreferrer">
+                <Printer size={16} aria-hidden="true" />{result ? '批量打印本次 SN 标签 (PDF)' : '批量打印标签 (PDF)'}{suffix}
+            </a>
+            <a className="mes-button mes-button--secondary" href={zpl} target="_blank" rel="noreferrer">
+                <Download size={16} aria-hidden="true" />下载 ZPL 批量标签{suffix}
+            </a>
+        </div>;
+    });
+}
+
+function BatchLabelPicker({ orderId, units, hasTemplate }) {
+    const [selected, setSelected] = useState(() => new Set());
+    const printable = units.filter(canPrintUnit);
+    const selectedIds = printable.filter((unit) => selected.has(unit.id)).map((unit) => unit.id);
+    const unconfirmedIds = printable.filter((unit) => unit.label_confirmed === false).map((unit) => unit.id);
+
+    return <div className="mes-stack">
+        {hasTemplate === false && <InlineAlert tone="warning">请管理员配置包含条码或二维码的整机标签模板。</InlineAlert>}
+        <div className="mes-button-row">
+            <Button variant="secondary" disabled={!unconfirmedIds.length} onClick={() => setSelected(new Set(unconfirmedIds))}>全选未贴码</Button>
+            <Button variant="secondary" disabled={!printable.length} onClick={() => setSelected(new Set(printable.map((unit) => unit.id)))}>全选在制</Button>
+            <Button variant="ghost" disabled={!selectedIds.length} onClick={() => setSelected(new Set())}>清空选择</Button>
+        </div>
+        <ul className="max-h-64 overflow-y-auto divide-y divide-slate-200 border-y border-slate-200" aria-label="设备标签">
+            {units.map((unit) => <li key={unit.id}>
+                <label className="flex min-h-11 items-center gap-3 px-2 py-2">
+                    <input type="checkbox" checked={canPrintUnit(unit) && selected.has(unit.id)} disabled={!canPrintUnit(unit)}
+                        onChange={(event) => {
+                            const { checked } = event.currentTarget;
+                            setSelected((previous) => {
+                                const next = new Set(previous);
+                                if (checked) next.add(unit.id);
+                                else next.delete(unit.id);
+                                return next;
+                            });
+                        }} />
+                    <strong className="mes-numeric min-w-0 break-all">{serial(unit) ?? `设备 #${unit.id}`}</strong>
+                    <Badge tone={unitStates[unit.status]?.[1]}>{unitStates[unit.status]?.[0] ?? '状态未知'}</Badge>
+                    {typeof unit.label_confirmed === 'boolean' &&
+                        <Badge tone={unit.label_confirmed ? 'ok' : 'warning'}>{unit.label_confirmed ? '已回扫' : '未贴码'}</Badge>}
+                </label>
+            </li>)}
+        </ul>
+        <p className="mes-muted" aria-live="polite">已选 {selectedIds.length} 台</p>
+        {hasTemplate !== false && <LabelDownloads orderId={orderId} unitIds={selectedIds} />}
+    </div>;
+}
+
+function BatchLaunchResult({ orderId, result }) {
+    const { toast } = useToast();
+    const codes = result.units.map(serial).join('\n');
+    const codeList = useRef(null);
+    async function copyCodes() {
+        try {
+            await navigator.clipboard.writeText(codes);
+            toast('已复制生成的编号。', { tone: 'ok' });
+        } catch {
+            codeList.current?.focus();
+            codeList.current?.select();
+            toast('已选中全部编号，请手动复制。');
+        }
+    }
+
+    return <div className="mes-stack">
+        <div className="mes-button-row">
+            <p>已生成 {result.count} 台 · 还可生成 {result.launch_capacity} 台</p>
+            <Button variant="secondary" onClick={copyCodes}>复制全部编号</Button>
+        </div>
+        <textarea className="mes-input mes-numeric" aria-label="本次生成的编号" rows={Math.min(result.count, 8)}
+            readOnly ref={codeList} value={codes} />
+        <LabelDownloads orderId={orderId} unitIds={result.unit_ids} result={result} />
+    </div>;
+}
+
+function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTab, reload, onBatchResult }) {
     const { toast } = useToast();
     const auth = useAuth();
     const canManageLotSequences = auth.role === 'admin' || auth.can('execution.engineer') || auth.can('tab:production');
     const [action, setActionState] = useState(null);
     const [preview, setPreview] = useState(null);
+    const [printLabels, setPrintLabels] = useState(false);
     const { order, unit, unit_label: label, route = {}, current } = data;
     const product = order.productType ?? order.product_type;
     const progress = data.steps?.find((row) => same(row.number, current?.number));
     const labelStep = route.steps?.find((step) => step.actions?.some((row) => row.kind === 'unit_label_confirm'));
     const entry = labelStep ?? route.steps?.find((step) => !step.actions?.some((row) => row.kind === 'order_preparation'));
     const entryProgress = data.steps?.find((row) => same(row.number, entry?.number));
+    const launchLimit = Math.min(500, Number(data.launch_capacity));
     const bind = progress?.actions?.find((row) => row.kind === 'bind_final_sn');
     const identity = { unit_id: unit?.id, step: current?.number, cycle: progress?.cycle, release: progress?.release ?? order.execution_release_id };
     const unitPath = `${orders}/units/${unit?.id}`;
@@ -349,6 +442,49 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
 
     function labelAction(kind, title, fields, body, extra = {}) {
         setAction({ title, path: `${unitPath}/${kind}`, context: serial(unit), fields, body, ...extra });
+    }
+
+    function openBatchLaunch() {
+        setAction({
+            title: '批量生成 SN', path: `${orders}/${orderId}/units/batch-launch`, idempotent: true, receipt: true, notify: false,
+            fields: <>
+                <p>计划 {order.planned_qty} 台 · 已生成 {data.units?.length ?? 0} 台 · 还可生成 {data.launch_capacity} 台</p>
+                <Input label="本次生成台数" name="quantity" type="number" min="1" max={launchLimit} defaultValue={launchLimit} required />
+                <label className="mes-field">指定 SN / 过程码清单（选填，每行一个）
+                    <textarea className="mes-input" name="serials" rows={5} />
+                </label>
+                <StationField label={data.requires_label ? '贴标工位' : '首道工位'} choices={entry?.stations ?? (entry?.station ? [entry.station] : [])}
+                    emptyOption={data.requires_label ? '不限贴标工位（任一合法工位扫码确认）' : '按工艺路线分配工位'} />
+                {canManageLotSequences && <Link className="text-teal-800 underline" to={`/settings?tab=lot-sequences${product?.id ? `&product_id=${product.id}` : ''}&purpose=${data.requires_label ? 'unit_serial' : 'process_serial'}&create=1`}>前往配置发号规则</Link>}
+            </>,
+            body: (fields) => {
+                const quantity = Number(fields.quantity);
+                const serials = fields.serials.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+                if (!Number.isInteger(quantity) || quantity < 1 || quantity > launchLimit) {
+                    throw new Error(`本次生成台数须为 1 到 ${launchLimit} 之间的整数。`);
+                }
+                if (serials.length && serials.length !== quantity) {
+                    throw new Error(`清单有 ${serials.length} 个编号，请将生成台数调整为一致的数量。`);
+                }
+                return {
+                    quantity: serials.length || quantity,
+                    ...(serials.length > 0 && { serials }),
+                    ...(fields.station_id && { station_id: Number(fields.station_id) }),
+                };
+            },
+            onSuccess: onBatchResult,
+        });
+    }
+
+    function openPreparation(prep) {
+        setAction({
+            title: '确认工单准备', path: `${orders}/${orderId}/preparations`, receipt: true, context: prep.name, success: '工单准备已确认。',
+            fields: <>
+                <p>{prep.text}</p>
+                <StationField choices={prep.step?.stations ?? (prep.step?.station ? [prep.step.station] : [])} label="准备工位" />
+            </>,
+            body: (fields) => ({ release_id: order.execution_release_id, action_id: prep.id, station_id: Number(fields.station_id) }),
+        });
     }
 
     return (
@@ -388,7 +524,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         </div>
                     )}
                     <div className="mes-button-row">
-                    {operate && <Button disabled={loading || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
+                        {data.can_batch_launch && launchLimit > 0 && <Button disabled={loading} onClick={openBatchLaunch}>批量生成 SN</Button>}
+                        {data.can_print_labels && data.units?.length > 0 && <Button variant="secondary" disabled={loading} onClick={() => setPrintLabels(true)}>批量打印标签</Button>}
+                        {operate && <Button variant="secondary" disabled={loading || ['done', 'completed', 'cancelled', 'rejected'].includes(order.status?.toLowerCase())} onClick={() => setAction({
                             title: '首站发号/建台', path: `${orders}/${orderId}/units/launch`, idempotent: true, refresh: false,
                             fields: <>
                                 <StationField choices={entryProgress?.station_choices} station={entryProgress?.station_id} />
@@ -419,6 +557,23 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     </div>
                 </div>
             </Card>
+            {data.preparations?.length > 0 && <Card title="贴码前工单准备">
+                <ul className="divide-y divide-slate-200">
+                    {data.preparations.map((prep) => <li className="grid gap-2 py-3" key={prep.id}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <strong>{prep.name}</strong>
+                            <Badge tone={prep.performed_at ? 'ok' : prep.current ? 'warning' : 'neutral'}>
+                                {prep.performed_at ? '已完成' : prep.current ? '待确认' : '待准备'}
+                            </Badge>
+                        </div>
+                        <p>{prep.text}</p>
+                        {prep.performed_at && <p className="mes-muted">{[prep.person, prep.workstation, formatDateTime(prep.performed_at)].filter(Boolean).join(' · ')}</p>}
+                        {operate && prep.current && !prep.performed_at && <div>
+                            <Button variant="secondary" disabled={loading} onClick={() => openPreparation(prep)}>确认准备完成</Button>
+                        </div>}
+                    </li>)}
+                </ul>
+            </Card>}
             <Card title="冻结工艺路线">
                 <TravelerDagStrip graph={data.graph} steps={data.steps} selected={current?.number} disabled={loading || !unit} onSelect={onStep} />
             </Card>
@@ -440,6 +595,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                 </AnimatePresence>
             )}
             {!loading && action?.scope === scope && <ActionDialog key={`${scope}:${action.title}`} action={action} onClose={() => setAction(null)} onDone={finishAction} />}
+            <AnimatedModal open={printLabels} title="批量打印标签" onClose={() => setPrintLabels(false)}>
+                {printLabels && <BatchLabelPicker orderId={orderId} units={data.units ?? []} hasTemplate={data.has_label_template} />}
+            </AnimatedModal>
             <AnimatedModal open={Boolean(preview)} title={preview?.title} onClose={() => {
                 if (preview?.token) reload();
                 setPreview(null);

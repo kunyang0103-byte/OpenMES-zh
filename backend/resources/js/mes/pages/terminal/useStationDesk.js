@@ -11,7 +11,6 @@ export default function useStationDesk() {
     const displayed = useRef({});
     const read = useRef(null);
     const writing = useRef(false);
-    const preferredOrderId = useRef(null);
 
     const update = useCallback((patch) => {
         displayed.current = { ...displayed.current, ...patch };
@@ -32,7 +31,6 @@ export default function useStationDesk() {
             const session = await api(stationRoot + '/session', { cache: 'no-store', signal });
             if (signal.aborted) return;
             const sameSession = sessionKey(previous.session) === sessionKey(session);
-            if (!sameSession) preferredOrderId.current = null;
             update({
                 session,
                 error: null,
@@ -40,10 +38,7 @@ export default function useStationDesk() {
             });
             if (!sameSession) setRetry(null);
             if (!session.worker || session.personal_login || session.worker.can_operate === false) return;
-            const focus = sameSession ? focusOf(previous.desk?.job) : {};
-            if (sameSession && !previous.desk?.job?.mine && preferredOrderId.current) {
-                focus.order_id = preferredOrderId.current;
-            }
+            const focus = sameSession && previous.desk?.job?.unit ? focusOf(previous.desk.job) : {};
             const desk = await readDesk(session, focus, signal);
             if (!signal.aborted) update({ desk, error: null });
         } catch (error) {
@@ -52,11 +47,6 @@ export default function useStationDesk() {
             if (read.current === controller) read.current = null;
         }
     }, [update]);
-
-    const selectOrder = useCallback(async (orderId) => {
-        preferredOrderId.current = orderId ?? null;
-        await refresh(true);
-    }, [refresh]);
 
     useEffect(() => {
         const poll = () => refresh();
@@ -105,7 +95,7 @@ export default function useStationDesk() {
             setBusy(false);
         }
     }
-    return { ...state, busy, feedback, report, refresh, run, retry, selectOrder,
+    return { ...state, busy, feedback, report, refresh, run, retry,
         retryWrite: () => run(retry.perform, { ...retry, replay: true }),
         dismissRetry: () => { setRetry(null); refresh(); },
     };

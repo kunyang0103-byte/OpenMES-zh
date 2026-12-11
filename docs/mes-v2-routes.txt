@@ -61,6 +61,7 @@ GET|HEAD /api/mes/v1/orders/testing/reports/{report}/original App\Http\Controlle
 GET|HEAD /api/mes/v1/orders/units/{serialUnit}/inspection App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspection
 GET|HEAD /api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence} App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@evidence
 GET|HEAD /api/mes/v1/orders/units/{serialUnit}/packaging App\Http\Controllers\Api\Mes\Execution\OrderPackagingController@show
+GET|HEAD /api/mes/v1/orders/{workOrder}/labels/{format} App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@orderLabels
 GET|HEAD /api/mes/v1/orders/{workOrder}/sop-media/{media} App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@sopMedia
 GET|HEAD /api/mes/v1/orders/{workOrder}/traveler App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@traveler
 GET|HEAD /api/mes/v1/orders/{workOrder}/traveler/reference App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@reference
@@ -216,6 +217,8 @@ POST /api/mes/v1/orders/units/{serialUnit}/packaging/cartons/{carton}/pallet App
 POST /api/mes/v1/orders/units/{serialUnit}/packaging/pack App\Http\Controllers\Api\Mes\Execution\OrderPackagingController@pack
 POST /api/mes/v1/orders/units/{serialUnit}/packaging/pallets App\Http\Controllers\Api\Mes\Execution\OrderPackagingController@openPallet
 POST /api/mes/v1/orders/units/{serialUnit}/packaging/pallets/{pallet}/close App\Http\Controllers\Api\Mes\Execution\OrderPackagingController@closePallet
+POST /api/mes/v1/orders/{workOrder}/preparations App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@completePreparation
+POST /api/mes/v1/orders/{workOrder}/units/batch-launch App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@batchLaunch
 POST /api/mes/v1/orders/{workOrder}/units/launch App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@launch
 POST /api/mes/v1/planning/orders App\Http\Controllers\Api\Mes\Warehouse\PlanningController@store
 POST /api/mes/v1/planning/orders/{workOrder}/cancel App\Http\Controllers\Api\Mes\Warehouse\PlanningController@cancel

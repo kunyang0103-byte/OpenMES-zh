@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
@@ -14,6 +14,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 
 const planning = `${MES_API}/planning`;
+const labelPrintLimit = 200;
 const statuses = {
     ACCEPTED: '待投产', IN_PROGRESS: '在制', DONE: '已完工', BLOCKED: '阻塞',
     PAUSED: '暂停', CHANGE_HOLD: '变更冻结', CANCELLED: '已取消', REJECTED: '已驳回',
@@ -194,6 +195,89 @@ function AdjustmentForm({ order, action, onSaved }) {
     </form>;
 }
 
+function OrderLabelModal({ order, onClose, refresh }) {
+    const [quantity, setQuantity] = useState(() => Math.min(500, Number(order.launch_capacity ?? order.unlaunched_qty)));
+    const [generated, setGenerated] = useState(null);
+    const [newCount, setNewCount] = useState(0);
+    const [error, setError] = useState('');
+    const [busy, setBusy] = useState(false);
+    const pending = useRef(false);
+    const operation = useRef(null);
+    const capacity = Number(generated?.launch_capacity ?? order.launch_capacity ?? order.unlaunched_qty);
+    const limit = Math.min(500, capacity);
+    const launched = Number(order.launched_qty) + newCount;
+    const groups = [];
+    for (let offset = 0; offset < (generated?.unit_ids?.length ?? 0); offset += labelPrintLimit) {
+        groups.push(generated.unit_ids.slice(offset, offset + labelPrintLimit));
+    }
+
+    async function generate(event) {
+        event.preventDefault();
+        if (pending.current) return;
+        const count = Number(quantity);
+        if (!Number.isInteger(count) || count < 1 || count > limit) {
+            setError(`生成台数须为 1 到 ${limit} 之间的整数。`);
+            return;
+        }
+        if (operation.current?.quantity !== count) operation.current = { quantity: count, key: newOperationId() };
+        const key = operation.current.key;
+        pending.current = true;
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await api(`${MES_API}/orders/${order.id}/units/batch-launch`, {
+                method: 'POST', headers: { 'Idempotency-Key': key }, body: { quantity: count, request_key: key },
+            });
+            operation.current = null;
+            setGenerated(data);
+            setNewCount((previous) => previous + data.count);
+            setQuantity(Math.min(500, data.launch_capacity));
+            refresh();
+        } catch (failure) {
+            setError(errorText(failure));
+        } finally {
+            pending.current = false;
+            setBusy(false);
+        }
+    }
+
+    return <AnimatedModal open title={`${order.order_no} · 预生成与打印 SN 标签`} onClose={() => { if (!pending.current) onClose(); }}>
+        <div className="mes-stack">
+            <p className="mes-numeric">已生成 {launched} / 计划 {order.planned_qty} 台 · 剩余可生成 {capacity} 台</p>
+            {order.can_batch_launch && limit > 0 && <form className="mes-button-row items-end" onSubmit={generate}>
+                <Input label="生成台数" name="quantity" type="number" min="1" max={limit} required disabled={busy}
+                    value={quantity} onChange={(event) => setQuantity(event.target.value)} />
+                <Button type="submit" disabled={busy}>{busy ? '正在生成…' : '批量生成 SN'}</Button>
+            </form>}
+            {error && <InlineAlert tone="danger" title="批量生成失败">{error}</InlineAlert>}
+            {generated && <div className="mes-stack">
+                <p>本次已生成 {generated.count} 台</p>
+                <ul className="flex max-h-48 flex-wrap gap-1 overflow-y-auto" aria-label="本次生成的编号">
+                    {generated.units.map((unit) => <li key={unit.id}><Badge tone="ok">{unit.sn ?? unit.serial_no ?? unit.psn}</Badge></li>)}
+                </ul>
+                {groups.map((ids, index) => {
+                    const suffix = groups.length > 1 ? ` · 第 ${index + 1} 批（${ids.length} 张）` : '';
+                    const pdf = groups.length === 1 ? generated.label_pdf_url : `${MES_API}/orders/${order.id}/labels/pdf?unit_ids=${ids.join(',')}`;
+                    const zpl = groups.length === 1 ? generated.label_zpl_url : `${MES_API}/orders/${order.id}/labels/zpl?unit_ids=${ids.join(',')}`;
+                    return <div className="mes-button-row" key={ids[0]}>
+                        <a className="mes-button mes-button--primary" href={pdf} target="_blank" rel="noreferrer">批量打印本次标签 (PDF){suffix}</a>
+                        <a className="mes-button mes-button--secondary" href={zpl} target="_blank" rel="noreferrer">下载 ZPL{suffix}</a>
+                    </div>;
+                })}
+            </div>}
+            {order.can_print_labels && launched > 0 && <div className="mes-stack border-t border-slate-200 pt-3">
+                {launched > labelPrintLimit && <p className="mes-muted">单次最多打印 {labelPrintLimit} 张。标签较多时，请前往流转卡分批勾选。</p>}
+                <div className="mes-button-row">
+                    <a className="mes-button mes-button--secondary" href={`${MES_API}/orders/${order.id}/labels/pdf?scope=unconfirmed`} target="_blank" rel="noreferrer">打印未贴码标签 (PDF)</a>
+                    <a className="mes-button mes-button--secondary" href={`${MES_API}/orders/${order.id}/labels/pdf`} target="_blank" rel="noreferrer">打印全部在制标签 (PDF)</a>
+                    <a className="mes-button mes-button--secondary" href={`${MES_API}/orders/${order.id}/labels/zpl`} target="_blank" rel="noreferrer">下载全部在制标签 (ZPL)</a>
+                    <Link className="mes-button mes-button--ghost" to={orderLink(order.id)}>前往流转卡勾选打印</Link>
+                </div>
+            </div>}
+        </div>
+    </AnimatedModal>;
+}
+
 export default function PlanningPage() {
     const { can } = useAuth();
     const canPlan = can('create work orders');
@@ -204,6 +288,7 @@ export default function PlanningPage() {
     const [page, setPage] = useState(1);
     const [drawer, setDrawer] = useState(false);
     const [adjustment, setAdjustment] = useState(null);
+    const [labelModal, setLabelModal] = useState(null);
     const [result, setResult] = useState(null);
     const [notice, setNotice] = useState('');
     const options = usePolledResource(({ signal }) => api(`${planning}/options`, { signal }), { enabled: canPlan, intervalMs: 0 });
@@ -242,6 +327,8 @@ export default function PlanningPage() {
         { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{dateTime(row.planned_start_at)}</time> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
+            {active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
+                <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
             {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
                 <Button variant="secondary" onClick={() => setAdjustment({ order: row, action: 'reduce-quantity' })}>减量</Button>
                 {Number(row.launched_qty) === 0 && <Button variant="ghost" onClick={() => setAdjustment({ order: row, action: 'cancel' })}>取消</Button>}
@@ -313,5 +400,6 @@ export default function PlanningPage() {
                 orders.refresh();
             }} />}
         </AnimatedModal>
+        {labelModal && <OrderLabelModal key={labelModal.id} order={labelModal} onClose={() => setLabelModal(null)} refresh={orders.refresh} />}
     </PageTransition>;
 }
