@@ -21,7 +21,7 @@ class MesLoginDestination
     {
         $target = $request->session()->pull('url.intended');
         $afterSales = $actor->hasRole(ShippedUnitTrace::ROLE);
-        if (! $afterSales && $actor->hasRole('Admin') && OnboardingController::shouldShowWizard()) {
+        if (! $afterSales && config('execution.default_ui') !== 'mes' && $actor->hasRole('Admin') && OnboardingController::shouldShowWizard()) {
             return route('onboarding.index', absolute: false);
         }
         $parts = $this->localParts($request, $target);

@@ -35,7 +35,7 @@ export function packagingScanMode(job, packing) {
     return null;
 }
 
-export default function InlinePackagingPanel({ job, packing, selection, select, busy, pack, focusScanner }) {
+export default function InlinePackagingPanel({ job, packing, selection, select, busy, pack, action, focusScanner }) {
     const { resource, bins } = packing;
     const data = resource.data;
     if (!data) return <section aria-label="包装入库">
@@ -102,6 +102,7 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
             {state.carton_open && <Button disabled={busy} onClick={() => pack('cartons/' + state.carton_id + '/close')}>封箱并排入标签</Button>}
             {palletOpen && !state.carton_open && <Button disabled={busy} onClick={() => pack('pallets/' + state.pallet_id + '/close')}>封托并排入标签</Button>}
             {scanMode && <Button disabled={busy} onClick={focusScanner}>{scanMode === 'bin' ? '扫描成品库位码' : '回扫整机 SN 装箱 / 装托'}</Button>}
+            {scanMode === 'bin' && action && <Button variant="secondary" disabled={busy} onClick={() => action('cancel_finish')}>退出库位扫码</Button>}
             {job.next?.kind === 'store' && !job.finish_requested && <Button disabled={busy} onClick={focusScanner}>回扫整机 SN 确认封装</Button>}
         </div>}
         {scanMode === 'bin' && <p className="mes-muted">

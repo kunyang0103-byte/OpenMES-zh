@@ -132,10 +132,21 @@ class MesCoreBffTest extends TestCase
             ->assertJsonPath('data.session.resume_path', '/settings/api-tokens?tab=all')->assertSessionMissing('url.intended');
         $this->postJson(self::API.'/auth/logout')->assertOk();
 
+        config(['execution.default_ui' => 'legacy']);
         DB::table('system_settings')->updateOrInsert(['key' => 'onboarding_completed'], ['value' => 'false']);
         $this->withSession(['url.intended' => url('/settings/api-tokens')])
             ->postJson(self::API.'/auth/login', $login)->assertOk()
             ->assertJsonPath('data.session.resume_path', '/onboarding')->assertSessionMissing('url.intended');
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+
+        config(['execution.default_ui' => 'mes']);
+        $this->withSession(['url.intended' => url('/settings/api-tokens')])
+            ->postJson(self::API.'/auth/login', $login)->assertOk()
+            ->assertJsonPath('data.session.resume_path', '/settings/api-tokens')->assertSessionMissing('url.intended');
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+
+        $this->postJson(self::API.'/auth/login', ['username' => $admin->username, 'password' => 'password'])->assertOk()
+            ->assertJsonPath('data.session.resume_path', null);
     }
 
     public function test_spa_login_only_resumes_allowed_same_origin_destinations_for_after_sales(): void
@@ -569,9 +580,151 @@ class MesCoreBffTest extends TestCase
         $this->actingAs($admin)->delete(self::API."/settings/terminals/{$station->id}/binding")->assertOk()->assertJsonPath('data.bound', false);
     }
 
+    public function test_audit_logs_and_people_qualifications_four_dimensions_work_across_tenants_and_standalone(): void
+    {
+        $tenantAdmin = $this->actor('Admin');
+        $tenantAdmin->givePermissionTo(Permission::findOrCreate(Execution::SUPERVISE, 'web'));
+        $reviewer = $this->actor('Engineer', ['tenant_id' => $tenantAdmin->tenant_id]);
+        $reviewer->givePermissionTo(Permission::findOrCreate(Execution::ENGINEER, 'web'));
+        $operator = $this->actor('Operator', ['tenant_id' => $tenantAdmin->tenant_id]);
+        $operator->givePermissionTo(Permission::findOrCreate(Execution::OPERATE, 'web'));
+        $workstationAccount = User::factory()->create(['tenant_id' => $tenantAdmin->tenant_id, 'account_type' => 'workstation']);
+        $forcedPwd = User::factory()->create(['tenant_id' => $tenantAdmin->tenant_id, 'force_password_change' => true]);
+        $forcedPwd->assignRole(Role::findOrCreate('Admin', 'web'));
+
+        [$line] = $this->schedule($tenantAdmin);
+        $operator->lines()->attach($line->id);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'is_active' => true]);
+
+        $foreignAdmin = $this->actor('Admin');
+        $foreignLine = Line::factory()->create(['tenant_id' => $foreignAdmin->tenant_id]);
+        $foreignOperator = $this->actor('Operator', ['tenant_id' => $foreignAdmin->tenant_id]);
+        $foreignStation = Workstation::factory()->create(['line_id' => $foreignLine->id, 'is_active' => true]);
+
+        AuditLog::create([
+            'user_id' => $tenantAdmin->id, 'entity_type' => User::class, 'entity_id' => $operator->id, 'action' => 'updated',
+            'after_state' => ['name' => 'Tenant Audit'],
+        ]);
+        $standaloneAdmin = User::factory()->admin()->create(['tenant_id' => null]);
+        AuditLog::create([
+            'user_id' => $standaloneAdmin->id, 'entity_type' => User::class, 'entity_id' => $standaloneAdmin->id, 'action' => 'updated',
+            'after_state' => ['name' => 'Standalone Audit'],
+        ]);
+
+        // Unauthenticated -> 401
+        $this->getJson(self::API.'/settings/audit-logs?page=1&per_page=25')->assertUnauthorized();
+        $this->getJson(self::API.'/settings/people')->assertUnauthorized();
+        $this->getJson(self::API.'/settings/qualifications')->assertUnauthorized();
+        $this->postJson(self::API.'/settings/qualifications', [])->assertUnauthorized();
+
+        // Tenant Admin reads audit logs, users (with lines), certifications (with user_name)
+        $this->actingAs($tenantAdmin)->getJson(self::API.'/settings/audit-logs?page=1&per_page=25')
+            ->assertOk()->assertJsonFragment(['field' => 'name', 'after' => 'Tenant Audit'])->assertDontSee('Standalone Audit');
+        $this->getJson(self::API.'/settings/users')
+            ->assertOk()->assertJsonStructure(['data' => [['id', 'lines']]]);
+        $this->postJson(self::API.'/settings/certifications', [
+            'user_id' => $operator->id, 'cert_code' => 'ELEC-1', 'cert_name' => '高压电工证', 'valid_until' => now()->addYear()->toDateString(),
+        ])->assertOk();
+        $this->getJson(self::API.'/settings/certifications')
+            ->assertOk()->assertJsonPath('data.0.user_name', $operator->name)->assertJsonPath('data.0.username', $operator->username);
+
+        // Standalone Admin reads audit logs cleanly
+        $this->actingAs($standaloneAdmin)->getJson(self::API.'/settings/audit-logs?page=1&per_page=25')
+            ->assertOk()->assertJsonFragment(['field' => 'name', 'after' => 'Standalone Audit']);
+
+        // 403 checks on qualifications & people
+        foreach ([$operator, $workstationAccount, $forcedPwd] as $denied) {
+            $this->actingAs($denied)->getJson(self::API.'/settings/people')->assertForbidden();
+            $this->getJson(self::API.'/settings/qualifications')->assertForbidden();
+            $this->postJson(self::API.'/settings/qualifications', [
+                'user_id' => $operator->id, 'workstation_id' => $station->id, 'valid_until' => now()->addMonth()->toDateString(),
+            ])->assertForbidden();
+        }
+
+        // Cross-tenant 404 checks
+        $this->actingAs($tenantAdmin)->postJson(self::API.'/settings/qualifications', [
+            'user_id' => $foreignOperator->id, 'workstation_id' => $station->id, 'valid_until' => now()->addMonth()->toDateString(),
+        ])->assertNotFound();
+        $this->postJson(self::API.'/settings/qualifications', [
+            'user_id' => $operator->id, 'workstation_id' => $foreignStation->id, 'valid_until' => now()->addMonth()->toDateString(),
+        ])->assertNotFound();
+
+        // Happy path + approve + delete + foreign approve/delete 404
+        $this->getJson(self::API.'/settings/people')->assertOk()->assertJsonFragment(['id' => $operator->id]);
+        $qualId = $this->postJson(self::API.'/settings/qualifications', [
+            'user_id' => $operator->id, 'workstation_id' => $station->id, 'valid_until' => now()->addMonth()->toDateString(),
+        ])->assertOk()->json('data.id');
+        $this->getJson(self::API.'/settings/qualifications')
+            ->assertOk()->assertJsonPath('data.items.0.id', $qualId)->assertJsonPath('data.items.0.user_name', $operator->name);
+        $this->actingAs($reviewer)->postJson(self::API."/settings/qualifications/{$qualId}/approve")
+            ->assertOk()->assertJsonPath('data.approved_by', $reviewer->id);
+        $this->actingAs($foreignAdmin)->postJson(self::API."/settings/qualifications/{$qualId}/approve")->assertNotFound();
+        $this->actingAs($foreignAdmin)->deleteJson(self::API."/settings/qualifications/{$qualId}")->assertNotFound();
+        $this->actingAs($tenantAdmin)->deleteJson(self::API."/settings/qualifications/{$qualId}")->assertOk();
+        $this->assertDatabaseMissing('execution_qualifications', ['id' => $qualId]);
+    }
+
+    public function test_home_overview_counts_cross_midnight_night_shift_output_and_open_reworks(): void
+    {
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-11 02:30:00'));
+        $admin = $this->actor('Admin');
+        $tenant = $admin->tenant_id;
+        $line = Line::factory()->create(['tenant_id' => $tenant, 'is_active' => true]);
+        Shift::create([
+            'line_id' => $line->id, 'code' => 'NIGHT', 'name' => '夜班',
+            'start_time' => '18:00:00', 'end_time' => '06:00:00', 'days_of_week' => range(1, 7), 'is_active' => true,
+        ]);
+        $revision = ProductRevision::factory()->create();
+        $order = WorkOrder::factory()->create(['line_id' => $line->id, 'tenant_id' => $tenant, 'status' => WorkOrder::STATUS_IN_PROGRESS]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id]);
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1,
+            'plan' => Execution::json(['steps' => [['number' => 1, 'name' => 'Assembly']]]), 'created_at' => now(),
+        ]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+
+        $completedUnit = SerialUnit::factory()->create([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant, 'status' => SerialUnit::STATUS_COMPLETED,
+        ]);
+        $completedCard = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $completedUnit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 1, 'completed_at' => '2026-12-11 01:45:00',
+        ]);
+        DB::table('execution_passes')->insert([
+            'card_id' => $completedCard, 'step_no' => 1, 'cycle' => 1, 'finished_at' => '2026-12-11 01:45:00',
+            'completion_shift' => Execution::json(['name' => '夜班', 'business_date' => '2026-12-10']),
+        ]);
+
+        $reworkUnit = SerialUnit::factory()->create([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant, 'status' => SerialUnit::STATUS_BLOCKED,
+        ]);
+        $reworkCard = DB::table('execution_cards')->insertGetId([
+            'serial_unit_id' => $reworkUnit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+            'release_id' => $release, 'ordinal' => 2,
+        ]);
+        DB::table('execution_reworks')->insert([
+            'card_id' => $reworkCard, 'target_step' => 1, 'test_step' => 1, 'status' => 'awaiting_retest',
+            'reason' => 'Torque NG', 'opened_by' => $admin->id, 'created_at' => now(),
+        ]);
+
+        $this->actingAs($admin)->getJson(self::API.'/home')
+            ->assertOk()
+            ->assertJsonPath('data.good_output_today', 1)
+            ->assertJsonPath('data.open_reworks_count', 1);
+    }
+
+    public function test_mes_json_error_responses_honor_zh_cn_locale(): void
+    {
+        $operator = $this->actor('Operator');
+
+        $this->actingAs($operator)->withSession(['locale' => 'zh-CN'])->getJson(self::API.'/settings/users')
+            ->assertForbidden()
+            ->assertJsonPath('message', '您没有权限访问该资源。');
+    }
+
     private function actor(string $role, array $attributes = []): User
     {
-        $actor = User::factory()->create($attributes + ['tenant_id' => Tenant::factory()->create()->id]);
+        $actor = User::factory()->create($attributes + ['account_type' => 'user', 'tenant_id' => Tenant::factory()->create()->id]);
         $actor->assignRole(Role::findOrCreate($role, 'web'));
 
         return $actor;

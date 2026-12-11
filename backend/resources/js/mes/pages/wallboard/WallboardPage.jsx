@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Activity, ArrowLeft, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
@@ -128,10 +128,8 @@ export default function WallboardPage() {
     const [paused, setPaused] = useState(false);
     const [date, setDate] = useState('');
     const [shift, setShift] = useState('');
-    const [shiftInput, setShiftInput] = useState('');
     const [lineId, setLineId] = useState('');
     const [modal, setModal] = useState(null);
-    const shiftsId = useId();
     const filters = new URLSearchParams();
     if (date) filters.set('business_date', date);
     if (shift) filters.set('shift', shift);
@@ -142,7 +140,10 @@ export default function WallboardPage() {
         { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused });
     const snapshot = shift || lineId ? filtered : catalog;
     const listings = catalog.data?.lines ?? [];
-    const shiftNames = [...new Set(['白班', '夜班', ...listings.map((row) => row.shift?.name).filter(Boolean)])];
+    const shiftNames = [...new Set([
+        ...(catalog.data?.available_shifts ?? ['白班', '夜班']),
+        ...listings.map((row) => row.shift?.name).filter(Boolean),
+    ])];
     const businessDate = date || snapshot.data?.business_date || catalog.data?.business_date || '';
     const lineOptions = listings.map(({ line, shift: lineShift }) => ({ ...line, shift: lineShift }));
 
@@ -173,11 +174,12 @@ export default function WallboardPage() {
                 <Link to="/" className="mes-button mes-button--secondary" onClick={() => { if (fullscreen) toggleFullscreen(); }}><ArrowLeft size={16} />返回工作台</Link>
             </div>
         </header>
-        <form className="mes-tv__controls" onSubmit={(event) => { event.preventDefault(); setShift(shiftInput.trim()); }}>
+        <div className="mes-tv__controls">
             <Input label="生产日期" type="date" value={businessDate} onChange={(event) => setDate(event.target.value)} />
-            <Input label="班次" list={shiftsId} placeholder="当前班次" maxLength={64} value={shiftInput} onChange={(event) => setShiftInput(event.target.value)} />
-            <datalist id={shiftsId}>{shiftNames.map((name) => <option key={name} value={name} />)}</datalist>
-            <Button type="submit" variant="secondary">应用班次</Button>
+            <Select label="班次" value={shift} onChange={(event) => setShift(event.target.value)}>
+                <option value="">当前 / 全部班次</option>
+                {shiftNames.map((name) => <option key={name} value={name}>{name}</option>)}
+            </Select>
             <Select label="产线" value={lineId} onChange={(event) => setLineId(event.target.value)}>
                 <option value="">全部产线</option>{lineOptions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
             </Select>
@@ -191,7 +193,7 @@ export default function WallboardPage() {
                 <Button variant="secondary" disabled={!lineOptions.length || !businessDate} onClick={() => setModal('staffing')}><Users size={16} />班组出勤填报</Button>
                 <Button variant="secondary" onClick={() => setModal('import')}><Upload size={16} />导入 JSON 模板</Button>
             </>}
-        </form>
+        </div>
         {fullscreenError && <InlineAlert tone="warning">{fullscreenError}</InlineAlert>}
         {snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
         {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}

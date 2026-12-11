@@ -59,6 +59,11 @@ Route::prefix('api/mes/v1')
                     Route::get('certifications', 'certifications')->name('certifications');
                     Route::post('certifications', 'saveCertification')->name('certifications.save');
                     Route::delete('certifications/{id}', 'deleteCertification')->where('id', '[1-9][0-9]{0,15}')->name('certifications.delete');
+                    Route::get('people', 'people')->name('people');
+                    Route::get('qualifications', 'qualifications')->name('qualifications');
+                    Route::post('qualifications', 'saveQualification')->name('qualifications.save');
+                    Route::post('qualifications/{qualification}/approve', 'approveQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.approve');
+                    Route::delete('qualifications/{qualification}', 'deleteQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.delete');
                     Route::get('label-templates', 'labelTemplates')->name('label-templates');
                     Route::prefix('lot-sequences')->name('lot-sequences.')->controller(LotSequenceController::class)
                         ->where(['lotSequence' => '[1-9][0-9]{0,15}'])->group(function () {

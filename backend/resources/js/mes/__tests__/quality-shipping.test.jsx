@@ -11,6 +11,7 @@ import QualityPage from '../pages/quality/QualityPage.jsx';
 import SecondaryAuthModal from '../pages/quality/SecondaryAuthModal.jsx';
 import ShippingPage from '../pages/shipping/ShippingPage.jsx';
 import { AuthProvider } from '../lib/auth.jsx';
+import { formatDateTime } from '../lib/format.js';
 
 let root;
 let container;
@@ -435,8 +436,8 @@ describe('同屏装车与发运', () => {
         await click(confirm);
         expect(container.textContent).toContain('装车已确认，发运已过账');
         expect(container.textContent).toContain('成品出库单 PI-81');
-        expect(container.textContent).toContain('成品出库过账时间 2026-12-06T10:01:01Z');
-        expect(container.textContent).toContain('确认时间 2026-12-06T10:01:00Z');
+        expect(container.textContent).toContain(`成品出库过账时间 ${formatDateTime('2026-12-06T10:01:01Z')}`);
+        expect(container.textContent).toContain(`确认时间 ${formatDateTime('2026-12-06T10:01:00Z')}`);
         expect(field('物理容器回扫')).toBeFalsy();
         expect(requests.filter((request) => request.path === `${path}/31/confirm`)).toHaveLength(1);
         expect(requests.some((request) => request.path.includes('/after-sales/') || request.path.includes('/erp/'))).toBe(false);

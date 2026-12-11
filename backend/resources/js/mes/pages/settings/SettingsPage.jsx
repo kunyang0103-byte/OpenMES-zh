@@ -265,10 +265,11 @@ function UserSettings() {
     const [selection, setSelection] = useState(null);
     const [saved, setSaved] = useState(false);
     const columns = [
+        { key: 'id', label: 'ID', numeric: true, value: (row) => `#${row.id}` },
         { key: 'name', label: '姓名' }, { key: 'username', label: '账号' }, { key: 'email', label: '邮箱' },
         { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : '个人账号' },
         { key: 'roles', label: '角色', value: (row) => row.roles.map((role) => role.name).join('、') },
-        { key: 'line_ids', label: '分配产线', value: (row) => row.line_ids.join('、') || '—' },
+        { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
         { key: 'last_login_at', label: '最近登录', value: (row) => localTime(row.last_login_at) },
         { key: 'edit', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => { setSaved(false); setSelection(row); }}>编辑</Button> },
     ];
@@ -450,6 +451,8 @@ function CertificationsSettings() {
     const [filterUserId, setFilterUserId] = useState('');
     const query = filterUserId.trim() ? `certifications?user_id=${encodeURIComponent(filterUserId.trim())}` : 'certifications';
     const resource = useSettingsResource(query);
+    const peopleResource = useSettingsResource('people');
+    const people = peopleResource.data?.data ?? [];
     const [userId, setUserId] = useState('');
     const [certCode, setCertCode] = useState('');
     const [certName, setCertName] = useState('');
@@ -508,8 +511,9 @@ function CertificationsSettings() {
     }
 
     const todayStr = new Date().toISOString().slice(0, 10);
+    const personOptions = people.map((person) => ({ value: String(person.id), label: `${person.name} (${person.username} · #${person.id})` }));
     const columns = [
-        { key: 'user_id', label: '员工 ID', numeric: true },
+        { key: 'user_name', label: '员工姓名', render: (row) => row.user_name ? `${row.user_name} (${row.username ?? ''}) · #${row.user_id}` : `#${row.user_id}` },
         { key: 'cert_code', label: '资质代码' },
         { key: 'cert_name', label: '资质名称' },
         { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—' },
@@ -530,7 +534,12 @@ function CertificationsSettings() {
         <Card title="录入 / 更新人员资质证书">
             <form onSubmit={saveCert} className="grid gap-3">
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                    <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
+                    {personOptions.length > 0 ? (
+                        <Select label="员工" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
+                            options={[{ value: '', label: '请选择员工' }, ...personOptions]} />
+                    ) : (
+                        <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
+                    )}
                     <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="如 electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
                     <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="如 特种电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
                     <Input label="证书编号（可选）" maxLength={100} disabled={busy} value={certNo} onChange={(event) => setCertNo(event.target.value)} />
@@ -539,12 +548,150 @@ function CertificationsSettings() {
                 <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button></div>
             </form>
         </Card>
-        <Card title="人员资质证书名册" actions={<Input aria-label="按员工 ID 筛选" placeholder="按员工 ID 筛选" type="number" min="1"
-            value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)} />}>
+        <Card title="人员资质证书名册" actions={personOptions.length > 0 ? (
+            <Select aria-label="按员工筛选" value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)}
+                options={[{ value: '', label: '全部员工' }, ...personOptions]} />
+        ) : (
+            <Input aria-label="按员工 ID 筛选" placeholder="按员工 ID 筛选" type="number" min="1"
+                value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)} />
+        )}>
             <DataTable label="人员资质证书名册" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false} />
         </Card>
         <ConfirmDialog open={Boolean(pendingDelete)} title="删除资质证书" onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} busy={busy} destructive>
-            <p>确认删除员工 #{pendingDelete?.user_id} 的「{pendingDelete?.cert_name}（{pendingDelete?.cert_code}）」资质记录吗？</p>
+            <p>确认删除员工 {pendingDelete?.user_name ?? `#${pendingDelete?.user_id}`} 的「{pendingDelete?.cert_name}（{pendingDelete?.cert_code}）」资质记录吗？</p>
+        </ConfirmDialog>
+    </div>;
+}
+
+function QualificationsSettings() {
+    const { role, can } = useAuth();
+    const canAssign = role === 'admin' || can('execution.supervise');
+    const canApprove = role === 'admin' || can('execution.engineer') || can('execution.quality');
+    const [filterUserId, setFilterUserId] = useState('');
+    const [filterStationId, setFilterStationId] = useState('');
+    const params = new URLSearchParams();
+    if (filterUserId) params.set('user_id', filterUserId);
+    if (filterStationId) params.set('workstation_id', filterStationId);
+    const query = params.size ? `qualifications?${params}` : 'qualifications';
+    const resource = useSettingsResource(query);
+    const payload = resource.data?.data;
+    const rows = payload?.items ?? [];
+    const users = payload?.users ?? [];
+    const workstations = payload?.workstations ?? [];
+    const [userId, setUserId] = useState('');
+    const [stationId, setStationId] = useState('');
+    const [validUntil, setValidUntil] = useState(() => new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10));
+    const [pendingDelete, setPendingDelete] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [notice, setNotice] = useState('');
+
+    async function saveQualification(event) {
+        event.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        setNotice('');
+        try {
+            await api(`${endpoint}/qualifications`, {
+                method: 'POST',
+                body: { user_id: Number(userId), workstation_id: Number(stationId), valid_until: validUntil },
+            });
+            setNotice('工位上岗资格已授予。');
+            resource.refresh();
+        } catch (failure) {
+            setError(failure.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function approveQualification(row) {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        setNotice('');
+        try {
+            await api(`${endpoint}/qualifications/${row.id}/approve`, { method: 'POST', body: {} });
+            setNotice(`已确认 ${row.user_name} 在 ${row.workstation_code} 的关键工位资质。`);
+            resource.refresh();
+        } catch (failure) {
+            setError(failure.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function confirmDelete() {
+        if (!pendingDelete || busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            await api(`${endpoint}/qualifications/${pendingDelete.id}`, { method: 'DELETE' });
+            setPendingDelete(null);
+            setNotice('工位上岗资格已撤销。');
+            resource.refresh();
+        } catch (failure) {
+            setError(failure.message);
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const userOptions = users.map((u) => ({ value: String(u.id), label: `${u.name} (${u.username} · #${u.id})` }));
+    const stationOptions = workstations.map((w) => ({ value: String(w.id), label: `${w.line_code ?? ''} · ${w.code} · ${w.name}` }));
+    const columns = [
+        { key: 'user_name', label: '员工', value: (row) => `${row.user_name} (${row.username} · #${row.user_id})` },
+        { key: 'line_code', label: '产线', value: (row) => `${row.line_code} · ${row.line_name}` },
+        { key: 'workstation_code', label: '工位', value: (row) => `${row.workstation_code} · ${row.workstation_name}` },
+        { key: 'valid_until', label: '有效期至', numeric: true },
+        { key: 'assigned_by_name', label: '授权人', value: (row) => row.assigned_by_name ?? `#${row.assigned_by}` },
+        { key: 'approved_by_name', label: '关键工位确认', render: (row) => row.approved_by_name
+            ? <Badge tone="ok">{row.approved_by_name}</Badge>
+            : <Badge tone="neutral">未确认</Badge> },
+        { key: 'status', label: '状态', render: (row) => {
+            const valid = String(row.valid_until ?? '') >= todayStr;
+            return <Badge tone={valid ? 'ok' : 'danger'}>{valid ? '有效' : '已过期'}</Badge>;
+        } },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => (
+            <div className="mes-button-row">
+                {canApprove && !row.approved_by && (
+                    <Button variant="secondary" disabled={busy} onClick={() => approveQualification(row)}>关键工位确认</Button>
+                )}
+                {canAssign && (
+                    <Button variant="ghost" disabled={busy} onClick={() => setPendingDelete(row)}>撤销</Button>
+                )}
+            </div>
+        ) },
+    ];
+
+    return <div className="mes-stack">
+        <ResourceError resource={resource} />
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+        {canAssign && <Card title="授予工位上岗资格">
+            <form onSubmit={saveQualification} className="grid gap-3">
+                <div className="grid gap-3 sm:grid-cols-3">
+                    <Select label="员工（须已分配目标产线）" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
+                        options={[{ value: '', label: '请选择员工' }, ...userOptions]} />
+                    <Select label="工位" required disabled={busy} value={stationId} onChange={(event) => setStationId(event.target.value)}
+                        options={[{ value: '', label: '请选择工位' }, ...stationOptions]} />
+                    <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
+                </div>
+                <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : '授予工位上岗资格'}</Button></div>
+            </form>
+        </Card>}
+        <Card title="工位上岗资格名册" actions={<div className="mes-button-row">
+            <Select aria-label="按员工筛选" value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)}
+                options={[{ value: '', label: '全部员工' }, ...userOptions]} />
+            <Select aria-label="按工位筛选" value={filterStationId} onChange={(event) => setFilterStationId(event.target.value)}
+                options={[{ value: '', label: '全部工位' }, ...stationOptions]} />
+        </div>}>
+            <DataTable label="工位上岗资格名册" columns={columns} rows={rows} loading={resource.loading} searchable={false} />
+        </Card>
+        <ConfirmDialog open={Boolean(pendingDelete)} title="撤销工位上岗资格" onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} busy={busy} destructive>
+            <p>确认撤销 {pendingDelete?.user_name} 在工位 {pendingDelete?.workstation_code} · {pendingDelete?.workstation_name} 的上岗资格吗？</p>
         </ConfirmDialog>
     </div>;
 }
@@ -557,8 +704,10 @@ export default function SettingsPage() {
     const admin = role === 'admin';
     const supervisor = role === 'supervisor' || can('execution.supervise');
     const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
+    const qualReviewer = can('execution.engineer') || can('execution.quality');
     const tabs = [
         { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
+        { value: 'qualifications', label: '工位上岗资格', component: QualificationsSettings, allowed: admin || supervisor || qualReviewer },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'certifications', label: '人员资质证书', component: CertificationsSettings, allowed: admin || supervisor },
         { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },

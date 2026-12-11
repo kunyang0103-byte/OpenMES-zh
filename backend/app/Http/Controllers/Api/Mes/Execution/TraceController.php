@@ -18,7 +18,10 @@ use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Symfony\Component\HttpFoundation\HeaderUtils;
 
 class TraceController
 {
@@ -74,9 +77,42 @@ class TraceController
             ->whereNull('reserved_step_no')->orderBy('identifier')->pluck('identifier');
 
         return ['unit' => OrderTravelerController::unitData($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
-            'materials' => $material, 'history' => $history->history, 'packing' => [
+            'materials' => $material, 'history' => $history->history,
+            'process_inspections' => $this->trace->inspectionsForInternal($unit),
+            'packing' => [
                 'carton_id' => $unit->carton_id, 'pallet_id' => $unit->pallet_id, 'packed_at' => $unit->packed_at,
             ]];
+    }
+
+    public function internalEvidence(Request $request, int $evidence)
+    {
+        $actor = $request->user();
+        abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
+
+        $row = DB::table('execution_inspection_evidences')
+            ->where('id', $evidence)
+            ->where('tenant_id', $actor->tenant_id)
+            ->first(['serial_unit_id', 'disk', 'path', 'sha256']);
+        abort_unless($row, 404);
+
+        $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->select('id');
+        $visible = SerialUnit::where('tenant_id', $actor->tenant_id)
+            ->whereKey($row->serial_unit_id)
+            ->whereIn('work_order_id', $orders)
+            ->exists();
+        abort_unless($visible, 404);
+
+        $storage = Storage::disk($row->disk ?: 'local');
+        abort_unless($row->path && $storage->exists($row->path), 404);
+        $bytes = $storage->get($row->path);
+        abort_unless(is_string($bytes) && $row->sha256 && hash_equals($row->sha256, hash('sha256', $bytes)), 409);
+
+        return response($bytes, 200, [
+            'Content-Type' => 'application/octet-stream',
+            'Content-Disposition' => HeaderUtils::makeDisposition('attachment', 'inspection-evidence-'.$evidence.'.bin'),
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
     }
 
     private function lot(?MaterialLot $lot, $units): ?array

@@ -330,7 +330,7 @@ class TerminalInlineController
             abort_if(isset($data[$key]) && (int) $data[$key] !== (int) $package[$key], 409, 'The selected container does not match the unit.');
         }
 
-        return $this->goods->store($unit, $data['bin'], $request->user(), $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station->id)->fresh();
+        return $this->goods->storePackage($unit, $data['bin'], $request->user(), $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station->id)->fresh();
     }
 
     private function container(UnitCarton|Pallet $row): array

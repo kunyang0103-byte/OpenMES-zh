@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\Mes\Execution\BadPartController;
 use App\Http\Controllers\Api\Mes\Execution\MobilePhotoApiController;
+use App\Http\Controllers\Api\Mes\Execution\OrderPackagingController;
 use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
 use App\Http\Controllers\Api\Mes\Execution\PreassemblyApiController;
 use App\Http\Controllers\Api\Mes\Execution\QualityController;
@@ -62,6 +63,16 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('orders/testing/upload', 'testing')->middleware('throttle:30,1')->name('test-upload');
             Route::post('orders/testing/reports/{report}/review', 'review')->name('test-review');
             Route::get('orders/testing/reports/{report}/original', 'original')->name('test-original');
+        });
+
+        Route::controller(OrderPackagingController::class)->group(function () {
+            Route::get('orders/units/{serialUnit}/packaging', 'show')->name('unit-packaging');
+            Route::post('orders/units/{serialUnit}/packaging/cartons', 'openCarton')->name('unit-packaging-cartons');
+            Route::post('orders/units/{serialUnit}/packaging/pallets', 'openPallet')->name('unit-packaging-pallets');
+            Route::post('orders/units/{serialUnit}/packaging/pack', 'pack')->name('unit-packaging-pack');
+            Route::post('orders/units/{serialUnit}/packaging/cartons/{carton}/pallet', 'assignCartonPallet')->name('unit-packaging-carton-pallet');
+            Route::post('orders/units/{serialUnit}/packaging/cartons/{carton}/close', 'closeCarton')->name('unit-packaging-carton-close');
+            Route::post('orders/units/{serialUnit}/packaging/pallets/{pallet}/close', 'closePallet')->name('unit-packaging-pallet-close');
         });
 
         Route::controller(PreassemblyApiController::class)->group(function () {
@@ -139,6 +150,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(TraceController::class)->group(function () {
             Route::get('trace/search', 'search')->name('trace-search');
+            Route::get('trace/inspection-evidence/{evidence}', 'internalEvidence')->name('trace-evidence');
         });
     });
 

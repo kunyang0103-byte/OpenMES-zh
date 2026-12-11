@@ -106,24 +106,14 @@ export default function RouteFlowCanvas({
         if (!readOnly && moved.length) onMove(moved.map(({ id, position }) => [id, position]));
     }, [onNodesChange, onMove, onSelect, readOnly, selected]);
     useEffect(() => {
-        if (!focusRequest && !selected) return;
-        const id = focusRequest?.id ?? selected;
-        let frame;
-        const fit = () => {
-            cancelAnimationFrame(frame);
-            frame = requestAnimationFrame(() => {
-                const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-                flow.current?.fitView({ nodes: id ? [{ id }] : undefined, padding: 0.2, maxZoom: 1, duration: reduced ? 0 : 220 });
-            });
-        };
-        const resize = new ResizeObserver(fit);
-        if (selected && canvas.current) resize.observe(canvas.current);
-        fit();
-        return () => {
-            resize.disconnect();
-            cancelAnimationFrame(frame);
-        };
-    }, [focusRequest, selected]);
+        if (!focusRequest) return;
+        const id = focusRequest.id;
+        let frame = requestAnimationFrame(() => {
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+            flow.current?.fitView({ nodes: id ? [{ id }] : undefined, padding: 0.2, maxZoom: 1, duration: reduced ? 0 : 220 });
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [focusRequest]);
 
     const stepIds = useMemo(() => new Set(steps.map(({ id }) => id)), [steps]);
     const edges = useMemo(() => {

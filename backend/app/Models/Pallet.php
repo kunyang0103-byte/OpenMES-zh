@@ -174,7 +174,8 @@ class Pallet extends Model
      */
     private function unitVerdicts(): ?array
     {
-        $units = SerialUnit::where('pallet_id', $this->id)
+        $units = SerialUnit::where(fn ($q) => $q->where('pallet_id', $this->id)
+            ->orWhereHas('carton', fn ($c) => $c->where('pallet_id', $this->id)))
             ->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
             // The relation orders history oldest-first; drop that so the latest verdict comes first.
             ->with(['history' => fn ($q) => $q->whereNotNull('result')->reorder()->orderByDesc('processed_at')->orderByDesc('id')])
@@ -184,9 +185,28 @@ class Pallet extends Model
             return null;
         }
 
-        return $units->map(function (SerialUnit $unit) {
+        $unitIds = $units->pluck('id')->all();
+        $cards = DB::table('execution_cards')->whereIn('serial_unit_id', $unitIds)
+            ->get(['id', 'serial_unit_id', 'batch_id', 'fqc_at'])->keyBy('serial_unit_id');
+        $cardIds = $cards->pluck('id')->all();
+        $batchIds = $cards->pluck('batch_id')->unique()->filter()->all();
+        $openHolds = $cardIds === [] ? collect() : DB::table('execution_holds')->whereIn('card_id', $cardIds)->whereNull('cleared_at')->pluck('card_id')->flip();
+        $openBatchHolds = $batchIds === [] ? collect() : DB::table('execution_holds')->whereIn('batch_id', $batchIds)->whereNull('card_id')->whereNull('cleared_at')->pluck('batch_id')->flip();
+        $openReworks = $cardIds === [] ? collect() : DB::table('execution_reworks')->whereIn('card_id', $cardIds)->whereNull('closed_at')->pluck('card_id')->flip();
+        $openBadParts = DB::table('execution_bad_part_cases')->whereIn('serial_unit_id', $unitIds)->whereNull('deleted_at')
+            ->whereNotIn('status', ['closed', 'cancelled'])->pluck('serial_unit_id')->flip();
+
+        return $units->map(function (SerialUnit $unit) use ($cards, $openHolds, $openBatchHolds, $openReworks, $openBadParts) {
             if ($unit->status === SerialUnit::STATUS_BLOCKED) {
                 return self::QUALITY_FAIL;
+            }
+            if ($card = $cards->get($unit->id)) {
+                if ($openHolds->has($card->id) || $openBatchHolds->has($card->batch_id) || $openReworks->has($card->id) || $openBadParts->has($unit->id)) {
+                    return self::QUALITY_FAIL;
+                }
+                if ($card->fqc_at !== null) {
+                    return self::QUALITY_PASS;
+                }
             }
             $latest = $unit->history->first(fn ($h) => ($h->parameters['event'] ?? null) !== 'scrapped');
 

@@ -636,6 +636,7 @@ export default function MaterialVouchersPage() {
     const { can } = useAuth();
     const [params, setParams] = useSearchParams();
     const activeLink = params.get('voucher') ?? '';
+    const workOrderId = params.get('work_order_id') ?? '';
     const voucherNumber = /^ISS-[A-Z0-9-]+$/i.test(activeLink) ? activeLink : '';
     const [filter, setFilter] = useState('all');
     const [input, setInput] = useState('');
@@ -646,9 +647,9 @@ export default function MaterialVouchersPage() {
     const [initialId, setInitialId] = useState('');
     const [localDetail, setLocalDetail] = useState(null);
     const list = usePolledResource(({ signal }) => api(`${vouchers}?${new URLSearchParams({
-        page, ...(query && { q: query }),
+        page, ...(query && { q: query }), ...(workOrderId && { work_order_id: workOrderId }),
         ...(filter === 'urgent' ? { priority: 'urgent' } : filter !== 'all' ? { status: filter } : {}),
-    })}`, { signal }), { deps: [filter, query, page], intervalMs: 20_000 });
+    })}`, { signal }), { deps: [filter, query, workOrderId, page], intervalMs: 20_000 });
     const lookup = usePolledResource(({ signal }) => api(`${vouchers}?${new URLSearchParams({ q: voucherNumber })}`, { signal }), {
         deps: [voucherNumber], intervalMs: 0, enabled: Boolean(voucherNumber),
     });
@@ -660,6 +661,9 @@ export default function MaterialVouchersPage() {
     });
     const shown = String(localDetail?.id) === String(selectedId) ? localDetail : detail.data?.data;
     const firstId = rows[0]?.id;
+    useEffect(() => {
+        setInitialId('');
+    }, [workOrderId]);
     useEffect(() => {
         if (!activeLink && firstId) setInitialId((current) => current || firstId);
     }, [activeLink, firstId]);
@@ -699,6 +703,17 @@ export default function MaterialVouchersPage() {
                         <Input aria-label="搜索发料单" placeholder="单号、工单或物料" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
                         <Button type="submit" variant="secondary">查询</Button>
                     </form>
+                    {workOrderId && <div className="mes-button-row">
+                        <Badge tone="info">工单 #{workOrderId}</Badge>
+                        <Button variant="ghost" onClick={() => {
+                            setParams((previous) => {
+                                const next = new URLSearchParams(previous);
+                                next.delete('work_order_id');
+                                return next;
+                            }, { replace: true });
+                            setPage(1);
+                        }}>清除工单筛选</Button>
+                    </div>}
                     {list.error && <InlineAlert tone="danger" title="队列读取失败" actions={<Button variant="secondary" onClick={list.refresh}>重试</Button>}>
                         {errorText(list.error)}
                     </InlineAlert>}

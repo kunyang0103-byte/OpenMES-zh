@@ -21,24 +21,24 @@ class ExecutionJson
             if ($mode === 'personal') {
                 $actor = $request->user('web');
                 if (! $actor || $request->session()->has('2fa_user_id')) {
-                    return self::error('UNAUTHENTICATED', 'Authentication is required.', 401)->header('Cache-Control', 'private, no-store');
+                    return self::error('UNAUTHENTICATED', __('Authentication is required.'), 401)->header('Cache-Control', 'private, no-store');
                 }
                 if ($actor->isWorkstationAccount() || $actor->force_password_change
                     || ($actor->hasRole(\App\Services\Traceability\ShippedUnitTrace::ROLE) && ! $request->routeIs('after-sales.*'))) {
-                    return self::error('FORBIDDEN', 'You are not authorized to perform this action.', 403, ['required_permissions' => []])
+                    return self::error('FORBIDDEN', __('You are not authorized to perform this action.'), 403, ['required_permissions' => []])
                         ->header('Cache-Control', 'private, no-store');
                 }
             } elseif ($mode === 'mobile') {
                 if (! preg_match('/\A[a-f0-9]{64}\z/', (string) $request->header('X-Inspection-Token'))) {
-                    return self::error('UNAUTHENTICATED', 'Authentication is required.', 401)->header('Cache-Control', 'private, no-store');
+                    return self::error('UNAUTHENTICATED', __('Authentication is required.'), 401)->header('Cache-Control', 'private, no-store');
                 }
             }
             $response = $mode === 'mobile' ? $next($request)
                 : app(\Illuminate\Session\Middleware\AuthenticateSession::class)->handle($request, $next);
         } catch (\Illuminate\Auth\AuthenticationException) {
-            $response = self::error('UNAUTHENTICATED', 'Authentication is required.', 401);
+            $response = self::error('UNAUTHENTICATED', __('Authentication is required.'), 401);
         } catch (UniqueConstraintViolationException) {
-            $response = self::error('STATE_CONFLICT', 'This identifier is already assigned.', 409);
+            $response = self::error('STATE_CONFLICT', __('This identifier is already assigned.'), 409);
         } catch (BindingException|ShipmentLoadingException|\DomainException $exception) {
             $response = self::error('STATE_CONFLICT', $exception->getMessage(), 409);
         }
@@ -51,7 +51,7 @@ class ExecutionJson
             if ($exception instanceof BindingException || $exception instanceof ShipmentLoadingException || $exception instanceof \DomainException) {
                 $response = self::error('STATE_CONFLICT', $exception->getMessage(), 409);
             } elseif ($exception instanceof UniqueConstraintViolationException) {
-                $response = self::error('STATE_CONFLICT', 'This identifier is already assigned.', 409);
+                $response = self::error('STATE_CONFLICT', __('This identifier is already assigned.'), 409);
             } elseif (($body['ok'] ?? null) !== false) {
                 if ($status === 422 && isset($body['errors']['quality_credential'], $request['quality_credential'])
                     && $exception instanceof \Illuminate\Validation\ValidationException) {
@@ -76,12 +76,12 @@ class ExecutionJson
                     default => 'SERVER_ERROR',
                 };
                 $message = match ($status) {
-                    401 => 'Authentication is required.',
-                    403 => 'You are not authorized to perform this action.',
-                    404 => 'Resource not found.',
-                    419 => 'Your session has expired. Refresh the CSRF token.',
-                    500 => 'The server could not complete the request.',
-                    default => $body['message'] ?? Response::$statusTexts[$status] ?? 'The request failed.',
+                    401 => __('Authentication is required.'),
+                    403 => __('You are not authorized to perform this action.'),
+                    404 => __('Resource not found.'),
+                    419 => __('Your session has expired. Refresh the CSRF token.'),
+                    500 => __('The server could not complete the request.'),
+                    default => $body['message'] ?? Response::$statusTexts[$status] ?? __('The request failed.'),
                 };
                 $fields = match ($status) {
                     403 => ['required_permissions' => []],

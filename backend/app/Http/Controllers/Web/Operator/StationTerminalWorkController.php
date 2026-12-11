@@ -46,8 +46,14 @@ class StationTerminalWorkController
         }
         $focus = $request->validated();
 
-        return $this->json($this->work->desk($this->station($request), $request->user(),
-            $request->integer('unit') ?: null, $this->session($request), isset($focus['step']) ? $focus : null));
+        return $this->json($this->work->desk(
+            $this->station($request),
+            $request->user(),
+            $request->integer('unit') ?: null,
+            $this->session($request),
+            isset($focus['step']) ? $focus : null,
+            $request->integer('order_id') ?: null,
+        ));
     }
 
     public function scan(StationWorkScanRequest $request): JsonResponse

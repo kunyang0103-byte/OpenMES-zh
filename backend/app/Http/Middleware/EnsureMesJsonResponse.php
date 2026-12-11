@@ -43,17 +43,17 @@ class EnsureMesJsonResponse
                     || ($body['force_password_change'] ?? false) === true
                     || ($body['requires_password_change'] ?? false) === true);
                 $normalized = match ($status) {
-                    401 => $this->fail('UNAUTHENTICATED', 'Authentication is required or the credentials are invalid.', 401),
+                    401 => $this->fail('UNAUTHENTICATED', __('Authentication is required or the credentials are invalid.'), 401),
                     403 => $this->fail('FORBIDDEN', $passwordChangeRequired
-                        ? 'You must change your password before continuing.' : 'You do not have access to this resource.', 403),
-                    404 => $this->fail('NOT_FOUND', 'Resource not found.', 404),
-                    405 => $this->fail('METHOD_NOT_ALLOWED', 'The method is not allowed.', 405),
-                    409 => $this->fail('STATE_CONFLICT', 'The resource is in a conflicting state.', 409),
-                    419 => $this->fail('CSRF_MISMATCH', 'The session token expired. Refresh and try again.', 419),
-                    422 => $this->fail('', 'The submitted data is invalid.', 422, $body['errors'] ?? null),
-                    429 => $this->fail('RATE_LIMITED', 'Too many attempts. Try again later.', 429),
-                    413 => $this->fail('PAYLOAD_TOO_LARGE', 'The uploaded data is too large.', 413),
-                    default => $this->fail('SERVER_ERROR', 'The request could not be completed.', $status),
+                        ? __('You must change your password before continuing.') : __('You do not have access to this resource.'), 403),
+                    404 => $this->fail('NOT_FOUND', __('Resource not found.'), 404),
+                    405 => $this->fail('METHOD_NOT_ALLOWED', __('The method is not allowed.'), 405),
+                    409 => $this->fail('STATE_CONFLICT', __('The resource is in a conflicting state.'), 409),
+                    419 => $this->fail('CSRF_MISMATCH', __('The session token expired. Refresh and try again.'), 419),
+                    422 => $this->fail('', __('The submitted data is invalid.'), 422, $body['errors'] ?? null),
+                    429 => $this->fail('RATE_LIMITED', __('Too many attempts. Try again later.'), 429),
+                    413 => $this->fail('PAYLOAD_TOO_LARGE', __('The uploaded data is too large.'), 413),
+                    default => $this->fail('SERVER_ERROR', __('The request could not be completed.'), $status),
                 };
                 foreach ($response->headers->getCookies() as $cookie) {
                     $normalized->headers->setCookie($cookie);

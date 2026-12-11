@@ -88,8 +88,13 @@ class PlanningController extends Controller
 
         $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
         $vouchers = $this->releaseVouchers($request->user(), $page->getCollection()->modelKeys());
+        $salesLines = $this->salesLineNumbers($page->getCollection());
 
-        return Json::page($page, fn ($order) => $this->present($order, $vouchers->get($order->id, collect())));
+        return Json::page($page, fn ($order) => $this->present(
+            $order,
+            $vouchers->get($order->id, collect()),
+            $salesLines->get($order->execution_sales_line_id),
+        ));
     }
 
     public function store(PlanningRequest $request): JsonResponse
@@ -130,10 +135,15 @@ class PlanningController extends Controller
             }
 
             $vouchers = $this->releaseVouchers($actor, $orders->modelKeys());
+            $salesLines = $this->salesLineNumbers($orders);
 
             return Json::success([
                 'group_id' => $first->execution_order_group_id,
-                'orders' => $orders->map(fn ($order) => $this->present($order, $vouchers->get($order->id, collect()))),
+                'orders' => $orders->map(fn ($order) => $this->present(
+                    $order,
+                    $vouchers->get($order->id, collect()),
+                    $salesLines->get($order->execution_sales_line_id),
+                )),
                 'warning' => $result['warning'],
                 'voucher_ids' => $vouchers->flatten(1)->pluck('id')->values(),
                 'vouchers' => $vouchers->flatten(1)->values(),
@@ -203,9 +213,22 @@ class PlanningController extends Controller
             ->groupBy('work_order_id');
     }
 
-    private function present(WorkOrder $order, $vouchers): array
+    private function salesLineNumbers($orders)
+    {
+        $ids = collect($orders)->pluck('execution_sales_line_id')->filter()->unique()->values()->all();
+        if ($ids === []) {
+            return collect();
+        }
+
+        return DB::table('execution_sales_lines')->whereIn('id', $ids)->pluck('line_no', 'id');
+    }
+
+    private function present(WorkOrder $order, $vouchers, ?string $salesLineNo = null): array
     {
         $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
+        $salesLineNo ??= $order->execution_sales_line_id
+            ? DB::table('execution_sales_lines')->where('id', $order->execution_sales_line_id)->value('line_no')
+            : null;
         $launched = $this->planning->launchedSlots($order);
         $held = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->where('c.work_order_id', $order->id)->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)
@@ -220,7 +243,7 @@ class PlanningController extends Controller
             'product' => $order->productType, 'revision' => $order->productRevision,
             'revision_id' => $order->product_revision_id, 'line' => $order->line,
             'release_id' => $order->execution_release_id, 'group_id' => $order->execution_order_group_id,
-            'sales_line_id' => $order->execution_sales_line_id, 'sales_order' => $order->customer_order_no,
+            'sales_line_id' => $order->execution_sales_line_id, 'sales_line_no' => $salesLineNo, 'sales_order' => $order->customer_order_no,
             'launched_qty' => $launched, 'unlaunched_qty' => max(0, $order->planned_qty - $launched),
             'completed_qty' => WorkOrderPlanService::completedCards($order)->count(), 'held_qty' => $held,
             'vouchers' => $vouchers, 'planned_start_at' => $order->planned_start_at?->toIso8601String(),

@@ -78,8 +78,9 @@ afterEach(async () => {
 
 function stub(handler) {
     fetcher = vi.fn(async (url, options) => {
-        const path = new URL(url, location.origin).pathname;
-        const response = handler(path, options);
+        const parsed = new URL(url, location.origin);
+        const path = parsed.pathname;
+        const response = handler(path, options, parsed);
         if (!response) throw Error('Unexpected request ' + path);
         return response;
     });
@@ -87,10 +88,16 @@ function stub(handler) {
 }
 
 async function mountTerminal(state, extra, stationSession = session) {
-    stub((path, options) => {
+    stub((path, options, parsed) => {
         if (path === '/station-terminal/session') return Response.json(stationSession);
-        if (path === '/station-terminal/work') return Response.json({ job: state.job, waiting: null });
-        return extra?.(path, options);
+        if (path === '/station-terminal/work') {
+            return Response.json({
+                job: state.job,
+                waiting: state.waiting ?? null,
+                ...(state.queue ? { queue: state.queue } : {}),
+            });
+        }
+        return extra?.(path, options, parsed);
     });
     await act(async () => root.render(<MemoryRouter initialEntries={['/terminal']}>
         <AuthProvider enabled={false}><TerminalPage /></AuthProvider>
@@ -483,5 +490,74 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         });
         await act(async () => crewModal.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
         expect(requests.some(([path, body]) => path === '/station-terminal/crew-checkin' && body.badge_code === 'CREW-99')).toBe(true);
+    });
+
+    it('normalizes multiline string general_standards in SOP without crashing', async () => {
+        const stringSopJob = {
+            ...jobBase,
+            general_standards: "整机无划痕，紧固件扭矩达标\n出厂前完成清洁",
+        };
+        await mountTerminal({ job: stringSopJob });
+        await act(async () => container.querySelector('.st-stepper button').click());
+        await until(() => container.textContent.includes('通用工艺标准'));
+        expect(container.textContent).toContain('整机无划痕，紧固件扭矩达标');
+        expect(container.textContent).toContain('出厂前完成清洁');
+    });
+
+    it('renders parallel work orders in WaitingQueue and switches order focus on click', async () => {
+        const queue = [
+            { key: '20:7:4', order_id: 20, order_no: 'WO-20', product: 'PROD-A', unit: 7, serial: 'SN-1234', step: 4, step_name: '安装补水单元', mine: false, waiting: null },
+            { key: '21:8:1', order_id: 21, order_no: 'WO-21', product: 'PROD-B', unit: 8, serial: 'SN-2101', step: 1, step_name: '总装 10', mine: false, waiting: null },
+        ];
+        const work = { job: { ...jobBase, mine: false, presented: false }, waiting: null, queue };
+        await mountTerminal(work);
+        await until(() => container.textContent.includes('WO-21'));
+        expect(container.textContent).toContain('WO-20');
+        expect(container.querySelector('.st-queue-toggle .mes-badge')?.textContent).toBe('2');
+        const switchBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '切换到此作业');
+        expect(switchBtn).toBeTruthy();
+        await act(async () => switchBtn.click());
+        expect(fetcher.mock.calls.some(([url]) => String(url).includes('order_id=21'))).toBe(true);
+    });
+
+    it('exposes exit bin-scan mode button and ignores unit serial rescan without posting /scan', async () => {
+        const requests = [];
+        const binJob = {
+            ...jobBase,
+            next: { kind: 'store', name: '扫描成品库位完成入库' },
+            actions: [{ kind: 'pack_to_stock', state: 'active' }],
+            finish_requested: true,
+        };
+        const packData = {
+            unit: { id: 7, serial_no: 'SN-1234' },
+            package: { state: 'sealed', carton_id: 5, carton: 'CTN-1', carton_open: false, pallet_id: null, pallet: null },
+            cartons: [],
+            pallets: [],
+        };
+        stub((path, options) => {
+            requests.push([path, options?.body]);
+            if (path === '/api/mes/v1/me') return data({ user: { id: 4, name: worker.name, permissions: [] }, station_terminal: true });
+            if (path === '/station-terminal/session') return Response.json(session);
+            if (path === '/station-terminal/badge') return Response.json({ status: 'not_badge' });
+            if (path === '/station-terminal/work') return Response.json({ job: binJob, waiting: null });
+            if (path === '/station-terminal/inline/packaging') return data(packData);
+            if (path === '/station-terminal/inline/bins') return data({ finished_goods: [{ id: 1, code: 'FG-01' }] });
+            return Response.json({ status: 'finish_cancelled', message: '已撤销待完工请求', job: { ...binJob, finish_requested: false }, waiting: null });
+        });
+        await act(async () => {
+            root.render(<MemoryRouter initialEntries={['/terminal']}><AuthProvider enabled={false}>
+                <Routes><Route path="/terminal" element={<TerminalPage />} /></Routes>
+            </AuthProvider></MemoryRouter>);
+        });
+        await until(() => container.textContent.includes('退出库位扫码'));
+
+        // Rescanning unit serial while in bin mode must stay in bin mode and NOT call /scan
+        await scan('SN-1234');
+        expect(requests.some(([p]) => p === '/station-terminal/scan')).toBe(false);
+        await until(() => container.textContent.includes('当前处于库位扫码模式'));
+
+        const exitBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '退出库位扫码');
+        await act(async () => exitBtn.click());
+        expect(requests.some(([p, body]) => p === '/station-terminal/action' && JSON.parse(body).kind === 'cancel_finish')).toBe(true);
     });
 });

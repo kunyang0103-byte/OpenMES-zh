@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\AccountPinRequest;
 use App\Http\Requests\Api\Mes\Core\CertificationRequest;
+use App\Http\Requests\Api\Mes\Core\QualificationRequest;
 use App\Http\Requests\Api\Mes\Core\SettingsRequest;
 use App\Models\AuditLog;
 use App\Models\LabelTemplate;
@@ -18,6 +19,7 @@ use App\Models\Workstation;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
+use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\AccountRights;
 use App\Support\LoginPin;
@@ -49,8 +51,135 @@ class SettingsController extends Controller
             $people->whereKey($data['user_id'])->firstOrFail();
         }
 
-        return $this->ok(DB::table('execution_user_certifications')->where('tenant_key', $actor->tenant_id ?? 0)
-            ->whereIn('user_id', $people->select('users.id'))->orderBy('user_id')->orderBy('cert_code')->get());
+        return $this->ok(DB::table('execution_user_certifications as c')
+            ->join('users as u', 'u.id', '=', 'c.user_id')
+            ->where('c.tenant_key', $actor->tenant_id ?? 0)
+            ->whereIn('c.user_id', $people->select('users.id'))
+            ->orderBy('c.user_id')
+            ->orderBy('c.cert_code')
+            ->get(['c.*', 'u.name as user_name', 'u.username']));
+    }
+
+    public function people(QualificationRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+
+        return $this->ok(
+            $this->usersInTenant($actor)
+                ->where('account_type', 'user')
+                ->orderBy('name')
+                ->orderBy('id')
+                ->get(['id', 'name', 'username'])
+        );
+    }
+
+    public function qualifications(QualificationRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $filters = $request->validated();
+        if (isset($filters['user_id'])) {
+            $this->usersInTenant($actor)->where('account_type', 'user')->findOrFail($filters['user_id']);
+        }
+        if (isset($filters['workstation_id'])) {
+            Workstation::whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id))->findOrFail($filters['workstation_id']);
+        }
+        if (isset($filters['line_id'])) {
+            Line::where('tenant_id', $actor->tenant_id)->findOrFail($filters['line_id']);
+        }
+
+        $items = DB::table('execution_qualifications as q')
+            ->join('users as u', 'u.id', '=', 'q.user_id')
+            ->join('workstations as w', 'w.id', '=', 'q.workstation_id')
+            ->join('lines as l', 'l.id', '=', 'w.line_id')
+            ->leftJoin('users as ab', 'ab.id', '=', 'q.assigned_by')
+            ->leftJoin('users as ap', 'ap.id', '=', 'q.approved_by')
+            ->where('u.tenant_id', $actor->tenant_id)
+            ->where('l.tenant_id', $actor->tenant_id)
+            ->when($filters['user_id'] ?? null, fn ($q, $id) => $q->where('q.user_id', $id))
+            ->when($filters['workstation_id'] ?? null, fn ($q, $id) => $q->where('q.workstation_id', $id))
+            ->when($filters['line_id'] ?? null, fn ($q, $id) => $q->where('w.line_id', $id))
+            ->orderBy('l.code')->orderBy('w.code')->orderBy('u.name')->orderBy('q.id')
+            ->get([
+                'q.id', 'q.user_id', 'q.workstation_id', 'q.assigned_by', 'q.approved_by', 'q.valid_until', 'q.updated_at',
+                'u.name as user_name', 'u.username',
+                'w.code as workstation_code', 'w.name as workstation_name', 'w.line_id',
+                'l.code as line_code', 'l.name as line_name',
+                'ab.name as assigned_by_name', 'ap.name as approved_by_name',
+            ]);
+
+        $users = $this->usersInTenant($actor)->where('account_type', 'user')
+            ->with(['lines' => fn ($lines) => $lines->where('lines.tenant_id', $actor->tenant_id)->orderBy('lines.id')])
+            ->orderBy('name')->orderBy('id')->get(['id', 'name', 'username'])
+            ->map(fn (User $u) => [
+                'id' => $u->id, 'name' => $u->name, 'username' => $u->username, 'line_ids' => $u->lines->modelKeys(),
+            ])->values();
+
+        $workstations = Workstation::active()->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->with('line:id,code,name')->orderBy('line_id')->orderBy('code')->orderBy('id')
+            ->get(['id', 'line_id', 'code', 'name'])
+            ->map(fn (Workstation $w) => [
+                'id' => $w->id, 'code' => $w->code, 'name' => $w->name, 'line_id' => $w->line_id,
+                'line_code' => $w->line?->code, 'line_name' => $w->line?->name,
+            ])->values();
+
+        return $this->ok(['items' => $items, 'users' => $users, 'workstations' => $workstations]);
+    }
+
+    public function saveQualification(QualificationRequest $request, UnitQualityService $quality): JsonResponse
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $person = $this->usersInTenant($actor)->where('account_type', 'user')->findOrFail($data['user_id']);
+        $station = Workstation::active()->whereHas('line', fn ($line) => $line->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->findOrFail($data['workstation_id']);
+
+        $row = DB::transaction(function () use ($quality, $person, $station, $data, $actor) {
+            $quality->assign($person, $station, $data['valid_until'], $actor);
+            $id = DB::table('execution_qualifications')->where(['user_id' => $person->id, 'workstation_id' => $station->id])->value('id');
+            if (($data['approve_critical'] ?? false) && (Execution::can($actor, Execution::ENGINEER) || Execution::can($actor, Execution::QUALITY))) {
+                $quality->certify((int) $id, $actor);
+            }
+
+            return DB::table('execution_qualifications')->where('id', $id)->first();
+        });
+
+        return $this->ok($row);
+    }
+
+    public function approveQualification(QualificationRequest $request, int $qualification, UnitQualityService $quality): JsonResponse
+    {
+        $actor = $request->user();
+        $exists = DB::table('execution_qualifications as q')
+            ->join('users as u', 'u.id', '=', 'q.user_id')
+            ->join('workstations as w', 'w.id', '=', 'q.workstation_id')
+            ->join('lines as l', 'l.id', '=', 'w.line_id')
+            ->where('q.id', $qualification)
+            ->where('u.tenant_id', $actor->tenant_id)
+            ->where('l.tenant_id', $actor->tenant_id)
+            ->exists();
+        abort_unless($exists, 404);
+
+        DB::transaction(fn () => $quality->certify($qualification, $actor));
+
+        return $this->ok(DB::table('execution_qualifications')->where('id', $qualification)->first());
+    }
+
+    public function deleteQualification(QualificationRequest $request, int $qualification): JsonResponse
+    {
+        $actor = $request->user();
+        $owned = DB::table('execution_qualifications as q')
+            ->join('users as u', 'u.id', '=', 'q.user_id')
+            ->join('workstations as w', 'w.id', '=', 'q.workstation_id')
+            ->join('lines as l', 'l.id', '=', 'w.line_id')
+            ->where('q.id', $qualification)
+            ->where('u.tenant_id', $actor->tenant_id)
+            ->where('l.tenant_id', $actor->tenant_id)
+            ->exists();
+        abort_unless($owned, 404);
+
+        DB::table('execution_qualifications')->where('id', $qualification)->delete();
+
+        return $this->ok(['id' => $qualification]);
     }
 
     public function saveCertification(CertificationRequest $request): JsonResponse
@@ -473,6 +602,7 @@ class SettingsController extends Controller
         return [
             ...$user->only('id', 'name', 'username', 'email', 'account_type', 'workstation_id', 'worker_id'),
             'force_password_change' => (bool) $user->force_password_change, 'line_ids' => $user->lines->modelKeys(),
+            'lines' => $user->lines->map(fn ($line) => $line->only('id', 'code', 'name'))->values(),
             'roles' => $user->roles->sortBy('name')->values()->map($this->roleData(...)),
             'execution_grants' => $user->getDirectPermissions()->pluck('name')->intersect(Execution::GRANTS)->sort()->values(),
             'last_login_at' => $user->last_login_at?->toIso8601String(),

@@ -88,11 +88,19 @@ class PackagingController extends Controller
             $card = Execution::card($unit);
             $step = RouteRequirements::packStep(Execution::plan($card->release_id));
             abort_unless($step && Execution::can($request->user(), Execution::OPERATE), 403);
-            app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $step, $request->user(), $selectedWorkstation['id'] ?? null);
-            $base = $request->user()->hasRole('Admin') ? 'admin.work-orders.traveler' : 'operator.work-order.traveler';
+            $fallbackUrl = config('execution.default_ui') === 'mes'
+                ? "/mes/orders/{$order->id}?unit={$unit->id}&tab=packing"
+                : route($request->user()->hasRole('Admin') ? 'admin.work-orders.traveler' : 'operator.work-order.traveler', [
+                    'workOrder' => $order, 'unit' => $unit->id, 'node' => 'm-'.$step['number'],
+                ]);
+            try {
+                app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $step, $request->user(), $selectedWorkstation['id'] ?? null);
+            } catch (\Illuminate\Validation\ValidationException $exception) {
+                return redirect($fallbackUrl)->withErrors($exception->errors());
+            }
             $packingUnit = ['id' => $unit->id, 'serial' => $unit->serial_no, 'order_no' => $order->order_no,
                 'package' => app(FinishedGoodsService::class)->packageStatus($unit),
-                'return_url' => route($base, ['workOrder' => $order, 'unit' => $unit->id, 'node' => 'm-'.$step['number']]),
+                'return_url' => $fallbackUrl,
                 'stocked' => DB::table('execution_stock_units')->where('card_id', $card->id)->exists()];
         }
 

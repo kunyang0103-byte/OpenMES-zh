@@ -55,7 +55,7 @@ class ShippingController
         $row = $this->find($request, $shipment);
         Gate::authorize('view', $row);
 
-        $data = $this->shipment($row) + ['recent_scans' => $row->scans()->reorder()->latest('id')->limit(200)->get()];
+        $data = $this->shipment($row) + ['recent_scans' => $row->scans()->with('user:id,name')->reorder()->latest('id')->limit(200)->get()];
         if (Gate::allows('viewIssueDocuments', $row)) {
             $data['issue_documents'] = $this->issueDocuments($row);
         }
@@ -110,6 +110,7 @@ class ShippingController
 
         return ShipmentPresenter::header($shipment) + [
             'sales_order' => $shipment->erp_reference,
+            'can_cancel' => Gate::allows('cancel', $shipment),
             'items' => $items->map(fn ($item) => [...$item->only('id', 'unit_type', 'identifier', 'loaded_at'),
                 'unit_count' => $counts[$item->id] ?? 0, 'loaded_by' => $item->loadedBy?->only('id', 'name')]),
             'totals' => $this->loading->totals($shipment),

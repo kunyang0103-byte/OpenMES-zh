@@ -405,6 +405,8 @@ class AppServiceProvider extends ServiceProvider
             App::setFallbackLocale($locale);
         }
 
+        $this->app->instance('locale.configured', UiLocale::resolve(config('app.locale')) ?? (string) config('app.locale'));
+
         // Set application locale from system_settings. Also override
         // config('app.locale') so that under Octane, where FlushLocaleState
         // resets the locale to the config default on every request, the

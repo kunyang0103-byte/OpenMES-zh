@@ -155,7 +155,7 @@ describe('MES navigation', () => {
             return Response.json({ data: { lines: [] } });
         } });
         expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
-        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['班报与工时补正', '人员资质证书', '账号安全']);
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['工位上岗资格', '班报与工时补正', '人员资质证书', '账号安全']);
         expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
     });
 

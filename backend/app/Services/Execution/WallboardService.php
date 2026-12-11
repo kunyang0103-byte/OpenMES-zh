@@ -137,6 +137,10 @@ class WallboardService
         // A whole-day view weights each shift's multiplier by its recorded worker time.
         $multiplier = $seconds > 0 ? $adjustedSeconds / $seconds : (float) ($selectedStaff->first()?->crew_multiplier ?? 1);
         $completed = $shifts->flatMap(fn ($shift) => $shift['completed_card_ids'] ?? [])->unique();
+        $completedOrderIds = $completed->isNotEmpty()
+            ? DB::table('execution_cards')->whereIn('id', $completed)->pluck('work_order_id')->unique()
+            : collect();
+        $plannedOrders = $orders->filter(fn ($order) => $activeOrders->contains('id', $order->id) || $completedOrderIds->contains($order->id));
         [$periodFailures, $previousFailures] = $this->qualityFailures($line, $day, $shiftName, $orders->pluck('id'), $completed);
         $defects = $periodFailures->merge($previousFailures)->unique();
         $firstPass = $completed->diff($defects)->count();
@@ -156,7 +160,7 @@ class WallboardService
                 default => 'idle',
             },
             'active_work_orders' => $activeOrders->all(),
-            'planned_output' => $targets->isNotEmpty() ? $targets->sum('target_output') : $activeOrders->sum('planned_qty'),
+            'planned_output' => $targets->isNotEmpty() ? $targets->sum('target_output') : $plannedOrders->sum('planned_qty'),
             'good_output_today' => $completed->count(),
             'ng_or_held_count' => $heldCards->merge($periodFailures)->unique()->count(),
             'wip_units_count' => $wip->count(),

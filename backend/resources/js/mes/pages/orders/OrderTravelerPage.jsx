@@ -1,11 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
+import { usePolledResource } from '../../lib/realtime.js';
 import {
     AnimatedDrawer, AnimatedModal, AnimatedProgressBar, AnimatedTabs, PageTransition,
 } from '../../components/MotionPrimitives.jsx';
@@ -70,10 +72,12 @@ async function readTraveler(orderId, unit, step, signal) {
     return { data, fallback: data.unit && step && !exact ? number : null };
 }
 
+const WorkstationMapContext = createContext(new Map());
+
 function OrderTraveler({ orderId }) {
     const [params, setParams] = useSearchParams();
     const { toast } = useToast();
-    const requestedUnit = params.get('unit');
+    const requestedUnit = params.get('unit') ?? params.get('unit_id');
     const requestedStep = params.get('step');
     const parsedTab = aliases[params.get('tab')] ?? params.get('tab');
     const tab = tabs.some((entry) => entry.value === parsedTab) ? parsedTab : 'steps';
@@ -117,21 +121,28 @@ function OrderTraveler({ orderId }) {
         switchRequest.current?.abort();
         const controller = new AbortController();
         switchRequest.current = controller;
-        const priorUnit = currentParams.current.get('unit');
-        const step = currentParams.current.get('step') ?? data?.current?.number;
+        const priorUnit = currentParams.current.get('unit') ?? currentParams.current.get('unit_id');
+        const requested = currentParams.current.get('step');
         setSwitching(true);
         try {
-            const result = await readTraveler(orderId, id, step, controller.signal);
-            if (controller.signal.aborted || currentParams.current.get('unit') !== priorUnit) return;
+            let result = await readTraveler(orderId, id, requested, controller.signal);
+            if (controller.signal.aborted || (currentParams.current.get('unit') ?? currentParams.current.get('unit_id')) !== priorUnit) return;
             const next = new URLSearchParams(currentParams.current);
+            next.delete('unit_id');
             next.set('unit', id);
+            const chosen = requested ? result.data.steps?.find((row) => same(row.number, requested)) : null;
+            const active = activeStep(result.data);
             if (result.fallback != null) {
-                next.set('step', result.fallback);
+                next.set('step', String(result.fallback));
+                warned.current = `${id}:${result.fallback}`;
                 toast(`本台没有原工序，已定位到工序 ${result.fallback}。`);
-            } else if (step != null && !next.has('step')) {
-                next.set('step', step);
+            } else if (chosen?.state === 'waiting' && active != null && !same(active, requested)) {
+                result = await readTraveler(orderId, id, active, controller.signal);
+                if (controller.signal.aborted || (currentParams.current.get('unit') ?? currentParams.current.get('unit_id')) !== priorUnit) return;
+                next.set('step', String(active));
             }
-            cachedSwitch.current = { key: `${id}:${next.get('step') ?? ''}`, ...result };
+            const nextStep = next.get('step') ?? '';
+            cachedSwitch.current = { key: `${id}:${nextStep}`, ...result };
             setParams(next);
         } catch (error) {
             if (!controller.signal.aborted) toast(error.message, { tone: 'danger' });
@@ -258,13 +269,19 @@ function ActionDialog({ action, onClose, onDone }) {
 }
 
 function StationField({ choices = [], station, name = 'station_id', label = '工位' }) {
+    const wsMap = useContext(WorkstationMapContext);
     const options = choices.filter((choice) => Number(choice?.id ?? choice) > 0)
         .map((choice) => typeof choice === 'object' ? choice : { id: choice });
+    const stationLabel = (choice) => {
+        if (choice.name) return choice.code ? `${choice.code} · ${choice.name}` : choice.name;
+        const found = wsMap.get(String(choice.id));
+        return found ? `${found.code} · ${found.name}` : `工位 #${choice.id}`;
+    };
     if (options.length === 0) return <Input label={`${label} ID`} name={name} type="number" min="1" defaultValue={station} required />;
     return (
         <Select label={label} name={name} defaultValue={station ?? (options.length === 1 ? options[0].id : '')} required>
             {options.length > 1 && <option value="" disabled>请选择工位</option>}
-            {options.map((choice) => <option key={choice.id} value={choice.id}>{choice.name ?? `工位 #${choice.id}`}</option>)}
+            {options.map((choice) => <option key={choice.id} value={choice.id}>{stationLabel(choice)}</option>)}
         </Select>
     );
 }
@@ -321,6 +338,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     const operate = auth.can('execution.operate');
     const scope = `${unit?.id}:${current?.number}:${progress?.cycle}`;
     const setAction = (config) => setActionState(config ? { ...config, scope } : null);
+    const wsMap = new Map((data.workstations ?? []).map((ws) => [String(ws.id), ws]));
 
     function finishAction(config, result) {
         setAction(null);
@@ -334,7 +352,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     }
 
     return (
-        <>
+        <WorkstationMapContext.Provider value={wsMap}>
             <Card>
                 <div className="grid gap-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -417,7 +435,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
                         {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, stationField, setAction }} />}
                         {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction }} />}
-                        {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction }} />}
+                        {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
                     </motion.div>
                 </AnimatePresence>
             )}
@@ -434,7 +452,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                 </div>}
                 {preview?.links?.map(([name, url]) => url && <a className="mes-button mes-button--secondary mr-2" key={name} href={url} target="_blank" rel="noreferrer"><Printer size={16} />{name}</a>)}
             </AnimatedModal>
-        </>
+        </WorkstationMapContext.Provider>
     );
 }
 
@@ -609,7 +627,7 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                         <p key={key}>{meta.fields?.find((row) => row.key === key)?.label ?? key} · {value}</p>
                     ))}
                     {passes.length > 0 && <ul className="grid gap-1 text-sm text-slate-600">
-                        {passes.map((row) => <li key={row.id}>第 {row.cycle} 轮 · 开工 {row.started_at ?? '—'} · 完工 {row.finished_at ?? '—'}{row.invalidated_at && ' · 历史轮次'}</li>)}
+                        {passes.map((row) => <li key={row.id}>第 {row.cycle} 轮 · 开工 {formatDateTime(row.started_at)} · 完工 {formatDateTime(row.finished_at)}{row.invalidated_at && ' · 历史轮次'}</li>)}
                     </ul>}
                     {(minOperators > 1 || crewCheckins.length > 0) && <div className="grid gap-2 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -617,9 +635,9 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                             <Badge tone={crewCheckins.length + 1 >= minOperators ? 'ok' : 'warning'}>要求 ≥ {minOperators} 人 · 协作者 {crewCheckins.length} 人</Badge>
                         </div>
                         {crewCheckins.map((member) => <div key={member.id ?? member.user_id} className="flex items-center justify-between gap-2">
-                            <span>员工 #{member.user_id} · {member.role === 'guardian' ? '安全监护人' : '协作者'}</span>
+                            <span>{member.user_name ? `${member.user_name} (${member.username ?? ''})` : `员工 #${member.user_id}`} · {member.role === 'guardian' ? '安全监护人' : '协作者'}</span>
                             {working && <Button variant="ghost" onClick={() => actionTitle('协作者签退', 'crew-checkout', {
-                                fields: <>{stationField}<p>确认员工 #{member.user_id} 签退当前工序。</p></>,
+                                fields: <>{stationField}<p>确认 {member.user_name ?? `员工 #${member.user_id}`} 签退当前工序。</p></>,
                                 body: (values) => ({ ...identity, station_id: values.station_id, user_id: member.user_id }),
                             })}>签退</Button>}
                         </div>)}
@@ -634,10 +652,13 @@ function ExecutionPanel({ data, identity, progress, stationField, operate, setAc
                         })}>协作者签到</Button></div>}
                     </div>}
                     <div className="mes-button-row">
-                        {working && progress?.state === 'ready' && <Button onClick={() => actionTitle('开工', 'start', {
-                            fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
-                            body: (values) => ({ ...identity, ...values, time_mode: 'scan' }),
-                        })}>开工</Button>}
+                        {working && progress?.state === 'ready' && <Button onClick={() => {
+                            const claimOnly = !progress?.timed && (progress?.station_choices?.length ?? 0) > 0;
+                            actionTitle(claimOnly ? '认领工位' : '开工', 'start', {
+                                fields: <>{stationField}<Input label="扫描本台 SN / PSN" name="serial" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} /></>,
+                                body: (values) => ({ ...identity, ...values, time_mode: 'scan' }),
+                            });
+                        }}>{!progress?.timed && (progress?.station_choices?.length ?? 0) > 0 ? '认领工位' : '开工'}</Button>}
                         {working && manualGroup.length > 0 && <Button variant="secondary" onClick={saveOperationGroup}>保存本组作业记录</Button>}
                         {working && !meta.pack_to_stock && <Button variant="secondary" onClick={() => actionTitle('完工确认', 'finish', {
                             fields: <>
@@ -765,7 +786,7 @@ function InspectionHistory({ state, setPreview }) {
                         <div className="border-t border-slate-200 p-3 text-sm">
                             {(previous.signatures ?? []).length === 0 && <p className="mes-muted">该历史轮次无签字记录。</p>}
                             {(previous.signatures ?? []).map((row) => (
-                                <p key={row.id}>{roleLabel(row.role_type)} · 人员 #{row.signer_id} · {row.signed_at}{row.invalidated_at && ' · 已失效'}</p>
+                                <p key={row.id}>{roleLabel(row.role_type)} · {row.signer_name ?? `人员 #${row.signer_id}`} · {formatDateTime(row.signed_at)}{row.invalidated_at && ' · 已失效'}</p>
                             ))}
                         </div>
                     </div>
@@ -913,7 +934,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     {canIpqc && ipqcChanged.length > 0 && <Button variant="secondary" disabled={ipqcChanged.some((item) => inspectVerdict(item, ipqcDraft[item.id]) === 'invalid')} onClick={saveIpqc}>保存 IPQC 复核</Button>}
                     {signatureRoles.map((role) => {
                         const signed = signatures.find((row) => row.role_type === role && !row.invalidated_at);
-                        if (signed) return <Badge key={role} tone="ok">{roleLabel(role)} · #{signed.signer_id} · {signed.signed_at}</Badge>;
+                        if (signed) return <Badge key={role} tone="ok">{roleLabel(role)} · {signed.signer_name ?? `#${signed.signer_id}`} · {formatDateTime(signed.signed_at)}</Badge>;
                         const enabled = role === 'self' ? working : role === 'supervisor' ? canSupervise : mutual;
                         if (!enabled) return null;
                         return (
@@ -967,6 +988,11 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
     });
     return (
         <>
+            {progress?.reinspection && (
+                <InlineAlert tone="warning" title={`返工待复测 · 第 ${identity.cycle} 轮`}>
+                    请完成本轮过程检验录入、照片上传与签核后，通知质量人员在“质量处置”页签解除冻结。
+                </InlineAlert>
+            )}
             {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }} />)}
             {(state.items ?? []).some((row) => row.verdict === 'ng') && working && (
                 <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
@@ -1211,11 +1237,25 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
         setAction({ title, path, context, fields, body, prepare: challenge ? `${path}/signature` : undefined });
     }
     function fqc() {
+        const wsMap = new Map((data.workstations ?? []).map((ws) => [String(ws.id), ws]));
+        const stationOptions = [
+            { value: '', label: '无需指定工位（独立 FQC 放行）' },
+            ...(inspectionStep?.station_choices ?? []).map((id) => {
+                const ws = wsMap.get(String(id));
+                return { value: String(id), label: ws ? `${ws.code} · ${ws.name}` : `工位 #${id}` };
+            }),
+        ];
         command('fqc', 'FQC 终检放行', <>
-            <StationField choices={inspectionStep?.station_choices} station={inspectionStep?.station_id} label="终检工位" />
+            {(inspectionStep?.station_choices?.length ?? 0) > 0 && (
+                <Select name="station_id" label="终检工位（可选）" defaultValue="" options={stationOptions} />
+            )}
             <CheckList checks={(data.route?.fqc ?? []).map((label) => ({ key: label, label }))} />
             <p className="mes-muted">签字核验有效期 120 秒。</p>
-        </>, (values, form) => ({ unit_id: unitId, station_id: values.station_id, checks: form.getAll('checks') }), true);
+        </>, (values, form) => ({
+            unit_id: unitId,
+            ...(values.station_id ? { station_id: Number(values.station_id) } : {}),
+            checks: form.getAll('checks'),
+        }), true);
     }
 
     const stepOptions = (data.steps ?? []).map(({ number }) => ({
@@ -1235,8 +1275,8 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                                 <span>{hold.step_no ? `工序 ${hold.step_no}` : '整台 / 批次'}</span>
                                 {hold.disposition_type === 'concession' && hold.concession_ref && <Badge tone="warning">让步 {hold.concession_ref}</Badge>}
                             </div>
-                            <p>{hold.reason} · {hold.created_at}</p>
-                            {hold.cleared_at && <p>解除 · {hold.clear_reason} · {hold.cleared_at}</p>}
+                            <p>{hold.reason} · {formatDateTime(hold.created_at)}</p>
+                            {hold.cleared_at && <p>解除 · {hold.clear_reason} · {formatDateTime(hold.cleared_at)}</p>}
                             {!hold.cleared_at && canQuality && ['ipqc', 'process_inspection'].includes(hold.kind) && <div><Button variant="secondary" onClick={() => command(
                                 'holds/clear', '解除冻结', <HoldClearFields allowConcession={hold.kind === 'process_inspection'} />,
                                 (values) => ({
@@ -1259,7 +1299,7 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                 {logs.length > 0 && <ul className="grid gap-2">
                     {logs.map((row) => <li key={row.id} className="mes-button-row">
                         <Badge tone={row.parameters.pass ? 'ok' : 'danger'}>{row.parameters.pass ? '合格' : '不合格'}</Badge>
-                        <span>工序 {row.parameters.step} · {row.operator?.name ?? '—'} · {row.processed_at}</span>
+                        <span>工序 {row.parameters.step} · {row.operator?.name ?? '—'} · {formatDateTime(row.processed_at)}</span>
                         {row.parameters.notes && <span>{row.parameters.notes}</span>}
                     </li>)}
                 </ul>}
@@ -1296,7 +1336,7 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
             </Card>
             <Card title="FQC 终检放行">
                 {data.fqc?.passed ? <div className="mes-button-row">
-                    <Badge tone="ok">已签字放行</Badge><span>{data.fqc.at} · 签字人 #{data.fqc.by}</span>
+                    <Badge tone="ok">已签字放行</Badge><span>{formatDateTime(data.fqc.at)} · {data.fqc.by_name ?? `签字人 #${data.fqc.by}`}</span>
                     {(data.fqc.checks ?? []).map((check) => <Badge key={check}>{check}</Badge>)}
                 </div> : <div className="mes-button-row">
                     <Badge tone="warning">待终检</Badge>
@@ -1309,13 +1349,23 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
 
 const packingStates = [['unassigned', '未装'], ['open', '已开箱/托'], ['sealed', '已封'], ['shipped', '已发运']];
 
-function PackingPanel({ data, identity, operate, setAction }) {
+function PackingPanel({ data, identity, operate, setAction, reload }) {
     const auth = useAuth();
+    const { toast } = useToast();
+    const wsMap = useContext(WorkstationMapContext);
+    const [packRev, setPackRev] = useState(0);
+    const [busy, setBusy] = useState(false);
+    const [packError, setPackError] = useState('');
+    const [cartonCode, setCartonCode] = useState('');
+    const [palletCode, setPalletCode] = useState('');
+    const [selectedCarton, setSelectedCarton] = useState('');
+    const [selectedPallet, setSelectedPallet] = useState('');
     const packaging = data.packing ?? {};
     const stage = packingStates.findIndex(([key]) => key === packaging.state);
     const packStep = data.route?.steps?.find((step) => step.traveler?.pack_to_stock);
     const progress = data.steps?.find((row) => same(row.number, packStep?.number));
-    const station = progress?.station_id ?? (progress?.station_choices?.length === 1 ? progress.station_choices[0] : packStep?.station);
+    const defaultStation = progress?.station_id ?? (progress?.station_choices?.length === 1 ? progress.station_choices[0] : packStep?.station);
+    const [stationId, setStationId] = useState(() => defaultStation ? String(defaultStation) : '');
     const record = fromJson(data.passes?.findLast((row) => same(row.step_no, packStep?.number) && !row.invalidated_at)?.production_record);
     const fields = packStep ? operationFields(packStep, progress?.actions ?? [], record.action_records ?? {}) : { checks: [], fields: [] };
     const feeders = packStep?.traveler?.feeders ?? [];
@@ -1323,10 +1373,10 @@ function PackingPanel({ data, identity, operate, setAction }) {
     const canScan = canStore && data.fqc?.passed && !data.putaway && (!packStep || packaging.state === 'sealed');
     const label = data.unit_label;
     const sn = data.unit.sn ?? data.unit.serial_no;
-    const stationId = label?.station_id ?? station;
+    const effectiveStation = progress?.station_id ?? (stationId ? Number(stationId) : defaultStation);
     const serialLabel = `/packaging/labels/serial-unit/${data.unit.id}`;
     const labelQuery = new URLSearchParams();
-    if (stationId) labelQuery.set('station_id', stationId);
+    if (label?.station_id ?? effectiveStation) labelQuery.set('station_id', label?.station_id ?? effectiveStation);
     if (label?.reprint_receipt) labelQuery.set('receipt', label.reprint_receipt);
     const printUnit = sn && (!label || label.can_print || label.reprint_receipt);
     const labelLinks = [
@@ -1336,6 +1386,40 @@ function PackingPanel({ data, identity, operate, setAction }) {
         packaging.pallet_id && ['托盘 PDF 标签', `/packaging/labels/pallet/${packaging.pallet_id}/pdf`],
         packaging.pallet_id && ['托盘 ZPL 标签', `/packaging/labels/pallet/${packaging.pallet_id}/zpl`],
     ].filter(Boolean);
+
+    const inlinePack = usePolledResource(
+        ({ signal }) => api(`${orders}/units/${identity.unit_id}/packaging`, { signal }),
+        { enabled: Boolean(packStep && operate && packaging.state !== 'shipped'), deps: [identity.unit_id, packRev], intervalMs: 0 },
+    );
+    const inlineState = inlinePack.data?.data;
+    const openCartons = inlineState?.cartons ?? [];
+    const openPallets = inlineState?.pallets ?? [];
+    const stationChoices = progress?.station_choices ?? inlineState?.station_choices ?? [];
+    const stationOptions = stationChoices.map((id) => {
+        const ws = wsMap.get(String(id));
+        return { value: String(id), label: ws ? `${ws.code} · ${ws.name}` : `工位 #${id}` };
+    });
+
+    async function callPack(suffix, body = {}, successMsg = '包装状态已更新。') {
+        if (busy) return null;
+        setBusy(true);
+        setPackError('');
+        try {
+            const response = await api(`${orders}/units/${identity.unit_id}/packaging${suffix}`, {
+                method: 'POST',
+                body: { ...(effectiveStation ? { station_id: Number(effectiveStation) } : {}), ...body },
+            });
+            setPackRev((value) => value + 1);
+            reload?.();
+            toast(successMsg, { tone: 'ok' });
+            return response.data;
+        } catch (error) {
+            setPackError(error.message);
+            return null;
+        } finally {
+            setBusy(false);
+        }
+    }
 
     return (
         <>
@@ -1349,10 +1433,74 @@ function PackingPanel({ data, identity, operate, setAction }) {
                     ))}
                 </ol>
                 <dl className="my-4 grid grid-cols-2 gap-3"><div><dt>箱号</dt><dd>{packaging.carton ?? '—'}</dd></div><div><dt>托盘号</dt><dd>{packaging.pallet ?? '—'}</dd></div></dl>
-                {operate && packaging.state !== 'shipped' && (
-                    <a className="mes-button mes-button--secondary" href={`/operator/packaging?${new URLSearchParams({
-                        work_order: data.order.id, unit: identity.unit_id, ...(data.order.line?.id ? { line: data.order.line.id } : {}), ...(station ? { workstation: station } : {}),
-                    })}`} target="_blank" rel="noreferrer">打开包装工位</a>
+                {operate && packStep && packaging.state !== 'shipped' && (
+                    <div className="mt-3 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        {packError && <InlineAlert tone="danger">{packError}</InlineAlert>}
+                        {!data.fqc?.passed && <InlineAlert tone="warning">请先完成 FQC 终检放行，再在本页办理装箱或装托。</InlineAlert>}
+                        {data.fqc?.passed && <>
+                            {!progress?.station_id && stationOptions.length > 0 && (
+                                <Select label="包装工位" value={stationId} onChange={(event) => setStationId(event.target.value)}
+                                    options={stationOptions.length > 1 ? [{ value: '', label: '请选择工位' }, ...stationOptions] : stationOptions} />
+                            )}
+                            {packaging.state !== 'sealed' && (
+                                <div className="grid gap-3 sm:grid-cols-2">
+                                    <div className="grid gap-2 rounded border border-slate-200 bg-white p-3">
+                                        <Select label="选择在用包装箱" value={selectedCarton} onChange={(event) => setSelectedCarton(event.target.value)}
+                                            options={[{ value: '', label: '不使用包装箱 / 待选' }, ...openCartons.map((c) => ({ value: String(c.id), label: `${c.carton_no} · ${c.qty} 台` }))]} />
+                                        <div className="flex items-end gap-2">
+                                            <Input label="新箱号（选填）" value={cartonCode} maxLength={30} onChange={(event) => setCartonCode(event.target.value)} />
+                                            <Button variant="secondary" disabled={busy || !effectiveStation} onClick={async () => {
+                                                const created = await callPack('/cartons', {
+                                                    ...(cartonCode.trim() ? { code: cartonCode.trim() } : {}),
+                                                    ...(selectedPallet ? { pallet_id: Number(selectedPallet) } : {}),
+                                                }, '已创建包装箱。');
+                                                if (created?.container?.id) {
+                                                    setSelectedCarton(String(created.container.id));
+                                                    setCartonCode('');
+                                                }
+                                            }}>开新箱</Button>
+                                        </div>
+                                    </div>
+                                    <div className="grid gap-2 rounded border border-slate-200 bg-white p-3">
+                                        <Select label="选择在用托盘" value={selectedPallet} onChange={(event) => setSelectedPallet(event.target.value)}
+                                            options={[{ value: '', label: '不装托盘 / 待选' }, ...openPallets.map((p) => ({ value: String(p.id), label: `${p.pallet_no} · ${p.qty} 台` }))]} />
+                                        <div className="flex items-end gap-2">
+                                            <Input label="新托号（选填）" value={palletCode} maxLength={30} onChange={(event) => setPalletCode(event.target.value)} />
+                                            <Button variant="secondary" disabled={busy || !effectiveStation} onClick={async () => {
+                                                const created = await callPack('/pallets', {
+                                                    ...(palletCode.trim() ? { code: palletCode.trim() } : {}),
+                                                }, '已创建托盘。');
+                                                if (created?.container?.id) {
+                                                    setSelectedPallet(String(created.container.id));
+                                                    setPalletCode('');
+                                                }
+                                            }}>开新托</Button>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                            <div className="mes-button-row">
+                                {packaging.state === 'unassigned' && (
+                                    <Button disabled={busy || !effectiveStation || (!selectedCarton && !selectedPallet)} onClick={() => callPack('/pack', {
+                                        ...(selectedCarton ? { carton_id: Number(selectedCarton) } : {}),
+                                        ...(selectedPallet ? { pallet_id: Number(selectedPallet) } : {}),
+                                    }, '整机已装入容器。')}>确认装入容器</Button>
+                                )}
+                                {packaging.carton_id && selectedPallet && !packaging.pallet_id && (
+                                    <Button variant="secondary" disabled={busy || !effectiveStation}
+                                        onClick={() => callPack(`/cartons/${packaging.carton_id}/pallet`, { pallet_id: Number(selectedPallet) }, '包装箱已关联到托盘。')}>本箱上托</Button>
+                                )}
+                                {packaging.carton_open && packaging.carton_id && (
+                                    <Button disabled={busy || !effectiveStation}
+                                        onClick={() => callPack(`/cartons/${packaging.carton_id}/close`, {}, '包装箱已封箱。')}>封箱</Button>
+                                )}
+                                {packaging.pallet_id && !packaging.carton_open && packaging.state === 'open' && (
+                                    <Button disabled={busy || !effectiveStation}
+                                        onClick={() => callPack(`/pallets/${packaging.pallet_id}/close`, {}, '托盘已封托。')}>封托</Button>
+                                )}
+                            </div>
+                        </>}
+                    </div>
                 )}
                 {labelLinks.length > 0 && <details className="mt-3">
                     <summary className="w-fit cursor-pointer font-semibold text-teal-800"><Printer size={16} className="mr-2 inline" />打印标签</summary>
@@ -1363,14 +1511,14 @@ function PackingPanel({ data, identity, operate, setAction }) {
             <Card title="成品入库">
                 {data.putaway ? <div className="mes-button-row">
                     <Badge tone="ok">已上架</Badge><span>成品库位 {data.putaway.bin_code}</span><strong>入库单 {data.putaway.document_no}</strong>
-                    <span>{data.putaway.posted_at}</span>
+                    <span>{formatDateTime(data.putaway.posted_at)}</span>
                 </div> : <div className="mes-button-row">
                     <Badge tone="warning">{data.fqc?.passed ? '待扫库位' : '待 FQC 放行'}</Badge>
                     {canScan && <Button onClick={() => setAction({
                         title: '扫码上架', context: serial(data.unit), path: `${orders}/execution/store-product`,
                         fields: <>
                             <Input name="bin" label="成品库位码" scanner maxLength={100} required />
-                            {packStep && <StationField choices={progress?.station_choices} station={station} label="包装工位" />}
+                            {packStep && <StationField choices={progress?.station_choices} station={effectiveStation} label="包装工位" />}
                             <CheckList checks={fields.checks} /><RecordFields fields={fields.fields} />
                             {scanFields(feeders, 'feeder')}
                         </>,

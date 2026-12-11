@@ -44,6 +44,16 @@ function ReferencePhoto({ photo, sessionId, onZoom }) {
     </button>;
 }
 
+function normalizeStandards(value) {
+    if (Array.isArray(value)) {
+        return value.map((line) => String(line ?? '').trim()).filter(Boolean);
+    }
+    if (typeof value === 'string') {
+        return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    }
+    return [];
+}
+
 function Sop({ job, sessionId }) {
     const [zoom, setZoom] = useState(null);
     const instructions = job.actions?.filter((row) => ['instruction', 'check_item'].includes(row.kind)) ?? [];
@@ -52,7 +62,7 @@ function Sop({ job, sessionId }) {
     const ppe = job.ppe ?? [];
     const tools = job.tools ?? [];
     const consumables = job.consumables ?? [];
-    const standards = job.general_standards ?? [];
+    const standards = normalizeStandards(job.general_standards);
     const parts = [job.sop, ...instructions.filter((row) => row.kind === 'instruction').map((row) => row.parameters.text)]
         .filter(Boolean).filter((text, index, all) => all.indexOf(text) === index).map(instructionParts);
     const hasRichSop = Boolean(job.safety_notes || ppe.length || tools.length || consumables.length || standards.length || sopMedia.length);
@@ -136,7 +146,7 @@ function CrewPanel({ job, busy, crewCheckin, crewCheckout }) {
         </div>
         {crew.length > 0 && <ul className="st-materials">
             {crew.map((member) => <li key={member.id ?? member.user_id}>
-                <span>员工 #{member.user_id} · {member.role === 'guardian' ? '安全监护人' : '协同操作员'}</span>
+                <span>{member.user_name ? `${member.user_name} (${member.username ?? ''})` : `员工 #${member.user_id}`} · {member.role === 'guardian' ? '安全监护人' : '协同操作员'}</span>
                 {job.mine && <Button variant="secondary" disabled={busy} onClick={() => crewCheckout?.(member.user_id)}>签退</Button>}
             </li>)}
         </ul>}
@@ -412,7 +422,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                         independentAvailable={Boolean(next?.independent_available)}
                         {...{ busy, worker, request, refresh, highlight }} />}
                     {next?.kind === 'test' && <InlineTestPanel {...{ job, busy, action, request }} />}
-                    {packing.enabled && <InlinePackagingPanel {...{ job, packing, selection, select, busy, pack, focusScanner }} />}
+                    {packing.enabled && <InlinePackagingPanel {...{ job, packing, selection, select, busy, pack, action, focusScanner }} />}
                     <OtherActions {...{ job, busy, action }} />
                     {next?.kind === 'wait' && !packing.enabled && !shownAction && <InlineAlert tone="warning">{next.name}</InlineAlert>}
                     {job.unit && <Button className="st-next" variant="secondary" onClick={() => setStep(3)}>检查完工条件</Button>}

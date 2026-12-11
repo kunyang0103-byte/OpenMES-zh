@@ -372,6 +372,13 @@ Issue and cancellation require `receiving.receive` within the voucher warehouse,
 | --- | --- | --- | --- |
 | GET | `/orders/{id}/traveler` | `{unit?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit` | `Traveler` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
+| GET | `/orders/units/{serialUnit}/packaging` | `{station_id?:Id}` | `UnitPackagingState` |
+| POST | `/orders/units/{serialUnit}/packaging/cartons` | `{station_id?:Id,code?:string,pallet_id?:Id}` | `{container:Container} & UnitPackagingState` · 201 |
+| POST | `/orders/units/{serialUnit}/packaging/pallets` | `{station_id?:Id,code?:string}` | `{container:Container} & UnitPackagingState` · 201 |
+| POST | `/orders/units/{serialUnit}/packaging/pack` | `{station_id?:Id,carton_id?:Id,pallet_id?:Id}` | `UnitPackagingState` |
+| POST | `/orders/units/{serialUnit}/packaging/cartons/{carton}/pallet` | `{station_id?:Id,pallet_id:Id}` | `UnitPackagingState` |
+| POST | `/orders/units/{serialUnit}/packaging/cartons/{carton}/close` | `{station_id?:Id}` | `UnitPackagingState` |
+| POST | `/orders/units/{serialUnit}/packaging/pallets/{pallet}/close` | `{station_id?:Id}` | `UnitPackagingState` |
 | GET | `/preassembly/batches` | `List & {status?:PreassemblyState,revision_id?:Id}` | `Page<PreassemblyBatch>` |
 | GET | `/preassembly/batches/{id}` | — | `PreassemblyBatch & {parts:PreassemblyPart[],reservations:PreassemblyReservation[]}` |
 | GET | `/preassembly/catalog` | `{target_order?:Id}` | `{options:{option:Sha256,revision_id:Id,station_id:Id,item:string,revision:string}[],locations:Bin[],demands:PreassemblyDemand[]}` |
@@ -693,6 +700,7 @@ Shipping is a single page with two explicit steps. Scan sealed stock, resolve sa
 | GET | `/trace/units` | `{serial:S(255)}` · final SN, PSN or known trace alias | `InternalTrace` |
 | GET | `/trace/lots` | `{lot:S(100)}` · exact lot | `{lot:RawStock,where_used:{unit:Unit,binding:BindingRef,quantity:Qty,bound_at:Time,unbound_at:Time\|null}[],holds:Hold[]}` |
 | GET | `/trace/units/{unit}/evidence/{evidence}` | — | stored media type, original files as attachments |
+| GET | `/trace/inspection-evidence/{evidence}` | — | `application/octet-stream` · original inspection photo bytes |
 | GET | `/after-sales/trace` | `{serial:S(255)}` · shipped final SN | `ShippedTrace` |
 | GET | `/after-sales/evidence/{id}` | `{serial:S(255)}` · shipped final SN owning the evidence | stored media type, original files as attachments |
 | GET | `/after-sales/packing-list` | `{serial:S(255)}` · shipped final SN | `application/pdf` |
@@ -761,6 +769,11 @@ Require existing line visibility for the display and `execution.supervise` for s
 | PATCH | `/users/{id}` | `Patch<UserProfile>` | `ManagedUser` |
 | PUT | `/users/{id}/roles` | `{role_ids:Id[]}` | `ManagedUser` |
 | GET | `/roles` | `List` | `Page<Role>` |
+| GET | `/people` | — | `ActorRef[]` |
+| GET | `/qualifications` | `{workstation_id?:Id,user_id?:Id,line_id?:Id}` | `{items:StationQualification[],users:PersonRef[],workstations:WorkstationRef[]}` |
+| POST | `/qualifications` | `{user_id:Id,workstation_id:Id,valid_until:Date,approve_critical?:boolean}` | `StationQualification` |
+| POST | `/qualifications/{qualification}/approve` | — | `StationQualification` |
+| DELETE | `/qualifications/{qualification}` | — | `{id:Id}` |
 | GET | `/label-templates` | `List & {type?:LabelType,is_active?:boolean}` | `Page<Label>` |
 | POST | `/label-templates` | `LabelInput` | `Label` · 201 |
 | GET | `/label-templates/{id}` | — | `Label` |

@@ -197,7 +197,17 @@ class ShippedUnitTrace
             ->values()->all() ?: array_values($parameters['measurements'] ?? []);
     }
 
-    private function inspections(SerialUnit $unit, ?object $card, array $plan): array
+    public function inspectionsForInternal(SerialUnit $unit): array
+    {
+        $card = $this->card($unit);
+        $releasePlan = $card ? DB::table('execution_releases')->where('id', $card->release_id)
+            ->where('work_order_id', $card->work_order_id)->value('plan') : null;
+        $plan = $releasePlan === null ? [] : json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR);
+
+        return $this->inspections($unit, $card, $plan, internal: true);
+    }
+
+    private function inspections(SerialUnit $unit, ?object $card, array $plan, bool $internal = false): array
     {
         $precision = [];
         foreach ($plan['steps'] ?? [] as $step) {
@@ -247,9 +257,10 @@ class ShippedUnitTrace
             'crew_checkins' => $card ? $this->inspectionQuery('execution_step_crew_checkins', $unit, $card->id)?->get()->all() ?? [] : [],
             'inspection_evidences' => $card ? $this->inspectionQuery('execution_inspection_evidences', $unit, $card->id)?->get([
                 'id', 'step_no', 'cycle', 'action_id', 'item_id', 'mime_type', 'size_bytes', 'sha256', 'original_name', 'source', 'uploaded_at', 'invalidated_at',
-            ])->map(fn ($row) => [...(array) $row, 'download_url' => route('after-sales.inspection-evidence', [
-                'id' => $row->id, 'serial' => $unit->serial_no,
-            ], false)])->all() ?? [] : [],
+            ])->map(fn ($row) => [...(array) $row, 'download_url' => $internal
+                ? route('mes-execution.trace-evidence', ['evidence' => $row->id], false)
+                : route('after-sales.inspection-evidence', ['id' => $row->id, 'serial' => $unit->serial_no], false),
+            ])->all() ?? [] : [],
             'inspection_signatures' => $card ? $this->inspectionQuery('execution_inspection_signatures', $unit, $card->id)
                 ?->leftJoinSub($actors, 'actor', 'actor.id', '=', 'execution_inspection_signatures.signer_id')->get([
                     'execution_inspection_signatures.id', 'step_no', 'cycle', 'action_id', 'role_type', 'role_label', 'station_id',

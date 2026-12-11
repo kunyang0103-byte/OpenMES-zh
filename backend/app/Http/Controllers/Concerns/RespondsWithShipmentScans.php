@@ -18,6 +18,7 @@ trait RespondsWithShipmentScans
     {
         // Three counts in one query: the terminal's live lists come from the
         // synced collections, the answer only needs the running totals.
+        $scan->loadMissing('user:id,name');
         $totals = $service->totals($shipment);
 
         return response()->json(['data' => [
@@ -25,6 +26,8 @@ trait RespondsWithShipmentScans
                 'id' => $scan->id,
                 'shipment_id' => $shipment->id,
                 'user_id' => $scan->user_id,
+                'user_name' => $scan->user?->name,
+                'user' => $scan->user?->only('id', 'name'),
                 'scanned_code' => $scan->scanned_code,
                 'unit_type' => $scan->unit_type,
                 'result' => $scan->result,
@@ -32,7 +35,7 @@ trait RespondsWithShipmentScans
                 'shipment_item_id' => $scan->shipment_item_id,
                 'scanned_at' => $scan->scanned_at?->toIso8601String(),
             ],
-            'item' => $scan->item?->only('id','shipment_id','unit_type','identifier','loaded_at','loaded_by_id'),
+            'item' => $scan->item?->only('id', 'shipment_id', 'unit_type', 'identifier', 'loaded_at', 'loaded_by_id'),
             'status' => $shipment->fresh()->status->value,
             'totals' => $totals,
         ]]);

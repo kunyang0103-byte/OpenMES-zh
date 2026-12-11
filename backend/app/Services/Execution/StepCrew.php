@@ -78,8 +78,12 @@ class StepCrew
 
     public function active(int $card, int $step, int $cycle): Collection
     {
-        return DB::table(self::TABLE)->where(['card_id' => $card, 'step_no' => $step, 'cycle' => $cycle])
-            ->whereNull('checked_out_at')->orderBy('id')->get();
+        return DB::table(self::TABLE.' as c')
+            ->leftJoin('users as u', 'u.id', '=', 'c.user_id')
+            ->where(['c.card_id' => $card, 'c.step_no' => $step, 'c.cycle' => $cycle])
+            ->whereNull('c.checked_out_at')
+            ->orderBy('c.id')
+            ->get(['c.*', 'u.name as user_name', 'u.username']);
     }
 
     public function countOperators(SerialUnit $unit, object $card, array $step, ?User $actor, bool $shiftSupport): int

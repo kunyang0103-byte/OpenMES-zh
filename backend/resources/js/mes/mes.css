@@ -159,7 +159,7 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
 .mes-overlay__body { padding: 1rem; }
 .mes-overlay--drawer[open] { place-items: stretch end; padding: 0; overflow: hidden; }
 .mes-overlay--drawer .mes-overlay__panel { width: min(100%, 25rem); height: 100%; border-radius: 0; }
-.mes-toasts { position: fixed; z-index: 20; bottom: 1rem; right: 1rem; display: grid; gap: .5rem; width: min(25rem, calc(100% - 2rem)); pointer-events: none; }
+.mes-toasts { position: fixed; z-index: 20; top: 4.5rem; right: 1rem; display: grid; gap: .5rem; width: min(25rem, calc(100% - 2rem)); pointer-events: none; }
 .mes-toasts > div { pointer-events: auto; box-shadow: 0 4px 16px #0f274018; }
 .mes-toasts .mes-alert { align-items: center; }
 

@@ -812,6 +812,27 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseHas('execution_route_versions', ['product_revision_id' => $draft['revision']['id'], 'version' => 0]);
     }
 
+    public function test_quick_start_blank_route_preserves_selected_line_id(): void
+    {
+        $engineer = $this->actor(Execution::ENGINEER);
+        $line = Line::factory()->create(['tenant_id' => $this->tenant->id, 'is_active' => true]);
+        $station = Workstation::factory()->create(['line_id' => $line->id, 'is_active' => true]);
+
+        $revisionId = $this->actingAs($engineer)->postJson(self::API.'/products/quick-start', [
+            'code' => 'QS-LINE-01',
+            'name' => 'Quick start with line',
+            'revision_code' => 'A.1',
+            'line_id' => $line->id,
+        ])->assertCreated()->json('data.route_revision_id');
+
+        $this->getJson(self::API."/routes/{$revisionId}")
+            ->assertOk()
+            ->assertJsonPath('data.design.line_id', $line->id);
+        $this->getJson(self::API."/routes/{$revisionId}/options")
+            ->assertOk()
+            ->assertJsonFragment(['id' => $station->id, 'line_id' => $line->id]);
+    }
+
     private function quickStartProduct(string $code): array
     {
         return $this->postJson(self::API.'/products/quick-start', ['code' => $code, 'name' => 'Test product', 'revision_code' => 'A.1'])

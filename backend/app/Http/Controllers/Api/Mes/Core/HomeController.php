@@ -8,9 +8,12 @@ use App\Models\ExecutionBadPartCase as BadPart;
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\Inspection;
 use App\Models\ProductRevision;
+use App\Models\Shift;
 use App\Models\WorkOrder;
 use App\Services\Execution\ProductionShiftReport;
 use App\Services\Execution\RouteDesignService;
+use App\Support\ShiftWindow;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -23,9 +26,15 @@ class HomeController extends Controller
     {
         $actor = $request->user();
         $tenant = $actor->tenant_id;
-        $today = today();
+        $businessDate = ShiftWindow::current(null, Shift::forActiveTenantLines($tenant))->businessDate;
+        $anchor = Carbon::parse($businessDate);
         $orders = WorkOrder::where('tenant_id', $tenant)->forUser($actor)->whereIn('status', WorkOrder::ACTIVE_STATUSES);
-        $output = $reports->dailyOutput($actor, null, $today, $today->copy()->addDay()->endOfDay());
+        $output = $reports->dailyOutput($actor, null, $anchor->copy()->subDay(), $anchor->copy()->addDay()->endOfDay());
+        $openReworks = DB::table('execution_reworks as rw')
+            ->join('execution_cards as c', 'c.id', '=', 'rw.card_id')
+            ->whereIn('c.work_order_id', WorkOrder::where('tenant_id', $tenant)->forUser($actor)->select('id'))
+            ->whereNull('rw.closed_at')
+            ->count();
 
         $revisions = ProductRevision::whereHas('productType', fn ($query) => $query->where('tenant_id', $tenant));
         $drafts = DB::table('execution_route_versions')->where('version', 0)
@@ -43,13 +52,14 @@ class HomeController extends Controller
 
         return $this->ok([
             'active_work_orders_count' => (clone $orders)->count(),
-            'good_output_today' => $output->get($today->toDateString(), 0),
+            'good_output_today' => $output->get($businessDate, 0),
             'pending_material_vouchers_count' => Voucher::where('tenant_id', $tenant)
                 ->whereIn('status', [Voucher::REQUESTED, Voucher::PICKING, Voucher::ISSUED, Voucher::PARTIAL_RECEIVED, Voucher::DISCREPANCY])->count(),
             'urgent_bad_part_cases_count' => BadPart::where('tenant_id', $tenant)
                 ->whereNotIn('status', [BadPart::CLOSED, BadPart::CANCELLED])
                 ->where(fn ($cases) => $cases->where('status', BadPart::REISSUE_REQUESTED)
                     ->orWhereHas('emergencyVoucher', fn ($voucher) => $voucher->where('tenant_id', $tenant)->where('priority', 'urgent')))->count(),
+            'open_reworks_count' => $openReworks,
             'open_quality_holds_count' => ProductionShiftReport::holdsForTenant($tenant)->whereNull('h.cleared_at')->count(),
             'pending_iqc_inspections_count' => Inspection::where('tenant_id', $tenant)->where('status', Inspection::STATUS_PENDING)->count(),
             'pending_route_approvals_count' => $pendingApprovals,

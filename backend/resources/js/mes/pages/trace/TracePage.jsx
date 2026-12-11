@@ -13,6 +13,7 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { formatDateTime } from '../../lib/format.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { tracePermissions } from '../../lib/navigation.js';
 import { usePolledResource } from '../../lib/realtime.js';
@@ -23,17 +24,43 @@ const types = [
     { value: '', label: '自动识别' }, { value: 'serial', label: '序列号' }, { value: 'lot', label: '物料批次' },
     { value: 'work_order', label: '生产工单' }, { value: 'pallet', label: '托盘' }, { value: 'preassembly', label: '预装件' },
 ];
-const dateTime = (value) => {
-    if (!value) return '—';
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
-};
+const dateTime = formatDateTime;
 const fileUrl = (route, serial) => `${MES_API}/after-sales/${route}?${new URLSearchParams({ serial })}`;
 const reworkStatuses = { open: '待认领', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
 const badPartStatuses = {
     registered: '已登记', quarantined: '已入待处理区', reissue_requested: '待紧急补发',
     reissued: '已补发待复装', reinstalled: '已复装待复检', closed: '已关闭', cancelled: '已取消',
 };
+const unitStatuses = {
+    pending: '待投产', in_production: '在制中', completed: '已完工', shipped: '已发运',
+    blocked: '质量冻结', scrapped: '已报废', rework: '返工中',
+};
+const orderStatuses = {
+    ACCEPTED: '已接收', IN_PROGRESS: '生产中', PAUSED: '已暂停', DONE: '已完工', CANCELLED: '已取消',
+    planned: '计划中', released: '已下达', in_progress: '生产中', completed: '已完工', closed: '已关闭', cancelled: '已取消',
+};
+const lotStatuses = {
+    available: '可用', quarantined: '待检/隔离', consumed: '已消耗', stopped: '已停用',
+    blocked: '已冻结', released: '已放行', pending: '待检',
+};
+const palletStatuses = {
+    open: '组托中', closed: '已封托', shipped: '已发运', pending: '待检', released: '已放行', quarantined: '已隔离',
+};
+const historyEvents = {
+    unit_launched: '单台投产', unit_started: '工序开工', station_claimed: '认领工位', station_returned: '退回工位',
+    label_confirmed: '标签确认', label_reprinted: '补打标签', material_bound: '物料绑定', material_unbound: '物料解绑',
+    step_finished: '工序完工', process_inspection_recorded: '过程检验录入', inspection_items_recorded: '过程检验录入',
+    process_inspection_signed: '过程检验签核', inspection_signed: '过程检验签核',
+    process_inspection_hold: '过程检验 NG 冻结', inspection_evidence_added: '上传检验照片',
+    inspection_evidence_invalidated: '作废检验照片', ipqc: 'IPQC 巡检', rework_opened: '创建返工',
+    rework_claim: '认领返工', rework_repair: '登记返工处理', rework_closed: '关闭返工', hold_cleared: '解除冻结',
+    fqc_signed: 'FQC 终检放行', packed: '装箱完成', palletised: '装托完成',
+    finished_stock_received: '成品入库', shipped: '发运出库', crew_checked_in: '协作签到',
+    crew_checked_out: '协作签退', final_sn_bound: '绑定最终序列号', final_sn_prepared: '预绑最终序列号',
+    final_sn_cancelled: '取消预绑序列号', test: '台架测试', bad_part_registered: '坏件登记', bad_part_closed: '坏件闭环',
+};
+const translateStatus = (map, value) => (value ? (map[value] ?? map[String(value).toLowerCase()] ?? value) : '—');
+const historyEventLabel = (eventKey) => (eventKey ? (historyEvents[eventKey] ?? eventKey) : '—');
 
 function displayValue(value) {
     if (value == null || value === '') return '—';
@@ -66,7 +93,8 @@ function InternalResult({ result }) {
     const units = result.units ?? result.where_used?.map((binding) => ({ ...binding.unit, binding })) ?? [];
     const unitColumns = [
         { key: 'sn', label: '序列号', value: (row) => row.sn ?? row.serial_no ?? row.psn },
-        { key: 'status', label: '状态' }, { key: 'order_id', label: '生产工单', render: (row) => <OrderLink id={row.order_id} /> },
+        { key: 'status', label: '状态', value: (row) => translateStatus(unitStatuses, row.status) },
+        { key: 'order_id', label: '生产工单', render: (row) => <OrderLink id={row.order_id} /> },
         ...(type === 'lot' ? [
             { key: 'quantity', label: '绑定数量', numeric: true, value: (row) => row.binding.quantity },
             { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.binding.bound_at) },
@@ -75,7 +103,7 @@ function InternalResult({ result }) {
     ];
     const historyColumns = [
         { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
-        { key: 'step', label: '工序', value: (row) => row.batch_step?.name ?? row.parameters?.event },
+        { key: 'step', label: '工序 / 事件', value: (row) => row.batch_step?.name ?? historyEventLabel(row.parameters?.event) },
         { key: 'workstation', label: '工位', value: (row) => row.workstation?.name },
         { key: 'operator', label: '操作人', value: (row) => row.operator?.name },
         { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
@@ -91,21 +119,22 @@ function InternalResult({ result }) {
             (order?.id || unit?.order_id) ? <OrderLink id={order?.id ?? unit?.order_id}>打开生产工单</OrderLink> : null
         }>
             {unit && <Facts fields={[
-                ['序列号', unit.sn ?? unit.serial_no], ['过程序列号', unit.psn], ['状态', unit.status],
+                ['序列号', unit.sn ?? unit.serial_no], ['过程序列号', unit.psn], ['状态', translateStatus(unitStatuses, unit.status)],
                 ['序列号别名', result.aliases?.join(' · ')], ['装箱时间', dateTime(result.packing?.packed_at)],
             ]} />}
-            {order && <Facts fields={[['工单号', order.order_no], ['状态', order.status], ['产线 ID', order.line_id]]} />}
+            {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线 ID', order.line_id]]} />}
             {lot && <Facts fields={[
-                ['物料 ID', lot.material_id], ['供应商批次', lot.supplier_lot_no], ['批次状态', lot.status],
+                ['物料 ID', lot.material_id], ['供应商批次', lot.supplier_lot_no], ['批次状态', translateStatus(lotStatuses, lot.status)],
                 ['停用状态', result.active_stop ? '当前停用' : '—'],
             ]} />}
-            {pallet && <Facts fields={[['托盘号', pallet.pallet_no], ['状态', pallet.status]]} />}
+            {pallet && <Facts fields={[['托盘号', pallet.pallet_no], ['状态', translateStatus(palletStatuses, pallet.status)]]} />}
             {part && <Facts fields={[['预装批次 ID', part.preassembly_batch_id], ['来源单台 ID', part.serial_unit_id], ['记录时间', dateTime(part.recorded_at)]]} />}
         </Card>
         {(['lot', 'work_order', 'pallet'].includes(type)) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns} rows={units} rowKey={(row) => row.binding?.binding_id ?? row.id} /></Card>}
         {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
         {unit && <>
             <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} />
+            {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
             <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
         </>}
     </div>;
@@ -113,7 +142,7 @@ function InternalResult({ result }) {
 
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/avif']);
 
-function InspectionPhoto({ photo, serial, onOpen }) {
+function InspectionPhoto({ photo, serial, internal = false, onOpen }) {
     const [url, setUrl] = useState('');
     const [error, setError] = useState(false);
     const [attempt, setAttempt] = useState(0);
@@ -124,7 +153,10 @@ function InspectionPhoto({ photo, serial, onOpen }) {
         let objectUrl;
         async function load() {
             try {
-                const response = await fetch(fileUrl(`inspection-evidence/${photo.id}`, serial), {
+                const targetUrl = internal
+                    ? `${MES_API}/trace/inspection-evidence/${photo.id}`
+                    : fileUrl(`inspection-evidence/${photo.id}`, serial);
+                const response = await fetch(targetUrl, {
                     credentials: 'same-origin', redirect: 'error', signal: controller.signal, cache: 'no-store',
                 });
                 if (!response.ok) throw new Error('无法读取原图');
@@ -143,7 +175,7 @@ function InspectionPhoto({ photo, serial, onOpen }) {
             controller.abort();
             if (objectUrl) URL.revokeObjectURL(objectUrl);
         };
-    }, [photo.id, photo.mime_type, serial, attempt]);
+    }, [photo.id, photo.mime_type, serial, internal, attempt]);
 
     if (error) return <div className="grid gap-1 rounded-md border border-slate-200 p-2 text-sm">
         <span><ImageOff size={16} className="inline" /> {name} · 原图暂不可用</span>
@@ -201,6 +233,14 @@ function traceGroups(process) {
 }
 
 function CheckAnswers({ checks }) {
+    if (Array.isArray(checks)) {
+        if (!checks.length) return null;
+        return <ul className="flex flex-wrap gap-2 text-sm">
+            {checks.map((item, idx) => <li key={idx} className="rounded bg-slate-100 px-2 py-1">
+                ✓ {displayValue(item?.label ?? item?.name ?? item)}
+            </li>)}
+        </ul>;
+    }
     const entries = Object.entries(checks ?? {});
     if (!entries.length) return null;
     return <dl className="flex flex-wrap gap-2 text-sm">
@@ -210,7 +250,7 @@ function CheckAnswers({ checks }) {
     </dl>;
 }
 
-function ProcessInspections({ process, serial }) {
+function ProcessInspections({ process, serial, internal = false }) {
     const groups = traceGroups(process);
     const concessions = process.concessions ?? [];
     const [expanded, setExpanded] = useState(() => groups.find((group) => group.photos.length)?.id ?? groups[0]?.id);
@@ -241,7 +281,7 @@ function ProcessInspections({ process, serial }) {
                     {group.signatures.map((sign) => <p key={sign.id} className="text-sm"><Badge tone="info">{{ self: '自检', mutual: '互检', supervisor: '主管' }[sign.role_type] ?? sign.role_label ?? sign.role_type}</Badge> {sign.signer_name ?? '—'} · {dateTime(sign.signed_at)} {sign.invalidated_at && <Badge tone="warning">已失效</Badge>}</p>)}
                     {group.ipqc.map((entry) => <p key={entry.id} className="text-sm">IPQC <Verdict value={entry.passed} /> {entry.inspector_name ?? '—'} · {dateTime(entry.created_at)} {entry.observations}</p>)}
                     {group.photos.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,8rem),1fr))] gap-2">
-                        {group.photos.map((item) => <InspectionPhoto key={item.id} photo={item} serial={serial} onOpen={(selection) => { setZoomed(false); setPhoto(selection); }} />)}
+                        {group.photos.map((item) => <InspectionPhoto key={item.id} photo={item} serial={serial} internal={internal} onOpen={(selection) => { setZoomed(false); setPhoto(selection); }} />)}
                     </div>}
                 </div>}</div>
             </section>;

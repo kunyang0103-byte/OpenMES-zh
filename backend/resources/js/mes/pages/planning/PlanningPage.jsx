@@ -237,7 +237,7 @@ export default function PlanningPage() {
             <AnimatedProgressBar label="上线进度" value={Number(row.launched_qty)} max={Number(row.planned_qty)} />
             <AnimatedProgressBar label="完工进度" value={Number(row.completed_qty)} max={Number(row.planned_qty)} />
         </div> },
-        { key: 'sales_order', label: '销售行', render: (row) => row.sales_order ? `${row.sales_order}${row.sales_line_id ? ` · 行 #${row.sales_line_id}` : ''}` : '—' },
+        { key: 'sales_order', label: '销售行', render: (row) => row.sales_order ? `${row.sales_order}${row.sales_line_no ? ` · 行 ${row.sales_line_no}` : row.sales_line_id ? ` · 行 #${row.sales_line_id}` : ''}` : '—' },
         { key: 'vouchers', label: '自动发料单', sortable: false, render: (row) => row.vouchers?.length ? <VoucherLinks vouchers={row.vouchers} /> : '—' },
         { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{dateTime(row.planned_start_at)}</time> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">

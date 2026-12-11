@@ -59,7 +59,9 @@ class OrderTravelerController
             ->when($line, fn ($q) => $q->where('line_id', $line))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
             ->when($search !== null, fn ($q) => $q->where(fn ($q) => $q->whereLike('order_no', "%$search%")
-                ->orWhereLike('customer_order_no', "%$search%")->orWhereHas('productType', fn ($q) => $q->whereLike('name', "%$search%"))));
+                ->orWhereLike('customer_order_no', "%$search%")
+                ->orWhereHas('productType', fn ($p) => $p->whereLike('code', "%$search%")->orWhereLike('name', "%$search%"))
+                ->orWhereHas('serialUnits', fn ($u) => $u->whereLike('serial_no', "%$search%")->orWhereLike('psn', "%$search%"))));
 
         return ExecutionJson::page($orders->latest('id')->paginate($request->perPage(), [
             'id', 'tenant_id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
@@ -102,6 +104,7 @@ class OrderTravelerController
         $passes = $card ? DB::table('execution_passes')->where('card_id', $card->id)->orderBy('id')->get() : collect();
         $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
+        $openRework = $card ? Execution::openRework($card) : null;
         $inspections = $testReports = $progress = [];
         $canReadTestDefinitions = $actor->hasRole('Admin')
             || $actor->hasAnyPermission(Execution::DEVICE, Execution::QUALITY, Execution::FINAL, Execution::ENGINEER);
@@ -125,14 +128,35 @@ class OrderTravelerController
                 $testReports[] = ['step' => $stepNumber, 'cycle' => $cycle, ...$report];
             }
             $pass = $passes->where('step_no', $stepNumber)->where('cycle', $cycle)->whereNull('invalidated_at')->last();
-            $held = $holds->whereNull('cleared_at')->contains(fn ($hold) => $hold->step_no === null || (int) $hold->step_no === $stepNumber);
+            $claimedStation = $card ? $assignments->actual($card, $step) : null;
+            $timed = (bool) ($step['timed'] ?? true);
+            $reinspection = (bool) ($openRework && $openRework->inspection_hold_id && $openRework->status === 'awaiting_retest'
+                && Execution::allowsRetestStep($plan, $openRework, $stepNumber));
+            $held = $holds->whereNull('cleared_at')->contains(function ($hold) use ($stepNumber, $cycle, $openRework, $reinspection) {
+                $applies = $hold->step_no === null || (int) $hold->step_no === $stepNumber;
+                if (! $applies) {
+                    return false;
+                }
+                if ($reinspection && ((int) $hold->id === (int) $openRework->inspection_hold_id
+                    || ($hold->kind === 'process_inspection' && (int) ($hold->inspection_cycle ?? 0) < $cycle))) {
+                    return false;
+                }
+
+                return true;
+            });
             $progress[] = [
                 'number' => $stepNumber, 'cycle' => $cycle, 'release' => $card?->release_id ?? $order->execution_release_id,
+                'reinspection' => $reinspection,
+                'timed' => $timed,
+                'claimed' => $claimedStation !== null,
                 'state' => match (true) {
-                    $held => 'held', (bool) $pass?->finished_at => 'completed', (bool) $pass?->started_at => 'active',
-                    in_array($stepNumber, array_column($ready, 'number'), true) => 'ready', default => 'waiting',
+                    $held => 'held',
+                    (bool) $pass?->finished_at => 'completed',
+                    (bool) $pass?->started_at || (! $timed && isset($step['stations']) && $claimedStation !== null) => 'active',
+                    in_array($stepNumber, array_column($ready, 'number'), true) => 'ready',
+                    default => 'waiting',
                 },
-                'station_id' => $card ? $assignments->actual($card, $step) : null,
+                'station_id' => $claimedStation,
                 'station_choices' => StationAssignments::stationIds($step), 'actions' => $actions,
                 'crew_checkins' => $card ? app(StepCrew::class)->active($card->id, $stepNumber, $cycle) : [],
                 'sop_media' => $step['sop_media'], ...RouteRequirements::stepSop($step),
@@ -169,7 +193,13 @@ class OrderTravelerController
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
             'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
             'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
-            'fqc' => $card ? ['passed' => $card->fqc_at !== null, 'at' => $card->fqc_at, 'by' => $card->fqc_by, 'checks' => json_decode($card->fqc_results ?? '[]', true)] : null,
+            'fqc' => $card ? [
+                'passed' => $card->fqc_at !== null,
+                'at' => $card->fqc_at,
+                'by' => $card->fqc_by,
+                'by_name' => $card->fqc_by ? User::where('tenant_id', $actor->tenant_id)->withTrashed()->whereKey($card->fqc_by)->value('name') : null,
+                'checks' => json_decode($card->fqc_results ?? '[]', true),
+            ] : null,
             'packing' => $unit ? app(FinishedGoodsService::class)->packageStatus($unit) : null,
             'putaway' => $card ? self::putawayState($unit, $card) : null,
             'unit_label' => $unitLabel,
@@ -434,10 +464,23 @@ class OrderTravelerController
             abort_if($state['sheets'] === [], 404);
             $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
         }
-        $present = function (array $state) use ($unit, $action, $terminal) {
+        $signerNames = collect([$state, ...$state['previous_cycles']])
+            ->flatMap(fn (array $cycleState) => collect($cycleState['signatures'] ?? [])->pluck('signer_id'))
+            ->filter()
+            ->unique()
+            ->values();
+        $namesById = $signerNames->isEmpty()
+            ? collect()
+            : User::where('tenant_id', $unit->tenant_id)->withTrashed()->whereIn('id', $signerNames)->pluck('name', 'id');
+
+        $present = function (array $state) use ($unit, $action, $terminal, $namesById) {
             foreach (['items', 'ipqc_items', 'signatures', 'evidences'] as $key) {
                 $state[$key] = $state[$key]->filter(fn ($row) => $action === null || $row->action_id === $action)->values();
             }
+            $state['signatures'] = $state['signatures']->map(fn ($row) => (object) [
+                ...(array) $row,
+                'signer_name' => $namesById->get($row->signer_id),
+            ]);
             $state['evidences'] = $state['evidences']->map(fn ($row) => self::photoData($row, $unit->id, $terminal));
 
             return $state;

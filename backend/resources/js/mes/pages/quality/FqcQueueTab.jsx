@@ -8,10 +8,11 @@ import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { MES_API } from '../../lib/api.js';
+import { formatDateTime } from '../../lib/format.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
 
-const travelerPath = (row) => `/orders/${row.work_order_id}?unit_id=${row.unit_id}`;
+const travelerPath = (row) => `/orders/${row.work_order_id}?unit=${row.unit_id}`;
 
 export default function FqcQueueTab({ onChange = () => {} }) {
     const [selected, setSelected] = useState(null);
@@ -35,7 +36,7 @@ export default function FqcQueueTab({ onChange = () => {} }) {
                     <dt>成品 SN</dt><dd>{receipt.sn}</dd>
                     <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
                     <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
-                    <dt>核验时间</dt><dd>{receipt.receipt.verified_at}</dd>
+                    <dt>核验时间</dt><dd>{formatDateTime(receipt.receipt.verified_at)}</dd>
                 </dl>
             </Card>}
             <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
@@ -83,10 +84,17 @@ function FqcChecklist({ row, onVerified }) {
     const [signing, setSigning] = useState(null);
     const selectId = useId();
     const checks = row.detail.route?.fqc ?? [];
+    const workstations = row.detail.workstations ?? [];
+    const stationMap = new Map(workstations.map((stationRow) => [stationRow.id, stationRow]));
     const packingSteps = new Set(row.detail.route?.steps?.filter((step) => step.traveler?.pack_to_stock).map((step) => step.number));
     const finalStep = row.detail.steps?.filter((step) => !packingSteps.has(step.number)).at(-1);
     const stations = finalStep?.station_choices ?? [];
-    const [station, setStation] = useState(String(finalStep?.station_id ?? (stations.length === 1 ? stations[0] : '')));
+    const [station, setStation] = useState('');
+
+    const stationLabel = (id) => {
+        const info = stationMap.get(Number(id));
+        return info ? `${info.code} · ${info.name}` : `工位 #${id}`;
+    };
 
     return (
         <div className="grid gap-4">
@@ -104,10 +112,10 @@ function FqcChecklist({ row, onVerified }) {
                     </label>
                 ))}
             </fieldset>
-            {stations.length > 1 && <Select id={selectId} label="实际检验工位" value={station} onChange={(event) => setStation(event.target.value)}
-                options={[{ value: '', label: '选择工位' }, ...stations.map((id) => ({ value: id, label: `工位 #${id}` }))]} />}
-            <Button disabled={checked.length !== checks.length || (stations.length > 1 && !station)}
-                onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station && { station_id: Number(station) }) })}>
+            {stations.length > 0 && <Select id={selectId} label="终检工位（可选）" value={station} onChange={(event) => setStation(event.target.value)}
+                options={[{ value: '', label: '无需指定工位（独立 FQC 放行）' }, ...stations.map((id) => ({ value: id, label: stationLabel(id) }))]} />}
+            <Button disabled={checked.length !== checks.length}
+                onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station ? { station_id: Number(station) } : {}) })}>
                 确认清单并进入签署
             </Button>
             <SecondaryAuthModal open={Boolean(signing)} title="签署 FQC 放行" endpoint={`${QUALITY_API}/fqc`} payload={signing}

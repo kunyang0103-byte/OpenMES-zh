@@ -75,10 +75,11 @@ class ProductController extends Controller
                 'product_type_id' => $product->id, 'process_template_id' => $template->id, 'revision_code' => $data['revision_code'],
                 'lifecycle_status' => RevisionLifecycle::Released, 'released_at' => now(), 'released_by_id' => $actor->id,
             ]);
+            $lineId = isset($data['line_id']) ? (int) $data['line_id'] : null;
             if (isset($data['blueprint'])) {
-                $routes->applyBlueprint($revision, $actor, $data['blueprint'], isset($data['line_id']) ? (int) $data['line_id'] : null);
+                $routes->applyBlueprint($revision, $actor, $data['blueprint'], $lineId);
             } else {
-                $routes->start($revision, $actor, null);
+                $routes->start($revision, $actor, null, $lineId);
             }
 
             return Api::ok([

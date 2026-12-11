@@ -627,4 +627,101 @@ class ExecutionQualityPalletGateTest extends TestCase
 
         return $this->actingAs($user, 'web');
     }
+
+    public function test_pallet_with_fqc_signed_process_inspection_units_and_no_test_bench_passes_quality_and_loads_for_shipping(): void
+    {
+        $fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        ProcessInspectionFixture::qualify($fixture);
+        $fixture['users']['fqc']->givePermissionTo(Execution::FINAL);
+        $fixture['users']['receiving']->givePermissionTo(InspectionPermissions::RECEIVE);
+        $fixture['users']['shipping']->givePermissionTo(Execution::SHIP);
+        DB::table('execution_qualifications')->insert([
+            'user_id' => $fixture['users']['fqc']->id,
+            'workstation_id' => $fixture['stations'][0]->id,
+            'assigned_by' => $fixture['users']['supervisor']->id,
+            'approved_by' => $fixture['users']['engineer']->id,
+            'valid_until' => today()->addMonth(),
+        ]);
+
+        $design = ProcessInspectionFixture::design($fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []], ['finish1', 'finish_step', []]]],
+            ['station' => 1, 'actions' => [['pack', 'pack_to_stock', []]]],
+        ]);
+        $design['fqc'] = ['Appearance check'];
+        ProcessInspectionFixture::publish($fixture, $design);
+        [$order, $lot] = $this->createOrderWithSignedTransfer($fixture, 'PALLET-FQC-01');
+        $station0 = $fixture['stations'][0]->id;
+        $station1 = $fixture['stations'][1]->id;
+
+        $production = app(UnitProductionService::class);
+        $unit = $production->launch($order, '', $fixture['users']['operator'], $station0, 'FQC-PAL-SN-1', (string) Str::uuid());
+        app(\App\Services\Execution\UnitLabelService::class)->confirm($unit, $station0, 'FQC-PAL-SN-1', $fixture['users']['operator']);
+        app(SerialTraceService::class)->bindComponent($unit, $lot->lot_number, $fixture['users']['operator'], [
+            'workstation_id' => $station0,
+            'step_number' => 1,
+            'quantity' => 1,
+        ]);
+        $production->finish($unit, 1, $station0, [], $fixture['users']['operator']);
+
+        // Confirm no automatic device_test history with result = 'pass' exists.
+        $this->assertFalse($unit->history()->whereNotNull('result')->exists());
+
+        $this->asActor($fixture['users']['fqc'])
+            ->withCredentials()
+            ->withCookie(config('session.cookie'), Str::random(40));
+        $challenge = $this->postJson('/api/mes/v1/quality/fqc/signature', [
+            'unit_id' => $unit->id,
+            'station_id' => $station0,
+            'checks' => ['Appearance check'],
+        ])->assertOk()->json('data.challenge');
+        $this->postJson('/api/mes/v1/quality/fqc', [
+            'unit_id' => $unit->id,
+            'station_id' => $station0,
+            'checks' => ['Appearance check'],
+            'quality_challenge' => $challenge,
+            'quality_method' => 'password',
+            'quality_credential' => ProcessInspectionFixture::PASSWORD,
+        ])->assertOk();
+
+        $pallet = Pallet::create([
+            'work_order_id' => $order->id,
+            'batch_id' => $unit->batch_id,
+            'status' => PalletStatus::Open->value,
+            'qty' => 0,
+            'tenant_id' => $order->tenant_id,
+        ]);
+        app(UnitPackingService::class)->packUnit($unit->fresh(), $fixture['users']['operator'], null, $pallet, $station1);
+        $pallet->fresh()->update(['status' => PalletStatus::Closed]);
+        app(UnitPackingService::class)->palletClosed($pallet->fresh());
+        $pallet->refresh();
+
+        $this->assertSame(Pallet::QUALITY_PASS, $pallet->quality_status);
+
+        $warehouse = Warehouse::where('code', 'CDU-FG')->sole();
+        $bin = ReceivingLocation::create(['warehouse_id' => $warehouse->id, 'code' => 'FG-FQC-PAL', 'name' => 'FG FQC Pallet', 'is_active' => true]);
+        app(FinishedGoodsService::class)->store($unit->fresh(), $bin->code, $fixture['users']['operator'], [], [], [], $station1);
+
+        $salesLine = DB::table('execution_sales_lines')->insertGetId([
+            'tenant_key' => $order->tenant_id ?? 0,
+            'order_no' => 'SO-FQC-PAL-01',
+            'line_no' => '10',
+            'customer_code' => 'CUST-1',
+            'product_type_id' => $order->product_type_id,
+            'revision' => 'A',
+            'quantity' => 1,
+            'active' => true,
+            'snapshot_at' => now(),
+        ]);
+        $order->update(['execution_sales_line_id' => $salesLine, 'customer_order_no' => 'SO-FQC-PAL-01']);
+
+        $this->asActor($fixture['users']['shipping']);
+        $shipmentId = $this->postJson('/api/mes/v1/shipping/shipments', [
+            'sales_order' => 'SO-FQC-PAL-01',
+            'rows' => [['line' => '10', 'serial' => $unit->serial_no]],
+        ])->assertCreated()->json('data.id');
+        $this->postJson("/api/mes/v1/shipping/shipments/{$shipmentId}/scan", [
+            'code' => $pallet->pallet_no,
+            'workstation_id' => $station1,
+        ])->assertOk()->assertJsonPath('data.scan.result', 'loaded');
+    }
 }

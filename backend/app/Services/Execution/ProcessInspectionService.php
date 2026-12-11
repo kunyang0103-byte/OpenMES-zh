@@ -63,22 +63,22 @@ class ProcessInspectionService
             $plan = Execution::plan($card->release_id);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $step = Execution::readyStep($card, $plan, $stepNo);
-            Execution::require($step !== null, 'The inspection operation is no longer available.');
+            Execution::require($step !== null, __('The inspection operation is no longer available.'));
             app(StationAssignments::class)->at($unit, $card, $step, $actor, $station,
                 shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null);
             if ($held) {
                 $failures = collect(json_decode($held->inspection_failures, true, flags: JSON_THROW_ON_ERROR));
                 Execution::require($failures->where('action_id', $actionId)->contains('item_id', $photoItem)
-                    && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), 'This held inspection accepts photos for the failed items.');
+                    && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), __('This held inspection accepts photos for the failed items.'));
             } else {
                 $production->assertAvailable($unit, $card, $plan, $step, $actor);
             }
         } else {
             [$card, , $step] = $production->station($unit, $stepNo, $station, $actor, shiftSupport: $shiftSupport);
         }
-        Execution::require(Execution::stepCycle($card, $stepNo) === $cycle, 'The inspection cycle has changed.');
+        Execution::require(Execution::stepCycle($card, $stepNo) === $cycle, __('The inspection cycle has changed.'));
         $action = collect(self::sheets(StationActionSequence::actions($step)))->firstWhere('id', $actionId);
-        Execution::require($action !== null, 'The inspection sheet is unavailable for this operation.');
+        Execution::require($action !== null, __('The inspection sheet is unavailable for this operation.'));
         app(StationActionSequence::class)->assertReady($unit, $card, $step, InspectionDefinition::KIND, actionId: $actionId);
         $key = [
             'tenant_id' => $unit->tenant_id, 'card_id' => $card->id, 'serial_unit_id' => $unit->id,
@@ -90,7 +90,7 @@ class ProcessInspectionService
 
     public function recordItems(SerialUnit $unit, int $step, int $cycle, string $actionId, array $values, int $station, User $actor, bool $shiftSupport = false, string $inspectorRole = 'self'): array
     {
-        Execution::require(in_array($inspectorRole, ['self', 'ipqc'], true), 'Select a supported inspector role.');
+        Execution::require(in_array($inspectorRole, ['self', 'ipqc'], true), __('Select a supported inspector role.'));
         $ipqc = $inspectorRole === 'ipqc';
 
         return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $values, $station, $actor, $shiftSupport, $inspectorRole, $ipqc) {
@@ -101,7 +101,7 @@ class ProcessInspectionService
             $ids = [];
             foreach ($values as $entry) {
                 $id = $entry['item_id'];
-                Execution::require(! isset($ids[$id]), 'Submit each inspection item only once.');
+                Execution::require(! isset($ids[$id]), __('Submit each inspection item only once.'));
                 $ids[$id] = true;
                 $item = $this->item($sheet, $id);
                 [$numeric, $text, $verdict] = $this->evaluateValue($item, $entry['value'] ?? null);
@@ -109,10 +109,10 @@ class ProcessInspectionService
                 $itemKey = [...$key, 'item_id' => $id];
                 $location = [...$itemKey, 'inspector_role' => $inspectorRole];
                 if ($ipqc) {
-                    Execution::require($item['ipqc_verify'] ?? false, 'This inspection item does not require IPQC verification.');
+                    Execution::require($item['ipqc_verify'] ?? false, __('This inspection item does not require IPQC verification.'));
                     $self = $this->active(self::RESULTS, [...$itemKey, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')->first();
-                    Execution::require($self !== null, 'Record the self-inspection value before IPQC verification.');
-                    abort_if((int) $self->recorded_by === $actor->id, 403, 'The IPQC verifier must differ from the self-inspection recorder.');
+                    Execution::require($self !== null, __('Record the self-inspection value before IPQC verification.'));
+                    abort_if((int) $self->recorded_by === $actor->id, 403, __('The IPQC verifier must differ from the self-inspection recorder.'));
                 }
                 $row = DB::table(self::RESULTS)->where($location)->first();
                 $measurementChanged = ! $row || $row->invalidated_at !== null || $this->storedDecimal($row) !== $numeric || $row->text_value !== $text;
@@ -167,14 +167,14 @@ class ProcessInspectionService
             return [$decimal, null, $ok ? 'ok' : 'ng'];
         }
         if ($item['type'] === 'boolean') {
-            Execution::require(is_bool($value) || in_array($value, [0, 1, '0', '1', 'true', 'false'], true), 'Enter a boolean inspection value.');
+            Execution::require(is_bool($value) || in_array($value, [0, 1, '0', '1', 'true', 'false'], true), __('Enter a boolean inspection value.'));
             $ok = in_array($value, [true, 1, '1', 'true'], true);
 
             return [null, $ok ? 'true' : 'false', $ok ? 'ok' : 'ng'];
         }
-        Execution::require(is_string($value) && mb_strlen($value) <= 2000, 'Enter a valid inspection text value.');
+        Execution::require(is_string($value) && mb_strlen($value) <= 2000, __('Enter a valid inspection text value.'));
         if ($item['type'] === 'enum') {
-            Execution::require(in_array($value, $item['options'], true), 'Select a configured inspection option.');
+            Execution::require(in_array($value, $item['options'], true), __('Select a configured inspection option.'));
             $ok = in_array($value, $item['ok_values'], true);
 
             return [null, $value, $ok ? 'ok' : 'ng'];
@@ -187,7 +187,7 @@ class ProcessInspectionService
     {
         $item = collect($sheet['items'])->firstWhere('id', $id);
         Execution::require($item !== null && (! $photo || $item['photo_policy'] !== 'none'),
-            $photo ? 'Photos are unavailable for this inspection item.' : 'The inspection item is unavailable.');
+            $photo ? __('Photos are unavailable for this inspection item.') : __('The inspection item is unavailable.'));
 
         return $item;
     }
@@ -286,27 +286,27 @@ class ProcessInspectionService
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
                 mutual: $role === 'mutual', independentRole: $role === 'supervisor' ? $role : null);
-            Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), 'This inspection does not require that signature.');
+            Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), __('This inspection does not require that signature.'));
             $gate = $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
             Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
                 && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
-                'Complete the inspection values and verify the photos before signing.');
+                __('Complete the inspection values and verify the photos before signing.'));
             $selfRecorders = $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
                 ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
             $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             if ($role === 'self') {
-                Execution::require($method === 'session' && $selfRecorders === [$actor->id], 'The inspector who recorded the sheet must sign the self-check.');
+                Execution::require($method === 'session' && $selfRecorders === [$actor->id], __('The inspector who recorded the sheet must sign the self-check.'));
             } elseif ($role === 'supervisor') {
-                abort_if(in_array($actor->id, $selfRecorders, true), 403, 'The supervisor must differ from every self-inspection recorder.');
+                abort_if(in_array($actor->id, $selfRecorders, true), 403, __('The supervisor must differ from every self-inspection recorder.'));
                 abort_if(isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $actor->id, 403);
                 $verifier = app(UnitQualitySignature::class);
                 $signer = match ($method) {
                     'session' => $actor,
                     'badge' => $verifier->verifyBadge($actor, $credentials['badge_code'] ?? ''),
                     'pin', 'password' => $verifier->verifyInspectionCredential($actor, $actor->id, $method, $credentials['quality_credential'] ?? ''),
-                    default => throw ValidationException::withMessages(['quality_method' => 'Select a supported signature method.']),
+                    default => throw ValidationException::withMessages(['quality_method' => __('Select a supported signature method.')]),
                 };
                 abort_unless($signer->id === $actor->id, 403);
             } elseif ($terminal) {
@@ -317,7 +317,7 @@ class ProcessInspectionService
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
             }
             if ($role === 'mutual') {
-                Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), 'The mutual checker must be a different person from every recorder.');
+                Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
             }
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
             if ((clone $signature)->where(['signer_id' => $signer->id, 'payload_digest' => $digest])->exists()) {
@@ -338,7 +338,7 @@ class ProcessInspectionService
     public function prepareTerminalMutualSignature(SerialUnit $unit, int $step, int $cycle, string $action, StationTerminal $terminal, User $actor, array $credentials): array
     {
         [$card, $sheet] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
-        Execution::require(in_array('mutual', InspectionDefinition::roles($sheet), true), 'This inspection does not require a mutual signature.');
+        Execution::require(in_array('mutual', InspectionDefinition::roles($sheet), true), __('This inspection does not require a mutual signature.'));
         $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
         $subject = $this->mutualSubject($card, $step, $cycle, $action, $this->computeDigest($card, $step, $cycle, $action));
 
@@ -372,13 +372,13 @@ class ProcessInspectionService
     private function mutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $actor, string $method, array $credentials, bool $shiftSupport): User
     {
         $credential = $credentials['quality_credential'] ?? '';
-        Execution::require(! $sheet['mutual_reauth'] || $method !== 'session', 'The mutual checker must reauthenticate.');
+        Execution::require(! $sheet['mutual_reauth'] || $method !== 'session', __('The mutual checker must reauthenticate.'));
         $verifier = app(UnitQualitySignature::class);
         $signer = match ($method) {
             'session' => $actor,
             'badge' => $verifier->verifyBadge($actor, $credentials['badge_code'] ?? ''),
             'password', 'pin' => $verifier->verifyInspectionCredential($actor, (int) ($credentials['signer_id'] ?? $actor->id), $method, $credential),
-            default => throw ValidationException::withMessages(['quality_method' => 'Select a supported signature method.']),
+            default => throw ValidationException::withMessages(['quality_method' => __('Select a supported signature method.')]),
         };
         $this->qualifyMutualSigner($unit, $card, $stepNo, $sheet, $station, $signer, $shiftSupport);
 
@@ -388,13 +388,14 @@ class ProcessInspectionService
     private function qualifyMutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $signer, bool $shiftSupport): void
     {
         abort_unless($signer->isUserAccount() && ! $signer->force_password_change
-            && (Execution::can($signer, Execution::QUALITY) || Execution::can($signer, Execution::FINAL)
-                || (isset($sheet['mutual_craft']) && Execution::can($signer, Execution::OPERATE))), 403);
+            && (Execution::can($signer, Execution::QUALITY)
+                || Execution::can($signer, Execution::FINAL)
+                || Execution::can($signer, Execution::OPERATE)), 403, __('You are not authorized to perform this action.'));
         Execution::order($unit->work_order_id, $signer, lock: false, shiftSupport: $shiftSupport);
         $step = Execution::unitStep(Execution::plan($card->release_id), $stepNo);
         app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true, shiftSupport: $shiftSupport, requireCraft: false);
         Execution::require(! isset($sheet['mutual_craft']) || StationCrafts::permitted($signer, ['craft_id' => $sheet['mutual_craft']], $station),
-            'The mutual checker lacks the configured craft qualification.');
+            __('The mutual checker lacks the configured craft qualification.'));
     }
 
     public function evaluateGate(object $card, int $step, int $cycle, array $frozenActions): array
@@ -411,14 +412,14 @@ class ProcessInspectionService
         }
         $ready = ! array_filter($gate);
         $summary = match (true) {
-            $ready => 'Inspection complete.',
-            $gate['ng_ipqc_items'] !== [] => 'IPQC verification contains failed items.',
-            $gate['ng_items'] !== [] => 'Process inspection contains failed items.',
-            $gate['missing_items'] !== [] => 'Required process inspection values are missing.',
-            $gate['missing_ipqc_items'] !== [] => 'Required IPQC verification is missing.',
-            $gate['missing_photos'] !== [] => 'Required process inspection photos are missing.',
-            $gate['invalid_evidence'] !== [] => 'Active process inspection evidence could not be verified.',
-            default => 'Process inspection signatures are missing or stale.',
+            $ready => __('Inspection complete.'),
+            $gate['ng_ipqc_items'] !== [] => __('IPQC verification contains failed items.'),
+            $gate['ng_items'] !== [] => __('Process inspection contains failed items.'),
+            $gate['missing_items'] !== [] => __('Required process inspection values are missing.'),
+            $gate['missing_ipqc_items'] !== [] => __('Required IPQC verification is missing.'),
+            $gate['missing_photos'] !== [] => __('Required process inspection photos are missing.'),
+            $gate['invalid_evidence'] !== [] => __('Active process inspection evidence could not be verified.'),
+            default => __('Process inspection signatures are missing or stale.'),
         };
 
         return ['ready' => $ready, ...$gate, 'summary' => $summary];

@@ -15,6 +15,7 @@ class StationTerminalWorkRequest extends FormRequest
                 'step' => 'required_with:cycle,release|integer|min:1',
                 'cycle' => 'required_with:step,release|integer|min:1',
                 'release' => 'required_with:step,cycle|integer|min:1',
+                'order_id' => 'nullable|integer|min:1',
             ],
             default => $this->actionRules(),
         };

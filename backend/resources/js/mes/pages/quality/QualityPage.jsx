@@ -98,6 +98,9 @@ export default function QualityPage() {
                         {countLabel} <strong className="ml-1">{summary.data?.[kpi] ?? '—'}</strong>
                     </Badge>
                 ))}
+                <Badge tone={summary.data?.rework_queue ? 'warning' : 'info'} className="mes-numeric">
+                    进行中返工 <strong className="ml-1">{summary.data?.rework_queue ?? '—'}</strong>
+                </Badge>
             </div>}
             {summary.error && <InlineAlert tone="danger" title="质量总览读取失败">{qualityError(summary.error)}</InlineAlert>}
             {!!available.length && <AnimatedTabs tabs={available} value={selected?.value} onChange={select} label="质量工作台" id="quality" />}

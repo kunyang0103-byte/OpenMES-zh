@@ -605,6 +605,247 @@ class MesExecutionBffTest extends TestCase
                 'unit' => 'MPa', 'low' => 1.0]]]]])->assertCreated();
     }
 
+    public function test_fqc_decouples_from_last_station_qualification_and_craft(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        $operator = $this->fixture['users']['operator'];
+        $station1 = $this->fixture['stations'][0];
+        $station2 = $this->fixture['stations'][1];
+
+        $design = ProcessInspectionFixture::design($this->fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['finish', 'finish_step', []]]],
+        ]);
+        $design['fqc'] = ['Verify enclosure'];
+        ProcessInspectionFixture::publish($this->fixture, $design);
+        ProcessInspectionFixture::qualify($this->fixture);
+
+        // Give operator Assembly craft cert, keep FQC user without Assembly cert or station qualification
+        DB::table('execution_user_certifications')->insert([
+            'tenant_key' => $operator->tenant_id ?? 0,
+            'user_id' => $operator->id,
+            'cert_code' => 'Assembly',
+            'cert_name' => 'Assembly',
+            'valid_until' => today()->addMonth(),
+            'verified_by' => $operator->id,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'FQC-DECOUPLED');
+        $serial = 'FQC-DEC-01';
+        $unitId = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
+            'station_id' => $station1->id, 'sn' => $serial, 'request_key' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->postJson(self::API."/orders/units/$unitId/label-confirm", ['station_id' => $station1->id, 'scan' => $serial])->assertOk();
+        $this->postJson(self::API.'/orders/execution/bind', ['serial' => $serial, 'station_id' => $station1->id, 'step' => 1, 'lot' => $lot->lot_number, 'quantity' => '1'])->assertOk();
+        $this->postJson(self::API.'/orders/execution/finish', ['serial' => $serial, 'station_id' => $station1->id, 'step' => 1, 'checks' => []])->assertOk();
+        $this->postJson(self::API.'/orders/execution/finish', ['serial' => $serial, 'station_id' => $station2->id, 'step' => 2, 'checks' => []])->assertOk();
+
+        // FQC user has NO station qualification and NO Assembly certification
+        $fqcUser = $this->fixture['users']['fqc'];
+        DB::table('execution_qualifications')->where('user_id', $fqcUser->id)->delete();
+        DB::table('execution_user_certifications')->where('user_id', $fqcUser->id)->delete();
+
+        $sign = ['serial' => $serial, 'station_id' => null, 'checks' => ['Verify enclosure']];
+        $this->withCredentials()->useFixtureRole('fqc')->get(self::API.'/quality/fqc-queue')->assertOk();
+        $challenge = $this->useFixtureRole('fqc')
+            ->postJson(self::API.'/quality/fqc/signature', $sign)
+            ->assertOk()->json('data.challenge');
+        $this->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson(self::API.'/quality/fqc', [
+            ...$sign, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD, 'quality_challenge' => $challenge,
+        ])->assertOk()->assertJsonPath('data.receipt.verified', true);
+
+        $fqcHistory = DB::table('unit_step_history')
+            ->where('serial_unit_id', $unitId)
+            ->orderByDesc('id')
+            ->first();
+        $this->assertNotNull($fqcHistory);
+        $this->assertNull($fqcHistory->workstation_id);
+    }
+
+    public function test_traveler_inline_packaging_api_four_dimensions_and_auto_claim(): void
+    {
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        $station1 = $this->fixture['stations'][0];
+        $station2 = $this->fixture['stations'][1];
+        $packCap = \App\Models\WorkstationType::create([
+            'tenant_id' => $station2->line->tenant_id,
+            'code' => 'PACK-CAP',
+            'name' => 'Packing',
+            'is_active' => true,
+        ]);
+        $station2->update(['workstation_type_id' => $packCap->id]);
+        $catalog = app(\App\Services\Execution\StandardActions::class);
+        $eng = $this->fixture['users']['engineer'];
+        $design = [
+            'title' => 'Traveler Packing Route', 'source' => 'trial', 'line_id' => $this->fixture['line']->id,
+            'bom' => [['id' => $this->fixture['material']->id, 'step_id' => 'op1', 'qty' => 1, 'revision' => 'A']],
+            'fqc' => ['Verify enclosure'],
+            'steps' => [
+                ['id' => 'op1', 'number' => 1, 'name' => 'Op 1', 'responsible' => 'Assembly', 'station_id' => $station1->id, 'actions' => [
+                    ['id' => 'lbl', 'action_version_id' => $catalog->add($eng, ['code' => 'lbl_pk', 'name' => 'lbl', 'kind' => 'unit_label_confirm', 'parameters' => []])],
+                    ['id' => 'mat', 'action_version_id' => $catalog->add($eng, ['code' => 'mat_pk', 'name' => 'mat', 'kind' => 'material_bind', 'parameters' => []])],
+                    ['id' => 'fin1', 'action_version_id' => $catalog->add($eng, ['code' => 'fin1_pk', 'name' => 'fin1', 'kind' => 'finish_step', 'parameters' => []])],
+                ]],
+                ['id' => 'pack', 'number' => 2, 'name' => 'Pack', 'responsible' => 'Pack', 'capability_id' => $packCap->id, 'actions' => [
+                    ['id' => 'pk', 'action_version_id' => $catalog->add($eng, ['code' => 'pk_act', 'name' => 'pk', 'kind' => 'pack_to_stock', 'parameters' => []])],
+                ]],
+            ],
+            'graph' => ['version' => 1, 'edges' => [['from' => 'op1', 'to' => 'pack']]],
+        ];
+        ProcessInspectionFixture::publish($this->fixture, $design);
+        ProcessInspectionFixture::qualify($this->fixture);
+        [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'TRV-PACK-01');
+        $serial = 'TRV-PK-01';
+        $unitId = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
+            'station_id' => $station1->id, 'sn' => $serial, 'request_key' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->postJson(self::API."/orders/units/$unitId/label-confirm", ['station_id' => $station1->id, 'scan' => $serial])->assertOk();
+        $this->postJson(self::API.'/orders/execution/bind', ['serial' => $serial, 'station_id' => $station1->id, 'step' => 1, 'lot' => $lot->lot_number, 'quantity' => '1'])->assertOk();
+        $this->postJson(self::API.'/orders/execution/finish', ['serial' => $serial, 'station_id' => $station1->id, 'step' => 1, 'checks' => []])->assertOk();
+
+        $sign = ['serial' => $serial, 'checks' => ['Verify enclosure']];
+        $this->withCredentials()->useFixtureRole('fqc')->get(self::API.'/quality/fqc-queue')->assertOk();
+        $challenge = $this->useFixtureRole('fqc')
+            ->postJson(self::API.'/quality/fqc/signature', $sign)
+            ->assertOk()->json('data.challenge');
+        $this->withCookie(config('session.cookie'), $this->app['session']->getId());
+        $this->postJson(self::API.'/quality/fqc', [
+            ...$sign, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD, 'quality_challenge' => $challenge,
+        ])->assertOk();
+
+        $base = self::API."/orders/units/$unitId/packaging";
+        unset($this->defaultCookies[config('session.cookie')]);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        // 401 Unauthenticated
+        $this->getJson($base)->assertUnauthorized();
+        $this->postJson("$base/cartons", [])->assertUnauthorized();
+
+        // 403 Unauthorized role / workstation / forced password
+        $this->useFixtureRole('fqc')->getJson($base)->assertForbidden();
+        $ws = User::factory()->create(['tenant_id' => $this->fixture['users']['operator']->tenant_id, 'account_type' => 'workstation', 'force_password_change' => false]);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($ws)->getJson($base)->assertForbidden();
+        $forced = User::factory()->create(['tenant_id' => $this->fixture['users']['operator']->tenant_id, 'force_password_change' => true]);
+        $forced->givePermissionTo(Execution::OPERATE);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($forced)->getJson($base)->assertForbidden();
+
+        // 404 Cross-tenant
+        $otherOp = $this->userInOtherTenant(Execution::OPERATE)->refresh();
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($otherOp)->getJson($base)->assertNotFound();
+        $this->postJson("$base/cartons", ['station_id' => $station2->id])->assertNotFound();
+
+        // 200 / 201 Happy path + auto-claim on Step 2 (packing step)
+        $this->useFixtureRole('operator')->getJson($base)->assertOk()->assertJsonPath('data.package.state', 'unassigned');
+        $pallet = $this->postJson("$base/pallets", ['station_id' => $station2->id, 'code' => 'TRV-PAL-01'])
+            ->assertCreated()->json('data.container.id');
+        $this->assertDatabaseHas('execution_station_claims', [
+            'card_id' => Execution::card(SerialUnit::findOrFail($unitId))->id, 'step_no' => 2, 'workstation_id' => $station2->id,
+        ]);
+        $carton = $this->postJson("$base/cartons", ['station_id' => $station2->id, 'code' => 'TRV-CTN-01'])
+            ->assertCreated()->json('data.container.id');
+        $this->postJson("$base/pack", ['station_id' => $station2->id, 'carton_id' => $carton])->assertOk()
+            ->assertJsonPath('data.package.carton_id', $carton);
+        $this->postJson("$base/cartons/$carton/pallet", ['station_id' => $station2->id, 'pallet_id' => $pallet])->assertOk();
+        $this->postJson("$base/cartons/$carton/close", ['station_id' => $station2->id])->assertOk();
+        $this->postJson("$base/pallets/$pallet/close", ['station_id' => $station2->id])->assertOk()
+            ->assertJsonPath('data.package.state', 'sealed');
+    }
+
+    public function test_orders_search_matches_product_code_and_unit_serial(): void
+    {
+        $this->prepareVoucherFixture();
+        $order = $this->releaseOrder(1);
+        $unit = SerialUnit::factory()->create([
+            'tenant_id' => $order->tenant_id,
+            'work_order_id' => $order->id,
+            'batch_id' => \App\Models\Batch::factory()->create(['work_order_id' => $order->id])->id,
+            'serial_no' => 'SRCH-UNIT-777',
+            'psn' => 'SRCH-PSN-777',
+        ]);
+
+        $this->useFixtureRole('operator')->getJson(self::API.'/orders?search=CDU-SERIAL')
+            ->assertOk()->assertJsonPath('data.0.id', $order->id);
+        $this->getJson(self::API.'/orders?search='.$unit->serial_no)
+            ->assertOk()->assertJsonPath('data.0.id', $order->id);
+        $this->getJson(self::API.'/orders?search=NO-SUCH-CODE')
+            ->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_internal_trace_returns_process_inspections_and_streams_evidence_four_dimensions(): void
+    {
+        Storage::fake('local');
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        ProcessInspectionFixture::qualify($this->fixture);
+        $sheet = InspectionSampleTemplates::waterRefillUnit();
+        ProcessInspectionFixture::publish($this->fixture, ProcessInspectionFixture::design($this->fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['water', 'inspection_sheet', $sheet], ['finish', 'finish_step', []]]],
+        ]));
+        [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'TRC-EVID-01');
+        $serial = 'TRC-EV-01';
+        $s1 = $this->fixture['stations'][0]->id;
+        $s2 = $this->fixture['stations'][1]->id;
+        $unitId = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
+            'station_id' => $s1, 'sn' => $serial, 'request_key' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->postJson(self::API."/orders/units/$unitId/label-confirm", ['station_id' => $s1, 'scan' => $serial])->assertOk();
+        $this->postJson(self::API.'/orders/execution/bind', ['serial' => $serial, 'station_id' => $s1, 'step' => 1, 'lot' => $lot->lot_number, 'quantity' => '1'])->assertOk();
+        $this->postJson(self::API.'/orders/execution/finish', ['serial' => $serial, 'station_id' => $s1, 'step' => 1, 'checks' => []])->assertOk();
+        $evId = $this->post(self::API."/orders/units/$unitId/inspection/evidence", [
+            'focus' => json_encode(['unit' => $unitId, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id]),
+            'station_id' => $s2, 'action_id' => 'water', 'item_id' => 'visual_check', 'photo' => UploadedFile::fake()->image('trace.png'),
+        ], ['Accept' => 'application/json'])->assertCreated()->json('data.evidence.id');
+
+        $supervisor = $this->fixture['users']['supervisor'];
+        $supervisor->givePermissionTo('view work orders');
+        $this->useFixtureRole('supervisor')->getJson(self::API."/trace/search?type=serial&q=$serial")
+            ->assertOk()
+            ->assertJsonPath('data.process_inspections.inspection_evidences.0.id', $evId);
+
+        $evUrl = self::API."/trace/inspection-evidence/$evId";
+        // 401 unauth
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAsGuest()->get($evUrl)->assertUnauthorized();
+
+        // 403 After Sales + user without view work orders
+        $afterSales = User::factory()->create(['tenant_id' => $supervisor->tenant_id, 'force_password_change' => false]);
+        $afterSales->assignRole(ShippedUnitTrace::ROLE);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($afterSales)->get($evUrl)->assertForbidden();
+        $noPerm = User::factory()->create(['tenant_id' => $supervisor->tenant_id, 'force_password_change' => false]);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($noPerm)->get($evUrl)->assertForbidden();
+
+        // 404 cross-tenant and inaccessible line
+        $otherTenant = $this->userInOtherTenant('view work orders');
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($otherTenant)->get($evUrl)->assertNotFound();
+        $otherLineUser = User::factory()->create(['tenant_id' => $supervisor->tenant_id, 'force_password_change' => false]);
+        $otherLineUser->givePermissionTo('view work orders');
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($otherLineUser)->get($evUrl)->assertNotFound();
+
+        // 200 authorized internal user
+        $this->useFixtureRole('supervisor')->get($evUrl)->assertOk()->assertHeader('Content-Type', 'application/octet-stream');
+    }
+
     private function assignBadge(string $role, string $code): void
     {
         $operator = $this->fixture['users'][$role];

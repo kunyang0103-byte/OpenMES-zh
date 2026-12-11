@@ -48,17 +48,17 @@ class RouteDesignService
             ->findOrFail($id);
     }
 
-    public function start(ProductRevision $revision, User $actor, ?int $version): void
+    public function start(ProductRevision $revision, User $actor, ?int $version, ?int $lineId = null): void
     {
         Execution::authorize($actor, Execution::ENGINEER);
         Execution::require($revision->isReleased() && (bool) $revision->process_template_id, '请先通过产品模板发布产品版本。');
-        DB::transaction(function () use ($revision, $actor, $version) {
+        DB::transaction(function () use ($revision, $actor, $version, $lineId) {
             ProcessTemplate::whereKey($revision->process_template_id)->lockForUpdate()->firstOrFail();
             $revision = $this->lockRevision($revision, $actor);
             $query = self::versions($revision->id);
             Execution::require(! (clone $query)->where('version', 0)->exists(), '该产品已有一份草稿，请先完成或删除当前草稿。');
             $source = $version ? (clone $query)->where('version', $version)->firstOrFail() : self::latest($revision->id);
-            $design = $source ? self::definition($source) : $this->seed($revision);
+            $design = $source ? self::definition($source) : $this->seed($revision, $lineId);
             $this->insertDraft($revision, $actor, $design, $source);
         });
     }
@@ -95,7 +95,7 @@ class RouteDesignService
         ]);
     }
 
-    private function seed(ProductRevision $revision): array
+    private function seed(ProductRevision $revision, ?int $preferredLineId = null): array
     {
         $template = $revision->processTemplate;
         $template->loadMissing('steps.workstation');
@@ -117,7 +117,13 @@ class RouteDesignService
             $stepIds[$step->step_number] = $id;
         }
         $lineId = count($stationLines) === 1 ? array_key_first($stationLines) : null;
-        if ($stationLines === []) {
+        if ($lineId === null && $preferredLineId !== null) {
+            $lineId = Line::where('tenant_id', $revision->productType->tenant_id)
+                ->where('is_active', true)
+                ->whereKey($preferredLineId)
+                ->value('id');
+        }
+        if ($lineId === null && $stationLines === []) {
             $availableLines = Line::where('tenant_id', $revision->productType->tenant_id)->where('is_active', true)->limit(2)->pluck('id');
             $lineId = $availableLines->count() === 1 ? $availableLines->first() : null;
         }

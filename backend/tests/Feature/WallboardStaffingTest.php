@@ -364,4 +364,52 @@ class WallboardStaffingTest extends TestCase
         $this->assertSame(0.01, $snapshot['summary']['recorded_man_hours']);
         $this->assertSame(0.03, $snapshot['summary']['crew_adjusted_man_hours']);
     }
+
+    public function test_wallboard_includes_completed_today_orders_in_planned_output_and_exposes_available_shifts(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-07 10:00:00'));
+        $tenant = $this->actor->tenant_id;
+        $this->actor->lines()->attach($this->line);
+        Shift::create([
+            'line_id' => $this->line->id, 'name' => 'Day shift', 'code' => 'DAY',
+            'start_time' => '06:00:00', 'end_time' => '18:00:00', 'days_of_week' => range(1, 7), 'is_active' => true,
+        ]);
+
+        $order = WorkOrder::factory()->create([
+            'line_id' => $this->line->id, 'tenant_id' => $tenant, 'status' => WorkOrder::STATUS_DONE, 'planned_qty' => 2,
+        ]);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id, 'target_qty' => 2]);
+        $revision = ProductRevision::factory()->create();
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1,
+            'plan' => Execution::json(['steps' => [['number' => 1, 'name' => 'Assembly']]]), 'created_at' => now(),
+        ]);
+        DB::table('work_orders')->where('id', $order->id)->update(['execution_release_id' => $release]);
+
+        foreach ([1, 2] as $ordinal) {
+            $unit = SerialUnit::factory()->create([
+                'work_order_id' => $order->id, 'batch_id' => $batch->id, 'tenant_id' => $tenant, 'status' => SerialUnit::STATUS_COMPLETED,
+            ]);
+            $card = DB::table('execution_cards')->insertGetId([
+                'serial_unit_id' => $unit->id, 'batch_id' => $batch->id, 'work_order_id' => $order->id,
+                'release_id' => $release, 'ordinal' => $ordinal, 'completed_at' => '2026-12-07 09:30:00',
+            ]);
+            DB::table('execution_passes')->insert([
+                'card_id' => $card, 'step_no' => 1, 'cycle' => 1, 'finished_at' => '2026-12-07 09:30:00',
+                'completion_shift' => Execution::json([
+                    'name' => 'Day shift', 'start' => '2026-12-07 06:00:00', 'end' => '2026-12-07 18:00:00', 'business_date' => '2026-12-07',
+                ]),
+            ]);
+        }
+
+        $snapshot = $this->wallboard->snapshot($tenant, '2026-12-07', 'Day shift');
+        $line = $snapshot['lines'][0];
+        $this->assertSame(2, $line['good_output_today']);
+        $this->assertEquals(2, $line['planned_output']);
+
+        $this->actor->assignRole(\Spatie\Permission\Models\Role::findOrCreate('Admin', 'web'));
+        $this->actingAs($this->actor)->getJson('/api/mes/v1/wallboard')
+            ->assertOk()
+            ->assertJsonFragment(['available_shifts' => [ExecutionShiftStaffing::DEFAULT_SHIFT, '夜班', 'Day shift']]);
+    }
 }

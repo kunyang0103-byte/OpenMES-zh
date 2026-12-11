@@ -50,7 +50,7 @@ function Gate({ session, error, feedback, busy, refresh, logout }) {
 }
 
 function StationCockpit({ model }) {
-    const { session, desk, busy, feedback, report, refresh, run, retry, error } = model;
+    const { session, desk, busy, feedback, report, refresh, run, retry, error, selectOrder } = model;
     const { station, worker } = session;
     const job = desk?.job;
     const focusKey = contextKey(job);
@@ -222,7 +222,12 @@ function StationCockpit({ model }) {
             const validPallet = packing.resource.data.pallets.find((row) => String(row.id) === String(selection.pallet));
             return pack('scan-unit', { serial: code, carton_id: validCarton?.id, pallet_id: validPallet?.id });
         }
-        if (scanMode === 'bin' && !current) {
+        if (scanMode === 'bin') {
+            if (current) {
+                report('当前处于库位扫码模式，请扫描成品库位码，或点击「退出库位扫码」返回。');
+                focusScanner();
+                return null;
+            }
             const bins = packing.bins.data?.finished_goods;
             if (!bins || !bins.some((bin) => normalized(bin.code) === normalized(code))) {
                 report(bins ? '此码不是有效的成品库位码。' : '正在读取库位，请稍后重扫。');
@@ -359,7 +364,7 @@ function StationCockpit({ model }) {
                     </div>
                 )}
                 {worker ? <div className="st-columns">
-                    <WaitingQueue {...{ job, waiting: desk?.waiting, busy: locked, action, focusScanner, previewUnit, issue }} />
+                    <WaitingQueue {...{ job, waiting: desk?.waiting, queue: desk?.queue ?? [], onSelect: (entry) => selectOrder?.(entry.order_id), busy: locked, action, focusScanner, previewUnit, issue }} />
                     {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
                             focusScanner, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,

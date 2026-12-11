@@ -86,7 +86,13 @@ class WallboardController extends Controller
             ];
         }
 
-        return $this->ok(['as_of' => now()->toIso8601String(), 'business_date' => $day, 'lines' => $result]);
+        $availableShifts = collect([
+            \App\Models\ExecutionShiftStaffing::DEFAULT_SHIFT,
+            '夜班',
+            ...$shifts->pluck('name')->all(),
+        ])->filter()->unique()->values()->all();
+
+        return $this->ok(['as_of' => now()->toIso8601String(), 'business_date' => $day, 'available_shifts' => $availableShifts, 'lines' => $result]);
     }
 
     public function staffingIndex(WallboardRequest $request): JsonResponse

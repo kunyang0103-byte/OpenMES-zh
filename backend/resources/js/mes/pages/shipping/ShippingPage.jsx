@@ -12,6 +12,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { formatDateTime } from '../../lib/format.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 
 const shipping = `${MES_API}/shipping`;
@@ -394,10 +395,10 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken
                 {feedback && <ScanFeedbackBanner {...feedback} />}
                 {error && !cancel && <InlineAlert tone="danger">{error}</InlineAlert>}
                 {shipment.status === 'confirmed' && <InlineAlert tone="ok" title="装车已确认，发运已过账">
-                    <p>确认时间 {shipment.confirmed_at ?? '—'}</p>
+                    <p>确认时间 {formatDateTime(shipment.confirmed_at)}</p>
                     {shipment.issue_documents?.map((document) => <div key={document.document_no}>
                         <p>成品出库单 {document.document_no}</p>
-                        <p>成品出库过账时间 {document.posted_at}</p>
+                        <p>成品出库过账时间 {formatDateTime(document.posted_at)}</p>
                     </div>)}
                 </InlineAlert>}
                 <section aria-label="清单容器">
@@ -415,7 +416,7 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken
                     </ul>
                 </section>
                 {editable && <div className="mes-button-row">
-                    <Button variant="secondary" disabled={busy} onClick={() => { setError(''); setCancel(true); }}>取消装车</Button>
+                    {shipment.can_cancel && <Button variant="secondary" disabled={busy} onClick={() => { setError(''); setCancel(true); }}>取消装车</Button>}
                     <Button disabled={busy || !ready} onClick={() => write('confirm')}>确认装车并发运过账</Button>
                 </div>}
                 <ConfirmDialog open={cancel} title="取消当前装车单" onCancel={() => setCancel(false)}
@@ -426,9 +427,10 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken
             </Card>
             <Card title="回扫记录">
                 <DataTable label="回扫记录" rows={shipment.recent_scans ?? []} searchable={false} columns={[
-                    { key: 'scanned_at', label: '时间' }, { key: 'scanned_code', label: '条码' },
+                    { key: 'scanned_at', label: '时间', value: (scan) => formatDateTime(scan.scanned_at) }, { key: 'scanned_code', label: '条码' },
                     { key: 'result', label: '结果', render: (scan) => <Badge tone={['loaded', 'removed'].includes(scan.result) ? 'ok' : 'danger'}>{resultName(scan)}</Badge> },
-                    { key: 'message', label: '说明' }, { key: 'user_id', label: '人员 ID', numeric: true },
+                    { key: 'message', label: '说明' },
+                    { key: 'user_id', label: '操作人', value: (scan) => scan.user?.name ?? scan.user_name ?? (scan.user_id ? `#${scan.user_id}` : '—') },
                 ]} />
             </Card>
         </div>

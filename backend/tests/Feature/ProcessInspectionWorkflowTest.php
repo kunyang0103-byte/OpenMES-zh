@@ -444,6 +444,11 @@ class ProcessInspectionWorkflowTest extends TestCase
             ->assertRedirect()->assertSessionHasNoErrors();
         $this->asRole('operator')->post(self::ROOT.'claim', ['serial' => $serial])->assertRedirect()->assertSessionHasNoErrors();
         $this->post(self::ROOT.'repair', ['serial' => $serial, 'reason' => 'Retorqued the screw.'])->assertRedirect()->assertSessionHasNoErrors();
+        // MES v2 traveler API must unlock round-2 re-inspection during awaiting_retest (not state=held).
+        $this->getJson('/api/mes/v1/orders/'.$this->unit->work_order_id.'/traveler?unit_id='.$this->unit->id.'&step=2')
+            ->assertOk()
+            ->assertJsonPath('data.steps.1.state', 'ready')
+            ->assertJsonPath('data.steps.1.reinspection', true);
         $this->record($this->values())->assertOk();
         $this->requiredPhotos();
         $this->check('self')->assertOk();
@@ -751,6 +756,45 @@ class ProcessInspectionWorkflowTest extends TestCase
     {
         return $this->asRole('operator')->postJson(self::ROOT.'finish', ['serial' => $this->unit->serial_no, 'station_id' => $this->station,
             'number' => 2, 'checks' => []]);
+    }
+
+    public function test_qualified_peer_operate_user_can_countersign_mutual_without_quality_role_when_craft_is_null(): void
+    {
+        $this->launch();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $this->check('self')->assertOk();
+
+        $peer = User::factory()->create([
+            'tenant_id' => $this->fixture['users']['operator']->tenant_id,
+            'worker_id' => Worker::factory()->create(['tenant_id' => $this->fixture['users']['operator']->tenant_id])->id,
+            'force_password_change' => false,
+        ]);
+        $peer->assignRole('Operator');
+        $peer->givePermissionTo(Execution::OPERATE);
+        $peer->lines()->syncWithoutDetaching([$this->fixture['line']->id]);
+        DB::table('execution_qualifications')->insert([
+            'user_id' => $peer->id, 'workstation_id' => $this->station,
+            'assigned_by' => $this->fixture['users']['supervisor']->id,
+            'approved_by' => $this->fixture['users']['engineer']->id,
+            'valid_until' => today()->addMonth(),
+        ]);
+        $admin = User::factory()->admin()->create(['tenant_id' => $peer->tenant_id]);
+        app(StationBadgeAccess::class)->assign($admin, $peer->id, '70000999');
+
+        $this->action('inspection_sign', [
+            'action_id' => self::ACTION,
+            'role' => 'mutual',
+            'quality_method' => 'badge',
+            'badge_code' => '70000999',
+        ])->assertOk();
+
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, [
+            'serial_unit_id' => $this->unit->id,
+            'role_type' => 'mutual',
+            'signer_id' => $peer->id,
+            'method' => 'badge',
+        ]);
     }
 
     private function asRole(string $role): self

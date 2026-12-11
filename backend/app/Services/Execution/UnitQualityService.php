@@ -121,7 +121,7 @@ class UnitQualityService
         $id = DB::table('execution_holds')->insertGetId([
             'batch_id' => $card->batch_id, 'card_id' => $card->id, 'kind' => ProcessInspectionService::HOLD_KIND, 'step_no' => $step,
             'inspection_cycle' => $cycle, 'inspection_failures' => Execution::json($failures),
-            'reason' => 'Process inspection failed.', 'raised_by' => $actor->id, 'created_at' => now(),
+            'reason' => __('Process inspection failed.'), 'raised_by' => $actor->id, 'created_at' => now(),
         ]);
         DB::table('execution_reworks')->where(['card_id' => $card->id, 'test_step' => $step, 'status' => 'awaiting_retest'])
             ->whereNotNull('inspection_hold_id')->whereNull('closed_at')
@@ -155,8 +155,18 @@ class UnitQualityService
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $inspectionSteps = RouteRequirements::inspectionSteps($plan);
             $packing = RouteRequirements::packStep($plan);
-            $station = app(StationAssignments::class)->at($unit, $card, RouteRequirements::inspectionStep($plan), $actor,
-                isset($data['station_id']) ? (int) $data['station_id'] : null, true, $shiftSupport, requireCraft: false);
+            Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $shiftSupport);
+            $station = isset($data['station_id']) ? (int) $data['station_id'] : null;
+            if ($station !== null) {
+                Execution::require(
+                    Workstation::active()
+                        ->where('line_id', $unit->workOrder->line_id)
+                        ->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+                        ->whereKey($station)
+                        ->exists(),
+                    '工位未启用或不属于本工单产线。'
+                );
+            }
             $checks = array_values($data['checks']);
             sort($checks, SORT_STRING);
             $payload = ['checks' => $checks, 'release' => $card->release_id, 'latest_hold' => $holds->max('id'), 'station' => $station];
@@ -679,7 +689,7 @@ class UnitQualityService
         });
     }
 
-    private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, ?array $packing, array $checks, User $actor, string $signatureId, int $station): void
+    private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, ?array $packing, array $checks, User $actor, string $signatureId, ?int $station): void
     {
         Execution::eligible($unit, $card);
         BadPartWorkflowService::assertNoOpenCases($unit);
@@ -698,5 +708,10 @@ class UnitQualityService
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');
         DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);
         Execution::event($unit, $actor, 'fqc_signed', ['checks' => $checks, 'cycle' => $card->cycle, 'signature_id' => $signatureId], $station);
+        $freshUnit = $unit->fresh(['pallet', 'carton.pallet']);
+        $freshUnit?->pallet?->recomputeQualityStatus();
+        if ($freshUnit?->carton?->pallet && $freshUnit->carton->pallet->id !== $freshUnit->pallet?->id) {
+            $freshUnit->carton->pallet->recomputeQualityStatus();
+        }
     }
 }

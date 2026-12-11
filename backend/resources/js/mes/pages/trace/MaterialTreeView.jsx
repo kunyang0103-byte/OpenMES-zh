@@ -5,12 +5,13 @@ import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
 import DataTable from '../../components/ui/DataTable.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
+import { formatDateTime } from '../../lib/format.js';
 
 const tabs = [{ value: 'tree', label: '嵌套 BOM 树' }, { value: 'flat', label: '平铺清单' }];
 const columns = [
     { key: 'identifier', label: '物料标识' }, { key: 'name', label: '物料名称' }, { key: 'component_sn', label: '部件 SN' },
     { key: 'parent', label: '上级 SN' }, { key: 'lot_number', label: '内部批次' }, { key: 'supplier_lot', label: '供应商批次' },
-    { key: 'quantity', label: '数量', numeric: true }, { key: 'bound_at', label: '绑定时间' },
+    { key: 'quantity', label: '数量', numeric: true }, { key: 'bound_at', label: '绑定时间', value: (row) => formatDateTime(row.bound_at) },
     { key: 'status', label: '绑定状态', sortable: false, render: (row) => <BindingStatus row={row} /> },
 ];
 
@@ -40,8 +41,8 @@ function MaterialBranch({ node }) {
                 {node.lot_number && <span>内部批次 {node.lot_number}</span>}
                 {node.supplier_lot && <span>供应商批次 {node.supplier_lot}</span>}
                 <span>数量 {node.quantity ?? '—'}</span>
-                {node.bound_at && <span>绑定 <time dateTime={node.bound_at}>{node.bound_at}</time></span>}
-                {node.unbound_at && <span>拆下 <time dateTime={node.unbound_at}>{node.unbound_at}</time></span>}
+                {node.bound_at && <span>绑定 <time dateTime={node.bound_at}>{formatDateTime(node.bound_at)}</time></span>}
+                {node.unbound_at && <span>拆下 <time dateTime={node.unbound_at}>{formatDateTime(node.unbound_at)}</time></span>}
             </div>
         </div>
         {hasChildren && <div id={id} hidden={!open}>{open && <ul className="ml-4 grid gap-2 border-l-2 border-teal-200 pl-3">

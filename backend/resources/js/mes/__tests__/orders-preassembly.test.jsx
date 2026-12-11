@@ -249,6 +249,14 @@ describe('电子流转卡', () => {
         expect(container.textContent).toContain('本台没有原工序，已定位到工序 20');
     });
 
+    it('redirects away from a waiting step to the new unit active step on unit switch', async () => {
+        await mount('/mes/orders/18?unit=101&step=40&tab=steps', traveler);
+        await select(await find(() => container.querySelector('select')), '102');
+        const search = new URLSearchParams(globalThis.location.search);
+        expect([search.get('unit'), search.get('step'), search.get('tab')]).toEqual(['102', '20', 'steps']);
+        expect(container.querySelector('[role=tabpanel]').textContent).toContain('工序 20 · 尺寸检验');
+    });
+
     it('focuses a DAG node in place using history replacement, including a parallel branch and the merge', async () => {
         await mount('/mes/orders/18?unit=101&step=20&tab=steps', traveler);
         const dag = await find(() => container.querySelector('[aria-label="工序流转图"]'));
@@ -325,8 +333,8 @@ describe('电子流转卡', () => {
         expect(dialog().textContent).toMatch(/本人签字核验剩余 (119|120) 秒/);
         await submit({ quality_credential: '1234' });
         expect(submissions).toEqual([
-            [`${base}/quality/fqc/signature`, { unit_id: 101, station_id: '8', checks: ['铭牌确认'] }],
-            [`${base}/quality/fqc`, { unit_id: 101, station_id: '8', checks: ['铭牌确认'],
+            [`${base}/quality/fqc/signature`, { unit_id: 101, checks: ['铭牌确认'] }],
+            [`${base}/quality/fqc`, { unit_id: 101, checks: ['铭牌确认'],
                 quality_challenge: 'frozen-challenge', quality_method: 'pin', quality_credential: '1234' }],
         ]);
         await find(() => container.textContent.includes('已签字放行'));

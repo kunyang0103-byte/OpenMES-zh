@@ -697,4 +697,116 @@ class StationTerminalWorkTest extends TestCase
 
         return $unit;
     }
+
+    public function test_desk_surfaces_blocked_unit_awaiting_reinspection_retest(): void
+    {
+        $this->pair();
+        $worker = $this->worker('70000091');
+        $unit = $this->unit('RETEST-SN-01');
+        $card = Execution::card($unit);
+        $holdId = DB::table('execution_holds')->insertGetId([
+            'batch_id' => $card->batch_id, 'card_id' => $card->id, 'kind' => 'process_inspection',
+            'step_no' => 1, 'inspection_cycle' => 1, 'reason' => 'NG torque',
+            'raised_by' => $this->admin->id, 'created_at' => now(),
+        ]);
+        DB::table('execution_reworks')->insert([
+            'card_id' => $card->id, 'target_step' => 1, 'test_step' => 1,
+            'inspection_hold_id' => $holdId, 'status' => 'awaiting_retest',
+            'reason' => 'Retorque', 'opened_by' => $this->admin->id, 'created_at' => now(),
+        ]);
+        DB::table('execution_cards')->where('id', $card->id)->update(['operation_cycles' => json_encode(['1' => 2])]);
+        $unit->update(['status' => SerialUnit::STATUS_BLOCKED]);
+
+        $session = $this->badge('70000091', 0)->assertOk()->json('worker.session_id');
+        $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])
+            ->assertOk()
+            ->assertJsonPath('job.unit', $unit->id)
+            ->assertJsonPath('job.cycle', 2)
+            ->assertJsonPath('job.mode', 'start');
+    }
+
+    public function test_desk_surfaces_parallel_ready_work_orders_and_switches_by_order_id(): void
+    {
+        $this->pair();
+        $this->worker('70000092');
+        $unitA = $this->unit('PAR-WO-A-01', priority: 10);
+        $unitB = $this->unit('PAR-WO-B-01', priority: 1);
+
+        $session = $this->badge('70000092', 0)->assertOk()->json('worker.session_id');
+        $headers = ['X-Station-Session' => $session];
+
+        $this->getJson('/station-terminal/work', $headers)
+            ->assertOk()
+            ->assertJsonPath('job.order_id', $unitA->work_order_id)
+            ->assertJsonCount(2, 'queue')
+            ->assertJsonPath('queue.0.order_id', $unitA->work_order_id)
+            ->assertJsonPath('queue.1.order_id', $unitB->work_order_id);
+
+        $this->getJson('/station-terminal/work?order_id='.$unitB->work_order_id, $headers)
+            ->assertOk()
+            ->assertJsonPath('job.order_id', $unitB->work_order_id)
+            ->assertJsonPath('job.unit', $unitB->id)
+            ->assertJsonCount(2, 'queue');
+    }
+
+    public function test_single_operator_packs_two_units_into_one_carton_and_stores_package_at_once(): void
+    {
+        $this->pair();
+        $worker = $this->worker('70000093');
+        $warehouse = \App\Models\Warehouse::factory()->finishedGoods()->create(['tenant_id' => $this->fixture['line']->tenant_id, 'is_active' => true]);
+        $bin = \App\Models\ReceivingLocation::create(['tenant_id' => $warehouse->tenant_id, 'warehouse_id' => $warehouse->id, 'code' => 'FG-PAIR-01', 'name' => '成品库位', 'is_active' => true]);
+
+        $revision = $this->fixture['revisions']['A'];
+        $order = WorkOrder::factory()->inProgress()->create([
+            'line_id' => $this->station->line_id, 'product_type_id' => $revision->product_type_id,
+            'product_revision_id' => $revision->id, 'planned_qty' => 2,
+        ]);
+        $plan = ['steps' => [[
+            'number' => 1, 'id' => 'pack', 'name' => '包装入库', 'station' => $this->station->id, 'stations' => [$this->station->id],
+            'critical' => false, 'timed' => false, 'test' => false, 'sop' => false, 'ipqc_every' => 0,
+            'traveler' => ['pack_to_stock' => true], 'checks' => [],
+            'actions' => [['id' => 'pack_to_stock', 'kind' => 'pack_to_stock', 'name' => '包装入库', 'parameters' => []]],
+        ]], 'bom' => [], 'fqc' => []];
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1, 'created_at' => now(), 'plan' => Execution::json($plan),
+        ]);
+        $order->forceFill(['execution_release_id' => $release])->saveQuietly();
+        $batch = Batch::factory()->inProgress()->create(['work_order_id' => $order->id, 'target_qty' => 2]);
+        BatchStep::factory()->create(['batch_id' => $batch->id, 'step_number' => 1, 'workstation_id' => $this->station->id]);
+
+        $u1 = SerialUnit::create(['tenant_id' => $order->tenant_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => 'PK-TWO-1', 'serial_no' => 'PK-TWO-1', 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        $u2 = SerialUnit::create(['tenant_id' => $order->tenant_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => 'PK-TWO-2', 'serial_no' => 'PK-TWO-2', 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        foreach ([$u1, $u2] as $i => $u) {
+            DB::table('execution_cards')->insert([
+                'work_order_id' => $order->id, 'release_id' => $release, 'batch_id' => $batch->id,
+                'serial_unit_id' => $u->id, 'ordinal' => $i + 1, 'fqc_at' => now(), 'fqc_by' => $this->admin->id, 'created_at' => now(),
+            ]);
+        }
+
+        $session = $this->badge('70000093', 0)->assertOk()->json('worker.session_id');
+        $headers = ['X-Station-Session' => $session];
+
+        $this->scan($u1->serial_no, $session)->assertOk();
+        $focus1 = ['unit' => $u1->id, 'step' => 1, 'cycle' => 1, 'release' => $release];
+        $carton = $this->postJson('/station-terminal/inline/packaging/cartons', ['focus' => $focus1, 'code' => 'CTN-SAME-WO'], $headers)
+            ->assertCreated()->json('data.container.id');
+        $this->postJson('/station-terminal/inline/packaging/scan-unit', ['focus' => $focus1, 'serial' => $u1->serial_no, 'carton_id' => $carton], $headers)
+            ->assertOk()->assertJsonPath('data.package.carton_id', $carton);
+
+        // Single operator can scan second unit of the same WO while carton is still open
+        $this->scan($u2->serial_no, $session)->assertOk();
+        $focus2 = ['unit' => $u2->id, 'step' => 1, 'cycle' => 1, 'release' => $release];
+        $this->postJson('/station-terminal/inline/packaging/scan-unit', ['focus' => $focus2, 'serial' => $u2->serial_no, 'carton_id' => $carton], $headers)
+            ->assertOk()->assertJsonPath('data.package.carton_id', $carton);
+        $this->postJson("/station-terminal/inline/packaging/cartons/$carton/close", ['focus' => $focus2], $headers)->assertOk();
+
+        // Rescan u2 to set finish_requested and put away entire carton in one FG bin scan
+        $this->scan($u2->serial_no, $session)->assertOk()->assertJsonPath('job.next.kind', 'store');
+        $this->postJson('/station-terminal/inline/packaging/put-away', ['focus' => $focus2, 'bin' => $bin->code, 'carton_id' => $carton], $headers)
+            ->assertOk()->assertJsonPath('data.stock_document.status', 'posted');
+
+        $this->assertSame(SerialUnit::STATUS_COMPLETED, $u1->refresh()->status);
+        $this->assertSame(SerialUnit::STATUS_COMPLETED, $u2->refresh()->status);
+        $this->assertDatabaseCount('execution_stock_units', 2);
+    }
 }

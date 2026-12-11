@@ -62,7 +62,7 @@ class StationAssignments
         return array_map('intval', $step['stations'] ?? [$step['station']]);
     }
 
-    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true): void
+    public function qualify(WorkOrder $order, array $step, int $station, User $actor, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true, bool $requireCertifications = true): void
     {
         Execution::require(in_array($station, self::stationIds($step), true), '扫描工位不属于本台锁定的工序。');
         if (isset($step['stations']) || isset($step['craft_id'])) {
@@ -72,7 +72,7 @@ class StationAssignments
         }
         Execution::qualify($actor, $station, $critical ?? $step['critical']);
         Execution::require(! $requireCraft || StationCrafts::permitted($actor, $step, $station), '操作人缺少该工位当前工序所需的作业工种授权。');
-        if ($required = $step['required_certifications'] ?? []) {
+        if ($requireCertifications && ($required = $step['required_certifications'] ?? [])) {
             $certifications = DB::table('execution_user_certifications')
                 ->where(['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $actor->id])
                 ->where('valid_until', '>=', today()->toDateString())->get(['cert_code', 'cert_name']);
@@ -145,11 +145,11 @@ class StationAssignments
             ->where(fn ($q) => $q->whereNull('released_at')->orWhereNotNull('finished_at'))->first();
     }
 
-    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true): int
+    public function at(SerialUnit $unit, object $card, array $step, User $actor, ?int $station = null, ?bool $critical = null, bool $shiftSupport = false, bool $requireCraft = true, bool $requireCertifications = true): int
     {
         $actual = $this->actual($card, $step);
         Execution::require($actual !== null && ($station === null || $station === $actual), '请在本台本工序实际认领的工位办理。');
-        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical, $shiftSupport, $requireCraft);
+        $this->qualify($unit->workOrder, $step, $actual, $actor, $critical, $shiftSupport, $requireCraft, $requireCertifications);
 
         return $actual;
     }
@@ -171,18 +171,32 @@ class StationAssignments
 
             return;
         }
-        Execution::require($this->occupied($station, true) < $bench->execution_capacity, '所选工位已达到并行容量，请选择其他合格工位。');
+        Execution::require(
+            $this->occupied(
+                $station,
+                true,
+                packToStock: (bool) ($step['traveler']['pack_to_stock'] ?? false),
+                workOrderId: $unit->work_order_id,
+            ) < $bench->execution_capacity,
+            '所选工位已达到并行容量，请选择其他合格工位。'
+        );
         DB::table('execution_station_claims')->insert([...$key, 'workstation_id' => $station, 'claimed_by' => $actor->id,
             'claimed_at' => now()->format('Y-m-d H:i:s.u')]);
         Execution::event($unit, $actor, 'station_claimed', ['step' => $step['number'], 'cycle' => $key['cycle']], $station);
     }
 
-    public function occupied(int $station, bool $lock = false): int
+    public function occupied(int $station, bool $lock = false, bool $packToStock = false, ?int $workOrderId = null): int
     {
         $claims = DB::table('execution_station_claims as a')->where('a.workstation_id', $station)->whereNull('a.released_at')
             ->whereExists(fn ($q) => $q->from('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
                 ->join('work_orders as o', 'o.id', '=', 'c.work_order_id')->whereColumn('c.id', 'a.card_id')
-                ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->where('o.status', '!=', WorkOrder::STATUS_CANCELLED));
+                ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->where('o.status', '!=', WorkOrder::STATUS_CANCELLED)
+                ->when($packToStock && $workOrderId !== null, fn ($query) => $query->whereNot(fn ($packedOpen) => $packedOpen
+                    ->where('o.id', $workOrderId)
+                    ->whereNotNull('u.packed_at')
+                    ->where(fn ($container) => $container
+                        ->whereExists(fn ($c) => $c->from('unit_cartons as uc')->whereColumn('uc.id', 'u.carton_id')->where('uc.status', 'open'))
+                        ->orWhereExists(fn ($p) => $p->from('pallets as p')->whereColumn('p.id', 'u.pallet_id')->where('p.status', 'open'))))));
 
         return $lock ? $claims->lockForUpdate()->get(['a.id'])->count() : $claims->count();
     }

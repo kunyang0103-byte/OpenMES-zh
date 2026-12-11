@@ -276,7 +276,16 @@ class UnitProductionService
                 $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation');
             }
             if (! $terminal && $actions !== []) {
-                if ($mapped && $assignments->actual($card, $step) === null && (! $step['timed'] || $blocker !== null)) {
+                if ($mapped && ! $step['timed']) {
+                    if ($assignments->actual($card, $step) === null) {
+                        $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
+                    }
+
+                    if ($assignments->actual($card, $step) === $station) {
+                        return;
+                    }
+                }
+                if ($mapped && $assignments->actual($card, $step) === null && $blocker !== null) {
                     $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
 
                     return;
@@ -286,7 +295,9 @@ class UnitProductionService
             }
             $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
             $pass = $this->passRecord($card, $number, $actor);
-            app(ProductionTimeService::class)->start($unit, $card, $pass, $station, $actor, $mode);
+            if (($step['timed'] ?? false) || ! ($step['traveler']['pack_to_stock'] ?? false)) {
+                app(ProductionTimeService::class)->start($unit, $card, $pass, $station, $actor, $mode);
+            }
             if ($step['timed'] && $actions !== []) {
                 $record = $sequence->record($card, $step);
                 if (($terminal && ! $priorStart) || (array_key_exists('timed_action_at', $record) && $record['timed_action_at'] === null && $blocker === null)) {

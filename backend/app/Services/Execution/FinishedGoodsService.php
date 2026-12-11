@@ -12,6 +12,44 @@ use Illuminate\Support\Facades\DB;
 
 class FinishedGoodsService
 {
+    public function storePackage(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
+    {
+        return DB::transaction(function () use ($unit, $binCode, $actor, $checks, $records, $feeders, $station) {
+            $doc = $this->store($unit, $binCode, $actor, $checks, $records, $feeders, $station);
+            $siblings = collect();
+            if ($unit->carton_id !== null) {
+                $siblings = SerialUnit::where('tenant_id', $unit->tenant_id)
+                    ->where('work_order_id', $unit->work_order_id)
+                    ->where('carton_id', $unit->carton_id)
+                    ->where('id', '!=', $unit->id)
+                    ->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+            } elseif ($unit->pallet_id !== null) {
+                $siblings = SerialUnit::where('tenant_id', $unit->tenant_id)
+                    ->where('work_order_id', $unit->work_order_id)
+                    ->where('pallet_id', $unit->pallet_id)
+                    ->where('id', '!=', $unit->id)
+                    ->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+            }
+            foreach ($siblings as $sibling) {
+                $card = Execution::card($sibling);
+                if (DB::table('execution_stock_units')->where('card_id', $card->id)->exists()) {
+                    continue;
+                }
+                if ($card->fqc_at && ! $card->completed_at) {
+                    $this->store($sibling, $binCode, $actor, $checks, $records, $feeders, $station);
+                }
+            }
+
+            return $doc;
+        }, 3);
+    }
+
     public function store(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
     {
         $card = Execution::card($unit);

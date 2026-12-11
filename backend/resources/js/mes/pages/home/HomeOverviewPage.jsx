@@ -17,6 +17,7 @@ const indicators = [
     ['good_output_today', '当日合格产量', Activity, 'teal'],
     ['pending_material_vouchers_count', '待办发料单', PackageOpen, 'warning'],
     ['urgent_bad_part_cases_count', '进行中坏件', Wrench, 'warning', '待紧急处理'],
+    ['open_reworks_count', '进行中返工', Wrench, 'info'],
     ['open_quality_holds_count', '冻结异常', CircleAlert, 'danger'],
     ['pending_iqc_inspections_count', '待 IQC', ShieldCheck, 'info'],
 ];
@@ -24,6 +25,7 @@ const workflow = [pages.products, pages.routes, pages.planning, pages.receiving,
 const orderStatuses = { PENDING: '待接单', ACCEPTED: '已接单', IN_PROGRESS: '生产中', BLOCKED: '已冻结', PAUSED: '已暂停', CHANGE_HOLD: '变更冻结', DONE: '已完成' };
 const notifications = [
     ['open_quality_holds_count', '需要处置的冻结异常', pages.quality, 'danger'],
+    ['open_reworks_count', '进行中过程返工单', pages.quality, 'warning'],
     ['urgent_bad_part_cases_count', '待紧急处理的坏件', pages.issues, 'warning'],
     ['pending_material_vouchers_count', '待处理的发料单', pages.issues, 'info'],
     ['pending_iqc_inspections_count', '待进料检验', pages.quality, 'info'],
