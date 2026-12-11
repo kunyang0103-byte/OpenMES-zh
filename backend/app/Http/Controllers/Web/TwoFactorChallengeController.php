@@ -61,7 +61,7 @@ class TwoFactorChallengeController extends Controller
         }
 
         $user = User::find($userId);
-        if (! $user || ! $user->two_factor_enabled) {
+        if (! $user?->canLoginWorkbench() || ! $user->two_factor_enabled) {
             $request->session()->forget(['2fa_user_id', '2fa_remember']);
 
             return redirect()->route('login');

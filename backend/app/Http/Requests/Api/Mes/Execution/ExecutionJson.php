@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Execution;
 
+use App\Services\Auth\WorkbenchSession;
 use App\Services\Logistics\ShipmentLoadingException;
 use App\Services\Traceability\BindingException;
 use Closure;
@@ -20,7 +21,7 @@ class ExecutionJson
         try {
             if ($mode === 'personal') {
                 $actor = $request->user('web');
-                if (! $actor || $request->session()->has('2fa_user_id')) {
+                if (! $actor || WorkbenchSession::invalidateIfLoginDisabled($request, $actor) || $request->session()->has('2fa_user_id')) {
                     return self::error('UNAUTHENTICATED', __('Authentication is required.'), 401)->header('Cache-Control', 'private, no-store');
                 }
                 if ($actor->isWorkstationAccount() || $actor->force_password_change

@@ -13,7 +13,7 @@ class CertificationRequest extends CoreRequest
         return $actor
             && $actor->isUserAccount()
             && ! $actor->force_password_change
-            && ($actor->hasRole('Admin') || Execution::can($actor, Execution::SUPERVISE));
+            && ($actor->hasAnyRole(['Admin', 'Supervisor']) || Execution::can($actor, Execution::SUPERVISE));
     }
 
     public function rules(): array

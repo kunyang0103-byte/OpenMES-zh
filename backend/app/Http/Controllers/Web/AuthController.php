@@ -6,8 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Auth\AuthService;
 use App\Services\Execution\EngineeringWorkspace;
-use App\Services\Production\OperatorWorkspace;
 use App\Services\Execution\OperatorHandoff;
+use App\Services\Production\OperatorWorkspace;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -61,10 +61,11 @@ class AuthController extends Controller
         $remember = ! app(OperatorHandoff::class)->pending($request) && $request->filled('remember');
 
         // Attempt authentication
-        if (! Auth::attempt([
+        if (! Auth::attemptWhen([
             'username' => $request->input('username'),
             'password' => $request->input('password'),
-        ], $remember)) {
+        ], fn (User $user) => $user->canLoginWorkbench(), $remember)) {
+            Auth::logout();
             throw ValidationException::withMessages([
                 'username' => [__('The provided credentials are incorrect.')],
             ]);
@@ -115,6 +116,11 @@ class AuthController extends Controller
         }
 
         $user = User::where('username', $request->input('username'))->first();
+
+        if ($user && ! $user->canLoginWorkbench()) {
+            Auth::logout();
+            throw ValidationException::withMessages(['username' => __('Invalid username or PIN.')]);
+        }
 
         if (! $user || empty($user->pin) || ! Hash::check($request->input('pin'), $user->pin)) {
             throw ValidationException::withMessages([

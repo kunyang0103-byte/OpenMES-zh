@@ -151,7 +151,7 @@ svg { flex: none; }
 
 html:has(.mes-overlay[open]) { overflow: hidden; }
 .mes-overlay { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; padding: 1rem; background: #0f27405c; backdrop-filter: blur(4px); overflow: auto; }
-.mes-overlay[open] { display: grid; place-items: center; }
+.mes-overlay[open] { display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; }
 .mes-overlay::backdrop { background: transparent; }
 .mes-overlay__panel { width: min(100%, 32rem); max-height: 100%; overflow: auto; background: #fff; border: 1px solid var(--color-mes-border); border-radius: var(--mes-radius); box-shadow: 0 12px 32px #0f274024; }
 .mes-overlay__header { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .75rem 1rem; border-bottom: 1px solid var(--color-mes-border); }
@@ -159,6 +159,15 @@ html:has(.mes-overlay[open]) { overflow: hidden; }
 .mes-overlay__body { padding: 1rem; }
 .mes-overlay--drawer[open] { place-items: stretch end; padding: 0; overflow: hidden; }
 .mes-overlay--drawer .mes-overlay__panel { width: min(100%, 25rem); height: 100%; border-radius: 0; }
+.mes-overlay__panel--lg { width: min(100%, 48rem); }
+.mes-overlay__panel--xl { width: min(100%, 66rem); }
+.mes-overlay--drawer .mes-overlay__panel--lg { width: min(100%, 42rem); }
+.mes-overlay--drawer .mes-overlay__panel--xl { width: min(100%, 58rem); }
+.mes-check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: .5rem; }
+.mes-check-pill { display: flex; align-items: center; gap: .5rem; padding: .4rem .75rem; border: 1px solid var(--color-mes-border); border-radius: 1.5rem; font-size: .875rem; cursor: pointer; }
+.mes-check-pill input { accent-color: var(--color-mes-teal-hover); }
+.mes-check-pill:has(:checked), .mes-check-pill[aria-pressed="true"] { color: #115e59; border-color: var(--color-mes-teal); background: #f0fdfa; }
+
 .mes-toasts { position: fixed; z-index: 20; top: 4.5rem; right: 1rem; display: grid; gap: .5rem; width: min(25rem, calc(100% - 2rem)); pointer-events: none; }
 .mes-toasts > div { pointer-events: auto; box-shadow: 0 4px 16px #0f274018; }
 .mes-toasts .mes-alert { align-items: center; }

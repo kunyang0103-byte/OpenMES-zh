@@ -51,10 +51,12 @@ class MesPersonnelCapabilitiesTest extends TestCase
     public function test_permanent_line_access_allows_ordinary_and_critical_terminal_work_without_direct_qualifications(): void
     {
         $line = Line::factory()->create(['tenant_id' => $this->admin->tenant_id]);
-        $worker = $this->operator($this->admin->tenant_id, ['worker_id' => Worker::factory()->create(['tenant_id' => $this->admin->tenant_id])->id]);
-        $worker->lines()->attach($line);
-        $worker->givePermissionTo(Execution::OPERATE);
-        app(StationBadgeAccess::class)->assign($this->admin, $worker->id, '70000601');
+        $this->actingAs($this->admin)->postJson(self::SETTINGS.'/workers', [
+            'employee_code' => '70000601', 'name' => '装配工', 'line_ids' => [$line->id],
+        ])->assertCreated();
+        $worker = User::where('username', '70000601')->sole();
+        $this->assertFalse($worker->canLoginWorkbench());
+        $this->postJson(self::API.'/auth/logout')->assertOk();
 
         $stations = Workstation::factory()->count(2)->for($line)->create();
         foreach ($stations as $index => $station) {
@@ -78,6 +80,26 @@ class MesPersonnelCapabilitiesTest extends TestCase
             'job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => [],
         ], app(StationTerminalWork::class)->desk($station, $worker, $unit->id));
         $this->scan($unit, $headers)->assertUnauthorized();
+    }
+
+    public function test_badge_only_operator_needs_the_special_skill_for_the_requested_operation(): void
+    {
+        $line = Line::factory()->create(['tenant_id' => $this->admin->tenant_id]);
+        $station = Workstation::factory()->for($line)->create();
+        $this->actingAs($this->admin);
+        $craft = $this->createCraft('高压接线');
+        $userId = $this->postJson(self::SETTINGS.'/workers', [
+            'employee_code' => 'G0199', 'badge_code' => '00009001', 'name' => '接线工', 'line_ids' => [$line->id],
+        ])->assertCreated()->json('data.user_id');
+        $this->postJson(self::API.'/auth/logout')->assertOk();
+        $unit = $this->unit($station, true, $craft);
+        $headers = $this->terminalHeaders($station, '00009001');
+        $this->scan($unit, $headers)->assertUnprocessable();
+        $this->assertDatabaseCount('execution_passes', 0);
+        $this->actingAs($this->admin)->putJson(self::SETTINGS.'/user-crafts/'.$userId, ['craft_ids' => [$craft]])->assertOk();
+        $this->app['auth']->guard('web')->logout();
+        $this->travel(2)->seconds();
+        $this->scan($unit, $headers)->assertOk()->assertJsonPath('status', 'started');
     }
 
     public function test_shift_support_allows_terminal_work_and_invalidates_replay_when_the_supported_lines_change(): void

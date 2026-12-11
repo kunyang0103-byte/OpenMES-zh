@@ -6,6 +6,7 @@ use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Laravel\Sanctum\HasApiTokens;
@@ -28,6 +29,7 @@ class User extends Authenticatable
         'password',
         'pin',
         'account_type',
+        'workbench_login_enabled',
         'workstation_id',
         'worker_id',
         'force_password_change',
@@ -61,6 +63,7 @@ class User extends Authenticatable
     {
         return [
             'force_password_change' => 'boolean',
+            'workbench_login_enabled' => 'boolean',
             'last_login_at' => 'datetime',
             'password' => 'hashed',
             'two_factor_enabled' => 'boolean',
@@ -98,6 +101,16 @@ class User extends Authenticatable
     public function worker(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Worker::class);
+    }
+
+    public function stationBadge(): HasOne
+    {
+        return $this->hasOne(StationBadge::class);
+    }
+
+    public function canLoginWorkbench(): bool
+    {
+        return ($this->workbench_login_enabled ?? true) === true;
     }
 
     /**

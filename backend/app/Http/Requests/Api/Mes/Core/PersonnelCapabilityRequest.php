@@ -17,10 +17,13 @@ class PersonnelCapabilityRequest extends CoreRequest
             return true;
         }
 
+        $supervisesWorkers = $actor->hasRole('Supervisor') || Execution::can($actor, Execution::SUPERVISE);
+
         return match ($this->route()?->getActionMethod()) {
-            'crafts' => Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::ENGINEER)
+            'crafts' => $supervisesWorkers || Execution::can($actor, Execution::ENGINEER)
                 || Execution::can($actor, Execution::QUALITY),
-            'saveCraft', 'deleteCraft', 'userCrafts', 'saveUserCrafts', 'batchUserCrafts', 'capabilityPacks' => Execution::can($actor, Execution::SUPERVISE),
+            'saveCraft', 'deleteCraft', 'userCrafts', 'saveUserCrafts', 'batchUserCrafts' => $supervisesWorkers,
+            'capabilityPacks' => Execution::can($actor, Execution::SUPERVISE),
             default => false,
         };
     }

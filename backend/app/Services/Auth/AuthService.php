@@ -4,6 +4,7 @@ namespace App\Services\Auth;
 
 use App\Models\User;
 use App\Support\TabRegistry;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
 
@@ -16,29 +17,24 @@ class AuthService
      */
     public function login(string $username, string $password): array
     {
-        $user = User::where('username', $username)->first();
+        // Serialize token issuance with account updates that revoke tokens.
+        [$user, $token] = DB::transaction(function () use ($username, $password) {
+            $user = User::where('username', $username)->lockForUpdate()->first();
+            if (! $user?->canLoginWorkbench() || ! Hash::check($password, $user->password)) {
+                throw ValidationException::withMessages([
+                    'username' => [__('The provided credentials are incorrect.')],
+                ]);
+            }
 
-        if (! $user || ! Hash::check($password, $user->password)) {
-            throw ValidationException::withMessages([
-                'username' => [__('The provided credentials are incorrect.')],
-            ]);
-        }
+            $user->update(['last_login_at' => now()]);
+            $token = $user->createToken(
+                'api-token',
+                $user->force_password_change ? ['password:change'] : ['*'],
+                now()->addMinutes(config('openmmes.default_token_ttl_minutes', 15))
+            )->plainTextToken;
 
-        // Update last login
-        $user->update(['last_login_at' => now()]);
-
-        // An account that owes a password change gets a token that can do one
-        // thing: change the password. Handing out '*' and trusting the client
-        // to respect the flag in the response body is not a control — a mobile
-        // app, an ERP integration or curl has no reason to honour it.
-        $tokenTtl = config('openmmes.default_token_ttl_minutes', 15);
-        $abilities = $user->force_password_change ? ['password:change'] : ['*'];
-
-        $token = $user->createToken(
-            'api-token',
-            $abilities,
-            now()->addMinutes($tokenTtl)
-        )->plainTextToken;
+            return [$user, $token];
+        }, 3);
 
         $user->load('roles', 'lines');
         // Nav-filtering tabs, same list the web sidebar uses — lets the mobile

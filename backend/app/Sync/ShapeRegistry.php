@@ -166,7 +166,7 @@ class ShapeRegistry
         'users' => [
             'table' => 'users',
             'tabs' => ['admin', 'alerts'],
-            'columns' => ['id', 'name', 'username', 'email', 'account_type', 'force_password_change', 'last_login_at', 'worker_id', 'workstation_id', 'created_at', 'updated_at'],
+            'columns' => ['id', 'name', 'username', 'email', 'account_type', 'workbench_login_enabled', 'force_password_change', 'last_login_at', 'worker_id', 'workstation_id', 'created_at', 'updated_at'],
         ],
         'lot_sequences' => [
             'table' => 'lot_sequences',

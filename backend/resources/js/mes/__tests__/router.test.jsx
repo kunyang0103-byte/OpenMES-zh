@@ -155,19 +155,22 @@ describe('MES navigation', () => {
             return Response.json({ data: { lines: [] } });
         } });
         expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
-        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['小能力与能力包', '班报与工时补正', '人员资质证书', '账号安全']);
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['车间工人与工牌', '班报与工时补正', '账号安全']);
         expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
     });
 
-    it('keeps the original settings deep link for employee skills', async () => {
-        const path = '/mes/settings?tab=qualifications';
+    it.each(['qualifications', 'certifications'])('opens the certificate subtab for a supervisor at the legacy %s deep link', async (tab) => {
+        const path = `/mes/settings?tab=${tab}`;
         await mount(path, [], { fetcher: async (url) => {
             if (url === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: ['Supervisor'], permissions: [] } });
-            expect(url).toBe('/api/mes/v1/settings/user-crafts');
-            return Response.json({ data: { items: [], lines: [], crafts: [], packs: [] } });
+            expect(['/api/mes/v1/settings/certifications', '/api/mes/v1/settings/people']).toContain(url);
+            return Response.json({ data: [] });
         } });
-        expect((await find('[role="tablist"][aria-label="设置模块"] [aria-selected="true"]')).textContent).toBe('小能力与能力包');
-        expect((await find('[role="tablist"][aria-label="小能力与能力包管理"] [aria-selected="true"]')).textContent).toBe('员工小能力');
+        expect((await find('[role="tablist"][aria-label="设置模块"] [aria-selected="true"]')).textContent).toBe('车间工人与工牌');
+        expect((await find('[role="tabpanel"] [role="tab"][aria-selected="true"]')).textContent).toBe('特种资质证书');
+        expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual([
+            '/api/mes/v1/me', '/api/mes/v1/settings/certifications', '/api/mes/v1/settings/people',
+        ]);
         expect(window.location.pathname + window.location.search).toBe(path);
     });
 

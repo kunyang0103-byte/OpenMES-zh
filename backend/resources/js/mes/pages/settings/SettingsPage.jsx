@@ -1,7 +1,7 @@
 import React, { useId, useState } from 'react';
-import { Copy, KeyRound, MonitorCheck, Plus, Server, Settings } from 'lucide-react';
+import { MonitorCheck, Plus, Server, Settings } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
-import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -16,9 +16,9 @@ import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
 import BatchUserEditor from './BatchUserEditor.jsx';
-import CapabilitiesSettings, {
-    CapabilityPackTemplate, CertificationsSettings, CheckOptions, grantOptions, mergeSelections, ResourceError, useSettingsResource, validationMessage,
-} from './CapabilitiesSettings.jsx';
+import { CheckOptions, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
+import WorkbenchPermissions, { roleLabel } from './WorkbenchPermissions.jsx';
+import WorkersSettings from './WorkersSettings.jsx';
 import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 
@@ -44,10 +44,7 @@ function TerminalSettings() {
     const resource = useSettingsResource('terminals');
     const data = resource.data?.data;
     const [pending, setPending] = useState(null);
-    const [customCode, setCustomCode] = useState('');
     const [terminalLabel, setTerminalLabel] = useState('');
-    const [issued, setIssued] = useState(null);
-    const [copied, setCopied] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [notice, setNotice] = useState('');
@@ -56,7 +53,6 @@ function TerminalSettings() {
     function choose(kind, row, terminal) {
         setError('');
         setNotice('');
-        setCustomCode('');
         setTerminalLabel(row.terminals?.find((item) => item.is_this_browser)?.label ?? '');
         setPending({ kind, row, terminal });
     }
@@ -64,7 +60,6 @@ function TerminalSettings() {
     async function apply() {
         if (!pending || busy) return;
         const { kind, row, terminal } = pending;
-        if (kind === 'custom' && !customCode.trim()) { setError('请输入工牌码。'); return; }
         setBusy(true);
         setError('');
         try {
@@ -79,16 +74,7 @@ function TerminalSettings() {
             if (kind === 'unbind') {
                 await api(`${endpoint}/terminals/bindings/${terminal.id}`, { method: 'DELETE' });
                 setNotice('工位终端已解绑。');
-            } else if (kind === 'revoke') {
-                await api(`${endpoint}/badges/${row.user_id}`, { method: 'DELETE' });
-                setNotice('工牌已吊销。');
-            } else {
-                const body = kind === 'generate' ? { generate: true } : { badge_code: customCode.trim() };
-                const response = await api(`${endpoint}/badges/${row.user_id}`, { method: 'POST', body });
-                if (response.data.issued_code) { setCopied(false); setIssued({ name: row.name, code: response.data.issued_code }); }
-                else setNotice('工牌已设置。');
             }
-            setCustomCode('');
             setPending(null);
             resource.refresh();
         } catch (failure) { setError(validationMessage(failure)); }
@@ -114,78 +100,50 @@ function TerminalSettings() {
                 onClick={() => choose('bind', row)}>{data.this_browser_station === row.station.id ? '替换本机绑定' : '绑定当前浏览器为此工位'}</Button>
         </div> },
     ];
-    const workers = [
-        { key: 'name', label: '人员' }, { key: 'username', label: '账号' }, { key: 'personnel_code', label: '人员编号' },
-        { key: 'assigned', label: '工牌状态', render: (row) => <Badge tone={row.assigned ? 'ok' : 'neutral'}>{row.assigned ? '已发放' : '未发放'}</Badge> },
-        { key: 'can_operate_station', label: '工牌用途', render: (row) => [
-            row.can_operate_station && '工位作业',
-            row.can_material_sign && '产线物料签收',
-            row.can_countersign && '互检签核',
-        ].filter(Boolean).join('、') || '—' },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="flex flex-wrap gap-1">
-            {row.eligible && <><Button variant="secondary" onClick={() => choose('generate', row)}>生成随机工牌码</Button>
-                <Button variant="ghost" onClick={() => choose('custom', row)}>自定义工牌</Button></>}
-            {row.assigned && <Button variant="ghost" onClick={() => choose('revoke', row)}>吊销</Button>}
-        </div> },
-    ];
-    const titles = { bind: '绑定当前浏览器', unbind: '解绑工位终端', generate: '生成随机工牌码', custom: '自定义工牌', revoke: '吊销工牌' };
+    const titles = { bind: '绑定当前浏览器', unbind: '解绑工位终端' };
     const sameBrowser = pending?.kind === 'bind' && data?.this_browser_station === pending.row.station.id;
     const existingCount = pending?.row.bound_count ?? 0;
     const instructions = {
         bind: sameBrowser ? '此操作将刷新本机绑定并结束本机在岗会话。'
             : existingCount > 0 ? `将为该工位新增一台绑定终端，不影响已绑定的其他 ${existingCount} 台电脑。` : '将为该工位绑定当前浏览器。',
         unbind: `${pending?.terminal?.label || `终端 #${pending?.terminal?.id}`} 的在岗会话将结束。`,
-        generate: `为 ${pending?.row.name ?? ''} 生成新工牌码。${pending?.row.assigned ? '现有工牌将失效。' : ''}`,
-        custom: `为 ${pending?.row.name ?? ''} 设置工牌码。${pending?.row.assigned ? '现有工牌将失效。' : ''}`,
-        revoke: `${pending?.row.name ?? ''} 的现有工牌将失效。`,
     };
 
     return <div className="mes-stack">
         <ResourceError resource={resource} />
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        <Card title="工位终端" actions={<MonitorCheck size={20} />}>
+        <Card title="工位终端绑定" actions={<MonitorCheck size={20} />}>
+            <p className="mes-muted">人员录入、发牌和换牌请前往「车间工人与工牌」。</p>
             <DataTable label="工位终端" columns={stations} rows={data?.stations ?? []} loading={resource.loading} rowKey={(row) => row.station.id} />
         </Card>
-        <Card title="工牌名册" actions={<KeyRound size={20} />}>
-            <DataTable label="工牌名册" columns={workers} rows={data?.workers ?? []} loading={resource.loading} rowKey={(row) => row.user_id} />
-        </Card>
-        <ConfirmDialog open={Boolean(pending)} title={titles[pending?.kind]} onCancel={() => { setPending(null); setCustomCode(''); }}
-            onConfirm={apply} busy={busy} confirmLabel={pending?.kind === 'bind' ? '绑定并进入终端' : '确认'} destructive={['revoke', 'unbind'].includes(pending?.kind)}>
+        <ConfirmDialog open={Boolean(pending)} title={titles[pending?.kind]} onCancel={() => setPending(null)}
+            onConfirm={apply} busy={busy} confirmLabel={pending?.kind === 'bind' ? '绑定并进入终端' : '确认'} destructive={pending?.kind === 'unbind'}>
             <div className="grid gap-3"><p>{instructions[pending?.kind]}</p>
                 {pending?.kind === 'bind' && <>
                     <p>{pending.row.station.name} · 绑定成功后将退出管理员账号并进入工牌登录。</p>
                     <Input label="终端名称/编号（可选，如 125-01-PC1）" value={terminalLabel} maxLength={80} disabled={busy}
                         onChange={(event) => setTerminalLabel(event.target.value)} />
                 </>}
-                {pending?.kind === 'custom' && <Input label="工牌码" value={customCode} maxLength={128} autoComplete="off" disabled={busy} onChange={(event) => setCustomCode(event.target.value)} />}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             </div>
         </ConfirmDialog>
-        <AnimatedModal open={Boolean(issued)} title="已生成工牌码" onClose={() => setIssued(null)}>
-            {issued && <div className="grid gap-3">
-                <p>{issued.name} 的新工牌码仅在此处显示一次。</p>
-                <Input label="新工牌码" value={issued.code} readOnly onFocus={(event) => event.currentTarget.select()} className="font-mono" />
-                <Button variant="secondary" onClick={async () => {
-                    try { await navigator.clipboard.writeText(issued.code); setCopied(true); }
-                    catch { setCopied(false); setNotice('复制失败，可手动选择并复制工牌码。'); }
-                }}><Copy size={16} />{copied ? '已复制' : '复制工牌码'}</Button>
-                {notice && <p role="status">{notice}</p>}
-            </div>}
-        </AnimatedModal>
     </div>;
 }
 
 function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
+    const { user } = useAuth();
     const [accountType, setAccountType] = useState(profile?.account_type ?? 'user');
+    const previouslyEnabled = profile?.workbench_login_enabled !== false;
+    const [loginEnabled, setLoginEnabled] = useState(previouslyEnabled);
+    const passwordLogin = accountType === 'workstation' || loginEnabled;
+    const needsInitialPassword = !profile || !previouslyEnabled;
+    const ownAccount = profile?.id === user.id;
+    const loginHint = useId();
     const [selectedRoles, setSelectedRoles] = useState(profile?.roles?.map((role) => role.id) ?? []);
-    const [grants, setGrants] = useState(profile?.execution_grants ?? []);
-    const [craftIds, setCraftIds] = useState(profile?.craft_ids ?? []);
+    const [grants, setGrants] = useState(profile?.workbench_permissions ?? profile?.execution_grants ?? []);
     const [lines, setLines] = useState(profile?.line_ids ?? []);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
-    const capabilities = useSettingsResource('capability-packs?active_only=1', accountType === 'user');
-    const { items: packs = [], crafts = [] } = capabilities.data?.data ?? {};
-    const roleChoices = roles.map((role) => [role.id, role.name]);
     const lineChoices = catalog.lines.map((line) => [line.id, `${line.code} · ${line.name}`]);
     for (const id of profile?.line_ids ?? []) {
         if (!lineChoices.some(([available]) => available === id)) lineChoices.push([id, `产线 #${id}（未启用）`]);
@@ -193,21 +151,23 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
 
     async function save(event) {
         event.preventDefault();
-        if (busy || (accountType === 'user' && !capabilities.data)) return;
+        if (busy) return;
         const fields = new FormData(event.currentTarget);
         const body = {
             name: String(fields.get('name')).trim(), username: String(fields.get('username')).trim(), email: String(fields.get('email')).trim() || null,
             account_type: accountType, line_ids: lines, force_password_change: fields.has('force_password_change'),
         };
         if (accountType === 'workstation') body.workstation_id = Number(fields.get('workstation_id'));
-        else Object.assign(body, { role_ids: selectedRoles, execution_grants: grants, craft_ids: craftIds });
-        if (!profile) body.password = fields.get('password');
+        else Object.assign(body, { role_ids: selectedRoles, workbench_permissions: grants });
+        if (profile && passwordLogin !== previouslyEnabled) body.workbench_login_enabled = passwordLogin;
+        if (fields.get('password')) body.password = fields.get('password');
         setBusy(true);
         onBusy(true);
         setError(null);
         let saved = false;
         try {
-            await api(`${endpoint}/users${profile ? `/${profile.id}` : ''}`, { method: profile ? 'PATCH' : 'POST', body });
+            if (profile) await api(`${endpoint}/users/${profile.id}`, { method: 'PATCH', body });
+            else await api(`${endpoint}/users`, { method: 'POST', body });
             saved = true;
         } catch (failure) { setError(validationMessage(failure)); }
         finally { setBusy(false); onBusy(false); }
@@ -217,13 +177,23 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     return <form onSubmit={save} className="grid gap-3">
         {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         <fieldset disabled={busy} className="grid gap-3">
-            <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
-            <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
-            <Input label="邮箱（可选）" name="email" type="email" maxLength={255} defaultValue={profile?.email ?? ''} />
-            {!profile && <Input label="初始密码" name="password" type="password" maxLength={512} required autoComplete="new-password" />}
             <Select label="账号类型" value={accountType} onChange={(event) => setAccountType(event.target.value)}>
-                <option value="user">个人账号</option><option value="workstation">工位账号</option>
+                <option value="user">个人工作台账号</option><option value="workstation">工位账号</option>
             </Select>
+            {profile && accountType === 'user' && <div>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={loginEnabled} disabled={ownAccount}
+                    aria-describedby={loginHint} onChange={(event) => setLoginEnabled(event.target.checked)} />允许密码登录工作台</label>
+                <p className="mes-muted" id={loginHint}>当前状态：{previouslyEnabled ? '已开通密码登录' : '仅工牌'}。
+                    {ownAccount && '不能关闭自己的工作台登录。'}</p>
+            </div>}
+            <div className="grid gap-3 sm:grid-cols-2">
+                <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
+                <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
+                {passwordLogin && <Input label={needsInitialPassword ? '初始密码' : '重置密码（留空保持原密码）'} name="password" type="password" maxLength={512}
+                    required={needsInitialPassword} autoComplete="new-password" />}
+                <Input label="邮箱（可选）" name="email" type="email" maxLength={255} defaultValue={profile?.email ?? ''} />
+                <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked={profile?.force_password_change ?? true} />下次登录时更新密码</label>
+            </div>
             {accountType === 'workstation' ? <>
                 <Select label="固定工位" name="workstation_id" defaultValue={profile?.workstation_id ?? ''} required>
                     <option value="">请选择工位</option>
@@ -231,22 +201,14 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
                 </Select>
                 <p className="mes-muted">工位账号使用操作员角色。</p>
             </> : <>
-                <ResourceError resource={capabilities} />
-                {capabilities.loading && <p role="status">正在读取岗位能力包与小能力…</p>}
-                {capabilities.data && <CapabilityPackTemplate packs={packs.filter((pack) => pack.is_active)} onApply={(pack) => {
-                    setSelectedRoles((current) => mergeSelections(current, pack.role_ids));
-                    setGrants((current) => mergeSelections(current, pack.execution_grants));
-                    setCraftIds((current) => mergeSelections(current, pack.craft_ids));
-                }} />}
-                <CheckOptions title="角色" options={roleChoices} selected={selectedRoles} onChange={setSelectedRoles} />
-                <CheckOptions title="直接执行权限" options={grantOptions} selected={grants} onChange={setGrants} />
-                {capabilities.data && <CheckOptions title="个人小能力（跨工位通用，可选）" options={crafts.map(({ id, name }) => [id, name])}
-                    selected={craftIds} onChange={setCraftIds} />}
+                <WorkbenchPermissions roles={roles} roleIds={selectedRoles} setRoleIds={setSelectedRoles}
+                    permissions={grants} setPermissions={setGrants} />
+                {grants.some((grant) => ['execution.operate', 'execution.material_sign', 'execution.quality', 'execution.fqc'].includes(grant))
+                    && <p className="mes-muted">工牌状态：{profile?.badge_assigned ? '已生效' : '未发牌'}。可在「车间工人与工牌」中管理工牌。</p>}
             </>}
             <CheckOptions title="分配产线" options={lineChoices} selected={lines} onChange={setLines} />
-            <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked={profile?.force_password_change ?? true} />下次登录时更新密码</label>
         </fieldset>
-        <Button type="submit" disabled={busy || (accountType === 'user' && !capabilities.data)}>{busy ? '正在保存…' : '保存用户'}</Button>
+        <Button type="submit" disabled={busy}>{busy ? '正在保存…' : '保存用户'}</Button>
     </form>;
 }
 
@@ -256,36 +218,42 @@ function UserEditor({ selection, onClose, onSaved }) {
     const catalog = useSettingsResource('terminals');
     const profile = useSettingsResource(`users/${selection.id ?? ''}`, Boolean(selection.id));
     const editable = !selection.id || Boolean(profile.data);
-    return <AnimatedDrawer open title={selection.id ? '编辑用户' : '新增用户'} onClose={() => { if (!busy) onClose(); }}>
+    return <AnimatedModal size="lg" open title={selection.id ? '编辑用户' : '新增用户'} onClose={() => { if (!busy) onClose(); }}>
         <div className="grid gap-3">
             {[roles, catalog, profile].map((resource, index) => <ResourceError key={index} resource={resource} />)}
             {(roles.loading || catalog.loading || profile.loading) && <p role="status">正在读取用户与权限…</p>}
             {editable && roles.data && catalog.data && <UserForm key={selection.id ?? 'new'} profile={profile.data?.data}
                 roles={roles.data.data} catalog={catalog.data.data} onBusy={setBusy} onSaved={onSaved} />}
         </div>
-    </AnimatedDrawer>;
+    </AnimatedModal>;
 }
 
 function UserSettings() {
     const page = usePageQuery();
-    const resource = useSettingsResource(`users?${page.params}`);
+    const [accessMode, setAccessMode] = useState('workbench');
+    const resource = useSettingsResource(`users?${page.params}&access_mode=${accessMode}`);
     const [selection, setSelection] = useState(null);
     const [saved, setSaved] = useState('');
     const columns = [
         { key: 'id', label: 'ID', numeric: true, value: (row) => `#${row.id}` },
         { key: 'name', label: '姓名' }, { key: 'username', label: '账号' }, { key: 'email', label: '邮箱', value: (row) => row.email || '—' },
-        { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : '个人账号' },
-        { key: 'roles', label: '角色', value: (row) => row.roles.map((role) => role.name).join('、') },
+        { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : row.workbench_login_enabled === false ? '仅工牌' : '工作台账号' },
+        { key: 'roles', label: '角色', value: (row) => row.roles.map(roleLabel).join('、') },
         { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
-        { key: 'crafts', label: '个人小能力', value: (row) => row.crafts?.map((craft) => craft.name).join('、') || '—' },
+        { key: 'badge_assigned', label: '工牌状态', value: (row) => row.badge_assigned ? '已生效' : '未发牌' },
         { key: 'last_login_at', label: '最近登录', value: (row) => localTime(row.last_login_at) },
         { key: 'edit', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => { setSaved(''); setSelection(row); }}>编辑</Button> },
     ];
     const onSaved = (message) => { setSelection(null); setSaved(message); resource.refresh(); };
-    return <Card title="用户与权限" className="grid gap-3" actions={<div className="mes-button-row">
+    return <Card title="工作台账号与权限" className="grid gap-3" actions={<div className="mes-button-row">
         <Button onClick={() => { setSaved(''); setSelection({}); }}><Plus size={16} />新增用户</Button>
         <Button variant="secondary" onClick={() => { setSaved(''); setSelection({ batch: true }); }}>批量注册</Button>
     </div>}>
+        <div className="mes-button-row" role="group" aria-label="账号视图">
+            {[['workbench', '工作台账号'], ['workstation', '工位账号'], ['all', '全部账号']].map(([value, label]) =>
+                <Button key={value} variant={accessMode === value ? 'primary' : 'secondary'} aria-pressed={accessMode === value}
+                    onClick={() => { setAccessMode(value); page.setPage(1); }}>{label}</Button>)}
+        </div>
         <SearchBox label="搜索姓名、账号或邮箱" onSearch={page.search} />
         <ResourceError resource={resource} />
         {saved && <InlineAlert tone="ok">{saved}</InlineAlert>}
@@ -475,17 +443,18 @@ function AccountSecurity() {
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
-    const selected = searchParams.get('tab');
+    const requested = searchParams.get('tab');
+    const workersTab = ['certifications', 'qualifications'].includes(requested) ? 'certifications' : 'roster';
+    const selected = workersTab === 'roster' ? requested : 'workers';
     const id = useId();
     const admin = role === 'admin';
     const supervisor = role === 'supervisor' || can('execution.supervise');
     const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
     const tabs = [
-        { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
-        { value: 'qualifications', label: '小能力与能力包', component: CapabilitiesSettings, allowed: admin || supervisor },
+        { value: 'terminals', label: '工位终端', component: TerminalSettings, allowed: admin },
+        { value: 'workers', label: '车间工人与工牌', component: WorkersSettings, allowed: admin || supervisor },
+        { value: 'users', label: '工作台账号与权限', component: UserSettings, allowed: admin },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
-        { value: 'certifications', label: '人员资质证书', component: CertificationsSettings, allowed: admin || supervisor },
-        { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },
         { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },
         { value: 'lot-sequences', label: '发号规则', component: LotSequencesTab, allowed: canManageLotSequences },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
@@ -517,7 +486,7 @@ export default function SettingsPage() {
             <div role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
                 {active.value === 'lot-sequences'
                     ? <LotSequencesTab key={`${productId}:${purpose}:${autoCreate}`} initialProductId={productId} initialPurpose={purpose} autoCreate={autoCreate} />
-                    : <Panel />}
+                    : active.value === 'workers' ? <WorkersSettings key={workersTab} initialTab={workersTab} /> : <Panel />}
             </div>
         </> : <AccessDenied title="系统设置" />}
     </PageTransition>;

@@ -23,9 +23,9 @@ use App\Services\Execution\PersonnelCapabilities;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
 use App\Services\Execution\UnitQualityService;
-use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\AccountRights;
 use App\Support\LoginPin;
+use App\Support\WorkbenchPermissions;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -36,7 +36,6 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
-use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 
 class SettingsController extends Controller
@@ -284,7 +283,7 @@ class SettingsController extends Controller
     private function certificationUsers(User $actor): Builder
     {
         abort_unless($actor->isUserAccount() && ! $actor->force_password_change
-            && ($actor->hasRole('Admin') || Execution::can($actor, Execution::SUPERVISE)), 403);
+            && ($actor->hasAnyRole(['Admin', 'Supervisor']) || Execution::can($actor, Execution::SUPERVISE)), 403);
 
         return $this->usersInTenant($actor)->where('account_type', 'user');
     }
@@ -440,6 +439,12 @@ class SettingsController extends Controller
         if (isset($filters['account_type'])) {
             $query->where('account_type', $filters['account_type']);
         }
+        $accessMode = $filters['access_mode'] ?? 'all';
+        if ($accessMode === 'workstation') {
+            $query->where('account_type', 'workstation');
+        } elseif ($accessMode !== 'all') {
+            $query->where('account_type', 'user')->where('workbench_login_enabled', $accessMode === 'workbench');
+        }
         if (isset($filters['line_id'])) {
             Line::where('tenant_id', $actor->tenant_id)->findOrFail($filters['line_id']);
             $query->whereHas('lines', fn ($lines) => $lines->where('lines.id', $filters['line_id']));
@@ -501,7 +506,7 @@ class SettingsController extends Controller
                 $users = [];
                 foreach ($data['users'] as $index => $row) {
                     $inherited = $defaults;
-                    foreach ([['role_ids', 'roles', 'role'], ['execution_grants', 'permissions']] as $choices) {
+                    foreach ([['role_ids', 'roles', 'role'], ['workbench_permissions', 'execution_grants', 'permissions']] as $choices) {
                         if (Arr::only($row, $choices) !== []) {
                             $inherited = Arr::except($inherited, $choices);
                         }
@@ -559,14 +564,34 @@ class SettingsController extends Controller
     {
         $target ??= new User(['tenant_id' => $actor->tenant_id]);
         abort_unless(AccountRights::mayManage($actor, $target), 403);
-        $profile = Arr::only($data, ['name', 'username', 'email', 'password', 'worker_id', 'account_type', 'force_password_change']);
+        $profile = Arr::only($data, ['name', 'username', 'email', 'worker_id', 'account_type', 'force_password_change', 'workbench_login_enabled']);
         if (! $target->exists) {
             $profile['email'] = $data['email'] ?? null;
         }
-        if (isset($profile['password'])) {
-            $profile['password'] = Hash::make($profile['password']);
+        if (isset($data['password'])) {
+            $profile['password'] = Hash::make($data['password']);
         }
         $accountType = $data['account_type'] ?? $target->account_type;
+        if ($accountType === 'workstation') {
+            if (! (bool) ($data['workbench_login_enabled'] ?? true)) {
+                throw ValidationException::withMessages(['workbench_login_enabled' => '工位账号必须允许密码登录工作台。']);
+            }
+            if (! $target->canLoginWorkbench() && ! isset($data['password'])) {
+                throw ValidationException::withMessages(['password' => '请为工位账号设置初始密码。']);
+            }
+            $profile['workbench_login_enabled'] = true;
+        }
+        $disableLogin = $target->canLoginWorkbench() && ! (bool) ($data['workbench_login_enabled'] ?? true);
+        if ($disableLogin) {
+            if ($target->is($actor)) {
+                throw ValidationException::withMessages(['workbench_login_enabled' => '不能关闭自己的工作台登录。']);
+            }
+            $profile['pin'] = null;
+        }
+        if ($target->exists && ($disableLogin || isset($profile['password']))) {
+            $target->setRememberToken(null);
+            $target->tokens()->delete();
+        }
         $station = array_key_exists('workstation_id', $data) ? $data['workstation_id'] : $target->workstation_id;
         if ($accountType === 'workstation') {
             $this->validateWorkstationCapabilities($data);
@@ -587,10 +612,16 @@ class SettingsController extends Controller
             abort_unless($lines->count() === count($data['line_ids']), 404);
         }
         $pack = $this->capabilities->resolvePacksForUser($actor, $data['capability_pack_ids'] ?? []);
-        $roles = $this->selectedRoles($actor, $target, $accountType, $data, $pack['role_names']);
-        $grants = $data['execution_grants'] ?? $data['permissions'] ?? null;
+        $roles = WorkbenchPermissions::selectedRoles($actor, $target, $accountType, $data, $pack['role_names']);
+        $grantField = match (true) {
+            isset($data['workbench_permissions']) => 'workbench_permissions',
+            isset($data['execution_grants']) => 'execution_grants',
+            isset($data['permissions']) => 'permissions',
+            default => 'execution_grants',
+        };
+        $grants = $data[$grantField] ?? null;
         if ($accountType === 'workstation' && $grants) {
-            throw ValidationException::withMessages(['execution_grants' => '工位账号不能持有个人执行权限。']);
+            throw ValidationException::withMessages([$grantField => '工位账号不能持有个人工作台权限。']);
         }
         if ($pack['execution_grants'] !== []) {
             $grants ??= $target->exists ? $target->getDirectPermissions()->pluck('name')->intersect(Execution::GRANTS)->all() : [];
@@ -608,8 +639,9 @@ class SettingsController extends Controller
         }
         if ($accountType === 'workstation') {
             $target->syncPermissions([]);
-        } elseif ($grants !== null) {
-            $this->syncGrants($actor, $target, $grants);
+        } else {
+            WorkbenchPermissions::syncGrants($actor, $target, $grants, $grantField,
+                $grantField === 'workbench_permissions' ? WorkbenchPermissions::ALL : Execution::GRANTS);
         }
         if ($accountType === 'user' && (array_key_exists('craft_ids', $data) || $pack['craft_ids'] !== [])) {
             $craftIds = $data['craft_ids'] ?? StationCrafts::personalCraftIds($target)->all();
@@ -722,7 +754,7 @@ class SettingsController extends Controller
     private function auditChanges(AuditLog $log): array
     {
         $fields = ['name', 'username', 'status', 'state', 'account_type', 'workstation_id', 'line_id',
-            'worker_id', 'force_password_change', 'is_active', 'is_default', 'planned_qty', 'produced_qty',
+            'worker_id', 'force_password_change', 'workbench_login_enabled', 'is_active', 'is_default', 'planned_qty', 'produced_qty',
             'planned_headcount', 'actual_headcount', 'crew_multiplier', 'target_output', 'size', 'barcode_format',
             'purpose', 'pattern', 'prefix', 'suffix', 'pad_size', 'next_number', 'reset_period', 'product_type_id'];
         $before = Arr::only($log->before_state ?? [], $fields);
@@ -739,69 +771,20 @@ class SettingsController extends Controller
         return $changes;
     }
 
-    private function selectedRoles(User $actor, User $target, string $type, array $data, array $packRoles): ?Collection
-    {
-        $ids = $data['role_ids'] ?? null;
-        $names = $data['roles'] ?? (array_key_exists('role', $data) ? array_filter([$data['role']]) : null);
-        $roles = Role::where('guard_name', 'web');
-        if ($type === 'workstation') {
-            $operator = (clone $roles)->where('name', 'Operator')->firstOrFail();
-            abort_unless(AccountRights::mayAssignRole($actor, $operator->name, $target), 403);
-            if (($ids !== null && array_map('intval', $ids) !== [$operator->id]) || ($names !== null && array_values($names) !== ['Operator'])) {
-                throw ValidationException::withMessages(['roles' => '工位账号必须使用操作员角色。']);
-            }
-
-            return collect([$operator]);
-        }
-        if ($ids === null && $names === null && $packRoles === []) {
-            return null;
-        }
-        if ($ids === null) {
-            $names ??= $target->exists ? $target->getRoleNames()->all() : [];
-            $names = array_values(array_unique([...$names, ...$packRoles]));
-            $selected = $roles->whereIn('name', $names)->get();
-            abort_unless($selected->count() === count($names), 404);
-        } else {
-            $selected = (clone $roles)->whereKey($ids)->get();
-            abort_unless($selected->count() === count($ids), 404);
-            if ($packRoles !== []) {
-                $fromPacks = $roles->whereIn('name', $packRoles)->get();
-                abort_unless($fromPacks->count() === count($packRoles), 404);
-                $selected = $selected->merge($fromPacks);
-            }
-        }
-        abort_unless($selected->every(fn (Role $role) => AccountRights::mayAssignRole($actor, $role->name, $target)), 403);
-        if ($selected->count() > 1 && $selected->contains('name', ShippedUnitTrace::ROLE)) {
-            throw ValidationException::withMessages(['roles' => '售后账号必须单独使用售后角色。']);
-        }
-
-        return $selected;
-    }
-
-    private function syncGrants(User $actor, User $target, array $grants): void
-    {
-        $existing = $target->getDirectPermissions();
-        $managed = $existing->whereIn('name', Execution::GRANTS)->pluck('name');
-        foreach ($grants as $grant) {
-            abort_unless(AccountRights::mayGrant($actor, $grant, $target), 403);
-        }
-        foreach ($managed->diff($grants) as $removed) {
-            $target->revokePermissionTo($removed);
-        }
-        foreach (array_diff($grants, $managed->all()) as $grant) {
-            $target->givePermissionTo(Permission::findOrCreate($grant, 'web'));
-        }
-    }
-
     private function userData(User $user, Collection $crafts): array
     {
+        $directPermissions = $user->getDirectPermissions()->pluck('name')->sort();
+
         return [
             ...$user->only('id', 'name', 'username', 'email', 'account_type', 'workstation_id', 'worker_id'),
+            'workbench_login_enabled' => $user->canLoginWorkbench(),
+            'badge_assigned' => $user->stationBadge !== null,
             'force_password_change' => (bool) $user->force_password_change, 'line_ids' => $user->lines->modelKeys(),
             'lines' => $user->lines->map(fn ($line) => $line->only('id', 'code', 'name'))->values(),
             'craft_ids' => $crafts->pluck('id'), 'crafts' => $crafts,
             'roles' => $user->roles->sortBy('name')->values()->map($this->roleData(...)),
-            'execution_grants' => $user->getDirectPermissions()->pluck('name')->intersect(Execution::GRANTS)->sort()->values(),
+            'execution_grants' => $directPermissions->intersect(Execution::GRANTS)->values(),
+            'workbench_permissions' => $directPermissions->intersect(WorkbenchPermissions::ALL)->values(),
             'last_login_at' => $user->last_login_at?->toIso8601String(),
         ];
     }
@@ -813,7 +796,11 @@ class SettingsController extends Controller
 
     private function userRelations(User $actor): array
     {
-        return ['roles.permissions', 'permissions', 'lines' => fn ($lines) => $lines->where('lines.tenant_id', $actor->tenant_id)->orderBy('lines.id')];
+        return [
+            'roles.permissions', 'permissions',
+            'lines' => fn ($lines) => $lines->where('lines.tenant_id', $actor->tenant_id)->orderBy('lines.id'),
+            'stationBadge' => fn ($badges) => $badges->where('tenant_id', $actor->tenant_id)->whereNotNull('fingerprint')->select('id', 'user_id'),
+        ];
     }
 
     private function usersInTenant(User $actor): Builder

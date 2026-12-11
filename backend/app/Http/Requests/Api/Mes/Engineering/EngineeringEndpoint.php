@@ -10,6 +10,7 @@ use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Services\Auth\WorkbenchSession;
 use App\Services\Execution\Execution;
 use App\Services\Execution\RouteSignOffRequired;
 use App\Services\Traceability\ShippedUnitTrace;
@@ -40,7 +41,7 @@ class EngineeringEndpoint
 
         try {
             $actor = $request->user('web');
-            if (! $actor) {
+            if (! $actor || WorkbenchSession::invalidateIfLoginDisabled($request, $actor)) {
                 return self::error(401, 'UNAUTHENTICATED', 'Authentication required.');
             }
 

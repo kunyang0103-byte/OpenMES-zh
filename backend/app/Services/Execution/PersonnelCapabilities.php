@@ -22,6 +22,33 @@ class PersonnelCapabilities
             ->map($this->craftItem(...));
     }
 
+    public function seedCraftPresets(User $actor): array
+    {
+        $presets = [
+            '电装接线' => '强电/配电柜与核心电气线束接线作业',
+            '氩弧焊' => '不锈钢管路与特种结构焊接作业',
+            '气密氦检' => '管路保压、气密与氦质谱检漏作业',
+            '耐压测试' => '电气绝缘、耐压及通电功能测试作业',
+        ];
+
+        return DB::transaction(function () use ($actor, $presets) {
+            $created = $skipped = [];
+            foreach ($presets as $name => $description) {
+                $inserted = DB::table('execution_crafts')->insertOrIgnore([
+                    'tenant_key' => $actor->tenant_id ?? 0, 'name' => $name, 'description' => $description,
+                    'created_by' => $actor->id, 'created_at' => now(),
+                ]);
+                if ($inserted) {
+                    $created[] = $name;
+                } else {
+                    $skipped[] = $name;
+                }
+            }
+
+            return ['created' => $created, 'skipped' => $skipped, 'items' => $this->craftsList($actor)];
+        }, 3);
+    }
+
     public function createCraft(User $actor, string $name, ?string $description = null): object
     {
         $data = $this->namedItem($name, $description);
@@ -161,7 +188,7 @@ class PersonnelCapabilities
             $person = User::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($person->id);
             $this->requirePersonalAccount($person);
             $this->lockCrafts($actor, $craftIds);
-            $this->writeUserCrafts($actor, $person->id, $craftIds, 'replace');
+            $this->writeLockedUserCrafts($actor, $person, $craftIds, 'replace');
 
             return $this->userCraftData($person->id, $this->craftsForUsers($actor, [$person->id])->get($person->id, collect()));
         }, 3);
@@ -186,7 +213,7 @@ class PersonnelCapabilities
             }
             $this->lockCrafts($actor, $craftIds);
             foreach ($people as $person) {
-                $this->writeUserCrafts($actor, $person->id, $craftIds, $mode);
+                $this->writeLockedUserCrafts($actor, $person, $craftIds, $mode);
             }
 
             $craftsByUser = $this->craftsForUsers($actor, $people->modelKeys());
@@ -349,14 +376,21 @@ class PersonnelCapabilities
     private function lockCrafts(User $actor, array $craftIds): void
     {
         $craftIds = array_unique(array_map('intval', $craftIds));
-        if ($craftIds !== [] && $this->craftQuery($actor)->whereIn('id', $craftIds)->orderBy('id')->lockForUpdate()->pluck('id')->count() !== count($craftIds)) {
+        if (count($this->lockedCraftIds($actor, $craftIds)) !== count($craftIds)) {
             throw ValidationException::withMessages(['craft_ids' => '请选择本组织内的小能力。']);
         }
     }
 
-    private function writeUserCrafts(User $actor, int $userId, array $craftIds, string $mode): void
+    public function lockedCraftIds(User $actor, array $craftIds): array
     {
-        $key = ['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $userId];
+        return $this->craftQuery($actor)->whereIntegerInRaw('id', $craftIds)->orderBy('id')->lockForUpdate()->pluck('id')->all();
+    }
+
+    /** The caller holds the user and craft row locks for this tenant. */
+    public function writeLockedUserCrafts(User $actor, User $person, array $craftIds, string $mode): void
+    {
+        abort_unless($person->tenant_id === $actor->tenant_id, 404);
+        $key = ['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $person->id];
         $assignments = DB::table('execution_user_crafts')->where($key);
         if ($mode === 'remove') {
             $assignments->whereIn('craft_id', $craftIds)->delete();

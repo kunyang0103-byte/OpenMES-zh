@@ -107,7 +107,7 @@ class UnitQualitySignature
             $this->limitAttempts($key);
         }
         $signer = User::where('tenant_id', $actor->tenant_id)->find($signerId);
-        if (! $signer || ! $signer->isUserAccount() || $signer->force_password_change) {
+        if (! $signer || ! $signer->isUserAccount() || ! $signer->canLoginWorkbench() || $signer->force_password_change) {
             throw ValidationException::withMessages(['quality_credential' => 'Signature credential verification failed.']);
         }
         $this->verifyCredential($signer, $method, $credential);

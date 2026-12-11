@@ -13,7 +13,7 @@ class QualificationRequest extends CoreRequest
             return false;
         }
 
-        if ($actor->hasRole('Admin')) {
+        if ($actor->hasRole('Admin') || ($actor->hasRole('Supervisor') && $this->routeIs('mes.core.settings.people'))) {
             return true;
         }
 

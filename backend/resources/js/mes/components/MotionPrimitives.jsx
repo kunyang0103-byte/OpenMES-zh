@@ -113,7 +113,7 @@ export function AnimatedTabs({ tabs, value, onChange, label, id: providedId }) {
     );
 }
 
-function OverlayContent({ title, children, onClose, drawer }) {
+function OverlayContent({ title, children, onClose, drawer, size = 'md' }) {
     const ref = useRef(null);
     const titleId = useId();
 
@@ -136,7 +136,7 @@ function OverlayContent({ title, children, onClose, drawer }) {
             onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
         >
             <motion.section
-                className="mes-overlay__panel"
+                className={`mes-overlay__panel${size === 'lg' || size === 'xl' ? ` mes-overlay__panel--${size}` : ''}`}
                 initial={drawer ? { x: '100%' } : { scale: 0.98, y: 6 }}
                 animate={drawer ? { x: 0 } : { scale: 1, y: 0 }}
                 exit={drawer ? { x: '100%' } : { scale: 0.98, y: 6 }}

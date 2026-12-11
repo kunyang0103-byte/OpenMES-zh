@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\Mes\Core\LotSequenceController;
 use App\Http\Controllers\Api\Mes\Core\SettingsController;
 use App\Http\Controllers\Api\Mes\Core\ShiftReportController;
 use App\Http\Controllers\Api\Mes\Core\WallboardController;
+use App\Http\Controllers\Api\Mes\Core\WorkerSettingsController;
 use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Support\Facades\Route;
 
@@ -51,6 +52,15 @@ Route::prefix('api/mes/v1')
                     Route::delete('terminals/bindings/{terminal}', 'unbindTerminal')->where('terminal', '[1-9][0-9]{0,15}')->name('terminal-binding-delete');
                     Route::post('badges/{user}', 'assignBadge')->name('badge');
                     Route::delete('badges/{user}', 'revokeBadge')->name('revoke');
+                    Route::controller(WorkerSettingsController::class)->group(function () {
+                        Route::get('workers', 'workers')->name('workers');
+                        Route::post('workers', 'createWorker')->name('workers.create');
+                        Route::post('workers/batch', 'batchCreateWorkers')->name('workers.batch');
+                        Route::post('workers/batch-update', 'batchUpdateWorkers')->name('workers.batch-update');
+                        Route::patch('workers/{user}', 'updateWorker')->name('workers.update');
+                        Route::post('workers/{user}/enable-workbench', 'enableWorkbenchLogin')->name('workers.enable-workbench');
+                        Route::post('crafts/presets', 'seedCraftPresets')->name('crafts.presets');
+                    });
                     Route::get('users', 'users')->name('users');
                     Route::post('users', 'saveUser')->name('user-create');
                     Route::post('users/batch', 'batchCreateUsers')->name('user-batch-create');

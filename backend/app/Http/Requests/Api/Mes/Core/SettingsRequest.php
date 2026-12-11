@@ -6,6 +6,7 @@ use App\Http\Requests\Concerns\NormalizesOptionalEmail;
 use App\Models\LabelTemplate;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
+use App\Support\WorkbenchPermissions;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
@@ -48,12 +49,22 @@ class SettingsRequest extends CoreRequest
     {
         return [
             'default_password' => '统一初始密码',
+            'access_mode' => '登录方式',
+            'workbench_login_enabled' => '工作台登录',
+            'workbench_permissions' => '工作台权限',
+            'workbench_permissions.*' => '工作台权限',
+            'execution_grants' => '执行权限',
+            'permissions' => '权限',
             'craft_ids' => '小能力',
             'capability_pack_ids' => '岗位能力包',
             'users.*.name' => '姓名',
             'users.*.username' => '登录账号',
             'users.*.email' => '邮箱',
             'users.*.password' => '独立密码',
+            'users.*.workbench_permissions' => '工作台权限',
+            'users.*.workbench_permissions.*' => '工作台权限',
+            'users.*.execution_grants' => '执行权限',
+            'users.*.permissions' => '权限',
             'users.*.craft_ids' => '小能力',
             'users.*.capability_pack_ids' => '岗位能力包',
         ];
@@ -86,6 +97,7 @@ class SettingsRequest extends CoreRequest
             ],
             'mes.core.settings.users' => [
                 ...$this->pageRules(), 'account_type' => 'sometimes|in:user,workstation',
+                'access_mode' => 'sometimes|in:workbench,badge_only,workstation,all',
                 'role' => 'sometimes|string|max:100', 'line_id' => 'sometimes|integer|min:1',
             ],
             'mes.core.settings.user-create', 'mes.core.settings.user-update' => $this->profileRules(),
@@ -127,7 +139,8 @@ class SettingsRequest extends CoreRequest
             'username' => [...$required, 'string', 'max:50', $username],
             'email' => ['sometimes', 'nullable', 'string', 'email', 'max:255', $email],
             'account_type' => [...$required, 'in:user,workstation'],
-            ...($create ? ['password' => ['required', 'string', 'max:512', Password::defaults()]] : []),
+            'password' => [$create ? 'required' : 'nullable', 'string', 'max:512', Password::defaults()],
+            ...($create ? [] : ['workbench_login_enabled' => 'sometimes|boolean']),
             'worker_id' => 'nullable|integer|min:1',
         ];
     }
@@ -207,6 +220,8 @@ class SettingsRequest extends CoreRequest
             $prefix.'roles' => "sometimes|array|list|max:100|prohibits:{$prefix}role_ids,{$prefix}role",
             $prefix.'roles.*' => 'string|max:100|distinct',
             $prefix.'role' => "sometimes|nullable|string|max:100|prohibits:{$prefix}role_ids,{$prefix}roles",
+            $prefix.'workbench_permissions' => "sometimes|array|list|missing_with:{$prefix}execution_grants,{$prefix}permissions",
+            $prefix.'workbench_permissions.*' => ['string', 'distinct', Rule::in(WorkbenchPermissions::ALL)],
             $prefix.'execution_grants' => "sometimes|array|list|prohibits:{$prefix}permissions",
             $prefix.'execution_grants.*' => ['string', 'distinct', Rule::in(Execution::GRANTS)],
             $prefix.'permissions' => "sometimes|array|list|prohibits:{$prefix}execution_grants",

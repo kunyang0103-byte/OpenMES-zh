@@ -790,11 +790,11 @@ Require existing line visibility for the display and `execution.supervise` for s
 | GET | `/user-badges` | `List & {assigned?:boolean}` | `Page<BadgeAssignment>` |
 | POST | `/user-badges/{user}` | `{badge_code:ScanCode}` or `{generate:true}` | `{assignment:BadgeAssignment,generated_code:string\|null}` |
 | DELETE | `/user-badges/{user}` | — | `BadgeAssignment` |
-| GET | `/users` | `List & {account_type?:AccountType,role?:S(100),line_id?:Id}` | `Page<ManagedUser>` |
+| GET | `/users` | `List & {access_mode?:AccessMode,account_type?:AccountType,role?:S(100),line_id?:Id}` | `Page<ManagedUser>` |
 | POST | `/users` | `UserInput` | `ManagedUser` · 201 |
 | POST | `/users/batch` | `BatchUserInput` | `{created_count:Count,users:ManagedUser[]}` · 201 |
 | GET | `/users/{id}` | — | `ManagedUser` |
-| PUT, PATCH | `/users/{id}` | `Patch<UserProfile>` | `ManagedUser` |
+| PUT, PATCH | `/users/{id}` | `Patch<UserProfile> & {password?:S(512),workbench_login_enabled?:boolean}` | `ManagedUser` |
 | PUT | `/users/{id}/roles` | `{role_ids:Id[]}` | `ManagedUser` |
 | GET | `/roles` | `List` | `Page<Role>` |
 | GET | `/people` | — | `PersonRef[]` |
@@ -845,11 +845,15 @@ TerminalBindResult = {station:TerminalStation,binding:TerminalBinding,terminal:T
 BadgeAssignment = {user_id:Id,name:string,username:string,personnel_code:string|null,eligible:boolean,assigned:boolean,
                    can_operate_station:boolean,can_material_sign:boolean,can_countersign:boolean}
 AccountType = "user"|"workstation"
+AccessMode = "workbench"|"workstation"|"badge_only"|"all"
 ExecutionGrant = "execution.operate"|"execution.material_sign"|"execution.engineer"|"execution.quality"|
                  "execution.fqc"|"execution.supervise"|"execution.ship"|"execution.device"
+WorkbenchPermission = ExecutionGrant|"create work orders"|"edit work orders"|"view work orders"|
+                      "receiving.receive"|"receiving.close"|"tab:warehouse"|"warehouse.issue"|"warehouse.inventory"|
+                      "inspections.perform"|"inspections.disposition"
 UserAssignments = {workstation_id?:Id|null,line_ids?:Id[],force_password_change?:boolean,
                    role_ids?:Id[],roles?:S(100)[],role?:S(100)|null,
-                   execution_grants?:ExecutionGrant[],permissions?:ExecutionGrant[],
+                   workbench_permissions?:WorkbenchPermission[],execution_grants?:ExecutionGrant[],permissions?:ExecutionGrant[],
                    craft_ids?:Id[],capability_pack_ids?:Id[]}
 UserProfile = UserAssignments & {name:S(255),username:S(50),email?:string|null,account_type:AccountType,worker_id?:Id|null}
 UserInput = UserProfile & {password:S(512)}
@@ -858,6 +862,7 @@ BatchUserRow = BatchUserDefaults & {name:S(255),username:S(50),email?:string|nul
 BatchUserInput = BatchUserDefaults & {default_password?:string|null,users:BatchUserRow[]}
 ManagedUser = {id:Id,name:string,username:string,email:string|null,account_type:AccountType,workstation_id:Id|null,
                worker_id:Id|null,line_ids:Id[],lines:CodeRef[],force_password_change:boolean,roles:Role[],
+               workbench_login_enabled:boolean,badge_assigned:boolean,workbench_permissions:WorkbenchPermission[],
                execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[],last_login_at:Time|null}
 Role = {id:Id,name:string,permissions:string[]}
 RoleRef = {id:Id,name:string}
@@ -917,6 +922,24 @@ Bind from the physical station browser. A browser without an active binding can 
 The qualifications API preserves the optional direct workstation ledger. Its GET returns records in `items` and tenant-scoped selectors for people, workstations and crafts. Filter records by `user_id`, `workstation_id` or `line_id`. A ledger write records an expiry of today or later. Approval of a current ledger record remains an independent action by an eligible reviewer. Ordinary and critical production use the same station access rule and require neither a ledger entry nor ledger approval. [Qualification request](../backend/app/Http/Requests/Api/Mes/Core/QualificationRequest.php) · [Direct qualification service](../backend/app/Services/Execution/UnitQualityService.php)
 
 Execution requires the command's permission and an enabled workstation on an enabled line in the same tenant. A personal operator account gets station access through permanent line membership or active shift support for commands that explicitly allow it. Admin and Supervisor roles keep permanent access to lines in their tenant. Pending unlinked test reports, FQC and repair require permanent access. When a step specifies `craft_id`, the operator needs that personal craft or a valid legacy craft grant at the station. Personal crafts apply across accessible stations. Steps still enforce the unexpired certifications listed in `required_certifications`. Workstation types continue to resolve route-to-workstation assignments. An idempotent command or scan returns 403 if the caller's authorization stamp changed, including changes to line membership, active shift support, personal crafts or active certifications. [Execution assignment checks](../backend/app/Services/Execution/StationAssignments.php) · [Craft checks](../backend/app/Services/Execution/StationCrafts.php) · [Replay authorization](../backend/app/Http/Requests/Api/Mes/Execution/ExecutionReplayAuthorization.php)
+
+#### Shop-floor workers and workbench access
+
+Paths below are relative to `/api/mes/v1/settings`. The worker roster and worker update endpoints exclude workstation accounts and users with the Admin, Supervisor or After Sales role. All reads, line and skill choices, and writes are scoped to the actor's tenant. Personal supervisors may read the roster, manage skills and certificates, and load skill presets. Provisioning workers, assigning lines and badges, and enabling workbench access require Admin.
+
+| Method | Path | Request and effect |
+| --- | --- | --- |
+| GET | `/workers` | Filter by `q`, `line_id`, `craft_id`, `badge_status=assigned\|unassigned` and paginate with `page`, `per_page`. Data includes `items`, `lines`, `crafts`, `can_manage_workers`. Rows identify the user and employee code, lines, skills, current certificates, badge status, permitted badge uses and workbench access. |
+| POST | `/workers` | Supply `employee_code`, `name`, and at least one active `line_ids` entry. Optional `badge_code` defaults to the employee code. Defaults are `issue_badge=true`, `can_operate_station=true`, `can_material_sign=false`. Optional `craft_ids` grants special skills. Returns HTTP 201 with the created roster entry. |
+| POST | `/workers/batch` | Create 1–200 workers atomically. Supply common lines and optional common badge, use and skill settings. Rows may override lines, uses and skills. Validation errors identify the zero-based row, for example `workers.1.badge_code`. Returns HTTP 201 with `created_count` and `items` on success. |
+| PATCH | `/workers/{user}` | Edit name, lines, special skills and permitted badge uses. Retain at least one eligible badge use. |
+| POST | `/workers/batch-update` | Apply line and/or skill changes to 1–200 `user_ids` using `line_mode` with `line_ids` or `craft_mode` with `craft_ids`. Modes are `add`, `remove`, `replace`. Supervisors use the existing personnel craft endpoints for skill-only changes. |
+| POST | `/workers/{user}/enable-workbench` | Supply a new `password`. Optional `force_password_change` defaults to true. May also set `email`, `role_ids` and `workbench_permissions`. Promotion clears the previous PIN, remember token and personal access tokens. |
+| POST | `/crafts/presets` | Load four common special skills. Existing names are skipped. Returns `created`, `skipped` and `items`. |
+
+New shop-floor workers have a linked Worker and a personal user with password and PIN workbench access disabled. Disabling the flag invalidates an existing personal session on its next MES request and prevents password or PIN inspection signing. Badge-based station sessions and badge signatures use their own authorization checks. Badge issue, rebind and revocation use the existing badge endpoints. Ordinary stations use line membership, while operations with special requirements check skills and valid certificates.
+
+The users list accepts `access_mode=workbench|badge_only|workstation|all` and retains the all-account default when omitted. User data adds `workbench_login_enabled`, `badge_assigned` and directly held `workbench_permissions`. Personal account writes and batch defaults/rows may select module permissions using `workbench_permissions` as an alternative to the legacy grant fields. PATCH accepts a replacement password and a workbench login flag. Disabling access clears the PIN and revokes personal access tokens. Workstation accounts require password login and cannot receive personal skills or grants. Converting a badge-only person to a workstation requires an initial password. After Sales requires an exclusive role and excludes internal grants.
 
 Crafts, personnel assignments and capability packs are scoped to the caller's tenant or standalone installation. Personal Admin accounts and holders of `execution.supervise` can manage crafts and assignments and list packs. Holders of `execution.engineer` or `execution.quality` can also list crafts. Only Admin may create, update or delete packs. Names are unique per tenant within each catalog. A craft deletion returns 422 while it is referenced by a personal assignment, a pack, a legacy qualification craft, a route version or a standard action version. Pack deletion removes its craft links. Personal grants already applied to accounts persist. Packs may specify either `role_ids` or `role_names`, with up to 100 distinct entries. Admin is excluded from packs, and a pack containing After Sales must use it as its sole role. [Personnel requests](../backend/app/Http/Requests/Api/Mes/Core/PersonnelCapabilityRequest.php) · [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
 

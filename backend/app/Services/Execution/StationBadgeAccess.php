@@ -67,6 +67,23 @@ class StationBadgeAccess
             && ($user->worker_id === null || $this->hasActiveWorker($user));
     }
 
+    public function rosterStatus(User $user): array
+    {
+        $worker = $user->worker;
+        $active = $worker && $worker->tenant_id === $user->tenant_id && $worker->is_active;
+        $usable = $user->worker_id === null || $active;
+        $operator = $this->operatorAccount($user);
+        $checker = $this->badgeAccount($user);
+        $signer = $this->materialSignerAccount($user);
+
+        return [
+            'badge_eligible' => ($checker || $signer) && $usable,
+            'can_operate_station' => $operator && $usable,
+            'can_material_sign' => $signer && $usable,
+            'can_countersign' => $checker && $usable,
+        ];
+    }
+
     public function rosterCandidates(Builder $users): Builder
     {
         $grants = fn (Builder $permissions) => $permissions->whereIn('name', [

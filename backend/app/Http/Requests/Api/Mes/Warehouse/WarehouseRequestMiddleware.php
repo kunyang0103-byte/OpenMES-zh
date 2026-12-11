@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Warehouse;
 
+use App\Services\Auth\WorkbenchSession;
 use App\Services\Traceability\ShippedUnitTrace;
 use Closure;
 use Illuminate\Auth\AuthenticationException;
@@ -41,7 +42,7 @@ class WarehouseRequestMiddleware
     private function authenticated(Request $request, Closure $next): Response
     {
         $actor = $request->user();
-        if (! $actor) {
+        if (! $actor || WorkbenchSession::invalidateIfLoginDisabled($request, $actor)) {
             return self::error(401, 'UNAUTHENTICATED', 'Authentication is required.');
         }
 

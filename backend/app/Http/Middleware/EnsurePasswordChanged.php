@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\Auth\WorkbenchSession;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -42,6 +43,13 @@ class EnsurePasswordChanged
     public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
+
+        // A workbench session can predate an administrator disabling the login.
+        if ($user && ! $request->attributes->has('stationBadgeUser') && WorkbenchSession::invalidateIfLoginDisabled($request, $user)) {
+            return $request->expectsJson()
+                ? response()->json(['message' => '此账号未开通工作台登录。'], 401)
+                : redirect()->route('login');
+        }
 
         if (! $user || ! $user->force_password_change) {
             return $next($request);

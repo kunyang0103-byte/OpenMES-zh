@@ -17,7 +17,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Production wallboard metrics and shift staffing with JSON import, template export, and crew-adjusted man-hours.
 - Shipped-unit traces include component trees, inspection and test records, rework details, and shipment documents.
 - A workstation can have multiple browser terminals with optional labels. Administrators can replace or unbind each device individually. The `station-terminals` alias keeps its paginated `data` and `meta` and adds top-level roster fields. The `terminals` endpoint continues to return the roster in its `data` object.
-- MES settings let administrators define crafts, grant them in bulk, and provision personal accounts with roles, execution permissions, and crafts from capability packs.
+- Administrators can register shop-floor workers with an employee code, name and production line. Workers can scan their employee code at eligible stations. Administrators can reissue badges or enable password access separately.
+- MES settings group the worker roster, special skills and certifications together. Workbench account editors offer nine Chinese job presets and individual module permissions.
 - Administrators can create up to 200 users atomically through the MES settings API with shared defaults and per-user overrides. Email is optional for account creation and self-registration, and administrators can clear it on update.
 - Authorized production and planning staff can batch-generate device SNs or process codes, print PDF and ZPL labels, and record order preparation from the traveler and planning views.
 

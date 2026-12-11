@@ -53,7 +53,7 @@ class AuthController extends Controller
         if ($user === null && str_contains($identifier, '@')) {
             $user = User::where('email', $identifier)->first();
         }
-        if (! $user || ! Hash::check($data['password'], $user->password)) {
+        if (! $user?->canLoginWorkbench() || ! Hash::check($data['password'], $user->password)) {
             return $this->fail('UNAUTHENTICATED', '账号或密码错误。', 401);
         }
         if (Hash::needsRehash($user->password)) {
@@ -70,7 +70,7 @@ class AuthController extends Controller
         $this->requireGuest($request);
         $data = $request->validated();
         $user = LoginPin::enabled() ? User::where('username', $data['username'])->first() : null;
-        if (! $user?->pin || ! Hash::check($data['pin'], $user->pin)) {
+        if (! $user?->canLoginWorkbench() || ! $user->pin || ! Hash::check($data['pin'], $user->pin)) {
             return $this->fail('UNAUTHENTICATED', 'PIN 码错误或未启用 PIN 登录。', 401);
         }
 
@@ -93,7 +93,7 @@ class AuthController extends Controller
 
         $user = DB::transaction(function () use ($pending, $data) {
             $user = User::whereKey($pending['user_id'])->lockForUpdate()->first();
-            abort_unless($user?->two_factor_enabled && $user->two_factor_secret
+            abort_unless($user?->canLoginWorkbench() && $user->two_factor_enabled && $user->two_factor_secret
                 && hash_equals($pending['password_hash'], hash('sha256', $user->password)), 401);
 
             if (isset($data['code'])) {
