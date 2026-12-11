@@ -29,6 +29,8 @@ class ActivityLogController extends Controller
      */
     public function index(Request $request)
     {
+        abort_unless($request->user() !== null, 403);
+
         [$from, $to] = $this->resolveRange($request);
 
         $source = $request->input('source');
@@ -42,6 +44,7 @@ class ActivityLogController extends Controller
         // Audit logs (Tier A + Tier C — login/logout/login_failed inherit this table)
         if ($source !== 'request') {
             $auditQuery = AuditLog::with('user')
+                ->where('tenant_id', $request->user()->tenant_id)
                 ->whereBetween('created_at', [$from, $to]);
 
             if ($userId) {
@@ -59,6 +62,7 @@ class ActivityLogController extends Controller
                 ->get()
                 ->map(function (AuditLog $log) {
                     $log->setAttribute('source', 'audit');
+
                     return $log;
                 });
         }
@@ -71,6 +75,7 @@ class ActivityLogController extends Controller
 
             if (! $skipRequests) {
                 $requestQuery = RequestLog::with('user')
+                    ->whereHas('user', fn ($u) => $u->withTrashed())
                     ->whereBetween('created_at', [$from, $to]);
 
                 if ($userId) {
@@ -82,6 +87,7 @@ class ActivityLogController extends Controller
                     ->get()
                     ->map(function (RequestLog $log) {
                         $log->setAttribute('source', 'request');
+
                         return $log;
                     });
             }
@@ -102,28 +108,28 @@ class ActivityLogController extends Controller
             $perPage,
             $page,
             [
-                'path'  => $request->url(),
+                'path' => $request->url(),
                 'query' => $request->query(),
             ]
         );
 
         // Lookups for the filter dropdowns
         $users = User::orderBy('name')->get(['id', 'name']);
-        $actions = AuditLog::query()->distinct()->pluck('action')->filter()->sort()->values();
-        $entityTypes = AuditLog::query()->distinct()->pluck('entity_type')->filter()->sort()->values();
+        $actions = AuditLog::query()->where('tenant_id', $request->user()->tenant_id)->distinct()->pluck('action')->filter()->sort()->values();
+        $entityTypes = AuditLog::query()->where('tenant_id', $request->user()->tenant_id)->distinct()->pluck('entity_type')->filter()->sort()->values();
 
         return \Inertia\Inertia::render('admin/logs/Activity', [
-            'logs'        => $logs,
-            'users'       => $users,
-            'actions'     => $actions,
+            'logs' => $logs,
+            'users' => $users,
+            'actions' => $actions,
             'entityTypes' => $entityTypes,
-            'filters'     => [
-                'from'        => $from->format('Y-m-d'),
-                'to'          => $to->format('Y-m-d'),
-                'user_id'     => $request->input('user_id', ''),
-                'source'      => $request->input('source', ''),
+            'filters' => [
+                'from' => $from->format('Y-m-d'),
+                'to' => $to->format('Y-m-d'),
+                'user_id' => $request->input('user_id', ''),
+                'source' => $request->input('source', ''),
                 'entity_type' => $request->input('entity_type', ''),
-                'action'      => $request->input('action', ''),
+                'action' => $request->input('action', ''),
             ],
         ]);
     }
@@ -133,6 +139,8 @@ class ActivityLogController extends Controller
      */
     public function export(Request $request)
     {
+        abort_unless($request->user() !== null, 403);
+
         [$from, $to] = $this->resolveRange($request);
 
         $source = $request->input('source');
@@ -145,6 +153,7 @@ class ActivityLogController extends Controller
 
         if ($source !== 'request') {
             $auditQuery = AuditLog::with('user')
+                ->where('tenant_id', $request->user()->tenant_id)
                 ->whereBetween('created_at', [$from, $to]);
 
             if ($userId) {
@@ -162,6 +171,7 @@ class ActivityLogController extends Controller
                 ->get()
                 ->map(function (AuditLog $log) {
                     $log->setAttribute('source', 'audit');
+
                     return $log;
                 });
         }
@@ -171,6 +181,7 @@ class ActivityLogController extends Controller
 
             if (! $skipRequests) {
                 $requestQuery = RequestLog::with('user')
+                    ->whereHas('user', fn ($u) => $u->withTrashed())
                     ->whereBetween('created_at', [$from, $to]);
 
                 if ($userId) {
@@ -182,6 +193,7 @@ class ActivityLogController extends Controller
                     ->get()
                     ->map(function (RequestLog $log) {
                         $log->setAttribute('source', 'request');
+
                         return $log;
                     });
             }
@@ -235,7 +247,7 @@ class ActivityLogController extends Controller
         $filename = 'activity_log_'.date('Y-m-d_H-i-s').'.csv';
 
         return Response::make($csv, 200, [
-            'Content-Type'        => 'text/csv',
+            'Content-Type' => 'text/csv',
             'Content-Disposition' => 'attachment; filename="'.$filename.'"',
         ]);
     }

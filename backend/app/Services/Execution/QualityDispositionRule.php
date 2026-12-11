@@ -40,7 +40,7 @@ class QualityDispositionRule
                 $failure = self::freezeFailure(
                     $definitions[$id]['failure_routing'], $step, $frozen, $ancestors, $conditionsByStep, $label, $conditions !== null,
                 );
-                if ($failure['mode'] !== self::REVIEW || ! $failure['allow_concession'] || isset($failure['cascade_recheck_steps'])) {
+                if ($failure['mode'] !== self::REVIEW || $failure['allow_concession'] || isset($failure['cascade_recheck_steps'])) {
                     $step['failure_routing'] = $failure;
                 }
             }
@@ -102,7 +102,7 @@ class QualityDispositionRule
         return [
             'mode' => $mode, 'target_step_id' => $targetId, 'target_step' => $target['number'],
             ...($cascade === [] ? [] : ['cascade_recheck_steps' => $cascade]),
-            'allow_concession' => (bool) ($rule['allow_concession'] ?? true),
+            'allow_concession' => (bool) ($rule['allow_concession'] ?? false),
         ];
     }
 

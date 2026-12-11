@@ -7,10 +7,14 @@ use App\Extension\Contracts\ExplainsWorkforceCapacity;
 use App\Extension\Contracts\WorkforceCapacityProvider;
 use App\Extension\Contracts\WorkforceProvider;
 use App\Extension\Contracts\WorkforceRosterAware;
+use App\Models\Batch;
 use App\Models\Line;
+use App\Models\Material;
+use App\Models\MaterialAllocation;
 use App\Models\ScheduledOperation;
 use App\Models\Shift;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderPlacement;
 use App\Models\Workstation;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Schedule\BoardCells;
@@ -98,6 +102,8 @@ class FiniteScheduler
     /** @var array<int, ?string> skill id => name, looked up once per run */
     private array $skillNameMemo = [];
 
+    private int $horizonStart = 0;
+
     public function __construct(
         private readonly OperationProjector $projector,
         private readonly WorkforceCapacityProvider $workforce,
@@ -139,6 +145,7 @@ class FiniteScheduler
 
         $horizonStart = ResourceCalendar::toMinutes($request->start);
         $horizonEnd = ResourceCalendar::toMinutes($request->end);
+        $this->horizonStart = $horizonStart;
 
         $orders = $this->ordersToSchedule($request);
         $this->bookCommitments($orders->pluck('id')->all(), $request);
@@ -228,7 +235,13 @@ class FiniteScheduler
             'staffing' => (new StaffingOverview(
                 $this->calendar->shifts(), $this->lines, $this->timeline, $this->workforce, $workforce, $horizonStart, $horizonEnd,
             ))->build($operations),
-            'inputs_fingerprint' => $this->inputsFingerprint($orders->pluck('id')->all(), $request->start, $request->end),
+            'inputs_fingerprint' => $this->inputsFingerprint(
+                $orders->pluck('id')->all(),
+                $request->start,
+                $request->end,
+                $request->respectMaterial,
+                $request->respectQuality,
+            ),
             // A run that ignored people did not read them, so nothing there can make it stale.
             'staffing_fingerprint' => $request->respectWorkforce ? $this->staffingFingerprint($request->start, $request->end) : null,
         ];
@@ -264,18 +277,24 @@ class FiniteScheduler
 
     /**
      * What a run must work around: the committed operations of every active
-     * order outside the run, and the minute plans of active orders outside it
-     * that were never scheduled operation by operation.
+     * order outside the run, the minute plans of active orders outside it
+     * that were never scheduled operation by operation, and extra coarse
+     * placements on other lines.
      *
      * @param  list<int>  $runIds
-     * @return array{0: Collection<int, ScheduledOperation>, 1: Collection<int, WorkOrder>}
+     * @return array{0: Collection<int, ScheduledOperation>, 1: Collection<int, WorkOrder>, 2: Collection<int, WorkOrderPlacement>}
      */
     private function commitments(array $runIds, CarbonInterface $start, CarbonInterface $end): array
     {
+        $placedStatuses = [
+            ScheduledOperationStatus::Scheduled->value,
+            ScheduledOperationStatus::ScheduledLate->value,
+        ];
+
         $committed = ScheduledOperation::committed()
-            ->with('workOrder.productType')
+            ->with(['workOrder.productType', 'workstation:id,line_id'])
             ->whereNotIn('work_order_id', $runIds)
-            ->whereIn('status', [ScheduledOperationStatus::Scheduled->value, ScheduledOperationStatus::ScheduledLate->value])
+            ->whereIn('status', $placedStatuses)
             ->whereNotNull('planned_start_at')
             ->where('planned_start_at', '<', $end)
             ->where('planned_end_at', '>', $start)
@@ -283,9 +302,17 @@ class FiniteScheduler
             ->orderBy('id')
             ->get();
 
+        $withCommittedOps = ScheduledOperation::committed()
+            ->whereIn('status', $placedStatuses)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->distinct()
+            ->select('work_order_id');
+
         $minutePlanned = WorkOrder::with('productType')
             ->whereIn('status', WorkOrder::ACTIVE_STATUSES)
-            ->whereNotIn('id', [...$runIds, ...$committed->pluck('work_order_id')->unique()->all()])
+            ->whereNotIn('id', $runIds)
+            ->whereNotIn('id', $withCommittedOps)
             ->whereNotNull('line_id')
             ->whereNotNull('planned_start_at')
             ->whereNotNull('planned_end_at')
@@ -294,26 +321,63 @@ class FiniteScheduler
             ->orderBy('id')
             ->get();
 
-        return [$committed, $minutePlanned];
+        return [$committed, $minutePlanned, $this->extraPlacementsIn($start, $end, $runIds)];
+    }
+
+    /**
+     * Active extra-line coarse placements overlapping [$start, $end).
+     *
+     * @param  list<int>  $excludeWorkOrderIds
+     * @return Collection<int, WorkOrderPlacement>
+     */
+    private function extraPlacementsIn(CarbonInterface $start, CarbonInterface $end, array $excludeWorkOrderIds = []): Collection
+    {
+        return WorkOrderPlacement::query()
+            ->with('workOrder.productType')
+            ->when($excludeWorkOrderIds !== [], fn ($q) => $q->whereNotIn('work_order_id', $excludeWorkOrderIds))
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->where('due_date', '<=', $end->copy()->endOfDay())
+            ->where(fn ($q) => $q
+                ->where(fn ($q2) => $q2->whereNull('end_date')->where('due_date', '>=', $start->copy()->subDay()->startOfDay()))
+                ->orWhere('end_date', '>=', $start->copy()->subDay()->toDateString()))
+            ->orderBy('id')
+            ->get();
     }
 
     /**
      * A digest of everything a run read besides its own orders: the work it
-     * worked around, shifts, maintenance, changeover rules, line efficiency
-     * and the active stations. A draft is stale once this differs, whatever
-     * changed — a drag on the board, a new maintenance slot, an edited rule.
-     * Content, not timestamps, so a change in the same second still counts.
+     * worked around (including extra-line placements), shifts, maintenance,
+     * changeover rules, line efficiency, active stations, quality holds and
+     * live material availability. A draft is stale once this differs, whatever
+     * changed — a drag on the board, a new maintenance slot, an edited rule,
+     * a quality hold or a stock movement. Content, not timestamps, so a change
+     * in the same second still counts.
      *
      * @param  list<int>  $runIds
      */
-    public function inputsFingerprint(array $runIds, CarbonInterface $start, CarbonInterface $end): string
-    {
+    public function inputsFingerprint(
+        array $runIds,
+        CarbonInterface $start,
+        CarbonInterface $end,
+        bool $respectMaterial = true,
+        bool $respectQuality = true,
+    ): string {
         [$committed, $minutePlanned] = $this->commitments($runIds, $start, $end);
+        $extraPlacements = $this->extraPlacementsIn($start, $end);
         $iso = fn ($t) => $t?->toIso8601String();
 
         return md5(json_encode([
-            $committed->map(fn ($op) => [$op->id, $op->work_order_id, $op->workstation_id, $op->line_id, $iso($op->planned_start_at), $iso($op->planned_end_at), $op->status->value, $op->required_operators])->all(),
+            $committed->map(fn ($op) => [$op->id, $op->work_order_id, $op->workstation_id, $op->line_id, $iso($op->planned_start_at), $iso($op->planned_end_at), $op->status->value, $op->required_operators, $op->setup_minutes])->all(),
             $minutePlanned->map(fn ($o) => [$o->id, $o->line_id, $iso($o->planned_start_at), $iso($o->planned_end_at), $o->product_type_id])->all(),
+            $extraPlacements->map(fn (WorkOrderPlacement $p) => [
+                (int) $p->id,
+                (int) $p->work_order_id,
+                (int) $p->line_id,
+                $p->due_date?->toDateString(),
+                $p->shift_number,
+                $p->end_date?->toDateString(),
+                $p->end_shift_number,
+            ])->all(),
             ResourceCalendar::maintenanceFor($start, $end)->map(fn ($m) => [$m->id, $m->line_id, $m->workstation_id, $iso($m->scheduled_at), $iso($m->scheduled_end_at), $m->status])->all(),
             // A module's line group joins the fingerprint only when there is one,
             // so drafts generated before groups existed still apply.
@@ -324,7 +388,85 @@ class FiniteScheduler
             \App\Models\ChangeoverRule::where('is_active', true)->orderBy('id')->get()->map(fn ($r) => [$r->id, $r->attribute, $r->from_value, $r->to_value, $r->workstation_type_id, $r->workstation_id, $r->setup_minutes])->all(),
             Line::where('is_active', true)->orderBy('id')->get()->map(fn ($l) => [$l->id, (string) $l->planning_efficiency_pct])->all(),
             Workstation::where('is_active', true)->orderBy('id')->get()->map(fn ($w) => [$w->id, $w->line_id, $w->workstation_type_id])->all(),
+            $respectQuality ? $this->quality->fingerprint($runIds) : null,
+            $respectMaterial ? $this->materialAvailabilitySummary($runIds) : null,
         ]));
+    }
+
+    /**
+     * Live material stock and non-returned allocation summary for the BOMs of $runIds.
+     *
+     * @param  list<int>  $runIds
+     * @return array{materials: list<array<int, mixed>>, allocations: list<array<int, mixed>>}
+     */
+    private function materialAvailabilitySummary(array $runIds): array
+    {
+        if ($runIds === []) {
+            return ['materials' => [], 'allocations' => []];
+        }
+
+        $orders = WorkOrder::whereIn('id', $runIds)
+            ->whereNotIn('status', WorkOrder::TERMINAL_STATUSES)
+            ->orderBy('id')
+            ->get(['id', 'process_snapshot']);
+
+        $ids = [];
+        $codes = [];
+        foreach ($orders as $order) {
+            foreach ($order->process_snapshot['bom'] ?? [] as $bomItem) {
+                if (! empty($bomItem['material_id'])) {
+                    $ids[] = (int) $bomItem['material_id'];
+                }
+                if (! empty($bomItem['material_code'])) {
+                    $codes[] = (string) $bomItem['material_code'];
+                }
+            }
+        }
+
+        $ids = array_values(array_unique($ids));
+        $codes = array_values(array_unique($codes));
+        sort($ids);
+        sort($codes);
+
+        $materials = ($ids === [] && $codes === [])
+            ? []
+            : Material::query()
+                ->where(function ($q) use ($ids, $codes) {
+                    if ($ids !== []) {
+                        $q->whereIn('id', $ids);
+                    }
+                    if ($codes !== []) {
+                        $ids !== [] ? $q->orWhereIn('code', $codes) : $q->whereIn('code', $codes);
+                    }
+                })
+                ->orderBy('id')
+                ->get(['id', 'code', 'stock_quantity', 'reserved_quantity'])
+                ->map(fn (Material $m) => [
+                    (int) $m->id,
+                    (string) $m->code,
+                    number_format((float) $m->stock_quantity, 4, '.', ''),
+                    number_format((float) $m->reserved_quantity, 4, '.', ''),
+                ])
+                ->all();
+
+        $allocations = MaterialAllocation::query()
+            ->whereIn('work_order_id', $orders->pluck('id')->all())
+            ->where('status', '!=', MaterialAllocation::STATUS_RETURNED)
+            ->whereHas('batch', fn ($q) => $q->where('status', '!=', Batch::STATUS_CANCELLED))
+            ->orderBy('id')
+            ->get(['id', 'work_order_id', 'batch_id', 'material_id', 'status', 'allocated_qty', 'returned_qty'])
+            ->map(fn (MaterialAllocation $a) => [
+                (int) $a->id,
+                (int) $a->work_order_id,
+                (int) $a->batch_id,
+                (int) $a->material_id,
+                (string) $a->status,
+                number_format((float) $a->allocated_qty, 4, '.', ''),
+                number_format((float) $a->returned_qty, 4, '.', ''),
+            ])
+            ->all();
+
+        return ['materials' => $materials, 'allocations' => $allocations];
     }
 
     /**
@@ -339,22 +481,29 @@ class FiniteScheduler
 
     /**
      * Book what the run must work around: the committed operations of every
-     * active order outside the run, and — for orders that have a minute plan but
-     * were never scheduled operation by operation — their whole line window.
+     * active order outside the run, the minute plans of active orders outside it
+     * that were never scheduled operation by operation, and their extra coarse
+     * placements on other lines.
      *
      * @param  list<int>  $runIds
      */
     private function bookCommitments(array $runIds, SchedulingRequest $request): void
     {
-        [$committed, $minutePlanned] = $this->commitments($runIds, $request->start, $request->end);
+        [$committed, $minutePlanned, $extraPlacements] = $this->commitments($runIds, $request->start, $request->end);
+        $horizonStart = ResourceCalendar::toMinutes($request->start);
+        $horizonEnd = ResourceCalendar::toMinutes($request->end);
 
         foreach ($committed as $op) {
             $start = ResourceCalendar::toMinutes($op->planned_start_at);
             $end = ResourceCalendar::toMinutes($op->planned_end_at);
-            $key = $op->workstation_id ? 'ws:'.$op->workstation_id : 'line:'.$op->line_id;
-            $this->timeline->book($key, $start, $end, $this->attributesOf($op->workOrder));
-            if ($op->line_id) {
-                $this->timeline->bookLabor((int) $op->line_id, $start, $end, (int) $op->required_operators, $this->stepSkills($op->workOrder, (int) $op->step_number));
+            $lineId = $op->line_id ? (int) $op->line_id : ($op->workstation?->line_id ? (int) $op->workstation->line_id : null);
+            $key = $op->workstation_id ? 'ws:'.$op->workstation_id : ($lineId !== null ? 'line:'.$lineId : null);
+            if ($key === null) {
+                continue;
+            }
+            $this->timeline->book($key, $start, $end, $this->attributesOf($op->workOrder), setup: (int) ($op->setup_minutes ?? 0));
+            if ($lineId !== null) {
+                $this->timeline->bookLabor($lineId, $start, $end, max(1, (int) $op->required_operators), $this->stepSkills($op->workOrder, (int) $op->step_number));
             }
         }
 
@@ -373,7 +522,27 @@ class FiniteScheduler
                 : BoardCells::envelopeWindows($columns ??= BoardCells::columns(Shift::where('is_active', true)->get()), $order);
             foreach ($windows as [$start, $end]) {
                 $this->timeline->book('line:'.$order->line_id, $start, $end, $this->attributesOf($order));
-                $this->timeline->bookLabor((int) $order->line_id, $start, $end, (int) round($order->operatorFactor()));
+                $this->timeline->bookLabor((int) $order->line_id, $start, $end, max(1, (int) round($order->operatorFactor())));
+            }
+        }
+
+        foreach ($extraPlacements as $placement) {
+            if ($placement->due_date === null || $placement->workOrder === null) {
+                continue;
+            }
+            $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+            $shift = $placement->shift_number ?? $placement->workOrder->shift_number;
+            foreach (BoardCells::span($columns, $placement->due_date->toDateString(), $shift, $placement->end_date?->toDateString(), $placement->end_shift_number) as [$date, $col]) {
+                $window = BoardCells::window($columns, $date, $col);
+                if ($window === null) {
+                    continue;
+                }
+                [$wStart, $wEnd] = $window;
+                if ($wStart >= $horizonEnd || $wEnd <= $horizonStart) {
+                    continue;
+                }
+                $this->timeline->book('line:'.$placement->line_id, $wStart, $wEnd, $this->attributesOf($placement->workOrder));
+                $this->timeline->bookLabor((int) $placement->line_id, $wStart, $wEnd, max(1, (int) round($placement->workOrder->operatorFactor())));
             }
         }
     }
@@ -426,7 +595,7 @@ class FiniteScheduler
         }
 
         if ($demand->isStarted()) {
-            return $this->pinRunning($order, $demand, $candidates[0], $earliest, $sequence);
+            return $this->pinRunning($order, $demand, $candidates, $earliest, $horizonEnd, $sequence);
         }
 
         $best = null;
@@ -574,12 +743,26 @@ class FiniteScheduler
             // beyond what it reserved, the job no longer fits where it is — so
             // this gap is not usable.
             $successor = $this->timeline->nextBooking($candidate['key'], $end);
-            if ($successor !== null && $successor['operation'] !== null) {
+            if ($successor !== null) {
+                $wsTypeId = $candidate['workstation']?->workstation_type_id ? (int) $candidate['workstation']->workstation_type_id : null;
+                $successorDemand = $successor['operation'] ?? new OperationDemand(
+                    workOrderId: 0,
+                    stepNumber: 0,
+                    name: '',
+                    batchStepId: null,
+                    fixedWorkstationId: null,
+                    workstationTypeId: $wsTypeId,
+                    setupMinutes: $successor['setup'] > 0 ? $successor['setup'] : null,
+                    runMinutes: null,
+                    requiredOperators: 1,
+                    requiredSkillIds: [],
+                    attributes: $successor['attributes'],
+                );
                 $resetup = (int) ($this->changeovers->setup(
-                    $successor['operation'],
+                    $successorDemand,
                     $demand->attributes,
                     $candidate['workstation']?->id,
-                    $candidate['workstation']?->workstation_type_id ? (int) $candidate['workstation']->workstation_type_id : null,
+                    $wsTypeId,
                 )['minutes'] ?? 0);
                 if ($resetup > $successor['setup']) {
                     $t = $successor['end'];
@@ -917,31 +1100,73 @@ class FiniteScheduler
     }
 
     /**
-     * A step already running is not moved: it holds its resource from the
-     * start of the horizon for whatever its estimate says is left.
+     * A step already running is not moved: it holds an eligible resource from
+     * $earliest for whatever shift-calendar working time its estimate says is
+     * left, avoiding conflicts on already-booked resources across candidates.
      *
+     * @param  list<array{key: string, related: list<string>, line_id: int, workstation: ?Workstation, source: string}>  $candidates
      * @return array<string, mixed>
      */
-    private function pinRunning(WorkOrder $order, OperationDemand $demand, array $candidate, int $earliest, int $sequence): array
+    private function pinRunning(WorkOrder $order, OperationDemand $demand, array $candidates, int $earliest, int $horizonEnd, int $sequence): array
     {
-        $windows = $this->calendar->windows($candidate['line_id'], $candidate['workstation']?->id);
-        $elapsed = max(0, $earliest - ResourceCalendar::toMinutes($demand->startedAt));
-        $remaining = max(0, (int) $demand->standardMinutes() - $elapsed);
-        $start = ResourceCalendar::align($windows, $earliest) ?? $earliest;
-        $end = ResourceCalendar::consume($windows, $start, $remaining);
+        $startedAt = ResourceCalendar::toMinutes($demand->startedAt);
+        $elapsedCalendar = $startedAt < $earliest && $startedAt < $this->horizonStart
+            ? ResourceCalendar::forHorizon($demand->startedAt, ResourceCalendar::toCarbon($earliest))
+            : $this->calendar;
+        $standardMinutes = (int) $demand->standardMinutes();
 
-        if ($end === null) {
+        $best = null;
+        foreach ($candidates as $candidate) {
+            $elapsedWindows = $elapsedCalendar->windows($candidate['line_id'], $candidate['workstation']?->id);
+            $elapsed = $startedAt < $earliest
+                ? ResourceCalendar::workingMinutesBetween($elapsedWindows, $startedAt, $earliest)
+                : 0;
+            $remaining = max(0, $standardMinutes - $elapsed);
+
+            if ($remaining === 0) {
+                $best = ['candidate' => $candidate, 'start' => $earliest, 'end' => $earliest, 'duration' => 0];
+                break;
+            }
+
+            $windows = $this->calendar->windows($candidate['line_id'], $candidate['workstation']?->id);
+            $keys = [$candidate['key'], ...$candidate['related']];
+            $t = $earliest;
+
+            for ($attempt = 0; $attempt < self::MAX_ATTEMPTS; $attempt++) {
+                $t = ResourceCalendar::align($windows, $t);
+                if ($t === null || $t >= $horizonEnd) {
+                    break;
+                }
+                $end = ResourceCalendar::consume($windows, $t, $remaining);
+                if ($end === null) {
+                    break;
+                }
+                $conflict = $this->timeline->conflictEnd($keys, $t, $end);
+                if ($conflict !== null) {
+                    $t = $conflict;
+
+                    continue;
+                }
+
+                if ($best === null || $end < $best['end']) {
+                    $best = ['candidate' => $candidate, 'start' => $t, 'end' => $end, 'duration' => $remaining];
+                }
+                break;
+            }
+        }
+
+        if ($best === null) {
             return $this->unplaced($order, $demand, $sequence, ScheduledOperationStatus::InfeasibleResourceCapacity, [[
                 'code' => 'resource_capacity',
                 'message' => __('The running step cannot finish within the horizon.'),
             ]]);
         }
 
-        return $this->book($order, $demand, $candidate, [
-            'start' => $remaining > 0 ? $start : $earliest,
-            'end' => $remaining > 0 ? $end : $earliest,
+        return $this->book($order, $demand, $best['candidate'], [
+            'start' => $best['start'],
+            'end' => $best['end'],
             'setup' => null,
-            'duration' => $remaining,
+            'duration' => $best['duration'],
             'rule_id' => null,
             'waited' => null,
             'machine_start' => null,

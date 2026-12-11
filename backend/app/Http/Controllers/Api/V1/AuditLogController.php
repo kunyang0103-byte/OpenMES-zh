@@ -5,8 +5,8 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use App\Support\Csv;
-use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Response;
 
 class AuditLogController extends Controller
@@ -16,6 +16,8 @@ class AuditLogController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        abort_unless($request->user()?->hasRole('Admin'), 403);
+
         $request->validate([
             'entity_type' => 'nullable|string',
             'entity_id' => 'nullable|integer',
@@ -27,6 +29,7 @@ class AuditLogController extends Controller
         ]);
 
         $query = AuditLog::with('user')
+            ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
         // Apply filters
@@ -69,12 +72,15 @@ class AuditLogController extends Controller
      */
     public function entity(Request $request): JsonResponse
     {
+        abort_unless($request->user()?->hasRole('Admin'), 403);
+
         $request->validate([
             'entity_type' => 'required|string',
             'entity_id' => 'required|integer',
         ]);
 
-        $auditLogs = AuditLog::where('entity_type', 'like', "%{$request->entity_type}%")
+        $auditLogs = AuditLog::where('tenant_id', $request->user()->tenant_id)
+            ->entity($request->entity_type)
             ->where('entity_id', $request->entity_id)
             ->with('user')
             ->orderBy('created_at', 'desc')
@@ -90,6 +96,8 @@ class AuditLogController extends Controller
      */
     public function export(Request $request)
     {
+        abort_unless($request->user()?->hasRole('Admin'), 403);
+
         $request->validate([
             'entity_type' => 'nullable|string',
             'user_id' => 'nullable|integer',
@@ -98,6 +106,7 @@ class AuditLogController extends Controller
         ]);
 
         $query = AuditLog::with('user')
+            ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
         // Apply same filters as index
@@ -124,7 +133,7 @@ class AuditLogController extends Controller
             $csv .= Csv::row([
                 $log->created_at->toIso8601String(),
                 $log->user ? $log->user->username : 'System',
-                $log->entity_name . ' #' . $log->entity_id,
+                $log->entity_name.' #'.$log->entity_id,
                 $log->action,
                 $log->ip_address ?? 'N/A',
                 $changes,
@@ -133,7 +142,7 @@ class AuditLogController extends Controller
 
         return Response::make($csv, 200, [
             'Content-Type' => 'text/csv',
-            'Content-Disposition' => 'attachment; filename="audit_log_' . date('Y-m-d_H-i-s') . '.csv"',
+            'Content-Disposition' => 'attachment; filename="audit_log_'.date('Y-m-d_H-i-s').'.csv"',
         ]);
     }
 
@@ -143,7 +152,7 @@ class AuditLogController extends Controller
     protected function formatChanges(AuditLog $log): string
     {
         if ($log->action === 'created') {
-            return 'Created with ' . count($log->after_state ?? []) . ' fields';
+            return 'Created with '.count($log->after_state ?? []).' fields';
         }
 
         if ($log->action === 'deleted') {
@@ -156,6 +165,7 @@ class AuditLogController extends Controller
                 $oldValue = $log->before_state[$field] ?? 'null';
                 $changes[] = "{$field}: {$oldValue} -> {$newValue}";
             }
+
             return implode('; ', $changes);
         }
 

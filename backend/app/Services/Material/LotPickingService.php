@@ -55,6 +55,7 @@ class LotPickingService
                     break;
                 }
 
+                $lot->assertUsableForProduction();
                 $take = min($remaining, (float) $lot->quantity_available);
 
                 $picks[] = AllocationLotPick::create([
@@ -116,10 +117,11 @@ class LotPickingService
                 throw new \DomainException(__('Quantities must sum to the required amount'));
             }
 
-            // Lock the chosen lots, scoped to this material + released status.
+            // Lock the chosen lots scoped to this material, then enforce full usability.
             $lots = MaterialLot::whereIn('id', array_keys($lines))
                 ->where('material_id', $material->id)
-                ->released()->lockForUpdate()
+                ->orderBy('id')
+                ->lockForUpdate()
                 ->get()
                 ->keyBy('id');
 
@@ -129,6 +131,7 @@ class LotPickingService
                 if (! $lot) {
                     throw new \DomainException(__('No lots available for this material'));
                 }
+                $lot->assertUsableForProduction();
                 if ($qty > (float) $lot->quantity_available + self::EPSILON) {
                     throw new InsufficientStockException($material, $qty, (float) $lot->quantity_available);
                 }
@@ -165,7 +168,10 @@ class LotPickingService
         // Manual strategy proposes nothing; still order candidates by FEFO so
         // the operator sees the most sensible lots first.
         $orderStrategy = $strategy === 'manual' ? 'fefo' : $strategy;
-        $lots = $this->applyStrategyOrder($this->availableLotsQuery($material->id), $orderStrategy)->get();
+        $lots = $this->applyStrategyOrder($this->availableLotsQuery($material->id), $orderStrategy)
+            ->get()
+            ->reject(fn (MaterialLot $lot) => $lot->isExpired())
+            ->values();
 
         $proposed = [];
         if ($strategy !== 'manual') {
@@ -208,8 +214,11 @@ class LotPickingService
                     continue;
                 }
                 $pick->lot->increment('quantity_available', (float) $pick->picked_qty);
-                if ($pick->lot->status === MaterialLot::STATUS_CONSUMED && (float) $pick->lot->fresh()->quantity_available > 0) {
-                    $pick->lot->update(['status' => MaterialLot::STATUS_RELEASED]);
+                $freshLot = $pick->lot->fresh();
+                if ($freshLot->status === MaterialLot::STATUS_CONSUMED && (float) $freshLot->quantity_available > 0) {
+                    $freshLot->update([
+                        'status' => $freshLot->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED,
+                    ]);
                 }
                 \App\Sync\CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
             }
@@ -246,8 +255,11 @@ class LotPickingService
 
                 if ($pick->lot) {
                     $pick->lot->increment('quantity_available', $take);
-                    if ($pick->lot->status === MaterialLot::STATUS_CONSUMED && (float) $pick->lot->fresh()->quantity_available > 0) {
-                        $pick->lot->update(['status' => MaterialLot::STATUS_RELEASED]);
+                    $freshLot = $pick->lot->fresh();
+                    if ($freshLot->status === MaterialLot::STATUS_CONSUMED && (float) $freshLot->quantity_available > 0) {
+                        $freshLot->update([
+                            'status' => $freshLot->isExpired() ? MaterialLot::STATUS_EXPIRED : MaterialLot::STATUS_RELEASED,
+                        ]);
                     }
                     \App\Sync\CollectionBroadcaster::flush($pick->lot); // increment bypasses model events
                 }
@@ -302,14 +314,16 @@ class LotPickingService
         return $this->applyStrategyOrder(
             $this->availableLotsQuery($materialId)->lockForUpdate(),
             $strategy,
-        )->get();
+        )->get()->reject(fn (MaterialLot $lot) => $lot->isExpired())->values();
     }
 
-    /** Base query for released lots with stock on hand (no lock, no ordering). */
+    /** Base query for released, non-expired, non-stopped lots with stock on hand (no lock, no ordering). */
     private function availableLotsQuery(int $materialId): \Illuminate\Database\Eloquent\Builder
     {
         return MaterialLot::where('material_id', $materialId)
-            ->available();
+            ->available()
+            ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', today()->toDateString()))
+            ->whereNotIn('id', \App\Services\Quality\MaterialLotStopService::stoppedLots());
     }
 
     /**

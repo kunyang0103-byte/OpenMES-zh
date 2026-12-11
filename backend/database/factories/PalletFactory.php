@@ -3,6 +3,7 @@
 namespace Database\Factories;
 
 use App\Enums\PalletStatus;
+use App\Models\Pallet;
 use App\Models\WorkOrder;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
@@ -41,6 +42,9 @@ class PalletFactory extends Factory
 
     public function shipped(): static
     {
-        return $this->state(fn (array $attributes) => ['status' => PalletStatus::Shipped->value]);
+        return $this->state(fn (array $attributes) => [
+            'status' => PalletStatus::Shipped->value,
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
     }
 }

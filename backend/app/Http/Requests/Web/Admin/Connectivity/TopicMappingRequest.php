@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Web\Admin\Connectivity;
 
 use App\Models\TopicMapping;
+use App\Support\WebhookUrlGuard;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -42,14 +43,42 @@ class TopicMappingRequest extends FormRequest
     {
         $validator->after(function ($v) {
             $raw = $this->input('action_params');
+            $decoded = null;
+
             if ($raw !== null && $raw !== '') {
                 $decoded = json_decode($raw, true);
                 if (json_last_error() !== JSON_ERROR_NONE) {
                     $v->errors()->add('action_params', __('Invalid JSON in action parameters.'));
-                } elseif (! is_array($decoded)) {
+
+                    return;
+                }
+                if (! is_array($decoded)) {
                     // A JSON scalar (e.g. "5", true) is valid JSON but not a params
                     // object — reject it so it is never cast to a bogus array.
                     $v->errors()->add('action_params', __('Action parameters must be a JSON object.'));
+
+                    return;
+                }
+            }
+
+            if ($this->input('action_type') === TopicMapping::ACTION_WEBHOOK_FORWARD) {
+                $url = is_array($decoded) ? ($decoded['url'] ?? null) : null;
+                if (! is_string($url) || trim($url) === '') {
+                    $v->errors()->add('action_params', __('Webhook forwarding requires a valid target URL.'));
+
+                    return;
+                }
+
+                $reason = WebhookUrlGuard::reason($url);
+                if ($reason !== null) {
+                    $v->errors()->add('action_params', __($reason));
+                }
+
+                if (is_array($decoded) && array_key_exists('method', $decoded) && $decoded['method'] !== null && $decoded['method'] !== '') {
+                    $method = strtolower(trim((string) $decoded['method']));
+                    if (! in_array($method, ['get', 'post', 'put', 'patch', 'delete'], true)) {
+                        $v->errors()->add('action_params', __('Unsupported webhook HTTP method. Allowed: GET, POST, PUT, PATCH, DELETE.'));
+                    }
                 }
             }
         });

@@ -19,6 +19,7 @@ class FinishedGoodsService
         $station = $this->authorizeStorage($unit, $card, $packing, $actor, $station);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件须通过预装交接办理入库。');
         Execution::eligible($unit, $card);
+        BadPartWorkflowService::assertNoOpenCases($unit);
         Execution::require($unit->serial_no && $card->fqc_at && ($packing || $card->completed_at), '请先完成逐台 FQC 签放行。');
         $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $binCode)->where('is_active', true)->first();
         Execution::require($location?->warehouse?->is_active && $location->warehouse->acceptsProducts(), '请扫描已启用的成品库位。');
@@ -86,6 +87,7 @@ class FinishedGoodsService
         foreach ($units as $card) {
             $unit = SerialUnit::lockForUpdate()->findOrFail($card->serial_unit_id);
             Execution::eligible($unit, $card);
+            BadPartWorkflowService::assertNoOpenCases($unit);
             $plan = Execution::plan($card->release_id);
             app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
             if (RouteRequirements::packStep($plan)) {
@@ -107,6 +109,7 @@ class FinishedGoodsService
             return null;
         }
         Execution::eligible($unit, $card);
+        BadPartWorkflowService::assertNoOpenCases($unit);
         $pending = Execution::pendingSteps($card, $plan);
         $complete = $pending === [] && $card->completed_at;
         $ready = array_column($pending, 'number') === [$packing['number']] && Execution::readyStep($card, $plan, $packing['number']) !== null;
@@ -150,6 +153,7 @@ class FinishedGoodsService
         $card = Execution::card($unit);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件通过通用预装流程并入主线。');
         Execution::eligible($unit, $card);
+        BadPartWorkflowService::assertNoOpenCases($unit);
         app(UnitProductionService::class)->verifyFinalAssembly($unit, Execution::plan($card->release_id));
         Execution::require($card->fqc_at && DB::table('execution_stock_units as u')->join('stock_documents as d', 'd.id', '=', 'u.stock_document_id')
             ->where('u.card_id', $card->id)->where('d.status', StockDocument::STATUS_POSTED)->exists(), '整机须已签放行并完成成品入库。');

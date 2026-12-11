@@ -506,13 +506,21 @@ class UnitProductionService
 
     public function refreshProgress(WorkOrder $order, Batch $batch): void
     {
+        $order = WorkOrder::whereKey($order->id)->lockForUpdate()->firstOrFail();
         $this->refreshBatchProgress($order, $batch);
         $total = WorkOrderPlanService::completedCards($order)->count();
-        $order->update(['produced_qty' => $total, 'status' => $total >= $order->planned_qty ? 'DONE' : 'IN_PROGRESS']);
+        $updates = ['produced_qty' => $total];
+        if (! in_array($order->status, [...WorkOrder::HELD_STATUSES, ...WorkOrder::TERMINAL_STATUSES], true)
+            && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true)
+            && $total >= $order->planned_qty) {
+            $updates['status'] = WorkOrder::STATUS_DONE;
+        }
+        $order->update($updates);
     }
 
     public function refreshBatchProgress(WorkOrder $order, Batch $batch): void
     {
+        $batch = Batch::whereKey($batch->id)->lockForUpdate()->firstOrFail();
         $cards = DB::table('execution_cards')->where('batch_id', $batch->id);
         $release = (clone $cards)->value('release_id');
         $plan = $release ? Execution::plan($release) : null;
@@ -531,7 +539,11 @@ class UnitProductionService
         }
         $produced = WorkOrderPlanService::completedCards($order)->where('c.batch_id', $batch->id)->count();
         $settled = app(WorkOrderPlanService::class)->settledBatchCards($batch);
-        $batch->update(['produced_qty' => $produced, 'status' => $settled >= $batch->target_qty ? 'DONE' : 'IN_PROGRESS']);
+        $batchUpdates = ['produced_qty' => $produced];
+        if ($batch->status !== Batch::STATUS_CANCELLED) {
+            $batchUpdates['status'] = $settled >= $batch->target_qty ? Batch::STATUS_DONE : Batch::STATUS_IN_PROGRESS;
+        }
+        $batch->update($batchUpdates);
     }
 
     public function bindingStep(SerialUnit $unit, object $card, array $plan, array $context, User $actor): array
@@ -575,21 +587,21 @@ class UnitProductionService
         app(RouteRequirements::class)->assertFeedersReady($card, $next);
         $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true, shiftSupport: $shiftSupport);
         $qty = (float) ($context['quantity'] ?? 1);
-        Execution::require($qty > 0 && is_finite($qty) && round($qty, 3) === $qty, '绑定数量无效。');
+        Execution::require($qty > 0 && is_finite($qty) && round($qty, 4) === $qty, '绑定数量无效。');
         $inventory = $this->stepMaterials->forOrder($unit->workOrder);
         $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->first(fn ($row) => (int) $row['id'] === (int) $item['id'] && $row['revision'] === $item['revision']);
         if ($lot) {
             Execution::require($lot->material->tracking_type !== 'serial' || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件来源批次已被隔离或拒收。');
             Execution::require($this->materials->netSigned($unit->work_order_id, $lot->id, $approvalId, $card->release_id) >=
-                round($this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id) + ($already ? 0 : $qty), 3), '该批次未按此用途签收或签收量不足。');
+                round($this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id) + ($already ? 0 : $qty), 4), '该批次未按此用途签收或签收量不足。');
         } else {
             Execution::require(($component->extra_data['revision'] ?? null) === $item['revision']
                 && $component->status === SerialUnit::STATUS_COMPLETED, '子件版本或完工状态不符。');
             Execution::require($already, '本工序零件须先办理对应批次的发料和实收签收。');
         }
         $equivalent = $approval ? $this->substitutes->equivalent($approval, $qty) : $qty;
-        Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $equivalent), 3) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
+        Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $equivalent), 4) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
         if (! $already) {
             app(StationActionSequence::class)->assertReady($unit, $card, $next, 'material_bind');
             $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $next['number'], $inventory, $card->id));

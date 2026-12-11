@@ -8,7 +8,12 @@ use App\Models\MachineEvent;
 use App\Models\ProductionDowntime;
 use App\Models\QualityCheck;
 use App\Models\WorkstationState;
+use Illuminate\Console\Events\CommandFinished;
+use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Events\TransactionRolledBack;
+use Illuminate\Foundation\Http\Events\RequestHandled;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessed;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 
@@ -84,7 +89,30 @@ class ShiftMonitorBroadcaster
         // queue worker means its channel goes permanently silent after a single
         // failed transaction. The rolled-back writes never happened, so dropping
         // the whole window is right: there is nothing left to announce.
-        Event::listen(TransactionRolledBack::class, fn () => self::$queued = []);
+        Event::listen(TransactionRolledBack::class, fn () => self::reset());
+        Event::listen(TransactionCommitted::class, function (TransactionCommitted $e): void {
+            if (self::atCommitBoundary($e->connection)) {
+                self::reset();
+            }
+        });
+        Event::listen([JobProcessed::class, JobFailed::class, CommandFinished::class, RequestHandled::class], function (): void {
+            if (self::atCommitBoundary(DB::connection())) {
+                self::reset();
+            }
+        });
+    }
+
+    public static function reset(): void
+    {
+        self::$queued = [];
+    }
+
+    private static function atCommitBoundary($connection): bool
+    {
+        $level = $connection->transactionLevel();
+
+        return $level === 0
+            || (app()->bound('db.transactions') && app('db.transactions')->afterCommitCallbacksShouldBeExecuted($level));
     }
 
     /**

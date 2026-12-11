@@ -2,6 +2,7 @@
 
 use App\Http\Middleware\EnsureMesJsonResponse;
 use App\Http\Middleware\RedirectMesBrowserEntry;
+use App\Http\Middleware\RequestIdMiddleware;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -35,6 +36,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $middleware->prepend(\App\Http\Middleware\DynamicCors::class);
         // Run even for errors that occur before the router or web session.
         $middleware->prepend(EnsureMesJsonResponse::class);
+        $middleware->prepend(RequestIdMiddleware::class);
         $middleware->validateCsrfTokens(except: [
             'install/*',
             'broadcasting/auth',
@@ -70,6 +72,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         // sanctum guard when the default web guard isn't populated.
         $middleware->api(append: [
             \App\Http\Middleware\ApplyPlantTimezone::class,
+            \App\Http\Middleware\SetLocale::class,
             \App\Http\Middleware\LogRequest::class,
             // Same rule as the web group. Without it the block would apply to
             // the browser and not to the mobile app or an integration, which

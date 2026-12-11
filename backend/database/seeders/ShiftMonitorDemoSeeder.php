@@ -463,7 +463,7 @@ class ShiftMonitorDemoSeeder extends Seeder
         int $elapsed,
         bool $isLive = true,
     ): void {
-        $reasons = DowntimeReason::pluck('id', 'code');
+        $reasons = DowntimeReason::where('tenant_id', $this->tenantId())->pluck('id', 'code')->all();
         $now = Carbon::now();
 
         // Collected and written per window rather than row by row. A segment
@@ -552,14 +552,14 @@ class ShiftMonitorDemoSeeder extends Seeder
      * One downtime row, ready for the bulk insert in writeStates().
      *
      * @param  array<string, mixed>  $segment
-     * @param  \Illuminate\Support\Collection<string, int>  $reasons
+     * @param  array<string, int>  $reasons
      * @return array<string, mixed>
      */
     private function downtimeRow(
         Workstation $workstation,
         ShiftWindow $window,
         array $segment,
-        $reasons,
+        array &$reasons,
         Carbon $from,
         ?Carbon $to,
         Carbon $now,
@@ -572,10 +572,10 @@ class ShiftMonitorDemoSeeder extends Seeder
             ? 'scheduled_break'
             : ($unclassified ? 'AUTO-STOP' : $segment['reason']);
 
-        $reasonId = $reasons[$code] ?? DowntimeReason::firstOrCreate(
-            ['code' => 'AUTO-STOP'],
+        $reasonId = $reasons[$code] ?? ($reasons['AUTO-STOP'] ??= DowntimeReason::firstOrCreate(
+            ['code' => 'AUTO-STOP', 'tenant_id' => $this->tenantId()],
             ['name' => 'Machine stopped (auto)', 'kind' => 'unplanned', 'is_active' => true],
-        )->id;
+        )->id);
 
         return [
             'tenant_id' => $this->tenantId(),

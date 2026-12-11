@@ -89,8 +89,8 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@openmmes.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin1234!}
       LOG_CHANNEL: ${LOG_CHANNEL:-stack}
-      LOG_STACK: ${LOG_STACK:-single}
-      LOG_LEVEL: ${LOG_LEVEL:-debug}
+      LOG_STACK: ${LOG_STACK:-daily}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       # Server-side sessions — NOT the "cookie" driver (which spawns a cookie per
       # session id and bloats request headers). See .env.example.
       SESSION_DRIVER: ${SESSION_DRIVER:-database}
@@ -105,6 +105,12 @@ services:
       REVERB_SCHEME: ${REVERB_SCHEME:-http}
     expose:
       - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -216,7 +222,6 @@ services:
         condition: service_healthy
     volumes:
       - backend_storage:/var/www/html/storage
-      - backend_cache:/var/www/html/bootstrap/cache
     restart: unless-stopped
     networks:
       - openmmes-network
@@ -278,7 +283,6 @@ services:
         condition: service_healthy
     volumes:
       - backend_storage:/var/www/html/storage
-      - backend_cache:/var/www/html/bootstrap/cache
     restart: unless-stopped
     networks:
       - openmmes-network
@@ -307,7 +311,8 @@ services:
       # Docker Desktop defines this already; on Linux it has to be mapped.
       - "host.docker.internal:host-gateway"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - openmmes-network
@@ -364,7 +369,6 @@ services:
         condition: service_healthy
     volumes:
       - backend_storage:/var/www/html/storage
-      - backend_cache:/var/www/html/bootstrap/cache
     restart: unless-stopped
     networks:
       - openmmes-network
@@ -384,7 +388,8 @@ services:
     environment:
       DOMAIN: ${DOMAIN:-localhost}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - openmmes-network

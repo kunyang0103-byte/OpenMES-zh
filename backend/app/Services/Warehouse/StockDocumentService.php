@@ -8,7 +8,9 @@ use App\Models\StockDocument;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Models\WorkOrder;
 use App\Services\Material\StockMovementService;
+use App\Support\Units\UnitNormalizer;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -48,6 +50,8 @@ class StockDocumentService
     {
         $lines = $attributes['lines'] ?? [];
         unset($attributes['lines']);
+        $sourceKey = $attributes['source_key'] ?? null;
+        unset($attributes['source_key']);
 
         if ($lines === []) {
             throw ValidationException::withMessages([
@@ -66,7 +70,7 @@ class StockDocumentService
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                return DB::transaction(function () use ($attributes, $lines, $type, $warehouse, $user) {
+                return DB::transaction(function () use ($attributes, $lines, $type, $warehouse, $user, $sourceKey) {
                     $document = StockDocument::create([
                         ...$attributes,
                         'warehouse_id' => $warehouse->id,
@@ -74,6 +78,10 @@ class StockDocumentService
                         'status' => StockDocument::STATUS_DRAFT,
                         'created_by_id' => $attributes['created_by_id'] ?? $user?->id,
                     ]);
+
+                    if ($sourceKey !== null) {
+                        $document->forceFill(['source_key' => $sourceKey])->save();
+                    }
 
                     foreach (array_values($lines) as $index => $line) {
                         $document->lines()->create([
@@ -85,6 +93,10 @@ class StockDocumentService
                     return $document->load('lines');
                 });
             } catch (UniqueConstraintViolationException $e) {
+                if ($sourceKey !== null && str_contains(strtolower($e->getMessage()), 'source_key')) {
+                    throw $e;
+                }
+
                 if ($attempt >= $attempts) {
                     throw $e;
                 }
@@ -99,6 +111,10 @@ class StockDocumentService
     public function post(StockDocument $document, ?User $user = null): StockDocument
     {
         return DB::transaction(function () use ($document, $user) {
+            if ($document->work_order_id !== null) {
+                WorkOrder::where('id', $document->work_order_id)->lockForUpdate()->first();
+            }
+
             // Re-read under a row lock and only then judge the status: checking it
             // outside the transaction lets two concurrent posts both pass the guard
             // and apply the same lines twice.
@@ -129,6 +145,8 @@ class StockDocumentService
                 ]);
             }
 
+            $this->lockEntitiesForDocument($document);
+
             app(\App\Services\Execution\FinishedGoodsService::class)->validateDocument($document);
             foreach ($document->lines as $line) {
                 $this->applyLine($document, $line, reverse: false, user: $user);
@@ -151,6 +169,10 @@ class StockDocumentService
     public function cancel(StockDocument $document, ?User $user = null, ?string $reason = null): StockDocument
     {
         return DB::transaction(function () use ($document, $user, $reason) {
+            if ($document->work_order_id !== null) {
+                WorkOrder::where('id', $document->work_order_id)->lockForUpdate()->first();
+            }
+
             // Same reason as post(): the status decides whether stock is reversed,
             // so it must be read under the lock that guards the reversal.
             $locked = StockDocument::where('id', $document->getKey())->lockForUpdate()->first();
@@ -168,8 +190,10 @@ class StockDocumentService
             $document = $locked;
 
             if ($document->isPosted()) {
-                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document);
                 $document->load('lines');
+                $this->lockEntitiesForDocument($document);
+
+                app(\App\Services\Execution\FinishedGoodsService::class)->reverse($document);
 
                 foreach ($document->lines as $line) {
                     $this->applyLine($document, $line, reverse: true, user: $user);
@@ -246,7 +270,8 @@ class StockDocumentService
             return;
         }
 
-        $signed = $document->direction() * (float) $line->quantity * ($reverse ? -1 : 1);
+        $signed = round($document->direction() * (float) ($line->getRawOriginal('quantity') ?? $line->quantity) * ($reverse ? -1 : 1), 4);
+        $issuing = ! $reverse && $signed < 0;
 
         $material = $document->isMaterialDocument() && $line->material_id !== null
             ? Material::find($line->material_id)
@@ -254,9 +279,7 @@ class StockDocumentService
 
         // Before anything moves: an issue the stock cannot cover is refused here, not
         // rolled back after the balances have already been written.
-        if ($material) {
-            $this->guardNegativeStock($document, $material, $signed);
-        }
+        $this->guardNegativeStock($document, $line, $material, $signed, $issuing);
 
         $this->adjustWarehouseStock($document, $line, $signed);
 
@@ -279,7 +302,7 @@ class StockDocumentService
         );
 
         if ($line->material_lot_id !== null) {
-            $this->adjustLot($line->material_lot_id, $signed, (int) $line->material_id, ! $reverse && $signed < 0);
+            $this->adjustLot($line->material_lot_id, $signed, (int) $line->material_id, $issuing);
         }
     }
 
@@ -333,7 +356,8 @@ class StockDocumentService
             throw ValidationException::withMessages(['lines' => '该批次已质量停用，不能过账发料。']);
         }
 
-        $lot->quantity_available = max(0, round((float) $lot->quantity_available + $signed, 4));
+        $currentAvailable = (float) ($lot->getRawOriginal('quantity_available') ?? $lot->quantity_available ?? 0);
+        $lot->quantity_available = round($currentAvailable + $signed, 4);
 
         // A lot drained by an issue is consumed; returning stock to an emptied
         // lot makes it usable again.
@@ -348,15 +372,89 @@ class StockDocumentService
 
     /**
      * Honour the system-wide "block negative stock" setting, the same switch the
-     * material allocation and shop-floor consumption paths respect.
-     *
-     * Both views of the stock are checked, because either can be the short one: the
-     * plant may hold plenty of a material while the warehouse this document issues
-     * from holds none of it.
+     * material allocation and shop-floor consumption paths respect, plus lot release/expiry
+     * rules when issuing from a specific lot.
      */
-    private function guardNegativeStock(StockDocument $document, Material $material, float $signed): void
+    private function guardNegativeStock(StockDocument $document, $line, ?Material $material, float $signed, bool $issuing): void
     {
-        if ($signed >= 0 || ! $this->warehouseStock->blocksNegativeStock()) {
+        $blocksNegative = $this->warehouseStock->blocksNegativeStock();
+
+        if ($material === null) {
+            if ($signed >= 0 || ! $blocksNegative || $line->product_type_id === null) {
+                return;
+            }
+
+            $productBalance = $this->warehouseStock->lockOrCreate([
+                'warehouse_id' => $document->warehouse_id,
+                'product_type_id' => $line->product_type_id,
+            ]);
+            $productAvailable = (float) ($productBalance->getRawOriginal('quantity') ?? $productBalance->quantity ?? 0);
+
+            if (round($productAvailable + $signed, 4) < 0) {
+                throw ValidationException::withMessages([
+                    'lines' => sprintf(
+                        '过账后仓库 %s 中成品库存将低于 0（当前可用 %s）。',
+                        $document->warehouse?->code ?? $document->warehouse_id,
+                        $productAvailable
+                    ),
+                ]);
+            }
+
+            return;
+        }
+
+        if ($line->material_lot_id !== null) {
+            $lot = MaterialLot::where('id', $line->material_lot_id)->lockForUpdate()->first();
+
+            if ($lot && (int) $lot->material_id === (int) $material->id) {
+                if ($issuing) {
+                    if (\App\Services\Quality\MaterialLotStopService::isStopped($lot->id)) {
+                        throw ValidationException::withMessages(['lines' => '该批次已质量停用，不能过账发料。']);
+                    }
+
+                    if ($lot->status !== MaterialLot::STATUS_RELEASED) {
+                        throw ValidationException::withMessages([
+                            'lines' => sprintf('批次 %s 状态为「%s」，仅已放行批次可过账发料。', $lot->lot_number ?? $lot->id, $lot->status),
+                        ]);
+                    }
+
+                    if ($lot->isExpired()) {
+                        throw ValidationException::withMessages([
+                            'lines' => sprintf('批次 %s 已过有效期，不能过账发料。', $lot->lot_number ?? $lot->id),
+                        ]);
+                    }
+                }
+
+                if ($signed < 0 && $blocksNegative) {
+                    $lotAvailable = (float) ($lot->getRawOriginal('quantity_available') ?? $lot->quantity_available ?? 0);
+                    if (round($lotAvailable + $signed, 4) < 0) {
+                        throw ValidationException::withMessages([
+                            'lines' => sprintf('批次 %s 可用数量不足（当前 %s，需要 %s）。', $lot->lot_number ?? $lot->id, $lotAvailable, abs($signed)),
+                        ]);
+                    }
+
+                    $lotWarehouse = $this->warehouseStock->lockOrCreate([
+                        'warehouse_id' => $document->warehouse_id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => $lot->id,
+                    ]);
+                    $lotWarehouseQty = (float) ($lotWarehouse->getRawOriginal('quantity') ?? $lotWarehouse->quantity ?? 0);
+                    if (round($lotWarehouseQty + $signed, 4) < 0) {
+                        throw ValidationException::withMessages([
+                            'lines' => sprintf(
+                                '仓库 %s 中批次 %s 库存不足（当前 %s，需要 %s）。',
+                                $document->warehouse?->code ?? $document->warehouse_id,
+                                $lot->lot_number ?? $lot->id,
+                                $lotWarehouseQty,
+                                abs($signed)
+                            ),
+                        ]);
+                    }
+                }
+            }
+        }
+
+        if ($signed >= 0 || ! $blocksNegative) {
             return;
         }
 
@@ -367,24 +465,112 @@ class StockDocumentService
             'warehouse_id' => $document->warehouse_id,
             'material_id' => $material->id,
         ]);
+        $bulkAvailable = (float) ($balance->getRawOriginal('quantity') ?? $balance->quantity ?? 0);
 
-        if ((float) $balance->quantity + $signed < 0) {
+        if (round($bulkAvailable + $signed, 4) < 0) {
             throw ValidationException::withMessages([
                 'lines' => __('Posting would drive :material below zero at :warehouse (:available available).', [
                     'material' => $material->code,
                     'warehouse' => $document->warehouse?->code ?? $document->warehouse_id,
-                    'available' => (float) $balance->quantity,
+                    'available' => $bulkAvailable,
                 ]),
             ]);
         }
 
-        if ((float) $material->stock_quantity + $signed < 0) {
+        $globalAvailable = (float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0);
+
+        if (round($globalAvailable + $signed, 4) < 0) {
             throw ValidationException::withMessages([
                 'lines' => __('Posting would drive :material below zero stock (:available available).', [
                     'material' => $material->code,
-                    'available' => (float) $material->stock_quantity,
+                    'available' => $globalAvailable,
                 ]),
             ]);
+        }
+    }
+
+    /**
+     * Lock materials, lots, and warehouse stock rows in deterministic canonical order before mutating.
+     */
+    private function lockEntitiesForDocument(StockDocument $document): void
+    {
+        $activeLines = $document->lines->reject(fn ($line) => (bool) $line->booked_at_source);
+        $isMaterial = $document->isMaterialDocument();
+
+        if ($isMaterial) {
+            $materialIds = $activeLines->pluck('material_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->sort()
+                ->values();
+
+            if ($materialIds->isNotEmpty()) {
+                Material::whereIn('id', $materialIds)->orderBy('id')->lockForUpdate()->get();
+            }
+
+            $lotIds = $activeLines->pluck('material_lot_id')
+                ->filter()
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->sort()
+                ->values();
+
+            if ($lotIds->isNotEmpty()) {
+                MaterialLot::whereIn('id', $lotIds)->orderBy('id')->lockForUpdate()->get();
+            }
+        }
+
+        $slots = [];
+        foreach ($activeLines as $line) {
+            $materialId = $isMaterial ? ($line->material_id !== null ? (int) $line->material_id : null) : null;
+            $productTypeId = $isMaterial ? null : ($line->product_type_id !== null ? (int) $line->product_type_id : null);
+            $lotId = $isMaterial && $line->material_lot_id !== null ? (int) $line->material_lot_id : null;
+
+            if ($materialId === null && $productTypeId === null) {
+                continue;
+            }
+
+            $bulkKey = sprintf('%d:%d:%d:0', $document->warehouse_id, $materialId ?? 0, $productTypeId ?? 0);
+            $slots[$bulkKey] = [
+                'warehouse_id' => $document->warehouse_id,
+                'material_id' => $materialId,
+                'product_type_id' => $productTypeId,
+                'material_lot_id' => null,
+                'unit' => $line->unit_of_measure,
+            ];
+
+            if ($lotId !== null) {
+                $lotKey = sprintf('%d:%d:%d:%d', $document->warehouse_id, $materialId ?? 0, $productTypeId ?? 0, $lotId);
+                $slots[$lotKey] = [
+                    'warehouse_id' => $document->warehouse_id,
+                    'material_id' => $materialId,
+                    'product_type_id' => $productTypeId,
+                    'material_lot_id' => $lotId,
+                    'unit' => $line->unit_of_measure,
+                ];
+            }
+        }
+
+        uasort($slots, static fn (array $a, array $b): int => [
+            $a['warehouse_id'],
+            $a['material_id'] ?? 0,
+            $a['product_type_id'] ?? 0,
+            $a['material_lot_id'] ?? 0,
+        ] <=> [
+            $b['warehouse_id'],
+            $b['material_id'] ?? 0,
+            $b['product_type_id'] ?? 0,
+            $b['material_lot_id'] ?? 0,
+        ]);
+
+        foreach ($slots as $slot) {
+            $this->warehouseStock->lockOrCreate([
+                'warehouse_id' => $slot['warehouse_id'],
+                'material_id' => $slot['material_id'],
+                'product_type_id' => $slot['product_type_id'],
+                'material_lot_id' => $slot['material_lot_id'],
+            ], $slot['unit']);
         }
     }
 
@@ -398,14 +584,39 @@ class StockDocumentService
     private function normaliseLine(array $line, StockDocument $document): array
     {
         $isMaterial = $document->isMaterialDocument();
+        $materialId = $isMaterial ? ($line['material_id'] ?? null) : null;
+        $quantity = round(abs((float) ($line['quantity'] ?? 0)), 4);
+
+        if ($quantity <= 0) {
+            throw ValidationException::withMessages([
+                'lines' => '单据明细数量必须大于 0。',
+            ]);
+        }
+
+        $unit = isset($line['unit_of_measure']) ? trim((string) $line['unit_of_measure']) : null;
+        $unit = $unit === '' ? null : $unit;
+
+        if ($isMaterial && $materialId !== null && $unit !== null) {
+            $material = Material::find($materialId);
+            if ($material && ! UnitNormalizer::forCurrentTenant()->same($unit, $material->unit_of_measure)) {
+                throw ValidationException::withMessages([
+                    'lines' => sprintf(
+                        '物料 %s 的计量单位「%s」与基础单位「%s」不一致。',
+                        $material->code,
+                        $unit,
+                        $material->unit_of_measure
+                    ),
+                ]);
+            }
+        }
 
         return [
-            'material_id' => $isMaterial ? ($line['material_id'] ?? null) : null,
+            'material_id' => $materialId,
             'product_type_id' => $isMaterial ? null : ($line['product_type_id'] ?? null),
             'material_lot_id' => $isMaterial ? ($line['material_lot_id'] ?? null) : null,
             'lot_number' => $line['lot_number'] ?? null,
-            'quantity' => abs((float) ($line['quantity'] ?? 0)),
-            'unit_of_measure' => $line['unit_of_measure'] ?? null,
+            'quantity' => $quantity,
+            'unit_of_measure' => $unit,
             'booked_at_source' => $isMaterial && (bool) ($line['booked_at_source'] ?? false),
             'notes' => $line['notes'] ?? null,
         ];

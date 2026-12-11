@@ -4,8 +4,8 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\EventLog;
-use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 class EventLogController extends Controller
 {
@@ -14,6 +14,8 @@ class EventLogController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        abort_unless($request->user()?->hasRole('Admin'), 403);
+
         $request->validate([
             'event_type' => 'nullable|string',
             'entity_type' => 'nullable|string',
@@ -25,6 +27,7 @@ class EventLogController extends Controller
         ]);
 
         $query = EventLog::with('user')
+            ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
         // Apply filters
@@ -63,12 +66,15 @@ class EventLogController extends Controller
      */
     public function entity(Request $request): JsonResponse
     {
+        abort_unless($request->user()?->hasRole('Admin'), 403);
+
         $request->validate([
             'entity_type' => 'required|string',
             'entity_id' => 'required|integer',
         ]);
 
         $eventLogs = EventLog::entity($request->entity_type, $request->entity_id)
+            ->where('tenant_id', $request->user()->tenant_id)
             ->with('user')
             ->orderBy('created_at', 'desc')
             ->get();

@@ -2,15 +2,22 @@
 
 namespace App\Services\Production;
 
+use App\Exceptions\InsufficientStockException;
 use App\Models\Batch;
 use App\Models\Material;
 use App\Models\Pallet;
+use App\Models\StockDocument;
 use App\Models\StockMovement;
 use App\Models\User;
+use App\Models\Warehouse;
+use App\Models\WorkOrder;
 use App\Services\Material\BomService;
 use App\Services\Material\StockMovementService;
+use App\Services\Warehouse\WarehouseStockService;
+use App\Support\ModuleRegistry;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Milestone (backflush) consumption: when a pallet is created, declare the
@@ -31,6 +38,7 @@ class PalletBackflushService
     public function __construct(
         private readonly StockMovementService $stockMovements,
         private readonly BomService $bomService,
+        private readonly ?WarehouseStockService $warehouseStock = null,
     ) {}
 
     /** Whether milestone backflush on pallet creation is enabled. */
@@ -66,9 +74,12 @@ class PalletBackflushService
             return collect();
         }
 
-        // Lock the batch row so two concurrent pallet creates can't both pass the
-        // once-per-batch guard and double-deduct stock.
+        // Lock the work order (if present) then batch row so two concurrent pallet creates
+        // can't both pass the once-per-batch guard and double-deduct stock.
         return DB::transaction(function () use ($pallet, $batch, $user) {
+            if ($pallet->work_order_id) {
+                WorkOrder::query()->whereKey($pallet->work_order_id)->lockForUpdate()->first();
+            }
             Batch::withTrashed()->whereKey($batch->id)->lockForUpdate()->first();
 
             if ($this->batchAlreadyBackflushed($batch, $pallet)) {
@@ -122,22 +133,105 @@ class PalletBackflushService
 
         $pallet->loadMissing('workOrder');
         $rows = $this->bomService->calculateFromSnapshot($pallet->workOrder?->process_snapshot ?? [], $quantity);
-        $materialIds = collect($rows)->pluck('material_id')->filter()->unique();
+        $materialIds = collect($rows)->pluck('material_id')
+            ->filter()
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->sort()
+            ->values();
         if ($materialIds->isEmpty()) {
             return collect();
         }
 
-        // Preload the materials in one query (no find()-in-loop).
-        $materials = Material::whereIn('id', $materialIds)->get()->keyBy('id');
+        return DB::transaction(function () use ($rows, $materialIds, $pallet, $user) {
+            $workOrder = $pallet->work_order_id
+                ? WorkOrder::query()->whereKey($pallet->work_order_id)->lockForUpdate()->first()
+                : null;
 
-        return DB::transaction(function () use ($rows, $materials, $pallet, $user) {
+            if ($workOrder) {
+                if ($workOrder->consumption_mode !== null && $workOrder->consumption_mode !== 'backflush') {
+                    throw ValidationException::withMessages([
+                        'consumption_mode' => sprintf('工单 %s 已采用「%s」消耗模式，不能进行托盘倒冲扣料。', $workOrder->order_no, $workOrder->consumption_mode),
+                    ]);
+                }
+
+                if ($workOrder->consumption_mode === null) {
+                    if (StockDocument::query()
+                        ->where('work_order_id', $workOrder->id)
+                        ->where('type', StockDocument::TYPE_MATERIAL_ISSUE)
+                        ->where('status', '<>', StockDocument::STATUS_CANCELLED)
+                        ->whereNotNull('source_key')
+                        ->exists()) {
+                        throw ValidationException::withMessages([
+                            'consumption_mode' => sprintf('工单 %s 已生成自动领料单，不能再进行托盘倒冲扣料。', $workOrder->order_no),
+                        ]);
+                    }
+
+                    $workOrder->forceFill(['consumption_mode' => 'backflush'])->save();
+                }
+            }
+
+            $materials = Material::whereIn('id', $materialIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $warehouse = ModuleRegistry::isModuleEnabled('warehouse')
+                ? Warehouse::resolveDefault(Warehouse::KIND_RAW_MATERIAL)
+                : null;
+            $warehouseStockService = $this->warehouseStock ?? app(WarehouseStockService::class);
+            $blocksNegative = $warehouseStockService->blocksNegativeStock();
+
+            $warehouseBalances = collect();
+            if ($warehouse) {
+                foreach ($materialIds as $materialId) {
+                    $warehouseBalances[$materialId] = $warehouseStockService->lockOrCreate([
+                        'warehouse_id' => $warehouse->id,
+                        'material_id' => $materialId,
+                        'material_lot_id' => null,
+                    ], $materials->get($materialId)?->unit_of_measure);
+                }
+            }
+
+            $requiredByMaterial = [];
+            foreach ($rows as $item) {
+                $required = round((float) ($item['required_qty'] ?? 0), 4);
+                $materialId = isset($item['material_id']) ? (int) $item['material_id'] : null;
+                $material = $materialId ? $materials->get($materialId) : null;
+                if (! $material || $required <= 0) {
+                    continue;
+                }
+                $requiredByMaterial[$materialId] = round(($requiredByMaterial[$materialId] ?? 0.0) + $required, 4);
+            }
+
+            if ($blocksNegative) {
+                foreach ($requiredByMaterial as $materialId => $requiredTotal) {
+                    $material = $materials->get($materialId);
+                    $globalAvail = (float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0);
+                    if (round($globalAvail - $requiredTotal, 4) < 0) {
+                        throw new InsufficientStockException($material, $requiredTotal, max(0.0, $globalAvail));
+                    }
+                    if ($warehouse && $warehouseBalances->has($materialId)) {
+                        $whBalance = $warehouseBalances->get($materialId);
+                        $whAvail = (float) ($whBalance->getRawOriginal('quantity') ?? $whBalance->quantity ?? 0);
+                        if (round($whAvail - $requiredTotal, 4) < 0) {
+                            throw new InsufficientStockException($material, $requiredTotal, max(0.0, $whAvail));
+                        }
+                    }
+                }
+            }
+
             $movements = collect();
 
             foreach ($rows as $item) {
-                $required = (float) ($item['required_qty'] ?? 0);
+                $required = round((float) ($item['required_qty'] ?? 0), 4);
                 $material = $materials->get($item['material_id'] ?? null);
                 if (! $material || $required <= 0) {
                     continue;
+                }
+
+                if ($warehouse) {
+                    $warehouseStockService->adjust([
+                        'warehouse_id' => $warehouse->id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => null,
+                    ], -$required, $material->unit_of_measure);
                 }
 
                 $movements->push($this->stockMovements->record(
@@ -148,6 +242,7 @@ class PalletBackflushService
                     StockMovement::SOURCE_PALLET,
                     $pallet->id,
                     'Backflush on pallet '.$pallet->pallet_no,
+                    warehouseId: $warehouse?->id,
                 ));
             }
 

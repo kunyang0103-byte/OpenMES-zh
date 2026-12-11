@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -173,15 +173,93 @@ fn find_free_port(host: &str, preferred: u16) -> Result<u16, String> {
 }
 
 fn lan_ips() -> Vec<String> {
-    let out = Command::new("hostname").arg("-I").output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .filter(|ip| ip.contains('.'))
-            .map(|s| s.to_string())
-            .collect(),
-        Err(_) => vec![],
+    let mut ips = Vec::new();
+    // Probe the OS routing table via non-sending UDP connect (works across Windows/macOS/Linux).
+    for target in ["192.0.2.1:80", "10.255.255.254:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            let s = v4.to_string();
+                            if !ips.contains(&s) {
+                                ips.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    if !ips.is_empty() {
+        return ips;
+    }
+
+    // Platform fallback when offline / isolated without a default route.
+    #[cfg(target_os = "linux")]
+    if let Ok(trie) = fs::read_to_string("/proc/net/fib_trie") {
+        let mut prev_ip: Option<String> = None;
+        for line in trie.lines() {
+            let trimmed = line.trim();
+            if let Some(candidate) = trimmed.strip_prefix("|-- ") {
+                prev_ip = Some(candidate.trim().to_string());
+                continue;
+            }
+            if trimmed.contains("/32 host LOCAL") {
+                if let Some(candidate) = prev_ip.take() {
+                    if let Ok(IpAddr::V4(v4)) = candidate.parse::<IpAddr>() {
+                        if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() {
+                            let s = v4.to_string();
+                            if !ips.contains(&s) {
+                                ips.push(s);
+                            }
+                        }
+                    }
+                }
+            } else if !trimmed.starts_with("/32") {
+                prev_ip = None;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Command::new("ifconfig").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("inet ") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(IpAddr::V4(v4)) = tok.parse::<IpAddr>() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            let s = v4.to_string();
+                            if !ips.contains(&s) {
+                                ips.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(out) = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.IPAddress }",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(IpAddr::V4(v4)) = line.trim().parse::<IpAddr>() {
+                if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() {
+                    let s = v4.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
+                    }
+                }
+            }
+        }
+    }
+    ips
 }
 
 // ── Auto-detekcja środowiska ─────────────────────────────────────────────────
@@ -768,6 +846,12 @@ fn php_download_url() -> Result<(&'static str, &'static str), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if cfg!(target_arch = "aarch64") {
+            return Ok((
+                "https://dl.static-php.dev/static-php-cli/common/php-8.3-cli-macos-aarch64.tar.gz",
+                "tar.gz",
+            ));
+        }
         return Ok((
             "https://dl.static-php.dev/static-php-cli/common/php-8.3-cli-macos-x86_64.tar.gz",
             "tar.gz",
@@ -1272,13 +1356,53 @@ fn prune_backups(dir: &Path, keep: usize) {
     }
 }
 
-/// Resolves the self-contained package URL from the release feed. The live feed
-/// (getopenmes.com) mirrors the GitHub release API: the downloadable `.zip` is an
-/// entry in `assets[]` (`download_url`), not a top-level field. A top-level
-/// `zip_url` is still honoured first for forward-compatibility.
+fn is_allowed_update_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = host.to_ascii_lowercase();
+    host == "github.com"
+        || host == "getopenmes.com"
+        || host.ends_with(".getopenmes.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Resolves the self-contained package URL from the release feed, requiring
+/// HTTPS and an allowlisted OpenMES/GitHub host.
 fn pick_zip_url(json: &serde_json::Value) -> Option<String> {
     if let Some(u) = json.get("zip_url").and_then(|v| v.as_str()) {
-        return Some(u.to_string());
+        return is_allowed_update_url(u).then(|| u.to_string());
     }
     let assets = json.get("assets").and_then(|v| v.as_array())?;
     let is_self_contained = |name: &str| {
@@ -1289,6 +1413,7 @@ fn pick_zip_url(json: &serde_json::Value) -> Option<String> {
         a.get("download_url")
             .or_else(|| a.get("browser_download_url"))
             .and_then(|v| v.as_str())
+            .filter(|u| is_allowed_update_url(u))
             .map(str::to_string)
     };
     assets
@@ -1303,12 +1428,31 @@ fn pick_zip_url(json: &serde_json::Value) -> Option<String> {
         .or_else(|| assets.first().and_then(&url_of))
 }
 
-/// Optional integrity hash from the feed (top-level or on the matched asset).
-/// The current feed omits it, so verification is best-effort.
+/// Required integrity hash from the feed (top-level `sha256` or on the matched
+/// asset via `sha256` / `digest`). Returns `None` if absent or malformed.
 fn pick_sha256(json: &serde_json::Value) -> Option<String> {
-    json.get("sha256")
+    if let Some(raw) = json.get("sha256").and_then(|v| v.as_str()) {
+        return normalize_sha256(raw);
+    }
+    let assets = json.get("assets").and_then(|v| v.as_array())?;
+    let is_self_contained = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        n.starts_with("openmmes-") && n.ends_with(".zip")
+    };
+    let asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .map(is_self_contained)
+                .unwrap_or(false)
+        })
+        .or_else(|| assets.first())?;
+    asset
+        .get("sha256")
+        .or_else(|| asset.get("digest"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_lowercase())
+        .and_then(normalize_sha256)
 }
 
 /// Check the release feed and compare against the installed version.
@@ -1345,12 +1489,17 @@ async fn update_check(app: AppHandle) -> Result<UpdateInfo, String> {
 /// Download → verify → extract → stop → migrate → atomic swap → start, with
 /// rollback on failure. Progress is streamed via the `update-progress` event.
 #[tauri::command]
-async fn update_apply(app: AppHandle, state: State<'_, ServerState>) -> Result<String, String> {
-    run_update_apply(app.clone(), &state)
+async fn update_apply(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ServerState>();
+        run_update_apply(app.clone(), &state)
+    })
+    .await
+    .map_err(|e| format!("Błąd zadania aktualizacji: {e}"))?
 }
 
-/// Sync core of update_apply. All steps are blocking (php/fs), so no async is
-/// needed; the IPC command is a thin async wrapper around this.
+/// Sync core of update_apply. All steps are blocking (php/fs), so update_apply
+/// runs this inside `spawn_blocking`.
 fn run_update_apply(app: AppHandle, state: &ServerState) -> Result<String, String> {
     let php = resolve_php(&app)?;
 
@@ -1369,8 +1518,16 @@ fn run_update_apply(app: AppHandle, state: &ServerState) -> Result<String, Strin
         return Ok(format!("Już aktualne ({current})."));
     }
     let zip_url = pick_zip_url(&json)
-        .ok_or("Serwer aktualizacji nie wskazał paczki self-contained (openmmes-*.zip).")?;
-    let expected_sha = pick_sha256(&json);
+        .ok_or("Serwer aktualizacji nie wskazał prawidłowej paczki self-contained (HTTPS z zaufanej domeny).")?;
+    let expected_sha = pick_sha256(&json).ok_or_else(|| {
+        emit_update(
+            &app,
+            "failed",
+            "Brak wymaganej sumy kontrolnej SHA-256 — aktualizację przerwano.",
+            100,
+        );
+        "Serwer aktualizacji nie przekazał wymaganej sumy kontrolnej SHA-256 — aktualizację przerwano.".to_string()
+    })?;
 
     let data = data_dir(&app);
     let target = data.join("backend");
@@ -1400,13 +1557,11 @@ fn run_update_apply(app: AppHandle, state: &ServerState) -> Result<String, Strin
         format!("Pobieranie nie powiodło się: {e}")
     })?;
 
-    if let Some(exp) = &expected_sha {
-        emit_update(&app, "verifying", "Weryfikacja sumy kontrolnej…", 40);
-        if &got_sha.to_lowercase() != exp {
-            let _ = fs::remove_dir_all(&tmp);
-            emit_update(&app, "failed", "Suma kontrolna się nie zgadza.", 100);
-            return Err("Suma kontrolna pobranej paczki się nie zgadza — aktualizację przerwano.".into());
-        }
+    emit_update(&app, "verifying", "Weryfikacja sumy kontrolnej…", 40);
+    if got_sha.to_lowercase() != expected_sha {
+        let _ = fs::remove_dir_all(&tmp);
+        emit_update(&app, "failed", "Suma kontrolna się nie zgadza.", 100);
+        return Err("Suma kontrolna pobranej paczki się nie zgadza — aktualizację przerwano.".into());
     }
 
     emit_update(&app, "extracting", "Rozpakowywanie…", 55);
@@ -1655,19 +1810,71 @@ mod update_tests {
             pick_zip_url(&feed).as_deref(),
             Some("https://github.com/Mes-Open/OpenMes/releases/download/v0.16.1/openmmes-v0.16.1.zip")
         );
-        assert_eq!(pick_sha256(&feed), None, "live feed omits sha256");
+        assert_eq!(pick_sha256(&feed), None, "omitted sha256 fails closed");
     }
 
     #[test]
     fn top_level_zip_url_takes_precedence() {
+        let digest = "A".repeat(64);
         let feed = serde_json::json!({
             "version": "v1.0.0",
-            "zip_url": "https://example.com/pkg.zip",
-            "sha256": "ABCDEF",
-            "assets": [ { "name": "openmmes-v1.0.0.zip", "download_url": "https://gh/other.zip" } ]
+            "zip_url": "https://getopenmes.com/releases/pkg.zip",
+            "sha256": digest,
+            "assets": [ { "name": "openmmes-v1.0.0.zip", "download_url": "https://github.com/Mes-Open/OpenMes/releases/download/v1.0.0/other.zip" } ]
         });
-        assert_eq!(pick_zip_url(&feed).as_deref(), Some("https://example.com/pkg.zip"));
-        assert_eq!(pick_sha256(&feed).as_deref(), Some("abcdef"), "sha256 lower-cased");
+        assert_eq!(pick_zip_url(&feed).as_deref(), Some("https://getopenmes.com/releases/pkg.zip"));
+        assert_eq!(pick_sha256(&feed).as_deref(), Some("a".repeat(64).as_str()), "sha256 lower-cased");
+    }
+
+    #[test]
+    fn pick_sha256_fails_closed_on_missing_or_malformed_hashes() {
+        assert_eq!(pick_sha256(&serde_json::json!({ "version": "v1.0.0" })), None);
+        assert_eq!(pick_sha256(&serde_json::json!({ "sha256": "" })), None);
+        assert_eq!(pick_sha256(&serde_json::json!({ "sha256": "abcdef" })), None);
+        assert_eq!(pick_sha256(&serde_json::json!({ "sha256": "z".repeat(64) })), None);
+
+        let valid = "0123456789abcdef".repeat(4);
+        let asset_feed = serde_json::json!({
+            "assets": [
+                {
+                    "name": "openmmes-v1.2.0.zip",
+                    "download_url": "https://objects.githubusercontent.com/openmes/pkg.zip",
+                    "digest": format!("sha256:{valid}")
+                }
+            ]
+        });
+        assert_eq!(pick_sha256(&asset_feed).as_deref(), Some(valid.as_str()));
+    }
+
+    #[test]
+    fn pick_zip_url_rejects_untrusted_schemes_and_hosts() {
+        let http_feed = serde_json::json!({
+            "zip_url": "http://github.com/Mes-Open/OpenMes/releases/download/v1.0.0/pkg.zip"
+        });
+        assert_eq!(pick_zip_url(&http_feed), None);
+
+        let evil_host = serde_json::json!({
+            "zip_url": "https://evil.example.com/pkg.zip"
+        });
+        assert_eq!(pick_zip_url(&evil_host), None);
+
+        let userinfo_trick = serde_json::json!({
+            "zip_url": "https://github.com@evil.example.com/pkg.zip"
+        });
+        assert_eq!(pick_zip_url(&userinfo_trick), None);
+
+        let cdn_feed = serde_json::json!({
+            "assets": [
+                {
+                    "name": "openmmes-v1.2.0.zip",
+                    "download_url": "https://objects.githubusercontent.com/github-production-release-asset/openmmes-v1.2.0.zip"
+                }
+            ]
+        });
+        assert_eq!(
+            pick_zip_url(&cdn_feed).as_deref(),
+            Some("https://objects.githubusercontent.com/github-production-release-asset/openmmes-v1.2.0.zip")
+        );
     }
 
     #[test]

@@ -81,6 +81,17 @@ class PalletStockDocumentTest extends TestCase
         app(WorkOrderStockDocumentService::class)->generateForCompletion($this->order);
         $this->assertSame(1, StockDocument::where('work_order_id', $this->order->id)->where('type', StockDocument::TYPE_PRODUCT_RECEIPT)->count());
 
+        // Scrapped unit on the pallet blocks shipping until removed via reopen -> re-close.
+        try {
+            $pallet->update(['status' => PalletStatus::Shipped->value]);
+            $this->fail('A pallet carrying a scrapped unit must not ship.');
+        } catch (\DomainException) {
+        }
+        $pallet->update(['status' => PalletStatus::Open->value]);
+        SerialUnit::where('pallet_id', $pallet->id)->where('status', SerialUnit::STATUS_SCRAPPED)->update(['pallet_id' => null]);
+        $pallet->update(['status' => PalletStatus::Closed->value]);
+        $this->assertSame(1, StockDocument::where('pallet_id', $pallet->id)->where('type', StockDocument::TYPE_PRODUCT_RECEIPT)->count());
+
         $pallet->update(['status' => PalletStatus::Shipped->value]);
         $issue = StockDocument::where('pallet_id', $pallet->id)->where('type', StockDocument::TYPE_PRODUCT_ISSUE)->sole();
         $this->assertSame(StockDocument::STATUS_POSTED, $issue->status);
@@ -100,11 +111,27 @@ class PalletStockDocumentTest extends TestCase
         $this->assertSame(1, StockDocument::where('work_order_id', $this->order->id)->where('type', StockDocument::TYPE_PRODUCT_RECEIPT)->whereNull('pallet_id')->count());
     }
 
-    public function test_a_pallet_shipped_straight_from_open_is_received_before_it_leaves(): void
+    public function test_open_pallet_cannot_ship_directly_and_shipped_pallet_books_missing_receipt_before_issue(): void
     {
-        $this->mode('post');
-        $pallet = $this->pallet();
+        $pallet = Pallet::create(['work_order_id' => $this->order->id, 'qty' => 3, 'status' => PalletStatus::Open->value, 'quality_status' => Pallet::QUALITY_PASS]);
+        foreach (['A', 'B', 'C'] as $sn) {
+            SerialUnit::create(['serial_no' => "SN-$sn", 'work_order_id' => $this->order->id, 'pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_COMPLETED]);
+        }
 
+        $this->mode('post');
+        try {
+            $pallet->update(['status' => PalletStatus::Shipped->value]);
+            $this->fail('Open -> Shipped must be rejected.');
+        } catch (\DomainException) {
+        }
+        $this->assertSame(0, StockDocument::where('pallet_id', $pallet->id)->count());
+
+        // If the pallet was closed while stock documents were off, shipping while on still books receipt before issue.
+        $this->mode('off');
+        $pallet->update(['status' => PalletStatus::Closed->value]);
+        $this->assertSame(0, StockDocument::where('pallet_id', $pallet->id)->count());
+
+        $this->mode('post');
         $pallet->update(['status' => PalletStatus::Shipped->value]);
 
         $this->assertSame([StockDocument::TYPE_PRODUCT_RECEIPT, StockDocument::TYPE_PRODUCT_ISSUE], StockDocument::where('pallet_id', $pallet->id)->orderBy('id')->pluck('type')->all());
@@ -122,8 +149,13 @@ class PalletStockDocumentTest extends TestCase
         $pallet->update(['status' => PalletStatus::Closed->value]);
         $this->assertEquals(3, StockDocument::where('pallet_id', $pallet->id)->sole()->lines()->sum('quantity'), 'the held unit is not received');
 
-        app(\App\Services\Packaging\UnitPackingService::class)->markPalletShipped($pallet);
+        try {
+            app(\App\Services\Packaging\UnitPackingService::class)->markPalletShipped($pallet);
+            $this->fail('Shipping a pallet with held or scrapped units must be rejected.');
+        } catch (\DomainException) {
+        }
         $this->assertSame(SerialUnit::STATUS_BLOCKED, $held->fresh()->status);
+        $this->assertSame(3, SerialUnit::where('pallet_id', $pallet->id)->where('status', SerialUnit::STATUS_COMPLETED)->count());
     }
 
     /**

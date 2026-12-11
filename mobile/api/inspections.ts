@@ -225,7 +225,7 @@ export const completeInspection = (
   payload: CompleteInspectionPayload = {},
 ): Promise<Inspection> =>
   api
-    .patch<ApiEnvelope<Inspection>>(
+    .post<ApiEnvelope<Inspection>>(
       `/api/v1/inspections/${id}/complete`,
       payload,
     )

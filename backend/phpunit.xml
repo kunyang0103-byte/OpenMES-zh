@@ -3,6 +3,8 @@
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
          bootstrap="vendor/autoload.php"
          colors="true"
+         beStrictAboutTestsThatDoNotTestAnything="true"
+         failOnRisky="true"
 >
     <testsuites>
         <testsuite name="Unit">
@@ -35,5 +37,9 @@
         <!-- The suite must never be able to phone home, whatever APP_ENV says. -->
         <env name="OPENMES_TELEMETRY" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <env name="REVERB_APP_ID" value="openmes"/>
+        <env name="REVERB_APP_KEY" value="openmeskey"/>
+        <env name="REVERB_APP_SECRET" value="openmessecret"/>
+        <env name="REVERB_HOST" value="reverb"/>
     </php>
 </phpunit>

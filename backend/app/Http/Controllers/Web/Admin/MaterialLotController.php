@@ -10,8 +10,11 @@ use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\MaterialSource;
 use App\Services\Quality\MaterialHoldService;
+use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class MaterialLotController extends Controller
@@ -160,7 +163,53 @@ class MaterialLotController extends Controller
     public function update(Request $request, MaterialLot $materialLot)
     {
         $data = $this->validateLot($request, $materialLot);
-        $materialLot->update($data);
+        unset($data['quantity_available']);
+
+        DB::transaction(function () use ($materialLot, $data) {
+            $locked = MaterialLot::whereKey($materialLot->id)->lockForUpdate()->firstOrFail();
+
+            if ($data['status'] !== $locked->status) {
+                if (MaterialLotStopService::isStopped($locked->id)) {
+                    throw ValidationException::withMessages([
+                        'status' => '此批次有质量停用单，须从停用单本人签署放行。',
+                    ]);
+                }
+
+                if ($locked->status === MaterialLot::STATUS_QUARANTINE) {
+                    throw ValidationException::withMessages([
+                        'status' => '隔离中的批次须通过质量放行流程解除隔离，不能直接修改状态。',
+                    ]);
+                }
+
+                if ($locked->status === MaterialLot::STATUS_REJECTED) {
+                    throw ValidationException::withMessages([
+                        'status' => '已拒收批次为终态，不能变更状态。',
+                    ]);
+                }
+
+                if ($locked->status === MaterialLot::STATUS_EXPIRED
+                    && in_array($data['status'], [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)) {
+                    throw ValidationException::withMessages([
+                        'status' => '已过期批次不能重新放行或转为已领用。',
+                    ]);
+                }
+
+                if ($locked->status === MaterialLot::STATUS_RECEIVED
+                    && in_array($data['status'], [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)) {
+                    throw ValidationException::withMessages([
+                        'status' => '待检批次须通过检验判定或质量放行流程启用，不能直接修改为已放行。',
+                    ]);
+                }
+
+                if ($data['status'] === MaterialLot::STATUS_RELEASED && $locked->isExpired()) {
+                    throw ValidationException::withMessages([
+                        'status' => '已过期批次不能修改为已放行。',
+                    ]);
+                }
+            }
+
+            $locked->update($data);
+        }, 3);
 
         return $this->saved($request, redirect()->route('admin.material-lots.index'), __('Material lot updated.'));
     }

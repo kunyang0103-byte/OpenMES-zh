@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Mes\Engineering;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Api\Mes\Engineering\ApplyBlueprintRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\RouteRequest;
@@ -132,14 +133,10 @@ class RouteVersionController extends Controller
         return Api::ok($library->listing());
     }
 
-    public function applyBlueprint(Request $request, ProductRevision $revision): JsonResponse
+    public function applyBlueprint(ApplyBlueprintRequest $request, ProductRevision $revision): JsonResponse
     {
         $actor = $request->user();
-        Execution::authorize($actor, Execution::ENGINEER);
-        $data = $request->validate([
-            'blueprint' => 'required|string|max:64|in:'.implode(',', RouteBlueprintLibrary::IDS),
-            'line_id' => 'nullable|integer|min:1',
-        ]);
+        $data = $request->validated();
         $draft = $this->designs->applyBlueprint($revision, $actor, $data['blueprint'], isset($data['line_id']) ? (int) $data['line_id'] : null);
 
         return Api::ok($this->draft($draft) + ['inspection' => $this->inspect($revision, $draft, $actor)]);

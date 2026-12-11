@@ -9,10 +9,12 @@
 /** Light ("Geist White") palette — mirrors :root --om-* in backend app.css. */
 const LIGHT = {
     // Surfaces
+    page: '#E9E8E3',
     bg: '#F6F5F1',
     panel: '#FBFAF8',
     card: '#FFFFFF',
     chip: '#F1EFEA',
+    selected: '#FCF6F3',
     selectedRow: '#FCF6F3',
 
     // Hairlines
@@ -28,6 +30,7 @@ const LIGHT = {
     // Foreground on ink surfaces (primary buttons, active nav) — flips in
     // dark mode since ink itself flips light (web --om-on-ink).
     onInk: '#FFFFFF',
+    inkHover: '#000000',
 
     // Accent
     accent: '#EA5A2B',
@@ -70,10 +73,12 @@ const LIGHT = {
 
 /** Dark palette — mirrors html.dark --om-* in backend app.css verbatim. */
 const DARK: typeof LIGHT = {
+    page: '#0D0C0B',
     bg: '#131211',
     panel: '#161513',
     card: '#1C1B19',
     chip: '#242220',
+    selected: '#231C18',
     selectedRow: '#231C18',
 
     line: '#2C2A27',
@@ -85,6 +90,7 @@ const DARK: typeof LIGHT = {
     faintest: '#3A3833',
 
     onInk: '#131211',
+    inkHover: '#FFFFFF',
 
     accent: '#F2632F',
     accentBg: 'rgba(242, 99, 47, 0.16)',

@@ -22,9 +22,9 @@ class MaterialService
         if (isset($filters['search'])) {
             $search = $filters['search'];
             $query->where(function ($q) use ($search) {
-                $q->where('code', 'ilike', "%{$search}%")
-                    ->orWhere('name', 'ilike', "%{$search}%")
-                    ->orWhere('external_code', 'ilike', "%{$search}%");
+                $q->whereContains('code', $search)
+                    ->orWhereContains('name', $search)
+                    ->orWhereContains('external_code', $search);
             });
         }
 

@@ -90,9 +90,30 @@ class MaterialLot extends Model
     protected static function booted(): void
     {
         static::updating(function (self $lot) {
-            if ($lot->isDirty('status') && in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)) {
-                \App\Services\Execution\Execution::require(! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id),
-                    '此批次有质量停用单，须从停用单本人签署放行。');
+            if ($lot->isDirty('status')) {
+                $original = $lot->getOriginal('status');
+
+                \App\Services\Execution\Execution::require(
+                    $original !== self::STATUS_REJECTED || $lot->status === self::STATUS_REJECTED,
+                    '已拒收批次为终态，不能变更为其他状态。',
+                );
+
+                \App\Services\Execution\Execution::require(
+                    ! ($original === self::STATUS_EXPIRED && in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)),
+                    '已过期批次不能重新放行或转为已领用。',
+                );
+
+                \App\Services\Execution\Execution::require(
+                    ! ($lot->status === self::STATUS_RELEASED && $lot->isExpired()),
+                    '批次已过有效期，不能变更为已放行状态。',
+                );
+
+                if (in_array($lot->status, [self::STATUS_RELEASED, self::STATUS_CONSUMED], true)) {
+                    \App\Services\Execution\Execution::require(
+                        ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id),
+                        '此批次有质量停用单，须从停用单本人签署放行。',
+                    );
+                }
             }
         });
         static::deleting(fn (self $lot) => \App\Services\Execution\Execution::require(
@@ -188,8 +209,35 @@ class MaterialLot extends Model
 
     public function isAvailable(): bool
     {
-        return $this->status === self::STATUS_RELEASED && (float) $this->quantity_available > 0
+        return $this->status === self::STATUS_RELEASED
+            && (float) $this->quantity_available > 0
+            && ! $this->isExpired()
             && ! \App\Services\Quality\MaterialLotStopService::isStopped($this->id);
+    }
+
+    /**
+     * Assert that this lot is released (or already issued to a controlled order),
+     * not under an active quality stop, and not expired.
+     *
+     * @throws \DomainException
+     */
+    public function assertUsableForProduction(bool $allowConsumed = false): void
+    {
+        $allowedStatuses = $allowConsumed
+            ? [self::STATUS_RELEASED, self::STATUS_CONSUMED]
+            : [self::STATUS_RELEASED];
+
+        if (! in_array($this->status, $allowedStatuses, true)) {
+            throw new \DomainException("批次 {$this->lot_number} 当前状态为 {$this->status}，不可投入生产。");
+        }
+
+        if ($this->id !== null && \App\Services\Quality\MaterialLotStopService::isStopped((int) $this->id)) {
+            throw new \DomainException(\App\Services\Quality\MaterialLotStopService::MESSAGE);
+        }
+
+        if ($this->isExpired()) {
+            throw new \DomainException("批次 {$this->lot_number} 已过有效期，不可投入生产。");
+        }
     }
 
     public function isExpired(): bool
@@ -226,9 +274,7 @@ class MaterialLot extends Model
             throw new \InvalidArgumentException('Consume quantity must be positive.');
         }
 
-        if (\App\Services\Quality\MaterialLotStopService::isStopped($this->id)) {
-            throw new \DomainException('该批次已质量停用，不能耗用。');
-        }
+        $this->assertUsableForProduction();
         $available = (float) $this->quantity_available;
         if ($quantity > $available) {
             throw new \DomainException(sprintf(

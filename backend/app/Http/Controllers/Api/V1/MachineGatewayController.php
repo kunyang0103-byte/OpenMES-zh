@@ -14,8 +14,8 @@ use App\Services\Machine\WorkstationStateMachine;
 use App\Support\MachineTime;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -123,15 +123,27 @@ class MachineGatewayController extends Controller
             }
 
             $eventId = isset($r['event_id']) && $r['event_id'] !== '' ? (string) $r['event_id'] : null;
-            $receipt = $eventId !== null ? $this->receiptKey($machineConnection, $eventId) : null;
-            if ($receipt !== null && Cache::has($receipt)) {
-                $duplicates++;
-
-                continue;
-            }
 
             try {
-                $this->ingestor->ingest($tag, $r['value'], MachineTime::parse($r['ts'] ?? null), $eventId);
+                $outcome = DB::transaction(function () use ($machineConnection, $tag, $r, $eventId) {
+                    if ($eventId !== null) {
+                        $inserted = DB::table('machine_signal_receipts')->insertOrIgnore([
+                            'machine_connection_id' => $machineConnection->id,
+                            'event_id' => $eventId,
+                            'machine_tag_id' => $tag->id,
+                            'created_at' => now(),
+                        ]);
+
+                        if ($inserted === 0) {
+                            return 'duplicate';
+                        }
+                    }
+
+                    $this->ingestor->ingest($tag, $r['value'], MachineTime::parse($r['ts'] ?? null), $eventId);
+                    $machineConnection->increment('messages_received');
+
+                    return 'accepted';
+                });
             } catch (\InvalidArgumentException $e) {
                 $rejected[] = ['index' => $index, 'tag_id' => $tag->id, 'event_id' => $eventId, 'error' => $e->getMessage()];
                 Log::warning('Machine reading rejected', ['machine_connection_id' => $machineConnection->id, 'tag_id' => $tag->id, 'error' => $e->getMessage()]);
@@ -139,20 +151,16 @@ class MachineGatewayController extends Controller
                 continue;
             }
 
-            if ($receipt !== null) {
-                Cache::put($receipt, true, now()->addDay());
+            if ($outcome === 'duplicate') {
+                $duplicates++;
+
+                continue;
             }
-            $machineConnection->increment('messages_received');
+
             $accepted++;
         }
 
         return response()->json(['accepted' => $accepted, 'duplicates' => $duplicates, 'rejected' => $rejected]);
-    }
-
-    /** Remembers an ingested event_id long enough to outlast any gateway retry. */
-    private function receiptKey(MachineConnection $connection, string $eventId): string
-    {
-        return 'machine-reading:'.$connection->id.':'.hash('sha256', $eventId);
     }
 
     /**

@@ -2,17 +2,24 @@
 
 namespace App\Services\Schedule;
 
+use App\Enums\ScheduledOperationStatus;
 use App\Models\Line;
 use App\Models\MaintenanceEvent;
 use App\Models\MaintenanceSchedule;
 use App\Models\ProcessTemplate;
 use App\Models\ScheduleChangeLog;
+use App\Models\ScheduledOperation;
 use App\Models\Shift;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderPlacement;
 use App\Models\Workstation;
+use App\Services\Schedule\Finite\ResourceCalendar;
 use App\Services\WorkOrder\WorkOrderService;
+use App\Support\TenantContext;
 use Carbon\Carbon;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 /**
  * The planner's shared brain: board assembly, placement writes, audit log and
@@ -319,17 +326,32 @@ class SchedulePlannerService
         ]);
     }
 
-    public function updateOrder(WorkOrder $workOrder, array $input, bool $force = false): array
-    {
-        return \Illuminate\Support\Facades\DB::transaction(function () use ($workOrder, $input, $force) {
+    /**
+     * @param  iterable<int, ScheduledOperation>|null  $operations  per-operation placements when applying a finite schedule
+     * @param  list<int>  $ignoreOrderIds  orders moving together in the same batch apply
+     */
+    public function updateOrder(
+        WorkOrder $workOrder,
+        array $input,
+        bool $force = false,
+        ?iterable $operations = null,
+        array $ignoreOrderIds = [],
+    ): array {
+        return DB::transaction(function () use ($workOrder, $input, $force, $operations, $ignoreOrderIds) {
+            $this->acquireTenantLock($workOrder);
             $workOrder->setRawAttributes(WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
 
-            return $this->updateOrderLocked($workOrder, $input, $force);
+            return $this->updateOrderLocked($workOrder, $input, $force, $operations, $ignoreOrderIds);
         });
     }
 
-    private function updateOrderLocked(WorkOrder $workOrder, array $input, bool $force): array
-    {
+    private function updateOrderLocked(
+        WorkOrder $workOrder,
+        array $input,
+        bool $force,
+        ?iterable $operations = null,
+        array $ignoreOrderIds = [],
+    ): array {
         $data = [];
         foreach (['line_id', 'due_date', 'week_number', 'shift_number', 'end_date', 'end_shift_number'] as $field) {
             if (array_key_exists($field, $input)) {
@@ -353,16 +375,21 @@ class SchedulePlannerService
         $start = array_key_exists('planned_start_at', $data) ? $data['planned_start_at'] : $workOrder->planned_start_at;
         $end = array_key_exists('planned_end_at', $data) ? $data['planned_end_at'] : $workOrder->planned_end_at;
         if ($start && $end && Carbon::parse($end)->lte(Carbon::parse($start))) {
-            throw \Illuminate\Validation\ValidationException::withMessages(['planned_end_at' => __('Planned end must be after planned start.')]);
+            throw ValidationException::withMessages(['planned_end_at' => __('Planned end must be after planned start.')]);
         }
 
-        // Conflict detection: if the resulting interval has both endpoints and a line is
-        // assigned, refuse the update when another active WO on the same line
-        // overlaps the proposed window — unless the caller explicitly forces.
-        // The minute plan lives on the primary placement only; extra segments
-        // are coarse (day + shift) and never carry a minute window.
-        if ($start && $end && $newPrimary !== null) {
-            $conflict = $this->minuteConflictExists($workOrder, [(int) $newPrimary], $start, $end);
+        // Conflict detection: when finite-schedule operations are supplied, check
+        // exact workstation/line conflicts; otherwise check line-level overlap on
+        // the proposed minute window — unless the caller explicitly forces.
+        if ($operations !== null) {
+            if (! $force && $this->operationConflictExists($workOrder, $operations, $ignoreOrderIds)) {
+                return [
+                    'conflict' => true,
+                    'message' => __('This time slot overlaps another work order on the same line.'),
+                ];
+            }
+        } elseif ($start && $end && $newPrimary !== null) {
+            $conflict = $this->minuteConflictExists($workOrder, [(int) $newPrimary], $start, $end, $ignoreOrderIds);
 
             if ($conflict && ! $force) {
                 return [
@@ -374,7 +401,7 @@ class SchedulePlannerService
 
         $endDate = array_key_exists('end_date', $data) ? $data['end_date'] : $workOrder->end_date;
         if ($start && $endDate && Carbon::parse($endDate)->startOfDay()->lt(Carbon::parse($start)->startOfDay())) {
-            throw \Illuminate\Validation\ValidationException::withMessages(['end_date' => __('End date cannot precede planned start.')]);
+            throw ValidationException::withMessages(['end_date' => __('End date cannot precede planned start.')]);
         }
 
         $workOrder->update($data);
@@ -427,7 +454,8 @@ class SchedulePlannerService
      */
     public function resizeOrder(WorkOrder $workOrder, array $input, bool $force = false): array
     {
-        return \Illuminate\Support\Facades\DB::transaction(function () use ($workOrder, $input, $force) {
+        return DB::transaction(function () use ($workOrder, $input, $force) {
+            $this->acquireTenantLock($workOrder);
             $workOrder->setRawAttributes(WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
 
             return $this->resizeOrderLocked($workOrder, $input, $force);
@@ -507,7 +535,9 @@ class SchedulePlannerService
      */
     public function undoChange(ScheduleChangeLog $change): bool
     {
-        return \Illuminate\Support\Facades\DB::transaction(function () use ($change) {
+        return DB::transaction(function () use ($change) {
+            $tenantId = WorkOrder::whereKey($change->work_order_id)->value('tenant_id');
+            $this->acquireTenantLock(tenantId: $tenantId !== null ? (int) $tenantId : null);
             $order = WorkOrder::whereKey($change->work_order_id)->lockForUpdate()->first();
             $change->setRelation('workOrder', $order);
 
@@ -596,21 +626,297 @@ class SchedulePlannerService
     }
 
     /**
-     * Does any other active, minute-planned order overlap the proposed window
-     * on one of the given lines? Minute windows always live on an order's
-     * primary line — extra segments are coarse and never conflict here.
+     * Does any other active order overlap the proposed window on one of the
+     * given lines — via cross-line/same-line committed operations, un-operationed
+     * minute plans, or extra coarse placements?
+     *
+     * @param  list<int>  $lineIds
+     * @param  list<int>  $ignoreOrderIds
      */
-    public function minuteConflictExists(WorkOrder $workOrder, array $lineIds, string $startAt, string $endAt): bool
-    {
-        return WorkOrder::query()
+    public function minuteConflictExists(
+        WorkOrder $workOrder,
+        array $lineIds,
+        CarbonInterface|string $startAt,
+        CarbonInterface|string $endAt,
+        array $ignoreOrderIds = [],
+    ): bool {
+        $lineIds = array_values(array_unique(array_filter(array_map('intval', $lineIds))));
+        if ($lineIds === []) {
+            return false;
+        }
+
+        $start = Carbon::parse($startAt);
+        $end = Carbon::parse($endAt);
+        if ($end->lte($start)) {
+            return false;
+        }
+
+        $excludedIds = array_values(array_unique(array_map('intval', [$workOrder->id, ...$ignoreOrderIds])));
+        $placedStatuses = [
+            ScheduledOperationStatus::Scheduled->value,
+            ScheduledOperationStatus::ScheduledLate->value,
+        ];
+
+        $operationConflict = ScheduledOperation::committed()
+            ->whereNotIn('work_order_id', $excludedIds)
+            ->whereIn('status', $placedStatuses)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->where('planned_start_at', '<', $end)
+            ->where('planned_end_at', '>', $start)
+            ->where(fn ($q) => $q
+                ->whereIn('line_id', $lineIds)
+                ->orWhereHas('workstation', fn ($ws) => $ws->whereIn('line_id', $lineIds)))
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->exists();
+
+        if ($operationConflict) {
+            return true;
+        }
+
+        $withCommittedOps = ScheduledOperation::committed()
+            ->whereIn('status', $placedStatuses)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->distinct()
+            ->select('work_order_id');
+
+        $workOrderConflict = WorkOrder::query()
             ->whereIn('line_id', $lineIds)
-            ->where('id', '!=', $workOrder->id)
+            ->whereNotIn('id', $excludedIds)
+            ->whereNotIn('id', $withCommittedOps)
             ->whereIn('status', WorkOrder::ACTIVE_STATUSES)
             ->whereNotNull('planned_start_at')
             ->whereNotNull('planned_end_at')
-            ->where('planned_start_at', '<', $endAt)
-            ->where('planned_end_at', '>', $startAt)
+            ->where('planned_start_at', '<', $end)
+            ->where('planned_end_at', '>', $start)
             ->exists();
+
+        if ($workOrderConflict) {
+            return true;
+        }
+
+        return $this->extraPlacementOverlaps($lineIds, $excludedIds, $start, $end);
+    }
+
+    /**
+     * Check resource-level conflicts (workstation or whole-line) for a set of
+     * scheduled operations against existing committed operations, un-operationed
+     * work orders, and extra placements outside $ignoreOrderIds.
+     *
+     * @param  iterable<int, ScheduledOperation>  $operations
+     * @param  list<int>  $ignoreOrderIds
+     */
+    public function operationConflictExists(WorkOrder $workOrder, iterable $operations, array $ignoreOrderIds = []): bool
+    {
+        $excludedIds = array_values(array_unique(array_map('intval', [$workOrder->id, ...$ignoreOrderIds])));
+        $placedStatuses = [
+            ScheduledOperationStatus::Scheduled->value,
+            ScheduledOperationStatus::ScheduledLate->value,
+        ];
+        $withCommittedOps = ScheduledOperation::committed()
+            ->whereIn('status', $placedStatuses)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->distinct()
+            ->select('work_order_id');
+        $columns = null;
+
+        foreach ($operations as $op) {
+            if (! $op->status->isScheduled() || $op->planned_start_at === null || $op->planned_end_at === null) {
+                continue;
+            }
+
+            $opStart = Carbon::parse($op->planned_start_at);
+            $opEnd = Carbon::parse($op->planned_end_at);
+            if ($opEnd->lte($opStart)) {
+                continue;
+            }
+
+            $stationId = $op->workstation_id ? (int) $op->workstation_id : null;
+            $lineId = $op->line_id
+                ? (int) $op->line_id
+                : ($op->workstation_id ? (int) Workstation::whereKey($op->workstation_id)->value('line_id') : null);
+
+            $opConflict = ScheduledOperation::committed()
+                ->whereNotIn('work_order_id', $excludedIds)
+                ->whereIn('status', $placedStatuses)
+                ->whereNotNull('planned_start_at')
+                ->whereNotNull('planned_end_at')
+                ->where('planned_start_at', '<', $opEnd)
+                ->where('planned_end_at', '>', $opStart)
+                ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+                ->where(function ($q) use ($stationId, $lineId) {
+                    if ($stationId !== null) {
+                        $q->where('workstation_id', $stationId);
+                        if ($lineId !== null) {
+                            $q->orWhere(fn ($lineOp) => $lineOp
+                                ->whereNull('workstation_id')
+                                ->where('line_id', $lineId));
+                        }
+                    } elseif ($lineId !== null) {
+                        $q->where('line_id', $lineId)
+                            ->orWhereHas('workstation', fn ($ws) => $ws->where('line_id', $lineId));
+                    } else {
+                        $q->whereRaw('1 = 0');
+                    }
+                })
+                ->exists();
+
+            if ($opConflict) {
+                return true;
+            }
+
+            if ($lineId === null) {
+                continue;
+            }
+
+            $unoperationedOrders = WorkOrder::query()
+                ->where('line_id', $lineId)
+                ->whereNotIn('id', $excludedIds)
+                ->whereNotIn('id', $withCommittedOps)
+                ->whereIn('status', WorkOrder::ACTIVE_STATUSES)
+                ->whereNotNull('planned_start_at')
+                ->whereNotNull('planned_end_at')
+                ->where('planned_start_at', '<', $opEnd)
+                ->where('planned_end_at', '>', $opStart)
+                ->get();
+
+            foreach ($unoperationedOrders as $other) {
+                $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+                foreach ($this->orderMinuteWindows($other, $columns) as [$wStart, $wEnd]) {
+                    if ($wStart->lt($opEnd) && $wEnd->gt($opStart)) {
+                        return true;
+                    }
+                }
+            }
+
+            $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+            if ($this->extraPlacementOverlaps([$lineId], $excludedIds, $opStart, $opEnd, $columns)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Time intervals covered by an extra coarse placement segment.
+     *
+     * @param  list<array{start: string, end: string, name: string}>|null  $columns
+     * @return list<array{0: Carbon, 1: Carbon}>
+     */
+    public function placementWindows(WorkOrderPlacement $placement, ?array $columns = null): array
+    {
+        if ($placement->due_date === null) {
+            return [];
+        }
+
+        $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+        if ($columns === []) {
+            return [[
+                $placement->due_date->copy()->startOfDay(),
+                ($placement->end_date ?? $placement->due_date)->copy()->addDay()->startOfDay(),
+            ]];
+        }
+
+        $shift = $placement->shift_number ?? $placement->workOrder?->shift_number;
+        $cells = BoardCells::span(
+            $columns,
+            $placement->due_date->toDateString(),
+            $shift,
+            $placement->end_date?->toDateString(),
+            $placement->end_shift_number,
+        );
+
+        $windows = [];
+        foreach ($cells as [$date, $col]) {
+            $window = BoardCells::window($columns, $date, $col);
+            if ($window !== null) {
+                $windows[] = [ResourceCalendar::toCarbon($window[0]), ResourceCalendar::toCarbon($window[1])];
+            }
+        }
+
+        return $windows;
+    }
+
+    /**
+     * Time intervals occupied by an un-operationed minute-planned or envelope order.
+     *
+     * @param  list<array{start: string, end: string, name: string}>|null  $columns
+     * @return list<array{0: Carbon, 1: Carbon}>
+     */
+    public function orderMinuteWindows(WorkOrder $order, ?array $columns = null): array
+    {
+        if ($order->planned_start_at === null || $order->planned_end_at === null || $order->planned_end_at->lte($order->planned_start_at)) {
+            return [];
+        }
+
+        if (BoardCells::isExactPlan($order)) {
+            return [[$order->planned_start_at->copy(), $order->planned_end_at->copy()]];
+        }
+
+        $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+        $windows = BoardCells::envelopeWindows($columns, $order) ?? [];
+        if ($windows === []) {
+            return [[$order->planned_start_at->copy(), $order->planned_end_at->copy()]];
+        }
+
+        return array_map(
+            fn (array $w) => [ResourceCalendar::toCarbon($w[0]), ResourceCalendar::toCarbon($w[1])],
+            $windows,
+        );
+    }
+
+    /**
+     * @param  list<int>  $lineIds
+     * @param  list<int>  $excludedOrderIds
+     * @param  list<array{start: string, end: string, name: string}>|null  $columns
+     */
+    private function extraPlacementOverlaps(array $lineIds, array $excludedOrderIds, Carbon $start, Carbon $end, ?array $columns = null): bool
+    {
+        $placements = WorkOrderPlacement::query()
+            ->with('workOrder:id,status,shift_number')
+            ->whereIn('line_id', $lineIds)
+            ->when($excludedOrderIds !== [], fn ($q) => $q->whereNotIn('work_order_id', $excludedOrderIds))
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->where('due_date', '<=', $end->copy()->endOfDay())
+            ->where(fn ($q) => $q
+                ->where(fn ($q2) => $q2->whereNull('end_date')->where('due_date', '>=', $start->copy()->subDay()->startOfDay()))
+                ->orWhere('end_date', '>=', $start->copy()->subDay()->toDateString()))
+            ->orderBy('id')
+            ->get();
+
+        if ($placements->isEmpty()) {
+            return false;
+        }
+
+        $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+        foreach ($placements as $placement) {
+            foreach ($this->placementWindows($placement, $columns) as [$wStart, $wEnd]) {
+                if ($wStart->lt($end) && $wEnd->gt($start)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function acquireTenantLock(?WorkOrder $workOrder = null, ?int $tenantId = null): void
+    {
+        if (DB::getDriverName() !== 'pgsql') {
+            return;
+        }
+
+        $tenant = app(TenantContext::class);
+        $resolved = $tenantId
+            ?? ($tenant->isEstablished() ? $tenant->id() : null)
+            ?? $workOrder?->tenant_id
+            ?? auth()->user()?->tenant_id
+            ?? 0;
+
+        DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['finite-schedule:'.(int) $resolved]);
     }
 
     /**

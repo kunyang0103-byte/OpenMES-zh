@@ -5,20 +5,30 @@ import { createSharedChannels } from './sharedChannels';
 // Collections for the same shape share one channel (see sharedChannels.js).
 const channels = createSharedChannels(echo);
 
+const isSeq = (v) => typeof v === 'number' && Number.isFinite(v);
+
 /**
- * A read-only TanStack DB collection synced over Reverb. Used directly by
- * ResourceTable, the shared LiveShapesProvider, and the useSyncedShape hooks.
+ * A read-only TanStack DB collection synced over Reverb using a monotonic
+ * sequence / watermark protocol:
  *
- *   1. fetch the snapshot from /api/collections/{name}; the response also names
- *      the channel to subscribe to (the server decides tenant-vs-global scoping),
- *   2. subscribe to that channel and apply live deltas — "upsert" / "delete",
- *   3. on subscription-confirmed (and every reconnect/resubscribe) re-fetch the
- *      snapshot, so any write that landed before we were subscribed is caught.
+ *   1. Subscribe and buffer live deltas BEFORE fetching the snapshot when the
+ *      channel is known (via `options.channel`, cached shape->channel hint, or
+ *      every reconnect after the first snapshot).
+ *   2. Guard `load()` with `inFlight` (coalescing overlapping reconnects into
+ *      a single follow-up reload) + `generation` counter (discarding responses
+ *      from superseded or cleaned-up loads).
+ *   3. Enforce `watermarkSeq` and per-row `rowSeq` monotonicity so a slow or
+ *      stale snapshot never overwrites newer deltas or resurrects deleted rows.
+ *   4. Replay buffered deltas with `seq > watermarkSeq` in ascending `seq` order
+ *      once the snapshot is applied.
  *
- * Tracks its own key set so the server can send a plain "upsert" without knowing
- * whether the client already holds the row. Read-only: writes go through Laravel.
+ * Read-only: writes go through Laravel.
  */
-export function realtimeCollection(name, getKey = (row) => row.id) {
+export function realtimeCollection(name, getKey = (row) => row.id, options = {}) {
+    const channelManager = options.channels ?? (options.echo ? createSharedChannels(options.echo) : channels);
+    const fetcher = options.fetch ?? fetch;
+    const initialChannel = options.channel ?? channelManager.channelFor?.(name) ?? null;
+
     return createCollection({
         id: name,
         getKey,
@@ -27,15 +37,33 @@ export function realtimeCollection(name, getKey = (row) => row.id) {
             sync: ({ begin, write, commit, markReady }) => {
                 let alive = true;
                 let release = null;
-                const keys = new Set();
+                let activeChannel = initialChannel;
 
-                const onChanged = (e) => {
+                const keys = new Set();
+                const rowSeqs = new Map();
+                let lastWatermarkSeq = -1;
+
+                let generation = 0;
+                let inFlight = false;
+                let buffering = false;
+                let pendingReload = false;
+                let deltaBuffer = [];
+
+                const applyDelta = (e) => {
                     if (!alive || !e?.row) return;
                     const key = getKey(e.row);
+                    const hasSeq = isSeq(e.seq);
+                    if (hasSeq) {
+                        const prevSeq = rowSeqs.get(key) ?? -1;
+                        if (e.seq <= prevSeq) {
+                            return;
+                        }
+                    }
+
                     begin();
                     if (e.op === 'delete') {
                         if (keys.has(key)) {
-                            write({ type: 'delete', value: e.row });
+                            write({ type: 'delete', key });
                             keys.delete(key);
                         }
                     } else {
@@ -43,62 +71,212 @@ export function realtimeCollection(name, getKey = (row) => row.id) {
                         keys.add(key);
                     }
                     commit();
+
+                    if (hasSeq) {
+                        rowSeqs.set(key, e.seq);
+                    }
+                };
+
+                const onChanged = (e) => {
+                    if (!alive || !e?.row) return;
+                    if (buffering) {
+                        deltaBuffer.push(e);
+                        return;
+                    }
+                    applyDelta(e);
                 };
 
                 const subscribe = (ch) => {
+                    if (!ch) return false;
+                    if (release && activeChannel === ch) return false;
+                    if (release && activeChannel !== ch) {
+                        release();
+                        release = null;
+                    }
+                    const alreadyHeld = channelManager.userCount(ch) > 0;
+                    activeChannel = ch;
+                    channelManager.rememberChannel?.(name, ch);
                     // Re-fetch once subscribed (and on every reconnect) so writes
-                    // that landed before subscription aren't lost. Joining a channel
-                    // another collection already holds fires no new subscription —
-                    // the initial load() below covers that case.
-                    release = channels.join(ch, '.changed', onChanged, () => { if (alive) load(); });
+                    // that landed before subscription aren't lost.
+                    release = channelManager.join(ch, '.changed', onChanged, () => {
+                        if (alive) load();
+                    });
+                    return alreadyHeld;
                 };
 
-                const apply = (rows) => {
+                const resetCollectionRows = () => {
+                    if (keys.size > 0) {
+                        begin();
+                        for (const key of keys) {
+                            write({ type: 'delete', key });
+                        }
+                        commit();
+                        keys.clear();
+                    }
+                    rowSeqs.clear();
+                    lastWatermarkSeq = -1;
+                };
+
+                const applySnapshot = (rows, watermarkSeq) => {
+                    const hasWatermark = isSeq(watermarkSeq);
+                    if (hasWatermark && watermarkSeq < lastWatermarkSeq) {
+                        return false;
+                    }
+
                     const fresh = new Set();
                     begin();
                     for (const row of rows) {
                         const key = getKey(row);
-                        write({ type: keys.has(key) ? 'update' : 'insert', value: row });
                         fresh.add(key);
+                        const currentRowSeq = rowSeqs.get(key) ?? -1;
+                        if (hasWatermark && watermarkSeq < currentRowSeq) {
+                            continue;
+                        }
+                        write({ type: keys.has(key) ? 'update' : 'insert', value: row });
+                        keys.add(key);
+                        if (hasWatermark) {
+                            rowSeqs.set(key, watermarkSeq);
+                        }
                     }
-                    for (const key of keys) {
-                        if (!fresh.has(key)) write({ type: 'delete', value: { id: key } });
+
+                    for (const key of Array.from(keys)) {
+                        if (!fresh.has(key)) {
+                            const currentRowSeq = rowSeqs.get(key) ?? -1;
+                            if (hasWatermark && watermarkSeq < currentRowSeq) {
+                                continue;
+                            }
+                            write({ type: 'delete', key });
+                            keys.delete(key);
+                            if (hasWatermark) {
+                                rowSeqs.set(key, watermarkSeq);
+                            }
+                        }
                     }
                     commit();
-                    keys.clear();
-                    for (const k of fresh) keys.add(k);
+
+                    if (hasWatermark) {
+                        lastWatermarkSeq = watermarkSeq;
+                    }
+                    return true;
+                };
+
+                const flushBuffer = (watermarkSeq) => {
+                    const items = deltaBuffer;
+                    deltaBuffer = [];
+                    buffering = false;
+
+                    if (items.length === 0) return;
+
+                    const hasWatermark = isSeq(watermarkSeq);
+                    const sorted = items
+                        .map((delta, idx) => ({ delta, idx }))
+                        .sort((a, b) => {
+                            const aSeq = isSeq(a.delta.seq) ? a.delta.seq : null;
+                            const bSeq = isSeq(b.delta.seq) ? b.delta.seq : null;
+                            if (aSeq !== null && bSeq !== null && aSeq !== bSeq) {
+                                return aSeq - bSeq;
+                            }
+                            return a.idx - b.idx;
+                        });
+
+                    for (const { delta } of sorted) {
+                        if (hasWatermark && isSeq(delta.seq) && delta.seq <= watermarkSeq) {
+                            continue;
+                        }
+                        applyDelta(delta);
+                    }
                 };
 
                 const load = async () => {
+                    if (!alive) return;
+                    if (inFlight) {
+                        pendingReload = true;
+                        return;
+                    }
+
+                    inFlight = true;
+                    const gen = ++generation;
+                    buffering = true;
+                    deltaBuffer = [];
+
+                    // Subscribe before fetching whenever the channel is already
+                    // known so concurrent deltas during the fetch are buffered.
+                    if (!release && activeChannel) {
+                        subscribe(activeChannel);
+                    }
+
+                    let appliedWatermark = lastWatermarkSeq >= 0 ? lastWatermarkSeq : null;
+
                     try {
                         // X-Requested-With keeps this background read out of
                         // the session's "previous URL": without it, a later
                         // back() redirect (language switch, a failed form)
                         // lands the browser on this JSON instead of the page.
-                        const res = await fetch(`/api/collections/${name}`, {
+                        const res = await fetcher(`/api/collections/${name}`, {
                             headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
                             credentials: 'same-origin',
                         });
                         if (!res.ok) throw new Error(`snapshot ${name}: HTTP ${res.status}`);
-                        const { rows, channel } = await res.json();
-                        if (!alive) return;
-                        if (!release && channel) subscribe(channel);
-                        apply(rows);
+                        const { rows, channel, watermarkSeq } = await res.json();
+                        if (!alive || gen !== generation) return;
+
+                        if (channel && activeChannel && channel !== activeChannel) {
+                            resetCollectionRows();
+                            deltaBuffer = [];
+                            subscribe(channel);
+                            pendingReload = true;
+                            return;
+                        }
+
+                        if (!release && channel) {
+                            const alreadyHeld = subscribe(channel);
+                            if (alreadyHeld) {
+                                pendingReload = true;
+                            }
+                        }
+
+                        const snapshotApplied = applySnapshot(rows, watermarkSeq);
+                        if (snapshotApplied && isSeq(watermarkSeq)) {
+                            appliedWatermark = watermarkSeq;
+                        }
+                        flushBuffer(appliedWatermark);
                     } catch (e) {
-                        // Leave whatever we have; don't hang the UI. Surface the
-                        // reason so a failed snapshot (e.g. a 401 auth issue) is
-                        // diagnosable instead of a silently empty list. #193
-                        console.warn(`[live-sync] snapshot for "${name}" failed:`, e?.message ?? e);
+                        if (alive && gen === generation) {
+                            flushBuffer(lastWatermarkSeq >= 0 ? lastWatermarkSeq : null);
+                            // Leave whatever we have; don't hang the UI. Surface the
+                            // reason so a failed snapshot (e.g. a 401 auth issue) is
+                            // diagnosable instead of a silently empty list. #193
+                            console.warn(`[live-sync] snapshot for "${name}" failed:`, e?.message ?? e);
+                        }
                     } finally {
-                        if (alive) markReady();
+                        if (gen === generation) {
+                            buffering = false;
+                            inFlight = false;
+                        }
+                        if (alive) {
+                            markReady();
+                            if (pendingReload && !inFlight) {
+                                pendingReload = false;
+                                load();
+                            }
+                        }
                     }
                 };
 
+                if (activeChannel) {
+                    subscribe(activeChannel);
+                }
                 load();
 
                 return () => {
                     alive = false;
+                    generation++;
+                    inFlight = false;
+                    buffering = false;
+                    pendingReload = false;
+                    deltaBuffer = [];
                     release?.();
+                    release = null;
                 };
             },
         },
@@ -141,7 +319,7 @@ export function staticCollection(id, getKey = (row) => row.id) {
             fresh.add(key);
         }
         for (const key of keys) {
-            if (!fresh.has(key)) write({ type: 'delete', value: { id: key } });
+            if (!fresh.has(key)) write({ type: 'delete', key });
         }
         commit();
         keys.clear();

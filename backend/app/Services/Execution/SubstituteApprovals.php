@@ -131,8 +131,8 @@ class SubstituteApprovals
     public function equivalent(object $approval, float $quantity): float
     {
         $equivalent = $this->project($approval, $quantity);
-        $rounded = round($equivalent, 3);
-        Execution::require(abs($equivalent - $rounded) < 0.0000001, '实物数量按批准比例折算后超出系统支持的三位小数，请按整组替代用量扫码。');
+        $rounded = round($equivalent, 4);
+        Execution::require(abs($equivalent - $rounded) < 0.0000001, '实物数量按批准比例折算后超出系统支持的四位小数，请按整组替代用量扫码。');
 
         return $rounded;
     }
@@ -140,6 +140,11 @@ class SubstituteApprovals
     public function project(object $approval, float $quantity): float
     {
         return $quantity * (float) $approval->primary_quantity / (float) $approval->actual_quantity;
+    }
+
+    public function projectDecimilliunits(?object $approval, int $physicalDecimilliunits): BigRational
+    {
+        return $this->projectMilliunits($approval, $physicalDecimilliunits);
     }
 
     public function projectMilliunits(?object $approval, int $physicalMilliunits): BigRational

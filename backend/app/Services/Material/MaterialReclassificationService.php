@@ -8,6 +8,9 @@ use App\Models\MaterialReclassification;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Services\Quality\MaterialHoldService;
+use App\Services\Warehouse\WarehouseStockService;
+use App\Support\ModuleRegistry;
+use App\Support\Units\UnitNormalizer;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -40,56 +43,129 @@ class MaterialReclassificationService
         ?MaterialLot $sourceLot = null,
         ?string $reason = null,
     ): MaterialReclassification {
+        $qty = round($qty, 4);
         if ($qty <= 0) {
             throw new \InvalidArgumentException('Reclassification quantity must be positive.');
         }
         if ($source->id === $target->id) {
             throw new \DomainException('Source and target material must differ.');
         }
-        if ($sourceLot) {
-            if ($sourceLot->material_id !== $source->id) {
-                throw new \DomainException('The lot does not belong to the source material.');
-            }
-            if ($qty > (float) $sourceLot->quantity_available + 1e-9) {
-                throw new \InvalidArgumentException('Reclassification quantity exceeds the lot available quantity.');
-            }
+        if (filled($source->unit_of_measure)
+            && filled($target->unit_of_measure)
+            && ! UnitNormalizer::forCurrentTenant()->same($source->unit_of_measure, $target->unit_of_measure)) {
+            throw new \DomainException(sprintf(
+                '源物料 %s（%s）与目标物料 %s（%s）计量单位不一致，不能直接转级。',
+                $source->code,
+                $source->unit_of_measure,
+                $target->code,
+                $target->unit_of_measure
+            ));
         }
 
         return DB::transaction(function () use ($source, $target, $qty, $by, $sourceLot, $reason) {
+            $materials = Material::whereIn('id', [$source->id, $target->id])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+            $lockedSource = $materials->get($source->id) ?? $source;
+            $lockedTarget = $materials->get($target->id) ?? $target;
+
+            $lockedLot = null;
+            if ($sourceLot) {
+                $lockedLot = MaterialLot::whereKey($sourceLot->id)->lockForUpdate()->firstOrFail();
+                if ($lockedLot->material_id !== $lockedSource->id) {
+                    throw new \DomainException('The lot does not belong to the source material.');
+                }
+                if ($qty > (float) ($lockedLot->getRawOriginal('quantity_available') ?? $lockedLot->quantity_available) + 1e-9) {
+                    throw new \InvalidArgumentException('Reclassification quantity exceeds the lot available quantity.');
+                }
+            }
+
+            $warehouseStockService = app(WarehouseStockService::class);
+            $syncWarehouse = $lockedLot !== null
+                && $lockedLot->warehouse_id !== null
+                && ModuleRegistry::isModuleEnabled('warehouse');
+
+            if ($warehouseStockService->blocksNegativeStock()) {
+                $sourceStock = (float) ($lockedSource->getRawOriginal('stock_quantity') ?? $lockedSource->stock_quantity ?? 0);
+                if (round($sourceStock - $qty, 4) < 0) {
+                    throw new \DomainException('源物料可用库存不足，不能执行转级。');
+                }
+                if ($syncWarehouse) {
+                    $lotBalance = $warehouseStockService->lockOrCreate([
+                        'warehouse_id' => $lockedLot->warehouse_id,
+                        'material_id' => $lockedSource->id,
+                        'material_lot_id' => $lockedLot->id,
+                    ], $lockedSource->unit_of_measure);
+                    $bulkBalance = $warehouseStockService->lockOrCreate([
+                        'warehouse_id' => $lockedLot->warehouse_id,
+                        'material_id' => $lockedSource->id,
+                        'material_lot_id' => null,
+                    ], $lockedSource->unit_of_measure);
+                    $lotQty = (float) ($lotBalance->getRawOriginal('quantity') ?? $lotBalance->quantity ?? 0);
+                    $bulkQty = (float) ($bulkBalance->getRawOriginal('quantity') ?? $bulkBalance->quantity ?? 0);
+                    if (round($lotQty - $qty, 4) < 0 || round($bulkQty - $qty, 4) < 0) {
+                        throw new \DomainException('仓库或批次库位库存不足，不能执行转级。');
+                    }
+                }
+            }
+
             $record = MaterialReclassification::create([
                 'type' => MaterialReclassification::TYPE_CLASS,
-                'source_material_id' => $source->id,
-                'target_material_id' => $target->id,
-                'source_lot_id' => $sourceLot?->id,
+                'source_material_id' => $lockedSource->id,
+                'target_material_id' => $lockedTarget->id,
+                'source_lot_id' => $lockedLot?->id,
                 'quantity' => $qty,
                 'reason' => $reason,
                 'performed_by' => $by->id,
                 'performed_at' => now(),
             ]);
 
-            $note = $reason ?? 'Reclassified '.$source->code.' → '.$target->code;
+            $note = $reason ?? 'Reclassified '.$lockedSource->code.' → '.$lockedTarget->code;
+
+            if ($syncWarehouse) {
+                $warehouseId = $lockedLot->warehouse_id;
+                $warehouseStockService->adjust([
+                    'warehouse_id' => $warehouseId,
+                    'material_id' => $lockedSource->id,
+                    'material_lot_id' => $lockedLot->id,
+                ], -$qty, $lockedSource->unit_of_measure);
+                $warehouseStockService->adjust([
+                    'warehouse_id' => $warehouseId,
+                    'material_id' => $lockedSource->id,
+                    'material_lot_id' => null,
+                ], -$qty, $lockedSource->unit_of_measure);
+                $warehouseStockService->adjust([
+                    'warehouse_id' => $warehouseId,
+                    'material_id' => $lockedTarget->id,
+                    'material_lot_id' => null,
+                ], $qty, $lockedTarget->unit_of_measure);
+            }
 
             $this->stockMovements->record(
-                $source,
+                $lockedSource,
                 StockMovement::TYPE_RECLASSIFY,
                 -$qty,
                 user: $by,
                 sourceType: StockMovement::SOURCE_RECLASSIFICATION,
                 sourceId: $record->id,
                 reason: $note,
+                warehouseId: $syncWarehouse ? $lockedLot->warehouse_id : null,
             );
             $this->stockMovements->record(
-                $target,
+                $lockedTarget,
                 StockMovement::TYPE_RECLASSIFY,
                 $qty,
                 user: $by,
                 sourceType: StockMovement::SOURCE_RECLASSIFICATION,
                 sourceId: $record->id,
                 reason: $note,
+                warehouseId: $syncWarehouse ? $lockedLot->warehouse_id : null,
             );
 
-            if ($sourceLot) {
-                $sourceLot->consume($qty); // decrements available; flips to CONSUMED when empty
+            if ($lockedLot) {
+                $lockedLot->consume($qty); // decrements available; flips to CONSUMED when empty
             }
 
             return $record->fresh();
@@ -144,8 +220,22 @@ class MaterialReclassificationService
                     if (in_array($lot->status, [MaterialLot::STATUS_CONSUMED, MaterialLot::STATUS_REJECTED], true)) {
                         throw new \DomainException("Cannot reject a {$lot->status} lot.");
                     }
-                    $remaining = (float) $lot->quantity_available;
+                    $remaining = round((float) ($lot->getRawOriginal('quantity_available') ?? $lot->quantity_available), 4);
                     if ($remaining > 0 && $lot->material) {
+                        $syncWarehouse = $lot->warehouse_id !== null && ModuleRegistry::isModuleEnabled('warehouse');
+                        if ($syncWarehouse) {
+                            $warehouseStockService = app(WarehouseStockService::class);
+                            $warehouseStockService->adjust([
+                                'warehouse_id' => $lot->warehouse_id,
+                                'material_id' => $lot->material->id,
+                                'material_lot_id' => $lot->id,
+                            ], -$remaining, $lot->material->unit_of_measure);
+                            $warehouseStockService->adjust([
+                                'warehouse_id' => $lot->warehouse_id,
+                                'material_id' => $lot->material->id,
+                                'material_lot_id' => null,
+                            ], -$remaining, $lot->material->unit_of_measure);
+                        }
                         $this->stockMovements->record(
                             $lot->material,
                             StockMovement::TYPE_SCRAP,
@@ -154,6 +244,7 @@ class MaterialReclassificationService
                             sourceType: StockMovement::SOURCE_RECLASSIFICATION,
                             sourceId: $record->id,
                             reason: $reason ?? 'Lot '.$lot->lot_number.' rejected — scrapped from stock',
+                            warehouseId: $syncWarehouse ? $lot->warehouse_id : null,
                         );
                     }
                     $lot->update([

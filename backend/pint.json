@@ -1,0 +1,37 @@
+{
+    "preset": "laravel",
+    "exclude": [
+        "bootstrap/cache",
+        "node_modules",
+        "storage",
+        "vendor"
+    ],
+    "rules": {
+        "ordered_imports": {
+            "sort_algorithm": "alpha",
+            "imports_order": [
+                "class",
+                "function",
+                "const"
+            ]
+        },
+        "no_unused_imports": true,
+        "single_quote": true,
+        "concat_space": {
+            "spacing": "none"
+        },
+        "binary_operator_spaces": {
+            "default": "single_space"
+        },
+        "blank_line_before_statement": {
+            "statements": [
+                "return"
+            ]
+        },
+        "trailing_comma_in_multiline": {
+            "elements": [
+                "arrays"
+            ]
+        }
+    }
+}

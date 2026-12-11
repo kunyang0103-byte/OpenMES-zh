@@ -177,23 +177,27 @@ class IssueService
      */
     public function acknowledgeIssue(Issue $issue, int $userId): Issue
     {
-        if (! in_array($issue->status, [Issue::STATUS_OPEN])) {
-            throw new \InvalidArgumentException('Only OPEN issues can be acknowledged');
-        }
-
         return DB::transaction(function () use ($issue, $userId) {
-            $issue->update([
+            $locked = Issue::whereKey($issue->id)->lockForUpdate()->firstOrFail();
+
+            if (! in_array($locked->status, [Issue::STATUS_OPEN], true)) {
+                throw new \InvalidArgumentException('Only OPEN issues can be acknowledged');
+            }
+
+            $locked->update([
                 'status' => Issue::STATUS_ACKNOWLEDGED,
                 'acknowledged_at' => now(),
                 'assigned_to_id' => $userId,
             ]);
 
             Log::info('Issue acknowledged', [
-                'issue_id' => $issue->id,
+                'issue_id' => $locked->id,
                 'acknowledged_by' => $userId,
             ]);
 
-            return $issue->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
+            $issue->refresh();
+
+            return $locked->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
         });
     }
 
@@ -202,26 +206,34 @@ class IssueService
      */
     public function resolveIssue(Issue $issue, ?string $resolutionNotes = null): Issue
     {
-        if (! in_array($issue->status, [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])) {
-            throw new \InvalidArgumentException('Only OPEN or ACKNOWLEDGED issues can be resolved');
-        }
-
         return DB::transaction(function () use ($issue, $resolutionNotes) {
-            $issue->update([
+            if ($issue->work_order_id !== null) {
+                WorkOrder::whereKey($issue->work_order_id)->lockForUpdate()->first();
+            }
+
+            $locked = Issue::whereKey($issue->id)->lockForUpdate()->firstOrFail();
+
+            if (! in_array($locked->status, [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED], true)) {
+                throw new \InvalidArgumentException('Only OPEN or ACKNOWLEDGED issues can be resolved');
+            }
+
+            $locked->update([
                 'status' => Issue::STATUS_RESOLVED,
                 'resolved_at' => now(),
                 'resolution_notes' => $resolutionNotes,
             ]);
 
             // Release the work order (or the whole line) this issue was holding.
-            $this->releaseAfterResolve($issue);
+            $this->releaseAfterResolve($locked);
 
             Log::info('Issue resolved', [
-                'issue_id' => $issue->id,
-                'work_order_id' => $issue->work_order_id,
+                'issue_id' => $locked->id,
+                'work_order_id' => $locked->work_order_id,
             ]);
 
-            return $issue->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
+            $issue->refresh();
+
+            return $locked->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
         });
     }
 
@@ -230,26 +242,30 @@ class IssueService
      */
     public function closeIssue(Issue $issue): Issue
     {
-        if ($issue->status !== Issue::STATUS_RESOLVED) {
-            throw new \InvalidArgumentException('Only RESOLVED issues can be closed');
-        }
-
-        // Closure gate: every corrective/preventive action must be verified.
-        if ($issue->hasUnverifiedActions()) {
-            throw new \DomainException('Cannot close: all corrective/preventive actions must be verified first.');
-        }
-
         return DB::transaction(function () use ($issue) {
-            $issue->update([
+            $locked = Issue::whereKey($issue->id)->lockForUpdate()->firstOrFail();
+
+            if ($locked->status !== Issue::STATUS_RESOLVED) {
+                throw new \InvalidArgumentException('Only RESOLVED issues can be closed');
+            }
+
+            // Closure gate: every corrective/preventive action must be verified.
+            if ($locked->hasUnverifiedActions()) {
+                throw new \DomainException('Cannot close: all corrective/preventive actions must be verified first.');
+            }
+
+            $locked->update([
                 'status' => Issue::STATUS_CLOSED,
                 'closed_at' => now(),
             ]);
 
             Log::info('Issue closed', [
-                'issue_id' => $issue->id,
+                'issue_id' => $locked->id,
             ]);
 
-            return $issue->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
+            $issue->refresh();
+
+            return $locked->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
         });
     }
 
@@ -311,37 +327,39 @@ class IssueService
      */
     public function checkAndUnblockWorkOrder(int $workOrderId): void
     {
-        $workOrder = WorkOrder::findOrFail($workOrderId);
+        DB::transaction(function () use ($workOrderId) {
+            $workOrder = WorkOrder::whereKey($workOrderId)->lockForUpdate()->firstOrFail();
 
-        // Only process if currently blocked
-        if ($workOrder->status !== WorkOrder::STATUS_BLOCKED) {
-            return;
-        }
+            // Only process if currently blocked
+            if ($workOrder->status !== WorkOrder::STATUS_BLOCKED) {
+                return;
+            }
 
-        // Check if there are any remaining blocking issues
-        // ...on the order itself, or holding its whole line stopped.
-        $hasBlockingIssues = Issue::where('work_order_id', $workOrderId)->blocking()->exists()
-            || ($workOrder->line_id !== null && Issue::blockingLine($workOrder->line_id)->exists());
+            // Check if there are any remaining blocking issues
+            // ...on the order itself, or holding its whole line stopped.
+            $hasBlockingIssues = Issue::where('work_order_id', $workOrderId)->blocking()->exists()
+                || ($workOrder->line_id !== null && Issue::blockingLine($workOrder->line_id)->exists());
 
-        if (! $hasBlockingIssues) {
-            // Put back what the block replaced. Orders blocked before that was
-            // recorded fall back to guessing from the batches: IN_PROGRESS once
-            // one has run or is running, otherwise PENDING.
-            $newStatus = $workOrder->status_before_block
-                ?? ($workOrder->batches()->whereIn('status', [Batch::STATUS_IN_PROGRESS, Batch::STATUS_DONE])->exists()
-                    ? WorkOrder::STATUS_IN_PROGRESS
-                    : WorkOrder::STATUS_PENDING);
+            if (! $hasBlockingIssues) {
+                // Put back what the block replaced. Orders blocked before that was
+                // recorded fall back to guessing from the batches: IN_PROGRESS once
+                // one has run or is running, otherwise PENDING.
+                $newStatus = $workOrder->status_before_block
+                    ?? ($workOrder->batches()->whereIn('status', [Batch::STATUS_IN_PROGRESS, Batch::STATUS_DONE])->exists()
+                        ? WorkOrder::STATUS_IN_PROGRESS
+                        : WorkOrder::STATUS_PENDING);
 
-            $workOrder->update([
-                'status' => $newStatus,
-                'status_before_block' => null,
-            ]);
+                $workOrder->update([
+                    'status' => $newStatus,
+                    'status_before_block' => null,
+                ]);
 
-            Log::info('Work order unblocked', [
-                'work_order_id' => $workOrderId,
-                'new_status' => $newStatus,
-            ]);
-        }
+                Log::info('Work order unblocked', [
+                    'work_order_id' => $workOrderId,
+                    'new_status' => $newStatus,
+                ]);
+            }
+        });
     }
 
     /**

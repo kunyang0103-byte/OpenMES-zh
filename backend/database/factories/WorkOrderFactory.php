@@ -3,8 +3,8 @@
 namespace Database\Factories;
 
 use App\Models\Line;
-use App\Models\ProductType;
 use App\Models\ProcessTemplate;
+use App\Models\ProductType;
 use App\Models\WorkOrder;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
@@ -17,17 +17,51 @@ class WorkOrderFactory extends Factory
     {
         static $counter = 1;
 
-        // Create product type with process template
-        $productType = ProductType::factory()->create();
-        $processTemplate = ProcessTemplate::factory()
-            ->withSteps(3)
-            ->create(['product_type_id' => $productType->id]);
-
         return [
-            'order_no' => 'WO-' . now()->format('Ymd') . '-' . str_pad($counter++, 4, '0', STR_PAD_LEFT),
+            'order_no' => function () use (&$counter): string {
+                return 'WO-'.now()->format('Ymd').'-'.str_pad((string) $counter++, 4, '0', STR_PAD_LEFT);
+            },
             'line_id' => Line::factory(),
-            'product_type_id' => $productType->id,
-            'process_snapshot' => $processTemplate->toSnapshot(),
+            'product_type_id' => ProductType::factory(),
+            'process_snapshot' => function (array $attributes): ?array {
+                if (
+                    ! $this->expandRelationships
+                    || array_intersect([ProductType::class, ProcessTemplate::class, 'product_type_id'], $this->excludeRelationships) !== []
+                ) {
+                    return null;
+                }
+
+                $productTypeId = $attributes['product_type_id'] ?? null;
+
+                if ($productTypeId !== null) {
+                    $existing = ProcessTemplate::query()
+                        ->where('product_type_id', $productTypeId)
+                        ->where('is_active', true)
+                        ->orderByDesc('version')
+                        ->first();
+
+                    if ($existing !== null) {
+                        return $existing->toSnapshot();
+                    }
+
+                    $nextVersion = ((int) ProcessTemplate::withTrashed()
+                        ->where('product_type_id', $productTypeId)
+                        ->max('version')) + 1;
+
+                    return ProcessTemplate::factory()
+                        ->withSteps(3)
+                        ->create([
+                            'product_type_id' => $productTypeId,
+                            'version' => $nextVersion,
+                        ])
+                        ->toSnapshot();
+                }
+
+                return ProcessTemplate::factory()
+                    ->withSteps(3)
+                    ->create()
+                    ->toSnapshot();
+            },
             'planned_qty' => fake()->numberBetween(10, 500),
             'produced_qty' => 0,
             'status' => WorkOrder::STATUS_PENDING,

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Mes\Execution;
 
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Http\Requests\Api\Mes\Execution\SopMediaRequest;
 use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ReceivingLocation;
@@ -215,12 +216,11 @@ class OrderTravelerController
         return app(TravelerDownloads::class)->reference($request->user(), $order->id);
     }
 
-    public function sopMedia(Request $request, int $workOrder, int $media)
+    public function sopMedia(SopMediaRequest $request, int $workOrder, int $media)
     {
         $actor = $request->user();
         $order = Execution::order($workOrder, $actor, lock: false);
-        abort_unless($actor->can('view', $order), 403);
-        $data = $request->validate(['unit_id' => 'nullable|integer|min:1']);
+        $data = $request->validated();
         $release = $order->execution_release_id;
         if (isset($data['unit_id'])) {
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->findOrFail($data['unit_id']);

@@ -2,6 +2,7 @@
 
 namespace App\Services\CsvImport;
 
+use Generator;
 use Illuminate\Support\Facades\Storage;
 use League\Csv\Exception as CsvException;
 use League\Csv\Reader;
@@ -23,24 +24,37 @@ class CsvParserService
             $csv->setHeaderOffset(0); // First row contains headers
 
             $headers = $csv->getHeader();
+            $previewData = [];
+            $totalRows = 0;
 
-            // Get preview rows
-            $records = iterator_to_array($csv->getRecords());
-            $preview = array_slice($records, 0, $previewRows);
-
-            // Convert to simple array format
-            $previewData = array_map(function ($row) {
-                return array_values($row);
-            }, $preview);
+            // Stream records to avoid loading entire CSV files into memory.
+            foreach ($csv->getRecords() as $row) {
+                if ($totalRows < $previewRows) {
+                    $previewData[] = array_values($row);
+                }
+                $totalRows++;
+            }
 
             return [
                 'headers' => $headers,
                 'preview' => $previewData,
-                'total_rows' => count($records),
+                'total_rows' => $totalRows,
             ];
         } catch (CsvException $e) {
             throw new \Exception('Invalid CSV file: '.$e->getMessage());
         }
+    }
+
+    /**
+     * Sanitize an uploaded filename to prevent path traversal and special characters.
+     */
+    public function sanitizeFilename(string $originalName): string
+    {
+        $base = basename(str_replace('\\', '/', $originalName));
+        $sanitized = preg_replace('/[^A-Za-z0-9._-]/', '_', $base) ?? '';
+        $sanitized = ltrim(str_replace('..', '_', $sanitized), '.');
+
+        return $sanitized !== '' ? substr($sanitized, 0, 120) : 'import.csv';
     }
 
     /**
@@ -51,10 +65,11 @@ class CsvParserService
      */
     public function storeTemporary($file): string
     {
-        $filename = uniqid('csv_').'_'.$file->getClientOriginalName();
+        $safeName = $this->sanitizeFilename((string) $file->getClientOriginalName());
+        $filename = 'csv_'.bin2hex(random_bytes(8)).'_'.$safeName;
         $path = $file->storeAs('csv-imports', $filename, 'local');
 
-        return \Illuminate\Support\Facades\Storage::disk('local')->path($path);
+        return Storage::disk('local')->path($path);
     }
 
     /**
@@ -94,25 +109,21 @@ class CsvParserService
     }
 
     /**
-     * Read and parse CSV with mapping.
+     * Stream and map CSV rows lazily without buffering raw rows in memory.
      *
      * @param  array  $mapping  Column mapping
-     * @return array Parsed records
+     * @return Generator<int, array<string, mixed>>
      */
-    public function parseWithMapping(string $filePath, array $mapping): array
+    public function streamWithMapping(string $filePath, array $mapping): Generator
     {
         $csv = Reader::createFromPath($filePath, 'r');
         $csv->setHeaderOffset(0);
 
-        $records = iterator_to_array($csv->getRecords());
-        $mapped = [];
-
-        foreach ($records as $index => $row) {
+        foreach ($csv->getRecords() as $index => $row) {
             $mappedRow = [
                 'row_number' => $index + 2, // +2 because: 0-indexed + header row
             ];
 
-            // Map each field
             foreach ($mapping as $field => $config) {
                 if (isset($config['csv_column']) && isset($row[$config['csv_column']])) {
                     $mappedRow[$field] = $this->transformValue(
@@ -124,6 +135,21 @@ class CsvParserService
                 }
             }
 
+            yield $mappedRow;
+        }
+    }
+
+    /**
+     * Read and parse CSV with mapping.
+     *
+     * @param  array  $mapping  Column mapping
+     * @return array Parsed records
+     */
+    public function parseWithMapping(string $filePath, array $mapping): array
+    {
+        $mapped = [];
+
+        foreach ($this->streamWithMapping($filePath, $mapping) as $mappedRow) {
             $mapped[] = $mappedRow;
         }
 

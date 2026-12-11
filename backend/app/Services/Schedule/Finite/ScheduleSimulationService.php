@@ -3,14 +3,21 @@
 namespace App\Services\Schedule\Finite;
 
 use App\Enums\ScheduledOperationStatus;
+use App\Extension\Contracts\WorkforceCapacityProvider;
+use App\Extension\Contracts\WorkforceRosterAware;
 use App\Models\BatchStep;
+use App\Models\Line;
 use App\Models\ScheduledOperation;
 use App\Models\ScheduleSimulation;
+use App\Models\Shift;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderPlacement;
 use App\Models\Workstation;
+use App\Services\Schedule\BoardCells;
 use App\Services\Schedule\SchedulePlannerService;
 use App\Services\WorkOrder\BatchService;
+use App\Support\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -43,9 +50,13 @@ class ScheduleSimulationService
         $result = $this->scheduler->schedule($request);
 
         return DB::transaction(function () use ($request, $user, $result) {
+            $this->acquireTenantLock();
+
             ScheduleSimulation::where('status', ScheduleSimulation::STATUS_DRAFT)
+                ->orderBy('id')
+                ->lockForUpdate()
                 ->get()
-                ->each(fn (ScheduleSimulation $draft) => $this->discard($draft));
+                ->each(fn (ScheduleSimulation $draft) => $this->discardLocked($draft));
 
             $simulation = ScheduleSimulation::create([
                 'status' => ScheduleSimulation::STATUS_DRAFT,
@@ -82,23 +93,37 @@ class ScheduleSimulationService
      *
      * @return array{applied: int, skipped: int, warnings: list<string>}
      *
-     * @throws \DomainException when the draft is no longer a draft or the data it was calculated from has changed
+     * @throws \DomainException when the draft is no longer a draft, stale, or conflicts with active placements
      */
     public function apply(ScheduleSimulation $simulation, User $user): array
     {
-        if (! $simulation->isDraft()) {
-            throw new \DomainException(__('Only a draft schedule can be applied.'));
-        }
+        return DB::transaction(function () use ($simulation, $user) {
+            $this->acquireTenantLock($simulation);
 
-        $operations = $simulation->operations()->get()->groupBy('work_order_id');
-        $orders = WorkOrder::with('batches.steps')->whereIn('id', $operations->keys())->get()->keyBy('id');
+            $locked = ScheduleSimulation::whereKey($simulation->getKey())->lockForUpdate()->firstOrFail();
+            if (! $locked->isDraft()) {
+                throw new \DomainException(__('Only a draft schedule can be applied.'));
+            }
 
-        $stale = $this->staleReasonFor($simulation, $operations, $orders);
-        if ($stale !== null) {
-            throw new \DomainException($stale['message']);
-        }
+            $operations = $locked->operations()->orderBy('id')->get()->groupBy('work_order_id');
+            $orderIds = $operations->keys()->map(fn ($id) => (int) $id)->sort()->values()->all();
 
-        return DB::transaction(function () use ($simulation, $user, $operations, $orders) {
+            $orders = $orderIds === []
+                ? collect()
+                : WorkOrder::with('batches.steps')
+                    ->whereIn('id', $orderIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+            $stale = $this->staleReasonFor($locked, $operations, $orders);
+            if ($stale !== null) {
+                throw new \DomainException($stale['message']);
+            }
+
+            $this->validateNoApplyConflicts($operations, $orders, $orderIds);
+
             $applied = 0;
             $skipped = 0;
             $warnings = [];
@@ -112,7 +137,15 @@ class ScheduleSimulationService
                 // operations (ScheduledOperationInvalidationObserver), and the
                 // new ones are committed right after.
                 if ($feasible) {
-                    $result = $this->planner->updateOrder($order, $this->placementFor($order, $rows), force: true);
+                    $result = $this->planner->updateOrder(
+                        $order,
+                        $this->placementFor($order, $rows),
+                        operations: $rows,
+                        ignoreOrderIds: $orderIds,
+                    );
+                    if ($result['conflict'] ?? false) {
+                        throw new \DomainException($result['message'] ?? __('This time slot overlaps another work order on the same line.'));
+                    }
                     // A routing that crosses lines is what the scheduler just
                     // planned around, so one line per step would only bury the
                     // warnings that need attention. Those are counted instead.
@@ -136,11 +169,12 @@ class ScheduleSimulationService
                 $applied++;
             }
 
-            $simulation->update([
+            $locked->update([
                 'status' => ScheduleSimulation::STATUS_APPLIED,
                 'applied_by_id' => $user->id,
                 'applied_at' => now(),
             ]);
+            $simulation->setRawAttributes($locked->fresh()->getAttributes(), true);
 
             if ($crossLineSteps > 0) {
                 $warnings[] = __('Steps running on a workstation of another line than their work order: :count.', ['count' => $crossLineSteps]);
@@ -187,10 +221,19 @@ class ScheduleSimulationService
             ])];
         }
         // …and so must everything else it read: work planned around, shifts,
-        // maintenance, changeover rules, line efficiency, stations.
+        // maintenance, changeover rules, line efficiency, stations, quality holds,
+        // material availability and extra-line placements.
         $inputs = $simulation->summary['inputs_fingerprint'] ?? null;
+        $respectMaterial = (bool) ($simulation->parameters['respect_material'] ?? true);
+        $respectQuality = (bool) ($simulation->parameters['respect_quality'] ?? true);
         if ($inputs !== null
-            && $inputs !== $this->scheduler->inputsFingerprint($operations->keys()->all(), $simulation->horizon_start, $simulation->horizon_end)) {
+            && $inputs !== $this->scheduler->inputsFingerprint(
+                $operations->keys()->all(),
+                $simulation->horizon_start,
+                $simulation->horizon_end,
+                $respectMaterial,
+                $respectQuality,
+            )) {
             return ['code' => 'inputs', 'message' => __('Planned work, shifts, maintenance or changeover rules changed after this schedule was generated. Generate it again.')];
         }
         // …and the people it counted, when it counted them. Drafts saved before
@@ -207,79 +250,442 @@ class ScheduleSimulationService
 
     public function discard(ScheduleSimulation $simulation): void
     {
+        DB::transaction(function () use ($simulation) {
+            $this->acquireTenantLock($simulation);
+
+            $locked = ScheduleSimulation::whereKey($simulation->getKey())->lockForUpdate()->firstOrFail();
+            $this->discardLocked($locked);
+            $simulation->setRawAttributes($locked->getAttributes(), true);
+        });
+    }
+
+    private function discardLocked(ScheduleSimulation $simulation): void
+    {
         if (! $simulation->isDraft()) {
             throw new \DomainException(__('Only a draft schedule can be discarded.'));
         }
 
-        DB::transaction(function () use ($simulation) {
-            $simulation->operations()->delete();
-            $simulation->update(['status' => ScheduleSimulation::STATUS_DISCARDED, 'discarded_at' => now()]);
-        });
+        $simulation->operations()->delete();
+        $simulation->update(['status' => ScheduleSimulation::STATUS_DISCARDED, 'discarded_at' => now()]);
     }
 
     /**
      * A planner overrides the station an operation runs on — in a draft before
      * applying it, or in the committed plan. The time window is kept; the new
-     * station must be free for it. Committed overrides also move the batch
-     * step, through the same pool-dispatch path a supervisor uses by hand.
+     * station must be free for it and staffed for the step's crew and skills.
+     * Committed overrides also move the batch step, through the same
+     * pool-dispatch path a supervisor uses by hand.
      *
      * @throws ValidationException
      */
     public function overrideWorkstation(ScheduledOperation $operation, Workstation $station, User $user): ScheduledOperation
     {
-        if ($operation->schedule_simulation_id !== null && ! $operation->simulation?->isDraft()) {
-            throw ValidationException::withMessages(['workstation_id' => __('This schedule is no longer a draft.')]);
-        }
-        if (! $operation->status->isScheduled()) {
-            throw ValidationException::withMessages(['workstation_id' => __('Only a scheduled operation can be moved to another workstation.')]);
-        }
-
-        if ($this->stationBusy($operation, $station)) {
-            throw ValidationException::withMessages(['workstation_id' => __('The workstation is already booked in this window.')]);
-        }
-
-        // The window was fitted to the old station's shifts and maintenance; the
-        // new one must offer the same working time in it, or the operation
-        // would run through its maintenance or outside its line's shifts.
-        $calendar = ResourceCalendar::forHorizon($operation->planned_start_at, $operation->planned_end_at);
-        $from = ResourceCalendar::toMinutes($operation->planned_start_at);
-        $to = ResourceCalendar::toMinutes($operation->planned_end_at);
-        $needed = $operation->line_id
-            ? ResourceCalendar::workingMinutesBetween($calendar->windows((int) $operation->line_id, $operation->workstation_id), $from, $to)
-            : 0;
-        $offered = ResourceCalendar::workingMinutesBetween($calendar->windows((int) $station->line_id, $station->id), $from, $to);
-        if ($offered < $needed) {
-            throw ValidationException::withMessages(['workstation_id' => __('The workstation is not available for the whole window (shift or maintenance).')]);
-        }
-
         return DB::transaction(function () use ($operation, $station, $user) {
-            $operation->update([
-                'workstation_id' => $station->id,
-                'line_id' => $station->line_id,
+            $this->acquireTenantLock(tenantId: $operation->tenant_id ?? $station->tenant_id);
+
+            $simulation = $operation->schedule_simulation_id !== null
+                ? ScheduleSimulation::whereKey($operation->schedule_simulation_id)->lockForUpdate()->first()
+                : null;
+            if ($operation->schedule_simulation_id !== null && (! $simulation || ! $simulation->isDraft())) {
+                throw ValidationException::withMessages(['workstation_id' => __('This schedule is no longer a draft.')]);
+            }
+
+            $lockedOperation = ScheduledOperation::with('workOrder')
+                ->whereKey($operation->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedOperation->schedule_simulation_id !== null) {
+                $simulation ??= ScheduleSimulation::whereKey($lockedOperation->schedule_simulation_id)->lockForUpdate()->first();
+                if (! $simulation || ! $simulation->isDraft()) {
+                    throw ValidationException::withMessages(['workstation_id' => __('This schedule is no longer a draft.')]);
+                }
+            }
+
+            if ($lockedOperation->work_order_id !== null) {
+                WorkOrder::whereKey($lockedOperation->work_order_id)->lockForUpdate()->first();
+            }
+
+            $lockedStation = Workstation::with('line:id,is_active')->whereKey($station->getKey())->lockForUpdate()->firstOrFail();
+            if (! $lockedStation->is_active || ! ($lockedStation->line?->is_active ?? false)) {
+                throw ValidationException::withMessages(['workstation_id' => __('The selected workstation is not available.')]);
+            }
+            if ($lockedOperation->workstation_type_id !== null
+                && (int) $lockedStation->workstation_type_id !== (int) $lockedOperation->workstation_type_id) {
+                throw ValidationException::withMessages(['workstation_id' => __('The selected workstation is not of the required type for this step.')]);
+            }
+
+            if (! $lockedOperation->status->isScheduled()
+                || $lockedOperation->planned_start_at === null
+                || $lockedOperation->planned_end_at === null) {
+                throw ValidationException::withMessages(['workstation_id' => __('Only a scheduled operation can be moved to another workstation.')]);
+            }
+
+            if ($this->stationBusy($lockedOperation, $lockedStation)) {
+                throw ValidationException::withMessages(['workstation_id' => __('The workstation is already booked in this window.')]);
+            }
+
+            // The window was fitted to the old station's shifts and maintenance; the
+            // new one must offer the same working time in it, or the operation
+            // would run through its maintenance or outside its line's shifts.
+            $calendar = ResourceCalendar::forHorizon($lockedOperation->planned_start_at, $lockedOperation->planned_end_at);
+            $from = ResourceCalendar::toMinutes($lockedOperation->planned_start_at);
+            $to = ResourceCalendar::toMinutes($lockedOperation->planned_end_at);
+            $needed = $lockedOperation->line_id
+                ? ResourceCalendar::workingMinutesBetween($calendar->windows((int) $lockedOperation->line_id, $lockedOperation->workstation_id), $from, $to)
+                : 0;
+            $offered = ResourceCalendar::workingMinutesBetween($calendar->windows((int) $lockedStation->line_id, $lockedStation->id), $from, $to);
+            if ($offered < $needed) {
+                throw ValidationException::withMessages(['workstation_id' => __('The workstation is not available for the whole window (shift or maintenance).')]);
+            }
+
+            $respectWorkforce = $simulation === null || (bool) ($simulation->parameters['respect_workforce'] ?? true);
+            if ($respectWorkforce) {
+                $this->assertStaffingAvailable($lockedOperation, $lockedStation, $from, $to);
+            }
+
+            $lockedOperation->update([
+                'workstation_id' => $lockedStation->id,
+                'line_id' => $lockedStation->line_id,
                 'resource_source' => ScheduledOperation::SOURCE_MANUAL,
             ]);
 
-            if ($operation->schedule_simulation_id === null && $operation->batch_step_id !== null) {
-                $step = BatchStep::find($operation->batch_step_id);
+            if ($lockedOperation->schedule_simulation_id === null && $lockedOperation->batch_step_id !== null) {
+                $step = BatchStep::find($lockedOperation->batch_step_id);
                 if ($step && in_array($step->status, [BatchStep::STATUS_PENDING, BatchStep::STATUS_READY], true)) {
                     try {
-                        $this->batches->assignWorkstation($step, $station->id, $user);
+                        $this->batches->assignWorkstation($step, $lockedStation->id, $user);
                     } catch (\Exception $e) {
                         throw ValidationException::withMessages(['workstation_id' => $e->getMessage()]);
                     }
                 }
             }
 
-            return $operation->fresh();
+            $fresh = $lockedOperation->fresh();
+            $operation->setRawAttributes($fresh->getAttributes(), true);
+
+            return $fresh;
         });
+    }
+
+    /**
+     * Validate that applying the draft neither creates intra-draft resource
+     * overlaps nor collides with already-committed operations, manual line
+     * placements, or extra-line placements outside the draft.
+     *
+     * @param  \Illuminate\Support\Collection<int, \Illuminate\Support\Collection<int, ScheduledOperation>>  $operations
+     * @param  \Illuminate\Support\Collection<int, WorkOrder>  $orders
+     * @param  list<int>  $orderIds
+     */
+    private function validateNoApplyConflicts($operations, $orders, array $orderIds): void
+    {
+        $feasibleOps = $operations->flatten(1)
+            ->filter(fn (ScheduledOperation $op) => $op->status->isScheduled()
+                && $op->planned_start_at !== null
+                && $op->planned_end_at !== null
+                && $op->planned_end_at->gt($op->planned_start_at))
+            ->values();
+
+        if ($feasibleOps->isEmpty()) {
+            return;
+        }
+
+        $count = $feasibleOps->count();
+        for ($i = 0; $i < $count; $i++) {
+            $a = $feasibleOps[$i];
+            for ($j = $i + 1; $j < $count; $j++) {
+                $b = $feasibleOps[$j];
+                if ($a->planned_start_at->gte($b->planned_end_at) || $a->planned_end_at->lte($b->planned_start_at)) {
+                    continue;
+                }
+
+                $sameStation = $a->workstation_id !== null
+                    && $b->workstation_id !== null
+                    && (int) $a->workstation_id === (int) $b->workstation_id;
+                $lineOverlap = ($a->workstation_id === null || $b->workstation_id === null)
+                    && $a->line_id !== null
+                    && (int) $a->line_id === (int) $b->line_id;
+
+                if ($sameStation || $lineOverlap) {
+                    throw new \DomainException(__('This draft contains overlapping operations on the same resource. Generate it again.'));
+                }
+            }
+        }
+
+        $minStart = $feasibleOps->min('planned_start_at');
+        $maxEnd = $feasibleOps->max('planned_end_at');
+        $placed = [ScheduledOperationStatus::Scheduled->value, ScheduledOperationStatus::ScheduledLate->value];
+
+        // Lock potentially overlapping external committed operations and external active work orders.
+        ScheduledOperation::committed()
+            ->when($orderIds !== [], fn ($q) => $q->whereNotIn('work_order_id', $orderIds))
+            ->whereIn('status', $placed)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->where('planned_start_at', '<', $maxEnd)
+            ->where('planned_end_at', '>', $minStart)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['id']);
+
+        WorkOrder::query()
+            ->whereIn('status', WorkOrder::ACTIVE_STATUSES)
+            ->when($orderIds !== [], fn ($q) => $q->whereNotIn('id', $orderIds))
+            ->whereNotNull('line_id')
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->where('planned_start_at', '<', $maxEnd)
+            ->where('planned_end_at', '>', $minStart)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['id']);
+
+        foreach ($operations as $workOrderId => $rows) {
+            $order = $orders->get($workOrderId);
+            $feasible = $rows->every(fn (ScheduledOperation $row) => $row->status->isScheduled());
+            if (! $order || ! $feasible) {
+                continue;
+            }
+
+            if ($this->planner->operationConflictExists($order, $rows, $orderIds)) {
+                throw new \DomainException(__('This time slot overlaps another work order on the same line.'));
+            }
+        }
+    }
+
+    /**
+     * Ensure the target station's line has enough crew and qualified operators
+     * during [$from, $to), accounting for concurrent bookings across its shared
+     * operator pool via StaffingCounter and SharedOperatorPool.
+     *
+     * @throws ValidationException
+     */
+    private function assertStaffingAvailable(ScheduledOperation $operation, Workstation $station, int $from, int $to): void
+    {
+        $workforce = app(WorkforceCapacityProvider::class);
+        $targetLineId = (int) $station->line_id;
+        $needed = max(1, (int) $operation->required_operators);
+        $skills = $this->stepSkills($operation->workOrder, (int) $operation->step_number);
+        $startCarbon = ResourceCalendar::toCarbon($from);
+        $endCarbon = ResourceCalendar::toCarbon($to);
+
+        $availableOnTarget = $workforce->availableOperators($targetLineId, $startCarbon, $endCarbon);
+        if ($availableOnTarget === null && ($skills === [] || $workforce->qualifiedOperators($targetLineId, $startCarbon, $endCarbon, $skills) === null)) {
+            return;
+        }
+
+        $activeLineIds = Line::where('is_active', true)->pluck('id')->map(fn ($id) => (int) $id)->all();
+        if (! in_array($targetLineId, $activeLineIds, true)) {
+            $activeLineIds[] = $targetLineId;
+        }
+        $pool = StaffingCounter::poolFor($workforce, $activeLineIds);
+        $group = $pool?->groupOf($targetLineId) ?? [$targetLineId];
+
+        $timeline = $this->buildStaffingTimeline($operation, $group, $startCarbon, $endCarbon);
+        $counter = new StaffingCounter($workforce, $timeline, $pool);
+        $staffing = $counter->count($targetLineId, $from, $to);
+
+        if ($staffing['tracked'] && ((int) $staffing['available'] - (int) $staffing['needed'] < $needed)) {
+            throw ValidationException::withMessages([
+                'workstation_id' => __('Not enough operators are available on the target workstation’s line during this window.'),
+            ]);
+        }
+
+        $present = $pool !== null && $workforce instanceof WorkforceRosterAware
+            ? $this->presentByLine($workforce, $group, $startCarbon, $endCarbon)
+            : null;
+
+        if ($pool !== null && $pool->isShared($targetLineId) && $present !== null) {
+            foreach ($timeline->laborSegments($group, $from, $to) as $segment) {
+                $result = $pool->spare($targetLineId, $present, $segment['demand'], $needed);
+                if ($result['spare'] < $needed) {
+                    throw ValidationException::withMessages([
+                        'workstation_id' => __('Shared operators are already booked on another line during this window.'),
+                    ]);
+                }
+            }
+        }
+
+        if ($skills !== []) {
+            $qualified = $workforce->qualifiedOperators($targetLineId, $startCarbon, $endCarbon, $skills);
+            if ($qualified !== null) {
+                $inUse = $timeline->laborInUse($targetLineId, $from, $to, $skills);
+                if ($qualified - $inUse < $needed) {
+                    throw ValidationException::withMessages([
+                        'workstation_id' => __('Not enough qualified operators are available on the target workstation’s line during this window.'),
+                    ]);
+                }
+
+                if ($pool !== null && $workforce instanceof WorkforceRosterAware && $present !== null) {
+                    $qualifiedKeys = $workforce->qualifiedOperatorKeys($targetLineId, $startCarbon, $endCarbon, $skills);
+                    if ($qualifiedKeys !== null) {
+                        foreach ($timeline->laborSegments($group, $from, $to) as $segment) {
+                            $result = $pool->spare($targetLineId, $present, $segment['demand'], $needed, $qualifiedKeys);
+                            if ($result['spare'] < $needed) {
+                                throw ValidationException::withMessages([
+                                    'workstation_id' => __('Qualified operators are booked on another line during this window.'),
+                                ]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($pool !== null
+            && $workforce instanceof WorkforceRosterAware
+            && ($skills !== [] || $timeline->hasSkilledLaborBetween($group, $from, $to))
+            && $workforce->qualifiedOperatorKeys($targetLineId, $startCarbon, $endCarbon, []) !== null) {
+            $eligible = $skills === []
+                ? $workforce->presentOperatorKeys($targetLineId, $startCarbon, $endCarbon)
+                : $workforce->qualifiedOperatorKeys($targetLineId, $startCarbon, $endCarbon, $skills);
+
+            if ($eligible !== null) {
+                $candidates = [];
+                foreach ($timeline->skilledLaborSegments($group, $from, $to) as $segment) {
+                    foreach (array_keys($segment['demand']) as $kind) {
+                        if (! isset($candidates[$kind])) {
+                            [$line, $kindSkills] = Timeline::parseSlotKind((string) $kind);
+                            $candidates[$kind] = ($kindSkills === [] ? null : $workforce->qualifiedOperatorKeys($line, $startCarbon, $endCarbon, $kindSkills))
+                                ?? $workforce->presentOperatorKeys($line, $startCarbon, $endCarbon)
+                                ?? [];
+                        }
+                    }
+
+                    $result = $pool->matchSlots($candidates, $segment['demand'], $eligible, $needed);
+                    if ($result['spare'] < $needed) {
+                        throw ValidationException::withMessages([
+                            'workstation_id' => $skills !== []
+                                ? __('Not enough qualified operators are available across concurrent skilled steps during this window.')
+                                : __('Not enough operators are available across concurrent skilled steps during this window.'),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * @param  list<int>  $group
+     * @return array<int, list<string>>
+     */
+    private function presentByLine(WorkforceRosterAware $workforce, array $group, Carbon $from, Carbon $to): array
+    {
+        $present = [];
+        foreach ($group as $lineId) {
+            $present[$lineId] = $workforce->presentOperatorKeys($lineId, $from, $to) ?? [];
+        }
+
+        return $present;
+    }
+
+    /**
+     * @param  list<int>  $group
+     */
+    private function buildStaffingTimeline(ScheduledOperation $operation, array $group, Carbon $start, Carbon $end): Timeline
+    {
+        $timeline = new Timeline;
+        $draftId = $operation->schedule_simulation_id;
+        $draftOrders = $draftId === null
+            ? collect()
+            : ScheduledOperation::where('schedule_simulation_id', $draftId)->distinct()->pluck('work_order_id');
+        $placed = [ScheduledOperationStatus::Scheduled->value, ScheduledOperationStatus::ScheduledLate->value];
+
+        ScheduledOperation::with('workOrder')
+            ->where('id', '!=', $operation->id)
+            ->whereIn('line_id', $group)
+            ->whereIn('status', $placed)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->where('planned_start_at', '<', $end)
+            ->where('planned_end_at', '>', $start)
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->where(fn ($q) => $draftId === null
+                ? $q->whereNull('schedule_simulation_id')
+                : $q->where('schedule_simulation_id', $draftId)
+                    ->orWhere(fn ($c) => $c->whereNull('schedule_simulation_id')->whereNotIn('work_order_id', $draftOrders)))
+            ->get()
+            ->each(function (ScheduledOperation $op) use ($timeline) {
+                $timeline->bookLabor(
+                    (int) $op->line_id,
+                    ResourceCalendar::toMinutes($op->planned_start_at),
+                    ResourceCalendar::toMinutes($op->planned_end_at),
+                    max(1, (int) $op->required_operators),
+                    $this->stepSkills($op->workOrder, (int) $op->step_number),
+                );
+            });
+
+        $withOperations = ScheduledOperation::committed()->whereIn('status', $placed)->distinct()->select('work_order_id');
+        $columns = null;
+
+        WorkOrder::whereIn('status', WorkOrder::ACTIVE_STATUSES)
+            ->whereIn('line_id', $group)
+            ->where('id', '!=', $operation->work_order_id)
+            ->whereNotIn('id', $draftOrders)
+            ->whereNotIn('id', $withOperations)
+            ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
+            ->where('planned_start_at', '<', $end)
+            ->where('planned_end_at', '>', $start)
+            ->get()
+            ->each(function (WorkOrder $wo) use ($timeline, &$columns) {
+                $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+                foreach ($this->planner->orderMinuteWindows($wo, $columns) as [$wStart, $wEnd]) {
+                    $timeline->bookLabor(
+                        (int) $wo->line_id,
+                        ResourceCalendar::toMinutes($wStart),
+                        ResourceCalendar::toMinutes($wEnd),
+                        max(1, (int) round($wo->operatorFactor())),
+                    );
+                }
+            });
+
+        WorkOrderPlacement::with('workOrder:id,status,shift_number,process_snapshot')
+            ->whereIn('line_id', $group)
+            ->where('work_order_id', '!=', $operation->work_order_id)
+            ->whereNotIn('work_order_id', $draftOrders)
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->where('due_date', '<=', $end->copy()->endOfDay())
+            ->where(fn ($q) => $q
+                ->where(fn ($q2) => $q2->whereNull('end_date')->where('due_date', '>=', $start->copy()->subDay()->startOfDay()))
+                ->orWhere('end_date', '>=', $start->copy()->subDay()->toDateString()))
+            ->get()
+            ->each(function (WorkOrderPlacement $placement) use ($timeline, &$columns, $start, $end) {
+                $columns ??= BoardCells::columns(Shift::where('is_active', true)->get());
+                foreach ($this->planner->placementWindows($placement, $columns) as [$wStart, $wEnd]) {
+                    if ($wStart->lt($end) && $wEnd->gt($start)) {
+                        $timeline->bookLabor(
+                            (int) $placement->line_id,
+                            ResourceCalendar::toMinutes($wStart),
+                            ResourceCalendar::toMinutes($wEnd),
+                            max(1, (int) round($placement->workOrder?->operatorFactor() ?? 1)),
+                        );
+                    }
+                }
+            });
+
+        return $timeline;
+    }
+
+    /** @return list<int> */
+    private function stepSkills(?WorkOrder $order, int $stepNumber): array
+    {
+        foreach ($order?->process_snapshot['steps'] ?? [] as $step) {
+            if ((int) ($step['step_number'] ?? 0) === $stepNumber) {
+                return array_values(array_map('intval', $step['required_skill_ids'] ?? []));
+            }
+        }
+
+        return [];
     }
 
     /**
      * Whether the station is taken in the operation's window by anything the
      * scheduler itself works around: other operations of the same plan (the
      * draft, or the committed plan), committed operations of orders outside a
-     * draft, and the whole-line window of an order planned by hand without
-     * operations. Orders a draft replans do not count with their old plan.
+     * draft, the whole-line window of an order planned by hand without
+     * operations, and extra-line placements. Orders a draft replans do not count
+     * with their old plan.
      */
     private function stationBusy(ScheduledOperation $operation, Workstation $station): bool
     {
@@ -292,7 +698,9 @@ class ScheduleSimulationService
             ->where('planned_end_at', '>', $operation->planned_start_at);
 
         $operationClash = ScheduledOperation::where('id', '!=', $operation->id)
-            ->where('workstation_id', $station->id)
+            ->where(fn ($q) => $q
+                ->where('workstation_id', $station->id)
+                ->orWhere(fn ($lineOp) => $lineOp->whereNull('workstation_id')->where('line_id', $station->line_id)))
             ->whereIn('status', $placed)
             ->where($overlaps)
             ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
@@ -300,21 +708,71 @@ class ScheduleSimulationService
                 ? $q->whereNull('schedule_simulation_id')
                 : $q->where('schedule_simulation_id', $draftId)
                     ->orWhere(fn ($c) => $c->whereNull('schedule_simulation_id')->whereNotIn('work_order_id', $draftOrders)))
-            ->exists();
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->first(['id']) !== null;
         if ($operationClash) {
             return true;
         }
 
         $withOperations = ScheduledOperation::committed()->whereIn('status', $placed)->distinct()->select('work_order_id');
 
-        return WorkOrder::whereIn('status', WorkOrder::ACTIVE_STATUSES)
+        $lineOrderClash = WorkOrder::whereIn('status', WorkOrder::ACTIVE_STATUSES)
             ->where('line_id', $station->line_id)
             ->where('id', '!=', $operation->work_order_id)
             ->whereNotIn('id', $draftOrders)
             ->whereNotIn('id', $withOperations)
             ->whereNotNull('planned_start_at')
+            ->whereNotNull('planned_end_at')
             ->where($overlaps)
-            ->exists();
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->first(['id']) !== null;
+        if ($lineOrderClash) {
+            return true;
+        }
+
+        $placements = WorkOrderPlacement::with('workOrder:id,status,shift_number')
+            ->where('line_id', $station->line_id)
+            ->where('work_order_id', '!=', $operation->work_order_id)
+            ->whereNotIn('work_order_id', $draftOrders)
+            ->whereHas('workOrder', fn ($q) => $q->whereIn('status', WorkOrder::ACTIVE_STATUSES))
+            ->where('due_date', '<=', $operation->planned_end_at->copy()->endOfDay())
+            ->where(fn ($q) => $q
+                ->where(fn ($q2) => $q2->whereNull('end_date')->where('due_date', '>=', $operation->planned_start_at->copy()->subDay()->startOfDay()))
+                ->orWhere('end_date', '>=', $operation->planned_start_at->copy()->subDay()->toDateString()))
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        if ($placements->isNotEmpty()) {
+            $columns = BoardCells::columns(Shift::where('is_active', true)->get());
+            foreach ($placements as $placement) {
+                foreach ($this->planner->placementWindows($placement, $columns) as [$wStart, $wEnd]) {
+                    if ($wStart->lt($operation->planned_end_at) && $wEnd->gt($operation->planned_start_at)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function acquireTenantLock(?ScheduleSimulation $simulation = null, ?int $tenantId = null): void
+    {
+        if (DB::getDriverName() !== 'pgsql') {
+            return;
+        }
+
+        $tenant = app(TenantContext::class);
+        $resolved = $tenantId
+            ?? ($tenant->isEstablished() ? $tenant->id() : null)
+            ?? $simulation?->tenant_id
+            ?? auth()->user()?->tenant_id
+            ?? 0;
+
+        DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['finite-schedule:'.(int) $resolved]);
     }
 
     /**

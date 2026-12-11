@@ -40,6 +40,15 @@ Schedule::command('machine-counters:prune-readings')->dailyAt('03:40')->withoutO
 Schedule::command('workstation-devices:prune-panels')->dailyAt('03:50')->withoutOverlapping();
 Schedule::call(fn () => app(\App\Services\Execution\StationBadgeAccess::class)->expire())
     ->name('station-badge-expiry')->everyMinute()->withoutOverlapping();
+Schedule::command('mes:prune-photo-tokens')->dailyAt('03:30')->withoutOverlapping();
+Schedule::command('mes:reconcile-inventory')
+    ->dailyAt('02:30')
+    ->when(fn () => array_key_exists('mes:reconcile-inventory', Artisan::all()))
+    ->withoutOverlapping();
+Schedule::command('webhooks:sweep-pending')
+    ->everyMinute()
+    ->when(fn () => array_key_exists('webhooks:sweep-pending', Artisan::all()))
+    ->withoutOverlapping();
 // Hourly, but the command sends at most once a day and only in the hour its own
 // installation id maps to — a fixed time would have every OpenMES in the world
 // arrive at getopenmes.com within the same minute.

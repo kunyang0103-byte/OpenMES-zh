@@ -9,6 +9,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Support\ModuleRegistry;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -80,29 +81,53 @@ class PalletStockDocumentService
 
     private function book(Pallet $pallet, string $type, ?User $user): ?StockDocument
     {
-        if (StockDocument::where('pallet_id', $pallet->id)->where('type', $type)->exists()) {
-            return null;
-        }
-        $workOrder = $pallet->workOrder;
-        $quantity = $this->quantity($pallet);
-        if (! $workOrder?->product_type_id || $quantity <= 0 || ! Warehouse::resolveDefault(Warehouse::KIND_FINISHED_GOODS)) {
+        $sourceKey = sprintf('pallet:%d:%s', $pallet->id, $type);
+
+        try {
+            $document = DB::transaction(function () use ($pallet, $type, $user, $sourceKey) {
+                $lockedPallet = Pallet::query()->whereKey($pallet->id)->lockForUpdate()->first();
+                if (! $lockedPallet) {
+                    return null;
+                }
+
+                $alreadyBooked = StockDocument::query()
+                    ->where('pallet_id', $lockedPallet->id)
+                    ->where('type', $type)
+                    ->where('status', '<>', StockDocument::STATUS_CANCELLED)
+                    ->exists();
+                if ($alreadyBooked) {
+                    return null;
+                }
+
+                $workOrder = $lockedPallet->workOrder;
+                $quantity = $this->quantity($lockedPallet);
+                if (! $workOrder?->product_type_id || $quantity <= 0 || ! Warehouse::resolveDefault(Warehouse::KIND_FINISHED_GOODS)) {
+                    return null;
+                }
+
+                return $this->documents->createDraft([
+                    'type' => $type,
+                    'work_order_id' => $workOrder->id,
+                    'batch_id' => $lockedPallet->batch_id,
+                    'pallet_id' => $lockedPallet->id,
+                    'source_key' => $sourceKey,
+                    'notes' => $type === StockDocument::TYPE_PRODUCT_RECEIPT
+                        ? __('Pallet :pallet received from work order :order', ['pallet' => $lockedPallet->pallet_no, 'order' => $workOrder->order_no])
+                        : __('Pallet :pallet shipped', ['pallet' => $lockedPallet->pallet_no]),
+                    'lines' => [[
+                        'product_type_id' => $workOrder->product_type_id,
+                        'quantity' => $quantity,
+                        'unit_of_measure' => $workOrder->productType?->unit_of_measure,
+                    ]],
+                ], $user);
+            });
+        } catch (UniqueConstraintViolationException) {
             return null;
         }
 
-        $document = $this->documents->createDraft([
-            'type' => $type,
-            'work_order_id' => $workOrder->id,
-            'batch_id' => $pallet->batch_id,
-            'pallet_id' => $pallet->id,
-            'notes' => $type === StockDocument::TYPE_PRODUCT_RECEIPT
-                ? __('Pallet :pallet received from work order :order', ['pallet' => $pallet->pallet_no, 'order' => $workOrder->order_no])
-                : __('Pallet :pallet shipped', ['pallet' => $pallet->pallet_no]),
-            'lines' => [[
-                'product_type_id' => $workOrder->product_type_id,
-                'quantity' => $quantity,
-                'unit_of_measure' => $workOrder->productType?->unit_of_measure,
-            ]],
-        ], $user);
+        if (! $document) {
+            return null;
+        }
 
         if (self::mode() === self::POST) {
             try {

@@ -261,31 +261,39 @@ class UnitPackingService
      */
     public function closePalletIfFull(?Pallet $pallet): bool
     {
-        if (! $pallet || ! $pallet->isOpen()) {
-            return false;
-        }
-        $config = $this->packingConfigFor($pallet->work_order_id);
-        $capacity = (int) ($config['pallet_capacity'] ?? 0);
-        if ($capacity < 1) {
-            return false;
-        }
-        $filled = ($config['unit'] ?? 'carton') === 'pallet'
-            ? $pallet->units()->count()
-            : $pallet->cartons()->where('status', UnitCarton::STATUS_CLOSED)->count();
-        if ($filled < $capacity) {
+        if (! $pallet) {
             return false;
         }
 
-        // Only the request that actually closes it books the pallet's packaging.
-        $closed = Pallet::whereKey($pallet->id)->where('status', PalletStatus::Open->value)
-            ->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
-        if ($closed === 0) {
-            return false;
-        }
-        $pallet->refresh();
-        $this->palletClosed($pallet);
+        return DB::transaction(function () use ($pallet) {
+            $pallet = Pallet::whereKey($pallet->id)->lockForUpdate()->first();
+            if (! $pallet || ! $pallet->isOpen() || ! $pallet->status->canTransitionTo(PalletStatus::Closed)) {
+                return false;
+            }
+            $config = $this->packingConfigFor($pallet->work_order_id);
+            $capacity = (int) ($config['pallet_capacity'] ?? 0);
+            if ($capacity < 1) {
+                return false;
+            }
+            $filled = ($config['unit'] ?? 'carton') === 'pallet'
+                ? $pallet->units()->count()
+                : $pallet->cartons()->where('status', UnitCarton::STATUS_CLOSED)->count();
+            if ($filled < $capacity) {
+                return false;
+            }
 
-        return true;
+            // Only the request that actually closes it books the pallet's packaging.
+            $closed = Pallet::whereKey($pallet->id)->where('status', PalletStatus::Open->value)
+                ->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+            if ($closed === 0) {
+                return false;
+            }
+            $pallet->refresh();
+            \App\Sync\CollectionBroadcaster::flush($pallet);
+            $this->palletClosed($pallet);
+
+            return true;
+        });
     }
 
     /**
@@ -342,7 +350,7 @@ class UnitPackingService
                 $card = \App\Services\Execution\Execution::card($unit);
                 $packStep = \App\Services\Execution\RouteRequirements::packStep(\App\Services\Execution\Execution::plan($card->release_id));
                 if ($packStep) {
-                    \App\Services\Execution\Execution::authorize($operator,\App\Services\Execution\Execution::OPERATE);
+                    \App\Services\Execution\Execution::authorize($operator, \App\Services\Execution\Execution::OPERATE);
                     $workstationId = app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $packStep, $operator, $workstationId);
                     if (! $carton && ! $pallet && ! $unit->carton_id && ! $unit->pallet_id) {
                         $pallet = $this->palletForScan($unit, $operator, $workstationId);
@@ -419,6 +427,7 @@ class UnitPackingService
             // there directly or through a carton that is already on it.
             if ($newOnPallet) {
                 $pallet->increment('qty');
+                \App\Sync\CollectionBroadcaster::flush($pallet);
                 $pallet->recomputeQualityStatus();
             }
 
@@ -621,6 +630,7 @@ class UnitPackingService
             $arriving = $carton->units()->where(fn ($q) => $q->whereNull('pallet_id')->orWhere('pallet_id', '!=', $pallet->id))->get();
             if ($arriving->isNotEmpty()) {
                 $pallet->increment('qty', $arriving->count());
+                \App\Sync\CollectionBroadcaster::flush($pallet);
             }
 
             foreach ($arriving as $unit) {
@@ -643,21 +653,31 @@ class UnitPackingService
      */
     public function markPalletShipped(Pallet $pallet, ?User $actor = null): int
     {
-        // A held unit does not leave with the pallet unnoticed: it keeps its hold.
-        $units = SerialUnit::where('pallet_id', $pallet->id)
-            ->whereNotIn('status', [SerialUnit::STATUS_SCRAPPED, SerialUnit::STATUS_SHIPPED, SerialUnit::STATUS_BLOCKED])
-            ->get();
+        return DB::transaction(function () use ($pallet, $actor) {
+            $pallet = Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail();
+            $units = SerialUnit::where(fn ($q) => $q->where('pallet_id', $pallet->id)
+                ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id')))
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
 
-        foreach ($units as $unit) {
-            $unit->update(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => $pallet->shipped_at ?? now()]);
-            if ($actor) {
-                $this->serials->recordStep($unit, $actor, null, [
-                    'parameters' => ['event' => 'shipped', 'pallet_no' => $pallet->pallet_no],
-                ]);
+            $invalid = $units->first(fn (SerialUnit $u) => in_array($u->status, [SerialUnit::STATUS_BLOCKED, SerialUnit::STATUS_SCRAPPED], true));
+            if ($invalid) {
+                throw new \DomainException("托盘 {$pallet->pallet_no} 包含冻结或报废整机（{$invalid->display_id}），禁止发运。");
             }
-        }
 
-        return $units->count();
+            $toShip = $units->filter(fn (SerialUnit $u) => $u->status !== SerialUnit::STATUS_SHIPPED);
+            foreach ($toShip as $unit) {
+                $unit->update(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => $pallet->shipped_at ?? now()]);
+                if ($actor) {
+                    $this->serials->recordStep($unit, $actor, null, [
+                        'parameters' => ['event' => 'shipped', 'pallet_no' => $pallet->pallet_no],
+                    ]);
+                }
+            }
+
+            return $toShip->count();
+        });
     }
 
     /**
@@ -666,7 +686,7 @@ class UnitPackingService
      */
     public function markCartonShipped(UnitCarton $carton, ?User $actor = null, ?\DateTimeInterface $at = null): int
     {
-        app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument(null,$carton);
+        app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument(null, $carton);
         if ($carton->shipped_at === null) {
             $carton->update(['shipped_at' => $at ?? now()]);
         }

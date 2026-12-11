@@ -85,13 +85,10 @@ class InstallController extends Controller
      * provides a ready-to-use database via the standard DB_* variables, so the
      * wizard can skip the environment and database steps entirely and never
      * rewrites .env. Returns the preset driver or null when not requested.
-     *
-     * Note: requires an uncached config (env() returns null after
-     * `config:cache`), which is the case for desktop/dev runs.
      */
     protected function installerPreset(): ?string
     {
-        $preset = env('INSTALLER_PRESET');
+        $preset = config('app.installer_preset');
 
         return is_string($preset) && array_key_exists($preset, self::DB_DRIVERS) ? $preset : null;
     }

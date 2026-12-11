@@ -128,7 +128,7 @@ class UnitComponentBindingTest extends TestCase
     {
         $unit = SerialUnit::create(['serial_no' => 'UNIT-9']);
         $material = Material::factory()->create(['code' => 'PCB']);
-        $lot = MaterialLot::create(['lot_number' => 'ab-2026 x1', 'material_id' => $material->id, 'quantity_received' => 10, 'quantity_available' => 10, 'unit_of_measure' => 'pcs', 'received_at' => now(), 'status' => 'received']);
+        $lot = MaterialLot::create(['lot_number' => 'ab-2026 x1', 'material_id' => $material->id, 'quantity_received' => 10, 'quantity_available' => 10, 'unit_of_measure' => 'pcs', 'received_at' => now(), 'status' => MaterialLot::STATUS_RELEASED]);
 
         $this->bind(['serial_no' => 'UNIT-9', 'identifier' => 'AB-2026 X1'])->assertOk()->assertJsonPath('component.kind', 'material_lot');
         $component = SerialUnitComponent::where('serial_unit_id', $unit->id)->firstOrFail();
@@ -139,7 +139,7 @@ class UnitComponentBindingTest extends TestCase
     public function test_the_lots_own_trace_lists_the_units_it_went_into(): void
     {
         $material = Material::factory()->create(['code' => 'CMP']);
-        MaterialLot::create(['lot_number' => 'CMP-LOT-9', 'material_id' => $material->id, 'quantity_received' => 10, 'quantity_available' => 10, 'unit_of_measure' => 'pcs', 'received_at' => now(), 'status' => 'received']);
+        MaterialLot::create(['lot_number' => 'CMP-LOT-9', 'material_id' => $material->id, 'quantity_received' => 10, 'quantity_available' => 10, 'unit_of_measure' => 'pcs', 'received_at' => now(), 'status' => MaterialLot::STATUS_RELEASED]);
         $unit = SerialUnit::create(['serial_no' => 'UNIT-20', 'psn' => 'P-20']);
         app(SerialTraceService::class)->bindComponent($unit, 'CMP-LOT-9', $this->operator);
 
@@ -148,6 +148,63 @@ class UnitComponentBindingTest extends TestCase
                 ->where('result.type', 'material_lot')
                 ->where('result.units.0.serial_no', 'UNIT-20')
                 ->where('result.units.0.installed', true));
+    }
+
+    public function test_consumed_lot_can_still_be_bound_while_unusable_lots_are_blocked(): void
+    {
+        $unit = SerialUnit::create(['serial_no' => 'UNIT-CONS-1']);
+        $material = Material::factory()->create(['code' => 'CMP-CONS']);
+        $consumed = MaterialLot::create([
+            'lot_number' => 'LOT-CONSUMED-1',
+            'material_id' => $material->id,
+            'quantity_received' => 10,
+            'quantity_available' => 0,
+            'unit_of_measure' => 'pcs',
+            'received_at' => now(),
+            'status' => MaterialLot::STATUS_CONSUMED,
+        ]);
+
+        $this->bind(['serial_no' => 'UNIT-CONS-1', 'identifier' => 'LOT-CONSUMED-1'])
+            ->assertOk()
+            ->assertJsonPath('component.kind', 'material_lot');
+        $this->assertDatabaseHas('serial_unit_components', [
+            'serial_unit_id' => $unit->id,
+            'material_lot_id' => $consumed->id,
+        ]);
+
+        foreach ([
+            'LOT-RCV-1' => ['status' => MaterialLot::STATUS_RECEIVED, 'expiry_date' => now()->addMonth()->toDateString()],
+            'LOT-QUAR-1' => ['status' => MaterialLot::STATUS_QUARANTINE, 'expiry_date' => now()->addMonth()->toDateString()],
+            'LOT-REJ-1' => ['status' => MaterialLot::STATUS_REJECTED, 'expiry_date' => now()->addMonth()->toDateString()],
+            'LOT-EXP-1' => ['status' => MaterialLot::STATUS_EXPIRED, 'expiry_date' => now()->subDay()->toDateString()],
+            'LOT-PAST-1' => ['status' => MaterialLot::STATUS_RELEASED, 'expiry_date' => now()->subDay()->toDateString()],
+        ] as $lotNo => $attrs) {
+            MaterialLot::create([
+                'lot_number' => $lotNo,
+                'material_id' => $material->id,
+                'quantity_received' => 10,
+                'quantity_available' => 10,
+                'unit_of_measure' => 'pcs',
+                'received_at' => now(),
+                ...$attrs,
+            ]);
+
+            $this->bind(['serial_no' => 'UNIT-CONS-1', 'identifier' => $lotNo])->assertStatus(422);
+        }
+
+        $stopped = MaterialLot::create([
+            'lot_number' => 'LOT-STOPPED-1',
+            'material_id' => $material->id,
+            'quantity_received' => 10,
+            'quantity_available' => 10,
+            'unit_of_measure' => 'pcs',
+            'received_at' => now(),
+            'status' => MaterialLot::STATUS_RELEASED,
+        ]);
+        \Spatie\Permission\Models\Permission::findOrCreate(\App\Services\Execution\Execution::QUALITY, 'web');
+        $this->admin->givePermissionTo(\App\Services\Execution\Execution::QUALITY);
+        app(\App\Services\Quality\MaterialLotStopService::class)->stop($stopped, 'Quality hold', $this->admin);
+        $this->bind(['serial_no' => 'UNIT-CONS-1', 'identifier' => 'LOT-STOPPED-1'])->assertStatus(422);
     }
 
     public function test_a_unit_cannot_contain_what_it_is_inside_of(): void

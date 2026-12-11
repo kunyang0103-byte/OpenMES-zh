@@ -9,9 +9,12 @@ use App\Models\MachineConnection;
 use App\Models\MaintenanceEvent;
 use App\Models\WorkOrder;
 use App\Services\ModuleManager;
+use App\Services\OctaneReloader;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 
 class SystemController extends Controller
 {
@@ -94,7 +97,30 @@ class SystemController extends Controller
         if (! $request->user()->hasRole('Admin')) {
             return response()->json(['message' => 'Forbidden'], 403);
         }
+
+        if (! preg_match('/^[A-Za-z0-9_-]+$/', $name)) {
+            return response()->json(['message' => 'Invalid module name'], 422);
+        }
+
+        $module = $manager->discover()->firstWhere('name', $name);
+        if (! $module) {
+            return response()->json(['message' => "Module {$name} not found"], 404);
+        }
+
+        $requiresCore = $manager->manifest($name)['requires_core'] ?? null;
+        if (! $manager->coreSatisfies($requiresCore)) {
+            return response()->json([
+                'message' => sprintf(
+                    'Module "%s" requires OpenMES %s; this installation is %s.',
+                    $module['display_name'] ?? $name,
+                    (string) $requiresCore,
+                    (string) config('version.current')
+                ),
+            ], 422);
+        }
+
         $manager->enable($name);
+        $this->reloadModuleWorkers();
 
         return response()->json(['message' => "Module {$name} enabled"]);
     }
@@ -104,9 +130,57 @@ class SystemController extends Controller
         if (! $request->user()->hasRole('Admin')) {
             return response()->json(['message' => 'Forbidden'], 403);
         }
+
+        if (! preg_match('/^[A-Za-z0-9_-]+$/', $name)) {
+            return response()->json(['message' => 'Invalid module name'], 422);
+        }
+
+        $module = $manager->discover()->firstWhere('name', $name);
+        if (! $module) {
+            return response()->json(['message' => "Module {$name} not found"], 404);
+        }
+
         $manager->disable($name);
+        $this->reloadModuleWorkers();
 
         return response()->json(['message' => "Module {$name} disabled"]);
+    }
+
+    private function reloadModuleWorkers(): void
+    {
+        foreach (['config:clear', 'route:clear'] as $command) {
+            try {
+                Artisan::call($command);
+            } catch (\Throwable) {
+                // Non-fatal
+            }
+        }
+
+        if (app()->runningUnitTests()) {
+            if (app()->bound(OctaneReloader::class)) {
+                app(OctaneReloader::class)->reload();
+
+                return;
+            }
+
+            if (class_exists(\Laravel\Octane\Octane::class)) {
+                Event::listen(\Laravel\Octane\Events\RequestTerminated::class, function () {
+                    app(OctaneReloader::class)->reload();
+                });
+            }
+
+            return;
+        }
+
+        if (class_exists(\Laravel\Octane\Octane::class) && (isset($_SERVER['LARAVEL_OCTANE']) || config('app.laravel_octane'))) {
+            Event::listen(\Laravel\Octane\Events\RequestTerminated::class, function () {
+                app(OctaneReloader::class)->reload();
+            });
+
+            return;
+        }
+
+        app(OctaneReloader::class)->reload();
     }
 
     // ── Schedule (calendar aggregate) ───────────────────────────────────────
@@ -371,7 +445,7 @@ class SystemController extends Controller
 
     public function updateCheck(): JsonResponse
     {
-        $current = config('app.version', '0.5.0');
+        $current = config('version.current', 'v0.30.0');
 
         return response()->json([
             'data' => [

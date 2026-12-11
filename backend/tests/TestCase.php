@@ -40,5 +40,7 @@ abstract class TestCase extends BaseTestCase
         // failure surfaces in whichever unrelated test happens to run next.
         // Start each test from the database instead.
         app(PermissionRegistrar::class)->forgetCachedPermissions();
+
+        date_default_timezone_set((string) config('app.timezone', 'UTC'));
     }
 }

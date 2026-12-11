@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Web\Logistics;
 
+use App\Enums\PalletStatus;
 use App\Models\Pallet;
 use App\Models\PalletMovement;
 use App\Models\User;
@@ -106,7 +107,11 @@ class PalletMovementTest extends TestCase
     public function test_a_shipped_pallet_cannot_be_moved(): void
     {
         $worker = Worker::factory()->logistics()->create();
-        $pallet = Pallet::factory()->shipped()->create(['location' => 'DOCK-1']);
+        $pallet = Pallet::factory()->closed()->create([
+            'location' => 'DOCK-1',
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $pallet->update(['status' => PalletStatus::Shipped->value]);
 
         $this->actingAs($this->operator)->post(route('logistics.movements.store'), [
             'pallet_id' => $pallet->id,

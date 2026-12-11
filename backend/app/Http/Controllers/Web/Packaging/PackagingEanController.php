@@ -19,7 +19,7 @@ class PackagingEanController extends Controller
         $controlledProducts = ReleaseService::managedProductIds();
         $workOrders = WorkOrder::with('productType', 'eans')->whereNull('execution_release_id')
             ->where(fn ($q) => $q->whereNull('product_type_id')->orWhereNotIn('product_type_id', $controlledProducts))
-            ->when($search !== '', fn ($q) => $q->where('order_no', 'ilike', '%'.$search.'%'))
+            ->when($search !== '', fn ($q) => $q->whereContains('order_no', $search))
             ->orderBy('order_no')
             ->paginate(30)
             ->withQueryString();

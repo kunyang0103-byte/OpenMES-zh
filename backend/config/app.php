@@ -81,7 +81,7 @@ return [
     |
     */
 
-    'locale' => env('APP_LOCALE', 'en'),
+    'locale' => env('APP_LOCALE', 'zh-CN'),
 
     'fallback_locale' => env('APP_FALLBACK_LOCALE', 'en'),
 
@@ -89,8 +89,8 @@ return [
     // have a matching lang/<code>.json. Used by SetLocale middleware (validation)
     // and shared to the React frontend via HandleInertiaRequests.
     'available_locales' => [
-        'en' => 'English',
         'zh-CN' => '简体中文',
+        'en' => 'English',
         'pl' => 'Polski',
         'tr' => 'Türkçe',
         'de' => 'Deutsch',
@@ -137,5 +137,17 @@ return [
         'driver' => env('APP_MAINTENANCE_DRIVER', 'file'),
         'store' => env('APP_MAINTENANCE_STORE', 'database'),
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Runtime & Installer Options
+    |--------------------------------------------------------------------------
+    */
+
+    'octane_live_reload' => (bool) env('OCTANE_LIVE_RELOAD', false),
+
+    'laravel_octane' => (bool) env('LARAVEL_OCTANE', false),
+
+    'installer_preset' => env('INSTALLER_PRESET'),
 
 ];

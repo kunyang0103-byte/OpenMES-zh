@@ -80,6 +80,18 @@ function fillForm(cfg: ServerConfig) {
   $<HTMLTextAreaElement>("cfg-env").value = cfg.extra_env;
 }
 
+function buildUrlRow(url: string, suffix: string): HTMLDivElement {
+  const row = document.createElement("div");
+  const link = document.createElement("a");
+  link.href = url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = url;
+  row.appendChild(link);
+  row.appendChild(document.createTextNode(` ${suffix}`));
+  return row;
+}
+
 async function refreshStatus() {
   const s = await invoke<ServerStatus>("server_status");
   const ready = s.running && s.port_open;
@@ -96,19 +108,21 @@ async function refreshStatus() {
   btnOpen.disabled = !ready;
 
   if (s.running) {
-    const items = [`<a href="${s.url}" target="_blank">${s.url}</a> (ten komputer)`];
+    const rows: HTMLElement[] = [buildUrlRow(s.url, "(ten komputer)")];
     if (s.lan_enabled) {
       if (s.lan_urls.length) {
         for (const u of s.lan_urls) {
-          items.push(`<a href="${u}" target="_blank">${u}</a> (sieć lokalna - telefony/tablety)`);
+          rows.push(buildUrlRow(u, "(sieć lokalna - telefony/tablety)"));
         }
       } else {
-        items.push("Sieć lokalna włączona, ale nie wykryto adresu IP.");
+        const note = document.createElement("div");
+        note.textContent = "Sieć lokalna włączona, ale nie wykryto adresu IP.";
+        rows.push(note);
       }
     }
-    urls.innerHTML = items.map((i) => `<div>${i}</div>`).join("");
+    urls.replaceChildren(...rows);
   } else {
-    urls.innerHTML = "";
+    urls.replaceChildren();
   }
 }
 
@@ -337,7 +351,7 @@ async function scanAndFillDbForm() {
   show("db-scan-spinner", false);
   show("db-remote-form", true);
   const sel = $<HTMLSelectElement>("db-found");
-  sel.innerHTML = "";
+  sel.replaceChildren();
   const selLabel = sel.closest("label")!;
   if (found.length) {
     $("db-scan-status").textContent =

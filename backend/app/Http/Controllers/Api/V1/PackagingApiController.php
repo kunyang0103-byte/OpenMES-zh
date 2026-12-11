@@ -22,7 +22,7 @@ class PackagingApiController extends Controller
             $query->where('work_order_id', $woId);
         }
         if ($q = $request->query('q')) {
-            $query->where('ean', 'ilike', '%'.$q.'%');
+            $query->whereContains('ean', $q);
         }
 
         $perPage = (int) $request->query('per_page', 50);

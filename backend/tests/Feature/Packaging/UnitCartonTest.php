@@ -118,7 +118,7 @@ class UnitCartonTest extends TestCase
         $this->assertSame(Pallet::QUALITY_PASS, $pallet->fresh()->quality_status);
     }
 
-    public function test_shipping_the_pallet_ships_every_unit_on_it_except_scrap(): void
+    public function test_shipping_the_pallet_ships_its_units_and_rejects_scrapped_units_on_the_pallet(): void
     {
         $pallet = Pallet::create(['work_order_id' => $this->wo->id, 'qty' => 0, 'status' => PalletStatus::Open->value]);
         $good = SerialUnit::create(['serial_no' => 'SN-1', 'psn' => 'P-1']);
@@ -126,9 +126,19 @@ class UnitCartonTest extends TestCase
         app(\App\Services\Traceability\SerialTraceService::class)->recordStep($good, $this->operator, null, ['result' => 'pass', 'parameters' => ['event' => 'test']]);
         $this->hit('packaging.scan-unit', [], ['psn' => 'P-1', 'pallet_id' => $pallet->id])->assertOk();
         $this->assertSame(Pallet::QUALITY_PASS, $pallet->fresh()->quality_status);
+        $pallet->fresh()->update(['status' => PalletStatus::Closed->value]);
         $scrap = SerialUnit::create(['serial_no' => 'SN-X', 'pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_SCRAPPED]);
 
         $this->actingAs($this->operator);
+        try {
+            $pallet->fresh()->update(['status' => PalletStatus::Shipped->value]);
+            $this->fail('A pallet carrying a scrapped unit must not ship.');
+        } catch (\DomainException) {
+        }
+        $this->assertSame(PalletStatus::Closed, $pallet->fresh()->status);
+        $this->assertSame(SerialUnit::STATUS_COMPLETED, $good->fresh()->status);
+
+        $scrap->update(['pallet_id' => null]);
         $pallet->fresh()->update(['status' => PalletStatus::Shipped->value]);
 
         $this->assertSame(SerialUnit::STATUS_SHIPPED, $good->fresh()->status);
@@ -162,6 +172,7 @@ class UnitCartonTest extends TestCase
         // A later fail on any unit fails the pallet - and the ship gate refuses it.
         $svc->recordStep($b, $this->operator, null, ['result' => 'fail', 'parameters' => ['event' => 'test']]);
         $this->assertSame(Pallet::QUALITY_FAIL, $pallet->fresh()->quality_status);
+        $pallet->fresh()->update(['status' => PalletStatus::Closed->value]);
         $this->expectException(\DomainException::class);
         $pallet->fresh()->update(['status' => PalletStatus::Shipped->value]);
     }

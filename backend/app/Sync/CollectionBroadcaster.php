@@ -5,6 +5,8 @@ namespace App\Sync;
 use App\Events\CollectionChanged;
 use App\Models;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use WeakMap;
 
@@ -121,25 +123,120 @@ class CollectionBroadcaster
     }
 
     /**
+     * Allocate the next monotonic sequence number for realtime collection deltas.
+     *
+     * Uses PostgreSQL's `collection_sync_seq` sequence in production and an
+     * atomic DB sequence table fallback on SQLite/other drivers (falling back to
+     * Cache only before migrations run).
+     */
+    public static function nextSequence(): int
+    {
+        if (DB::getDriverName() === 'pgsql') {
+            try {
+                return (int) DB::selectOne("SELECT nextval('collection_sync_seq') AS seq")->seq;
+            } catch (QueryException) {
+                // Sequence not yet created (e.g. pre-migration installer).
+            }
+        }
+
+        try {
+            if (DB::getDriverName() === 'sqlite') {
+                $row = DB::selectOne(
+                    "UPDATE collection_sync_sequences SET seq = seq + 1 WHERE name = 'collection_sync_seq' RETURNING seq"
+                );
+                if ($row !== null) {
+                    return (int) $row->seq;
+                }
+
+                DB::table('collection_sync_sequences')->insertOrIgnore([
+                    'name' => 'collection_sync_seq',
+                    'seq' => 0,
+                ]);
+                $row = DB::selectOne(
+                    "UPDATE collection_sync_sequences SET seq = seq + 1 WHERE name = 'collection_sync_seq' RETURNING seq"
+                );
+
+                return (int) $row->seq;
+            }
+
+            return DB::transaction(function () {
+                DB::table('collection_sync_sequences')->insertOrIgnore([
+                    'name' => 'collection_sync_seq',
+                    'seq' => 0,
+                ]);
+                DB::table('collection_sync_sequences')
+                    ->where('name', 'collection_sync_seq')
+                    ->increment('seq');
+
+                return (int) DB::table('collection_sync_sequences')
+                    ->where('name', 'collection_sync_seq')
+                    ->value('seq');
+            });
+        } catch (QueryException) {
+            Cache::add('collection_sync_seq', 0);
+
+            return (int) Cache::increment('collection_sync_seq');
+        }
+    }
+
+    /**
+     * Read the current monotonic sequence watermark without advancing it.
+     */
+    public static function currentSequence(): int
+    {
+        if (DB::getDriverName() === 'pgsql') {
+            try {
+                return (int) DB::selectOne(
+                    'SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS seq FROM collection_sync_seq'
+                )->seq;
+            } catch (QueryException) {
+                return 0;
+            }
+        }
+
+        try {
+            return (int) (DB::table('collection_sync_sequences')
+                ->where('name', 'collection_sync_seq')
+                ->value('seq') ?? 0);
+        } catch (QueryException) {
+            return (int) Cache::get('collection_sync_seq', 0);
+        }
+    }
+
+    /**
      * Manually broadcast a model's collection delta. Use after writes that
      * bypass Eloquent events — increment()/decrement() and query-builder mass
      * updates — so the change still reaches clients.
+     *
+     * Preserves prior attributes so rows changing tenant or partition emit a
+     * `delete` to every partition/channel they just left.
      */
-    public static function flush($model): void
+    public static function flush($model, ?array $previousAttributes = null): void
     {
         if (self::$muted > 0) {
             return;
         }
 
         $class = get_class($model);
-        $fresh = $model->fresh() ?? $model;
+        $prior = $previousAttributes ?? $model->getRawOriginal();
+        if ($prior === []) {
+            $prior = $model->getAttributes();
+        }
+
+        $reloaded = method_exists($model, 'newQueryWithoutScopes')
+            ? $model->newQueryWithoutScopes()->find($model->getKey())
+            : $model->fresh();
+
+        $isDeleted = $reloaded === null
+            || (method_exists($reloaded, 'trashed') && $reloaded->trashed());
+        $target = $reloaded ?? $model;
 
         foreach (self::map() as $name => [$mclass, $member]) {
             if ($mclass !== $class) {
                 continue;
             }
-            $op = ($member !== null && ! $member($fresh)) ? 'delete' : 'upsert';
-            self::broadcastChange($name, $op, $fresh);
+            $op = ($isDeleted || ($member !== null && ! $member($target))) ? 'delete' : 'upsert';
+            self::broadcastChange($name, $op, $target, updated: true, previousAttributes: $prior);
         }
     }
 
@@ -204,11 +301,10 @@ class CollectionBroadcaster
             return;
         }
 
-        $event = new CollectionChanged($name, $op, $row, $tenant, $partitions, $base);
-
-        DB::afterCommit(function () use ($event) {
+        DB::afterCommit(function () use ($name, $op, $row, $tenant, $partitions, $base) {
             try {
-                event($event);
+                $seq = self::nextSequence();
+                event(new CollectionChanged($name, $op, $row, $tenant, $partitions, $base, $seq));
             } catch (\Throwable $e) {
                 report($e);
             }
@@ -277,8 +373,13 @@ class CollectionBroadcaster
         }
     }
 
-    private static function broadcastChange(string $name, string $op, Model $model, bool $updated = false): void
-    {
+    private static function broadcastChange(
+        string $name,
+        string $op,
+        Model $model,
+        bool $updated = false,
+        ?array $previousAttributes = null,
+    ): void {
         $shape = app(ShapeRegistry::class)->find($name);
         if ($shape === null) {
             return;
@@ -297,7 +398,7 @@ class CollectionBroadcaster
 
         if ($updated) {
             // Rows leaving a tenant or partition are removed by ID alone.
-            $original = $model->getRawOriginal();
+            $original = $previousAttributes ?? $model->getRawOriginal();
             $previous = $shape->rowChannels($original, deleting: true);
             $previousPartitions = self::partitions($name, $table, $original);
             $leftPartitions = array_values(array_diff($previousPartitions, $partitions));

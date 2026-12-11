@@ -47,16 +47,19 @@ class WorkOrderStopService
     public function stop(WorkOrder $workOrder, array $data, User $user): WorkOrderStop
     {
         return DB::transaction(function () use ($workOrder, $data, $user) {
-            WorkOrder::whereKey($workOrder->getKey())->lockForUpdate()->first();
+            WorkOrder::whereKey($workOrder->getKey())->lockForUpdate()->firstOrFail();
             $workOrder->refresh();
 
-            if ($workOrder->status !== WorkOrder::STATUS_IN_PROGRESS) {
+            $requiresChange = (bool) ($data['requires_change'] ?? false);
+            $upgradingFromPause = $workOrder->status === WorkOrder::STATUS_PAUSED && $requiresChange;
+
+            if ($workOrder->status !== WorkOrder::STATUS_IN_PROGRESS && ! $upgradingFromPause) {
                 throw new \DomainException('Only IN_PROGRESS work orders can be stopped.');
             }
 
             // One open stop at a time, or "when did production restart" stops having
             // a single answer and downtime totals double-count.
-            if ($workOrder->openStop() !== null) {
+            if (! $upgradingFromPause && $workOrder->openStop() !== null) {
                 throw new \DomainException('This work order already has an open production stop.');
             }
 
@@ -64,12 +67,22 @@ class WorkOrderStopService
                 ? $data['type']
                 : WorkOrderStopType::from($data['type']);
 
-            $requiresChange = (bool) ($data['requires_change'] ?? false);
-
             // Baseline the configuration before photographing its version, so an
             // order released before change control still reports a real version.
             $this->snapshots->ensureBaseline($workOrder, $user);
             $workOrder->refresh();
+
+            // When upgrading PAUSED -> CHANGE_HOLD, close any existing open stop
+            // atomically before opening the new change-hold stop so at most one
+            // open stop ever exists per work order.
+            if ($upgradingFromPause) {
+                WorkOrderService::closeOpenStopsLocked(
+                    $workOrder,
+                    WorkOrder::STATUS_CHANGE_HOLD,
+                    $user,
+                    notes: $data['reason'] ?? '转为变更冻结',
+                );
+            }
 
             $stop = WorkOrderStop::create([
                 'work_order_id' => $workOrder->id,
@@ -134,7 +147,7 @@ class WorkOrderStopService
                 );
             }
 
-            $stop = $workOrder->openStop();
+            $stop = $workOrder->stops()->whereNull('resumed_at')->orderBy('id')->lockForUpdate()->first();
             $changeRequest = $this->resolveChangeRequest($workOrder, $data, $stop);
 
             // The gate the whole feature exists for: an order held for a configuration

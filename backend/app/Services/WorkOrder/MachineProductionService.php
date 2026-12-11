@@ -40,10 +40,7 @@ class MachineProductionService
 
         return DB::transaction(function () use ($workOrder, $delta, $step) {
             $current = WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
-            if ($current->plannedStartBlocker()) {
-                return false;
-            }
-            if (! $current->isMachineCounted() || in_array($current->status, WorkOrder::TERMINAL_STATUSES, true)) {
+            if ($this->isBlockedForOutput($current) || ! $current->isMachineCounted()) {
                 return false;
             }
             if ($current->usesStepLedger()) {
@@ -61,17 +58,27 @@ class MachineProductionService
     {
         return DB::transaction(function () use ($workOrder, $value) {
             $current = WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail();
-            if ($current->plannedStartBlocker()) {
-                return false;
-            }
-            if (! is_finite($value) || ! $current->isMachineCounted() || $current->usesStepLedger()
-                || in_array($current->status, WorkOrder::TERMINAL_STATUSES, true)) {
+            if ($this->isBlockedForOutput($current) || ! is_finite($value)
+                || ! $current->isMachineCounted() || $current->usesStepLedger()) {
                 return false;
             }
             $this->setProducedQty($current, $value);
 
             return true;
         });
+    }
+
+    private function isBlockedForOutput(WorkOrder $workOrder): bool
+    {
+        if ($workOrder->plannedStartBlocker() || $workOrder->isBlocked()) {
+            return true;
+        }
+
+        return in_array(
+            $workOrder->status,
+            [...WorkOrder::TERMINAL_STATUSES, ...WorkOrder::HELD_STATUSES],
+            true
+        );
     }
 
     /**
@@ -82,7 +89,8 @@ class MachineProductionService
      */
     private function setProducedQty(WorkOrder $workOrder, float $newProduced): void
     {
-        if (in_array($workOrder->status, WorkOrder::TERMINAL_STATUSES, true)) {
+        if ($workOrder->isBlocked()
+            || in_array($workOrder->status, [...WorkOrder::TERMINAL_STATUSES, ...WorkOrder::HELD_STATUSES], true)) {
             return;
         }
 

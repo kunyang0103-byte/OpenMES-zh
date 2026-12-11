@@ -20,6 +20,17 @@ const PRESET_LABELS = {
     all: 'All time',
 };
 
+function formatPaginationLabel(label) {
+    return String(label ?? '')
+        .replaceAll('&laquo;', '«')
+        .replaceAll('&raquo;', '»')
+        .replaceAll('&lsaquo;', '‹')
+        .replaceAll('&rsaquo;', '›')
+        .replaceAll('&hellip;', '…')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&');
+}
+
 export default function CostReportsIndex() {
     const { orders, summary = {}, filters = {}, lines = [], productTypes = [], presets = [], currency } =
         usePage().props;
@@ -299,8 +310,9 @@ export default function CostReportsIndex() {
                                         ? 'border-om-line text-om-muted hover:bg-om-bg'
                                         : 'border-om-line2 text-om-faint cursor-default'
                                 }`}
-                                dangerouslySetInnerHTML={{ __html: link.label }}
-                            />
+                            >
+                                {formatPaginationLabel(link.label)}
+                            </button>
                         ))}
                     </div>
                 )}

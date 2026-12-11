@@ -35,30 +35,32 @@ class StockMovementService
             // post-mutation value, even under concurrency.
             $locked = Material::where('id', $material->id)->lockForUpdate()->first();
 
+            $signedQuantity = round($signedQuantity, 4);
+
             // Location-only movements pass adjustGlobal: false. Shop-floor consumption
             // is the case: the plant-wide quantity already went down when the material
             // was allocated, and moving it again here would count the same material
             // twice. The ledger row is still written — it is what makes the per-location
             // deduction auditable.
             if ($adjustGlobal) {
-                if ($signedQuantity >= 0) {
-                    $locked->increment('stock_quantity', $signedQuantity);
-                } else {
-                    $locked->decrement('stock_quantity', abs($signedQuantity));
-                }
-                \App\Sync\CollectionBroadcaster::flush($locked); // increment/decrement bypass model events
+                $currentStock = (float) ($locked->getRawOriginal('stock_quantity') ?? $locked->stock_quantity ?? 0);
+                $locked->stock_quantity = round($currentStock + $signedQuantity, 4);
+                $locked->save();
             }
 
             $locked->refresh();
+            $balanceAfter = round((float) ($locked->getRawOriginal('stock_quantity') ?? $locked->stock_quantity ?? 0), 4);
 
-            return StockMovement::create([
+            return StockMovement::forceCreate([
+                'tenant_id' => $locked->tenant_id ?? $material->tenant_id,
                 'material_id' => $locked->id,
                 // Warehouse attribution (#212); null for callers that do not
                 // work per warehouse (allocation, shop-floor consumption).
                 'warehouse_id' => $warehouseId,
+                'affects_global' => $adjustGlobal,
                 'movement_type' => $movementType,
                 'quantity' => $signedQuantity,
-                'balance_after' => $locked->stock_quantity,
+                'balance_after' => $balanceAfter,
                 'source_type' => $sourceType,
                 'source_id' => $sourceId,
                 'reason' => $reason,

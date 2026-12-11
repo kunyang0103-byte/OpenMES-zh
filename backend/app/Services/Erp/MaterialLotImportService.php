@@ -8,9 +8,11 @@ use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\MaterialStockReconciler;
 use App\Support\Units\UnitNormalizer;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * ERP → OpenMES material lot + available-quantity import (#212).
@@ -93,7 +95,7 @@ class MaterialLotImportService
                 return $unit['error'];
             }
 
-            $existing = MaterialLot::where('lot_number', $lotNumber)->first();
+            $existing = MaterialLot::where('lot_number', $lotNumber)->lockForUpdate()->first();
 
             // material_lots is unique on (lot_number, tenant), so the same number
             // cannot be reused across materials. Say that plainly rather than
@@ -123,8 +125,25 @@ class MaterialLotImportService
                 'warehouse_id' => $warehouse?->id,
             ];
 
+            $isStopped = $existing !== null && MaterialLotStopService::isStopped($existing->id);
+            $isProtected = $existing !== null && (
+                in_array($existing->status, [MaterialLot::STATUS_QUARANTINE, MaterialLot::STATUS_REJECTED, MaterialLot::STATUS_EXPIRED], true)
+                || $isStopped
+            );
+
             if ($status !== null) {
-                $attributes['status'] = $status;
+                if ($isProtected && (in_array($status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true) || $status !== $existing->status)) {
+                    $this->warn('status', "批次 {$lotNumber} 当前处于 {$existing->status} 或质量停用状态，ERP 同步已跳过状态覆盖。");
+                    Log::warning('ERP material lot sync skipped status overwrite for protected lot', [
+                        'lot_id' => $existing->id,
+                        'lot_number' => $lotNumber,
+                        'current_status' => $existing->status,
+                        'requested_status' => $status,
+                        'is_stopped' => $isStopped,
+                    ]);
+                } else {
+                    $attributes['status'] = $status;
+                }
             }
 
             if ($warehouse) {

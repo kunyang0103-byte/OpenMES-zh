@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\ResetSystemRequest;
 use App\Http\Requests\UploadBackupRequest;
 use App\Models\AuditLog;
+use App\Models\Tenant;
 use App\Models\User;
+use App\Support\SafeZipExtractor;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -120,10 +122,8 @@ class BackupController extends Controller
      */
     public function downloadBackup(Request $request, string $filename)
     {
-        $backupsDir = $this->getBackupsDir();
-        $filePath = realpath($backupsDir.'/'.$filename);
-
-        if (! $filePath || ! str_starts_with($filePath, realpath($backupsDir))) {
+        $filePath = $this->resolveBackupPath($filename);
+        if ($filePath === null) {
             abort(400, __('Invalid path.'));
         }
 
@@ -131,7 +131,7 @@ class BackupController extends Controller
             abort(404, __('Backup file not found.'));
         }
 
-        return response()->download($filePath, $filename);
+        return response()->download($filePath, basename($filePath));
     }
 
     /**
@@ -139,10 +139,8 @@ class BackupController extends Controller
      */
     public function deleteBackup(Request $request, string $filename)
     {
-        $backupsDir = $this->getBackupsDir();
-        $filePath = realpath($backupsDir.'/'.$filename);
-
-        if (! $filePath || ! str_starts_with($filePath, realpath($backupsDir))) {
+        $filePath = $this->resolveBackupPath($filename);
+        if ($filePath === null) {
             return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Invalid path.'));
         }
 
@@ -153,11 +151,12 @@ class BackupController extends Controller
         unlink($filePath);
 
         AuditLog::create([
+            'tenant_id' => $request->user()?->tenant_id,
             'user_id' => $request->user()->id,
             'entity_type' => null,
             'entity_id' => null,
             'action' => 'backup_delete',
-            'before_state' => ['filename' => $filename],
+            'before_state' => ['filename' => basename($filePath)],
             'ip_address' => $request->ip(),
             'user_agent' => $request->userAgent(),
         ]);
@@ -170,10 +169,8 @@ class BackupController extends Controller
      */
     public function restoreBackup(Request $request, string $filename)
     {
-        $backupsDir = $this->getBackupsDir();
-        $filePath = realpath($backupsDir.'/'.$filename);
-
-        if (! $filePath || ! str_starts_with($filePath, realpath($backupsDir))) {
+        $filePath = $this->resolveBackupPath($filename);
+        if ($filePath === null) {
             return redirect()->route('settings.system', ['tab' => 'data'])->with('error', __('Invalid path.'));
         }
 
@@ -184,31 +181,34 @@ class BackupController extends Controller
         $tempDir = storage_path('app/temp_restore_'.uniqid());
         mkdir($tempDir, 0755, true);
 
-        // Capture request details
+        // Capture request details before logout/restore
         $userId = $request->user()?->id;
+        $tenantId = $request->user()?->tenant_id;
         $ipAddress = $request->ip();
         $userAgent = $request->userAgent();
 
         // Session will be invalidated after restore succeeds
 
         try {
-            // Extract the Zip
-            $zip = new \ZipArchive;
-            if ($zip->open($filePath) !== true) {
-                throw new \Exception(__('Could not open backup zip file.'));
-            }
-            $zip->extractTo($tempDir);
-            $zip->close();
+            // Safely extract the Zip with streaming quotas, Zip-Slip, and symlink checks
+            app(SafeZipExtractor::class)->extract($filePath, $tempDir, [
+                'max_files' => 20000,
+                'max_total_bytes' => 1073741824,
+                'max_file_bytes' => 536870912,
+            ]);
 
             $jsonPath = $tempDir.'/db_backup.json';
             if (! file_exists($jsonPath)) {
                 throw new \Exception(__('Backup file does not contain database data (missing db_backup.json).'));
             }
 
+            $this->validateBackupManifest($tempDir, $jsonPath);
+
             // Get tables list in database (excluding migrations and sessions)
             $tables = collect(DB::select("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"))
                 ->pluck('table_name')
-                ->reject(fn ($name) => in_array($name, ['migrations', 'sessions']))
+                ->reject(fn ($name) => in_array($name, ['migrations', 'sessions'], true))
+                ->filter(fn ($name) => is_string($name) && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name) === 1)
                 ->values()
                 ->toArray();
 
@@ -227,14 +227,15 @@ class BackupController extends Controller
             DB::transaction(function () use ($jsonPath, $tables, $generatedColumns) {
                 // 1. Truncate all tables in a single statement to acquire locks instantly and avoid deadlocks/disk sync overhead
                 if (! empty($tables)) {
-                    $quotedTables = array_map(fn ($t) => "\"$t\"", $tables);
+                    $quotedTables = array_map(fn ($t) => $this->quoteIdentifier($t), $tables);
                     $tablesList = implode(', ', $quotedTables);
-                    DB::statement("TRUNCATE TABLE $tablesList RESTART IDENTITY CASCADE;");
+                    DB::statement("TRUNCATE TABLE {$tablesList} RESTART IDENTITY CASCADE;");
                 }
 
                 // 2. Disable triggers to skip foreign key validation during data restoration
                 foreach ($tables as $table) {
-                    DB::statement("ALTER TABLE \"$table\" DISABLE TRIGGER ALL;");
+                    $quotedTable = $this->quoteIdentifier($table);
+                    DB::statement("ALTER TABLE {$quotedTable} DISABLE TRIGGER ALL;");
                 }
 
                 // 3. Streaming read and restore of table data
@@ -261,7 +262,7 @@ class BackupController extends Controller
                             $buffer = [];
                         }
                         $tableName = $matches[1];
-                        $currentTable = in_array($tableName, $tables) ? $tableName : null;
+                        $currentTable = in_array($tableName, $tables, true) ? $tableName : null;
 
                         continue;
                     }
@@ -314,7 +315,8 @@ class BackupController extends Controller
 
                 // 4. Re-enable triggers
                 foreach ($tables as $table) {
-                    DB::statement("ALTER TABLE \"$table\" ENABLE TRIGGER ALL;");
+                    $quotedTable = $this->quoteIdentifier($table);
+                    DB::statement("ALTER TABLE {$quotedTable} ENABLE TRIGGER ALL;");
                 }
 
                 // 5. Align auto-increment sequences (PostgreSQL setval)
@@ -326,7 +328,10 @@ class BackupController extends Controller
                             ", ['table' => $table])[0]->seq ?? null;
 
                             if ($seqExists) {
-                                DB::statement("SELECT setval('$seqExists', COALESCE((SELECT MAX(id) FROM \"$table\"), 1))");
+                                $quotedTable = $this->quoteIdentifier($table);
+                                DB::statement("SELECT setval(:seq, COALESCE((SELECT MAX(id) FROM {$quotedTable}), 1))", [
+                                    'seq' => $seqExists,
+                                ]);
                             }
                         }
                     } catch (\Exception $e) {
@@ -355,11 +360,12 @@ class BackupController extends Controller
             // the account existed), and audit_logs.user_id is a foreign key — so
             // keep the id only when it still exists, as resetSystem() does.
             AuditLog::create([
+                'tenant_id' => ($tenantId && Tenant::whereKey($tenantId)->exists()) ? $tenantId : null,
                 'user_id' => User::where('id', $userId)->exists() ? $userId : null,
                 'entity_type' => null,
                 'entity_id' => null,
                 'action' => 'backup_restore',
-                'after_state' => ['filename' => $filename, 'initiating_user_id' => $userId],
+                'after_state' => ['filename' => basename($filePath), 'initiating_user_id' => $userId],
                 'ip_address' => $ipAddress,
                 'user_agent' => $userAgent,
             ]);
@@ -397,6 +403,7 @@ class BackupController extends Controller
             $ipAddress = $request->ip();
             $userAgent = $request->userAgent();
             $initiatingUserId = $request->user()?->id;
+            $initiatingTenantId = $request->user()?->tenant_id;
             $initiatingUsername = $request->user()?->username;
 
             // Read via config() (not env()) so the values still resolve once
@@ -444,6 +451,7 @@ class BackupController extends Controller
 
             // 7. Log activity
             AuditLog::create([
+                'tenant_id' => ($initiatingTenantId && Tenant::whereKey($initiatingTenantId)->exists()) ? $initiatingTenantId : null,
                 'user_id' => User::where('id', $initiatingUserId)->exists() ? $initiatingUserId : null,
                 'entity_type' => null,
                 'entity_id' => null,
@@ -507,7 +515,7 @@ class BackupController extends Controller
                 }
                 $firstTable = false;
 
-                fwrite($handle, '  "'.$table."\": [\n");
+                fwrite($handle, '  '.json_encode($table).": [\n");
                 $firstRow = true;
 
                 // Stream rows using cursor to keep memory usage low and avoid requiring orderBy
@@ -538,12 +546,24 @@ class BackupController extends Controller
             // Add database json
             $zip->addFile($jsonPath, 'db_backup.json');
 
+            $fileChecksums = [];
             // Add storage files recursively if not dataOnly
             if (! $dataOnly) {
                 $storageAppPath = storage_path('app');
                 $excludePath = $this->getBackupsDir();
-                $this->addDirectoryToZip($zip, $storageAppPath, 'storage_app', $excludePath);
+                $fileChecksums = $this->addDirectoryToZip($zip, $storageAppPath, 'storage_app', $excludePath);
             }
+
+            $manifest = [
+                'format_version' => 1,
+                'app_version' => (string) config('version.current', 'v0.0.0'),
+                'type' => $dataOnly ? 'data' : 'full',
+                'created_at' => now()->toIso8601String(),
+                'checksum_algo' => 'sha256',
+                'db_backup_sha256' => hash_file('sha256', $jsonPath),
+                'files' => $fileChecksums,
+            ];
+            $zip->addFromString('manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
             $zip->close();
 
@@ -553,35 +573,150 @@ class BackupController extends Controller
         }
     }
 
-    private function addDirectoryToZip(\ZipArchive $zip, string $sourcePath, string $zipPathPrefix, string $excludePath)
+    /**
+     * @return array<string, string> relative zip path => sha256
+     */
+    private function addDirectoryToZip(\ZipArchive $zip, string $sourcePath, string $zipPathPrefix, string $excludePath): array
     {
         if (! is_dir($sourcePath)) {
-            return;
+            return [];
         }
 
+        $sourceReal = realpath($sourcePath);
+        if (! $sourceReal) {
+            return [];
+        }
+        $sourcePrefix = rtrim($sourceReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
+        $excludeReal = realpath($excludePath);
+        $excludePrefix = $excludeReal ? rtrim($excludeReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR : null;
+
         $files = new \RecursiveIteratorIterator(
-            new \RecursiveDirectoryIterator($sourcePath, \RecursiveDirectoryIterator::SKIP_DOTS),
+            new \RecursiveDirectoryIterator($sourceReal, \RecursiveDirectoryIterator::SKIP_DOTS),
             \RecursiveIteratorIterator::LEAVES_ONLY
         );
 
-        foreach ($files as $name => $file) {
-            if (! $file->isDir()) {
-                $filePath = $file->getRealPath();
+        $checksums = [];
+        foreach ($files as $file) {
+            if ($file->isLink() || $file->isDir()) {
+                continue;
+            }
 
-                // Skip the backups folder
-                if (str_starts_with($filePath, $excludePath)) {
-                    continue;
+            $filePath = $file->getRealPath();
+            if ($filePath === false) {
+                continue;
+            }
+
+            // Skip the backups folder (strict boundary with DIRECTORY_SEPARATOR)
+            if ($excludeReal !== false && ($filePath === $excludeReal || ($excludePrefix !== null && str_starts_with($filePath, $excludePrefix)))) {
+                continue;
+            }
+
+            // Skip temporary folders
+            if (preg_match('/temp_(backup|restore)_/', $filePath)) {
+                continue;
+            }
+
+            $relativePath = substr($filePath, strlen($sourcePrefix));
+            $zipPath = $zipPathPrefix.'/'.str_replace('\\', '/', $relativePath);
+
+            $zip->addFile($filePath, $zipPath);
+            $hash = hash_file('sha256', $filePath);
+            if ($hash !== false) {
+                $checksums[$zipPath] = $hash;
+            }
+        }
+
+        return $checksums;
+    }
+
+    private function resolveBackupPath(string $filename): ?string
+    {
+        if ($filename === '' || basename($filename) !== $filename || str_contains($filename, '..')) {
+            return null;
+        }
+
+        $baseDir = realpath($this->getBackupsDir());
+        if ($baseDir === false) {
+            return null;
+        }
+
+        $filePath = realpath($baseDir.DIRECTORY_SEPARATOR.$filename);
+        if ($filePath === false) {
+            return null;
+        }
+
+        $basePrefix = rtrim($baseDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
+        if (! str_starts_with($filePath, $basePrefix)) {
+            return null;
+        }
+
+        return $filePath;
+    }
+
+    private function quoteIdentifier(string $identifier): string
+    {
+        return '"'.str_replace('"', '""', $identifier).'"';
+    }
+
+    private function validateBackupManifest(string $tempDir, string $jsonPath): void
+    {
+        $manifestPath = $tempDir.'/manifest.json';
+        if (! is_file($manifestPath)) {
+            throw new \Exception(__('Backup archive is missing manifest.json.'));
+        }
+
+        $manifest = json_decode((string) file_get_contents($manifestPath), true);
+        if (! is_array($manifest)) {
+            throw new \Exception(__('Backup manifest.json is invalid.'));
+        }
+
+        if ((int) ($manifest['format_version'] ?? 0) !== 1) {
+            throw new \Exception(__('Unsupported backup format version.'));
+        }
+
+        $appVersion = $manifest['app_version'] ?? null;
+        if (! is_string($appVersion) || trim($appVersion) === '') {
+            throw new \Exception(__('Backup manifest is missing app_version.'));
+        }
+
+        $currentVersion = (string) config('version.current', 'v0.0.0');
+        if (version_compare(ltrim($appVersion, 'v'), ltrim($currentVersion, 'v'), '>')) {
+            throw new \Exception(__('Backup was created by a newer application version (:version).', ['version' => $appVersion]));
+        }
+
+        $expectedDbHash = $manifest['db_backup_sha256'] ?? null;
+        if (! is_string($expectedDbHash) || preg_match('/^[a-f0-9]{64}$/i', $expectedDbHash) !== 1) {
+            throw new \Exception(__('Backup manifest is missing a valid db_backup.json SHA-256 checksum.'));
+        }
+
+        $actualDbHash = hash_file('sha256', $jsonPath);
+        if ($actualDbHash === false || ! hash_equals(strtolower($expectedDbHash), strtolower($actualDbHash))) {
+            throw new \Exception(__('Backup db_backup.json checksum verification failed.'));
+        }
+
+        if (isset($manifest['files']) && is_array($manifest['files'])) {
+            $tempReal = realpath($tempDir);
+            $tempPrefix = $tempReal ? rtrim($tempReal, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR : null;
+
+            foreach ($manifest['files'] as $relPath => $expectedHash) {
+                if (! is_string($relPath) || ! is_string($expectedHash) || preg_match('/^[a-f0-9]{64}$/i', $expectedHash) !== 1) {
+                    throw new \Exception(__('Backup manifest contains an invalid file checksum entry.'));
                 }
 
-                // Skip temporary folders
-                if (preg_match('/temp_(backup|restore)_/', $filePath)) {
-                    continue;
+                $normalized = str_replace('\\', '/', $relPath);
+                if (str_contains($normalized, '..') || str_starts_with($normalized, '/')) {
+                    throw new \Exception(__('Backup manifest contains an unsafe file path.'));
                 }
 
-                $relativePath = substr($filePath, strlen($sourcePath) + 1);
-                $zipPath = $zipPathPrefix.'/'.str_replace('\\', '/', $relativePath);
+                $fullPath = realpath($tempDir.'/'.$normalized);
+                if (! $fullPath || ! $tempPrefix || ! str_starts_with($fullPath, $tempPrefix) || ! is_file($fullPath)) {
+                    throw new \Exception(__('Backup archive is missing file referenced in manifest: :file', ['file' => $relPath]));
+                }
 
-                $zip->addFile($filePath, $zipPath);
+                $actualHash = hash_file('sha256', $fullPath);
+                if ($actualHash === false || ! hash_equals(strtolower($expectedHash), strtolower($actualHash))) {
+                    throw new \Exception(__('Backup file checksum mismatch: :file', ['file' => $relPath]));
+                }
             }
         }
     }
@@ -627,20 +762,33 @@ class BackupController extends Controller
 
     private function copyDirectorySafe(string $src, string $dst)
     {
-        if (! is_dir($src)) {
+        if (! is_dir($src) || is_link($src)) {
             return;
         }
         @mkdir($dst, 0755, true);
+        $dstRealPath = realpath($dst);
+        if ($dstRealPath === false) {
+            return;
+        }
+        $dstPrefix = rtrim($dstRealPath, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
 
         $files = new \RecursiveDirectoryIterator($src, \RecursiveDirectoryIterator::SKIP_DOTS);
         foreach ($files as $file) {
-            $target = $dst.'/'.$file->getFilename();
+            if ($file->isLink()) {
+                continue;
+            }
+
+            $name = $file->getFilename();
+            if ($name === '' || $name === '..' || str_contains($name, '/') || str_contains($name, '\\')) {
+                continue;
+            }
+
+            $target = $dstRealPath.DIRECTORY_SEPARATOR.$name;
             if ($file->isDir()) {
                 $this->copyDirectorySafe($file->getRealPath(), $target);
             } else {
-                $targetRealPath = realpath($target) ?: $target;
-                $dstRealPath = realpath($dst) ?: $dst;
-                if (str_starts_with($targetRealPath, $dstRealPath)) {
+                $parentReal = realpath(dirname($target));
+                if ($parentReal !== false && ($parentReal === $dstRealPath || str_starts_with($parentReal.DIRECTORY_SEPARATOR, $dstPrefix))) {
                     copy($file->getRealPath(), $target);
                 }
             }

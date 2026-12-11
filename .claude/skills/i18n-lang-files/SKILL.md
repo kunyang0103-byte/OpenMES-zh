@@ -1,90 +1,88 @@
 ---
 name: i18n-lang-files
-description: Editing or merging backend/lang/en.json and pl.json. Use when adding UI strings, when a merge conflicts in the lang files, or when deciding where a translation belongs. Covers why these files conflict on every merge and how to resolve one without silently resurrecting a deleted key or breaking en/pl parity.
+description: Managing Chinese-only (zh-CN) UI copy and translation catalogs across backend/lang/zh-CN.json and mobile/lang/zh-CN.json. Use when adding shared UI strings, resolving merge conflicts in lang JSON files, or verifying zh-CN strictness and backend/mobile parity via scripts/verify-zh-i18n.mjs.
 ---
 
-# Translation files
+# Translation Files (`zh-CN` Policy & Parity)
 
-`backend/lang/en.json` and `backend/lang/pl.json` are the app's UI strings, keyed by
-the English sentence. CLAUDE.md hard rule 2 applies: **both files always carry the
-same key set**, and in `en.json` the value equals the key.
+OpenMES-zh defaults to Simplified Chinese (`zh-CN`) across both backend (`config('app.locale') = 'zh-CN'`) and mobile (`mobile/lib/i18n.ts`).
+
+## Language Policy: Chinese-Only (`zh-CN`) Reality
+
+- **MES v2 SPA & BFF (`backend/resources/js/mes/**`, `backend/app/Http/Controllers/Api/Mes/**`)**: UI labels, buttons, statuses, and domain/validation error messages are authored directly in **Simplified Chinese (`zh-CN`)**. **Never** back-translate MES v2 Chinese UI or errors into English or Polish.
+- **Shared translation catalog (`backend/lang/zh-CN.json` <-> `mobile/lang/zh-CN.json`)**: Used by Laravel `__()` (legacy Inertia/Blade views and shared domain errors) and Expo mobile `i18next` `t()`. Framework strings live in `backend/lang/zh-CN/{auth,pagination,passwords,validation}.php`.
+- **Legacy locale files (`en.json`, `pl.json`, `de.json`, `tr.json`, `vi.json`)**: When present, keep them valid strict JSON (parseable, no trailing commas), **without** blocking PRs or verification gates on untranslated legacy English or Polish keys.
 
 ## Trailing commas are not an option
 
-The first instinct on seeing these conflicts is "make every line end with a comma so
-the last line is never special". **That cannot work.** These are strict `.json` files
-read by `json_decode`; a trailing comma before `}` is a parse error, and Laravel would
-fall back to returning every key as its own literal — the entire Polish UI would
-silently revert to English. There is no punctuation fix. Do not add one, and do not
-convert these to `.jsonc`, `.php` arrays or anything else without a deliberate
-migration.
+The first instinct on seeing JSON merge conflicts is "make every line end with a comma so the last line is never special". **That cannot work.** These are strict `.json` files read by `json_decode` / `JSON.parse`; a trailing comma before `}` is a syntax error that silently breaks the translation catalog at runtime. Do not add trailing commas, and do not convert these files to `.jsonc` or `.php` arrays.
 
 ## Why every merge conflicts
 
-New keys are appended to the end of the file. Every branch that adds a string touches
-the same final line — the one whose comma has to change — so any two such branches
-conflict by construction. At the last count, eight open branches were appending to
-`en.json`.
+New keys are commonly appended at the end of the file, so concurrent branches touch the same final line whose comma changes.
 
-Two ways to reduce it, in order of cost:
+Two ways to reduce conflicts:
 
-1. **Append in one block, at the end, in one commit.** Cheap and immediate. It does
-   not prevent the conflict but keeps it to a single contiguous hunk that the script
-   below resolves in one shot.
-2. **Sort the files alphabetically, once.** This is the real fix: insertions scatter
-   through the file instead of piling onto the last line, so most branches stop
-   overlapping at all. The cost is a one-time full-file rewrite that conflicts with
-   every branch currently in flight, so it needs to be scheduled when the branch queue
-   is short — it is a team decision, not something to do mid-feature.
+1. **Append new keys in one contiguous block at the end.** This keeps conflicts confined to a single hunk that `resolve-lang-conflict.py` resolves deterministically.
+2. **Sort files alphabetically only as a deliberate team-wide step**, since a full-file reorder conflicts with every branch currently in flight.
 
 ## Resolving a conflict
 
-Never resolve these by hand-editing the `<<<<<<<` markers, and never take a plain
-"union of both sides". A text-level union gets two cases wrong:
+Never hand-edit `<<<<<<<` markers, and never take a plain text-level "union of both sides". A text union gets two cases wrong:
 
-- a key **deliberately deleted** on one side is silently resurrected by the other side
-  still having it (this really happened: PR #239 removed two `PAWS` keys that a naive
-  union would have put straight back),
-- a key **added on both sides** ends up duplicated, and `json_decode` keeps only the
-  last one — so a translation disappears without any error.
+- a key **deliberately deleted** on one side is silently resurrected by the other side still having it,
+- a key **added on both sides** ends up duplicated, and `json_decode` / `JSON.parse` keeps only the last occurrence — silently dropping the other translation.
 
-Use the script instead. It merges git's three stages per key rather than per line:
+Use the three-stage JSON merge helper for `backend/lang/*.json`:
 
 ```bash
-# from the repository root, while the merge is conflicted
-python3 .claude/skills/i18n-lang-files/resolve-lang-conflict.py --check   # dry run
-python3 .claude/skills/i18n-lang-files/resolve-lang-conflict.py           # write
-git add backend/lang/*.json
+# From the repository root while conflicted: pass explicit file paths to avoid legacy en/pl checks
+python3 .claude/skills/i18n-lang-files/resolve-lang-conflict.py --check backend/lang/zh-CN.json
+python3 .claude/skills/i18n-lang-files/resolve-lang-conflict.py backend/lang/zh-CN.json
+git add backend/lang/zh-CN.json
 ```
 
-It reports what it did, keeps intentional deletions deleted, checks en/pl parity and
-duplicate keys, and **refuses to guess** when both sides changed the same
-translation's value differently — those it prints for a human to settle.
+`resolve-lang-conflict.py` merges git's `base`/`ours`/`theirs` stages per key, catches duplicate keys, preserves intentional deletions, and refuses to guess when both sides modified the same key differently. (Note: running it with no arguments while both `en.json` and `pl.json` are conflicted triggers its legacy `en`/`pl` parity check — pass `backend/lang/zh-CN.json` explicitly and rely on `scripts/verify-zh-i18n.mjs` as the authoritative `zh-CN` gate.)
 
-## Adding a string
+After updating `backend/lang/zh-CN.json`, sync `mobile/lang/zh-CN.json` so every backend `zh-CN` key and translation is reflected in mobile, keeping any mobile-specific keys intact.
 
-- Add the key to **both** files in the same commit. `en.json`: value = key.
-- Check it does not already exist — `grep -n '"Your string"' backend/lang/en.json`
-  before adding, since a near-duplicate wording is worse than a reused key.
-- Placeholders are `:name`, e.g. `"Cancel work order :order?"`.
-- Strings belonging to an optional module do **not** go here. A module ships its own
-  namespaced translations (`lang/{en,pl}/messages.php` + `loadTranslationsFrom`,
-  referenced as `mymodule::messages.key`), so core carries no vendor vocabulary. See
-  the Pantheon connector for the pattern.
+## Adding or updating a string
+
+- **MES v2 React SPA / BFF endpoints:** Write clear, idiomatic Simplified Chinese (`zh-CN`) directly. Do not introduce English/Polish fallback strings for MES v2 UI or error responses.
+- **Shared `__()` / `t()` catalog strings:**
+  - Check whether the key already exists (`grep -n '"Your key"' backend/lang/zh-CN.json`) before adding near-duplicates.
+  - Preserve `:name` placeholders (e.g. `"Cancel work order :order?": "确定取消工单 :order 吗？"`).
+  - Update **both** `backend/lang/zh-CN.json` and `mobile/lang/zh-CN.json` in the same change.
+- **Optional modules:** Ship module-owned strings inside the module's own namespace (`lang/<locale>/messages.php` or `modules/<Name>/lang/*.json`) rather than core `zh-CN.json`.
 
 ## Verifying
 
+Run the automated Layer 3 verification script (also invoked by `./scripts/agent-verify.sh`):
+
+```bash
+node scripts/verify-zh-i18n.mjs
+```
+
+Quick manual inspection for strict JSON, duplicate keys, and `backend/lang/zh-CN.json` <-> `mobile/lang/zh-CN.json` parity:
+
 ```bash
 python3 - <<'PY'
-import json
-en = json.load(open('backend/lang/en.json', encoding='utf-8'))
-pl = json.load(open('backend/lang/pl.json', encoding='utf-8'))
-print('en', len(en), 'pl', len(pl))
-print('missing from pl:', sorted(set(en) - set(pl))[:10])
-print('missing from en:', sorted(set(pl) - set(en))[:10])
-print('untranslated:', [k for k, v in pl.items() if v == k][:10])
+import glob, json
+from collections import Counter
+
+for path in sorted(glob.glob('backend/lang/*.json') + glob.glob('mobile/lang/*.json')):
+    pairs = json.loads(open(path, encoding='utf-8').read(), object_pairs_hook=list)
+    dupes = [k for k, c in Counter(k for k, _ in pairs).items() if c > 1]
+    assert not dupes, f'{path} has duplicate keys: {dupes[:5]}'
+
+b_zh = json.load(open('backend/lang/zh-CN.json', encoding='utf-8'))
+m_zh = json.load(open('mobile/lang/zh-CN.json', encoding='utf-8'))
+missing_in_mobile = sorted(set(b_zh) - set(m_zh))
+mismatched = sorted(k for k in set(b_zh) & set(m_zh) if b_zh[k] != m_zh[k])
+print('backend zh-CN:', len(b_zh), '| mobile zh-CN:', len(m_zh))
+print('missing in mobile:', len(missing_in_mobile), missing_in_mobile[:10])
+print('value mismatches:', len(mismatched), mismatched[:10])
 PY
 ```
 
-Both files must parse, the key sets must match, and a `pl.json` value equal to its key
-means the string was added but never translated.
+All `lang/*.json` files must parse cleanly with zero duplicate keys, and `backend/lang/zh-CN.json` keys/values must align with `mobile/lang/zh-CN.json` without blocking on untranslated legacy keys in `en.json` or `pl.json`.

@@ -3,16 +3,19 @@ name: openmes-testing
 description: Walking OpenMES through a real browser with Playwright to prove a flow works end to end — before a release, a client presentation, or when a PR touches production, operator or admin screens. Covers the preflight the stack needs, the credential rule, testing every role that can reach a screen, the green path plus the scenarios that try to break it, when a change needs a migration, the rule that no screen may be blank without saying why, and the evidence a run has to leave behind.
 ---
 
-# Testing OpenMES end to end
+# Testing OpenMES-zh end to end
 
-This skill is about the question "is this actually working?", answered by driving the
-real UI in a browser and leaving evidence behind. It is not about `php artisan test` —
-the PHP suite is the pre-commit gate (see CLAUDE.md) and runs on its own.
+This skill answers "does the whole flow actually work in a real browser?" and sits at
+Layer 6 (Playwright E2E) above the automated verification pyramid. Before launching
+Playwright, run the lower-layer automated gates (`./scripts/agent-verify.sh`,
+`--full`, or `--full --pgsql` for SQLite + PostgreSQL 17 migration roundtrip & invariant suites),
+which cover Pint style, `verify-zh-i18n.mjs`, `verify-api-contracts.mjs`,
+`opcua-gateway`, Vitest (`cd backend && npm test`), and PHPUnit.
 
-The suite lives at the **repository root**, not in `backend/`:
+The E2E suite lives at the **repository root**, not in `backend/`:
 
 - `playwright.config.ts` — root config
-- `tests/e2e/*.spec.ts` — 30 specs, one flow each
+- `tests/e2e/**/*.spec.ts` — **36 specs** across top-level flows plus `demo/`, `operator-console/`, `recordings/`, and `traceability-flow/`
 - `@playwright/test` is a devDependency of the **root** `package.json`
 
 Run from the repo root with `npx playwright test`. Running it from `backend/` picks up
@@ -20,8 +23,16 @@ the frontend package and finds no tests.
 
 ## Preflight — do this before blaming the app
 
-Four things break a run for reasons that have nothing to do with the code under test.
-Check them in this order:
+First confirm the unit, invariant, contract, and dual-DB gates are green:
+
+```bash
+./scripts/agent-verify.sh --full --pgsql   # Pint, zh-CN i18n, API contracts, Vitest, SQLite + PG17
+# Or run frontend Vitest standalone inside backend/:
+cd backend && npm test
+```
+
+Then check the four stack preconditions that break browser runs for reasons unrelated to
+the code under test:
 
 ```bash
 docker compose ps                                        # all 8 services Up, postgres healthy
@@ -234,8 +245,11 @@ The rule: **say why it is empty, and what to do about it.**
   apart from a bug.
 - Distinguish the three empty states, because they need three different messages: nothing
   exists yet / nothing matches the filter / nothing is attached to this parent.
-- Any new string goes into **both** `backend/lang/en.json` and `pl.json` with the key set
-  kept identical (CLAUDE.md hard rule 2; use the `i18n-lang-files` skill).
+- OpenMES-zh UI and MES v2 use **Simplified Chinese (`zh-CN`)** — do not back-translate MES v2
+  Chinese UI or error strings into English or Polish. Any shared `__()` / `t()` catalog
+  string goes into **both** `backend/lang/zh-CN.json` and `mobile/lang/zh-CN.json`
+  (keep legacy `en.json`/`pl.json` valid JSON if touched; use the `i18n-lang-files` skill
+  and verify with `node scripts/verify-zh-i18n.mjs`).
 
 ## Evidence a run must leave behind
 
@@ -267,16 +281,21 @@ change holds`). `references/report-template.md` holds the skeleton.
 
 ## What is already covered, and what is not
 
-`references/coverage-map.md` maps all 30 specs to the flow each one walks, and lists the
-areas with no end-to-end coverage at all. Check it before writing a new spec — several
-flows people assume are untested already have one.
+`references/coverage-map.md` indexes the core flows; `tests/e2e/` currently holds
+**36 `.spec.ts` files** (run `find tests/e2e -name '*.spec.ts' | sort` for the
+authoritative list, and keep counts synced via `.claude/skills/maintain-verification-skill/SKILL.md`).
+Check the coverage map before writing a new spec — several flows people assume are
+untested already have one.
 
 ## Known traps
 
-- A number of legacy `assertSee` PHP tests fail **by design** after the React migration
-  (rows live-sync to the browser instead of being server-rendered). Compare against the
-  `develop` baseline before assuming a change broke them.
+- **All Vitest, PHPUnit, and PG17 checks must pass 100%.** Never dismiss a failing PHP or
+  JS test as an expected baseline failure — investigate and fix any failure immediately.
+- **SQLite `:memory:` vs PostgreSQL 17:** SQLite does not execute PostgreSQL-only `CHECK`
+  constraints, recursive triggers, or PG transaction-abort semantics (`DryRunImportTest`).
+  Always validate migrations (`migrate:fresh` -> `rollback --step=7` -> `migrate`) and query/schema
+  changes with `./scripts/agent-verify.sh --pgsql` (or `--full --pgsql`).
 - A live list that does not update may be a Reverb/WebSocket problem rather than a data
   problem. Confirm with `E2E_NO_REALTIME=1`: if the reload shows the row, the write
   worked and the broadcast is the fault.
-- `php artisan test` needs the Vite manifest too — `npm run build` in `backend/` first.
+- `php artisan test` and Vitest/Inertia tests need the Vite manifest — run `npm run build` in `backend/` first.

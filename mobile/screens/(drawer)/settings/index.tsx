@@ -22,6 +22,7 @@ import { getRole, useAuthStore } from '@/stores/authStore';
 import { useSettingsStore, type ThemePreference } from '@/stores/settingsStore';
 
 const LOCALE_LABELS: Record<AppLocale, string> = {
+  'zh-CN': '中文',
   en: 'English',
   pl: 'Polski',
   de: 'Deutsch',

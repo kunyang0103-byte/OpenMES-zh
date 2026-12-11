@@ -195,20 +195,26 @@ export function clipBlocksToWindow(
   });
 }
 
-// Operators on shift — backend doesn't ship this endpoint yet. Returns []
-// until /api/v1/system/operators-on-shift lands; the schedule screen's
-// existing empty state covers the absence.
-export const listOperatorsOnShift = async (
+/**
+ * Client-side no-op stub for shift-attendance operators.
+ *
+ * Core backend does not expose an operators-on-shift endpoint under
+ * `/api/v1/system/*`. Kept with the `(date, workers, lines)` signature so
+ * `useOperatorsOnShift` (`@/hooks/queries/useSystem`) and
+ * `screens/(drawer)/schedule.tsx` preserve strict parameter typing and render
+ * their empty state until a dedicated shift-attendance API is added.
+ */
+export const listOperatorsOnShift = (
   _date?: string,
-  _workers: Array<{
+  _workers?: Array<{
     id: number;
     name: string;
     code: string;
     crew?: { name?: string | null } | null;
     is_active?: boolean;
-  }> = [],
-  _lines: Array<{ id: number; code?: string | null; name: string }> = [],
-): Promise<OperatorOnShift[]> => [];
+  }>,
+  _lines?: Array<{ id: number; code?: string | null; name: string }>,
+): Promise<OperatorOnShift[]> => Promise.resolve([]);
 
 // Alerts
 export const listAlerts = (

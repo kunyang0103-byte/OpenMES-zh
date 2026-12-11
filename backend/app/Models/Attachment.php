@@ -2,7 +2,9 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
+use App\Support\TenantContext;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -11,9 +13,11 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 class Attachment extends Model
 {
     use HasFactory;
+    use HasTenant;
     use SoftDeletesWithAudit;
 
     protected $fillable = [
+        'tenant_id',
         'entity_type',
         'entity_id',
         'original_name',
@@ -23,11 +27,33 @@ class Attachment extends Model
         'uploaded_by_id',
     ];
 
+    protected static function booted(): void
+    {
+        static::creating(function (Attachment $attachment) {
+            if ($attachment->tenant_id !== null || app(TenantContext::class)->isEstablished() || auth()->hasUser()) {
+                return;
+            }
+
+            $tenantId = AuditLog::resolveTenantIdFor($attachment->entity_type, $attachment->entity_id, $attachment->uploaded_by_id);
+            if ($tenantId !== null) {
+                $attachment->tenant_id = $tenantId;
+            }
+        });
+    }
+
     protected function casts(): array
     {
         return [
             'file_size' => 'integer',
         ];
+    }
+
+    /**
+     * Get the tenant that owns this attachment.
+     */
+    public function tenant(): BelongsTo
+    {
+        return $this->belongsTo(Tenant::class);
     }
 
     /**

@@ -3,9 +3,9 @@
 namespace App\Http\Controllers\Api\Mes\Engineering;
 
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
+use App\Http\Requests\Api\Mes\Engineering\RouteSopMediaRequest;
 use App\Models\ProductRevision;
 use App\Services\Execution\Execution;
-use App\Services\Execution\RouteDesignInput;
 use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteSopMedia;
 use App\Services\Media\ImageSanitizer;
@@ -21,9 +21,9 @@ use Throwable;
 
 class RouteSopMediaController
 {
-    public function index(Request $request, ProductRevision $revision): JsonResponse
+    public function index(RouteSopMediaRequest $request, ProductRevision $revision): JsonResponse
     {
-        $data = $request->validate(['step_id' => ['sometimes', 'required', RouteDesignInput::KEY]]);
+        $data = $request->validated();
         $rows = RouteSopMedia::forRevision($revision->id, $request->user()->tenant_id)
             ->when(isset($data['step_id']), fn ($query) => $query->where('step_id', $data['step_id']))
             ->orderBy('sort_order')->orderBy('id')->get();
@@ -31,14 +31,9 @@ class RouteSopMediaController
         return Api::ok($rows->map($this->metadata(...)));
     }
 
-    public function store(Request $request, ProductRevision $revision, ImageSanitizer $sanitizer): JsonResponse
+    public function store(RouteSopMediaRequest $request, ProductRevision $revision, ImageSanitizer $sanitizer): JsonResponse
     {
-        $data = $request->validate([
-            'photo' => 'required|file|mimetypes:image/jpeg,image/png,image/webp|max:10240',
-            'step_id' => ['required', RouteDesignInput::KEY],
-            'caption' => 'nullable|string|max:200',
-            'sort_order' => 'nullable|integer|min:0|max:999',
-        ]);
+        $data = $request->validated();
         $photo = $data['photo'];
         try {
             $image = $sanitizer->sanitize($photo->getRealPath());

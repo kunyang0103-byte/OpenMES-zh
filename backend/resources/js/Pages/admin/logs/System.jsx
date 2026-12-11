@@ -25,6 +25,17 @@ const DEPLOYMENT_STATE_BADGE = {
     in_progress: 'bg-om-chip text-om-accent',
 };
 
+function formatPaginationLabel(label) {
+    return String(label ?? '')
+        .replaceAll('&laquo;', '«')
+        .replaceAll('&raquo;', '»')
+        .replaceAll('&lsaquo;', '‹')
+        .replaceAll('&rsaquo;', '›')
+        .replaceAll('&hellip;', '…')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&');
+}
+
 function Pagination({ meta, links, onPage }) {
     if (!meta || meta.last_page <= 1) return null;
     return (
@@ -42,8 +53,9 @@ function Pagination({ meta, links, onPage }) {
                             ? 'border-om-line text-om-muted hover:bg-om-bg'
                             : 'border-om-line2 text-om-faint cursor-default'
                     }`}
-                    dangerouslySetInnerHTML={{ __html: link.label }}
-                />
+                >
+                    {formatPaginationLabel(link.label)}
+                </button>
             ))}
         </div>
     );

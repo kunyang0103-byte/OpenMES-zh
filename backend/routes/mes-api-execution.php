@@ -48,8 +48,8 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('orders/execution/return-station', 'execute')->name('return-station');
             Route::get('orders/units/{serialUnit}/inspection', 'inspection')->name('inspection');
             Route::post('orders/units/{serialUnit}/inspection/record', 'inspect')->name('record');
-            Route::post('orders/units/{serialUnit}/inspection/evidence', 'inspect')->name('evidence-upload');
-            Route::post('orders/units/{serialUnit}/inspection/mobile-token', 'inspect')->name('mobile-token');
+            Route::post('orders/units/{serialUnit}/inspection/evidence', 'inspect')->middleware('throttle:30,1')->name('evidence-upload');
+            Route::post('orders/units/{serialUnit}/inspection/mobile-token', 'inspect')->middleware('throttle:20,1')->name('mobile-token');
             Route::post('orders/units/{serialUnit}/inspection/sign', 'inspect')->name('sign');
             Route::post('orders/units/{serialUnit}/inspection/ng-hold', 'inspect')->name('ng-hold');
             Route::delete('orders/units/{serialUnit}/inspection/evidence/{evidence}', 'inspect')->name('evidence-delete');
@@ -59,7 +59,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('orders/testing/tasks/{task}/interrupt', 'testing')->name('test-interrupt');
             Route::post('orders/testing/tasks/{task}/match', 'testing')->name('test-match');
             Route::post('orders/testing/tasks/{task}/manual', 'testing')->name('test-manual');
-            Route::post('orders/testing/upload', 'testing')->name('test-upload');
+            Route::post('orders/testing/upload', 'testing')->middleware('throttle:30,1')->name('test-upload');
             Route::post('orders/testing/reports/{report}/review', 'review')->name('test-review');
             Route::get('orders/testing/reports/{report}/original', 'original')->name('test-original');
         });
@@ -156,15 +156,15 @@ Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddlewar
     ->middleware([ExecutionJson::class.':terminal', ExecutionCsrf::class, 'station.badge', ExecutionReceipt::class])->name('mes-inline.')->group(function () {
         Route::controller(TerminalInlineController::class)->group(function () {
             Route::post('inspection/record', 'inspect')->name('record');
-            Route::post('inspection/evidence', 'inspect')->name('evidence-upload');
-            Route::post('inspection/mobile-token', 'inspect')->name('mobile-token');
+            Route::post('inspection/evidence', 'inspect')->middleware('throttle:30,1')->name('evidence-upload');
+            Route::post('inspection/mobile-token', 'inspect')->middleware('throttle:20,1')->name('mobile-token');
             Route::post('inspection/sign', 'inspect')->name('sign');
             Route::post('inspection/sign/challenge', 'inspect')->name('sign-prepare');
             Route::post('inspection/ng-hold', 'inspect')->name('ng-hold');
             Route::delete('inspection/evidence/{evidence}', 'inspect')->name('evidence-delete');
             Route::get('inspection/evidence/{evidence}', 'evidence')->name('evidence');
             Route::post('test/manual', 'test')->name('inline-manual');
-            Route::post('test/upload', 'test')->name('inline-upload');
+            Route::post('test/upload', 'test')->middleware('throttle:30,1')->name('inline-upload');
             Route::post('test/interrupt', 'test')->name('inline-interrupt');
             Route::get('packaging', 'packaging')->name('packaging');
             Route::post('packaging/cartons', 'pack')->name('cartons');

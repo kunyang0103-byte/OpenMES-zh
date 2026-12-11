@@ -3,9 +3,12 @@
 namespace App\Services\Erp;
 
 use App\Models\Material;
+use App\Models\MaterialAllocation;
 use App\Models\MaterialType;
+use App\Models\StockMovement;
 use App\Services\Erp\Concerns\NormalizesUnits;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Services\Material\StockMovementService;
 use App\Support\TenantContext;
 use App\Support\Units\UnitNormalizer;
 use Illuminate\Support\Str;
@@ -163,13 +166,30 @@ class MaterialImportService
             if ($existing) {
                 // An update never changes the code — it is what everything else
                 // (lots, BOM lines, ERP references) points at.
-                if (isset($attributes['stock_quantity'])) {
-                    // processRows runs each row in a transaction. Read again
-                    // under the lock, or an unchanged-looking figure is not saved.
-                    $existing = Material::whereKey($existing->getKey())->lockForUpdate()->firstOrFail();
-                    $attributes['stock_quantity'] = $existing->stockFromImport($attributes['stock_quantity']);
-                }
+                $targetStock = $attributes['stock_quantity'] ?? null;
+                unset($attributes['stock_quantity']);
+
+                $existing = Material::whereKey($existing->getKey())->lockForUpdate()->firstOrFail();
                 $existing->update($attributes);
+
+                if ($targetStock !== null) {
+                    $held = (float) MaterialAllocation::heldByRunningBatches()
+                        ->where('material_id', $existing->getKey())
+                        ->sum('allocated_qty');
+                    $resolvedTarget = round((float) $targetStock - $held, 4);
+                    $currentStock = (float) ($existing->getRawOriginal('stock_quantity') ?? $existing->stock_quantity ?? 0);
+                    $delta = round($resolvedTarget - $currentStock, 4);
+
+                    if (abs($delta) >= 0.0001) {
+                        app(StockMovementService::class)->record(
+                            material: $existing,
+                            movementType: StockMovement::TYPE_ADJUSTMENT,
+                            signedQuantity: $delta,
+                            sourceType: StockMovement::SOURCE_ERP_SYNC,
+                            reason: __('ERP material import'),
+                        );
+                    }
+                }
 
                 return $this->updated();
             }
@@ -182,13 +202,27 @@ class MaterialImportService
                 $code = $this->generateUniqueCode($externalCode !== '' ? $externalCode : $attributes['name']);
             }
 
-            Material::create([
+            $initialStock = round((float) ($attributes['stock_quantity'] ?? 0), 4);
+            unset($attributes['stock_quantity']);
+
+            $created = Material::create([
                 'code' => $code,
                 'unit_of_measure' => 'pcs',
                 'external_code' => $externalCode !== '' ? $externalCode : $code,
                 'is_active' => true,
                 ...$attributes,
+                'stock_quantity' => 0,
             ]);
+
+            if (abs($initialStock) >= 0.0001) {
+                app(StockMovementService::class)->record(
+                    material: $created,
+                    movementType: StockMovement::TYPE_ADJUSTMENT,
+                    signedQuantity: $initialStock,
+                    sourceType: StockMovement::SOURCE_ERP_SYNC,
+                    reason: __('ERP material import'),
+                );
+            }
 
             return $this->created();
         });

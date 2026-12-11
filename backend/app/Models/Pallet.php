@@ -59,28 +59,61 @@ class Pallet extends Model
             if (empty($pallet->pallet_no)) {
                 $pallet->pallet_no = self::nextPalletNo();
             }
+            $pallet->status ??= PalletStatus::Open;
+            $pallet->quality_status ??= self::QUALITY_PENDING;
         });
 
         // Stamp the shipped transition exactly once. Later edits to a shipped
         // pallet must not move it into another shift's handover window, so the
         // calculator attributes by shipped_at instead of updated_at.
         static::saving(function (self $pallet): void {
-            // Quality ship-gate (#106): an existing pallet can't be shipped until
+            $target = $pallet->status ?? PalletStatus::Open;
+            if (! $target instanceof PalletStatus) {
+                $target = PalletStatus::tryFrom((string) $target)
+                    ?? throw new \DomainException('无效的托盘状态。');
+                $pallet->status = $target;
+            }
+
+            if ($pallet->quality_status !== null && ! in_array($pallet->quality_status, self::QUALITY_STATUSES, true)) {
+                throw new \DomainException('无效的托盘质量状态。');
+            }
+
+            if ($pallet->exists && $pallet->isDirty('status')) {
+                $rawOriginal = $pallet->getRawOriginal('status');
+                $current = $rawOriginal instanceof PalletStatus
+                    ? $rawOriginal
+                    : PalletStatus::from((string) ($rawOriginal ?? PalletStatus::Open->value));
+                if (! $current->canTransitionTo($target)) {
+                    throw new \DomainException("托盘 {$pallet->pallet_no} 不允许从 {$current->value} 变更为 {$target->value}。");
+                }
+            }
+
+            // Quality ship-gate (#106): a pallet can't be shipped until
             // its quality status is "pass" (no/failed quality checks block it).
-            if ($pallet->exists
-                && $pallet->isDirty('status')
-                && $pallet->status === PalletStatus::Shipped
+            if (($pallet->isDirty('status') || ! $pallet->exists)
+                && $target === PalletStatus::Shipped
                 && $pallet->quality_status !== self::QUALITY_PASS) {
                 throw new \DomainException(__(
                     'Cannot ship pallet :no: quality status is ":status" (must be passed).',
-                    ['no' => $pallet->pallet_no, 'status' => $pallet->quality_status],
+                    ['no' => $pallet->pallet_no, 'status' => $pallet->quality_status ?? self::QUALITY_PENDING],
                 ));
             }
 
-            if ($pallet->exists && $pallet->isDirty('status') && $pallet->status === PalletStatus::Shipped) {
-                app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument($pallet,null);
+            if (! $pallet->exists && $target === PalletStatus::Shipped) {
+                throw new \DomainException('不能直接创建已发运状态的托盘，请先建托盘并封托后再发运。');
             }
-            if ($pallet->status === PalletStatus::Shipped && $pallet->shipped_at === null) {
+
+            if ($pallet->isDirty('status') && $target === PalletStatus::Shipped) {
+                app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument($pallet, null);
+                $hasInvalidUnit = SerialUnit::where(fn ($q) => $q->where('pallet_id', $pallet->id)
+                    ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id')))
+                    ->whereIn('status', [SerialUnit::STATUS_BLOCKED, SerialUnit::STATUS_SCRAPPED])
+                    ->exists();
+                if ($hasInvalidUnit) {
+                    throw new \DomainException("托盘 {$pallet->pallet_no} 包含冻结或报废整机，禁止发运。");
+                }
+            }
+            if ($target === PalletStatus::Shipped && $pallet->shipped_at === null) {
                 $pallet->shipped_at = now();
             }
         });

@@ -14,6 +14,7 @@ use App\Services\IssueService;
 use App\Services\Machine\MachineCounterService;
 use App\Services\Production\StepTimeService;
 use App\Support\MachineTime;
+use App\Support\WebhookUrlGuard;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -309,36 +310,25 @@ class ActionExecutor
 
     private function webhookForward(array $params, array $data): array
     {
-        // params: { url, method (GET/POST), headers (object) }
+        // params: { url, method (GET/POST/PUT/PATCH/DELETE), headers (object) }
         $url = $params['url'] ?? null;
-        $method = strtolower($params['method'] ?? 'post');
-        $headers = $params['headers'] ?? [];
+        $method = strtolower(trim((string) ($params['method'] ?? 'post')));
+        $headers = is_array($params['headers'] ?? null) ? $params['headers'] : [];
 
-        if (! $url || ! filter_var($url, FILTER_VALIDATE_URL)) {
+        if (! in_array($method, ['get', 'post', 'put', 'patch', 'delete'], true)) {
+            throw new \InvalidArgumentException("Unsupported webhook HTTP method: {$method}");
+        }
+
+        if (! is_string($url) || trim($url) === '') {
             throw new \RuntimeException('Invalid or missing webhook URL');
         }
 
-        // Block SSRF — reject requests to private/loopback/metadata addresses
-        $host = parse_url($url, PHP_URL_HOST);
-        if ($host) {
-            $ip = gethostbyname($host);
-            if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                foreach ([
-                    FILTER_FLAG_NO_PRIV_RANGE,
-                    FILTER_FLAG_NO_RES_RANGE,
-                ] as $flag) {
-                    if (! filter_var($ip, FILTER_VALIDATE_IP, $flag)) {
-                        throw new \RuntimeException('Webhook URL resolves to a private/reserved address');
-                    }
-                }
-                // Block AWS/GCP/Azure metadata endpoints explicitly
-                if (in_array($ip, ['169.254.169.254', '169.254.170.2', '100.100.100.200'])) {
-                    throw new \RuntimeException('Webhook URL resolves to a private/reserved address');
-                }
-            }
-        }
+        // Enforce SSRF allowlist + private/metadata blocking and pin socket to the vetted IP.
+        $target = WebhookUrlGuard::safeTarget($url);
 
         $response = Http::withHeaders($headers)
+            ->withOptions(['curl' => [CURLOPT_RESOLVE => ["{$target['host']}:{$target['port']}:{$target['ip']}"]]])
+            ->withoutRedirecting()
             ->timeout(5)
             ->{$method}($url, $data);
 

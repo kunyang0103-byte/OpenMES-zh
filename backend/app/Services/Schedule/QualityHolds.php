@@ -33,11 +33,7 @@ final class QualityHolds
 
         $holds = [];
 
-        QualityControlTask::query()
-            ->open()
-            ->whereIn('work_order_id', $orderIds)
-            ->whereHas('trigger', fn ($q) => $q->where('is_blocking', true))
-            ->with('trigger:id,name')
+        $this->blockingControlsQuery($orderIds)
             ->orderBy('fired_at')
             ->orderBy('id')
             ->get()
@@ -52,10 +48,7 @@ final class QualityHolds
                 ];
             });
 
-        Issue::query()
-            ->whereIn('work_order_id', $orderIds)
-            ->where('blocks_work_order', true)
-            ->whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED])
+        $this->blockingIssuesQuery($orderIds)
             ->orderBy('created_at')
             ->orderBy('id')
             ->get(['id', 'work_order_id', 'title', 'created_at'])
@@ -71,6 +64,69 @@ final class QualityHolds
             });
 
         return $holds;
+    }
+
+    /**
+     * Deterministic digest of open blocking quality controls and blocking issues
+     * for the given work orders, so stale-draft checks notice any hold change
+     * even within the same second.
+     *
+     * @param  list<int>  $orderIds
+     */
+    public function fingerprint(array $orderIds): string
+    {
+        $ids = array_values(array_unique(array_map('intval', $orderIds)));
+        sort($ids);
+        if ($ids === []) {
+            return md5('[]');
+        }
+
+        $controls = $this->blockingControlsQuery($ids)
+            ->orderBy('id')
+            ->get()
+            ->map(fn (QualityControlTask $task) => [
+                (int) $task->id,
+                (int) $task->work_order_id,
+                (int) $task->quality_control_trigger_id,
+                (string) ($task->trigger?->name ?? ''),
+                (string) $task->status,
+                $task->due_reason,
+                $task->fired_at?->toIso8601String(),
+            ])
+            ->all();
+
+        $issues = $this->blockingIssuesQuery($ids)
+            ->orderBy('id')
+            ->get(['id', 'work_order_id', 'title', 'status', 'created_at'])
+            ->map(fn (Issue $issue) => [
+                (int) $issue->id,
+                (int) $issue->work_order_id,
+                (string) $issue->title,
+                (string) $issue->status,
+                $issue->created_at?->toIso8601String(),
+            ])
+            ->all();
+
+        return md5(json_encode([$controls, $issues]));
+    }
+
+    /** @param  list<int>  $orderIds */
+    private function blockingControlsQuery(array $orderIds)
+    {
+        return QualityControlTask::query()
+            ->open()
+            ->whereIn('work_order_id', $orderIds)
+            ->whereHas('trigger', fn ($q) => $q->where('is_blocking', true))
+            ->with('trigger:id,name');
+    }
+
+    /** @param  list<int>  $orderIds */
+    private function blockingIssuesQuery(array $orderIds)
+    {
+        return Issue::query()
+            ->whereIn('work_order_id', $orderIds)
+            ->where('blocks_work_order', true)
+            ->whereIn('status', [Issue::STATUS_OPEN, Issue::STATUS_ACKNOWLEDGED]);
     }
 
     /** One line for a planner: what holds the order, by name. */

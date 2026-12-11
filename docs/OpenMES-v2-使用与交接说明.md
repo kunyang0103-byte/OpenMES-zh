@@ -49,13 +49,13 @@ flowchart LR
 | 项目 | 当前值 |
 | --- | --- |
 | GitHub fork | `kunyang0103-byte/OpenMES-zh`，默认分支已切 `main` |
-| Orca 工作区 | `E:/orca/OpenMES-zh`（WSL `/mnt/e/orca/OpenMES-zh`） |
-| 交付侧检出 | `E:/jereh/OpenMES-zh`（WSL `/mnt/e/jereh/OpenMES-zh`） |
+| 开发工作区 | `<DEV_WORKTREE_PATH>` |
+| 交付侧检出 | `<DELIVERY_CHECKOUT_PATH>` |
 | 版本对齐 | 两处本地 `main` 与远端 `origin/main` 同步到本手册提交。18770 的 `/__phase1_qa_status` 回读代码提交 `209734e7e466af7bb5a85bc89749d019fd8f2ec0` |
 | 回滚基线 | `dbee7d916487fc4a4cf716d559a1351470e5cfcd`（`dbee7d91`，v2 首次上线前） |
 | 演练运行 | `127.0.0.1:18770`，Windows 原生 PHP。PostgreSQL 在 `127.0.0.1:18771`，持久库 `openmes_phase1_preview` |
-| 私有运行根 | `%LOCALAPPDATA%\OpenMES-Preview\v0.30.0\runtime`，本文命令中的 `$mesRuntime` 指此目录 |
-| 发布位置 | 运行根下 `phase1-dev-20261203\sites\preview\releases\209734e7e466af7bb5a85bc89749d019fd8f2ec0`，真实文档根是发布目录中的 `backend\public` |
+| 私有运行根 | `<RUNTIME_ROOT>`，本文命令中的 `$mesRuntime` 指此目录 |
+| 发布位置 | `<SITE_DIR>/releases/<COMMIT_SHA>`，真实文档根是发布目录中的 `backend/public` |
 
 - 安全加固 `1f0a29e3` 完成 5 项修复，覆盖独立安装的 ERP 工单范围、发运写入及重放授权、停机原因租户隔离、班次监视器广播授权和按父记录归属的同步。
 - P2 复核 `209734e7` 完成 4 项修复，覆盖共享工位类型的工具同步、产线删除与恢复的班次增量、发运写入与重放的产线校验，以及后台 OEE 的跨租户停机原因隔离。
@@ -79,16 +79,16 @@ flowchart LR
 
 ### 13 个账号与私有凭据位置
 
-先按工作分工选账号，在 `/mes/login` 使用获准凭据。12 个 CDU 账号和 1 个管理员的默认入口与权限矩阵见第 3 节。管理员登录资料从私有 `credentials.json` 中的 `users["phase1-admin"]` 取用，12 个 CDU 岗位按原站私有 `cdu-fixture.key` 取用。两文件仅由获准人员在演练主机读取。
+先按工作分工选账号，在 `/mes/login` 使用获准凭据。12 个 CDU 账号和 1 个管理员的默认入口与权限矩阵见第 3 节。管理员登录资料从受限凭据清单 `<CREDENTIALS_FILE>` 中的对应账号条目取用，12 个 CDU 岗位按原站受限密钥文件 `<FIXTURE_KEY_FILE>` 取用。两文件仅由获准人员在演练主机读取。
 
-- 管理员 `phase1-admin` 的凭据文件位于 `%LOCALAPPDATA%\OpenMES-Preview\v0.30.0\runtime\phase1-dev-20261203\sites\preview\credentials.json`。
-- CDU 专用岗位 `cdu-engineer`、`cdu-pmc`、`cdu-receiving`、`cdu-supervisor`、`r125-operator`、`r125-quality`、`cdu-shipping`、`r125-after-sales`、`cdu-quality`、`r125-electric`、`r125-pipe`、`r125-tester` 的凭据文件位于 `%LOCALAPPDATA%\OpenMES-Preview\v0.30.0\runtime\phase1-dev-20261203\sites\preview\cdu-fixture.key`。
+- 管理员 `phase1-admin` 的凭据文件位于 `<SITE_DIR>/<credentials-file>`（不随仓库分发）。
+- CDU 专用岗位 `cdu-engineer`、`cdu-pmc`、`cdu-receiving`、`cdu-supervisor`、`r125-operator`、`r125-quality`、`cdu-shipping`、`r125-after-sales`、`cdu-quality`、`r125-electric`、`r125-pipe`、`r125-tester` 的凭据文件位于 `<SITE_DIR>/<fixture-key-file>`（不随仓库分发）。
 
 记住本机回环地址只指当前设备。站外人员需在演练主机使用浏览器，实体手机拍照需其浏览器可达获准的演练站同源地址。第 4 节说明本机验证方式。
 
 ### PostgreSQL 备份
 
-以下均位于 `%LOCALAPPDATA%\OpenMES-Preview\v0.30.0\runtime\phase2-dev-20261203\mes-v2-20261207`，由 PostgreSQL 只读转储生成。
+以下均位于 `<BACKUP_DIR>`，由 PostgreSQL 只读转储生成。
 
 | 备份时点 | 相对文件 | 字节 | SHA-256 |
 | --- | --- | ---: | --- |
@@ -464,12 +464,12 @@ Caddy 代理拓扑中 `/app/*` 留给 Reverb WebSocket（`reverb:8080`），SPA 
 Windows PowerShell 在演练主机执行。状态只有版本、环境和库名，核对 `preview`、当前提交及 `openmes_phase1_preview`。应用页 200，旧页面可有 302。匿名 BFF 会话查询应为 401、JSON、无重定向。下例只输出所需状态，避免输出响应中其他头。
 
 ```powershell
-$mesRuntime = Join-Path $env:LOCALAPPDATA 'OpenMES-Preview/v0.30.0/runtime'
-$mesSite = Join-Path $mesRuntime 'phase1-dev-20261203/sites/preview'
+$mesRuntime = '<RUNTIME_ROOT>'
+$mesSite = '<SITE_DIR>'
 $mesUrl = 'http://127.0.0.1:18770'
-git -C 'E:/orca/OpenMES-zh' status --short --branch
-git -C 'E:/orca/OpenMES-zh' rev-parse HEAD
-git -C 'E:/jereh/OpenMES-zh' rev-parse HEAD
+git -C '<DEV_WORKTREE_PATH>' status --short --branch
+git -C '<DEV_WORKTREE_PATH>' rev-parse HEAD
+git -C '<DELIVERY_CHECKOUT_PATH>' rev-parse HEAD
 curl.exe --noproxy '*' -fsS "$mesUrl/__phase1_qa_status"
 curl.exe --noproxy '*' -sS -o NUL -w "%{http_code} %{redirect_url}\n" "$mesUrl/"
 curl.exe --noproxy '*' -sS -o NUL -w "%{http_code} %{content_type}\n" "$mesUrl/mes/login"
@@ -494,19 +494,19 @@ php artisan migrate:status
 测试使用独立检出/运行目录、测试库和合成单号。已有脚本负责隔离运行参数，默认 PHPUnit 使用 SQLite 内存库。涉及 PostgreSQL 独有索引、锁和并发时，用专用的隔离 PostgreSQL 测试环境补验。构建和广回归可串行运行。
 
 ```powershell
-Set-Location -LiteralPath 'E:/jereh/OpenMES-zh/backend'
+Set-Location -LiteralPath '<DELIVERY_CHECKOUT_PATH>/backend'
 npm.cmd ci
 npm.cmd test
 npm.cmd run build
-& (Join-Path $mesRuntime 'phase1-dev-20261203/run-phpunit.ps1') 'E:/jereh/OpenMES-zh' --filter 'MesStandaloneModeTest|MesExecutionBffTest|RouteDesignTest|StationTerminalWorkTest'
+& (Join-Path $mesRuntime '<TEST_RUNNER_DIR>/run-phpunit.ps1') '<DELIVERY_CHECKOUT_PATH>' --filter 'MesStandaloneModeTest|MesExecutionBffTest|RouteDesignTest|StationTerminalWorkTest'
 php vendor/bin/pint --test
 php artisan route:cache
 php artisan route:clear
 ```
 
 ```bash
-mes_runtime='/mnt/c/Users/Administrator/AppData/Local/OpenMES-Preview/v0.30.0/runtime'
-bash "$mes_runtime/phase1-dev-20261203/run-phpunit.sh" /mnt/e/orca/OpenMES-zh --filter 'MesStandaloneModeTest|MesExecutionBffTest|RouteDesignTest|StationTerminalWorkTest'
+mes_runtime='<RUNTIME_ROOT>'
+bash "$mes_runtime/<TEST_RUNNER_DIR>/run-phpunit.sh" '<DEV_WORKTREE_PATH>' --filter 'MesStandaloneModeTest|MesExecutionBffTest|RouteDesignTest|StationTerminalWorkTest'
 ```
 
 需要复现发布记录时，可在 PHPUnit 包装脚本工作树参数后首先传入 `--phase1-commit=209734e7e466af7bb5a85bc89749d019fd8f2ec0`，再给 PHPUnit 参数。省略 `--filter` 为广回归。隔离候选执行前向迁移时，先备份并核对 `migrate:status`，再以已验发布包执行 `php artisan migrate --force`。部署流程对配置、视图、路由及共享文件缓存有独立控制。日常原版本重启沿用当前状态。
@@ -524,9 +524,9 @@ bash "$mes_runtime/phase1-dev-20261203/run-phpunit.sh" /mnt/e/orca/OpenMES-zh --
 以下是 Windows 管理机示例，使用随站点分发的 PostgreSQL 客户端。数据库凭据通过获准的 PostgreSQL 客户端认证方式提供，如受保护的密码文件或交互输入。完成数据库转储后同时按相同维护时点备份受保护的 `sites\preview\storage` 和发布标记。照片、标签附件和测试原文件需要持久存储配合数据库恢复。
 
 ```powershell
-$mesRuntime = Join-Path $env:LOCALAPPDATA 'OpenMES-Preview/v0.30.0/runtime'
+$mesRuntime = '<RUNTIME_ROOT>'
 $mesPg = Join-Path (Split-Path $mesRuntime) 'package/pgsql/bin'
-$mesBackupDir = Join-Path $mesRuntime 'phase2-dev-20261203/mes-v2-20261207'
+$mesBackupDir = '<BACKUP_DIR>'
 $mesStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $mesDump = Join-Path $mesBackupDir "preview-manual-$mesStamp.dump"
 & (Join-Path $mesPg 'pg_dump.exe') -h 127.0.0.1 -p 18771 -U openmes_phase1_preview -Fc -f $mesDump openmes_phase1_preview
@@ -552,7 +552,7 @@ if ($LASTEXITCODE -ne 0) { throw '隔离恢复失败' }
 
 ### 6.4 重启同一版 18770
 
-18770 启动方式是在当前发布的 `backend` 目录使用 Windows 原生 PHP，以 `-S 127.0.0.1:18770 -t public` 和运行根下 `phase1-dev-20261203\qa-router.php` 启动，指向原库、原站受保护持久存储。应用进程与启动器分离，日志追加在 `sites\preview\web.log`。本轮发布脚本为 `security-w8-20261207/deploy-security.py`。普通重启可复用已验启动函数。
+18770 启动方式是在当前发布的 `backend` 目录使用 Windows 原生 PHP，以 `-S 127.0.0.1:18770 -t public` 和运行根下 `<DEPLOY_ROUTER_SCRIPT>` 启动，指向原库、原站受保护持久存储。应用进程与启动器分离，日志追加在 `sites\preview\web.log`。本轮发布脚本为 `<DEPLOY_SCRIPT>`。普通重启可复用已验启动函数。
 
 先停写交接，核实工位无办理中的签放、标签或物料事务。核对 `active.json`、发布标记、原站存储和 PostgreSQL 端口，再用 Windows 原生 Python 执行以下同版重启代码。可将这段代码保存到受控的临时脚本后用 `python.exe -B` 运行。脚本复用本机运行目录中的已发布工具，保留原站配置并更新实际监听 PID。
 
@@ -561,20 +561,20 @@ import importlib.util
 import os
 from pathlib import Path
 
-root = Path(os.environ["LOCALAPPDATA"]) / "OpenMES-Preview/v0.30.0/runtime"
-module = root / "phase2-dev-20261203/mes-v2-20261207/586a4770/rollforward.py"
+root = Path(os.environ.get("MES_RUNTIME_ROOT", "<RUNTIME_ROOT>"))
+module = root / "<DEPLOY_TOOLS_DIR>/rollforward.py"
 spec = importlib.util.spec_from_file_location("mes_runtime", module)
 v2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v2)
 qa = v2.phase1
 phase2 = v2.phase2
-site = root / "phase1-dev-20261203/sites/preview"
+site = root / "sites/preview"
 status = {"lane": "preview", "commit": "209734e7e466af7bb5a85bc89749d019fd8f2ec0", "database": "openmes_phase1_preview"}
 url = "http://127.0.0.1:18770"
 backend = site / "releases" / status["commit"] / "backend"
 with phase2.slot(site / "deploy.lock"):
     prior = phase2.json_file(site / "active.json")
-    data = phase2.json_file(site / "credentials.json")
+    data = phase2.json_file(site / "<credentials-file>")
     v2.require(prior["status"] == status and Path(prior["backend"]).resolve() == backend.resolve(), "Preview release mismatch")
     v2.require(data["url"] == url and data["database"] == status["database"], "Preview configuration mismatch")
     v2.require(phase2.json_file(backend.parent / "qa-status.json") == status, "Release marker mismatch")
@@ -598,8 +598,8 @@ with phase2.slot(site / "deploy.lock"):
 ### 6.5 向 `dbee7d91` 回滚指引
 
 1. **确认回滚对象和留存范围。** 回读 `/__phase1_qa_status`、活动 PID、库和存储。暂停站点业务写入，先备份现库、持久原件、会话及发布标记，登记 v2 上线后的新增操作。明确结果需要的是旧版软件还是旧版软件与相符数据一并恢复。
-2. **隔离验证。** 已有 `phase1-dev-20261203\sites\preview\releases\dbee7d916487fc4a4cf716d559a1351470e5cfcd` 发布目录。按第 2 节校验 `586a4770\preview-backup.dump`，恢复至隔离空库，同时配套对时存储副本，启动旧版验证 14 道完工、3 份检测原件、库存、会话、标签和既有访问入口。若计划保留现库只换应用，先在复制库复核兼容性及 v2 新单据、新检验、出勤数据的处置。
-3. **受控切换。** 经当次授权才更新原站。正式回退用已校验的旧发布、旧版静态产物、匹配的数据库及持久文件，重启后回读版本和库。原有 `phase2-dev-20261203\usability-20261204\rollforward.py` 支持 `stage acceptance` 的历史隔离操作和 `promote preview` 的历史前向发布。回退前先核对其起始版本断言及数据库前置条件。直接在 18770 执行 `migrate:rollback` 或把旧归档盖到现库会影响上线后数据，应依据隔离验收和当次批准的恢复方案执行。
+2. **隔离验证。** 已有 `<SITE_DIR>/releases/dbee7d916487fc4a4cf716d559a1351470e5cfcd` 发布目录。按第 2 节校验 `586a4770\preview-backup.dump`，恢复至隔离空库，同时配套对时存储副本，启动旧版验证 14 道完工、3 份检测原件、库存、会话、标签和既有访问入口。若计划保留现库只换应用，先在复制库复核兼容性及 v2 新单据、新检验、出勤数据的处置。
+3. **受控切换。** 经当次授权才更新原站。正式回退用已校验的旧发布、旧版静态产物、匹配的数据库及持久文件，重启后回读版本和库。原有 `<DEPLOY_TOOLS_DIR>/rollforward.py` 支持 `stage acceptance` 的历史隔离操作和 `promote preview` 的历史前向发布。回退前先核对其起始版本断言及数据库前置条件。直接在 18770 执行 `migrate:rollback` 或把旧归档盖到现库会影响上线后数据，应依据隔离验收和当次批准的恢复方案执行。
 4. **回滚后验收。** 核对入口对应旧版、目标提交完整值、库名、角色登录、原整机与附件、未结单状态和扫码环境。保留旧版与回滚前 v2 的版本和备份回执，以便再次前向发布。
 
 ## 7. 当前边界、待现场确认及 FAQ
@@ -651,8 +651,8 @@ with phase2.slot(site / "deploy.lock"):
 
 ### 交接依据
 
-- 本机最新版运行回执 `/home/admin/.gemini/antigravity-cli/brain/74dad171-e4e8-4716-a3c1-682545df1e86/scratch/deploy-18770-receipt.json`，含迁移前备份、部署版本、角色与 API 实测、浏览器及 PHPUnit 结果。
+- 本机最新版运行回执 `<DEPLOY_RECEIPT_PATH>/deploy-18770-receipt.json`，含迁移前备份、部署版本、角色与 API 实测、浏览器及 PHPUnit 结果。
 - 《OpenMES v2 交付验收报告》记载 `586a4770` 前端收口及候选验证。现行演练版本与数据以最终部署回执和在线回读为准。
-- `E:/jereh/供应链优化/部署操作手册.md`，2026-12-07 的 v2 上线、独立部署修复与复验记录。
-- `E:/jereh/供应链优化/交付/OpenMES-生产项目交接-2026-12-06.md`、`E:/jereh/供应链优化/交付/1.25MW CDU 流程确认待办.md`，用于 CDU 现场背景、样板、正式验收范围及待办。
+- `<DELIVERY_DOCS_DIR>/部署操作手册.md`，2026-12-07 的 v2 上线、独立部署修复与复验记录。
+- `<DELIVERY_DOCS_DIR>/交付/OpenMES-生产项目交接-2026-12-06.md`、`<DELIVERY_DOCS_DIR>/交付/1.25MW CDU 流程确认待办.md`，用于 CDU 现场背景、样板、正式验收范围及待办。
 - 仓库中的 `docs/mes-v2-routes.txt`、`docs/sample-wallboard-staffing.json`，以及 `backend/resources/js/mes/lib/navigation.js`、`router.jsx`、`lib/auth.jsx`，用于核对路径、页名、默认入口和模板字段。

@@ -7,7 +7,12 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "bash scripts/agent-verify.sh --fast",
+    "verify:fast": "bash scripts/agent-verify.sh --fast",
+    "verify:full": "bash scripts/agent-verify.sh --full",
+    "verify:pgsql": "bash scripts/agent-verify.sh --pgsql",
+    "verify:contracts": "node scripts/verify-api-contracts.mjs",
+    "verify:i18n": "node scripts/verify-zh-i18n.mjs"
   },
   "repository": {
     "type": "git",

@@ -8,11 +8,14 @@ use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
 use App\Models\StockDocument;
+use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Material\LotPickingService;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Turns production into warehouse paperwork (#212).
@@ -50,41 +53,51 @@ class WorkOrderStockDocumentService
      */
     public function generateForCompletion(WorkOrder $workOrder): array
     {
-        $created = [];
-
-        $semiFinished = $this->semiFinishedMaterial($workOrder);
-
-        foreach ([StockDocument::TYPE_MATERIAL_ISSUE, StockDocument::TYPE_PRODUCT_RECEIPT] as $type) {
-            if ($this->alreadyHas($workOrder, $type)) {
-                continue;
+        return DB::transaction(function () use ($workOrder) {
+            $lockedOrder = WorkOrder::query()->whereKey($workOrder->id)->lockForUpdate()->first();
+            if (! $lockedOrder) {
+                return [];
             }
-            // Booked pallet by pallet instead: an order that packs onto pallets has
-            // its pallets carry the receipt; one that never palletises keeps this one.
-            // That holds for a semi-finished part too: a second, material receipt
-            // would book the same output twice.
-            if ($type === StockDocument::TYPE_PRODUCT_RECEIPT && PalletStockDocumentService::mode() !== PalletStockDocumentService::OFF
-                && \App\Models\BatchStep::where('kind', \App\Models\TemplateStep::KIND_PACKING)->whereHas('batch', fn ($q) => $q->where('work_order_id', $workOrder->id))->exists()) {
-                continue;
-            }
-            if ($type === StockDocument::TYPE_PRODUCT_RECEIPT && $semiFinished) {
-                if (! $this->alreadyHas($workOrder, StockDocument::TYPE_MATERIAL_RECEIPT)
-                    && ($document = $this->generateSemiFinishedReceipt($workOrder, $semiFinished))) {
-                    $created[] = $document;
+
+            $created = [];
+            $semiFinished = $this->semiFinishedMaterial($lockedOrder);
+
+            foreach ([StockDocument::TYPE_MATERIAL_ISSUE, StockDocument::TYPE_PRODUCT_RECEIPT] as $type) {
+                if ($this->alreadyHas($lockedOrder, $type)) {
+                    continue;
+                }
+                if ($type === StockDocument::TYPE_MATERIAL_ISSUE
+                    && ($lockedOrder->consumption_mode === 'execution_handoff' || $lockedOrder->execution_release_id !== null)) {
+                    continue;
+                }
+                // Booked pallet by pallet instead: an order that packs onto pallets has
+                // its pallets carry the receipt; one that never palletises keeps this one.
+                // That holds for a semi-finished part too: a second, material receipt
+                // would book the same output twice.
+                if ($type === StockDocument::TYPE_PRODUCT_RECEIPT && PalletStockDocumentService::mode() !== PalletStockDocumentService::OFF
+                    && \App\Models\BatchStep::where('kind', \App\Models\TemplateStep::KIND_PACKING)->whereHas('batch', fn ($q) => $q->where('work_order_id', $lockedOrder->id))->exists()) {
+                    continue;
+                }
+                if ($type === StockDocument::TYPE_PRODUCT_RECEIPT && $semiFinished) {
+                    if (! $this->alreadyHas($lockedOrder, StockDocument::TYPE_MATERIAL_RECEIPT)
+                        && ($document = $this->generateSemiFinishedReceipt($lockedOrder, $semiFinished))) {
+                        $created[] = $document;
+                    }
+
+                    continue;
                 }
 
-                continue;
+                $document = $type === StockDocument::TYPE_MATERIAL_ISSUE
+                    ? $this->generateMaterialIssue($lockedOrder)
+                    : $this->generateProductReceipt($lockedOrder);
+
+                if ($document) {
+                    $created[] = $document;
+                }
             }
 
-            $document = $type === StockDocument::TYPE_MATERIAL_ISSUE
-                ? $this->generateMaterialIssue($workOrder)
-                : $this->generateProductReceipt($workOrder);
-
-            if ($document) {
-                $created[] = $document;
-            }
-        }
-
-        return $created;
+            return $created;
+        });
     }
 
     /**
@@ -98,24 +111,46 @@ class WorkOrderStockDocumentService
             return null;
         }
 
-        $lines = $this->consumedLines($workOrder);
+        try {
+            return DB::transaction(function () use ($workOrder, $quantity) {
+                $lockedOrder = WorkOrder::query()->whereKey($workOrder->id)->lockForUpdate()->first();
+                if (! $lockedOrder) {
+                    return null;
+                }
 
-        if ($lines === []) {
-            $lines = $this->bomLines($workOrder, $quantity ?? $this->producedQuantity($workOrder));
+                if ($lockedOrder->consumption_mode === 'execution_handoff' || $lockedOrder->execution_release_id !== null) {
+                    throw ValidationException::withMessages([
+                        'consumption_mode' => sprintf('工单 %s 已采用受控发料签收模式，不能再生成自动领料单。', $lockedOrder->order_no),
+                    ]);
+                }
+
+                if ($existing = $this->findActiveDocument($lockedOrder, StockDocument::TYPE_MATERIAL_ISSUE)) {
+                    return $existing;
+                }
+
+                $lines = $this->consumedLines($lockedOrder);
+
+                if ($lines === []) {
+                    $lines = $this->bomLines($lockedOrder, $quantity ?? $this->producedQuantity($lockedOrder));
+                }
+
+                if ($lines === []) {
+                    return null;
+                }
+
+                $lines = $this->markBookedAtSource($lockedOrder, $lines);
+
+                return $this->documents->createDraft([
+                    'type' => StockDocument::TYPE_MATERIAL_ISSUE,
+                    'work_order_id' => $lockedOrder->id,
+                    'source_key' => $this->sourceKey($lockedOrder, StockDocument::TYPE_MATERIAL_ISSUE),
+                    'notes' => __('Material released for work order :order', ['order' => $lockedOrder->order_no]),
+                    'lines' => $lines,
+                ]);
+            });
+        } catch (UniqueConstraintViolationException) {
+            return $this->findActiveDocument($workOrder, StockDocument::TYPE_MATERIAL_ISSUE);
         }
-
-        if ($lines === []) {
-            return null;
-        }
-
-        $lines = $this->markBookedAtSource($workOrder, $lines);
-
-        return $this->documents->createDraft([
-            'type' => StockDocument::TYPE_MATERIAL_ISSUE,
-            'work_order_id' => $workOrder->id,
-            'notes' => __('Material released for work order :order', ['order' => $workOrder->order_no]),
-            'lines' => $lines,
-        ]);
     }
 
     /**
@@ -128,22 +163,38 @@ class WorkOrderStockDocumentService
             return null;
         }
 
-        $produced = $quantity ?? $this->producedQuantity($workOrder);
+        try {
+            return DB::transaction(function () use ($workOrder, $quantity) {
+                $lockedOrder = WorkOrder::query()->whereKey($workOrder->id)->lockForUpdate()->first();
+                if (! $lockedOrder) {
+                    return null;
+                }
 
-        if ($produced <= 0 || $workOrder->product_type_id === null) {
-            return null;
+                if ($existing = $this->findActiveDocument($lockedOrder, StockDocument::TYPE_PRODUCT_RECEIPT)) {
+                    return $existing;
+                }
+
+                $produced = $quantity ?? $this->producedQuantity($lockedOrder);
+
+                if ($produced <= 0 || $lockedOrder->product_type_id === null) {
+                    return null;
+                }
+
+                return $this->documents->createDraft([
+                    'type' => StockDocument::TYPE_PRODUCT_RECEIPT,
+                    'work_order_id' => $lockedOrder->id,
+                    'source_key' => $this->sourceKey($lockedOrder, StockDocument::TYPE_PRODUCT_RECEIPT),
+                    'notes' => __('Product received from work order :order', ['order' => $lockedOrder->order_no]),
+                    'lines' => [[
+                        'product_type_id' => $lockedOrder->product_type_id,
+                        'quantity' => $produced,
+                        'unit_of_measure' => $lockedOrder->productType?->unit_of_measure,
+                    ]],
+                ]);
+            });
+        } catch (UniqueConstraintViolationException) {
+            return $this->findActiveDocument($workOrder, StockDocument::TYPE_PRODUCT_RECEIPT);
         }
-
-        return $this->documents->createDraft([
-            'type' => StockDocument::TYPE_PRODUCT_RECEIPT,
-            'work_order_id' => $workOrder->id,
-            'notes' => __('Product received from work order :order', ['order' => $workOrder->order_no]),
-            'lines' => [[
-                'product_type_id' => $workOrder->product_type_id,
-                'quantity' => $produced,
-                'unit_of_measure' => $workOrder->productType?->unit_of_measure,
-            ]],
-        ]);
     }
 
     /**
@@ -158,34 +209,47 @@ class WorkOrderStockDocumentService
             return null;
         }
 
-        $batches = $workOrder->batches()->where('produced_qty', '>', 0)->orderBy('batch_number')->get();
-        $trackLots = $this->lots->isLotTrackingEnabled() && $batches->isNotEmpty();
+        try {
+            return DB::transaction(function () use ($workOrder, $material) {
+                $lockedOrder = WorkOrder::query()->whereKey($workOrder->id)->lockForUpdate()->first();
+                if (! $lockedOrder) {
+                    return null;
+                }
 
-        if (! $trackLots) {
-            $produced = $this->producedQuantity($workOrder);
+                if ($existing = $this->findActiveDocument($lockedOrder, StockDocument::TYPE_MATERIAL_RECEIPT)) {
+                    return $existing;
+                }
 
-            return $produced > 0 ? $this->createSemiFinishedReceipt($workOrder, [[
-                'material_id' => $material->id,
-                'quantity' => $produced,
-                'unit_of_measure' => $material->unit_of_measure,
-            ]]) : null;
+                $batches = $lockedOrder->batches()->where('produced_qty', '>', 0)->orderBy('batch_number')->get();
+                $trackLots = $this->lots->isLotTrackingEnabled() && $batches->isNotEmpty();
+
+                if (! $trackLots) {
+                    $produced = $this->producedQuantity($lockedOrder);
+
+                    return $produced > 0 ? $this->createSemiFinishedReceipt($lockedOrder, [[
+                        'material_id' => $material->id,
+                        'quantity' => $produced,
+                        'unit_of_measure' => $material->unit_of_measure,
+                    ]]) : null;
+                }
+
+                $lines = $batches->map(function (Batch $batch) use ($lockedOrder, $material) {
+                    $lot = $this->lotForBatch($lockedOrder, $batch, $material);
+
+                    return [
+                        'material_id' => $material->id,
+                        'material_lot_id' => $lot->id,
+                        'lot_number' => $lot->lot_number,
+                        'quantity' => (float) $batch->produced_qty,
+                        'unit_of_measure' => $material->unit_of_measure,
+                    ];
+                })->all();
+
+                return $this->createSemiFinishedReceipt($lockedOrder, $lines);
+            });
+        } catch (UniqueConstraintViolationException) {
+            return $this->findActiveDocument($workOrder, StockDocument::TYPE_MATERIAL_RECEIPT);
         }
-
-        return DB::transaction(function () use ($workOrder, $material, $batches) {
-            $lines = $batches->map(function (Batch $batch) use ($workOrder, $material) {
-                $lot = $this->lotForBatch($workOrder, $batch, $material);
-
-                return [
-                    'material_id' => $material->id,
-                    'material_lot_id' => $lot->id,
-                    'lot_number' => $lot->lot_number,
-                    'quantity' => (float) $batch->produced_qty,
-                    'unit_of_measure' => $material->unit_of_measure,
-                ];
-            })->all();
-
-            return $this->createSemiFinishedReceipt($workOrder, $lines);
-        });
     }
 
     /**
@@ -224,6 +288,7 @@ class WorkOrderStockDocumentService
         return $this->documents->createDraft([
             'type' => StockDocument::TYPE_MATERIAL_RECEIPT,
             'work_order_id' => $workOrder->id,
+            'source_key' => $this->sourceKey($workOrder, StockDocument::TYPE_MATERIAL_RECEIPT),
             'notes' => __('Semi-finished part received from work order :order', ['order' => $workOrder->order_no]),
             'lines' => $lines,
         ]);
@@ -273,9 +338,21 @@ class WorkOrderStockDocumentService
 
     private function alreadyHas(WorkOrder $workOrder, string $type): bool
     {
-        return StockDocument::where('work_order_id', $workOrder->id)
+        return $this->findActiveDocument($workOrder, $type) !== null;
+    }
+
+    private function findActiveDocument(WorkOrder $workOrder, string $type): ?StockDocument
+    {
+        return StockDocument::query()
+            ->where('work_order_id', $workOrder->id)
             ->where('type', $type)
-            ->exists();
+            ->where('status', '<>', StockDocument::STATUS_CANCELLED)
+            ->first();
+    }
+
+    private function sourceKey(WorkOrder $workOrder, string $type): string
+    {
+        return sprintf('wo:%d:%s', $workOrder->id, $type);
     }
 
     /** Produced quantity, falling back to the plan for orders that never counted. */
@@ -345,9 +422,23 @@ class WorkOrderStockDocumentService
             ->map(fn ($id) => (int) $id)
             ->all();
 
+        $palletIds = $workOrder->pallets()->withTrashed()->pluck('id');
+        $backflushed = $palletIds->isEmpty()
+            ? []
+            : StockMovement::query()
+                ->where('source_type', StockMovement::SOURCE_PALLET)
+                ->whereIn('source_id', $palletIds)
+                ->where('movement_type', StockMovement::TYPE_CONSUME)
+                ->distinct()
+                ->pluck('material_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
+        $booked = array_values(array_unique([...$allocated, ...$backflushed]));
+
         return array_map(fn (array $line) => [
             ...$line,
-            'booked_at_source' => in_array((int) ($line['material_id'] ?? 0), $allocated, true),
+            'booked_at_source' => in_array((int) ($line['material_id'] ?? 0), $booked, true),
         ], $lines);
     }
 

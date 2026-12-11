@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Web\Logistics;
 
+use App\Enums\PalletStatus;
 use App\Models\Pallet;
 use App\Models\PalletMovement;
 use App\Models\User;
@@ -258,7 +259,12 @@ class PalletDestinationTest extends TestCase
 
     public function test_a_shipped_pallet_cannot_be_re_routed(): void
     {
-        $pallet = Pallet::factory()->shipped()->create(['location' => 'DOCK-01', 'destination' => null]);
+        $pallet = Pallet::factory()->closed()->create([
+            'location' => 'DOCK-01',
+            'destination' => null,
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $pallet->update(['status' => PalletStatus::Shipped->value]);
 
         $this->actingAs($this->operator)->post(route('logistics.pallets.destination'), [
             'pallet_id' => $pallet->id,
@@ -313,7 +319,11 @@ class PalletDestinationTest extends TestCase
     public function test_logistics_view_renders_with_status_labels_and_movable_pallets(): void
     {
         Pallet::factory()->create(['location' => 'A-01', 'destination' => 'DOCK-01']);
-        Pallet::factory()->shipped()->create(['location' => 'DOCK-09']);
+        $shipped = Pallet::factory()->closed()->create([
+            'location' => 'DOCK-09',
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $shipped->update(['status' => PalletStatus::Shipped->value]);
 
         // Rows themselves stream from the `pallets` shape; the props carry the
         // status labels and the re-route picker's options.

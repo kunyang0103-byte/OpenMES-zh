@@ -40,7 +40,7 @@ class StockDocumentServiceTest extends TestCase
     public function test_posting_a_material_issue_reduces_balances_and_writes_the_ledger(): void
     {
         $warehouse = $this->rawWarehouse();
-        $material = Material::factory()->create(['code' => 'FLOUR-01', 'stock_quantity' => 500]);
+        $material = Material::factory()->create(['code' => 'FLOUR-01', 'stock_quantity' => 500, 'unit_of_measure' => 'kg']);
 
         WarehouseStock::factory()->create([
             'warehouse_id' => $warehouse->id,

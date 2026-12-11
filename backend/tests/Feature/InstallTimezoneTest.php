@@ -20,10 +20,13 @@ class InstallTimezoneTest extends TestCase
 {
     use RefreshDatabase;
 
-    private ?string $installedMarker = null;
+    private string $tempRoot = '';
 
-    /** path => contents, for every env file this test's requests may rewrite. */
-    private array $envBackups = [];
+    private string $originalBasePath = '';
+
+    private string $originalStoragePath = '';
+
+    private string $originalEnvironmentPath = '';
 
     protected function setUp(): void
     {
@@ -31,39 +34,95 @@ class InstallTimezoneTest extends TestCase
 
         TimezoneRegistry::flush();
 
-        // The wizard refuses to run once the installation is marked complete.
-        $marker = storage_path('installed');
-        if (file_exists($marker)) {
-            $this->installedMarker = file_get_contents($marker);
-            unlink($marker);
-        }
+        $this->originalBasePath = base_path();
+        $this->originalStoragePath = storage_path();
+        $this->originalEnvironmentPath = app()->environmentPath();
 
-        // Step 1 rewrites .env (updateEnvFile) and runs key:generate, which
-        // rewrites whichever env file the application is actually using — under
-        // APP_ENV=testing that is the tracked .env.testing. Back up both, or a
-        // test run silently rotates a committed APP_KEY.
-        foreach ([base_path('.env'), app()->environmentFilePath()] as $path) {
-            if (file_exists($path)) {
-                $this->envBackups[$path] = file_get_contents($path);
+        $this->tempRoot = sys_get_temp_dir().'/openmes-install-tz-'.bin2hex(random_bytes(8));
+        $tempBase = $this->tempRoot.'/base';
+        $tempStorage = $this->tempRoot.'/storage';
+
+        mkdir($tempBase.'/bootstrap/cache', 0755, true);
+        mkdir($tempStorage.'/framework/views', 0755, true);
+
+        foreach (['app', 'config', 'database', 'lang', 'public', 'resources', 'routes', 'vendor', '.env.example'] as $entry) {
+            $source = $this->originalBasePath.DIRECTORY_SEPARATOR.$entry;
+            if (file_exists($source)) {
+                symlink($source, $tempBase.DIRECTORY_SEPARATOR.$entry);
             }
         }
+
+        foreach (['app.php', 'providers.php'] as $bootstrapFile) {
+            $source = $this->originalBasePath.'/bootstrap/'.$bootstrapFile;
+            if (file_exists($source)) {
+                symlink($source, $tempBase.'/bootstrap/'.$bootstrapFile);
+            }
+        }
+
+        $envTestingSource = $this->originalBasePath.'/.env.testing';
+        $envExampleSource = $this->originalBasePath.'/.env.example';
+        if (file_exists($envTestingSource)) {
+            copy($envTestingSource, $tempBase.'/.env.testing');
+        } elseif (file_exists($envExampleSource)) {
+            copy($envExampleSource, $tempBase.'/.env.testing');
+        }
+
+        $envSource = $this->originalBasePath.'/.env';
+        if (file_exists($envSource)) {
+            copy($envSource, $tempBase.'/.env');
+        } elseif (file_exists($envExampleSource)) {
+            copy($envExampleSource, $tempBase.'/.env');
+        }
+
+        app()->setBasePath($tempBase);
+        app()->useStoragePath($tempStorage);
+        app()->useEnvironmentPath($tempBase);
+        config(['view.compiled' => $tempStorage.'/framework/views']);
     }
 
     protected function tearDown(): void
     {
-        foreach ($this->envBackups as $path => $contents) {
-            file_put_contents($path, $contents);
+        if ($this->originalBasePath !== '') {
+            app()->setBasePath($this->originalBasePath);
         }
-
-        $marker = storage_path('installed');
-        @unlink($marker);
-        if ($this->installedMarker !== null) {
-            file_put_contents($marker, $this->installedMarker);
+        if ($this->originalStoragePath !== '') {
+            app()->useStoragePath($this->originalStoragePath);
+        }
+        if ($this->originalEnvironmentPath !== '') {
+            app()->useEnvironmentPath($this->originalEnvironmentPath);
+        }
+        if ($this->tempRoot !== '' && is_dir($this->tempRoot)) {
+            $this->deleteTempTree($this->tempRoot);
         }
 
         TimezoneRegistry::flush();
 
         parent::tearDown();
+    }
+
+    private function deleteTempTree(string $path): void
+    {
+        if (is_link($path) || is_file($path)) {
+            @unlink($path);
+
+            return;
+        }
+
+        if (! is_dir($path)) {
+            return;
+        }
+
+        $items = scandir($path);
+        if ($items !== false) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') {
+                    continue;
+                }
+                $this->deleteTempTree($path.DIRECTORY_SEPARATOR.$item);
+            }
+        }
+
+        @rmdir($path);
     }
 
     public function test_the_wizard_offers_a_timezone_field(): void
@@ -85,6 +144,9 @@ class InstallTimezoneTest extends TestCase
 
     public function test_a_valid_timezone_is_accepted_and_carried_to_the_database_step(): void
     {
+        $this->assertStringStartsWith($this->tempRoot, app()->environmentFilePath());
+        $this->assertStringStartsWith($this->tempRoot, base_path('.env'));
+
         $this->post(route('install.environment.setup'), [
             'app_name' => 'Plant A',
             'app_url' => 'https://mes.plant.local',
@@ -92,6 +154,7 @@ class InstallTimezoneTest extends TestCase
         ])->assertRedirect(route('install.database'));
 
         $this->assertSame('Europe/Warsaw', session('install_timezone'));
+        $this->assertStringContainsString('APP_TIMEZONE="Europe/Warsaw"', (string) file_get_contents(base_path('.env')));
     }
 
     public function test_an_unknown_timezone_is_refused(): void

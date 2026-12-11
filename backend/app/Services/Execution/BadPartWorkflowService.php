@@ -67,9 +67,9 @@ class BadPartWorkflowService
                 && ($quantity === null || ! isset($payload['quantity']) || (float) $payload['quantity'] === (float) $quantity),
                 'The step, material and quantity must match the removed binding.');
             $quantity = $quantity ?? $payload['quantity'] ?? 1;
-            Execution::require(is_numeric($quantity) && is_finite((float) $quantity) && (float) $quantity >= 0.001
-                && (float) $quantity <= 99999999999.999 && round((float) $quantity, 3) === (float) $quantity,
-                'Enter a valid defective quantity with up to three decimal places.');
+            Execution::require(is_numeric($quantity) && is_finite((float) $quantity) && (float) $quantity >= 0.0001
+                && (float) $quantity <= 99999999999.9999 && round((float) $quantity, 4) === (float) $quantity,
+                'Enter a valid defective quantity with up to four decimal places.');
             $materialCode = null;
             if ($materialId) {
                 Material::withTrashed()->where('tenant_id', $actor->tenant_id)->findOrFail($materialId);
@@ -277,16 +277,16 @@ class BadPartWorkflowService
             $source = $binding->material_lot_id.':'.$binding->substitute_approval_id;
             $matching = $transfers->whereStrict('material_lot_id', $binding->material_lot_id)->whereStrict('substitute_approval_id', $binding->substitute_approval_id)
                 ->filter(fn ($row) => Carbon::parse($row->signed_at)->lte($binding->bound_at));
-            $quantity = MaterialHandoffService::milliunits($binding->quantity);
+            $quantity = MaterialHandoffService::decimilliunits($binding->quantity);
             $bySource[$source] = ($bySource[$source] ?? 0) + $quantity;
-            $received = $matching->sum(fn ($row) => $this->handoff->transferMilliunits($row)['net_received']);
+            $received = $matching->sum(fn ($row) => $this->handoff->transferDecimilliunits($row)['net_received']);
             Execution::require($quantity > 0 && $received >= $bySource[$source], 'Each replacement lot and approval must have enough signed emergency material.');
-            $installed = $installed->plus($this->substitutes->projectMilliunits($binding->substitute_approval_id ? $matching->first() : null, $quantity))->simplified();
+            $installed = $installed->plus($this->substitutes->projectDecimilliunits($binding->substitute_approval_id ? $matching->first() : null, $quantity))->simplified();
             Execution::require(! BadPartCase::withTrashed()->where('tenant_id', $case->tenant_id)
                 ->where(fn ($query) => $query->where('replacement_binding_id', $binding->id)->orWhereJsonContains('replacement_binding_ids', $binding->id))
                 ->exists(), 'A replacement binding is already linked to a bad-part case.');
         }
-        Execution::require($installed->isEqualTo(BigDecimal::of($line->qty_requested)->withPointMovedRight(3)),
+        Execution::require($installed->isEqualTo(BigDecimal::of($line->qty_requested)->withPointMovedRight(4)),
             'The installed bindings must account for the full emergency replacement quantity.');
     }
 
@@ -334,5 +334,16 @@ class BadPartWorkflowService
         $order = Execution::order($case->work_order_id, $actor);
 
         return BadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($case->id);
+    }
+
+    public static function assertNoOpenCases(SerialUnit $unit): void
+    {
+        $hasOpen = DB::table('execution_bad_part_cases')
+            ->where('serial_unit_id', $unit->id)
+            ->whereNull('deleted_at')
+            ->whereNotIn('status', [BadPartCase::CLOSED, BadPartCase::CANCELLED])
+            ->exists();
+
+        Execution::require(! $hasOpen, '该整机存在未关闭的不良件处置单，请先完成闭环处置。');
     }
 }

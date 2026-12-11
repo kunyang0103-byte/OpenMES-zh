@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Support\SoftDeleteRegistry;
+use App\Sync\CollectionBroadcaster;
 use App\Sync\ShapeRegistry;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\DB;
  * Reuses the existing collection definitions (table / columns / where) from
  * ShapeRegistry and applies the same tenant scope as the read path.
  *
- *   GET /api/collections/{name}  →  { rows: [...], at: <unix ts> }
+ *   GET /api/collections/{name}  →  { rows: [...], channel: "...", at: <unix ts>, watermarkSeq: <int> }
  */
 class CollectionController extends Controller
 {
@@ -65,10 +66,18 @@ class CollectionController extends Controller
             $tenantKey .= '@'.$partition;
         }
 
+        // Read the sequence watermark BEFORE executing the snapshot query so any
+        // write committed after this watermark produces a delta with seq > watermarkSeq
+        // (while every write with seq <= watermarkSeq already committed before this
+        // query runs and is visible in $rows).
+        $watermarkSeq = CollectionBroadcaster::currentSequence();
+        $rows = $query->get();
+
         return response()->json([
-            'rows' => $query->get(),
+            'rows' => $rows,
             'channel' => "col.{$tenantKey}.{$name}",
             'at' => now()->timestamp,
+            'watermarkSeq' => $watermarkSeq,
         ]);
     }
 }

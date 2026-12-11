@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Rules\VisibleToCaller;
 use App\Support\AccountRights;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Password;
@@ -16,9 +17,93 @@ class UpdateUserRequest extends StoreUserRequest
     /** Setting someone's password or sign-in details is taking over their rights. */
     public function authorize(): bool
     {
+        $editor = $this->user();
         $account = $this->currentUser();
 
-        return $account !== null && AccountRights::mayManage($this->user(), $account);
+        if ($editor === null || $account === null) {
+            return false;
+        }
+
+        if ($editor->tenant_id !== $account->tenant_id) {
+            return false;
+        }
+
+        if (! $editor->hasRole('Admin') && ! $editor->can('tab:admin') && ! $editor->can('manage users')) {
+            return false;
+        }
+
+        return AccountRights::mayManage($editor, $account);
+    }
+
+    public function rules(): array
+    {
+        $rules = parent::rules();
+        $rules['role'] = [
+            'bail',
+            'required_if:account_type,user',
+            'nullable',
+            'string',
+            Rule::exists('roles', 'name')->where('guard_name', 'web'),
+            $this->roleEscalationGuard(),
+        ];
+        $rules['workstation_id'] = [
+            'bail',
+            'nullable',
+            'integer',
+            VisibleToCaller::workstation(),
+            'required_if:account_type,workstation',
+            $this->reachableWorkstationRule(),
+        ];
+        $rules['roles'] = ['prohibited'];
+
+        return $rules;
+    }
+
+    /**
+     * Prevent role privilege escalation regardless of account_type or self-edit payload.
+     */
+    private function roleEscalationGuard(): \Closure
+    {
+        return function (string $attribute, mixed $value, \Closure $fail) {
+            $editor = $this->user();
+            $account = $this->currentUser();
+
+            if ($editor === null || $editor->hasRole('Admin')) {
+                return;
+            }
+
+            if ($value === null || $value === '') {
+                return;
+            }
+
+            if ($value === 'Admin') {
+                $fail(__('You cannot give this role: it has rights you do not have, or the account is your own.'));
+
+                return;
+            }
+
+            if (! AccountRights::mayAssignRole($editor, (string) $value, $account)) {
+                $fail(__('You cannot give this role: it has rights you do not have, or the account is your own.'));
+            }
+        };
+    }
+
+    private function reachableWorkstationRule(): \Closure
+    {
+        return function (string $attribute, mixed $value, \Closure $fail) {
+            $editor = $this->user();
+            $account = $this->currentUser();
+            if ($editor === null) {
+                return;
+            }
+
+            $unchanged = $account && $account->account_type === $this->input('account_type')
+                && $account->workstation_id === (int) $value;
+
+            if (! $unchanged && ! AccountRights::mayUseWorkstation($editor, (int) $value)) {
+                $fail(__('You cannot choose a workstation on a line you are not assigned to.'));
+            }
+        };
     }
 
     protected function account(): ?\App\Models\User

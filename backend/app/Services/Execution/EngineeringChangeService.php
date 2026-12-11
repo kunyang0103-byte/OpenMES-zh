@@ -6,6 +6,7 @@ use App\Enums\ChangeEffectivePoint;
 use App\Enums\ChangeRequestStatus;
 use App\Enums\WorkOrderStopType;
 use App\Models\Batch;
+use App\Models\ExecutionBadPartCase;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
 use App\Models\User;
@@ -268,6 +269,7 @@ class EngineeringChangeService
         foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->get() as $batch) {
             if ($batch->id === $migrated?->id) {
                 $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
+
                 continue;
             }
             $launched = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
@@ -301,13 +303,19 @@ class EngineeringChangeService
             ->whereIn('serial_unit_id', $legacyCards->pluck('serial_unit_id'))->selectRaw('serial_unit_id, max(coalesce(s.step_number, 2147483647)) as last_step')
             ->groupBy('serial_unit_id')->pluck('last_step', 'serial_unit_id');
         $labels = DB::table('execution_unit_labels')->whereIn('card_id', $graphCards->pluck('id'))->pluck('card_id')->flip();
+        $openBadParts = DB::table('execution_bad_part_cases')
+            ->whereIn('serial_unit_id', $cards->pluck('serial_unit_id'))
+            ->whereNull('deleted_at')
+            ->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
+            ->pluck('serial_unit_id')
+            ->flip();
         $graphFacts = $graphCards->isEmpty() ? [] : $this->graphEvidence($graphCards, $sources);
         $graphChanges = $graphPlans->map(fn (array $prior) => $this->graphChanges($prior, $target));
 
-        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels, $graphFacts, $graphChanges, $inspectionSources) {
+        return $cards->map(function ($card) use ($plans, $target, $facts, $bindings, $labels, $openBadParts, $graphFacts, $graphChanges, $inspectionSources) {
             $prior = $plans[$card->release_id];
             if ($graphChanges->has($card->release_id)) {
-                return $this->graphImpact($card, $prior, $target, $graphChanges[$card->release_id], $graphFacts, $labels->has($card->id));
+                return $this->graphImpact($card, $prior, $target, $graphChanges[$card->release_id], $graphFacts, $labels->has($card->id), $openBadParts->has($card->serial_unit_id));
             }
             $boundary = $this->boundary($prior, $target);
             $stages = array_column(Execution::readySteps($card, $prior), 'number');
@@ -316,13 +324,15 @@ class EngineeringChangeService
             $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
             $qualityFacts = $facts->only(['execution_ipqc', 'execution_tests', 'execution_test_tasks', ...$inspectionSources]);
             $signed = $card->fqc_at || ($boundary !== null && $qualityFacts->max(fn ($rows) => (int) ($rows[$card->id] ?? 0)) >= $boundary);
-            $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card);
+            $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED || Execution::holds($card)->exists() || Execution::openRework($card) || $openBadParts->has($card->serial_unit_id);
             $affected = $boundary !== null && ($last >= $boundary || $restricted || $signed);
             $canMigrate = ! $disposed && ! $restricted && ! $signed && ! $affected;
 
             return ['card' => $card->id, 'unit' => $card->serial_unit_id, 'serial' => $card->serial_no ?? $card->psn,
                 'boundary' => $boundary, 'current_step' => $stage, 'last_evidence_step' => $last, 'inspected' => (bool) $signed,
-                'state' => match (true) { $disposed => 'closed', $affected => 'affected', $boundary !== null && in_array($boundary, $stages, true) => 'arrived', default => 'before' },
+                'state' => match (true) {
+                    $disposed => 'closed', $affected => 'affected', $boundary !== null && in_array($boundary, $stages, true) => 'arrived', default => 'before'
+                },
                 'can_migrate' => $canMigrate, 'prior_version' => $prior['version']];
         })->all();
     }
@@ -364,7 +374,7 @@ class EngineeringChangeService
         return compact('evidence', 'quality', 'releaseBound', 'done', 'lotHeld');
     }
 
-    private function graphImpact(object $card, array $prior, array $target, array $changes, array $facts, bool $labelReserved): array
+    private function graphImpact(object $card, array $prior, array $target, array $changes, array $facts, bool $labelReserved, bool $hasOpenBadPart = false): array
     {
         ['before' => $before, 'after' => $after, 'changed' => $changed, 'qualityChanged' => $qualityChanged] = $changes;
         $done = $facts['done']->get($card->id, collect())->all();
@@ -386,7 +396,7 @@ class EngineeringChangeService
         $labelChanged = ($priorLabel['id'] ?? null) !== ($targetLabel['id'] ?? null)
             || ($priorLabel === null) !== ($targetLabel === null);
         $restricted = $card->completed_at || $card->packed_at || $card->status === SerialUnit::STATUS_BLOCKED
-            || $facts['lotHeld']->has($card->serial_unit_id) || Execution::holds($card)->exists() || Execution::openRework($card);
+            || $facts['lotHeld']->has($card->serial_unit_id) || Execution::holds($card)->exists() || Execution::openRework($card) || $hasOpenBadPart;
         $disposed = in_array($card->status, SerialUnit::TERMINAL_STATUSES, true);
         $boundary = reset($changed) ?: ($qualityChanged ? (int) end($prior['steps'])['number'] : null);
         $releaseBoundStep = array_key_first($facts['releaseBound'][$card->id] ?? []);
@@ -396,7 +406,9 @@ class EngineeringChangeService
         return ['card' => $card->id, 'unit' => $card->serial_unit_id, 'serial' => $card->serial_no ?? $card->psn,
             'boundary' => $boundary, 'impact_step' => (reset($impacted) ?: $releaseBoundStep), 'current_step' => $stages[0] ?? null,
             'last_evidence_step' => array_key_last($recorded) ?? 0, 'inspected' => $inspected,
-            'state' => match (true) { $disposed => 'closed', $affected => 'affected', $boundary !== null && in_array($boundary, $stages, true) => 'arrived', default => 'before' },
+            'state' => match (true) {
+                $disposed => 'closed', $affected => 'affected', $boundary !== null && in_array($boundary, $stages, true) => 'arrived', default => 'before'
+            },
             'can_migrate' => ! $disposed && ! $restricted && ! $card->fqc_at && ! $affected,
             'prior_version' => $prior['version'], 'changed_steps' => array_keys($changed), 'evidence_steps' => array_values($recorded)];
     }

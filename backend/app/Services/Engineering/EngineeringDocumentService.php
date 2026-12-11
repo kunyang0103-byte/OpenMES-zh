@@ -6,6 +6,7 @@ use App\Enums\EngineeringDocumentLifecycle;
 use App\Models\EngineeringDocument;
 use App\Models\User;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -150,24 +151,50 @@ class EngineeringDocumentService
     /** Mark a document released (immutable from here on). No-op if already released. */
     public function release(EngineeringDocument $doc, User $user): EngineeringDocument
     {
-        if ($doc->isReleased()) {
-            return $doc;
-        }
+        $released = DB::transaction(function () use ($doc, $user) {
+            $locked = EngineeringDocument::whereKey($doc->id)->lockForUpdate()->firstOrFail();
 
-        $doc->update([
-            'lifecycle_status' => EngineeringDocumentLifecycle::Released,
-            'released_at' => now(),
-            'released_by_id' => $user->id,
-        ]);
+            if ($locked->lifecycle_status === EngineeringDocumentLifecycle::Obsolete) {
+                throw ValidationException::withMessages([
+                    'lifecycle_status' => '已作废的工程文档不可重新发布。',
+                ]);
+            }
 
-        return $doc;
+            if ($locked->isReleased()) {
+                return $locked;
+            }
+
+            $locked->update([
+                'lifecycle_status' => EngineeringDocumentLifecycle::Released,
+                'released_at' => now(),
+                'released_by_id' => $user->id,
+            ]);
+
+            return $locked->fresh() ?? $locked;
+        });
+
+        $doc->refresh();
+
+        return $released;
     }
 
     /** Retire a document. Released documents can still be obsoleted (kept for history). */
     public function obsolete(EngineeringDocument $doc): EngineeringDocument
     {
-        $doc->update(['lifecycle_status' => EngineeringDocumentLifecycle::Obsolete]);
+        $obsoleted = DB::transaction(function () use ($doc) {
+            $locked = EngineeringDocument::whereKey($doc->id)->lockForUpdate()->firstOrFail();
 
-        return $doc;
+            if ($locked->lifecycle_status === EngineeringDocumentLifecycle::Obsolete) {
+                return $locked;
+            }
+
+            $locked->update(['lifecycle_status' => EngineeringDocumentLifecycle::Obsolete]);
+
+            return $locked->fresh() ?? $locked;
+        });
+
+        $doc->refresh();
+
+        return $obsoleted;
     }
 }

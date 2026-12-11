@@ -71,9 +71,9 @@ class WorkstationController extends Controller
         $search = $request->query('search');
         if ($search) {
             $query->where(function ($q) use ($search) {
-                $q->where('order_no', 'ilike', "%{$search}%")
-                    ->orWhereHas('productType', fn ($pt) => $pt->where('name', 'ilike', "%{$search}%"))
-                    ->orWhereRaw('extra_data::text ilike ?', ["%{$search}%"]);
+                $q->whereContains('order_no', $search)
+                    ->orWhereHas('productType', fn ($pt) => $pt->whereContains('name', $search))
+                    ->orWhereJsonTextContains('extra_data', $search);
             });
         }
 

@@ -2,6 +2,10 @@
 
 namespace App\Http\Requests;
 
+use App\Models\BatchStep;
+use App\Models\IssueType;
+use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
 use Illuminate\Foundation\Http\FormRequest;
 
 class CreateIssueRequest extends FormRequest
@@ -11,8 +15,9 @@ class CreateIssueRequest extends FormRequest
      */
     public function authorize(): bool
     {
-        // Authorization is handled by the controller/policy
-        return true;
+        $user = $this->user();
+
+        return $user !== null && ($user->hasAnyRole(['Admin', 'Supervisor', 'Operator']) || $user->can('create issues'));
     }
 
     /**
@@ -21,9 +26,18 @@ class CreateIssueRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'work_order_id' => ['required', 'integer', 'exists:work_orders,id'],
-            'batch_step_id' => ['nullable', 'integer', 'exists:batch_steps,id'],
-            'issue_type_id' => ['required', 'integer', 'exists:issue_types,id'],
+            'work_order_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => WorkOrder::query())],
+            'batch_step_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(function () {
+                $workOrderId = $this->input('work_order_id');
+                if (is_numeric($workOrderId)) {
+                    return BatchStep::query()->whereHas('batch', fn ($q) => $q
+                        ->where('work_order_id', (int) $workOrderId)
+                        ->whereHas('workOrder'));
+                }
+
+                return BatchStep::query()->whereHas('batch.workOrder');
+            })],
+            'issue_type_id' => ['bail', 'required', 'integer', new VisibleToCaller(fn () => IssueType::query())],
             'title' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:5000'],
         ];

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Core;
 use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\AccountPinRequest;
+use App\Http\Requests\Api\Mes\Core\CertificationRequest;
 use App\Http\Requests\Api\Mes\Core\SettingsRequest;
 use App\Models\AuditLog;
 use App\Models\LabelTemplate;
@@ -24,7 +25,6 @@ use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
@@ -40,11 +40,11 @@ class SettingsController extends Controller
 
     public function __construct(private StationBadgeAccess $badges) {}
 
-    public function certifications(Request $request): JsonResponse
+    public function certifications(CertificationRequest $request): JsonResponse
     {
         $actor = $request->user();
         $people = $this->certificationUsers($actor);
-        $data = $request->validate(['user_id' => 'sometimes|integer|min:1']);
+        $data = $request->validated();
         if (isset($data['user_id'])) {
             $people->whereKey($data['user_id'])->firstOrFail();
         }
@@ -53,17 +53,11 @@ class SettingsController extends Controller
             ->whereIn('user_id', $people->select('users.id'))->orderBy('user_id')->orderBy('cert_code')->get());
     }
 
-    public function saveCertification(Request $request): JsonResponse
+    public function saveCertification(CertificationRequest $request): JsonResponse
     {
         $actor = $request->user();
         $people = $this->certificationUsers($actor);
-        $data = $request->validate([
-            'user_id' => 'required|integer|min:1',
-            'cert_code' => 'required|string|max:64',
-            'cert_name' => 'required|string|max:100',
-            'cert_no' => 'nullable|string|max:100',
-            'valid_until' => 'required|date_format:Y-m-d',
-        ]);
+        $data = $request->validated();
         $certification = DB::transaction(function () use ($actor, $people, $data) {
             $target = $people->whereKey($data['user_id'])->lockForUpdate()->firstOrFail();
             $key = ['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $target->id, 'cert_code' => $data['cert_code']];
@@ -78,7 +72,7 @@ class SettingsController extends Controller
         return $this->ok($certification);
     }
 
-    public function deleteCertification(Request $request, int $id): JsonResponse
+    public function deleteCertification(CertificationRequest $request, int $id): JsonResponse
     {
         $actor = $request->user();
         $people = $this->certificationUsers($actor);

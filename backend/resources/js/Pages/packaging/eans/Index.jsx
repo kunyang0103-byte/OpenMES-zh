@@ -7,6 +7,17 @@ import AppLayout from '../../../layouts/AppLayout';
 import { __ } from '../../../lib/i18n';
 import PageTrail from '../../../components/PageTrail';
 
+function formatPaginationLabel(label) {
+    return String(label ?? '')
+        .replaceAll('&laquo;', '«')
+        .replaceAll('&raquo;', '»')
+        .replaceAll('&lsaquo;', '‹')
+        .replaceAll('&rsaquo;', '›')
+        .replaceAll('&hellip;', '…')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&');
+}
+
 export default function EansIndex() {
     const { workOrders = {} } = usePage().props;
 
@@ -222,6 +233,7 @@ export default function EansIndex() {
                             {(pagination.links ?? []).map((link, i) => (
                                 <button
                                     key={i}
+                                    type="button"
                                     disabled={!link.url || link.active}
                                     onClick={() => link.url && router.get(link.url, {}, { preserveState: false })}
                                     className={`px-3 py-1 rounded-om-sm border text-[13px] transition-colors ${
@@ -231,8 +243,9 @@ export default function EansIndex() {
                                             ? 'border-om-line text-om-ink hover:bg-om-chip'
                                             : 'border-om-line2 text-om-faintest cursor-not-allowed'
                                     }`}
-                                    dangerouslySetInnerHTML={{ __html: link.label }}
-                                />
+                                >
+                                    {formatPaginationLabel(link.label)}
+                                </button>
                             ))}
                         </div>
                     )}

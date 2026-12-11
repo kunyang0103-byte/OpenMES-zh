@@ -2,11 +2,17 @@
 
 namespace App\Services\WorkOrder;
 
+use App\Enums\ChangeRequestStatus;
+use App\Enums\WorkOrderStatus;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
+use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderChangeRequest;
+use App\Models\WorkOrderStop;
+use App\Services\Material\MaterialAllocationService;
 use App\Support\ProductionFlow;
 use App\Support\ProductionRules;
 use Carbon\Carbon;
@@ -77,12 +83,20 @@ class WorkOrderService
                 'error' => 'Only PAUSED work orders can be resumed.',
             ],
             'reopen' => [
-                'from' => WorkOrder::TERMINAL_STATUSES,
+                'from' => [WorkOrder::STATUS_DONE],
                 'to' => WorkOrder::STATUS_IN_PROGRESS,
                 'verb' => 'reopened',
                 'success' => 'Work order :order reopened.',
                 'bulk' => ':count work order(s) reopened.',
-                'error' => 'Only terminal work orders (DONE, REJECTED, CANCELLED) can be reopened.',
+                'error' => '只有已完工工单可重新开启，已拒收或已取消工单不可恢复。',
+            ],
+            'complete' => [
+                'from' => [WorkOrder::STATUS_IN_PROGRESS],
+                'to' => WorkOrder::STATUS_DONE,
+                'verb' => 'completed',
+                'success' => 'Work order :order completed.',
+                'bulk' => ':count work order(s) completed.',
+                'error' => 'Only IN_PROGRESS work orders can be completed.',
             ],
         ];
     }
@@ -94,50 +108,185 @@ class WorkOrderService
     }
 
     /** Whether `$action` is legal from this order's current status. */
-    public static function canTransition(WorkOrder $workOrder, string $action): bool
+    public static function canTransition(WorkOrder $workOrder, string $action, bool $allowChangeHold = false): bool
     {
         $rule = self::transition($action);
+        if ($rule === null || ! self::isActionStructurallyAllowed($workOrder, $rule, $action, $allowChangeHold)) {
+            return false;
+        }
 
-        return $rule !== null && in_array($workOrder->status, $rule['from'], true)
-            && ($action !== 'cancel' || ! $workOrder->execution_release_id)
-            && (! in_array($rule['to'], [WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE], true) || ! $workOrder->plannedStartBlocker());
+        if ($action === 'cancel' && $workOrder->execution_release_id) {
+            return false;
+        }
+
+        if ($action === 'reopen' && $workOrder->hasShippedOrDispatchedGoods()) {
+            return false;
+        }
+
+        if (in_array($rule['to'], [WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE], true) && $workOrder->plannedStartBlocker()) {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static function isActionStructurallyAllowed(
+        WorkOrder $workOrder,
+        array $rule,
+        string $action,
+        bool $allowChangeHold = false,
+    ): bool {
+        $current = WorkOrderStatus::tryFrom((string) $workOrder->status);
+        $target = WorkOrderStatus::tryFrom($rule['to']);
+        if ($current === null || $target === null || ! $current->canTransitionTo($target)) {
+            return false;
+        }
+
+        $allowedFrom = $rule['from'];
+        if ($action === 'cancel' && $allowChangeHold) {
+            $allowedFrom[] = WorkOrder::STATUS_CHANGE_HOLD;
+        }
+
+        return in_array($workOrder->status, $allowedFrom, true);
     }
 
     /**
      * Apply a status transition, or refuse it.
      *
-     * @return array{ok: bool, message: string} `message` is the success line or
-     *                                          the rule's refusal text.
+     * @return array{ok: bool, message: string, error_key?: string} `message` is the success line or
+     *                                                              the rule's refusal text.
      */
-    public static function applyTransition(WorkOrder $workOrder, string $action): array
-    {
-        return DB::transaction(function () use ($workOrder, $action) {
-            return self::applyTransitionLocked(WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail(), $action);
+    public static function applyTransition(
+        WorkOrder $workOrder,
+        string $action,
+        bool $allowChangeHold = false,
+        ?User $actor = null,
+        ?int $changeRequestId = null,
+    ): array {
+        return DB::transaction(function () use ($workOrder, $action, $allowChangeHold, $actor, $changeRequestId) {
+            return self::applyTransitionLocked(
+                WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail(),
+                $action,
+                $allowChangeHold,
+                $actor,
+                $changeRequestId,
+            );
         });
     }
 
-    private static function applyTransitionLocked(WorkOrder $workOrder, string $action): array
-    {
+    private static function applyTransitionLocked(
+        WorkOrder $workOrder,
+        string $action,
+        bool $allowChangeHold = false,
+        ?User $actor = null,
+        ?int $changeRequestId = null,
+    ): array {
         $rule = self::transition($action);
         if ($rule === null) {
             return ['ok' => false, 'message' => 'Unknown action.'];
+        }
+
+        if (! self::isActionStructurallyAllowed($workOrder, $rule, $action, $allowChangeHold)) {
+            return ['ok' => false, 'message' => $rule['error']];
         }
 
         if ($action === 'cancel' && $workOrder->execution_release_id) {
             return ['ok' => false, 'message' => '逐台工单须在计划与授权中取消未上线范围。'];
         }
 
+        if ($action === 'reopen' && $workOrder->hasShippedOrDispatchedGoods()) {
+            return ['ok' => false, 'message' => '工单已有发运托盘或成品出库记录，不能重新开启。'];
+        }
+
         if (in_array($rule['to'], [WorkOrder::STATUS_IN_PROGRESS, WorkOrder::STATUS_DONE], true) && ($message = $workOrder->plannedStartBlocker())) {
-            return ['ok' => false, 'message' => $message];
+            return ['ok' => false, 'message' => $message, 'error_key' => 'planned_start_at'];
         }
 
-        if (! self::canTransition($workOrder, $action)) {
-            return ['ok' => false, 'message' => $rule['error']];
+        if ($action === 'resume' && ($openStop = $workOrder->openStop()) !== null) {
+            if ($openStop->requires_change) {
+                return ['ok' => false, 'message' => 'This work order is on change hold: an approved change request must be applied before resuming.'];
+            }
+            self::closeOpenStopsLocked($workOrder, WorkOrder::STATUS_IN_PROGRESS, $actor);
         }
 
-        $workOrder->update(['status' => $rule['to']]);
+        if ($action === 'cancel') {
+            self::cancelOrderCleanupLocked($workOrder, $actor, $changeRequestId);
+        }
+
+        $updates = ['status' => $rule['to']];
+        if ($rule['to'] === WorkOrder::STATUS_DONE) {
+            $updates['completed_at'] = $workOrder->completed_at ?? now();
+        } elseif ($action === 'reopen') {
+            $updates['completed_at'] = null;
+        } elseif ($action === 'cancel') {
+            $updates['status_before_block'] = null;
+        }
+
+        $workOrder->update($updates);
 
         return ['ok' => true, 'message' => __($rule['success'], ['order' => $workOrder->order_no])];
+    }
+
+    /**
+     * Cancel non-completed batches, return reserved materials, close any open stops,
+     * and cancel remaining open change requests while holding the work-order lock.
+     */
+    private static function cancelOrderCleanupLocked(WorkOrder $workOrder, ?User $actor = null, ?int $changeRequestId = null): void
+    {
+        $allocationService = app(MaterialAllocationService::class);
+        $batches = $workOrder->batches()->orderBy('id')->lockForUpdate()->get();
+
+        foreach ($batches as $batch) {
+            if ($batch->status !== Batch::STATUS_DONE) {
+                $allocationService->returnForBatch($batch);
+                if ($batch->status !== Batch::STATUS_CANCELLED) {
+                    $batch->update(['status' => Batch::STATUS_CANCELLED]);
+                }
+            }
+        }
+
+        self::closeOpenStopsLocked($workOrder, WorkOrder::STATUS_CANCELLED, $actor, $changeRequestId, '工单已取消');
+
+        WorkOrderChangeRequest::where('work_order_id', $workOrder->id)
+            ->when($changeRequestId !== null, fn ($q) => $q->whereKeyNot($changeRequestId))
+            ->open()
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get()
+            ->each(fn (WorkOrderChangeRequest $sibling) => $sibling->update(['status' => ChangeRequestStatus::Cancelled]));
+    }
+
+    /**
+     * Atomically close any open production stops on a locked work order.
+     */
+    public static function closeOpenStopsLocked(
+        WorkOrder $workOrder,
+        string $resultingStatus,
+        ?User $actor = null,
+        ?int $changeRequestId = null,
+        ?string $notes = null,
+    ): void {
+        $now = now();
+        $actorId = $actor?->id ?? auth()->id();
+
+        $openStops = WorkOrderStop::where('work_order_id', $workOrder->id)
+            ->whereNull('resumed_at')
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($openStops as $stop) {
+            $stop->update([
+                'resumed_by_id' => $actorId,
+                'resumed_at' => $now,
+                'resume_notes' => $stop->resume_notes ?? $notes,
+                'duration_minutes' => (int) abs($stop->stopped_at->diffInMinutes($now)),
+                'applied_change_request_id' => $changeRequestId ?? $stop->applied_change_request_id,
+                'resulting_status' => $resultingStatus,
+            ]);
+
+            $stop->downtime?->stop();
+        }
     }
 
     /**
@@ -155,13 +304,22 @@ class WorkOrderService
     {
         $rule = self::transitions()[$action];
 
-        [$total, $applied] = DB::transaction(function () use ($ids, $rule, $action) {
+        [$total, $applied] = DB::transaction(function () use ($ids, $action) {
             $orders = WorkOrder::whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
-            $eligible = $orders->filter(fn (WorkOrder $w) => self::canTransition($w, $action));
-            // Individual updates preserve model events and live notifications.
-            $eligible->each(fn (WorkOrder $w) => $w->update(['status' => $rule['to']]));
+            $appliedCount = 0;
 
-            return [$orders->count(), $eligible->count()];
+            foreach ($orders as $order) {
+                if (! self::canTransition($order, $action)) {
+                    continue;
+                }
+
+                $result = self::applyTransitionLocked($order, $action);
+                if ($result['ok']) {
+                    $appliedCount++;
+                }
+            }
+
+            return [$orders->count(), $appliedCount];
         });
 
         $skipped = $total - $applied;
@@ -869,50 +1027,89 @@ class WorkOrderService
      */
     public function updateWorkOrderStatus(WorkOrder $workOrder): void
     {
-        // Check if blocked by issues
-        if ($workOrder->isBlocked()) {
-            $workOrder->update(['status' => WorkOrder::STATUS_BLOCKED]);
+        DB::transaction(function () use ($workOrder) {
+            $locked = WorkOrder::whereKey($workOrder->getKey())->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
+            }
 
-            return;
-        }
+            // Terminal (CANCELLED, REJECTED) and held (PAUSED, CHANGE_HOLD) statuses
+            // are owned by explicit lifecycle / stop workflows and must never revert.
+            if (in_array($locked->status, [
+                WorkOrder::STATUS_CANCELLED,
+                WorkOrder::STATUS_REJECTED,
+                WorkOrder::STATUS_PAUSED,
+                WorkOrder::STATUS_CHANGE_HOLD,
+            ], true)) {
+                return;
+            }
 
-        $hasInProgressBatch = $workOrder->batches()
-            ->where('status', Batch::STATUS_IN_PROGRESS)
-            ->exists();
+            // Check if blocked by issues (never move a DONE order into BLOCKED)
+            if ($locked->status !== WorkOrder::STATUS_DONE && $locked->isBlocked()) {
+                if ($locked->status !== WorkOrder::STATUS_BLOCKED) {
+                    $locked->update([
+                        'status_before_block' => $locked->status_before_block ?? $locked->status,
+                        'status' => WorkOrder::STATUS_BLOCKED,
+                    ]);
+                }
 
-        // Check if complete. In transfer flow the produced quantity is rolled up
-        // live, so it can reach the plan while the last station is still
-        // finishing its step — the order closes with its last batch, not before.
-        // Whole-batch flow keeps closing the moment the plan is reached.
-        $waitForBatches = $hasInProgressBatch && ProductionFlow::isTransfer();
-        if ($workOrder->isComplete() && ! $waitForBatches) {
-            $workOrder->update([
-                'status' => WorkOrder::STATUS_DONE,
-                'completed_at' => now(),
-            ]);
+                return;
+            }
 
-            return;
-        }
+            $hasInProgressBatch = $locked->batches()
+                ->where('status', Batch::STATUS_IN_PROGRESS)
+                ->exists();
 
-        // A finished batch means the order has started, in either flow: between
-        // two batches, or after one that fell short (including 100% scrap), it is
-        // still on the floor. Back at PENDING it could be deleted or rejected with
-        // parts already made, could not be paused, and MRP would plan its whole
-        // material demand again.
-        $hasFinishedBatch = $workOrder->batches()
-            ->where('status', Batch::STATUS_DONE)->exists();
-        if ($hasInProgressBatch || $hasFinishedBatch) {
-            $workOrder->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+            // Check if complete. In transfer flow the produced quantity is rolled up
+            // live, so it can reach the plan while the last station is still
+            // finishing its step — the order closes with its last batch, not before.
+            // Whole-batch flow keeps closing the moment the plan is reached.
+            $waitForBatches = $hasInProgressBatch && ProductionFlow::isTransfer();
+            if ($locked->isComplete() && ! $waitForBatches) {
+                $locked->update([
+                    'status' => WorkOrder::STATUS_DONE,
+                    'completed_at' => $locked->completed_at ?? now(),
+                ]);
 
-            return;
-        }
+                return;
+            }
 
-        // Nothing run yet: back to waiting - but an order a supervisor already
-        // accepted stays accepted (skipping an optional step ahead of time must
-        // not undo the acceptance).
-        if (! in_array($workOrder->status, [WorkOrder::STATUS_PENDING, WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_DONE], true)) {
-            $workOrder->update(['status' => WorkOrder::STATUS_PENDING]);
-        }
+            // A finished batch means the order has started, in either flow: between
+            // two batches, or after one that fell short (including 100% scrap), it is
+            // still on the floor. Back at PENDING it could be deleted or rejected with
+            // parts already made, could not be paused, and MRP would plan its whole
+            // material demand again.
+            $hasFinishedBatch = $locked->batches()
+                ->where('status', Batch::STATUS_DONE)->exists();
+            if ($hasInProgressBatch || $hasFinishedBatch) {
+                if ($locked->status !== WorkOrder::STATUS_IN_PROGRESS) {
+                    $locked->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+                }
+
+                return;
+            }
+
+            // Nothing run yet: back to waiting - but an order a supervisor already
+            // accepted stays accepted, and held/terminal statuses never revert.
+            if ($locked->status === WorkOrder::STATUS_BLOCKED) {
+                $locked->update([
+                    'status' => $locked->status_before_block ?: WorkOrder::STATUS_PENDING,
+                    'status_before_block' => null,
+                ]);
+            } elseif (! in_array($locked->status, [
+                WorkOrder::STATUS_PENDING,
+                WorkOrder::STATUS_ACCEPTED,
+                WorkOrder::STATUS_DONE,
+                WorkOrder::STATUS_PAUSED,
+                WorkOrder::STATUS_CHANGE_HOLD,
+                WorkOrder::STATUS_REJECTED,
+                WorkOrder::STATUS_CANCELLED,
+            ], true)) {
+                $locked->update(['status' => WorkOrder::STATUS_PENDING]);
+            }
+        });
+
+        $workOrder->refresh();
     }
 
     /**

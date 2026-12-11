@@ -90,6 +90,45 @@ Route::get('/health', function () {
     ]);
 });
 
+// Readiness check endpoint (DB + writable storage)
+Route::get('/ready', function () {
+    $checks = [
+        'database' => false,
+        'storage' => false,
+    ];
+
+    try {
+        \Illuminate\Support\Facades\DB::select('SELECT 1');
+        $checks['database'] = true;
+    } catch (\Throwable) {
+        $checks['database'] = false;
+    }
+
+    try {
+        $storageDir = storage_path('app');
+        if (! is_dir($storageDir)) {
+            $storageDir = storage_path();
+        }
+        if (is_dir($storageDir) && is_writable($storageDir)) {
+            $probe = $storageDir.'/.ready-probe-'.uniqid('', true);
+            if (@file_put_contents($probe, 'ok') !== false) {
+                @unlink($probe);
+                $checks['storage'] = true;
+            }
+        }
+    } catch (\Throwable) {
+        $checks['storage'] = false;
+    }
+
+    $ready = $checks['database'] && $checks['storage'];
+
+    return response()->json([
+        'status' => $ready ? 'ready' : 'unavailable',
+        'checks' => $checks,
+        'timestamp' => now()->toIso8601String(),
+    ], $ready ? 200 : 503);
+});
+
 Route::post('/v1/inspection-photos', [MobileInspectionPhotoController::class, 'upload'])
     ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
     ->middleware('throttle:30,1')->name('inspection-photo.upload');
@@ -224,8 +263,8 @@ Route::prefix('v1/machine-connections/{machineConnection}')
     ->controller(\App\Http\Controllers\Api\V1\MachineGatewayController::class)
     ->group(function () {
         Route::get('/gateway-config', 'config')->name('config');
-        Route::post('/signals', 'ingest')->name('signals');
-        Route::post('/heartbeat', 'heartbeat')->name('heartbeat');
+        Route::post('/signals', 'ingest')->middleware('throttle:240,1')->name('signals');
+        Route::post('/heartbeat', 'heartbeat')->middleware('throttle:120,1')->name('heartbeat');
     });
 
 // Protected API routes (require authentication)
@@ -403,7 +442,7 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::get('/attachments', [AttachmentController::class, 'index']);
     Route::get('/attachments/{attachment}', [AttachmentController::class, 'show']);
     Route::get('/attachments/{attachment}/download', [AttachmentController::class, 'download']);
-    Route::post('/attachments', [AttachmentController::class, 'store']);
+    Route::post('/attachments', [AttachmentController::class, 'store'])->middleware('throttle:30,1');
     Route::delete('/attachments/{attachment}', [AttachmentController::class, 'destroy']);
 
     // Connectivity (Admin-only — policy enforced)
@@ -811,10 +850,12 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
     Route::delete('/issues/{issue}', [IssueController::class, 'destroy']); // Admin only (enforced in controller)
     Route::get('/issues/stats/line', [IssueController::class, 'lineStats']);
     // Non-conformance disposition + actions (#11)
-    Route::put('/issues/{issue}/disposition', [IssueController::class, 'disposition']);
     Route::get('/issues/{issue}/actions', [IssueController::class, 'actions']);
-    Route::post('/issues/{issue}/actions', [IssueController::class, 'storeAction']);
-    Route::put('/issue-actions/{action}', [IssueController::class, 'updateAction']);
+    Route::middleware('role:Admin|Supervisor')->group(function () {
+        Route::put('/issues/{issue}/disposition', [IssueController::class, 'disposition']);
+        Route::post('/issues/{issue}/actions', [IssueController::class, 'storeAction']);
+        Route::put('/issue-actions/{action}', [IssueController::class, 'updateAction']);
+    });
 
     // Issue Types
     Route::get('/issue-types', [IssueTypeController::class, 'index']);
@@ -825,8 +866,8 @@ Route::prefix('v1')->middleware('auth:sanctum')->group(function () {
 
     // CSV Import (Admin only)
     Route::middleware('role:Admin')->group(function () {
-        Route::post('/csv-imports/upload', [CsvImportController::class, 'upload']);
-        Route::post('/csv-imports/execute', [CsvImportController::class, 'execute']);
+        Route::post('/csv-imports/upload', [CsvImportController::class, 'upload'])->middleware('throttle:30,1');
+        Route::post('/csv-imports/execute', [CsvImportController::class, 'execute'])->middleware('throttle:30,1');
         Route::get('/csv-imports', [CsvImportController::class, 'index']);
         Route::get('/csv-imports/{csvImport}', [CsvImportController::class, 'status']);
         Route::get('/csv-import-mappings', [CsvImportController::class, 'mappings']);

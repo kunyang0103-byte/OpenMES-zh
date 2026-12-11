@@ -32,6 +32,15 @@ enum PalletStatus: string
         };
     }
 
+    public function canTransitionTo(self $target): bool
+    {
+        return match ($this) {
+            self::Open => in_array($target, [self::Open, self::Closed], true),
+            self::Closed => in_array($target, [self::Open, self::Closed, self::Shipped], true),
+            self::Shipped => $target === self::Shipped,
+        };
+    }
+
     /** @return list<string> */
     public static function values(): array
     {

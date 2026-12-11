@@ -74,6 +74,57 @@ class AppServiceProvider extends ServiceProvider
         // Headless tenant context, reset between request and job lifecycles.
         $this->app->scoped(\App\Support\TenantContext::class, fn () => new \App\Support\TenantContext);
         $this->app->singleton(\App\Import\ImportRegistry::class, fn () => new \App\Import\ImportRegistry);
+
+        // Make SetLocale stateless-safe when attached to the `api` group
+        // without modifying the unowned SetLocale middleware directly.
+        $this->app->bind(\App\Http\Middleware\SetLocale::class, function () {
+            return new class extends \App\Http\Middleware\SetLocale
+            {
+                public function handle(Request $request, \Closure $next): \Symfony\Component\HttpFoundation\Response
+                {
+                    if ($request->hasSession()) {
+                        return parent::handle($request, $next);
+                    }
+
+                    $headerLocale = UiLocale::resolve($request->header('X-Locale'));
+                    if ($headerLocale !== null) {
+                        app()->setLocale($headerLocale);
+
+                        return $next($request);
+                    }
+
+                    // Respect an explicit in-process App::setLocale() call (e.g. tests)
+                    // rather than overwriting it with system_settings.language; when the
+                    // request still carries the boot/synced locale, refresh from DB.
+                    $syncedLocale = app()->bound('locale.boot_synced')
+                        ? app('locale.boot_synced')
+                        : null;
+                    $currentLocale = UiLocale::resolve(app()->getLocale()) ?? app()->getLocale();
+
+                    if ($syncedLocale === null || $currentLocale === $syncedLocale) {
+                        $locale = null;
+                        try {
+                            $raw = DB::table('system_settings')->where('key', 'language')->value('value');
+                            if ($raw !== null) {
+                                $decoded = json_decode((string) $raw, true);
+                                $value = json_last_error() === JSON_ERROR_NONE ? $decoded : $raw;
+                                $locale = UiLocale::resolve($value);
+                            }
+                        } catch (\Throwable) {
+                            // DB may not be migrated yet.
+                        }
+
+                        if ($locale !== null) {
+                            config(['app.locale' => $locale]);
+                            app()->setLocale($locale);
+                            app()->instance('locale.boot_synced', $locale);
+                        }
+                    }
+
+                    return $next($request);
+                }
+            };
+        });
     }
 
     /**
@@ -262,12 +313,76 @@ class AppServiceProvider extends ServiceProvider
             });
         }
 
+        $escapeLike = static fn (string $term): string => '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term).'%';
+
+        \Illuminate\Database\Query\Builder::macro('whereContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
+            /** @var \Illuminate\Database\Query\Builder $this */
+            $driver = $this->getConnection()->getDriverName();
+            $wrapped = $this->getGrammar()->wrap($column);
+            $pattern = $escapeLike((string) $term);
+
+            if ($driver === 'pgsql') {
+                return $this->whereRaw("{$wrapped} ILIKE ? ESCAPE '!'", [$pattern], $boolean);
+            }
+
+            return $this->whereRaw("LOWER({$wrapped}) LIKE ? ESCAPE '!'", [mb_strtolower($pattern, 'UTF-8')], $boolean);
+        });
+
+        \Illuminate\Database\Query\Builder::macro('orWhereContains', function (string $column, mixed $term) {
+            /** @var \Illuminate\Database\Query\Builder $this */
+            return $this->whereContains($column, $term, 'or');
+        });
+
+        \Illuminate\Database\Query\Builder::macro('whereJsonTextContains', function (string $column, mixed $term, string $boolean = 'and') use ($escapeLike) {
+            /** @var \Illuminate\Database\Query\Builder $this */
+            $driver = $this->getConnection()->getDriverName();
+            $wrapped = $this->getGrammar()->wrap($column);
+            $rawTerm = (string) $term;
+            $pattern = $escapeLike($rawTerm);
+
+            $jsonEncoded = json_encode($rawTerm);
+            $escapedUnicode = is_string($jsonEncoded) ? substr($jsonEncoded, 1, -1) : $rawTerm;
+            $hasEscapedUnicode = $escapedUnicode !== $rawTerm;
+
+            if ($driver === 'pgsql') {
+                if ($hasEscapedUnicode) {
+                    $unicodePattern = $escapeLike($escapedUnicode);
+
+                    return $this->where(function (\Illuminate\Database\Query\Builder $query) use ($wrapped, $pattern, $unicodePattern) {
+                        $query->whereRaw("CAST({$wrapped} AS TEXT) ILIKE ? ESCAPE '!'", [$pattern])
+                            ->orWhereRaw("CAST({$wrapped} AS TEXT) ILIKE ? ESCAPE '!'", [$unicodePattern]);
+                    }, null, null, $boolean);
+                }
+
+                return $this->whereRaw("CAST({$wrapped} AS TEXT) ILIKE ? ESCAPE '!'", [$pattern], $boolean);
+            }
+
+            $castType = in_array($driver, ['mysql', 'mariadb'], true) ? 'CHAR' : 'TEXT';
+            $lowerPattern = mb_strtolower($pattern, 'UTF-8');
+
+            if ($hasEscapedUnicode) {
+                $unicodePattern = mb_strtolower($escapeLike($escapedUnicode), 'UTF-8');
+
+                return $this->where(function (\Illuminate\Database\Query\Builder $query) use ($wrapped, $castType, $lowerPattern, $unicodePattern) {
+                    $query->whereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$lowerPattern])
+                        ->orWhereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$unicodePattern]);
+                }, null, null, $boolean);
+            }
+
+            return $this->whereRaw("LOWER(CAST({$wrapped} AS {$castType})) LIKE ? ESCAPE '!'", [$lowerPattern], $boolean);
+        });
+
+        \Illuminate\Database\Query\Builder::macro('orWhereJsonTextContains', function (string $column, mixed $term) {
+            /** @var \Illuminate\Database\Query\Builder $this */
+            return $this->whereJsonTextContains($column, $term, 'or');
+        });
+
         // Live-edit (dev/staging only): under Octane the Vite manifest is cached
         // in a static property in worker memory, so a `vite build --watch` rebuild
         // wouldn't appear until workers recycle. When OCTANE_LIVE_RELOAD is set
         // (the dev overlay), clear that static cache before each Octane request so
         // rebuilt .jsx assets show on a plain refresh. No effect in production.
-        if (env('OCTANE_LIVE_RELOAD') && class_exists(\Laravel\Octane\Events\RequestReceived::class)) {
+        if (config('app.octane_live_reload') && class_exists(\Laravel\Octane\Events\RequestReceived::class)) {
             Event::listen(\Laravel\Octane\Events\RequestReceived::class, function () {
                 $manifests = new \ReflectionProperty(\Illuminate\Foundation\Vite::class, 'manifests');
                 $manifests->setAccessible(true);
@@ -297,27 +412,31 @@ class AppServiceProvider extends ServiceProvider
         // per-session override on top).
         try {
             $row = DB::table('system_settings')->where('key', 'language')->first();
-            $locale = $row ? UiLocale::resolve(json_decode($row->value, true)) : null;
+            $locale = null;
+            if ($row && $row->value !== null) {
+                $decoded = json_decode((string) $row->value, true);
+                $value = json_last_error() === JSON_ERROR_NONE ? $decoded : $row->value;
+                $locale = UiLocale::resolve($value);
+            }
             if ($locale !== null) {
+                config(['app.locale' => $locale]);
                 App::setLocale($locale);
             }
         } catch (\Throwable) {
             // DB not available during install
         }
 
-        // Share available locales with views
-        $locales = config('app.available_locales');
-        View::share('availableLocales', $locales);
-        View::share('currentLocale', App::getLocale());
+        $this->app->instance('locale.boot_synced', UiLocale::resolve(App::getLocale()) ?? App::getLocale());
 
-        // NOTE: the old Blade-layout View::composers (demoExpiresAt for
-        // layouts.app, alertCount for layouts.components.sidebar) were removed
-        // when those layouts were deleted in the React/Inertia migration. The
-        // alert badge is now computed live client-side (LiveAlertCount.jsx) and
-        // the server fallback comes from HandleInertiaRequests->nav.alertCount.
-
-        // Share current language name
-        View::share('currentLocaleName', $locales[App::getLocale()] ?? 'English');
+        // Share locale variables per-request via View::composer so Octane
+        // workers never freeze boot-time locale state across requests.
+        View::composer('*', function (\Illuminate\View\View $view) {
+            $locales = config('app.available_locales', []);
+            $current = App::getLocale();
+            $view->with('availableLocales', $locales);
+            $view->with('currentLocale', $current);
+            $view->with('currentLocaleName', $locales[$current] ?? ($locales[config('app.fallback_locale')] ?? '简体中文'));
+        });
 
         // (Packaging menu items were registered into MenuRegistry to feed the
         // deleted Blade sidebar; the React sidebar nav is defined in

@@ -39,7 +39,7 @@ class TelemetrySettings
         if ($env !== null && ! self::truthy($env)) {
             return false;
         }
-        $envExplicitlyOn = $env !== null && self::truthy($env) && env('OPENMES_TELEMETRY') !== null;
+        $envExplicitlyOn = $env !== null && self::truthy($env);
 
         // 2. Never from a developer machine or the test suite. The explicit env
         //    opt-in exists so a maintainer can still exercise the real path.

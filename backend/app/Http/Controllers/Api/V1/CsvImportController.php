@@ -5,11 +5,13 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\CsvImport;
 use App\Models\CsvImportMapping;
+use App\Rules\VisibleToCaller;
 use App\Services\CsvImport\CsvParserService;
 use App\Services\CsvImport\WorkOrderImportService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class CsvImportController extends Controller
 {
@@ -29,18 +31,21 @@ class CsvImportController extends Controller
 
         try {
             $file = $request->file('file');
+            $safeFilename = $this->csvParser->sanitizeFilename((string) $file->getClientOriginalName());
             $filePath = $this->csvParser->storeTemporary($file);
 
             // Parse and get preview
             $parseResult = $this->csvParser->parse($filePath, 5);
 
-            // Generate upload ID for tracking
-            $uploadId = uniqid('upload_');
+            // Generate unpredictable upload ID for tracking
+            $uploadId = 'upload_'.Str::random(32);
 
-            // Store metadata in session/cache for later use
+            // Store metadata bound to user & tenant
             cache()->put("csv_upload_{$uploadId}", [
+                'user_id' => $request->user()->id,
+                'tenant_id' => $request->user()->tenant_id,
                 'file_path' => $filePath,
-                'filename' => $file->getClientOriginalName(),
+                'filename' => $safeFilename,
                 'headers' => $parseResult['headers'],
                 'total_rows' => $parseResult['total_rows'],
             ], now()->addHours(2));
@@ -48,7 +53,7 @@ class CsvImportController extends Controller
             return response()->json([
                 'data' => [
                     'upload_id' => $uploadId,
-                    'filename' => $file->getClientOriginalName(),
+                    'filename' => $safeFilename,
                     'headers' => $parseResult['headers'],
                     'preview' => $parseResult['preview'],
                     'total_rows' => $parseResult['total_rows'],
@@ -77,15 +82,19 @@ class CsvImportController extends Controller
             'mapping' => 'required|array',
             'mapping.import_strategy' => 'required|in:update_or_create,skip_existing,error_on_duplicate',
             'mapping.columns' => 'required|array',
-            'mapping.target_line_id' => 'nullable|integer|exists:lines,id',
+            'mapping.target_line_id' => ['bail', 'nullable', 'integer', VisibleToCaller::line()],
             'save_mapping_template' => 'boolean',
             'mapping_template_name' => 'nullable|string|max:255',
         ]);
 
-        // Retrieve upload metadata
+        // Retrieve upload metadata and verify ownership + tenant
         $uploadData = cache()->get("csv_upload_{$validated['upload_id']}");
 
-        if (! $uploadData) {
+        if (
+            ! $uploadData
+            || (int) ($uploadData['user_id'] ?? 0) !== (int) $request->user()->id
+            || ($uploadData['tenant_id'] ?? null) !== $request->user()->tenant_id
+        ) {
             return response()->json([
                 'message' => 'Upload session expired. Please re-upload the CSV file.',
             ], 404);
@@ -159,8 +168,15 @@ class CsvImportController extends Controller
     /**
      * Get import status.
      */
-    public function status(CsvImport $csvImport): JsonResponse
+    public function status(Request $request, CsvImport $csvImport): JsonResponse
     {
+        abort_unless(
+            $csvImport->tenant_id === $request->user()->tenant_id
+            && (int) $csvImport->user_id === (int) $request->user()->id,
+            403,
+            'Forbidden'
+        );
+
         return response()->json([
             'data' => [
                 'id' => $csvImport->id,
@@ -200,8 +216,14 @@ class CsvImportController extends Controller
      */
     public function mappings(Request $request): JsonResponse
     {
-        $mappings = CsvImportMapping::where('user_id', $request->user()->id)
-            ->orWhere('is_default', true)
+        $mappings = CsvImportMapping::query()
+            ->where(function ($query) use ($request) {
+                $query->where('user_id', $request->user()->id)
+                    ->orWhere(function ($defaultQuery) {
+                        $defaultQuery->where('is_default', true)
+                            ->whereHas('user', fn ($u) => $u->withTrashed());
+                    });
+            })
             ->orderBy('name')
             ->get();
 

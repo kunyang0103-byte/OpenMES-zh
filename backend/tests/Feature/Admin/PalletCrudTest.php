@@ -102,8 +102,26 @@ class PalletCrudTest extends TestCase
 
     public function test_admin_can_update_pallet(): void
     {
-        // quality_status must be 'pass' to allow the shipped transition (#106 gate).
+        // quality_status must be 'pass' to allow the shipped transition (#106 gate),
+        // and an open pallet must close before it can ship.
         $pallet = Pallet::factory()->create(['status' => 'open', 'quality_status' => 'pass']);
+
+        $this->actingAs($this->admin)
+            ->put(route('admin.pallets.update', $pallet), [
+                'work_order_id' => $pallet->work_order_id,
+                'status' => 'shipped',
+                'location' => 'DOCK-9',
+            ])
+            ->assertSessionHasErrors('status');
+        $this->assertSame('open', $pallet->fresh()->status->value);
+
+        $this->actingAs($this->admin)
+            ->put(route('admin.pallets.update', $pallet), [
+                'work_order_id' => $pallet->work_order_id,
+                'status' => 'closed',
+                'location' => 'FG-1',
+            ])
+            ->assertRedirect(route('admin.pallets.index'));
 
         $this->actingAs($this->admin)
             ->put(route('admin.pallets.update', $pallet), [

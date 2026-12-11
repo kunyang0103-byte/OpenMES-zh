@@ -29,7 +29,8 @@ class WarehouseStockService
     {
         $stock = $this->lockOrCreate($keys, $unit);
 
-        $stock->quantity = round((float) $stock->quantity + $signed, 3);
+        $currentQuantity = (float) ($stock->getRawOriginal('quantity') ?? $stock->quantity ?? 0);
+        $stock->quantity = round($currentQuantity + $signed, 4);
 
         if ($unit && ! $stock->unit_of_measure) {
             $stock->unit_of_measure = $unit;
@@ -94,6 +95,7 @@ class WarehouseStockService
     {
         return (float) (WarehouseStock::query()
             ->where($this->normalizeKeys($keys))
+            ->toBase()
             ->value('quantity') ?? 0);
     }
 

@@ -34,6 +34,7 @@ class InstallPresetTest extends TestCase
     {
         putenv('INSTALLER_PRESET');
         unset($_ENV['INSTALLER_PRESET'], $_SERVER['INSTALLER_PRESET']);
+        config(['app.installer_preset' => null]);
 
         $marker = storage_path('installed');
         @unlink($marker);
@@ -50,6 +51,7 @@ class InstallPresetTest extends TestCase
         putenv("INSTALLER_PRESET={$driver}");
         $_ENV['INSTALLER_PRESET'] = $driver;
         $_SERVER['INSTALLER_PRESET'] = $driver;
+        config(['app.installer_preset' => $driver]);
     }
 
     /** Preset installs must not require site_name/site_url — desktop has no "site". */

@@ -224,9 +224,10 @@ class TraceabilityDemoSeeder extends Seeder
         ]);
 
         $shipped = Pallet::create([
-            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'qty' => 20, 'status' => 'shipped',
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'qty' => 20, 'status' => 'closed',
             'quality_status' => 'pass', 'location' => 'DOCK-2', 'destination' => 'Velo Nord GmbH, Hamburg', 'erp_reference' => 'TR-WZ-0871',
         ]);
+        $shipped->update(['status' => 'shipped']);
         $shipped->forceFill(['shipped_at' => $end->copy()->addDays(2)])->saveQuietly();
         $closed = Pallet::create([
             'work_order_id' => $order->id, 'batch_id' => $batch->id, 'qty' => 10, 'status' => 'closed',

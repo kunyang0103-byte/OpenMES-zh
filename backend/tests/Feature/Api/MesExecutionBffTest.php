@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Enums\PalletStatus;
 use App\Models\ExecutionMaterialVoucher;
 use App\Models\InspectionPlan;
 use App\Models\IssueType;
@@ -563,7 +564,12 @@ class MesExecutionBffTest extends TestCase
         $tenant = Tenant::factory()->create();
         $actor = User::factory()->create(['tenant_id' => $tenant->id, 'force_password_change' => false]);
         $actor->assignRole(ShippedUnitTrace::ROLE);
-        $pallet = Pallet::factory()->shipped()->create(['tenant_id' => $tenant->id, 'pallet_no' => 'LEGACY-PALLET']);
+        $pallet = Pallet::factory()->closed()->create([
+            'tenant_id' => $tenant->id,
+            'pallet_no' => 'LEGACY-PALLET',
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $pallet->update(['status' => PalletStatus::Shipped->value]);
         $shipment = Shipment::factory()->confirmed()->create(['tenant_id' => $tenant->id]);
         ShipmentItem::create(['tenant_id' => $tenant->id, 'shipment_id' => $shipment->id, 'unit_type' => ShipmentItem::TYPE_PALLET,
             'identifier' => $pallet->pallet_no, 'pallet_id' => $pallet->id, 'loaded_at' => $shipment->confirmed_at->copy()->subMinute()]);

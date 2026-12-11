@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Enums\PalletStatus;
+use App\Enums\WorkOrderStatus;
 use App\Models\Concerns\HasCustomFields;
 use App\Models\Concerns\HasTenant;
 use App\Models\Concerns\SoftDeletesWithAudit;
@@ -13,6 +15,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
 
 class WorkOrder extends Model
 {
@@ -53,14 +56,20 @@ class WorkOrder extends Model
     protected static function booted(): void
     {
         static::saving(function (self $workOrder): void {
+            if ($workOrder->exists && $workOrder->isDirty('status')) {
+                $originalStatus = $workOrder->getOriginal('status');
+                if (in_array($originalStatus, [self::STATUS_REJECTED, self::STATUS_CANCELLED], true)) {
+                    throw new \DomainException('已拒收或已取消的工单为终态，不可变更状态。');
+                }
+            }
             if ($workOrder->isDirty('status') && $workOrder->status === self::STATUS_ACCEPTED && ! $workOrder->product_type_id
                 && \App\Services\Execution\ReleaseService::onlyManagedProducts($workOrder->tenant_id)) {
                 throw \Illuminate\Validation\ValidationException::withMessages(['product_type_id' => '接单前请先选好产品型号、已发布版本和产线。']);
             }
-            if ($workOrder->isDirty('status') && in_array($workOrder->status,[self::STATUS_ACCEPTED,self::STATUS_IN_PROGRESS,self::STATUS_DONE],true)
+            if ($workOrder->isDirty('status') && in_array($workOrder->status, [self::STATUS_ACCEPTED, self::STATUS_IN_PROGRESS, self::STATUS_DONE], true)
                 && ! $workOrder->execution_release_id && (! $workOrder->exists || $workOrder->status !== self::STATUS_ACCEPTED)
                 && \App\Services\Execution\ReleaseService::managedProduct($workOrder->product_type_id)) {
-                \App\Services\Execution\Execution::require(false,'受控工单需从待接单状态完成锁版，才能投入生产。');
+                \App\Services\Execution\Execution::require(false, '受控工单需从待接单状态完成锁版，才能投入生产。');
             }
             if ($workOrder->exists && $workOrder->getOriginal('execution_release_id')) {
                 $changesRelease = $workOrder->isDirty(['product_revision_id', 'process_snapshot']);
@@ -651,6 +660,50 @@ class WorkOrder extends Model
     public function isOnChangeHold(): bool
     {
         return $this->status === self::STATUS_CHANGE_HOLD;
+    }
+
+    public function statusEnum(): ?WorkOrderStatus
+    {
+        return WorkOrderStatus::tryFrom((string) $this->status);
+    }
+
+    /**
+     * Whether any pallet, serialised unit, or finished-goods issue document for this
+     * order has already been shipped or dispatched out of the warehouse.
+     */
+    public function hasShippedOrDispatchedGoods(): bool
+    {
+        if ($this->pallets()
+            ->where(fn ($q) => $q->where('status', PalletStatus::Shipped->value)->orWhereNotNull('shipped_at'))
+            ->exists()) {
+            return true;
+        }
+
+        if ($this->serialUnits()
+            ->where(fn ($q) => $q->where('status', SerialUnit::STATUS_SHIPPED)->orWhereNotNull('shipped_at'))
+            ->exists()) {
+            return true;
+        }
+
+        if (StockDocument::where('type', StockDocument::TYPE_PRODUCT_ISSUE)
+            ->where('status', StockDocument::STATUS_POSTED)
+            ->where(fn ($q) => $q->where('work_order_id', $this->id)->orWhereIn('pallet_id', $this->pallets()->select('id')))
+            ->exists()) {
+            return true;
+        }
+
+        return DB::table('execution_dispatch_units as d')
+            ->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+            ->where('c.work_order_id', $this->id)
+            ->whereNotNull('d.issue_document_id')
+            ->exists();
+    }
+
+    public function canReopen(): bool
+    {
+        return $this->status === self::STATUS_DONE
+            && ! $this->hasShippedOrDispatchedGoods()
+            && $this->plannedStartBlocker() === null;
     }
 
     /**

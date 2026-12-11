@@ -15,12 +15,13 @@
  */
 export function createSharedChannels(echo) {
     const users = new Map();
+    const channelHints = new Map();
 
     /**
      * @param {string} name       channel name (without the "private-" prefix)
      * @param {string} event      event to listen for, e.g. '.changed'
      * @param {Function} onEvent
-     * @param {Function} onSubscribed  called on every (re)subscription
+     * @param {Function} [onSubscribed]  called on every (re)subscription
      * @returns {() => void} release
      */
     const join = (name, event, onEvent, onSubscribed) => {
@@ -30,7 +31,9 @@ export function createSharedChannels(echo) {
         channel.listen(event, onEvent);
         // Bound directly rather than via `channel.subscribed()`, which wraps the
         // callback and so could never be unbound again.
-        channel.on('pusher:subscription_succeeded', onSubscribed);
+        if (onSubscribed) {
+            channel.on('pusher:subscription_succeeded', onSubscribed);
+        }
 
         let released = false;
         return () => {
@@ -38,7 +41,14 @@ export function createSharedChannels(echo) {
             released = true;
 
             channel.stopListening(event, onEvent);
-            channel.subscription?.unbind('pusher:subscription_succeeded', onSubscribed);
+            if (onSubscribed) {
+                if (channel.subscription?.unbind) {
+                    channel.subscription.unbind('pusher:subscription_succeeded', onSubscribed);
+                } else {
+                    channel.unbind?.('pusher:subscription_succeeded', onSubscribed);
+                    channel.off?.('pusher:subscription_succeeded', onSubscribed);
+                }
+            }
 
             const left = (users.get(name) ?? 1) - 1;
             if (left > 0) {
@@ -50,5 +60,18 @@ export function createSharedChannels(echo) {
         };
     };
 
-    return { join, userCount: (name) => users.get(name) ?? 0 };
+    const rememberChannel = (collectionName, channelName) => {
+        if (collectionName && channelName) {
+            channelHints.set(collectionName, channelName);
+        }
+    };
+
+    const channelFor = (collectionName) => channelHints.get(collectionName) ?? null;
+
+    return {
+        join,
+        userCount: (name) => users.get(name) ?? 0,
+        rememberChannel,
+        channelFor,
+    };
 }

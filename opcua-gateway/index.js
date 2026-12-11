@@ -14,367 +14,628 @@
  * Optional:
  *   HEARTBEAT_MS           default 10000
  *   RECONNECT_MS           default 5000
+ *   MAX_BACKOFF_MS         default 60000
+ *   OUTBOX_FILE            default <tmpdir>/opcua-outbox-<id>.jsonl
+ *   DRAIN_TIMEOUT_MS       default 5000
  */
-import {
-  OPCUAClient,
-  MessageSecurityMode,
-  SecurityPolicy,
-  AttributeIds,
-  ClientSubscription,
-  TimestampsToReturn,
-} from "node-opcua-client";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
-const API_URL = process.env.OPENMES_API_URL || "http://localhost:8000";
-const API_TOKEN = process.env.OPENMES_API_TOKEN || "";
-const CONNECTION_ID = process.env.OPCUA_CONNECTION_ID || "1";
-const HEARTBEAT_MS = parseInt(process.env.HEARTBEAT_MS || "10000", 10);
-const RECONNECT_MS = parseInt(process.env.RECONNECT_MS || "5000", 10);
-// How often the running gateway re-reads its connection from OpenMES, so tags
-// added there, a changed endpoint or switching the connection off take effect
-// without restarting the container.
-const CONFIG_REFRESH_MS = parseInt(process.env.CONFIG_REFRESH_MS || "60000", 10);
-// Upper bound for a call to OpenMES or a clean close of the OPC UA client, so a
-// stalled peer cannot hold up the retry loop.
-const REQUEST_TIMEOUT_MS = 5000;
-const CLOSE_TIMEOUT_MS = 5000;
+export const SECURITY_MODE_KEYS = Object.freeze({
+  None: "None",
+  Sign: "Sign",
+  SignAndEncrypt: "SignAndEncrypt",
+});
 
-// Why no machine data is flowing; null only while the session and all
-// subscriptions are up. Every heartbeat reports it.
-let opcuaProblem = null;
-let heartbeatTimer = null;
-let closeOpcua = null;
-let stopping = false;
+export const SECURITY_POLICY_KEYS = Object.freeze({
+  None: "None",
+  Basic256Sha256: "Basic256Sha256",
+});
 
-const api = (path) => `${API_URL}/api/v1${path}`;
-const authHeaders = {
-  Authorization: `Bearer ${API_TOKEN}`,
-  "Content-Type": "application/json",
-  Accept: "application/json",
-};
+/**
+ * Resolve OPC UA security mode & policy fail-closed: unknown, missing, or
+ * mismatched combinations throw instead of silently downgrading to None.
+ */
+export function resolveSecurityConfig(opcuaCfg, opcuaEnums) {
+  const modeKey = opcuaCfg?.security_mode;
+  const policyKey = opcuaCfg?.security_policy;
 
-const log = (...a) => console.log(new Date().toISOString(), ...a);
-
-async function fetchConfig() {
-  const res = await fetch(api(`/machine-connections/${CONNECTION_ID}/gateway-config`), {
-    headers: authHeaders,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (res.status === 401) {
-    throw new Error(
-      "config fetch failed: 401 - OPENMES_API_TOKEN is invalid or revoked. " +
-        "Create a machine gateway token in OpenMES (Settings → API Tokens)."
-    );
+  if (typeof modeKey !== "string" || !Object.hasOwn(SECURITY_MODE_KEYS, modeKey)) {
+    throw new Error(`Unsupported or unknown OPC UA security_mode: ${String(modeKey)}`);
   }
-  if (res.status === 403) {
-    throw new Error("config fetch failed: 403 - the token is not allowed to use the machine gateway API.");
+  if (typeof policyKey !== "string" || !Object.hasOwn(SECURITY_POLICY_KEYS, policyKey)) {
+    throw new Error(`Unsupported or unknown OPC UA security_policy: ${String(policyKey)}`);
   }
-  if (res.status === 404) {
-    throw new Error(`config fetch failed: 404 - no machine connection with id ${CONNECTION_ID} (OPCUA_CONNECTION_ID).`);
+  if ((modeKey === "None") !== (policyKey === "None")) {
+    throw new Error(`Incompatible OPC UA security_mode (${modeKey}) and security_policy (${policyKey})`);
   }
-  if (!res.ok) throw new Error(`config fetch failed: ${res.status}`);
-  return res.json();
-}
 
-// ── Reading outbox ─────────────────────────────────────────────────────────
-// Every value change is queued here and sent in order, one request at a time:
-//  - in order, because OpenMES rejects a counter reading older than the last
-//    one it accepted, so parallel posts racing each other would drop counts;
-//  - with retries, because OpenMES restarting (deploy, reboot) must not lose
-//    the state changes and alarms that happened meanwhile. Cumulative counters
-//    would catch up on the next change, but a FAULT → RUNNING pair would not.
-// Each reading carries the time the gateway received it and an event id fixed
-// at that moment, so a retried post is recognised as the same reading and a
-// pulse counter never counts it twice.
-const OUTBOX_MAX = parseInt(process.env.OUTBOX_MAX || "10000", 10);
-const BATCH_SIZE = 500; // the ingest API takes at most 1000 readings per post
-const RETRY_MS = 2000;
-const outbox = [];
-let readingSeq = 0;
-let flushing = false;
+  const modeMap = opcuaEnums?.MessageSecurityMode;
+  const policyMap = opcuaEnums?.SecurityPolicy;
+  const securityMode = modeMap ? modeMap[modeKey] : modeKey;
+  const securityPolicy = policyMap ? policyMap[policyKey] : policyKey;
 
-function queueReading(tag, value) {
-  const at = new Date();
-  // The gateway's own clock, not the PLC's: machine clocks drift, and OpenMES
-  // refuses readings stamped more than a few seconds in its future.
-  outbox.push({
-    tag_id: tag.id,
-    value,
-    ts: at.toISOString(),
-    event_id: `opcua-${CONNECTION_ID}-${tag.id}-${at.getTime()}-${++readingSeq}`,
-  });
-  if (outbox.length > OUTBOX_MAX) {
-    const dropped = outbox.splice(0, outbox.length - OUTBOX_MAX);
-    log(`outbox full: dropped ${dropped.length} oldest readings`);
+  if (securityMode === undefined || securityPolicy === undefined) {
+    throw new Error(`OPC UA security enum unavailable for ${modeKey}/${policyKey}`);
   }
-  flushOutbox();
+
+  return { securityMode, securityPolicy };
 }
 
 /**
- * Take a posted batch off the outbox. By identity, not by position: if the
- * outbox overflowed while the post was in flight, its oldest entries — the
- * head of this batch — were already dropped, and removing `batch.length` from
- * the front would throw away newer readings that were never sent.
+ * OPC UA StatusCode check: accept only Good status codes (severity bits 00).
+ * Missing/Bad/Uncertain status codes are rejected fail-closed.
  */
-function removeSent(batch) {
-  const sent = new Set(batch);
-  for (let i = outbox.length - 1; i >= 0; i--) {
-    if (sent.has(outbox[i])) outbox.splice(i, 1);
+export function isGoodStatusCode(statusCode) {
+  if (!statusCode) return false;
+  if (typeof statusCode.isGood === "function") {
+    return Boolean(statusCode.isGood());
   }
+  if (typeof statusCode.value === "number" && Number.isFinite(statusCode.value)) {
+    return ((statusCode.value >>> 0) & 0xc0000000) === 0;
+  }
+  if (typeof statusCode.name === "string") {
+    return statusCode.name === "Good" || statusCode.name.startsWith("Good");
+  }
+  return false;
 }
 
-async function flushOutbox() {
-  if (flushing) return;
-  flushing = true;
-  try {
-    while (outbox.length > 0 && !stopping) {
-      const batch = outbox.slice(0, BATCH_SIZE);
-      let res;
-      try {
-        res = await fetch(api(`/machine-connections/${CONNECTION_ID}/signals`), {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ readings: batch }),
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS * 2),
-        });
-      } catch (e) {
-        log(`post readings error: ${e.message} - ${outbox.length} queued, retrying`);
-        await delay(RETRY_MS);
-        continue;
-      }
-      if (res.ok) {
-        removeSent(batch);
-        // OpenMES takes the batch but turns away readings it cannot use (a
-        // state value no workstation state matches): fix the tag's value map.
-        const body = await res.json().catch(() => ({}));
-        for (const r of body.rejected ?? []) {
-          log(`reading rejected for tag ${r.tag_id}: ${String(r.error).slice(0, 200)}`);
-        }
-        continue;
-      }
-      if (res.status === 422) {
-        // The data itself is rejected; resending it would block the queue forever.
-        const body = await res.text().catch(() => "");
-        log(`readings rejected (422), dropping ${batch.length}: ${body.slice(0, 300)}`);
-        removeSent(batch);
-        continue;
-      }
-      // 401/403/404/5xx: the readings are fine, OpenMES is not accepting them yet.
-      log(`post readings failed: HTTP ${res.status} - ${outbox.length} queued, retrying`);
-      await delay(RETRY_MS);
+/**
+ * Full-jitter exponential backoff in [0, min(maxMs, baseMs * 2^(attempt-1))].
+ */
+export function computeBackoffMs(attempt, { baseMs = 2000, maxMs = 60000, random = Math.random } = {}) {
+  const safeAttempt = Math.max(1, Number(attempt) || 1);
+  const cap = Math.min(maxMs, baseMs * 2 ** (safeAttempt - 1));
+  const factor = Math.min(1, Math.max(0, Number(random())));
+  return Math.round(cap * factor);
+}
+
+/**
+ * Durable JSONL-backed outbox queue. Appends each reading to disk as a JSON
+ * line, compacts atomically via temp file + rename when trimmed or drained, and
+ * skips corrupted lines on reload so one bad line never blocks recovery.
+ */
+export class JsonlOutbox {
+  constructor({ filePath = null, maxItems = 10000, logger = console.log } = {}) {
+    this.filePath = filePath;
+    this.maxItems = Math.max(1, maxItems);
+    this.logger = logger;
+    this.items = [];
+    if (this.filePath) {
+      this.#load();
     }
-  } finally {
-    flushing = false;
+  }
+
+  #ensureDir() {
+    if (!this.filePath) return;
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+  }
+
+  #writeAtomic() {
+    if (!this.filePath) return;
+    this.#ensureDir();
+    const tmpPath = `${this.filePath}.tmp-${process.pid}-${Date.now()}`;
+    const body = this.items.map((item) => JSON.stringify(item)).join("\n") + (this.items.length > 0 ? "\n" : "");
+    fs.writeFileSync(tmpPath, body, "utf8");
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
+  #load() {
+    if (!fs.existsSync(this.filePath)) return;
+    const raw = fs.readFileSync(this.filePath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    let hadCorrupt = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && parsed.event_id) {
+          this.items.push(parsed);
+        } else {
+          hadCorrupt = true;
+        }
+      } catch {
+        hadCorrupt = true;
+        this.logger(`outbox reload: skipping corrupt JSONL line`);
+      }
+    }
+    if (this.items.length > this.maxItems) {
+      const dropped = this.items.length - this.maxItems;
+      this.items.splice(0, dropped);
+      this.logger(`outbox reload: trimmed ${dropped} oldest readings`);
+      this.#writeAtomic();
+    } else if (hadCorrupt) {
+      this.#writeAtomic();
+    }
+  }
+
+  get length() {
+    return this.items.length;
+  }
+
+  peek(limit) {
+    return this.items.slice(0, limit);
+  }
+
+  all() {
+    return [...this.items];
+  }
+
+  push(entry) {
+    this.items.push(entry);
+    if (this.items.length > this.maxItems) {
+      const dropped = this.items.splice(0, this.items.length - this.maxItems);
+      this.logger(`outbox full: dropped ${dropped.length} oldest readings`);
+      this.#writeAtomic();
+      return;
+    }
+    if (this.filePath) {
+      this.#ensureDir();
+      fs.appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, "utf8");
+    }
+  }
+
+  /**
+   * Remove posted entries by identity/event_id (safe even if overflow trimmed
+   * head items while a post was in flight) and persist the compacted remainder.
+   */
+  remove(batch) {
+    if (batch.length === 0) return;
+    const sentRefs = new Set(batch);
+    const sentIds = new Set(batch.map((item) => item.event_id).filter(Boolean));
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const item = this.items[i];
+      if (sentRefs.has(item) || (item.event_id && sentIds.has(item.event_id))) {
+        this.items.splice(i, 1);
+      }
+    }
+    this.#writeAtomic();
   }
 }
 
-async function heartbeat() {
-  try {
-    await fetch(api(`/machine-connections/${CONNECTION_ID}/heartbeat`), {
-      method: "POST",
-      headers: authHeaders,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      // An error heartbeat tells OpenMES the gateway is up but cannot reach the
-      // OPC UA server, so the UI shows that instead of "not running".
-      body: JSON.stringify(opcuaProblem ? { status: "error", message: opcuaProblem.slice(0, 500) } : {}),
-    });
-  } catch (e) {
-    log("heartbeat error:", e.message);
-  }
-}
-
-const securityPolicyMap = {
-  None: SecurityPolicy.None,
-  Basic256Sha256: SecurityPolicy.Basic256Sha256,
-};
-const securityModeMap = {
-  None: MessageSecurityMode.None,
-  Sign: MessageSecurityMode.Sign,
-  SignAndEncrypt: MessageSecurityMode.SignAndEncrypt,
-};
-
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Rejects as soon as the session or the subscription stops delivering data. */
-function watchConnection(client, session, subscription) {
-  return new Promise((_, reject) => {
-    const lost = (reason) => () => reject(new Error(reason));
-    client.once("connection_lost", lost("connection lost"));
-    session.once("keepalive_failure", lost("server stopped responding"));
-    session.once("session_closed", lost("session closed"));
-    subscription.once("terminated", lost("subscription terminated"));
-    subscription.once("internal_error", (e) => reject(e));
-  });
-}
-
-async function subscribeTags(subscription, cfg) {
-  for (const tag of cfg.tags) {
-    const item = await subscription.monitor(
-      { nodeId: tag.node_id, attributeId: AttributeIds.Value },
-      { samplingInterval: cfg.opcua.publishing_interval_ms || 1000, discardOldest: true, queueSize: 10 },
-      TimestampsToReturn.Both
-    );
-    item.on("changed", (dataValue) => {
-      queueReading(tag, dataValue.value?.value);
-    });
-    log(`monitoring ${tag.name} (${tag.node_id}) → ${tag.signal_type}`);
-  }
-}
+const defaultDelay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const DEACTIVATED = "Connection is deactivated in OpenMES - not reading the machine";
 
 /** Thrown to start over with the new settings; not an outage. */
-class ConfigChanged extends Error {}
+export class ConfigChanged extends Error {}
 
-/** What a running gateway depends on: a change to any of it needs a restart. */
 const configKey = (cfg) =>
   JSON.stringify({ active: cfg.connection?.is_active, opcua: cfg.opcua, tags: cfg.tags });
 
-/**
- * Re-reads the config every CONFIG_REFRESH_MS; `changed` rejects with
- * ConfigChanged once it differs from `cfg`. A failed read (OpenMES restarting)
- * is ignored — the next one decides.
- */
-function watchConfig(cfg) {
-  let timer;
-  const changed = new Promise((_, reject) => {
-    timer = setInterval(async () => {
-      try {
-        if (configKey(await fetchConfig()) !== configKey(cfg)) {
-          reject(new ConfigChanged("configuration changed in OpenMES"));
-        }
-      } catch {}
-    }, CONFIG_REFRESH_MS);
-  });
-  changed.catch(() => {}); // settled by whoever awaits it, or by nobody
-  return { changed, stop: () => clearInterval(timer) };
-}
+export function createGateway(env = {}, deps = {}) {
+  const API_URL = env.OPENMES_API_URL || "http://localhost:8000";
+  const API_TOKEN = env.OPENMES_API_TOKEN || "";
+  const CONNECTION_ID = String(env.OPCUA_CONNECTION_ID || "1");
+  const HEARTBEAT_MS = parseInt(env.HEARTBEAT_MS || "10000", 10);
+  const RECONNECT_MS = parseInt(env.RECONNECT_MS || "5000", 10);
+  const CONFIG_REFRESH_MS = parseInt(env.CONFIG_REFRESH_MS || "60000", 10);
+  const OUTBOX_MAX = parseInt(env.OUTBOX_MAX || "10000", 10);
+  const BATCH_SIZE = parseInt(env.BATCH_SIZE || "500", 10);
+  const RETRY_MS = parseInt(env.RETRY_MS || "2000", 10);
+  const MAX_BACKOFF_MS = parseInt(env.MAX_BACKOFF_MS || "60000", 10);
+  const REQUEST_TIMEOUT_MS = parseInt(env.REQUEST_TIMEOUT_MS || "5000", 10);
+  const CLOSE_TIMEOUT_MS = parseInt(env.CLOSE_TIMEOUT_MS || "5000", 10);
+  const DRAIN_TIMEOUT_MS = parseInt(env.DRAIN_TIMEOUT_MS || "5000", 10);
+  const OUTBOX_FILE =
+    env.OUTBOX_FILE !== undefined
+      ? env.OUTBOX_FILE
+      : path.join(os.tmpdir(), `opcua-outbox-${CONNECTION_ID}.jsonl`);
 
-async function closeClient(client, session, subscription) {
-  const closeSession = async () => {
-    try { await subscription?.terminate(); await session?.close(); } catch {}
-  };
-  await Promise.race([closeSession(), delay(CLOSE_TIMEOUT_MS)]);
-  // Always disconnect: a client left behind would keep reconnecting on its own.
-  await Promise.race([client.disconnect().catch(() => {}), delay(CLOSE_TIMEOUT_MS)]);
-}
+  const fetchImpl = deps.fetch ?? fetch;
+  const delayImpl = deps.delay ?? defaultDelay;
+  const randomImpl = deps.random ?? Math.random;
+  const nowImpl = deps.now ?? Date.now;
+  const log = deps.logger ?? ((...a) => console.log(new Date().toISOString(), ...a));
+  const loadOpcua =
+    deps.loadOpcua ??
+    (deps.opcua ? async () => deps.opcua : () => import("node-opcua-client"));
 
-/**
- * One connection attempt: runs until the OPC UA side fails, then rejects. The
- * caller starts over with a fresh client, so every recovery re-reads the config
- * and re-creates the session and all subscriptions.
- */
-async function run() {
-  const cfg = await fetchConfig();
-  if (!cfg.opcua) throw new Error("connection has no OPC UA config");
-  const endpoint = cfg.opcua.endpoint_url;
-
-  // OpenMES is reachable from here on: keep it told about the OPC UA side for
-  // as long as the process lives, including during slow connection attempts.
-  heartbeatTimer ??= setInterval(heartbeat, HEARTBEAT_MS);
-  const config = watchConfig(cfg);
-
-  if (!cfg.connection.is_active) {
-    // Switched off in OpenMES (machine down for maintenance): do not read it,
-    // say why, and wait to be switched back on.
-    opcuaProblem = DEACTIVATED;
-    log(`${cfg.connection.name} is deactivated in OpenMES - waiting`);
-    await heartbeat();
-    try { await config.changed; } catch {} finally { config.stop(); }
-    return;
-  }
-
-  log(`config: ${cfg.connection.name}, ${cfg.tags.length} nodes, endpoint ${endpoint}`);
-  // Switched back on: the "deactivated" reason no longer applies.
-  if (opcuaProblem === DEACTIVATED) opcuaProblem = null;
-  opcuaProblem ??= `Connecting to ${endpoint}`;
-
-  const client = OPCUAClient.create({
-    applicationName: "OpenMES-Gateway",
-    securityMode: securityModeMap[cfg.opcua.security_mode] ?? MessageSecurityMode.None,
-    securityPolicy: securityPolicyMap[cfg.opcua.security_policy] ?? SecurityPolicy.None,
-    endpointMustExist: false,
-    keepSessionAlive: true,
-    connectionStrategy: { maxRetry: 3, initialDelay: 1000, maxDelay: 10000 },
-  });
-
-  client.on("backoff", (retry, delayMs) => log(`retry ${retry}, next in ${delayMs}ms`));
-
-  const userIdentity =
-    cfg.opcua.auth_mode === "username" && cfg.opcua.username
-      ? { userName: cfg.opcua.username, password: cfg.opcua.password ?? process.env.OPCUA_PASSWORD ?? "" }
-      : undefined;
-
-  let session;
-  let subscription;
-  let established = false;
-  let closing;
-  closeOpcua = () => (closing ??= closeClient(client, session, subscription));
-
-  try {
-    await Promise.race([config.changed, client.connect(endpoint)]);
-    log("connected to OPC UA server");
-    session = await Promise.race([config.changed, client.createSession(userIdentity)]);
-    log("session created");
-
-    subscription = ClientSubscription.create(session, {
-      requestedPublishingInterval: cfg.opcua.publishing_interval_ms || 1000,
-      requestedMaxKeepAliveCount: 10,
-      requestedLifetimeCount: 100,
-      maxNotificationsPerPublish: 100,
-      publishingEnabled: true,
-      priority: 10,
+  const outbox =
+    deps.outbox ??
+    new JsonlOutbox({
+      filePath: OUTBOX_FILE,
+      maxItems: OUTBOX_MAX,
+      logger: log,
     });
 
-    const connectionLost = watchConnection(client, session, subscription);
-    await Promise.race([connectionLost, config.changed, subscribeTags(subscription, cfg)]);
+  const api = (p) => `${API_URL}/api/v1${p}`;
+  const authHeaders = {
+    Authorization: `Bearer ${API_TOKEN}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
 
-    established = true;
-    opcuaProblem = null;
-    await heartbeat();
-    await Promise.race([connectionLost, config.changed]);
-  } catch (e) {
-    // Closing the client on shutdown ends up here too; that is not an outage.
-    if (stopping) return;
-    if (e instanceof ConfigChanged) {
-      log(`${e.message} - reconnecting with the new settings`);
-      return;
+  let opcuaProblem = null;
+  let heartbeatTimer = null;
+  let closeOpcua = null;
+  let stopping = false;
+  let shutdownPromise = null;
+  let readingSeq = 0;
+  let activeFlushPromise = null;
+  let outboxFailures = 0;
+  let cancelSleep = null;
+
+  function interruptibleDelay(ms) {
+    if (deps.delay) {
+      return delayImpl(ms);
     }
-    // Report it, so the connection page shows the reason and the workstations
-    // stop reading as fresh.
-    opcuaProblem = `${established ? "Lost connection to" : "Cannot connect to"} ${endpoint}: ${e.message}`;
-    await heartbeat();
-    throw e;
-  } finally {
-    config.stop();
-    await closeOpcua();
-    closeOpcua = null;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        cancelSleep = null;
+        resolve();
+      }, ms);
+      cancelSleep = () => {
+        clearTimeout(timer);
+        cancelSleep = null;
+        resolve();
+      };
+    });
   }
+
+  async function fetchConfig() {
+    const res = await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/gateway-config`), {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (res.status === 401) {
+      throw new Error(
+        "config fetch failed: 401 - OPENMES_API_TOKEN is invalid or revoked. " +
+          "Create a machine gateway token in OpenMES (Settings → API Tokens)."
+      );
+    }
+    if (res.status === 403) {
+      throw new Error("config fetch failed: 403 - the token is not allowed to use the machine gateway API.");
+    }
+    if (res.status === 404) {
+      throw new Error(`config fetch failed: 404 - no machine connection with id ${CONNECTION_ID} (OPCUA_CONNECTION_ID).`);
+    }
+    if (!res.ok) throw new Error(`config fetch failed: ${res.status}`);
+    return res.json();
+  }
+
+  async function postBatch(batch, timeoutMs = REQUEST_TIMEOUT_MS * 2) {
+    let res;
+    try {
+      res = await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/signals`), {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ readings: batch }),
+        signal: AbortSignal.timeout(Math.max(250, timeoutMs)),
+      });
+    } catch (e) {
+      outboxFailures += 1;
+      const waitMs = computeBackoffMs(outboxFailures, {
+        baseMs: RETRY_MS,
+        maxMs: MAX_BACKOFF_MS,
+        random: randomImpl,
+      });
+      log(`post readings error: ${e.message} - ${outbox.length} queued, retrying in ${waitMs}ms`);
+      return { ok: false, waitMs };
+    }
+
+    if (res.ok) {
+      outboxFailures = 0;
+      outbox.remove(batch);
+      const body = await res.json().catch(() => ({}));
+      for (const r of body.rejected ?? []) {
+        log(`reading rejected for tag ${r.tag_id}: ${String(r.error).slice(0, 200)}`);
+      }
+      return { ok: true, waitMs: 0 };
+    }
+
+    if (res.status === 422) {
+      outboxFailures = 0;
+      const body = await res.text().catch(() => "");
+      log(`readings rejected (422), dropping ${batch.length}: ${body.slice(0, 300)}`);
+      outbox.remove(batch);
+      return { ok: true, waitMs: 0 };
+    }
+
+    // 401/403/404/429/5xx: readings stay durably queued; back off with jitter.
+    outboxFailures += 1;
+    const waitMs = computeBackoffMs(outboxFailures, {
+      baseMs: RETRY_MS,
+      maxMs: MAX_BACKOFF_MS,
+      random: randomImpl,
+    });
+    log(`post readings failed: HTTP ${res.status} - ${outbox.length} queued, retrying in ${waitMs}ms`);
+    return { ok: false, waitMs, status: res.status };
+  }
+
+  function flushOutbox() {
+    if (activeFlushPromise) return activeFlushPromise;
+
+    activeFlushPromise = (async () => {
+      try {
+        while (outbox.length > 0 && !stopping) {
+          const batch = outbox.peek(BATCH_SIZE);
+          const result = await postBatch(batch);
+          if (!result.ok && !stopping) {
+            await interruptibleDelay(result.waitMs);
+          }
+        }
+      } finally {
+        activeFlushPromise = null;
+      }
+    })();
+
+    return activeFlushPromise;
+  }
+
+  async function drainOutbox(timeoutMs = DRAIN_TIMEOUT_MS) {
+    cancelSleep?.();
+    if (activeFlushPromise) {
+      await Promise.race([activeFlushPromise, delayImpl(timeoutMs)]);
+    }
+
+    const deadline = nowImpl() + timeoutMs;
+    while (outbox.length > 0 && nowImpl() < deadline) {
+      const remaining = deadline - nowImpl();
+      if (remaining <= 0) break;
+      const batch = outbox.peek(BATCH_SIZE);
+      const result = await postBatch(batch, Math.min(REQUEST_TIMEOUT_MS * 2, remaining));
+      if (!result.ok) {
+        const after = deadline - nowImpl();
+        if (after <= 0) break;
+        const sleepMs = Math.min(result.waitMs, after);
+        if (sleepMs > 0) {
+          await delayImpl(sleepMs);
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  function queueReading(tag, value) {
+    const at = new Date(nowImpl());
+    outbox.push({
+      tag_id: tag.id,
+      value,
+      ts: at.toISOString(),
+      event_id: `opcua-${CONNECTION_ID}-${tag.id}-${at.getTime()}-${++readingSeq}`,
+    });
+    if (!stopping) {
+      flushOutbox();
+    }
+  }
+
+  function handleMonitoredValue(tag, dataValue) {
+    if (!isGoodStatusCode(dataValue?.statusCode)) {
+      const statusLabel = dataValue?.statusCode?.name ?? dataValue?.statusCode?.value ?? "missing";
+      log(`ignoring non-Good reading for ${tag.name} (${tag.node_id}): status=${statusLabel}`);
+      return false;
+    }
+    const val = dataValue?.value?.value;
+    if (val === undefined) {
+      return false;
+    }
+    queueReading(tag, val);
+    return true;
+  }
+
+  async function heartbeat() {
+    try {
+      await fetchImpl(api(`/machine-connections/${CONNECTION_ID}/heartbeat`), {
+        method: "POST",
+        headers: authHeaders,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        body: JSON.stringify(opcuaProblem ? { status: "error", message: opcuaProblem.slice(0, 500) } : {}),
+      });
+    } catch (e) {
+      log("heartbeat error:", e.message);
+    }
+  }
+
+  function watchConnection(client, session, subscription) {
+    return new Promise((_, reject) => {
+      const lost = (reason) => () => reject(new Error(reason));
+      client.once("connection_lost", lost("connection lost"));
+      session.once("keepalive_failure", lost("server stopped responding"));
+      session.once("session_closed", lost("session closed"));
+      subscription.once("terminated", lost("subscription terminated"));
+      subscription.once("internal_error", (e) => reject(e));
+    });
+  }
+
+  async function subscribeTags(subscription, cfg, opcua) {
+    for (const tag of cfg.tags) {
+      const item = await subscription.monitor(
+        { nodeId: tag.node_id, attributeId: opcua.AttributeIds.Value },
+        { samplingInterval: cfg.opcua.publishing_interval_ms || 1000, discardOldest: true, queueSize: 10 },
+        opcua.TimestampsToReturn.Both
+      );
+      item.on("changed", (dataValue) => {
+        handleMonitoredValue(tag, dataValue);
+      });
+      log(`monitoring ${tag.name} (${tag.node_id}) → ${tag.signal_type}`);
+    }
+  }
+
+  function watchConfig(cfg) {
+    let timer;
+    const changed = new Promise((_, reject) => {
+      timer = setInterval(async () => {
+        try {
+          if (configKey(await fetchConfig()) !== configKey(cfg)) {
+            reject(new ConfigChanged("configuration changed in OpenMES"));
+          }
+        } catch {}
+      }, CONFIG_REFRESH_MS);
+    });
+    changed.catch(() => {});
+    return { changed, stop: () => clearInterval(timer) };
+  }
+
+  async function closeClient(client, session, subscription) {
+    const closeSession = async () => {
+      try {
+        await subscription?.terminate();
+        await session?.close();
+      } catch {}
+    };
+    await Promise.race([closeSession(), delayImpl(CLOSE_TIMEOUT_MS)]);
+    await Promise.race([client.disconnect().catch(() => {}), delayImpl(CLOSE_TIMEOUT_MS)]);
+  }
+
+  async function runOnce() {
+    const cfg = await fetchConfig();
+    if (!cfg.opcua) throw new Error("connection has no OPC UA config");
+    const endpoint = cfg.opcua.endpoint_url;
+
+    heartbeatTimer ??= setInterval(heartbeat, HEARTBEAT_MS);
+    const config = watchConfig(cfg);
+    let session;
+    let subscription;
+    let established = false;
+    let closing;
+
+    try {
+      if (!cfg.connection.is_active) {
+        opcuaProblem = DEACTIVATED;
+        log(`${cfg.connection.name} is deactivated in OpenMES - waiting`);
+        await heartbeat();
+        try {
+          await config.changed;
+        } catch {}
+        return;
+      }
+
+      const opcua = await loadOpcua();
+      const { securityMode, securityPolicy } = resolveSecurityConfig(cfg.opcua, opcua);
+
+      log(`config: ${cfg.connection.name}, ${cfg.tags.length} nodes, endpoint ${endpoint}`);
+      if (opcuaProblem === DEACTIVATED) opcuaProblem = null;
+      opcuaProblem ??= `Connecting to ${endpoint}`;
+
+      const client = opcua.OPCUAClient.create({
+        applicationName: "OpenMES-Gateway",
+        securityMode,
+        securityPolicy,
+        endpointMustExist: false,
+        keepSessionAlive: true,
+        connectionStrategy: { maxRetry: 3, initialDelay: 1000, maxDelay: 10000 },
+      });
+
+      client.on("backoff", (retry, delayMs) => log(`retry ${retry}, next in ${delayMs}ms`));
+
+      const userIdentity =
+        cfg.opcua.auth_mode === "username" && cfg.opcua.username
+          ? { userName: cfg.opcua.username, password: cfg.opcua.password ?? env.OPCUA_PASSWORD ?? "" }
+          : undefined;
+
+      closeOpcua = () => (closing ??= closeClient(client, session, subscription));
+
+      await Promise.race([config.changed, client.connect(endpoint)]);
+      log("connected to OPC UA server");
+      session = await Promise.race([config.changed, client.createSession(userIdentity)]);
+      log("session created");
+
+      subscription = opcua.ClientSubscription.create(session, {
+        requestedPublishingInterval: cfg.opcua.publishing_interval_ms || 1000,
+        requestedMaxKeepAliveCount: 10,
+        requestedLifetimeCount: 100,
+        maxNotificationsPerPublish: 100,
+        publishingEnabled: true,
+        priority: 10,
+      });
+
+      const connectionLost = watchConnection(client, session, subscription);
+      await Promise.race([connectionLost, config.changed, subscribeTags(subscription, cfg, opcua)]);
+
+      established = true;
+      opcuaProblem = null;
+      await heartbeat();
+      await Promise.race([connectionLost, config.changed]);
+    } catch (e) {
+      if (stopping) return;
+      if (e instanceof ConfigChanged) {
+        log(`${e.message} - reconnecting with the new settings`);
+        return;
+      }
+      opcuaProblem = `${established ? "Lost connection to" : "Cannot connect to"} ${endpoint}: ${e.message}`;
+      await heartbeat();
+      throw e;
+    } finally {
+      config.stop();
+      await closeOpcua?.();
+      closeOpcua = null;
+    }
+  }
+
+  async function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      stopping = true;
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+      await closeOpcua?.();
+      await drainOutbox(DRAIN_TIMEOUT_MS);
+    })();
+    return shutdownPromise;
+  }
+
+  async function start() {
+    if (!API_TOKEN) {
+      log(
+        "fatal: OPENMES_API_TOKEN is not set. Create a machine gateway token in OpenMES " +
+          "(Settings → API Tokens) and set it in the .env file next to docker-compose.yml."
+      );
+    }
+
+    if (outbox.length > 0 && !stopping) {
+      flushOutbox();
+    }
+
+    let connectFailures = 0;
+    while (!stopping) {
+      try {
+        await runOnce();
+        connectFailures = 0;
+      } catch (e) {
+        if (stopping) break;
+        connectFailures += 1;
+        const waitMs = computeBackoffMs(connectFailures, {
+          baseMs: RECONNECT_MS,
+          maxMs: MAX_BACKOFF_MS,
+          random: randomImpl,
+        });
+        log("fatal:", e.message, `- retrying in ${waitMs}ms`);
+        await interruptibleDelay(waitMs);
+      }
+    }
+  }
+
+  return {
+    outbox,
+    fetchConfig,
+    queueReading,
+    handleMonitoredValue,
+    flushOutbox,
+    drainOutbox,
+    subscribeTags,
+    runOnce,
+    start,
+    shutdown,
+  };
 }
 
 async function main() {
-  const shutdown = async () => {
-    stopping = true;
-    clearInterval(heartbeatTimer);
-    await closeOpcua?.();
+  const gateway = createGateway(process.env);
+  const onSignal = async () => {
+    await gateway.shutdown();
     process.exit(0);
   };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-
-  if (!API_TOKEN) {
-    log(
-      "fatal: OPENMES_API_TOKEN is not set. Create a machine gateway token in OpenMES " +
-        "(Settings → API Tokens) and set it in the .env file next to docker-compose.yml."
-    );
-  }
-  while (!stopping) {
-    try {
-      await run();
-    } catch (e) {
-      log("fatal:", e.message, `- retrying in ${RECONNECT_MS}ms`);
-      await delay(RECONNECT_MS);
-    }
-  }
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  await gateway.start();
 }
 
-main();
+const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  main();
+}

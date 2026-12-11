@@ -42,9 +42,10 @@ class MaterialStockReconciler
                 return;
             }
 
-            $delta = round($this->stockFromWarehouses($materialId) - (float) $material->stock_quantity, 3);
+            $currentStock = (float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0);
+            $delta = round($this->stockFromWarehouses($materialId) - $currentStock, 4);
 
-            if (abs($delta) < 0.001) {
+            if (abs($delta) < 0.0001) {
                 $material->update(['last_stock_sync_at' => now()]);
 
                 return;
@@ -81,7 +82,7 @@ class MaterialStockReconciler
                 ->selectRaw('COALESCE(SUM(CASE WHEN allocated_qty > location_deducted_qty THEN allocated_qty - location_deducted_qty ELSE 0 END), 0)'), 'unbooked')
             ->toBase()->first();
 
-        return round((float) $sums->balance - (float) $sums->unbooked, 3);
+        return round((float) $sums->balance - (float) $sums->unbooked, 4);
     }
 
     /** @param  iterable<int>  $materialIds */

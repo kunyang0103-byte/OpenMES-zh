@@ -8,12 +8,14 @@ use App\Models\BatchStep;
 use App\Models\BatchStepLotConsumption;
 use App\Models\Material;
 use App\Models\MaterialAllocation;
+use App\Models\StockDocument;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Support\StockMovementReason;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class MaterialAllocationService
 {
@@ -656,7 +658,7 @@ class MaterialAllocationService
         array $picksByMaterial = [],
         ?int $attributeStepId = null,
     ): Collection {
-        \App\Services\Execution\Execution::require(! $batch->workOrder->execution_release_id,'受控工单须扫码发料和签收。');
+        \App\Services\Execution\Execution::require(! $batch->workOrder->execution_release_id, '受控工单须扫码发料和签收。');
         $bom = $batch->workOrder->process_snapshot['bom'] ?? [];
 
         if (empty($bom)) {
@@ -667,6 +669,35 @@ class MaterialAllocationService
         $genealogyStepId = $stepId ?? $attributeStepId;
 
         return DB::transaction(function () use ($batch, $user, $bom, $filter, $stepId, $genealogyStepId, $picksByMaterial, $blockNegative) {
+            $workOrder = $batch->work_order_id
+                ? WorkOrder::query()->whereKey($batch->work_order_id)->lockForUpdate()->first()
+                : null;
+
+            if ($workOrder) {
+                if ($workOrder->consumption_mode !== null && $workOrder->consumption_mode !== 'allocation') {
+                    throw ValidationException::withMessages([
+                        'consumption_mode' => sprintf('工单 %s 已采用「%s」消耗模式，不能再进行预分配领料。', $workOrder->order_no, $workOrder->consumption_mode),
+                    ]);
+                }
+
+                if ($workOrder->consumption_mode === null) {
+                    if (StockDocument::query()
+                        ->where('work_order_id', $workOrder->id)
+                        ->where('type', StockDocument::TYPE_MATERIAL_ISSUE)
+                        ->where('status', '<>', StockDocument::STATUS_CANCELLED)
+                        ->whereNotNull('source_key')
+                        ->exists()) {
+                        throw ValidationException::withMessages([
+                            'consumption_mode' => sprintf('工单 %s 已生成自动领料单，不能再进行预分配领料。', $workOrder->order_no),
+                        ]);
+                    }
+
+                    if (collect($bom)->contains(fn ($bomItem) => $filter($bomItem))) {
+                        $workOrder->forceFill(['consumption_mode' => 'allocation'])->save();
+                    }
+                }
+            }
+
             $allocations = collect();
 
             foreach ($bom as $bomItem) {

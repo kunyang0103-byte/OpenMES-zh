@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Enums\PalletStatus;
+use App\Models\Pallet;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -15,7 +16,8 @@ class PalletRequest extends FormRequest
 
     public function rules(): array
     {
-        $palletId = $this->route('pallet')?->id;
+        $pallet = $this->route('pallet');
+        $palletId = $pallet?->id;
 
         return [
             'work_order_id' => ['required', 'exists:work_orders,id'],
@@ -26,7 +28,29 @@ class PalletRequest extends FormRequest
                 Rule::exists('batches', 'id')->where(fn ($q) => $q->where('work_order_id', $this->input('work_order_id'))),
             ],
             'qty' => ['nullable', 'integer', 'min:0'],
-            'status' => ['required', Rule::enum(PalletStatus::class)],
+            'status' => [
+                'required',
+                Rule::enum(PalletStatus::class),
+                function (string $attribute, mixed $value, \Closure $fail) use ($pallet): void {
+                    $target = PalletStatus::tryFrom((string) $value);
+                    if (! $target) {
+                        return;
+                    }
+                    if (! $pallet instanceof Pallet) {
+                        if ($target === PalletStatus::Shipped) {
+                            $fail('不能直接创建已发运状态的托盘。');
+                        }
+
+                        return;
+                    }
+                    $current = $pallet->status instanceof PalletStatus
+                        ? $pallet->status
+                        : PalletStatus::from((string) $pallet->status);
+                    if (! $current->canTransitionTo($target)) {
+                        $fail("托盘当前状态（{$current->value}）不允许变更为 {$target->value}。");
+                    }
+                },
+            ],
             'location' => ['nullable', 'string', 'max:100'],
             'destination' => ['nullable', 'string', 'max:100'],
             'erp_reference' => ['nullable', 'string', 'max:100'],

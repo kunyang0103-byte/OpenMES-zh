@@ -165,17 +165,29 @@ class BatchController extends Controller
     {
         $this->authorize('update', $batch->workOrder);
 
-        if (in_array($batch->status, [Batch::STATUS_DONE, Batch::STATUS_CANCELLED], true)) {
+        $cancelled = DB::transaction(function () use ($batch) {
+            if ($batch->work_order_id !== null) {
+                WorkOrder::whereKey($batch->work_order_id)->lockForUpdate()->first();
+            }
+
+            $locked = Batch::whereKey($batch->id)->lockForUpdate()->firstOrFail();
+
+            if (in_array($locked->status, [Batch::STATUS_DONE, Batch::STATUS_CANCELLED], true)) {
+                return false;
+            }
+
+            $locked->update(['status' => Batch::STATUS_CANCELLED]);
+            // Restore allocated material stock; no-op if nothing was allocated.
+            $this->allocationService->returnForBatch($locked);
+
+            return true;
+        });
+
+        if (! $cancelled) {
             return response()->json([
                 'message' => 'Batch is already in a terminal state.',
             ], 422);
         }
-
-        \Illuminate\Support\Facades\DB::transaction(function () use ($batch) {
-            $batch->update(['status' => Batch::STATUS_CANCELLED]);
-            // Restore allocated material stock; no-op if nothing was allocated.
-            $this->allocationService->returnForBatch($batch);
-        });
 
         return response()->json([
             'message' => 'Batch cancelled',

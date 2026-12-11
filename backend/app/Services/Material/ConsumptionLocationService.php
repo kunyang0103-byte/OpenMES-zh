@@ -75,13 +75,11 @@ class ConsumptionLocationService
                 return [];
             }
 
-            // Quantise to the precision `warehouse_stocks.quantity` actually stores
-            // (decimal(14,3)). Booking a 4-decimal quantity against a 3-decimal column
-            // would leave the allocation's running total and the balance disagreeing by
-            // the rounding, and the residue would be re-deducted on every later call.
-            $delta = round(round($consumedTotal, 3) - (float) $locked->location_deducted_qty, 3);
+            // Quantise to 4-decimal precision matching warehouse_stocks.quantity (numeric(18,4)).
+            $locationDeducted = (float) ($locked->getRawOriginal('location_deducted_qty') ?? $locked->location_deducted_qty ?? 0);
+            $delta = round(round($consumedTotal, 4) - $locationDeducted, 4);
 
-            if (abs($delta) < 0.0005) {
+            if (abs($delta) < 0.00005) {
                 return [];
             }
 
@@ -99,7 +97,7 @@ class ConsumptionLocationService
                 // The allocation's own location: the one resolved for it, kept for the
                 // lot-less path and frozen so a correction credits back the same store.
                 'consumption_warehouse_id' => $locked->consumption_warehouse_id ?? $fallback->id,
-                'location_deducted_qty' => round((float) $locked->location_deducted_qty + $delta, 3),
+                'location_deducted_qty' => round($locationDeducted + $delta, 4),
             ]);
 
             return $movements;
@@ -119,7 +117,7 @@ class ConsumptionLocationService
     ): ?StockMovement {
         $delta = $split['total'];
 
-        if (abs($delta) < 0.0005) {
+        if (abs($delta) < 0.00005) {
             return null;
         }
 
@@ -134,7 +132,7 @@ class ConsumptionLocationService
         // overdraw together. The lock is held for the rest of this transaction, so the
         // adjust() below re-locks nothing.
         $balance = $this->warehouseStock->lockOrCreate([...$keys, 'material_lot_id' => null]);
-        $available = (float) $balance->quantity;
+        $available = (float) ($balance->getRawOriginal('quantity') ?? $balance->quantity ?? 0);
 
         $warehouse = Warehouse::find($warehouseId);
 
@@ -159,7 +157,8 @@ class ConsumptionLocationService
         foreach ($lotDeltas as $lotId => $lotDelta) {
             $lotRows[$lotId] = $this->warehouseStock->lockOrCreate([...$keys, 'material_lot_id' => $lotId]);
 
-            $this->assertLotSufficient($lotId, $warehouse, $lotDelta, (float) $lotRows[$lotId]->quantity);
+            $lotAvailable = (float) ($lotRows[$lotId]->getRawOriginal('quantity') ?? $lotRows[$lotId]->quantity ?? 0);
+            $this->assertLotSufficient($lotId, $warehouse, $lotDelta, $lotAvailable);
         }
 
         foreach ($lotDeltas as $lotId => $lotDelta) {
@@ -263,12 +262,12 @@ class ConsumptionLocationService
             // The last share takes the remainder, so rounding can never leave the
             // per-location rows summing to something other than the delta.
             $share = $index === $picks->count() - 1
-                ? round($delta - $assigned, 3)
-                : round($delta * ((float) $pick->picked_qty / $total), 3);
+                ? round($delta - $assigned, 4)
+                : round($delta * ((float) $pick->picked_qty / $total), 4);
 
-            $assigned = round($assigned + $share, 3);
+            $assigned = round($assigned + $share, 4);
 
-            if (abs($share) < 0.0005) {
+            if (abs($share) < 0.00005) {
                 continue;
             }
 
@@ -283,8 +282,8 @@ class ConsumptionLocationService
                 $pick->update(['consumption_warehouse_id' => $warehouseId]);
             }
 
-            $split[$warehouseId]['total'] = round(($split[$warehouseId]['total'] ?? 0) + $share, 3);
-            $split[$warehouseId]['lots'][$lotId] = round(($split[$warehouseId]['lots'][$lotId] ?? 0) + $share, 3);
+            $split[$warehouseId]['total'] = round(($split[$warehouseId]['total'] ?? 0) + $share, 4);
+            $split[$warehouseId]['lots'][$lotId] = round(($split[$warehouseId]['lots'][$lotId] ?? 0) + $share, 4);
         }
 
         return $split;
@@ -304,14 +303,14 @@ class ConsumptionLocationService
             return;
         }
 
-        if ($available + 0.0005 < $delta) {
+        if ($available + 0.00005 < $delta) {
             throw new \DomainException(__(
                 'Lot :lot at :warehouse holds :available, less than the :needed being consumed.',
                 [
                     'lot' => MaterialLot::find($lotId)?->lot_number ?? $lotId,
                     'warehouse' => $warehouse->code,
-                    'available' => round($available, 3),
-                    'needed' => round($delta, 3),
+                    'available' => round($available, 4),
+                    'needed' => round($delta, 4),
                 ],
             ));
         }

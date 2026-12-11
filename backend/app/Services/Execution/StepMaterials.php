@@ -117,7 +117,7 @@ class StepMaterials
             $free = $this->free($inventory, $key, $cardId) + $this->free($inventory, $pool, $cardId);
             $short = $this->units($item['required'] - $item['installed']) - $free;
             if ($short > 0) {
-                $missing[] = ['code' => $item['code'], 'revision' => $item['revision'], 'short' => $short / 1000];
+                $missing[] = ['code' => $item['code'], 'revision' => $item['revision'], 'short' => $short / 10000];
             }
         }
 
@@ -129,7 +129,7 @@ class StepMaterials
         $inventory ??= $this->forOrder($order);
         $key = $this->key($lot->material_id, $this->handoff->revision($lot));
 
-        return max(0, ($inventory['available'][$key] ?? 0) - ($inventory['reserved'][$key] ?? 0)) / 1000;
+        return max(0, ($inventory['available'][$key] ?? 0) - ($inventory['reserved'][$key] ?? 0)) / 10000;
     }
 
     public function unreservedSubstitute(WorkOrder $order, object $transfer, float $lotBalance, ?array $inventory): float
@@ -143,9 +143,9 @@ class StepMaterials
         if (! $this->substitutes->active($approval) || empty($inventory['reserved'][$pool])) {
             return $lotBalance;
         }
-        $primaryFree = $this->free($inventory, $pool, null) / 1000;
+        $primaryFree = $this->free($inventory, $pool, null) / 10000;
 
-        return $this->floorUnits($primaryFree * (float) $approval->actual_quantity / (float) $approval->primary_quantity) / 1000;
+        return $this->floorUnits($primaryFree * (float) $approval->actual_quantity / (float) $approval->primary_quantity) / 10000;
     }
 
     public function assertDraw(array $item, object $card, array $inventory, ?object $approval, float $equivalent): void
@@ -180,8 +180,8 @@ class StepMaterials
 
                 return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
             });
-            $row = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 3),
-                'installed' => round($quantity, 3), 'invalid' => $matches->count() - $valid->count()];
+            $row = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
+                'installed' => round($quantity, 4), 'invalid' => $matches->count() - $valid->count()];
             if ($includeIdentifiers) {
                 $row['bound_identifiers'] = $matches->map(fn ($part) => $part->material_lot_id
                     ? ($inventory['lotInfo']->get($part->material_lot_id)['identifier'] ?? null)
@@ -240,11 +240,11 @@ class StepMaterials
 
     private function floorUnits(float $quantity): int
     {
-        return (int) floor($quantity * 1000 + 0.0000001);
+        return (int) floor($quantity * 10000 + 0.0000001);
     }
 
     private function units(float $quantity): int
     {
-        return (int) round($quantity * 1000);
+        return (int) round($quantity * 10000);
     }
 }

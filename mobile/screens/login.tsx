@@ -45,7 +45,7 @@ export function LoginScreen() {
   const setUser = useAuthStore((s) => s.setUser);
 
   const { t, i18n: i18nInst } = useTranslation();
-  const currentLng = (i18nInst.resolvedLanguage ?? 'en') as AppLocale;
+  const currentLng = (i18nInst.resolvedLanguage ?? 'zh-CN') as AppLocale;
 
   const onSelectLanguage = (lng: AppLocale) => {
     i18n.changeLanguage(lng);
@@ -294,7 +294,7 @@ const styles = StyleSheet.create({
     borderColor: `${colors.blocked}40`,
   },
   errorText: { fontSize: 12.5, fontFamily: fonts.mono.native.medium, letterSpacing: 0.3, color: colors.blocked, flex: 1 },
-  langRow: { flexDirection: 'row', justifyContent: 'center', gap: 8 },
+  langRow: { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', gap: 8 },
   langChip: {
     paddingVertical: 5,
     paddingHorizontal: 12,

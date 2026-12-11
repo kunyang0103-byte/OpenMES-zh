@@ -418,9 +418,10 @@ class DashboardDowntimeSectionTest extends TestCase
 
         $lineA = Line::factory()->create(['code' => 'A-1', 'tenant_id' => $tenantA->id]);
         $lineB = Line::factory()->create(['code' => 'B-1', 'tenant_id' => $tenantB->id]);
-        $reason = DowntimeReason::factory()->unplanned()->create(['name' => 'Breakdown']);
-        $this->stop($lineA, $reason, '07:00', '07:10', ['tenant_id' => $tenantA->id]);
-        $this->stop($lineB, $reason, '07:00', '08:00', ['tenant_id' => $tenantB->id]);
+        $reasonA = DowntimeReason::factory()->unplanned()->create(['name' => 'Breakdown', 'code' => 'BREAKDOWN', 'tenant_id' => $tenantA->id]);
+        $reasonB = DowntimeReason::factory()->unplanned()->create(['name' => 'Breakdown', 'code' => 'BREAKDOWN', 'tenant_id' => $tenantB->id]);
+        $this->stop($lineA, $reasonA, '07:00', '07:10', ['tenant_id' => $tenantA->id]);
+        $this->stop($lineB, $reasonB, '07:00', '08:00', ['tenant_id' => $tenantB->id]);
 
         $seenByA = $this->downtime($adminA);
         $this->assertSame(10, $seenByA['total_minutes']);

@@ -88,7 +88,7 @@ class ProcessInspectionWorkflowTest extends TestCase
 
     public function test_signed_concession_clears_only_the_signed_ng_and_is_visible_in_shipped_trace(): void
     {
-        $this->launch();
+        $this->launch(['mode' => 'direct_recheck', 'allow_concession' => true]);
         $this->record($this->values('15.2'))->assertOk();
         $this->requiredPhotos();
         $this->photo('screw_1_torque')->assertOk();
@@ -139,7 +139,7 @@ class ProcessInspectionWorkflowTest extends TestCase
 
     public function test_ipqc_concession_releases_only_the_signed_cycle(): void
     {
-        $this->launch();
+        $this->launch(['mode' => 'direct_recheck', 'allow_concession' => true]);
         $quality = app(UnitQualityService::class);
         $quality->ipqc($this->unit, 2, false, false, 'First inspection failed', $this->fixture['users']['quality'], $this->station);
         $card = Execution::card($this->unit);

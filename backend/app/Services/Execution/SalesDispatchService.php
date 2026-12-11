@@ -46,6 +46,7 @@ class SalesDispatchService
             Execution::order($unit->work_order_id, $actor);
             $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
             app(FinishedGoodsService::class)->assertStored($unit);
+            BadPartWorkflowService::assertNoOpenCases($unit);
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
             Execution::require($unit->serial_no === $row['serial'] && $unit->workOrder->product_type_id === $line->product_type_id
@@ -170,6 +171,10 @@ class SalesDispatchService
 
     private function units(?Pallet $pallet, ?UnitCarton $carton, bool $lock = false)
     {
+        if ((! $pallet || ! $pallet->id) && (! $carton || ! $carton->id)) {
+            return collect();
+        }
+
         return SerialUnit::where('status', '!=', SerialUnit::STATUS_SCRAPPED)
             ->when($pallet, fn ($q) => $q->where(fn ($where) => $where->where('pallet_id', $pallet->id)
                 ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id'))))
@@ -184,6 +189,7 @@ class SalesDispatchService
             if (! $unit->workOrder?->execution_release_id) {
                 continue;
             }
+            BadPartWorkflowService::assertNoOpenCases($unit);
             $card = Execution::card($unit);
             Execution::require(DB::table('execution_dispatch_units as d')->join('stock_documents as s', 's.id', '=', 'd.issue_document_id')
                 ->where('d.card_id', $card->id)->where('s.status', StockDocument::STATUS_POSTED)->exists(),

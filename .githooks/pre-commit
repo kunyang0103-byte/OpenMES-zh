@@ -24,7 +24,7 @@ if [ -n "$STAGED_MODULES" ]; then
 fi
 
 # ── CI test gate ─────────────────────────────────────────────────────────────
-# Run the SAME suite GitHub Actions runs on PRs to develop/main
+# Run the SAME core gates GitHub Actions runs on PRs to develop/main
 # (.github/workflows/tests.yml), so a commit that would turn CI red never
 # leaves the machine. Enabled by `composer install` (sets core.hooksPath).
 #
@@ -39,20 +39,13 @@ fi
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT/backend" || exit 1
 
-# No PHP or Node on this machine (everything runs in Docker)? Run the same
-# commands in containers instead, so the gate still runs rather than failing on
-# "command not found". Same versions as CI: PHP 8.3 (the app's own image, which
-# carries the extensions) and Node 20. The repository is mounted as-is, so the
-# local vendor/ and node_modules/ are used. Override the images with
-# OPENMES_HOOK_PHP_IMAGE / OPENMES_HOOK_NODE_IMAGE.
-#
-# The npm fallback is meant for Linux hosts: node_modules/ holds native,
-# platform-specific packages (Rollup, esbuild), so one installed on macOS or
-# Windows does not load in the Linux container. There, install Node instead.
 in_docker() {
+    local workdir="$1"
+    shift
     docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-        -v "$ROOT":/w -w /w/backend --entrypoint "" "$@"
+        -v "$ROOT":/w -w "$workdir" --entrypoint "" "$@"
 }
+
 if command -v npm >/dev/null 2>&1; then
     npm() { command npm "$@"; }
 elif command -v docker >/dev/null 2>&1; then
@@ -61,24 +54,78 @@ elif command -v docker >/dev/null 2>&1; then
         echo "pre-commit: note - node_modules installed on $(uname -s) may not load in the Linux container;"
         echo "            if the frontend tests fail to start, install Node or skip with SKIP_TESTS=1."
     fi
-    npm() { in_docker "${OPENMES_HOOK_NODE_IMAGE:-node:20}" npm "$@"; }
+    npm() { in_docker /w/backend "${OPENMES_HOOK_NODE_IMAGE:-node:20}" npm "$@"; }
 else
     echo "pre-commit: neither npm nor docker is available - install one, or skip with SKIP_TESTS=1."
     exit 1
 fi
+
+if command -v node >/dev/null 2>&1; then
+    node_at_root() { (cd "$ROOT" && command node "$@"); }
+elif command -v docker >/dev/null 2>&1; then
+    node_at_root() { in_docker /w "${OPENMES_HOOK_NODE_IMAGE:-node:20}" node "$@"; }
+else
+    echo "pre-commit: neither node nor docker is available - install one, or skip with SKIP_TESTS=1."
+    exit 1
+fi
+
 if command -v php >/dev/null 2>&1; then
     php() { command php "$@"; }
 elif command -v docker >/dev/null 2>&1; then
     echo "pre-commit: php not found - running it in Docker (${OPENMES_HOOK_PHP_IMAGE:-ghcr.io/mes-open/openmes:latest})."
-    php() { in_docker "${OPENMES_HOOK_PHP_IMAGE:-ghcr.io/mes-open/openmes:latest}" php "$@"; }
+    php() { in_docker /w/backend "${OPENMES_HOOK_PHP_IMAGE:-ghcr.io/mes-open/openmes:latest}" php "$@"; }
 else
     echo "pre-commit: neither php nor docker is available - install one, or skip with SKIP_TESTS=1."
     exit 1
 fi
 
-# Inertia feature tests need a Vite manifest (same reason CI builds assets).
+STAGED_FILES="$(git -C "$ROOT" diff --cached --name-only)"
+
+# Pint style check on staged PHP files.
+STAGED_PHP=()
+while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    rel="${file#backend/}"
+    if [ -f "$rel" ]; then
+        STAGED_PHP+=("$rel")
+    fi
+done < <(git -C "$ROOT" diff --cached --name-only --diff-filter=ACMR -- 'backend/*.php')
+
+if [ "${#STAGED_PHP[@]}" -gt 0 ]; then
+    echo "pre-commit: running Pint on ${#STAGED_PHP[@]} staged PHP file(s)..."
+    php vendor/bin/pint --test "${STAGED_PHP[@]}" || {
+        echo ""
+        echo "pre-commit: PINT STYLE CHECK FAILED - run 'cd backend && ./vendor/bin/pint --dirty' to fix."
+        exit 1
+    }
+fi
+
+# zh-CN i18n parity check.
+if [ -f "$ROOT/scripts/verify-zh-i18n.mjs" ]; then
+    echo "pre-commit: running zh-CN i18n check (node scripts/verify-zh-i18n.mjs)..."
+    node_at_root scripts/verify-zh-i18n.mjs || {
+        echo ""
+        echo "pre-commit: ZH-CN I18N CHECK FAILED - commit aborted."
+        exit 1
+    }
+elif [ "${CI:-}" = "true" ]; then
+    echo "pre-commit: scripts/verify-zh-i18n.mjs missing in CI mode."
+    exit 1
+else
+    echo "pre-commit: note - scripts/verify-zh-i18n.mjs not found; skipping i18n script."
+fi
+
+# Inertia feature tests need a fresh Vite manifest whenever frontend sources
+# or Vite configuration are staged (prevents testing against stale builds).
+NEEDS_VITE_BUILD=0
 if [ ! -f public/build/manifest.json ]; then
-    echo "pre-commit: no Vite manifest - running npm run build..."
+    NEEDS_VITE_BUILD=1
+elif printf '%s\n' "$STAGED_FILES" | grep -qE '^(backend/resources/|packages/|backend/vite\.config\.)'; then
+    NEEDS_VITE_BUILD=1
+fi
+
+if [ "$NEEDS_VITE_BUILD" = "1" ]; then
+    echo "pre-commit: building Vite assets (missing manifest or staged frontend changes)..."
     npm run build || exit 1
 fi
 

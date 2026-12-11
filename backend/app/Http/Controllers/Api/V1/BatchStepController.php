@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Exceptions\InsufficientStockException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\V1\AssignBatchStepWorkstationRequest;
 use App\Http\Requests\Api\V1\CompleteBatchStepRequest;
@@ -10,6 +11,7 @@ use App\Services\IssueService;
 use App\Services\WorkOrder\BatchService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class BatchStepController extends Controller
 {
@@ -32,13 +34,14 @@ class BatchStepController extends Controller
                 'message' => 'Step started successfully',
                 'data' => $step->load(['startedBy', 'batch.workOrder']),
             ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'errors' => [
-                    'step' => [$e->getMessage()],
-                ],
-            ], 422);
+        } catch (InsufficientStockException|\DomainException|\InvalidArgumentException $e) {
+            return $this->stepDomainError($e);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -58,13 +61,14 @@ class BatchStepController extends Controller
                 'message' => 'Step completed successfully',
                 'data' => $step->load(['completedBy', 'batch.workOrder']),
             ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'errors' => [
-                    'step' => [$e->getMessage()],
-                ],
-            ], 422);
+        } catch (InsufficientStockException|\DomainException|\InvalidArgumentException $e) {
+            return $this->stepDomainError($e);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -81,11 +85,14 @@ class BatchStepController extends Controller
                 'message' => 'Workstation assigned successfully',
                 'data' => $step->load(['workstation', 'workstationType', 'assignedBy']),
             ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'message' => $e->getMessage(),
-                'errors' => ['step' => [$e->getMessage()]],
-            ], 422);
+        } catch (\DomainException|\InvalidArgumentException $e) {
+            return $this->stepDomainError($e);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -149,13 +156,29 @@ class BatchStepController extends Controller
                     'work_order_blocked' => $issue->blocks_work_order,
                 ],
             ], 201);
-        } catch (\Exception $e) {
+        } catch (\DomainException|\InvalidArgumentException $e) {
             return response()->json([
                 'message' => 'Failed to report issue',
                 'errors' => [
                     'issue' => [$e->getMessage()],
                 ],
             ], 422);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
+    }
+
+    private function stepDomainError(\Throwable $e): JsonResponse
+    {
+        return response()->json([
+            'message' => $e->getMessage(),
+            'errors' => [
+                'step' => [$e->getMessage()],
+            ],
+        ], 422);
     }
 }

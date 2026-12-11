@@ -8,12 +8,18 @@ use App\Http\Requests\ResolveIssueRequest;
 use App\Http\Requests\SetDispositionRequest;
 use App\Http\Requests\StoreIssueActionRequest;
 use App\Http\Requests\UpdateIssueActionRequest;
+use App\Http\Requests\UpdateIssueRequest;
 use App\Models\Issue;
 use App\Models\IssueAction;
+use App\Models\Line;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Rules\VisibleToCaller;
 use App\Services\IssueService;
 use App\Services\Quality\IssueActionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class IssueController extends Controller
 {
@@ -26,25 +32,62 @@ class IssueController extends Controller
      */
     public function index(Request $request): JsonResponse
     {
+        $this->authorize('viewAny', WorkOrder::class);
+
         $request->validate([
-            'line_id' => ['nullable', 'integer', 'exists:lines,id'],
-            'work_order_id' => ['nullable', 'integer', 'exists:work_orders,id'],
+            'line_id' => ['bail', 'nullable', 'integer', VisibleToCaller::line()],
+            'work_order_id' => ['bail', 'nullable', 'integer', new VisibleToCaller(fn () => WorkOrder::query())],
             'status' => ['nullable', 'string', 'in:OPEN,ACKNOWLEDGED,RESOLVED,CLOSED'],
         ]);
 
+        if ($request->filled('line_id')) {
+            $line = Line::findOrFail($request->integer('line_id'));
+            $this->authorize('view', $line);
+        }
+
+        if ($request->filled('work_order_id')) {
+            $workOrder = WorkOrder::findOrFail($request->integer('work_order_id'));
+            $this->authorize('view', $workOrder);
+        }
+
+        $user = $request->user();
+        $isManager = $user->hasAnyRole(['Admin', 'Supervisor']);
+
         $query = Issue::with(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep'])
+            ->where(function ($q) use ($user, $isManager) {
+                $q->whereHas('workOrder', function ($wo) use ($user, $isManager) {
+                    if (! $isManager) {
+                        $wo->whereIn('line_id', $user->lines()->pluck('lines.id'));
+                    }
+                });
+
+                if ($isManager) {
+                    $q->orWhere(function ($nonWo) {
+                        $nonWo->whereNull('work_order_id')
+                            ->where(function ($sub) {
+                                $sub->whereHas('material')
+                                    ->orWhereHas('productionDowntime')
+                                    ->orWhere(function ($typeOnly) {
+                                        $typeOnly->whereNull('material_id')
+                                            ->whereNull('production_downtime_id')
+                                            ->whereHas('issueType');
+                                    });
+                            });
+                    });
+                }
+            })
             ->orderBy('reported_at', 'desc');
 
         // Filter by line_id
         if ($request->filled('line_id')) {
             $query->whereHas('workOrder', function ($q) use ($request) {
-                $q->where('line_id', $request->line_id);
+                $q->where('line_id', $request->integer('line_id'));
             });
         }
 
         // Filter by work_order_id
         if ($request->filled('work_order_id')) {
-            $query->where('work_order_id', $request->work_order_id);
+            $query->where('work_order_id', $request->integer('work_order_id'));
         }
 
         // Filter by status
@@ -70,6 +113,8 @@ class IssueController extends Controller
      */
     public function show(Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         $issue->load(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']);
 
         return response()->json([
@@ -83,6 +128,9 @@ class IssueController extends Controller
     public function store(CreateIssueRequest $request): JsonResponse
     {
         $data = $request->validated();
+        $workOrder = WorkOrder::findOrFail($data['work_order_id']);
+        $this->authorize('view', $workOrder);
+
         $data['reported_by_id'] = $request->user()->id;
 
         $issue = $this->issueService->createIssue($data);
@@ -98,7 +146,16 @@ class IssueController extends Controller
      */
     public function update(UpdateIssueRequest $request, Issue $issue): JsonResponse
     {
-        $issue->update($request->validated());
+        $this->authorizeIssue($issue, 'update');
+
+        $data = $request->validated();
+        if (! empty($data['assigned_to_id']) && ! User::whereKey($data['assigned_to_id'])->exists()) {
+            throw ValidationException::withMessages([
+                'assigned_to_id' => ['The selected assignee does not exist in your tenant.'],
+            ]);
+        }
+
+        $issue->update($data);
 
         return response()->json([
             'data' => $issue->fresh(['issueType', 'reportedBy', 'assignedTo', 'workOrder', 'batchStep']),
@@ -111,6 +168,8 @@ class IssueController extends Controller
      */
     public function acknowledge(Issue $issue, Request $request): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         try {
             $updatedIssue = $this->issueService->acknowledgeIssue($issue, $request->user()->id);
 
@@ -130,6 +189,8 @@ class IssueController extends Controller
      */
     public function resolve(ResolveIssueRequest $request, Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         try {
             $updatedIssue = $this->issueService->resolveIssue(
                 $issue,
@@ -152,6 +213,8 @@ class IssueController extends Controller
      */
     public function close(Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         try {
             $updatedIssue = $this->issueService->closeIssue($issue);
 
@@ -172,6 +235,8 @@ class IssueController extends Controller
      */
     public function disposition(SetDispositionRequest $request, Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue, 'view', requireSupervisorOrAdmin: true);
+
         $updated = $this->issueService->setDisposition($issue, $request->validated(), $request->user()->id);
 
         return response()->json([
@@ -185,6 +250,8 @@ class IssueController extends Controller
      */
     public function actions(Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         return response()->json([
             'data' => $this->serializeActions($issue),
         ]);
@@ -195,7 +262,16 @@ class IssueController extends Controller
      */
     public function storeAction(StoreIssueActionRequest $request, Issue $issue, IssueActionService $service): JsonResponse
     {
-        $service->create($issue, $request->validated());
+        $this->authorizeIssue($issue, 'view', requireSupervisorOrAdmin: true);
+
+        $data = $request->validated();
+        if (! empty($data['assigned_to_id']) && ! User::whereKey($data['assigned_to_id'])->exists()) {
+            throw ValidationException::withMessages([
+                'assigned_to_id' => ['The selected assignee does not exist in your tenant.'],
+            ]);
+        }
+
+        $service->create($issue, $data);
 
         return response()->json([
             'data' => $this->serializeActions($issue->fresh()),
@@ -207,7 +283,17 @@ class IssueController extends Controller
      */
     public function updateAction(UpdateIssueActionRequest $request, IssueAction $action, IssueActionService $service): JsonResponse
     {
+        $issue = $action->issue;
+        abort_if($issue === null, 404);
+        $this->authorizeIssue($issue, 'view', requireSupervisorOrAdmin: true);
+
         $data = $request->validated();
+        if (! empty($data['assigned_to_id']) && ! User::whereKey($data['assigned_to_id'])->exists()) {
+            throw ValidationException::withMessages([
+                'assigned_to_id' => ['The selected assignee does not exist in your tenant.'],
+            ]);
+        }
+
         $status = $data['status'] ?? null;
         unset($data['status']); // status is a lifecycle transition, not a free field.
 
@@ -266,10 +352,13 @@ class IssueController extends Controller
     public function lineStats(Request $request): JsonResponse
     {
         $request->validate([
-            'line_id' => ['required', 'integer', 'exists:lines,id'],
+            'line_id' => ['bail', 'required', 'integer', VisibleToCaller::line()],
         ]);
 
-        $stats = $this->issueService->getLineIssueStats($request->line_id);
+        $line = Line::findOrFail($request->integer('line_id'));
+        $this->authorize('view', $line);
+
+        $stats = $this->issueService->getLineIssueStats($line->id);
 
         return response()->json([
             'data' => $stats,
@@ -281,11 +370,56 @@ class IssueController extends Controller
      */
     public function destroy(Request $request, Issue $issue): JsonResponse
     {
+        $this->authorizeIssue($issue);
+
         if (! $request->user()->hasRole('Admin')) {
             return response()->json(['message' => 'Forbidden'], 403);
         }
         $issue->delete();
 
         return response()->json(['message' => 'Issue deleted']);
+    }
+
+    /**
+     * Enforce tenant visibility and parent work-order/line authorization for an issue.
+     */
+    private function authorizeIssue(Issue $issue, string $workOrderAbility = 'view', bool $requireSupervisorOrAdmin = false): void
+    {
+        $user = request()->user();
+        abort_if($user === null, 401);
+
+        if ($requireSupervisorOrAdmin && ! $user->hasAnyRole(['Admin', 'Supervisor'])) {
+            abort(403, 'Forbidden');
+        }
+
+        if ($issue->work_order_id !== null) {
+            $workOrder = $issue->workOrder;
+            abort_if($workOrder === null, 404);
+            $this->authorize($workOrderAbility, $workOrder);
+
+            return;
+        }
+
+        if ($issue->material_id !== null) {
+            abort_if($issue->material === null, 404);
+            abort_unless($user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('view issues'), 403);
+
+            return;
+        }
+
+        if ($issue->production_downtime_id !== null) {
+            $downtime = $issue->productionDowntime;
+            abort_if($downtime === null, 404);
+            if ($downtime->line_id !== null && $downtime->line !== null) {
+                $this->authorize('view', $downtime->line);
+            } else {
+                abort_unless($user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('view issues'), 403);
+            }
+
+            return;
+        }
+
+        abort_if($issue->issue_type_id !== null && $issue->issueType === null, 404);
+        abort_unless($user->hasAnyRole(['Admin', 'Supervisor']) || $user->can('view issues'), 403);
     }
 }

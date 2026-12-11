@@ -151,9 +151,9 @@ class MaterialVoucherService
                 'The scanned material and revision do not match the voucher line.');
             $totals = $this->lineTotals($this->transfers($voucher)->where('t.voucher_line_id', $line->id)
                 ->get(['t.*', 'a.primary_quantity', 'a.actual_quantity']));
-            $equivalent = $this->substitutes->projectMilliunits($approval, MaterialHandoffService::milliunits($quantity));
+            $equivalent = $this->substitutes->projectDecimilliunits($approval, MaterialHandoffService::decimilliunits($quantity));
             $issued = $voucher->voucher_type === Voucher::EMERGENCY_REISSUE ? $totals['netIssued'] : $totals['issued'];
-            Execution::require($issued->plus($equivalent)->isLessThanOrEqualTo($this->requestedMilliunits($line)),
+            Execution::require($issued->plus($equivalent)->isLessThanOrEqualTo($this->requestedDecimilliunits($line)),
                 'The issue quantity exceeds the outstanding voucher line quantity.');
 
             $transfer = $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId,
@@ -393,8 +393,8 @@ class MaterialVoucherService
     private function quantity(mixed $value, bool $allowZero = false): float
     {
         $quantity = is_numeric($value) ? (float) $value : NAN;
-        Execution::require(is_finite($quantity) && $quantity >= ($allowZero ? 0 : 0.001)
-            && $quantity <= 99999999999.999 && round($quantity, 3) === $quantity, 'Enter a valid quantity with up to three decimal places.');
+        Execution::require(is_finite($quantity) && $quantity >= ($allowZero ? 0 : 0.0001)
+            && $quantity <= 99999999999.9999 && round($quantity, 4) === $quantity, 'Enter a valid quantity with up to four decimal places.');
 
         return $quantity;
     }
@@ -406,9 +406,9 @@ class MaterialVoucherService
             ->where('t.work_order_id', $voucher->work_order_id)->where('l.tenant_id', $voucher->tenant_id)->where('l.voucher_id', $voucher->id);
     }
 
-    private function requestedMilliunits(VoucherLine $line): BigDecimal
+    private function requestedDecimilliunits(VoucherLine $line): BigDecimal
     {
-        return BigDecimal::of($line->qty_requested)->withPointMovedRight(3);
+        return BigDecimal::of($line->qty_requested)->withPointMovedRight(4);
     }
 
     private function lineTotals(Collection $transfers): array
@@ -417,10 +417,10 @@ class MaterialVoucherService
         $hasSigned = $hasWriteOff = false;
         $settled = true;
         foreach ($transfers as $transfer) {
-            $amounts = $this->handoff->transferMilliunits($transfer);
+            $amounts = $this->handoff->transferDecimilliunits($transfer);
             $signed = $amounts['initial_received'] !== null;
             $approval = $transfer->substitute_approval_id ? $transfer : null;
-            $project = fn (int $milliunits) => $this->substitutes->projectMilliunits($approval, $milliunits);
+            $project = fn (int $decimilliunits) => $this->substitutes->projectDecimilliunits($approval, $decimilliunits);
             $issued = $issued->plus($project($amounts['issued']))->simplified();
             $netIssued = $netIssued->plus($project($amounts['issued'] - $amounts['written_off'] - $amounts['returned']))->simplified();
             $received = $received->plus($project($amounts['received']))->simplified();
@@ -446,14 +446,14 @@ class MaterialVoucherService
         $settled = $fullyReceived = true;
         foreach ($lines as $line) {
             $totals = $this->lineTotals($transfers->get($line->id, collect()));
-            $requested = $this->requestedMilliunits($line);
+            $requested = $this->requestedDecimilliunits($line);
             $shortage = $totals['shortage'];
             if ($emergency) {
                 $remaining = BigRational::of($requested)->minus($totals['received'])->plus($totals['returned']);
                 $fullyReceived = $fullyReceived && $remaining->isZero();
                 $shortage = BigRational::max(0, BigRational::min($remaining, $shortage->plus($totals['returned'])));
             }
-            $display = fn (BigRational $amount) => (string) $amount->dividedBy(1000)->toScale(4, RoundingMode::HalfUp);
+            $display = fn (BigRational $amount) => (string) $amount->dividedBy(10000)->toScale(4, RoundingMode::HalfUp);
             $line->fill([
                 'qty_issued' => $display($totals['issued']),
                 'qty_received' => $display($totals['received']),

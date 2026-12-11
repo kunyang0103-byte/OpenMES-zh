@@ -6,6 +6,7 @@ use App\Enums\DowntimeKind;
 use App\Models\DowntimeReason;
 use App\Models\Line;
 use App\Models\ProductionDowntime;
+use App\Models\Shift;
 use App\Services\Production\OeeCalculationService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -109,11 +110,48 @@ class OeeCalculationServiceTest extends TestCase
 
     public function test_calculate_all_skips_lines_with_zero_planned(): void
     {
-        // Mock a line with no shifts and override default by... actually,
-        // since default is 480, easiest is to verify calculateForDate returns
-        // null only when planned == 0. We can't easily produce that here,
-        // so this just documents the guard.
-        $this->assertTrue(true); // guard documented in OeeCalculationService.php:27-29
+        // A shift shorter than one full minute yields 0 planned minutes without
+        // triggering the overnight wrap guard (end > start, diffInMinutes == 0).
+        $zeroShift = Shift::create([
+            'name' => 'Zero Planned Shift',
+            'code' => 'ZERO',
+            'start_time' => '08:00:00',
+            'end_time' => '08:00:30',
+            'line_id' => $this->line->id,
+            'is_active' => true,
+        ]);
+
+        $activeLine = Line::factory()->create(['is_active' => true]);
+
+        $this->assertNull($this->service->calculateForDate($this->line, $this->date, $zeroShift));
+        $this->assertNull($this->service->calculateForDate($this->line, $this->date));
+
+        $records = $this->service->calculateAll($this->date);
+
+        $this->assertCount(1, $records);
+        $this->assertSame($activeLine->id, $records[0]->line_id);
+        $this->assertDatabaseMissing('oee_records', [
+            'line_id' => $this->line->id,
+            'record_date' => $this->date->toDateString(),
+        ]);
+        $this->assertDatabaseHas('oee_records', [
+            'line_id' => $activeLine->id,
+            'record_date' => $this->date->toDateString(),
+            'planned_minutes' => 480,
+        ]);
+    }
+
+    public function test_zero_net_planned_after_planned_downtime_returns_null_availability_and_oee(): void
+    {
+        $this->logDowntime(DowntimeKind::Planned, 480);
+
+        $record = $this->service->calculateForDate($this->line, $this->date);
+
+        $this->assertNotNull($record);
+        $this->assertSame(0, $record->planned_minutes);
+        $this->assertSame(0, $record->operating_minutes);
+        $this->assertNull($record->availability_pct);
+        $this->assertNull($record->oee_pct);
     }
 
     public function test_get_loss_minutes_includes_unplanned_and_changeover_only(): void

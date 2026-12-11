@@ -267,7 +267,7 @@ class ErpWorkOrderControlTest extends TestCase
         );
     }
 
-    public function test_applying_a_cancellation_on_an_order_held_for_a_change_is_refused(): void
+    public function test_applying_a_cancellation_on_an_order_held_for_a_change_succeeds(): void
     {
         $order = $this->order(WorkOrder::STATUS_IN_PROGRESS);
         $id = $this->api()->postJson("/api/v1/erp/work-orders/{$order->id}/cancel")->json('data.change_request_id');
@@ -278,10 +278,13 @@ class ErpWorkOrderControlTest extends TestCase
 
         $this->actingAs($supervisor)
             ->post("/admin/work-order-change-requests/{$id}/apply")
-            ->assertSessionHas('error');
+            ->assertSessionHas('success');
 
-        $this->assertSame(WorkOrder::STATUS_CHANGE_HOLD, $order->fresh()->status);
-        $this->assertSame(ChangeRequestStatus::Approved, WorkOrderChangeRequest::find($id)->status);
+        $this->assertSame(WorkOrder::STATUS_CANCELLED, $order->fresh()->status);
+        $cr = WorkOrderChangeRequest::find($id);
+        $this->assertSame(ChangeRequestStatus::Applied, $cr->status);
+        $this->assertSame(['status' => WorkOrder::STATUS_CHANGE_HOLD], $cr->previous_values);
+        $this->assertSame($supervisor->id, $cr->applied_by_id);
     }
 
     public function test_cancel_of_a_finished_order_answers_409_with_its_status(): void

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Enums\PalletStatus;
 use App\Models\Batch;
 use App\Models\Customer;
 use App\Models\Line;
@@ -69,7 +70,12 @@ class EnrichedAfterSalesTraceTest extends TestCase
     {
         $tenant = $this->actor->tenant_id;
         $this->actingAs($this->actor);
-        $pallet = Pallet::factory()->shipped()->create(['work_order_id' => $this->order->id, 'pallet_no' => 'PAL-TRACE']);
+        $pallet = Pallet::factory()->closed()->create([
+            'work_order_id' => $this->order->id,
+            'pallet_no' => 'PAL-TRACE',
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $pallet->update(['status' => PalletStatus::Shipped->value]);
         $carton = UnitCarton::factory()->closed()->create(['pallet_id' => $pallet->id, 'carton_no' => 'CARTON-TRACE']);
         $shipped = SerialUnit::factory()->create([
             'work_order_id' => $this->order->id, 'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now(),
@@ -339,7 +345,13 @@ class EnrichedAfterSalesTraceTest extends TestCase
     public function test_after_sales_pdf_quantity_counts_only_the_authorized_shipped_unit(): void
     {
         $this->actingAs($this->actor);
-        $pallet = Pallet::factory()->shipped()->create(['work_order_id' => $this->order->id, 'pallet_no' => 'PAL-MIXED', 'qty' => 3]);
+        $pallet = Pallet::factory()->closed()->create([
+            'work_order_id' => $this->order->id,
+            'pallet_no' => 'PAL-MIXED',
+            'qty' => 3,
+            'quality_status' => Pallet::QUALITY_PASS,
+        ]);
+        $pallet->update(['status' => PalletStatus::Shipped->value]);
         $unit = SerialUnit::factory()->create(['status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now(), 'pallet_id' => $pallet->id]);
         SerialUnit::factory()->create(['pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_COMPLETED]);
         SerialUnit::factory()->create(['pallet_id' => $pallet->id, 'status' => SerialUnit::STATUS_SHIPPED, 'shipped_at' => now()]);

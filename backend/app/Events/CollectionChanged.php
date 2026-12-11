@@ -38,6 +38,7 @@ class CollectionChanged implements ShouldBroadcastNow
         public string|int|null $tenantKey = null,
         public array $partitions = [],
         public bool $base = true,
+        public ?int $seq = null,
     ) {}
 
     public function broadcastOn(): array
@@ -60,6 +61,10 @@ class CollectionChanged implements ShouldBroadcastNow
 
     public function broadcastWith(): array
     {
-        return ['op' => $this->op, 'row' => $this->row];
+        return [
+            'op' => $this->op,
+            'row' => $this->row,
+            'seq' => $this->seq ??= \App\Sync\CollectionBroadcaster::nextSequence(),
+        ];
     }
 }

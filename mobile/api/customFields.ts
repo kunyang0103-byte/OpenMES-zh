@@ -1,22 +1,8 @@
 import { api } from './client';
-import type { CustomFieldDefinition } from '@/types/api';
-
-/**
- * Custom-field *definitions* (read-only on mobile in v1). Reuses the Reverb
- * collection snapshot endpoint, which is tenant-scoped server-side.
- *
- * Caveat: the snapshot serves the `config` column as a raw JSON *string*
- * (DB::table query, no Eloquent casts), so we JSON.parse it here. See the note
- * in OpenMes/app/Sync/ShapeRegistry.php.
- */
-interface CollectionSnapshot<T> {
-  rows: T[];
-  channel: string;
-  at: number;
-}
+import type { ApiEnvelope, CustomFieldDefinition } from '@/types/api';
 
 type RawDefinition = Omit<CustomFieldDefinition, 'config' | 'required' | 'is_active'> & {
-  config: string | CustomFieldDefinition['config'] | null;
+  config: string | CustomFieldDefinition['config'] | unknown[] | null;
   required: boolean | number;
   is_active: boolean | number;
 };
@@ -25,12 +11,15 @@ function normalize(row: RawDefinition): CustomFieldDefinition {
   let config: CustomFieldDefinition['config'] = null;
   if (typeof row.config === 'string') {
     try {
-      config = row.config ? JSON.parse(row.config) : null;
+      const parsed = row.config ? JSON.parse(row.config) : null;
+      config = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as CustomFieldDefinition['config'])
+        : null;
     } catch {
       config = null;
     }
-  } else {
-    config = row.config ?? null;
+  } else if (row.config && typeof row.config === 'object' && !Array.isArray(row.config)) {
+    config = row.config as CustomFieldDefinition['config'];
   }
 
   return {
@@ -49,9 +38,9 @@ export const listCustomFieldDefinitions = (
   entityType?: string,
 ): Promise<CustomFieldDefinition[]> =>
   api
-    .get<CollectionSnapshot<RawDefinition>>('/api/collections/custom_field_definitions')
+    .get<ApiEnvelope<RawDefinition[]>>('/api/v1/custom-fields')
     .then((r) =>
-      r.data.rows
+      r.data.data
         .map(normalize)
         .filter((d) => d.is_active && (!entityType || d.entity_type === entityType))
         .sort((a, b) => a.position - b.position || a.id - b.id),

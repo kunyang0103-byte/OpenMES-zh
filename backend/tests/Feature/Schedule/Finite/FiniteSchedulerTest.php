@@ -362,9 +362,9 @@ class FiniteSchedulerTest extends TestCase
         $ops = $this->opsFor($this->schedule(), $order);
 
         $this->assertSame([20, 30], array_column($ops, 'step_number'));
-        // 120 min estimate, 60 already elapsed → holds the line 06:00–07:00.
-        $this->assertEquals($this->at('2026-10-12 07:00'), $ops[0]['planned_end_at']);
-        $this->assertEquals($this->at('2026-10-12 07:00'), $ops[1]['planned_start_at']);
+        // 120 min estimate; 05:00 start falls before the 06:00–14:00 shift (0 working min elapsed) → holds 06:00–08:00.
+        $this->assertEquals($this->at('2026-10-12 08:00'), $ops[0]['planned_end_at']);
+        $this->assertEquals($this->at('2026-10-12 08:00'), $ops[1]['planned_start_at']);
     }
 
     public function test_the_same_data_always_yields_the_same_plan(): void

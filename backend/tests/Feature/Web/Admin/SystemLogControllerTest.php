@@ -6,6 +6,7 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
 use Inertia\Testing\AssertableInertia;
 use Spatie\Permission\Models\Role;
@@ -17,9 +18,11 @@ class SystemLogControllerTest extends TestCase
 
     private User $admin;
 
-    private string $logPath;
+    private string $tempStoragePath = '';
 
-    private bool $createdLogsDir = false;
+    private string $originalStoragePath = '';
+
+    private string $logPath = '';
 
     protected function setUp(): void
     {
@@ -31,19 +34,29 @@ class SystemLogControllerTest extends TestCase
         $this->admin = User::factory()->create();
         $this->admin->assignRole('Admin');
 
-        $logsDir = storage_path('logs');
-        if (! is_dir($logsDir)) {
-            mkdir($logsDir, 0755, true);
-            $this->createdLogsDir = true;
-        }
+        $this->originalStoragePath = app()->storagePath();
+        $this->tempStoragePath = sys_get_temp_dir().'/openmes-system-log-test-'.bin2hex(random_bytes(8));
+        mkdir($this->tempStoragePath.'/logs', 0755, true);
+        mkdir($this->tempStoragePath.'/framework/views', 0755, true);
+
+        app()->useStoragePath($this->tempStoragePath);
+        config([
+            'logging.channels.single.path' => $this->tempStoragePath.'/logs/laravel.log',
+            'logging.channels.daily.path' => $this->tempStoragePath.'/logs/laravel.log',
+            'view.compiled' => $this->tempStoragePath.'/framework/views',
+        ]);
 
         $this->logPath = storage_path('logs/laravel-'.today()->format('Y-m-d').'.log');
     }
 
     protected function tearDown(): void
     {
-        if (is_file($this->logPath)) {
-            @unlink($this->logPath);
+        if ($this->originalStoragePath !== '') {
+            app()->useStoragePath($this->originalStoragePath);
+        }
+
+        if ($this->tempStoragePath !== '' && is_dir($this->tempStoragePath)) {
+            File::deleteDirectory($this->tempStoragePath);
         }
 
         parent::tearDown();
@@ -179,6 +192,8 @@ class SystemLogControllerTest extends TestCase
 
     public function test_app_log_reader_parses_laravel_format(): void
     {
+        $this->assertStringStartsWith($this->tempStoragePath, $this->logPath);
+
         $today = today()->format('Y-m-d');
         $logLine = "[{$today} 10:30:00] testing.ERROR: Sample error message for the reader {\"context\":\"yes\"}\n";
         file_put_contents($this->logPath, $logLine);
@@ -225,39 +240,24 @@ class SystemLogControllerTest extends TestCase
 
     public function test_app_log_empty_when_no_file(): void
     {
-        // Temporarily stash the host laravel.log so the controller has no fallback file.
-        $fallback = storage_path('logs/laravel.log');
-        $stashed = $fallback.'.systemlogtest.bak';
+        $this->assertFileDoesNotExist($this->logPath);
+        $this->assertFileDoesNotExist(storage_path('logs/laravel.log'));
 
-        if (is_file($this->logPath)) {
-            @unlink($this->logPath);
-        }
-        if (is_file($fallback)) {
-            @rename($fallback, $stashed);
-        }
+        $response = $this->actingAs($this->admin)
+            ->get(route('admin.logs.system', [
+                'tab' => 'app',
+                'date' => Carbon::now()->subYears(10)->format('Y-m-d'),
+            ]));
 
-        try {
-            $response = $this->actingAs($this->admin)
-                ->get(route('admin.logs.system', [
-                    'tab' => 'app',
-                    'date' => Carbon::now()->subYears(10)->format('Y-m-d'),
-                ]));
+        $response->assertStatus(200);
 
-            $response->assertStatus(200);
-
-            // No backing file → the controller returns an empty entries collection.
-            // The "No log entries match your filters." copy is rendered from this.
-            $response->assertInertia(
-                fn (AssertableInertia $page) => $page
-                    ->component('admin/logs/System')
-                    ->where('tab', 'app')
-                    ->has('entries', 0)
-            );
-        } finally {
-            if (is_file($stashed)) {
-                @rename($stashed, $fallback);
-            }
-        }
+        // No backing file inside the isolated temp logs directory -> empty entries.
+        $response->assertInertia(
+            fn (AssertableInertia $page) => $page
+                ->component('admin/logs/System')
+                ->where('tab', 'app')
+                ->has('entries', 0)
+        );
     }
 
     public function test_app_log_handles_multiline_stack_traces(): void

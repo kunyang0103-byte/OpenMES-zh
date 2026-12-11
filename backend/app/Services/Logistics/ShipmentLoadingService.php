@@ -615,9 +615,15 @@ class ShipmentLoadingService
             if ($pallet->quality_status !== Pallet::QUALITY_PASS) {
                 return __('Pallet :code is not released by quality yet.', ['code' => $pallet->pallet_no]);
             }
-            $held = SerialUnit::where('pallet_id', $pallet->id)->where('status', SerialUnit::STATUS_BLOCKED)->count();
+            $palletUnits = SerialUnit::where(fn ($q) => $q->where('pallet_id', $pallet->id)
+                ->orWhereIn('carton_id', UnitCarton::where('pallet_id', $pallet->id)->select('id')));
+            $held = (clone $palletUnits)->where('status', SerialUnit::STATUS_BLOCKED)->count();
             if ($held > 0) {
                 return __('Pallet :code carries :count held unit(s).', ['code' => $pallet->pallet_no, 'count' => $held]);
+            }
+            $scrapped = (clone $palletUnits)->where('status', SerialUnit::STATUS_SCRAPPED)->count();
+            if ($scrapped > 0) {
+                return "托盘 {$pallet->pallet_no} 包含 {$scrapped} 台已报废整机，禁止装车发运。";
             }
             // One of its cartons already went on this truck on its own.
             $looseHere = $shipment->items()

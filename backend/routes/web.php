@@ -89,6 +89,7 @@ if (! function_exists('registerImportRoutes')) {
         Route::get('/import/samples/{entity}', [DataImportController::class, 'sample'])->name('import.sample')
             ->where('entity', '[a-z0-9-]+');
         Route::post('/import/{entity}/upload', [DataImportController::class, 'upload'])->name('import.upload')
+            ->middleware('throttle:30,1')
             ->where('entity', '[a-z0-9-]+');
         Route::get('/import/{entity}/map/{token}', [DataImportController::class, 'map'])->name('import.map')
             ->where('entity', '[a-z0-9-]+')->where('token', '[A-Za-z0-9]{32}');
@@ -264,11 +265,11 @@ Route::middleware('auth')->group(function () {
         Route::post('/sample-data', [\App\Http\Controllers\Web\SettingsController::class, 'loadSampleData'])->name('sample-data')->middleware('role:Admin');
         // Admin-only settings export/import
         Route::get('/export', [\App\Http\Controllers\Web\SettingsController::class, 'exportSettings'])->name('export')->middleware('role:Admin');
-        Route::post('/import', [\App\Http\Controllers\Web\SettingsController::class, 'importSettings'])->name('import')->middleware('role:Admin');
+        Route::post('/import', [\App\Http\Controllers\Web\SettingsController::class, 'importSettings'])->name('import')->middleware(['role:Admin', 'throttle:30,1']);
         // Admin-only backup & recovery
         Route::post('/backups/full', [\App\Http\Controllers\Web\BackupController::class, 'createFullBackup'])->name('backups.full')->middleware('role:Admin');
         Route::post('/backups/data', [\App\Http\Controllers\Web\BackupController::class, 'createDataBackup'])->name('backups.data')->middleware('role:Admin');
-        Route::post('/backups/upload', [\App\Http\Controllers\Web\BackupController::class, 'uploadBackup'])->name('backups.upload')->middleware('role:Admin');
+        Route::post('/backups/upload', [\App\Http\Controllers\Web\BackupController::class, 'uploadBackup'])->name('backups.upload')->middleware(['role:Admin', 'throttle:30,1']);
         Route::get('/backups/download/{filename}', [\App\Http\Controllers\Web\BackupController::class, 'downloadBackup'])->name('backups.download')->middleware('role:Admin');
         Route::delete('/backups/{filename}', [\App\Http\Controllers\Web\BackupController::class, 'deleteBackup'])->name('backups.delete')->middleware('role:Admin');
         Route::post('/backups/restore/{filename}', [\App\Http\Controllers\Web\BackupController::class, 'restoreBackup'])->name('backups.restore')->middleware('role:Admin');
@@ -320,7 +321,7 @@ Route::middleware('auth')->group(function () {
     Route::prefix('operator')->name('operator.')->middleware('role:Operator|Supervisor|Admin')->group(function () {
         require __DIR__.'/operator-handoff.php';
         Route::post('/execution/sampling-rule', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'publish']);
-        Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'record'])->whereNumber('inspection');
+        Route::post('/inspections/{inspection}/sampling', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'record'])->middleware('throttle:30,1')->whereNumber('inspection');
         Route::get('/inspections/{inspection}/sampling/photo', [\App\Http\Controllers\Web\Operator\ReceivingSamplingController::class, 'photo'])->whereNumber('inspection');
         Route::get('/execution', [\App\Http\Controllers\Web\Operator\ExecutionController::class, 'index'])->name('execution.index');
         Route::prefix('production-time')->name('production-time.')->controller(\App\Http\Controllers\Web\Operator\ProductionTimeController::class)->group(function () {
@@ -336,7 +337,7 @@ Route::middleware('auth')->group(function () {
             ->controller(\App\Http\Controllers\Web\Operator\InspectionActionController::class)->group(function () {
                 Route::get('/photos/{evidence}', 'photo')->whereNumber('evidence')->name('photo');
                 Route::get('/{unit}/{step}', 'show')->whereNumber(['unit', 'step'])->name('show');
-                Route::post('/{unit}', 'store')->whereNumber('unit')->name('store');
+                Route::post('/{unit}', 'store')->middleware('throttle:60,1')->whereNumber('unit')->name('store');
             });
         Route::post('/execution/{action}/signature', [\App\Http\Controllers\Web\Operator\UnitQualitySignatureController::class, 'prepare'])
             ->whereIn('action', \App\Services\Execution\UnitQualitySignature::ACTIONS)->middleware('throttle:30,1')->name('execution.signature');
@@ -345,11 +346,11 @@ Route::middleware('auth')->group(function () {
         Route::post('/execution/unit-label/{serialUnit}/reprint', [\App\Http\Controllers\Web\Operator\ExecutionUnitLabelController::class, 'reprint'])->whereNumber('serialUnit')->name('execution.unit-label.reprint');
         Route::prefix('execution/test-reports')->controller(\App\Http\Controllers\Web\Operator\TestReportController::class)->group(function () {
             Route::post('/tasks', 'open');
-            Route::post('/upload', 'upload');
+            Route::post('/upload', 'upload')->middleware('throttle:30,1');
             Route::post('/tasks/{task}/start', 'start')->whereUuid('task');
-            Route::post('/tasks/{task}/interrupt', 'interrupt')->whereUuid('task');
+            Route::post('/tasks/{task}/interrupt', 'interrupt')->middleware('throttle:30,1')->whereUuid('task');
             Route::post('/tasks/{task}/match', 'match')->whereUuid('task');
-            Route::post('/tasks/{task}/manual', 'manual')->whereUuid('task');
+            Route::post('/tasks/{task}/manual', 'manual')->middleware('throttle:30,1')->whereUuid('task');
             Route::post('/{report}/review', 'review')->whereNumber('report');
             Route::get('/{report}/original', 'original')->whereNumber('report');
         });
@@ -371,7 +372,7 @@ Route::middleware('auth')->group(function () {
             Route::post('/intake', 'intake')->name('intake');
             Route::post('/intake-delivery', 'intakeDelivery')->name('intake-delivery');
             Route::post('/{receipt}/review', 'review')->name('review')->whereNumber('receipt');
-            Route::post('/{receipt}/certificate', 'certificate')->name('certificate')->whereNumber('receipt');
+            Route::post('/{receipt}/certificate', 'certificate')->middleware('throttle:30,1')->name('certificate')->whereNumber('receipt');
             Route::post('/{receipt}/refresh-standard', 'refreshStandard')->name('refresh-standard')->whereNumber('receipt');
             Route::post('/purchase-lines/{purchaseLine}/standard', 'publishStandard')->name('publish-standard')->whereNumber('purchaseLine');
             Route::get('/{receipt}/label', 'label')->name('label')->whereNumber('receipt');
@@ -422,7 +423,7 @@ Route::middleware('auth')->group(function () {
         // Work-instruction checklist: tick / un-tick a step checklist item.
         Route::post('/batch-step/{batchStep}/checklist/{checklistItem}/toggle', [OperatorBatchController::class, 'toggleChecklistItem'])->name('batch-step.checklist.toggle');
         // Typed step outputs — operator records a value (incl. picture upload).
-        Route::post('/batch-step/{batchStep}/outputs/{output}', [OperatorBatchController::class, 'recordOutput'])->name('batch-step.outputs.record');
+        Route::post('/batch-step/{batchStep}/outputs/{output}', [OperatorBatchController::class, 'recordOutput'])->middleware('throttle:60,1')->name('batch-step.outputs.record');
         Route::get('/batch-step-output/{batchStepOutputValue}/file', [OperatorBatchController::class, 'showOutputFile'])->name('batch-step-output.file');
 
         Route::post('/issue', [OperatorIssueController::class, 'store'])->name('issue.store');
@@ -996,7 +997,7 @@ Route::middleware('auth')->group(function () {
         Route::get('/modules', [AdminModulesController::class, 'index'])->name('modules.index');
         Route::get('/modules/install', [AdminModulesController::class, 'install'])->name('modules.install');
         Route::get('/modules/store', [AdminModulesController::class, 'store'])->name('modules.store');
-        Route::post('/modules/upload', [AdminModulesController::class, 'upload'])->name('modules.upload');
+        Route::post('/modules/upload', [AdminModulesController::class, 'upload'])->middleware('throttle:30,1')->name('modules.upload');
         Route::post('/modules/{name}/enable', [AdminModulesController::class, 'enable'])->name('modules.enable');
         Route::post('/modules/{name}/disable', [AdminModulesController::class, 'disable'])->name('modules.disable');
         Route::delete('/modules/{name}', [AdminModulesController::class, 'destroy'])->name('modules.destroy');

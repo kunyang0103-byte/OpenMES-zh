@@ -18,7 +18,7 @@ final class DefaultUnitAliases
 {
     /** canonical unit => aliases (the canonical name itself included) */
     public const MAP = [
-        'pcs' => ['pcs', 'pc', 'piece', 'pieces', 'szt', 'sztuka', 'sztuk', 'units', 'unit', 'ea', 'each', 'st', 'stk', 'stück', 'stueck', 'C62', 'H87'],
+        'pcs' => ['pcs', 'pc', 'piece', 'pieces', 'szt', 'sztuka', 'sztuk', 'units', 'unit', 'ea', 'each', 'st', 'stk', 'stück', 'stueck', 'C62', 'H87', '个', '件'],
         'kg' => ['kg', 'KGM', 'kilogram', 'kilograms'],
         'g' => ['g', 'GRM', 'gram', 'grams'],
         // Not "ton": a US short ton is 907 kg, so it is no safe alias for t.

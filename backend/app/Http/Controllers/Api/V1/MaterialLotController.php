@@ -7,10 +7,16 @@ use App\Http\Requests\Api\V1\IndexMaterialLotRequest;
 use App\Http\Requests\Api\V1\MaterialLotWhereUsedRequest;
 use App\Models\BatchStep;
 use App\Models\BatchStepLotConsumption;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\MaterialSublot;
+use App\Models\StockMovement;
+use App\Services\Material\StockMovementService;
+use App\Services\Quality\MaterialLotStopService;
 use App\Services\Traceability\LotWhereUsedService;
 use App\Services\Traceability\TraceabilityService;
+use App\Services\Warehouse\WarehouseStockService;
+use App\Support\ModuleRegistry;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -191,22 +197,91 @@ class MaterialLotController extends Controller
                 ->where('parent_lot_id', $materialLot->id)],
         ]);
 
-        if (! $materialLot->isAvailable()) {
+        if (! $materialLot->isAvailable() || $materialLot->isExpired()) {
             return response()->json([
                 'message' => __('Lot is not available for consumption (status=:status).', ['status' => $materialLot->status]),
             ], 422);
         }
 
-        $quantity = (float) $data['quantity'];
+        $quantity = round((float) $data['quantity'], 4);
+        if ($quantity <= 0) {
+            return response()->json(['message' => '消耗数量必须大于 0。'], 422);
+        }
 
         try {
             $consumption = DB::transaction(function () use ($materialLot, $data, $quantity, $request) {
+                $material = $materialLot->material_id
+                    ? Material::whereKey($materialLot->material_id)->lockForUpdate()->first()
+                    : null;
+
                 $materialLot = MaterialLot::whereKey($materialLot->id)->lockForUpdate()->firstOrFail();
-                if (! $materialLot->isAvailable()) {
+                if (! $materialLot->isAvailable() || $materialLot->isExpired() || MaterialLotStopService::isStopped($materialLot->id)) {
                     throw new \DomainException(__('Lot is not available for consumption (status=:status).', ['status' => $materialLot->status]));
                 }
+
+                $warehouseStockService = app(WarehouseStockService::class);
+                $syncWarehouse = $materialLot->warehouse_id !== null
+                    && $material !== null
+                    && ModuleRegistry::isModuleEnabled('warehouse');
+                $blocksNegative = $warehouseStockService->blocksNegativeStock();
+
+                if ($syncWarehouse) {
+                    $bulkRow = $warehouseStockService->lockOrCreate([
+                        'warehouse_id' => $materialLot->warehouse_id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => null,
+                    ], $material->unit_of_measure);
+                    $lotRow = $warehouseStockService->lockOrCreate([
+                        'warehouse_id' => $materialLot->warehouse_id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => $materialLot->id,
+                    ], $material->unit_of_measure);
+
+                    if ($blocksNegative) {
+                        $bulkAvail = (float) ($bulkRow->getRawOriginal('quantity') ?? $bulkRow->quantity ?? 0);
+                        $lotWhAvail = (float) ($lotRow->getRawOriginal('quantity') ?? $lotRow->quantity ?? 0);
+                        if (round($bulkAvail - $quantity, 4) < 0 || round($lotWhAvail - $quantity, 4) < 0) {
+                            throw new \DomainException('仓库或批次库位库存不足，无法消耗。');
+                        }
+                    }
+                }
+
+                if ($blocksNegative && $material) {
+                    $globalAvail = (float) ($material->getRawOriginal('stock_quantity') ?? $material->stock_quantity ?? 0);
+                    if (round($globalAvail - $quantity, 4) < 0) {
+                        throw new \DomainException('物料全局库存不足，无法消耗。');
+                    }
+                }
+
                 // consume() throws on overflow — bubble up as 422.
                 $materialLot->consume($quantity);
+
+                if ($syncWarehouse) {
+                    $warehouseStockService->adjust([
+                        'warehouse_id' => $materialLot->warehouse_id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => $materialLot->id,
+                    ], -$quantity, $material->unit_of_measure);
+                    $warehouseStockService->adjust([
+                        'warehouse_id' => $materialLot->warehouse_id,
+                        'material_id' => $material->id,
+                        'material_lot_id' => null,
+                    ], -$quantity, $material->unit_of_measure);
+                }
+
+                if ($material) {
+                    app(StockMovementService::class)->record(
+                        material: $material,
+                        movementType: StockMovement::TYPE_CONSUME,
+                        signedQuantity: -$quantity,
+                        user: $request->user(),
+                        sourceType: StockMovement::SOURCE_BATCH_STEP,
+                        sourceId: (int) $data['batch_step_id'],
+                        reason: 'Consumed from lot '.$materialLot->lot_number,
+                        warehouseId: $materialLot->warehouse_id,
+                        adjustGlobal: true,
+                    );
+                }
 
                 $row = BatchStepLotConsumption::create([
                     'batch_step_id' => $data['batch_step_id'],

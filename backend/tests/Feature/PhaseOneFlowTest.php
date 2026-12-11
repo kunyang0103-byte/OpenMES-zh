@@ -153,7 +153,7 @@ class PhaseOneFlowTest extends TestCase
     public function test_factory_bind_only_is_mandatory_and_factory_consumables_use_vouchers(): void
     {
         $fixture = $this->fixture();
-        $materials = Material::factory()->count(3)->create(['is_active' => true]);
+        $materials = Material::factory()->count(3)->create(['is_active' => true, 'unit_of_measure' => 'pcs']);
         $design = ProcessInspectionFixture::design($fixture, [
             ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
             ['station' => 1, 'actions' => [['finish', 'finish_step', []]]],

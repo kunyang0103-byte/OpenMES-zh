@@ -89,7 +89,8 @@ COPY modules/ ./modules/
 COPY packages/ /var/www/packages/
 
 # Install PHP dependencies
-RUN composer install --no-dev --optimize-autoloader --no-interaction
+RUN composer install --no-dev --optimize-autoloader --no-interaction \
+    && composer clear-cache
 
 # The RoadRunner binary for Laravel Octane (concurrent app server), taken from
 # the official image rather than downloaded during the build.
@@ -107,10 +108,10 @@ COPY --from=ghcr.io/roadrunner-server/roadrunner:2025.1.14 /usr/bin/rr /var/www/
 RUN chmod +x /var/www/html/rr
 
 # Install Node dependencies and build assets
-RUN npm ci && npm run build
+RUN npm ci && npm run build && npm cache clean --force
 
 # Clean up node_modules + the build-only workspace sources to reduce image size
-RUN rm -rf node_modules /var/www/packages
+RUN rm -rf node_modules /var/www/packages /root/.npm /root/.composer /tmp/*
 
 # Copy entrypoint script
 COPY backend/docker-entrypoint.sh /usr/local/bin/

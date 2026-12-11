@@ -28,6 +28,29 @@ use InvalidArgumentException;
  */
 class TemplateStepMediaController extends Controller
 {
+    /**
+     * Fixed extension -> inert MIME allowlist per media_type, mirroring
+     * EngineeringDocumentController::safeServeType(). Never trust client MIME.
+     *
+     * @var array<string, array<string, string>>
+     */
+    private const ALLOWED_MIME_BY_TYPE = [
+        TemplateStepMedia::TYPE_IMAGE => [
+            'png' => 'image/png',
+            'jpg' => 'image/jpeg',
+            'jpeg' => 'image/jpeg',
+            'webp' => 'image/webp',
+            'gif' => 'image/gif',
+        ],
+        TemplateStepMedia::TYPE_PDF => [
+            'pdf' => 'application/pdf',
+        ],
+        TemplateStepMedia::TYPE_VIDEO => [
+            'mp4' => 'video/mp4',
+            'webm' => 'video/webm',
+        ],
+    ];
+
     public function store(
         StoreTemplateStepMediaRequest $request,
         ProductType $productType,
@@ -50,26 +73,38 @@ class TemplateStepMediaController extends Controller
             } catch (InvalidArgumentException $e) {
                 return back()->withErrors(['file' => $e->getMessage()]);
             }
-            $path = $this->path($processTemplate, $clean['extension']);
+            $ext = strtolower($clean['extension']);
+            $mime = self::ALLOWED_MIME_BY_TYPE[TemplateStepMedia::TYPE_IMAGE][$ext] ?? $clean['mime'];
+            $path = $this->path($processTemplate, $ext);
             Storage::put($path, $clean['bytes']);
-            $mime = $clean['mime'];
             $size = strlen($clean['bytes']);
         } else {
-            // PDF / video: stored as-is (re-encoding is impractical). The strict
-            // type rule + nosniff serving header are the defence.
-            $ext = strtolower($file->getClientOriginalExtension() ?: $file->guessExtension() ?: 'bin');
+            // PDF / video: derive Content-Type strictly from allowlisted extension,
+            // never from the client-supplied Content-Type header.
+            $allowed = self::ALLOWED_MIME_BY_TYPE[$type] ?? [];
+            $ext = strtolower((string) ($file->getClientOriginalExtension() ?: $file->guessExtension() ?: ''));
+            if (! isset($allowed[$ext])) {
+                return back()->withErrors(['file' => __('Unsupported file type for the selected media category.')]);
+            }
+
             $path = $this->path($processTemplate, $ext);
             Storage::putFileAs(dirname($path), $file, basename($path));
-            $mime = $file->getClientMimeType();
+            $mime = $allowed[$ext];
             $size = $file->getSize();
         }
+
+        $safeName = Str::limit(
+            basename(str_replace('\\', '/', (string) $file->getClientOriginalName())),
+            255,
+            ''
+        ) ?: basename($path);
 
         $processTemplate->stepMedia()->create([
             'template_step_id' => $stepId,
             'media_type' => $type,
             'title' => $request->validated('title'),
             'storage_path' => $path,
-            'original_name' => Str::limit($file->getClientOriginalName(), 255, ''),
+            'original_name' => $safeName,
             'mime_type' => $mime,
             'file_size' => $size,
             'sort_order' => ($processTemplate->stepMedia()->max('sort_order') ?? 0) + 1,
@@ -103,12 +138,32 @@ class TemplateStepMediaController extends Controller
         abort_unless($media->process_template_id === $processTemplate->id, 404);
         abort_unless(Storage::exists($media->storage_path), 404);
 
+        [$contentType, $inline] = $this->safeServeType($media);
+
         return response()->file(Storage::path($media->storage_path), [
-            'Content-Type' => $media->mime_type,
-            'Content-Disposition' => 'inline',
+            'Content-Type' => $contentType,
+            'Content-Disposition' => $inline ? 'inline' : 'attachment',
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'private, max-age=3600',
         ]);
+    }
+
+    /**
+     * Resolve served Content-Type and inline disposition from stored extension
+     * and media_type, mirroring EngineeringDocumentController::safeServeType().
+     *
+     * @return array{0: string, 1: bool}
+     */
+    private function safeServeType(TemplateStepMedia $media): array
+    {
+        $ext = strtolower(pathinfo((string) $media->storage_path, PATHINFO_EXTENSION));
+        $allowed = self::ALLOWED_MIME_BY_TYPE[$media->media_type] ?? [];
+
+        if ($ext !== '' && isset($allowed[$ext])) {
+            return [$allowed[$ext], true];
+        }
+
+        return ['application/octet-stream', false];
     }
 
     /** Server-generated private path; never the client filename. */

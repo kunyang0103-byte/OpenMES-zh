@@ -54,7 +54,7 @@ class BatchService
         return DB::transaction(function () use ($step, $user, $picksByMaterial) {
             $step = $this->lockProductionStep($step);
             $step->batch->workOrder->assertProductionAvailable();
-            if (ProductionFlow::isTransfer() && ($blocker = $step->productionBlocker())) {
+            if ($blocker = $step->productionBlocker()) {
                 throw new \DomainException($blocker);
             }
 
@@ -64,7 +64,7 @@ class BatchService
             // Hard gate: an outstanding blocking quality control must be done
             // before more work happens on this batch (#105).
             if (QualityControlTask::hasOpenBlockingForBatch($step->batch_id)) {
-                throw new \Exception(__('A required quality control is outstanding for this batch and must be completed first.'));
+                throw new \DomainException(__('A required quality control is outstanding for this batch and must be completed first.'));
             }
 
             // Validate step can be started
@@ -152,7 +152,7 @@ class BatchService
         return DB::transaction(function () use ($step, $user, $data) {
             $step = $this->lockProductionStep($step);
             $step->batch->workOrder->assertProductionAvailable();
-            if (ProductionFlow::isTransfer() && ($blocker = $step->productionBlocker())) {
+            if ($blocker = $step->productionBlocker()) {
                 throw new \DomainException($blocker);
             }
 
@@ -161,7 +161,7 @@ class BatchService
 
             // Validate step can be completed
             if (! $step->canComplete()) {
-                throw new \Exception('Step cannot be completed. Current status: '.$step->status);
+                throw new \DomainException('Step cannot be completed. Current status: '.$step->status);
             }
 
             // Transfer flow: nothing may still be on its way here, and nothing
@@ -174,7 +174,7 @@ class BatchService
             // step must be validated before the step can be completed.
             $pendingDocs = $step->blockingDocuments()->pluck('name');
             if ($pendingDocs->isNotEmpty()) {
-                throw new \Exception(__(
+                throw new \DomainException(__(
                     'This step is blocked: the mandatory document(s) ":docs" must be validated before it can be completed.',
                     ['docs' => $pendingDocs->implode(', ')],
                 ));
@@ -184,7 +184,7 @@ class BatchService
             // be ticked off before it can be completed.
             $pendingChecklist = $step->pendingRequiredChecklistLabels();
             if ($pendingChecklist->isNotEmpty()) {
-                throw new \Exception(__(
+                throw new \DomainException(__(
                     'This step is blocked: the required checklist item(s) ":items" must be completed before it can be completed.',
                     ['items' => $pendingChecklist->implode(', ')],
                 ));
@@ -194,7 +194,7 @@ class BatchService
             // by the operator before it can be completed.
             $pendingOutputs = $step->pendingRequiredOutputs();
             if ($pendingOutputs->isNotEmpty()) {
-                throw new \Exception(__(
+                throw new \DomainException(__(
                     'This step is blocked: the required output(s) ":items" must be recorded before it can be completed.',
                     ['items' => $pendingOutputs->implode(', ')],
                 ));
@@ -204,7 +204,7 @@ class BatchService
             // instructions must be acknowledged (read-confirmed) by the operator
             // before it can be completed.
             if ($step->needsReadConfirmation()) {
-                throw new \Exception(__(
+                throw new \DomainException(__(
                     'This step is blocked: you must confirm you have read the critical instructions before it can be completed.'
                 ));
             }
@@ -225,10 +225,10 @@ class BatchService
             // A setup/run split is only meaningful against a total: reject a split
             // supplied without an elapsed value so reporting can always verify it.
             if ($actualElapsed === null && ($actualSetup !== null || $actualRun !== null)) {
-                throw new \Exception(__('Actual elapsed time is required when setup or run time is provided.'));
+                throw new \DomainException(__('Actual elapsed time is required when setup or run time is provided.'));
             }
             if ($actualElapsed !== null && ((int) $actualSetup + (int) $actualRun) > (int) $actualElapsed) {
-                throw new \Exception(__('Actual setup + run time cannot exceed the actual elapsed time.'));
+                throw new \DomainException(__('Actual setup + run time cannot exceed the actual elapsed time.'));
             }
 
             // Whole-batch flow: finishing a step passes along whatever was not
@@ -502,14 +502,14 @@ class BatchService
         return DB::transaction(function () use ($step, $user, $reason) {
             $step = $this->lockProductionStep($step);
             $step->batch->workOrder->assertProductionAvailable();
-            if (ProductionFlow::isTransfer() && ($blocker = $step->productionBlocker())) {
+            if ($blocker = $step->productionBlocker()) {
                 throw new \DomainException($blocker);
             }
 
             $this->guardWorkstationRouting($step, $user);
 
             if (! $step->canSkip()) {
-                throw new \Exception($step->isLastVariant()
+                throw new \DomainException($step->isLastVariant()
                     ? __('One variant of this group has to be done, so the last one cannot be skipped.')
                     : __('This step is required and cannot be skipped.'));
             }
@@ -560,16 +560,16 @@ class BatchService
         return DB::transaction(function () use ($step, $user) {
             $step = $this->lockProductionStep($step, withVariants: true);
             $step->batch->workOrder->assertProductionAvailable();
-            if (ProductionFlow::isTransfer() && ($blocker = $step->productionBlocker())) {
+            if ($blocker = $step->productionBlocker()) {
                 throw new \DomainException($blocker);
             }
 
             if ($step->variant_group === null) {
-                throw new \Exception('This step is not part of a variant group.');
+                throw new \DomainException('This step is not part of a variant group.');
             }
 
             if ($step->status === BatchStep::STATUS_DONE) {
-                throw new \Exception('This variant is already completed.');
+                throw new \DomainException('This variant is already completed.');
             }
 
             $this->guardUnprocessedRouting($step);
@@ -628,16 +628,16 @@ class BatchService
             $locked = BatchStep::whereKey($step->getKey())->lockForUpdate()->firstOrFail();
 
             if (! in_array($locked->status, [BatchStep::STATUS_PENDING, BatchStep::STATUS_READY], true)) {
-                throw new \Exception(__('Only a pending step can be assigned a workstation.'));
+                throw new \DomainException(__('Only a pending step can be assigned a workstation.'));
             }
 
             $workstation = Workstation::find($workstationId);
             if (! $workstation || ! $workstation->is_active) {
-                throw new \Exception(__('The selected workstation is not available.'));
+                throw new \DomainException(__('The selected workstation is not available.'));
             }
 
             if ($locked->workstation_type_id && (int) $workstation->workstation_type_id !== (int) $locked->workstation_type_id) {
-                throw new \Exception(__('The selected workstation is not of the required type for this step.'));
+                throw new \DomainException(__('The selected workstation is not of the required type for this step.'));
             }
 
             $locked->update([
@@ -821,7 +821,7 @@ class BatchService
 
         if ((int) $step->workstation_id !== (int) $user->workstation_id) {
             $stationName = $step->workstation?->name ?? __('another workstation');
-            throw new \Exception(
+            throw new \DomainException(
                 __('This step is assigned to :station and will appear in that workstation\'s queue.', ['station' => $stationName])
             );
         }
@@ -830,26 +830,26 @@ class BatchService
     /**
      * Throw appropriate validation error based on step state.
      *
-     * @throws \Exception
+     * @throws \DomainException
      */
     protected function throwValidationError(BatchStep $step): void
     {
         if (! in_array($step->status, [BatchStep::STATUS_PENDING, BatchStep::STATUS_READY], true)) {
-            throw new \Exception("Step is already {$step->status}");
+            throw new \DomainException("Step is already {$step->status}");
         }
 
         $workOrder = $step->batch->workOrder;
         if ($workOrder->isBlocked()) {
             $issues = $workOrder->openBlockingIssues();
             $issueList = $issues->pluck('title')->join(', ');
-            throw new \Exception("Work order is blocked by issues: {$issueList}");
+            throw new \DomainException("Work order is blocked by issues: {$issueList}");
         }
 
         // Check sequential enforcement
         if (\App\Support\ProductionRules::forceSequentialSteps() && ($open = $step->firstOpenEarlierStep())) {
-            throw new \Exception(__('Complete step :step before starting this step.', ['step' => $open->step_number]));
+            throw new \DomainException(__('Complete step :step before starting this step.', ['step' => $open->step_number]));
         }
 
-        throw new \Exception('Step cannot be started');
+        throw new \DomainException('Step cannot be started');
     }
 }

@@ -6,6 +6,7 @@ use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
 use App\Services\Erp\Concerns\ReportsImportRows;
+use App\Support\Units\UnitNormalizer;
 
 /**
  * ERP → OpenMES recipe (bill of materials) import (#212).
@@ -63,6 +64,7 @@ class BomImportService
             // unknown material is reported as a single failed row, never applied
             // half-way.
             $resolved = [];
+            $units = UnitNormalizer::forCurrentTenant();
 
             foreach ($components as $position => $component) {
                 $materialCode = trim((string) ($component['material_code'] ?? ''));
@@ -70,6 +72,16 @@ class BomImportService
 
                 if (! $material) {
                     return $this->error('components', __("Material ':code' not found", ['code' => $materialCode]));
+                }
+
+                $unit = isset($component['unit_of_measure']) ? trim((string) $component['unit_of_measure']) : '';
+                if ($unit !== '' && ! $units->same($unit, $material->unit_of_measure)) {
+                    return $this->error('components', sprintf(
+                        '物料 %s 的配方单位「%s」与基础单位「%s」不一致。',
+                        $materialCode,
+                        $unit,
+                        $material->unit_of_measure
+                    ));
                 }
 
                 $quantity = (float) ($component['quantity_per_unit'] ?? 0);

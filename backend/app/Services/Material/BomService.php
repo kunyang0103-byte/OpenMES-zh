@@ -5,6 +5,7 @@ namespace App\Services\Material;
 use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
+use App\Support\Units\UnitNormalizer;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -38,6 +39,7 @@ class BomService
         $data['process_template_id'] = $template->id;
 
         $this->guardAgainstCycle($template, $data['material_id'] ?? null);
+        $this->guardUnitMatch($data['material_id'] ?? null, $data['unit_of_measure'] ?? null);
 
         if (! isset($data['scrap_percentage']) && isset($data['material_id'])) {
             $material = \App\Models\Material::find($data['material_id']);
@@ -71,6 +73,9 @@ class BomService
         if (array_key_exists('material_id', $data) && (int) $data['material_id'] !== (int) $item->material_id) {
             $this->guardAgainstCycle($item->processTemplate, $data['material_id']);
         }
+
+        $materialId = $data['material_id'] ?? $item->material_id;
+        $this->guardUnitMatch($materialId, $data['unit_of_measure'] ?? null);
 
         // Preserve the existing value when a NOT NULL column's field is cleared,
         // rather than passing an explicit null (which trips the constraint).
@@ -118,6 +123,34 @@ class BomService
                 ['material' => $material->code],
             ),
         ]);
+    }
+
+    /**
+     * Validate that an explicitly supplied unit matches the material's base UoM (including aliases).
+     *
+     * @throws ValidationException
+     */
+    private function guardUnitMatch(int|string|null $materialId, mixed $unit): void
+    {
+        if ($materialId === null || ! filled($unit)) {
+            return;
+        }
+
+        $material = Material::find($materialId);
+        if (! $material || ! filled($material->unit_of_measure)) {
+            return;
+        }
+
+        if (! UnitNormalizer::forCurrentTenant()->same((string) $unit, $material->unit_of_measure)) {
+            throw ValidationException::withMessages([
+                'unit_of_measure' => sprintf(
+                    '物料 %s 的配方单位「%s」与基础单位「%s」不一致。',
+                    $material->code,
+                    trim((string) $unit),
+                    $material->unit_of_measure
+                ),
+            ]);
+        }
     }
 
     /**

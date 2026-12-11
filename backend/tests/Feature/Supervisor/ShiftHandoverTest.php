@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Supervisor;
 
+use App\Enums\PalletStatus;
 use App\Models\Line;
 use App\Models\PackagingScanLog;
 use App\Models\Pallet;
@@ -83,7 +84,13 @@ class ShiftHandoverTest extends TestCase
         }
         // WIP: open pallet qty 5. Shipped pallet qty 20 (updated in-window).
         Pallet::create(['work_order_id' => $this->wo->id, 'status' => 'open', 'qty' => 5]);
-        Pallet::create(['work_order_id' => $this->wo->id, 'status' => 'shipped', 'qty' => 20]);
+        $shippedPallet = Pallet::create([
+            'work_order_id' => $this->wo->id,
+            'status' => PalletStatus::Closed->value,
+            'quality_status' => Pallet::QUALITY_PASS,
+            'qty' => 20,
+        ]);
+        $shippedPallet->update(['status' => PalletStatus::Shipped->value]);
     }
 
     public function test_guest_redirected(): void

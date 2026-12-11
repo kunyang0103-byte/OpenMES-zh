@@ -63,11 +63,13 @@ class StockImportService
                 return $this->error('material_code', __('Give exactly one of material_code or product_type_code'));
             }
 
-            $quantity = round((float) ($row['quantity'] ?? 0), 3);
+            $rawQuantity = (float) ($row['quantity'] ?? 0);
 
-            if ($quantity < 0) {
+            if ($rawQuantity < 0) {
                 return $this->error('quantity', __('Quantity cannot be negative'));
             }
+
+            $quantity = round($rawQuantity, 4);
 
             if ($materialCode !== '') {
                 $material = Material::where('code', $materialCode)->first();

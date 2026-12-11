@@ -18,6 +18,7 @@ use App\Services\Execution\UnitQualityService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
@@ -31,7 +32,14 @@ class BadPartClosedLoopTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        Carbon::setTestNow(Carbon::parse('2026-12-10 12:00:00', 'UTC'));
         $this->prepareVoucherFixture();
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
     }
 
     public function test_removed_part_is_quarantined_reissued_reinstalled_and_closed_with_passing_retest(): void

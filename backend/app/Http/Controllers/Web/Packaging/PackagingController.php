@@ -95,6 +95,7 @@ class PackagingController extends Controller
                 'return_url' => route($base, ['workOrder' => $order, 'unit' => $unit->id, 'node' => 'm-'.$step['number']]),
                 'stocked' => DB::table('execution_stock_units')->where('card_id', $card->id)->exists()];
         }
+
         return Inertia::render('packaging/Station', compact('scannerMode', 'labelTemplates', 'currentShift', 'line', 'selectedWorkstation', 'packingSteps', 'packingUnit'));
     }
 
@@ -319,12 +320,15 @@ class PackagingController extends Controller
         // The box opened for this scan and the packing stand or fall together: a
         // refused unit leaves no empty carton behind on the bench.
         try {
-            [$unit, $carton] = DB::transaction(function () use ($request, $packing, $unit, $carton, $pallet, $auto, $alreadyPlaced, $config, $capacity, $measured) {
+            [$unit, $carton, $palletClosed] = DB::transaction(function () use ($request, $packing, $unit, $carton, $pallet, $auto, $alreadyPlaced, $config, $capacity, $measured) {
                 if ($unit->workOrder?->execution_release_id) {
                     Execution::order($unit->work_order_id, $request->user());
                     $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
                     if (! $carton && ! $pallet && ($unit->carton_id || $unit->pallet_id)) {
-                        return [$packing->packUnit($unit, $request->user(), workstationId: self::benchId($request)), null];
+                        $packed = $packing->packUnit($unit, $request->user(), workstationId: self::benchId($request));
+                        $closed = $packed->pallet ? ($packing->closePalletIfFull($packed->pallet) ? $packed->pallet->fresh() : null) : null;
+
+                        return [$packed, null, $closed];
                     }
                 }
                 // The bench had no box open (or only one for another order): when the
@@ -347,7 +351,10 @@ class PackagingController extends Controller
                     $carton ??= $packing->openCarton($user, $unit->workOrder, $pallet, self::benchId($request));
                 }
 
-                return [$packing->packUnit($unit, $request->user(), $carton, $pallet, self::benchId($request), $measured), $carton];
+                $packed = $packing->packUnit($unit, $request->user(), $carton, $pallet, self::benchId($request), $measured);
+                $closed = $packed->pallet ? ($packing->closePalletIfFull($packed->pallet) ? $packed->pallet->fresh() : null) : null;
+
+                return [$packed, $carton, $closed];
             });
         } catch (BindingException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
@@ -355,7 +362,6 @@ class PackagingController extends Controller
 
         $unit->loadMissing(['workOrder.productType', 'carton:id,carton_no,qty,status', 'pallet']);
         $wo = $unit->workOrder;
-        $palletClosed = $packing->closePalletIfFull($unit->pallet) ? $unit->pallet->fresh() : null;
         $template = $packing->labelTemplateIdFor($unit->work_order_id, 'unit');
         $alreadyPacked = $placedBefore === [$unit->carton_id, $unit->pallet_id];
 
@@ -377,7 +383,7 @@ class PackagingController extends Controller
             'already_packed' => $alreadyPacked,
             'package' => $wo?->execution_release_id ? app(FinishedGoodsService::class)->packageStatus($unit) : null,
             'packing_pallet' => $wo?->execution_release_id && $unit->pallet?->isOpen()
-                ? $this->palletPayload($unit->pallet->loadMissing('workOrder.line','batch','activeBy','activeWorkstation')) : null,
+                ? $this->palletPayload($unit->pallet->loadMissing('workOrder.line', 'batch', 'activeBy', 'activeWorkstation')) : null,
             // The box reached the packing step's size: the station closes it and prints its list.
             'carton_full' => (bool) ($capacity && $unit->carton?->isOpen() && $unit->carton->qty >= $capacity),
             'label_pdf' => route('packaging.labels.serial-unit.pdf', array_filter(['serialUnit' => $unit, 'template' => $template])),
@@ -473,7 +479,7 @@ class PackagingController extends Controller
             if ($pallet->status === PalletStatus::Closed && $controlled) {
                 return response()->json(['pallet' => $this->palletPayload($pallet), 'message' => __('Pallet :no closed', ['no' => $pallet->pallet_no])]);
             }
-            if (! $pallet->isOpen()) {
+            if (! $pallet->isOpen() || ! $pallet->status->canTransitionTo(PalletStatus::Closed)) {
                 return response()->json(['message' => __('Pallet is not open')], 422);
             }
             if ($controlled) {
@@ -482,6 +488,7 @@ class PackagingController extends Controller
             }
             Pallet::whereKey($pallet->id)->update(['status' => PalletStatus::Closed->value, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
             $pallet->refresh();
+            \App\Sync\CollectionBroadcaster::flush($pallet);
             $this->packing()->palletClosed($pallet);
 
             return response()->json([

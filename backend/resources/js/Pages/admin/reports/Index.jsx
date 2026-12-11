@@ -24,6 +24,17 @@ const PRESET_LABELS = {
     all: 'All time',
 };
 
+function formatPaginationLabel(label) {
+    return String(label ?? '')
+        .replaceAll('&laquo;', '«')
+        .replaceAll('&raquo;', '»')
+        .replaceAll('&lsaquo;', '‹')
+        .replaceAll('&rsaquo;', '›')
+        .replaceAll('&hellip;', '…')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&');
+}
+
 function fmtDuration(min) {
     if (min == null) return '—';
     const total = Math.round(min);
@@ -347,8 +358,9 @@ export default function ReportsIndex() {
                                         ? 'border-om-line text-om-muted hover:bg-om-bg'
                                         : 'border-om-line2 text-om-faint cursor-default'
                                 }`}
-                                dangerouslySetInnerHTML={{ __html: link.label }}
-                            />
+                            >
+                                {formatPaginationLabel(link.label)}
+                            </button>
                         ))}
                     </div>
                 )}

@@ -130,6 +130,8 @@ class ChangeRequestService
     public function reviseFromIntegration(WorkOrderChangeRequest $changeRequest, array $proposed, ?string $reason = null): WorkOrderChangeRequest
     {
         return DB::transaction(function () use ($changeRequest, $proposed, $reason) {
+            // Lock work order before change request to stay consistent with apply() and ERP cancel.
+            WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
             $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->first();
 
             if ($locked === null || ! in_array($locked->status, [
@@ -171,11 +173,16 @@ class ChangeRequestService
      */
     public function withdrawFromIntegration(WorkOrderChangeRequest $changeRequest): WorkOrderChangeRequest
     {
-        $this->assertTransition($changeRequest, ChangeRequestStatus::Cancelled);
+        return DB::transaction(function () use ($changeRequest) {
+            WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
 
-        $changeRequest->update(['status' => ChangeRequestStatus::Cancelled]);
+            $this->assertTransition($locked, ChangeRequestStatus::Cancelled);
 
-        return $changeRequest->fresh();
+            $locked->update(['status' => ChangeRequestStatus::Cancelled]);
+
+            return $locked->fresh();
+        });
     }
 
     /**
@@ -243,62 +250,82 @@ class ChangeRequestService
      */
     public function update(WorkOrderChangeRequest $changeRequest, array $data, User $user): WorkOrderChangeRequest
     {
-        $this->assertEditable($changeRequest);
+        return DB::transaction(function () use ($changeRequest, $data) {
+            $workOrder = WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
+            $this->assertEditable($locked);
 
-        $attributes = array_intersect_key($data, array_flip([
-            'title', 'reason', 'effective_from', 'effective_from_batch_id',
-            'produced_disposition', 'material_disposition',
-        ]));
+            $attributes = array_intersect_key($data, array_flip([
+                'title', 'reason', 'effective_from', 'effective_from_batch_id',
+                'produced_disposition', 'material_disposition',
+            ]));
 
-        if (array_key_exists('proposed', $data)) {
-            $proposed = $this->sanitizeProposed($data['proposed']);
+            if (array_key_exists('proposed', $data)) {
+                $proposed = $this->sanitizeProposed($data['proposed']);
 
-            if ($proposed === []) {
-                throw new \DomainException('A change request must propose at least one change.');
+                if ($proposed === []) {
+                    throw new \DomainException('A change request must propose at least one change.');
+                }
+
+                if ($workOrder === null) {
+                    throw new \DomainException('The work order this change belongs to no longer exists.');
+                }
+
+                $attributes['proposed'] = $proposed;
+                $attributes['impact'] = $this->analyzeImpact($workOrder, $proposed);
             }
 
-            $attributes['proposed'] = $proposed;
-            $attributes['impact'] = $this->analyzeImpact($this->workOrderOf($changeRequest), $proposed);
-        }
+            $locked->update($attributes);
 
-        $changeRequest->update($attributes);
-
-        return $changeRequest->fresh();
+            return $locked->fresh();
+        });
     }
 
     /** Hand the request to a reviewer. */
     public function submit(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
     {
-        $this->assertTransition($changeRequest, ChangeRequestStatus::Submitted);
+        return DB::transaction(function () use ($changeRequest) {
+            $workOrder = WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
 
-        if (! $changeRequest->hasProposedChanges()) {
-            throw new \DomainException('A change request must propose at least one change.');
-        }
+            $this->assertTransition($locked, ChangeRequestStatus::Submitted);
 
-        // Refresh the impact at submission: batches ran and material moved while the
-        // draft sat there, and the approver must review the current picture.
-        $changeRequest->update([
-            'status' => ChangeRequestStatus::Submitted,
-            'impact' => $this->analyzeImpact($this->workOrderOf($changeRequest), $changeRequest->proposedChanges()),
-            'submitted_at' => now(),
-        ]);
+            if (! $locked->hasProposedChanges()) {
+                throw new \DomainException('A change request must propose at least one change.');
+            }
 
-        return $changeRequest->fresh();
+            if ($workOrder === null) {
+                throw new \DomainException('The work order this change belongs to no longer exists.');
+            }
+
+            // Refresh the impact at submission: batches ran and material moved while the
+            // draft sat there, and the approver must review the current picture.
+            $locked->update([
+                'status' => ChangeRequestStatus::Submitted,
+                'impact' => $this->analyzeImpact($workOrder, $locked->proposedChanges()),
+                'submitted_at' => now(),
+            ]);
+
+            return $locked->fresh();
+        });
     }
 
     public function approve(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
     {
-        if (EngineeringChangeService::isSerialChange($changeRequest)) {
-            return DB::transaction(function () use ($changeRequest, $user) {
+        return DB::transaction(function () use ($changeRequest, $user) {
+            if (EngineeringChangeService::isSerialChange($changeRequest)) {
                 \App\Services\Execution\Execution::order($changeRequest->work_order_id, $user);
-                $changeRequest = WorkOrderChangeRequest::lockForUpdate()->findOrFail($changeRequest->id);
-                abort_unless($user->can('approve', $changeRequest), 403);
+                $locked = WorkOrderChangeRequest::lockForUpdate()->findOrFail($changeRequest->id);
+                abort_unless($user->can('approve', $locked), 403);
 
-                return $this->markApproved($changeRequest, $user);
-            });
-        }
+                return $this->markApproved($locked, $user);
+            }
 
-        return $this->markApproved($changeRequest, $user);
+            WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
+
+            return $this->markApproved($locked, $user);
+        });
     }
 
     private function markApproved(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
@@ -319,16 +346,22 @@ class ChangeRequestService
         if (EngineeringChangeService::isSerialChange($changeRequest)) {
             return app(EngineeringChangeService::class)->withdraw($changeRequest, $user, $reason);
         }
-        $this->assertTransition($changeRequest, ChangeRequestStatus::Rejected);
 
-        $changeRequest->update([
-            'status' => ChangeRequestStatus::Rejected,
-            'rejected_by_id' => $user->id,
-            'rejected_at' => now(),
-            'rejection_reason' => $reason,
-        ]);
+        return DB::transaction(function () use ($changeRequest, $user, $reason) {
+            WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
 
-        return $changeRequest->fresh();
+            $this->assertTransition($locked, ChangeRequestStatus::Rejected);
+
+            $locked->update([
+                'status' => ChangeRequestStatus::Rejected,
+                'rejected_by_id' => $user->id,
+                'rejected_at' => now(),
+                'rejection_reason' => $reason,
+            ]);
+
+            return $locked->fresh();
+        });
     }
 
     public function cancel(WorkOrderChangeRequest $changeRequest, User $user): WorkOrderChangeRequest
@@ -336,11 +369,17 @@ class ChangeRequestService
         if (EngineeringChangeService::isSerialChange($changeRequest)) {
             return app(EngineeringChangeService::class)->withdraw($changeRequest, $user);
         }
-        $this->assertTransition($changeRequest, ChangeRequestStatus::Cancelled);
 
-        $changeRequest->update(['status' => ChangeRequestStatus::Cancelled]);
+        return DB::transaction(function () use ($changeRequest) {
+            WorkOrder::whereKey($changeRequest->work_order_id)->lockForUpdate()->first();
+            $locked = WorkOrderChangeRequest::whereKey($changeRequest->getKey())->lockForUpdate()->firstOrFail();
 
-        return $changeRequest->fresh();
+            $this->assertTransition($locked, ChangeRequestStatus::Cancelled);
+
+            $locked->update(['status' => ChangeRequestStatus::Cancelled]);
+
+            return $locked->fresh();
+        });
     }
 
     /**
@@ -357,8 +396,6 @@ class ChangeRequestService
      */
     public function apply(WorkOrderChangeRequest $changeRequest, User $user, array $data = []): WorkOrderChangeRequest
     {
-        $this->assertTransition($changeRequest, ChangeRequestStatus::Applied);
-
         return DB::transaction(function () use ($changeRequest, $user, $data) {
             // The order is locked before the request — the order every other writer
             // uses (the ERP import and cancel lock the order, then revise its request).
@@ -473,12 +510,123 @@ class ChangeRequestService
         User $user,
         array $data,
     ): WorkOrderChangeRequest {
-        $previous = ['status' => $workOrder->status];
+        if ($workOrder->execution_release_id === null) {
+            $previous = ['status' => $workOrder->status];
 
-        $result = WorkOrderService::applyTransition($workOrder, 'cancel');
+            $result = WorkOrderService::applyTransition(
+                $workOrder,
+                'cancel',
+                allowChangeHold: true,
+                actor: $user,
+                changeRequestId: $changeRequest->id,
+            );
 
-        if (! $result['ok']) {
-            throw new \DomainException($result['message']);
+            if (! $result['ok']) {
+                throw new \DomainException($result['message']);
+            }
+
+            $changeRequest->update([
+                'status' => ChangeRequestStatus::Applied,
+                'previous_values' => $previous,
+                'implementation_notes' => $data['implementation_notes'] ?? $changeRequest->implementation_notes,
+                'applied_by_id' => $user->id,
+                'applied_at' => now(),
+            ]);
+
+            return $changeRequest->fresh();
+        }
+
+        if (in_array($workOrder->status, WorkOrder::TERMINAL_STATUSES, true)) {
+            throw new \DomainException('Cannot cancel a work order that is already in a terminal state.');
+        }
+
+        $previous = [
+            'status' => $workOrder->status,
+            'planned_qty' => (float) $workOrder->planned_qty,
+        ];
+
+        $planService = app(\App\Services\Execution\WorkOrderPlanService::class);
+        $allocations = app(\App\Services\Material\MaterialAllocationService::class);
+        $launched = $planService->launchedSlots($workOrder);
+
+        if ($launched === 0) {
+            foreach ($workOrder->batches()->orderBy('id')->lockForUpdate()->get() as $batch) {
+                if ($batch->status !== Batch::STATUS_DONE) {
+                    $allocations->returnForBatch($batch);
+                    if ($batch->status !== Batch::STATUS_CANCELLED) {
+                        $batch->update(['status' => Batch::STATUS_CANCELLED]);
+                    }
+                }
+            }
+
+            WorkOrderService::closeOpenStopsLocked(
+                $workOrder,
+                WorkOrder::STATUS_CANCELLED,
+                $user,
+                $changeRequest->id,
+                '工单已取消',
+            );
+
+            app(\App\Services\Execution\MaterialVoucherService::class)->cancelUnissuedReleaseVouchers(
+                $workOrder,
+                $changeRequest->reason ?: 'Cancellation change request',
+            );
+
+            $workOrder->applyExecutionPlanTarget(0, WorkOrder::STATUS_CANCELLED);
+            $workOrder->update(['status_before_block' => null]);
+
+            $cancelAllSiblings = true;
+        } else {
+            $priorTarget = (int) $workOrder->planned_qty;
+            $target = min($priorTarget, $launched);
+            $remaining = max(0, $priorTarget - $target);
+
+            foreach ($workOrder->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {
+                $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
+                $cut = min($remaining, max(0, (int) $batch->target_qty - $issued));
+                if ($cut === 0) {
+                    continue;
+                }
+
+                $batchTarget = (int) $batch->target_qty - $cut;
+                $nextBatchStatus = match (true) {
+                    $batchTarget === 0 => Batch::STATUS_CANCELLED,
+                    $batchTarget === $issued && $planService->settledBatchCards($batch) >= $batchTarget => Batch::STATUS_DONE,
+                    default => $batch->status,
+                };
+
+                $batch->update(['target_qty' => $batchTarget, 'status' => $nextBatchStatus]);
+                if ($nextBatchStatus === Batch::STATUS_CANCELLED) {
+                    $allocations->returnForBatch($batch);
+                }
+                $remaining -= $cut;
+            }
+
+            $completed = \App\Services\Execution\WorkOrderPlanService::completedCards($workOrder)->count();
+            $hasPendingEngineeringChange = app(EngineeringChangeService::class)->hasPending($workOrder);
+
+            $nextStatus = match (true) {
+                $completed >= $target => WorkOrder::STATUS_DONE,
+                $workOrder->status === WorkOrder::STATUS_CHANGE_HOLD && ! $hasPendingEngineeringChange => WorkOrder::STATUS_IN_PROGRESS,
+                default => $workOrder->status,
+            };
+
+            if ($nextStatus !== WorkOrder::STATUS_CHANGE_HOLD) {
+                WorkOrderService::closeOpenStopsLocked(
+                    $workOrder,
+                    $nextStatus,
+                    $user,
+                    $changeRequest->id,
+                    '取消未上线范围并解除冻结',
+                );
+            }
+
+            $workOrder->applyExecutionPlanTarget($target, $nextStatus);
+            if ($nextStatus === WorkOrder::STATUS_DONE && $workOrder->completed_at === null) {
+                $workOrder->update(['completed_at' => now()]);
+            }
+
+            $cancelAllSiblings = $nextStatus === WorkOrder::STATUS_DONE;
         }
 
         $changeRequest->update([
@@ -489,11 +637,13 @@ class ChangeRequestService
             'applied_at' => now(),
         ]);
 
-        // A cancelled order has nothing left to change, so every other open request on
-        // it is dead. Cancelling them says so to whoever polls their status.
+        // Cancel open sibling change requests that are now superseded by this cancellation.
         WorkOrderChangeRequest::where('work_order_id', $workOrder->id)
             ->whereKeyNot($changeRequest->getKey())
+            ->when(! $cancelAllSiblings, fn ($q) => $q->where('type', ChangeRequestType::Cancellation->value))
             ->open()
+            ->orderBy('id')
+            ->lockForUpdate()
             ->get()
             ->each(fn (WorkOrderChangeRequest $sibling) => $sibling->update(['status' => ChangeRequestStatus::Cancelled]));
 

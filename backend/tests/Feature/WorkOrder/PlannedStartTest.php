@@ -188,19 +188,30 @@ class PlannedStartTest extends TestCase
         ])->assertCreated();
         $id = $response->json('data.id');
         $this->postJson('/api/v1/work-orders/'.$id.'/cancel')->assertOk();
-        $this->postJson('/api/v1/work-orders/'.$id.'/reopen')->assertUnprocessable()->assertJsonValidationErrors('planned_start_at');
+        $this->postJson('/api/v1/work-orders/'.$id.'/reopen')->assertUnprocessable();
+        $this->assertSame(WorkOrder::STATUS_CANCELLED, WorkOrder::findOrFail($id)->status);
         $this->putJson('/api/v1/work-orders/'.$id, ['planned_start_at' => null])->assertOk();
         $this->assertNull(WorkOrder::findOrFail($id)->planned_start_at);
-        $this->postJson('/api/v1/work-orders/'.$id.'/reopen')->assertOk();
+        $this->postJson('/api/v1/work-orders/'.$id.'/reopen')->assertUnprocessable();
+        $this->assertSame(WorkOrder::STATUS_CANCELLED, WorkOrder::findOrFail($id)->status);
+
+        $done = $this->order(['status' => WorkOrder::STATUS_DONE, 'planned_start_at' => '2026-09-17 08:15:00']);
+        $this->postJson('/api/v1/work-orders/'.$done->id.'/reopen')->assertUnprocessable()->assertJsonValidationErrors('planned_start_at');
+        $this->assertSame(WorkOrder::STATUS_DONE, $done->fresh()->status);
+        $this->travelTo($done->planned_start_at);
+        $this->postJson('/api/v1/work-orders/'.$done->id.'/reopen')->assertOk();
+        $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $done->fresh()->status);
     }
 
     public function test_bulk_reopen_skips_future_orders_without_blocking_legacy_orders(): void
     {
-        $future = $this->order(['status' => WorkOrder::STATUS_CANCELLED]);
-        $legacy = $this->order(['status' => WorkOrder::STATUS_CANCELLED, 'planned_start_at' => null]);
-        \App\Services\WorkOrder\WorkOrderService::applyBulkTransition([$future->id, $legacy->id], 'reopen');
-        $this->assertSame(WorkOrder::STATUS_CANCELLED, $future->fresh()->status);
+        $future = $this->order(['status' => WorkOrder::STATUS_DONE]);
+        $legacy = $this->order(['status' => WorkOrder::STATUS_DONE, 'planned_start_at' => null]);
+        $cancelled = $this->order(['status' => WorkOrder::STATUS_CANCELLED, 'planned_start_at' => null]);
+        \App\Services\WorkOrder\WorkOrderService::applyBulkTransition([$future->id, $legacy->id, $cancelled->id], 'reopen');
+        $this->assertSame(WorkOrder::STATUS_DONE, $future->fresh()->status);
         $this->assertSame(WorkOrder::STATUS_IN_PROGRESS, $legacy->fresh()->status);
+        $this->assertSame(WorkOrder::STATUS_CANCELLED, $cancelled->fresh()->status);
     }
 
     public function test_undo_cannot_restore_a_future_start_after_production_begins(): void

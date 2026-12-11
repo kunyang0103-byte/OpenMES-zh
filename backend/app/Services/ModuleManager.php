@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use App\Support\CoreVersionConstraint;
+use App\Support\SafeZipExtractor;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class ModuleManager
 {
@@ -92,6 +94,10 @@ class ModuleManager
      */
     public function manifest(string $name): array
     {
+        if (! $this->isValidSlug($name)) {
+            return [];
+        }
+
         $path = "{$this->modulesPath}/{$name}/module.json";
 
         if (! is_file($path)) {
@@ -121,6 +127,10 @@ class ModuleManager
      */
     public function enable(string $name): void
     {
+        if (! $this->isValidSlug($name)) {
+            throw new \InvalidArgumentException('Invalid module name.');
+        }
+
         $this->publishAssets($name);
 
         $enabled = $this->enabledNames();
@@ -135,6 +145,10 @@ class ModuleManager
      */
     public function disable(string $name): void
     {
+        if (! $this->isValidSlug($name)) {
+            throw new \InvalidArgumentException('Invalid module name.');
+        }
+
         $enabled = array_values(array_filter($this->enabledNames(), fn ($n) => $n !== $name));
         $this->saveEnabled($enabled);
 
@@ -237,131 +251,142 @@ class ModuleManager
             throw new \RuntimeException('ZipArchive PHP extension is required.');
         }
 
-        $zip = new \ZipArchive;
-        if ($zip->open($zipPath) !== true) {
-            throw new \RuntimeException('Could not open ZIP file.');
+        if (! is_dir($this->modulesPath) && ! @mkdir($this->modulesPath, 0755, true) && ! is_dir($this->modulesPath)) {
+            throw new \RuntimeException('Could not create modules directory.');
         }
 
-        // Find module.json inside the ZIP
-        $manifestContent = null;
-        $moduleRoot = null;
+        $stagingDir = "{$this->modulesPath}/_tmp_".Str::random(16);
 
-        for ($i = 0; $i < $zip->numFiles; $i++) {
-            $name = $zip->getNameIndex($i);
-            if (str_ends_with($name, 'module.json')) {
-                $manifestContent = $zip->getFromIndex($i);
-                // Determine the root directory inside the ZIP
-                $parts = explode('/', $name);
-                $moduleRoot = count($parts) > 1 ? $parts[0] : null;
-                break;
-            }
-        }
+        try {
+            app(SafeZipExtractor::class)->extract($zipPath, $stagingDir, [
+                'max_files' => 5000,
+                'max_total_bytes' => 209715200, // 200 MiB
+                'max_file_bytes' => 52428800,   // 50 MiB
+            ]);
 
-        if (! $manifestContent) {
-            $zip->close();
-            throw new \RuntimeException('No module.json found inside the ZIP.');
-        }
-
-        $manifest = json_decode($manifestContent, true);
-        if (! $manifest || empty($manifest['name'])) {
-            $zip->close();
-            throw new \RuntimeException('Invalid module.json: missing "name" field.');
-        }
-
-        // Validate required manifest fields
-        if (empty($manifest['version'])) {
-            $zip->close();
-            throw new \RuntimeException('Invalid module.json: missing "version" field.');
-        }
-        if (empty($manifest['provider'])) {
-            $zip->close();
-            throw new \RuntimeException('Invalid module.json: missing "provider" field.');
-        }
-
-        // Validate provider namespace
-        if (! str_starts_with($manifest['provider'], 'Modules\\')) {
-            $zip->close();
-            throw new \RuntimeException('Invalid provider namespace: must start with "Modules\\".');
-        }
-
-        // The core version the module was built against. Nothing read this
-        // until now, so a module installed on an older core simply did not
-        // work: the seams it relies on were absent, and the admin was left
-        // guessing. Refusing the install says so once, at the only moment
-        // anybody can act on it.
-        if (! $this->coreSatisfies($manifest['requires_core'] ?? null)) {
-            $zip->close();
-            throw new \RuntimeException(sprintf(
-                'Module "%s" requires OpenMES %s; this installation is %s.',
-                $manifest['name'],
-                $manifest['requires_core'],
-                config('version.current'),
-            ));
-        }
-
-        // Validate module name (alphanumeric + hyphens only, no path traversal)
-        if (! preg_match('/^[A-Za-z0-9_-]+$/', $manifest['name'])) {
-            $zip->close();
-            throw new \RuntimeException('Invalid module name: only alphanumeric characters, hyphens, and underscores are allowed.');
-        }
-
-        // Check for path traversal in ZIP entries
-        $dangerousFunctions = ['exec', 'system', 'passthru', 'shell_exec', 'proc_open', 'popen', 'eval'];
-        $dangerousPattern = '/\b('.implode('|', $dangerousFunctions).')\s*\(/i';
-
-        for ($i = 0; $i < $zip->numFiles; $i++) {
-            $entryName = $zip->getNameIndex($i);
-
-            // Path traversal check
-            $normalized = str_replace('\\', '/', $entryName);
-            if (str_contains($normalized, '..') || str_starts_with($normalized, '/')) {
-                $zip->close();
-                throw new \RuntimeException("ZIP contains suspicious path: {$entryName}");
+            [$manifestPath, $moduleSourceDir] = $this->locateModuleManifest($stagingDir);
+            if ($manifestPath === null || $moduleSourceDir === null) {
+                throw new \RuntimeException('No module.json found inside the ZIP.');
             }
 
-            // Scan PHP files for dangerous functions
-            if (str_ends_with(strtolower($entryName), '.php')) {
-                $content = $zip->getFromIndex($i);
-                if ($content !== false && preg_match($dangerousPattern, $content)) {
-                    $zip->close();
-                    throw new \RuntimeException("PHP file contains prohibited function call: {$entryName}");
-                }
+            if (filesize($manifestPath) > 1048576) {
+                throw new \RuntimeException('Invalid module.json: file is too large.');
             }
-        }
 
-        $moduleName = $manifest['name'];
-        $destDir = "{$this->modulesPath}/{$moduleName}";
+            $manifest = json_decode((string) file_get_contents($manifestPath), true);
+            if (! is_array($manifest) || empty($manifest['name'])) {
+                throw new \RuntimeException('Invalid module.json: missing "name" field.');
+            }
 
-        // Extract
-        if ($moduleRoot) {
-            // ZIP has a top-level directory — extract and rename it
-            $tmpDir = "{$this->modulesPath}/_tmp_{$moduleName}";
-            $zip->extractTo($tmpDir);
-            $zip->close();
+            if (empty($manifest['version'])) {
+                throw new \RuntimeException('Invalid module.json: missing "version" field.');
+            }
+            if (empty($manifest['provider'])) {
+                throw new \RuntimeException('Invalid module.json: missing "provider" field.');
+            }
+
+            if (! is_string($manifest['provider']) || ! str_starts_with($manifest['provider'], 'Modules\\')) {
+                throw new \RuntimeException('Invalid provider namespace: must start with "Modules\\".');
+            }
+
+            if (! $this->coreSatisfies($manifest['requires_core'] ?? null)) {
+                throw new \RuntimeException(sprintf(
+                    'Module "%s" requires OpenMES %s; this installation is %s.',
+                    $manifest['name'],
+                    $manifest['requires_core'],
+                    config('version.current'),
+                ));
+            }
+
+            if (! is_string($manifest['name']) || ! $this->isValidSlug($manifest['name'])) {
+                throw new \RuntimeException('Invalid module name: only alphanumeric characters, hyphens, and underscores are allowed.');
+            }
+
+            $this->scanPhpFilesForProhibitedCalls($moduleSourceDir);
+
+            $moduleName = $manifest['name'];
+            $destDir = "{$this->modulesPath}/{$moduleName}";
 
             if (is_dir($destDir)) {
                 $this->deleteDirectory($destDir);
             }
-            rename("{$tmpDir}/{$moduleRoot}", $destDir);
-            $this->deleteDirectory($tmpDir);
-        } else {
-            // ZIP contains files at the root
-            $zip->extractTo($destDir);
-            $zip->close();
+
+            if ($moduleSourceDir === $stagingDir) {
+                if (! @mkdir($destDir, 0755, true) && ! is_dir($destDir)) {
+                    throw new \RuntimeException("Could not create module destination directory: {$moduleName}");
+                }
+                foreach (scandir($stagingDir) ?: [] as $entry) {
+                    if ($entry === '.' || $entry === '..') {
+                        continue;
+                    }
+                    if (! rename("{$stagingDir}/{$entry}", "{$destDir}/{$entry}")) {
+                        throw new \RuntimeException("Could not move extracted module files for {$moduleName}.");
+                    }
+                }
+            } elseif (! rename($moduleSourceDir, $destDir)) {
+                throw new \RuntimeException("Could not install module files for {$moduleName}.");
+            }
+        } finally {
+            if (is_dir($stagingDir)) {
+                $this->deleteDirectory($stagingDir);
+            }
         }
 
         $this->rememberPackage($moduleName, $zipPath);
 
-        // Reinstalling a module that is already enabled — an upgrade — never
-        // reaches enable(), the only place the frontend was published, so the
-        // browser kept the previous version's bundle (or none at all, after
-        // the container was recreated) and every page of the module rendered
-        // "Page unavailable" until someone disabled and re-enabled it.
         if (in_array($moduleName, $this->enabledNames(), true)) {
             $this->publishAssets($moduleName);
         }
 
         return $moduleName;
+    }
+
+    /**
+     * @return array{0: ?string, 1: ?string} [manifestPath, moduleSourceDir]
+     */
+    private function locateModuleManifest(string $stagingDir): array
+    {
+        if (is_file("{$stagingDir}/module.json")) {
+            return ["{$stagingDir}/module.json", $stagingDir];
+        }
+
+        foreach (scandir($stagingDir) ?: [] as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $candidateDir = "{$stagingDir}/{$entry}";
+            if (is_dir($candidateDir) && is_file("{$candidateDir}/module.json")) {
+                return ["{$candidateDir}/module.json", $candidateDir];
+            }
+        }
+
+        return [null, null];
+    }
+
+    private function scanPhpFilesForProhibitedCalls(string $dir): void
+    {
+        $dangerousFunctions = ['exec', 'system', 'passthru', 'shell_exec', 'proc_open', 'popen', 'eval'];
+        $dangerousPattern = '/\b('.implode('|', $dangerousFunctions).')\s*\(/i';
+
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS)
+        );
+
+        foreach ($iterator as $file) {
+            if (! $file->isFile() || strtolower($file->getExtension()) !== 'php') {
+                continue;
+            }
+
+            $content = @file_get_contents($file->getPathname());
+            if ($content !== false && preg_match($dangerousPattern, $content) === 1) {
+                throw new \RuntimeException('PHP file contains prohibited function call: '.$file->getFilename());
+            }
+        }
+    }
+
+    private function isValidSlug(string $name): bool
+    {
+        return preg_match('/^[A-Za-z0-9_-]+$/', $name) === 1;
     }
 
     /**

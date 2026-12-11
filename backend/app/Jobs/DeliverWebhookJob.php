@@ -44,8 +44,20 @@ class DeliverWebhookJob implements ShouldQueue
 
     public function handle(): void
     {
+        $claimed = WebhookDelivery::query()
+            ->whereKey($this->deliveryId)
+            ->where('status', WebhookDelivery::STATUS_PENDING)
+            ->update([
+                'status' => 'delivering',
+                'updated_at' => now(),
+            ]);
+
+        if ($claimed === 0) {
+            return;
+        }
+
         $delivery = WebhookDelivery::find($this->deliveryId);
-        if (! $delivery || $delivery->status === WebhookDelivery::STATUS_SUCCESS) {
+        if (! $delivery) {
             return;
         }
 
@@ -114,7 +126,8 @@ class DeliverWebhookJob implements ShouldQueue
                 ->withBody($body, 'application/json')
                 ->post($webhook->url);
         } catch (Throwable $e) {
-            $delivery->error = $e->getMessage();
+            $delivery->status = WebhookDelivery::STATUS_PENDING;
+            $delivery->error = mb_substr($e->getMessage(), 0, 500);
             $delivery->save();
             throw $e; // retry with backoff
         }
@@ -133,6 +146,7 @@ class DeliverWebhookJob implements ShouldQueue
             return;
         }
 
+        $delivery->status = WebhookDelivery::STATUS_PENDING;
         $delivery->error = "Endpoint returned HTTP {$response->status()}.";
         $delivery->save();
 

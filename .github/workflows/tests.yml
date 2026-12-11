@@ -5,21 +5,32 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: Laravel tests (PHP 8.3)
+  backend-lint-security:
+    name: Backend Lint, Security & Contracts
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
       - name: Setup PHP
         uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
         with:
           php-version: '8.3'
           extensions: pdo, pdo_sqlite, mbstring, zip, gd, bcmath
+          tools: composer
           coverage: none
 
       - name: Setup Node.js
@@ -34,31 +45,325 @@ jobs:
           key: composer-${{ hashFiles('backend/composer.lock') }}
           restore-keys: composer-
 
-      - name: Cache npm packages
+      - name: Install Composer dependencies
+        working-directory: backend
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Resolve git diff range
+        id: diff-range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          RANGE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            if git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              RANGE="origin/${BASE_REF}...HEAD"
+            fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            RANGE="${BEFORE_SHA}..${HEAD_SHA}"
+          fi
+
+          if [ -z "$RANGE" ] && [ -n "$DEFAULT_BRANCH" ]; then
+            git fetch --no-tags --depth=1 origin "$DEFAULT_BRANCH" >/dev/null 2>&1 || true
+            if git rev-parse --verify "origin/${DEFAULT_BRANCH}" >/dev/null 2>&1; then
+              RANGE="origin/${DEFAULT_BRANCH}...HEAD"
+            fi
+          fi
+
+          if [ -z "$RANGE" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          fi
+
+          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Pint config & lint changed PHP files
+        env:
+          DIFF_RANGE: ${{ steps.diff-range.outputs.range }}
+        run: |
+          set -euo pipefail
+          php -r 'json_decode(file_get_contents("backend/pint.json"), true, 512, JSON_THROW_ON_ERROR);'
+
+          PHP_FILES=()
+          if [ -n "$DIFF_RANGE" ]; then
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              rel="${file#backend/}"
+              if [ -f "backend/$rel" ]; then
+                PHP_FILES+=("$rel")
+              fi
+            done < <(git diff --name-only --diff-filter=ACMRTUXB "$DIFF_RANGE" -- 'backend/*.php')
+          fi
+
+          cd backend
+          if [ "${#PHP_FILES[@]}" -gt 0 ]; then
+            echo "Running Pint on ${#PHP_FILES[@]} changed PHP file(s)..."
+            ./vendor/bin/pint --test "${PHP_FILES[@]}"
+          else
+            echo "No changed PHP files in range ($DIFF_RANGE); verifying Pint config on RequestIdMiddleware.php..."
+            ./vendor/bin/pint --test app/Http/Middleware/RequestIdMiddleware.php
+          fi
+
+      - name: Composer security audit
+        working-directory: backend
+        run: composer audit --locked --no-interaction
+
+      - name: Guard against renamed or deleted migrations
+        env:
+          DIFF_RANGE: ${{ steps.diff-range.outputs.range }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIFF_RANGE" ]; then
+            echo "No base diff range available; skipping migration rename/delete check."
+            exit 0
+          fi
+          BAD_MIGRATIONS=$(git diff -M --name-status --diff-filter=RD "$DIFF_RANGE" -- backend/database/migrations/ || true)
+          if [ -n "$BAD_MIGRATIONS" ]; then
+            echo "ERROR: Existing migrations must never be renamed or deleted:"
+            echo "$BAD_MIGRATIONS"
+            exit 1
+          fi
+          echo "Migration rename/delete guard passed."
+
+      - name: Check zh-CN i18n parity
+        run: node scripts/verify-zh-i18n.mjs
+
+      - name: Check API contracts
+        run: node scripts/verify-api-contracts.mjs
+
+  backend-sqlite:
+    name: Backend SQLite & Vitest (PHP 8.3)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
+        with:
+          php-version: '8.3'
+          extensions: pdo, pdo_sqlite, mbstring, zip, gd, bcmath
+          tools: composer
+          coverage: none
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Cache Composer packages
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: backend/node_modules
-          key: npm-${{ hashFiles('backend/package-lock.json') }}
-          restore-keys: npm-
+          path: backend/vendor
+          key: composer-${{ hashFiles('backend/composer.lock') }}
+          restore-keys: composer-
+
+      - name: Cache npm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: npm-cache-${{ runner.os }}-
 
       - name: Install Composer dependencies
         working-directory: backend
         run: composer install --no-interaction --prefer-dist --optimize-autoloader
 
-      - name: Install npm dependencies and build assets
+      - name: Install npm dependencies and build Vite assets
         working-directory: backend
         run: npm ci && npm run build
 
-      - name: Run frontend tests
+      - name: Run frontend unit tests (Vitest)
         working-directory: backend
         run: npm test
 
-      - name: Copy .env and generate key
+      - name: Prepare environment
         working-directory: backend
         run: |
           cp .env.example .env
           php artisan key:generate
+          php artisan config:clear
 
-      - name: Run tests
+      - name: Run PHPUnit suite (SQLite)
         working-directory: backend
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: ':memory:'
+          REVERB_APP_ID: openmes
+          REVERB_APP_KEY: openmeskey
+          REVERB_APP_SECRET: openmessecret
+          REVERB_HOST: reverb
+          REVERB_PORT: '8080'
+          REVERB_SCHEME: http
         run: php artisan test --stop-on-failure
+
+  backend-pgsql17:
+    name: Backend PostgreSQL 17 Migrations & Invariants
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: openmes_test
+          POSTGRES_USER: openmes
+          POSTGRES_PASSWORD: openmes_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U openmes -d openmes_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5432'
+      DB_DATABASE: openmes_test
+      DB_USERNAME: openmes
+      DB_PASSWORD: openmes_test_password
+      REVERB_APP_ID: openmes
+      REVERB_APP_KEY: openmeskey
+      REVERB_APP_SECRET: openmessecret
+      REVERB_HOST: reverb
+      REVERB_PORT: '8080'
+      REVERB_SCHEME: http
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # v2
+        with:
+          php-version: '8.3'
+          extensions: pdo, pdo_pgsql, pgsql, pdo_sqlite, mbstring, zip, gd, bcmath
+          tools: composer
+          coverage: none
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Cache Composer packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: backend/vendor
+          key: composer-${{ hashFiles('backend/composer.lock') }}
+          restore-keys: composer-
+
+      - name: Cache npm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: npm-cache-${{ runner.os }}-
+
+      - name: Install Composer dependencies
+        working-directory: backend
+        run: composer install --no-interaction --prefer-dist --optimize-autoloader
+
+      - name: Install npm dependencies and build Vite assets
+        working-directory: backend
+        run: npm ci && npm run build
+
+      - name: Prepare environment
+        working-directory: backend
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          php artisan config:clear
+
+      - name: PostgreSQL 17 migration roundtrip
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          php artisan migrate:fresh --force --env=testing
+          php artisan migrate:rollback --step=7 --force --env=testing
+          php artisan migrate --force --env=testing
+
+      - name: Run core PostgreSQL 17 invariant & dialect suites
+        working-directory: backend
+        run: |
+          php -d memory_limit=1G vendor/bin/phpunit \
+            tests/Feature/Runtime/RuntimeAndDialectHardeningTest.php \
+            tests/Feature/Import/DryRunImportTest.php \
+            tests/Feature/WorkOrder/WorkOrderStateMachineInvariantTest.php \
+            tests/Feature/Warehouse/InventoryConservationInvariantTest.php \
+            tests/Feature/Traceability/LotLifecycleAndDagInvariantTest.php \
+            tests/Feature/Production/ExecutionQualityPalletGateTest.php \
+            tests/Feature/Schedule/FiniteScheduleLinearizationTest.php \
+            tests/Feature/Sync/SyncAndOutboxProtocolTest.php \
+            tests/Feature/Auth/SecurityAndTenantIsolationMatrixTest.php \
+            --stop-on-failure --no-progress
+
+  satellites:
+    name: Satellites (Mobile, Desktop & OPC UA)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Cache npm cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-cache-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: npm-cache-${{ runner.os }}-
+
+      - name: Run OPC UA gateway tests
+        working-directory: opcua-gateway
+        run: npm test
+
+      - name: Mobile typecheck and lint
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          npm ci
+          if [ -d node_modules ]; then
+            npx tsc --noEmit
+            npm run lint
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install Linux system dependencies (Tauri)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf build-essential curl wget file libxdo-dev libssl-dev
+
+      - name: Build Desktop frontend
+        working-directory: desktop
+        run: npm ci && npm run build
+
+      - name: Run Desktop Rust tests and clippy
+        working-directory: desktop/src-tauri
+        run: |
+          set -euo pipefail
+          cargo test
+          cargo clippy -- -D warnings

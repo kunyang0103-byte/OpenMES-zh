@@ -172,8 +172,9 @@ class SerialTraceService
             // predate the packing.
             if (($data['result'] ?? null) !== null) {
                 $palletId = SerialUnit::whereKey($unit->id)->value('pallet_id');
-                if ($palletId) {
-                    Pallet::find($palletId)?->recomputeQualityStatus();
+                if ($palletId && ($pallet = Pallet::find($palletId))) {
+                    $pallet->recomputeQualityStatus();
+                    \App\Sync\CollectionBroadcaster::flush($pallet);
                 }
             }
 
@@ -543,7 +544,33 @@ class SerialTraceService
             if ($controlled) {
                 \App\Services\Execution\Execution::order($unit->work_order_id, $operator, shiftSupport: $shiftSupport);
             }
-            $unit = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unit->id);
+
+            // Lock all involved SerialUnit rows in ascending ID order to avoid AB-BA deadlocks
+            // when concurrent bindings inspect or link parent/child sub-assemblies.
+            $componentLookup = SerialUnit::findByIdentifier($identifier);
+            if ($componentLookup && $componentLookup->id === $unit->id) {
+                throw new BindingException(__('A unit cannot be a component of itself.'));
+            }
+
+            $lockIds = [$unit->id];
+            if ($componentLookup && $componentLookup->tenant_id === $operator->tenant_id) {
+                $lockIds[] = $componentLookup->id;
+                $lockIds = [...$lockIds, ...$this->reachableSubunitIds($componentLookup, $operator->tenant_id)];
+            }
+            $lockIds = array_values(array_unique($lockIds));
+            sort($lockIds);
+
+            $lockedUnits = collect();
+            foreach ($lockIds as $lockId) {
+                $locked = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->find($lockId);
+                if ($locked) {
+                    $lockedUnits->put($locked->id, $locked);
+                }
+            }
+
+            $unit = $lockedUnits->get($unit->id)
+                ?? SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unit->id);
+
             if (in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true) || \App\Services\Quality\MaterialLotStopService::holds($unit)) {
                 throw new BindingException(__('Unit :sn cannot accept components while subject to a stop or terminal status.', ['sn' => $unit->display_id]));
             }
@@ -554,6 +581,9 @@ class SerialTraceService
 
             // A sub-assembly is known by its SN, or by its PSN while it has none.
             $componentUnit = SerialUnit::findByIdentifier($identifier);
+            if ($componentUnit && $componentUnit->id === $unit->id) {
+                throw new BindingException(__('A unit cannot be a component of itself.'));
+            }
             // Lot numbers are stored as typed; compare both sides folded (case,
             // spacing) so the match does not depend on the normalise setting.
             $lot = $componentUnit ? null : MaterialLot::where('tenant_id', $operator->tenant_id)
@@ -563,6 +593,13 @@ class SerialTraceService
             if ($sourceLot) {
                 $lot = MaterialLot::where('tenant_id', $operator->tenant_id)->whereKey($sourceLot)
                     ->where('material_id', $componentUnit->material_id)->lockForUpdate()->firstOrFail();
+            }
+            if ($lot) {
+                try {
+                    $lot->assertUsableForProduction(allowConsumed: true);
+                } catch (\DomainException $e) {
+                    throw new BindingException($e->getMessage());
+                }
             }
             if ($controlled) {
                 \App\Services\Execution\Execution::require(! $componentUnit || $componentUnit->tenant_id === $unit->tenant_id,
@@ -587,13 +624,11 @@ class SerialTraceService
                 }
                 $context['batch_step_id'] = $stepId;
             }
-            if ($lot && \App\Services\Quality\MaterialLotStopService::isStopped($lot->id)) {
-                throw new BindingException(\App\Services\Quality\MaterialLotStopService::MESSAGE);
-            }
             if ($componentUnit) {
                 // Locked: two benches scanning the same board into two products at
                 // once must not both find it free.
-                $componentUnit = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($componentUnit->id);
+                $componentUnit = $lockedUnits->get($componentUnit->id)
+                    ?? SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($componentUnit->id);
                 if (($componentUnit->extra_data['received_lot_id'] ?? null) !== $sourceLot) {
                     throw new BindingException(__('The component lot changed while it was scanned. Scan the component again.'));
                 }
@@ -640,7 +675,7 @@ class SerialTraceService
             ]);
 
             return $component;
-        });
+        }, 3);
     }
 
     /**
@@ -665,6 +700,7 @@ class SerialTraceService
         if ($unit->carton_id && ($carton = UnitCarton::whereKey($unit->carton_id)->lockForUpdate()->first())) {
             if ($carton->qty > 0) {
                 $carton->decrement('qty');
+                \App\Sync\CollectionBroadcaster::flush($carton); // decrement bypasses model events
             }
             $from['carton_no'] = $carton->carton_no;
         }
@@ -673,6 +709,7 @@ class SerialTraceService
                 $pallet->decrement('qty');
             }
             $pallet->recomputeQualityStatus();
+            \App\Sync\CollectionBroadcaster::flush($pallet); // decrement and saveQuietly bypass model events
             $from['pallet_no'] = $pallet->pallet_no;
         }
 
@@ -835,24 +872,113 @@ class SerialTraceService
     private function recomputePallet(SerialUnit $unit): void
     {
         $palletId = SerialUnit::whereKey($unit->id)->value('pallet_id');
-        if ($palletId) {
-            Pallet::find($palletId)?->recomputeQualityStatus();
+        if ($palletId && ($pallet = Pallet::find($palletId))) {
+            $pallet->recomputeQualityStatus();
+            \App\Sync\CollectionBroadcaster::flush($pallet);
         }
     }
 
-    /** Take a component out of a unit; the row stays, closed, with the reason. */
-    /** Whether $needle sits somewhere inside $haystack's installed sub-assemblies (any depth). */
-    private function contains(SerialUnit $haystack, SerialUnit $needle, int $depth = 0): bool
+    /**
+     * Collect all reachable installed sub-assembly unit IDs from $root (including
+     * both serial_unit_components and execution_preassembly_bindings) so locks
+     * can be taken in ascending ID order. Fails closed if depth > 50 or a cycle exists.
+     *
+     * @return list<int>
+     */
+    private function reachableSubunitIds(SerialUnit $root, ?int $tenantId): array
+    {
+        $seen = [$root->id => true];
+        $frontier = [$root->id];
+        $depth = 0;
+
+        while ($frontier !== []) {
+            $next = [];
+            foreach ($frontier as $parentId) {
+                foreach ($this->childUnitIds($parentId, $tenantId) as $childId) {
+                    if (isset($seen[$childId])) {
+                        throw new BindingException('检测到已存在的环形装配依赖，已拒绝继续绑定。');
+                    }
+                    $seen[$childId] = true;
+                    $next[] = $childId;
+                }
+            }
+            if ($next === []) {
+                break;
+            }
+            $depth++;
+            if ($depth > 50) {
+                throw new BindingException('部件嵌套层级超过安全上限（50 层），无法确认是否存在循环装配。');
+            }
+            $frontier = $next;
+        }
+
+        unset($seen[$root->id]);
+
+        return array_keys($seen);
+    }
+
+    /**
+     * Active child SerialUnit IDs directly installed inside $parentUnitId across
+     * both serial_unit_components and execution_preassembly_bindings.
+     *
+     * @return list<int>
+     */
+    private function childUnitIds(int $parentUnitId, ?int $tenantId): array
+    {
+        $direct = SerialUnitComponent::installed()
+            ->where('tenant_id', $tenantId)
+            ->where('serial_unit_id', $parentUnitId)
+            ->whereNotNull('component_serial_unit_id')
+            ->pluck('component_serial_unit_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $preassembly = [];
+        if (\Illuminate\Support\Facades\Schema::hasTable('execution_preassembly_bindings')) {
+            $hasDetach = \Illuminate\Support\Facades\Schema::hasColumn('execution_preassembly_bindings', 'detached_at');
+            $preassembly = DB::table('execution_preassembly_bindings as binding')
+                ->join('execution_preassembly_parts as part', 'part.id', '=', 'binding.preassembly_part_id')
+                ->join('execution_cards as source', 'source.id', '=', 'part.source_card_id')
+                ->join('execution_cards as destination', 'destination.id', '=', 'binding.card_id')
+                ->join('serial_units as child', 'child.id', '=', 'source.serial_unit_id')
+                ->join('serial_units as parent', 'parent.id', '=', 'destination.serial_unit_id')
+                ->where('parent.id', $parentUnitId)
+                ->where('parent.tenant_id', $tenantId)
+                ->where('child.tenant_id', $tenantId)
+                ->when($hasDetach, fn ($q) => $q->whereNull('binding.detached_at'))
+                ->pluck('child.id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        return array_values(array_unique([...$direct, ...$preassembly]));
+    }
+
+    /**
+     * Whether $needle sits somewhere inside $haystack's installed sub-assemblies (any depth).
+     *
+     * @param  array<int, bool>  $path
+     */
+    private function contains(SerialUnit $haystack, SerialUnit $needle, int $depth = 0, array $path = []): bool
     {
         if ($depth > 50) {
-            return false;
+            throw new BindingException('部件嵌套层级超过安全上限（50 层），无法确认是否存在循环装配。');
         }
-        $childIds = SerialUnitComponent::installed()->where('serial_unit_id', $haystack->id)->whereNotNull('component_serial_unit_id')->pluck('component_serial_unit_id');
-        if ($childIds->contains($needle->id)) {
+        if ($haystack->id === $needle->id) {
             return true;
         }
-        foreach (SerialUnit::whereIn('id', $childIds)->get() as $child) {
-            if ($this->contains($child, $needle, $depth + 1)) {
+        $path[$haystack->id] = true;
+
+        $childIds = $this->childUnitIds($haystack->id, $haystack->tenant_id);
+        if (in_array($needle->id, $childIds, true)) {
+            return true;
+        }
+
+        foreach (SerialUnit::where('tenant_id', $haystack->tenant_id)->whereIn('id', $childIds)->get() as $child) {
+            if (isset($path[$child->id])) {
+                throw new BindingException('检测到已存在的环形装配依赖，已拒绝继续绑定。');
+            }
+            if ($this->contains($child, $needle, $depth + 1, $path)) {
                 return true;
             }
         }
@@ -867,7 +993,16 @@ class SerialTraceService
             if ($component->unit->workOrder?->execution_release_id || $approvedScrapRemoval) {
                 \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
             }
-            $parent = SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->serial_unit_id);
+            $unitIds = array_values(array_unique(array_filter([
+                $component->serial_unit_id,
+                $component->component_serial_unit_id,
+            ])));
+            sort($unitIds);
+            $lockedUnits = collect();
+            foreach ($unitIds as $unitId) {
+                $lockedUnits->put($unitId, SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($unitId));
+            }
+            $parent = $lockedUnits->get($component->serial_unit_id);
             $component = SerialUnitComponent::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->id);
             $component->setRelation('unit', $parent);
             if ($approvedScrapRemoval) {
@@ -886,7 +1021,7 @@ class SerialTraceService
             if (! $approvedScrapRemoval && in_array($parent->status, SerialUnit::TERMINAL_STATUSES, true)) {
                 throw new BindingException(__('Unit :sn is :status and can no longer be bound.', ['sn' => $component->unit->display_id, 'status' => $component->unit->status_label]));
             }
-            if ($component->component_serial_unit_id) {
+            if ($component->component_serial_unit_id && ! $lockedUnits->has($component->component_serial_unit_id)) {
                 SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->component_serial_unit_id);
             }
             $component->update(['unbound_at' => now(), 'unbound_by_id' => $operator->id, 'unbind_reason' => $reason]);
@@ -900,7 +1035,7 @@ class SerialTraceService
             ]);
 
             return $component;
-        });
+        }, 3);
     }
 
     /**

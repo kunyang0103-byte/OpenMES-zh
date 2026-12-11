@@ -30,6 +30,7 @@ use App\Services\Production\StepTimeService;
 use App\Services\WorkOrder\BatchService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class BatchController extends Controller
 {
@@ -92,10 +93,12 @@ class BatchController extends Controller
             \Log::warning('startStep domain error', ['step_id' => $batchStep->id, 'message' => $e->getMessage()]);
 
             return back()->withErrors(['picks' => $e->getMessage()])->with('error', $e->getMessage());
-        } catch (\Exception $e) {
-            \Log::error('startStep exception', ['step_id' => $batchStep->id, 'message' => $e->getMessage(), 'exception' => $e]);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
 
-            return back()->with('error', $e->getMessage());
+            throw $e;
         }
     }
 
@@ -140,8 +143,14 @@ class BatchController extends Controller
             $this->batchService->completeStep($batchStep, $request->user(), $request->validated());
 
             return back()->with('success', __('Step completed.'));
-        } catch (\Exception $e) {
+        } catch (InsufficientStockException|\DomainException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -156,8 +165,14 @@ class BatchController extends Controller
             $this->batchService->correctGoodQuantity($batchStep, $request->user(), (float) $data['good_qty'], (float) $data['expected_good_qty'], $data['reason']);
 
             return back()->with('success', __('Quantity correction saved.'));
-        } catch (\Exception $e) {
+        } catch (\DomainException $e) {
             return back()->withErrors(['good_qty' => $e->getMessage()]);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -183,8 +198,14 @@ class BatchController extends Controller
                 : $this->batchService->recordQuantity(...$args);
 
             return back()->with('success', __('Quantities logged.'));
-        } catch (\Exception $e) {
+        } catch (InsufficientStockException|\DomainException $e) {
             return back()->withErrors(['good_qty' => $e->getMessage()]);
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -257,6 +278,12 @@ class BatchController extends Controller
             return back()->with('success', $action === 'start' ? __('Machine time started.') : __('Machine time stopped.'));
         } catch (\DomainException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -465,8 +492,14 @@ class BatchController extends Controller
             $this->batchService->skipStep($batchStep, $request->user(), $request->validated('skip_reason'));
 
             return back()->with('success', __('Step skipped.'));
-        } catch (\Exception $e) {
+        } catch (\DomainException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -483,8 +516,14 @@ class BatchController extends Controller
             $this->batchService->chooseVariant($batchStep, $request->user());
 
             return back()->with('success', __('Variant selected.'));
-        } catch (\Exception $e) {
+        } catch (\DomainException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -543,8 +582,18 @@ class BatchController extends Controller
 
                 return redirect()->route('operator.work-order.detail', $workOrder)
                     ->with('success', $lotNumber ? __('Batch created (LOT: :lot)', ['lot' => $lotNumber]) : __('Batch created'));
-            } catch (\Exception $e) {
+            } catch (ValidationException|\PDOException $e) {
+                if ($e instanceof \PDOException) {
+                    report($e);
+                }
+
+                throw $e;
+            } catch (\DomainException|\RuntimeException $e) {
                 return back()->with('error', 'Failed to create batch: '.$e->getMessage())->withInput();
+            } catch (\Throwable $e) {
+                report($e);
+
+                throw $e;
             }
         });
     }
@@ -565,8 +614,16 @@ class BatchController extends Controller
             }
 
             return back()->with('success', 'Process confirmed successfully.');
+        } catch (\PDOException $e) {
+            report($e);
+
+            throw $e;
         } catch (\RuntimeException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -629,8 +686,16 @@ class BatchController extends Controller
 
             return back()->with($checklist->fresh()->all_passed ? 'success' : 'warning',
                 $checklist->fresh()->all_passed ? 'Packaging checklist passed.' : 'Packaging checklist — some items failed.');
+        } catch (\PDOException $e) {
+            report($e);
+
+            throw $e;
         } catch (\RuntimeException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 
@@ -654,8 +719,16 @@ class BatchController extends Controller
             }
 
             return back()->with('success', $msg);
+        } catch (\PDOException $e) {
+            report($e);
+
+            throw $e;
         } catch (\RuntimeException $e) {
             return back()->with('error', $e->getMessage());
+        } catch (\Throwable $e) {
+            report($e);
+
+            throw $e;
         }
     }
 }

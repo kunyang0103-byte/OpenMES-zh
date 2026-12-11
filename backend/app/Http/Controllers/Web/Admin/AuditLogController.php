@@ -13,7 +13,10 @@ class AuditLogController extends Controller
 {
     public function index(Request $request)
     {
+        abort_unless($request->user() !== null, 403);
+
         $query = AuditLog::with('user')
+            ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
         // Apply filters
@@ -40,7 +43,9 @@ class AuditLogController extends Controller
 
         // Get distinct entity types for filter
         // A row with no entity (a login, a settings change) has no type to list.
-        $entityTypes = AuditLog::selectRaw('DISTINCT entity_type')
+        $entityTypes = AuditLog::query()
+            ->where('tenant_id', $request->user()->tenant_id)
+            ->selectRaw('DISTINCT entity_type')
             ->whereNotNull('entity_type')
             ->pluck('entity_type')
             ->map(function ($type) {
@@ -50,7 +55,7 @@ class AuditLogController extends Controller
             ->sort()
             ->values();
 
-        // Get all users for filter
+        // Get all users for filter (tenant-scoped via User::HasTenant)
         $users = User::select('id', 'name', 'username')->orderBy('name')->get();
 
         return \Inertia\Inertia::render('admin/AuditLogs', [
@@ -69,7 +74,10 @@ class AuditLogController extends Controller
 
     public function export(Request $request)
     {
+        abort_unless($request->user() !== null, 403);
+
         $query = AuditLog::with('user')
+            ->where('tenant_id', $request->user()->tenant_id)
             ->orderBy('created_at', 'desc');
 
         // Apply same filters as index

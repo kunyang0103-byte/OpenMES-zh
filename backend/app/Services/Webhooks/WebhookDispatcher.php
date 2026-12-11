@@ -24,9 +24,12 @@ use Illuminate\Support\Facades\Log;
  * only that tenant's endpoints (or, for a null tenant, only tenant-less ones)
  * receive it.
  *
- * The payload is captured when the event happens, but the delivery row and the
- * job are created after the surrounding transaction commits, so a rolled-back
- * write never reaches a receiver.
+ * Transactional outbox: WebhookDelivery rows (status = pending) are written
+ * INSIDE the business DB transaction so they commit or roll back atomically
+ * with the originating domain change. Only DeliverWebhookJob::dispatch() runs
+ * inside DB::afterCommit(); if the process crashes or queue push fails after
+ * commit, SweepPendingWebhooksCommand (`webhooks:sweep-pending`) picks up the
+ * durable pending rows and re-dispatches them.
  *
  * Best-effort by design — webhook plumbing must never break the business
  * action that triggered it, so all work is wrapped in a guard that swallows
@@ -57,8 +60,31 @@ class WebhookDispatcher
             'timestamp' => now()->toIso8601String(),
         ];
 
+        $deliveryIds = [];
+        foreach ($webhooks as $webhook) {
+            try {
+                $delivery = WebhookDelivery::create([
+                    'webhook_id' => $webhook->id,
+                    'event_type' => $event,
+                    'payload' => $payload,
+                    'status' => WebhookDelivery::STATUS_PENDING,
+                ]);
+                $deliveryIds[] = $delivery->id;
+            } catch (\Throwable $e) {
+                Log::warning('Failed to persist webhook delivery outbox row', [
+                    'webhook_id' => $webhook->id,
+                    'event' => $event,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        if ($deliveryIds === []) {
+            return;
+        }
+
         try {
-            DB::afterCommit(fn () => $this->enqueue($webhooks, $event, $payload));
+            DB::afterCommit(fn () => $this->enqueue($deliveryIds, $event));
         } catch (\Throwable $e) {
             Log::warning('Failed to schedule webhook deliveries', ['event' => $event, 'error' => $e->getMessage()]);
         }
@@ -96,41 +122,20 @@ class WebhookDispatcher
     }
 
     /**
-     * @param  Collection<int, Webhook>  $webhooks
-     * @param  array<string, mixed>  $payload
+     * @param  list<int>  $deliveryIds
      */
-    private function enqueue(Collection $webhooks, string $event, array $payload): void
+    private function enqueue(array $deliveryIds, string $event): void
     {
-        foreach ($webhooks as $webhook) {
-            $delivery = null;
+        foreach ($deliveryIds as $deliveryId) {
             try {
-                $delivery = WebhookDelivery::create([
-                    'webhook_id' => $webhook->id,
-                    'event_type' => $event,
-                    'payload' => $payload,
-                    'status' => WebhookDelivery::STATUS_PENDING,
-                ]);
-
-                DeliverWebhookJob::dispatch($delivery->id);
+                DeliverWebhookJob::dispatch($deliveryId);
             } catch (\Throwable $e) {
+                // Leave the row in STATUS_PENDING so webhooks:sweep-pending rescues it.
                 Log::warning('Failed to enqueue webhook delivery', [
-                    'webhook_id' => $webhook->id,
+                    'delivery_id' => $deliveryId,
                     'event' => $event,
                     'error' => $e->getMessage(),
                 ]);
-
-                // Don't leave a pending delivery with no queued job behind it —
-                // mark it failed so the admin log reflects reality.
-                if ($delivery !== null) {
-                    try {
-                        $delivery->update([
-                            'status' => WebhookDelivery::STATUS_FAILED,
-                            'error' => mb_substr('Failed to enqueue: '.$e->getMessage(), 0, 500),
-                        ]);
-                    } catch (\Throwable) {
-                        // best-effort
-                    }
-                }
             }
         }
     }

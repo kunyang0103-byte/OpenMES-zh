@@ -135,37 +135,22 @@ class WorkOrderController extends Controller
 
     public function accept(WorkOrder $workOrder): JsonResponse
     {
-        return $this->transition($workOrder, WorkOrder::STATUS_ACCEPTED, [WorkOrder::STATUS_PENDING],
-            'Only PENDING work orders can be accepted.');
+        return $this->transition($workOrder, 'accept');
     }
 
     public function reject(WorkOrder $workOrder): JsonResponse
     {
-        return $this->transition($workOrder, WorkOrder::STATUS_REJECTED,
-            [WorkOrder::STATUS_PENDING, WorkOrder::STATUS_ACCEPTED],
-            'Only PENDING or ACCEPTED work orders can be rejected.');
+        return $this->transition($workOrder, 'reject');
     }
 
     public function cancel(WorkOrder $workOrder): JsonResponse
     {
-        $this->authorize('update', $workOrder);
-        $result = WorkOrderService::applyTransition($workOrder, 'cancel');
-        if (! $result['ok']) {
-            return response()->json([
-                'message' => $result['message'],
-            ], 422);
-        }
-
-        return response()->json([
-            'message' => 'Work order cancelled',
-            'data' => $workOrder->fresh(['line', 'productType']),
-        ]);
+        return $this->transition($workOrder, 'cancel');
     }
 
     public function pause(WorkOrder $workOrder): JsonResponse
     {
-        return $this->transition($workOrder, WorkOrder::STATUS_PAUSED, [WorkOrder::STATUS_IN_PROGRESS],
-            'Only IN_PROGRESS work orders can be paused.');
+        return $this->transition($workOrder, 'pause');
     }
 
     /**
@@ -194,31 +179,44 @@ class WorkOrderController extends Controller
 
     public function reopen(WorkOrder $workOrder): JsonResponse
     {
-        return $this->transition($workOrder, WorkOrder::STATUS_IN_PROGRESS,
-            WorkOrder::TERMINAL_STATUSES,
-            'Only terminal work orders (DONE/REJECTED/CANCELLED) can be reopened.');
+        return $this->transition($workOrder, 'reopen');
     }
 
     public function complete(WorkOrder $workOrder): JsonResponse
     {
-        return $this->transition($workOrder, WorkOrder::STATUS_DONE, [WorkOrder::STATUS_IN_PROGRESS],
-            'Only IN_PROGRESS work orders can be completed.');
+        return $this->transition($workOrder, 'complete');
     }
 
-    private function transition(WorkOrder $workOrder, string $target, array $allowedFrom, string $errorMessage): JsonResponse
+    private function transition(WorkOrder $workOrder, string $action): JsonResponse
     {
         $this->authorize('update', $workOrder);
 
-        if (! in_array($workOrder->status, $allowedFrom, true)) {
-            return response()->json(['message' => $errorMessage], 422);
+        try {
+            $result = WorkOrderService::applyTransition(
+                $workOrder,
+                $action,
+                actor: request()->user(),
+            );
+        } catch (\DomainException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
 
-        \Illuminate\Support\Facades\DB::transaction(function () use ($workOrder, $target) {
-            WorkOrder::whereKey($workOrder->id)->lockForUpdate()->firstOrFail()->update(['status' => $target]);
-        });
+        if (! $result['ok']) {
+            $payload = ['message' => $result['message']];
+            if (! empty($result['error_key'])) {
+                $payload['errors'] = [$result['error_key'] => [$result['message']]];
+            }
+
+            return response()->json($payload, 422);
+        }
+
+        $target = WorkOrderService::transition($action)['to'] ?? $workOrder->fresh()?->status;
+        $message = $action === 'cancel'
+            ? 'Work order cancelled'
+            : "Work order status set to {$target}";
 
         return response()->json([
-            'message' => "Work order status set to {$target}",
+            'message' => $message,
             'data' => $workOrder->fresh(['line', 'productType']),
         ]);
     }

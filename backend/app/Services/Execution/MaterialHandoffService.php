@@ -79,6 +79,18 @@ class MaterialHandoffService
     public function dispatch(WorkOrder $order, string $code, float $qty, string $ref, User $actor, ?int $approvalId = null, ?int $approvalReleaseId = null, ?ExecutionMaterialVoucherLine $voucherLine = null): object
     {
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
+        $order = WorkOrder::query()->whereKey($order->id)->lockForUpdate()->firstOrFail();
+        Execution::require($order->consumption_mode === null || $order->consumption_mode === 'execution_handoff',
+            sprintf('工单 %s 已采用「%s」消耗模式，不能再进行执行发料。', $order->order_no, $order->consumption_mode));
+        if ($order->consumption_mode === null) {
+            Execution::require(! StockDocument::query()
+                ->where('work_order_id', $order->id)
+                ->where('type', StockDocument::TYPE_MATERIAL_ISSUE)
+                ->where('status', '<>', StockDocument::STATUS_CANCELLED)
+                ->whereNotNull('source_key')
+                ->exists(), sprintf('工单 %s 已生成自动领料单，不能再进行执行发料。', $order->order_no));
+            $order->forceFill(['consumption_mode' => 'execution_handoff'])->save();
+        }
         $lot = $this->lot($order, $code);
         $old = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('reference', $ref)->first();
         if ($old) {
@@ -104,17 +116,17 @@ class MaterialHandoffService
             $order, $releaseId, $approvalId, $lot->material_id, $revision
         );
         $replacementCase = $caseId === null ? null : $this->replacementCredit($order, $releaseId, $voucherLine, $lot, $revision, $qty, $approval);
-        $fractionalRedelivery = $caseId !== null && $approval && ! $this->substitutes->projectMilliunits($approval, self::milliunits($qty))->getDenominator()->isEqualTo(1);
+        $fractionalRedelivery = $caseId !== null && $approval && ! $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($qty))->getDenominator()->isEqualTo(1);
         if ($fractionalRedelivery) {
             // Keep the fractional top-up with its original lot so the total can be installed as one approved quantity.
             $source = DB::table('execution_transfers')->where('voucher_line_id', $voucherLine->id)
                 ->where('material_lot_id', $lot->id)->where('substitute_approval_id', $approvalId)->get();
-            $physical = self::milliunits($qty);
-            $writtenOff = $source->sum(fn ($transfer) => self::milliunits($transfer->written_off_qty));
-            $before = $source->sum(fn ($transfer) => self::milliunits($transfer->quantity)
-                - self::milliunits($transfer->written_off_qty) - self::milliunits($transfer->returned_qty));
-            Execution::require($writtenOff >= $physical && ! $this->substitutes->projectMilliunits($approval, $before)->getDenominator()->isEqualTo(1)
-                && $this->substitutes->projectMilliunits($approval, $before + $physical)->getDenominator()->isEqualTo(1),
+            $physical = self::decimilliunits($qty);
+            $writtenOff = $source->sum(fn ($transfer) => self::decimilliunits($transfer->written_off_qty));
+            $before = $source->sum(fn ($transfer) => self::decimilliunits($transfer->quantity)
+                - self::decimilliunits($transfer->written_off_qty) - self::decimilliunits($transfer->returned_qty));
+            Execution::require($writtenOff >= $physical && ! $this->substitutes->projectDecimilliunits($approval, $before)->getDenominator()->isEqualTo(1)
+                && $this->substitutes->projectDecimilliunits($approval, $before + $physical)->getDenominator()->isEqualTo(1),
                 'A fractional top-up must complete an installable quantity in the original written-off lot.');
         }
         if ($voucherLine?->is_consumable) {
@@ -169,8 +181,8 @@ class MaterialHandoffService
 
             return;
         }
-        $pending = $this->transferMilliunits($row)['pending'];
-        Execution::require($qty > 0 && self::milliunits($qty) <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
+        $pending = $this->transferDecimilliunits($row)['pending'];
+        Execution::require($qty > 0 && self::decimilliunits($qty) <= $pending && $this->postedTransfers($order->id)->where('t.id', $id)->exists(), '处理数量超过原发料待核差异。');
         if (! $writeOff) {
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
                 && ! \App\Services\Quality\MaterialLotStopService::isStopped($lot->id), '该批物料当前不可补签。');
@@ -184,11 +196,31 @@ class MaterialHandoffService
 
     public function transferQuantities(object $row): array
     {
-        $amounts = $this->transferMilliunits($row);
+        $amounts = $this->transferDecimilliunits($row);
 
-        return ['initial_received_qty' => $amounts['initial_received'] === null ? null : $amounts['initial_received'] / 1000.0,
-            'total_received_qty' => $amounts['received'] / 1000.0, 'pending_qty' => $amounts['pending'] / 1000.0,
-            'net_qty' => $amounts['net_received'] / 1000.0];
+        return ['initial_received_qty' => $amounts['initial_received'] === null ? null : $amounts['initial_received'] / 10000.0,
+            'total_received_qty' => $amounts['received'] / 10000.0, 'pending_qty' => $amounts['pending'] / 10000.0,
+            'net_qty' => $amounts['net_received'] / 10000.0];
+    }
+
+    public static function decimilliunits(float|int|string $quantity): int
+    {
+        // SQLite aggregate queries may return a binary float instead of the stored decimal.
+        $decimal = is_float($quantity) ? number_format($quantity, 4, '.', '') : (string) $quantity;
+
+        return BigDecimal::of($decimal)->withPointMovedRight(4)->toInt();
+    }
+
+    public function transferDecimilliunits(object $row): array
+    {
+        $issued = self::decimilliunits($row->quantity);
+        $initial = $row->signed_at ? self::decimilliunits($row->received_qty ?? $row->quantity) : null;
+        $received = ($initial ?? 0) + self::decimilliunits($row->supplemented_qty);
+        $writtenOff = self::decimilliunits($row->written_off_qty);
+        $returned = self::decimilliunits($row->returned_qty);
+
+        return ['issued' => $issued, 'initial_received' => $initial, 'received' => $received, 'written_off' => $writtenOff, 'returned' => $returned,
+            'pending' => $initial === null ? 0 : $issued - $received - $writtenOff, 'net_received' => $received - $returned];
     }
 
     public static function milliunits(float|int|string $quantity): int
@@ -257,16 +289,16 @@ class MaterialHandoffService
         $removedApproval = $component->substitute_approval_id
             ? DB::table('execution_substitute_approvals')->find($component->substitute_approval_id)
             : null;
-        $removedQty = $this->substitutes->projectMilliunits($removedApproval, self::milliunits($component->quantity));
+        $removedQty = $this->substitutes->projectDecimilliunits($removedApproval, self::decimilliunits($component->quantity));
         $issued = DB::table('execution_transfers as t')->leftJoin('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
             ->where('t.replacement_case_id', $case->id)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])
             ->reduce(function (BigRational $sum, $row) {
-                $amounts = $this->transferMilliunits($row);
+                $amounts = $this->transferDecimilliunits($row);
 
-                return $sum->plus($this->substitutes->projectMilliunits($row->substitute_approval_id ? $row : null,
+                return $sum->plus($this->substitutes->projectDecimilliunits($row->substitute_approval_id ? $row : null,
                     $amounts['issued'] - $amounts['written_off'] - $amounts['returned']))->simplified();
-            }, $this->substitutes->projectMilliunits($approval, self::milliunits($quantity)));
-        Execution::require($issued->isLessThanOrEqualTo($removedQty) && $issued->isLessThanOrEqualTo(self::milliunits($case->quantity)),
+            }, $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity)));
+        Execution::require($issued->isLessThanOrEqualTo($removedQty) && $issued->isLessThanOrEqualTo(self::decimilliunits($case->quantity)),
             'Replacement issues cannot exceed the quantity removed and quarantined for this case.');
 
         return $case->id;
@@ -282,7 +314,7 @@ class MaterialHandoffService
             ->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
         $currentReleaseId = (int) $order->execution_release_id;
         $counts[$currentReleaseId] = ($counts[$currentReleaseId] ?? 0) + app(WorkOrderPlanService::class)->launchCapacity($order);
-        $bomQuantity = fn (Collection $lines) => $lines->sum(fn ($line) => self::milliunits($line['qty']));
+        $bomQuantity = fn (Collection $lines) => $lines->sum(fn ($line) => self::decimilliunits($line['qty']));
         $capacity = $counts->reduce(fn (BigRational $sum, $count, $id) => $sum->plus(
             BigRational::of($count)->multipliedBy($bomQuantity($matches($id === $releaseId ? $plan : Execution::plan($id))))
         ), BigRational::zero());
@@ -295,23 +327,23 @@ class MaterialHandoffService
         $normal = (clone $budgeted)->join('material_lots as l', 't.material_lot_id', '=', 'l.id')
             ->where('t.work_order_id', $order->id)->where('l.material_id', $primary)->whereNull('t.substitute_approval_id')
             ->groupBy('l.id')->selectRaw('l.id, sum(t.quantity - t.returned_qty - t.written_off_qty) as net')->get();
-        $issued = $normal->sum(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision ? self::milliunits($row->net) : 0);
+        $issued = $normal->sum(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision ? self::decimilliunits($row->net) : 0);
         $alternates = $budgeted->join('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
             ->where('t.work_order_id', $order->id)->where('a.primary_material_id', $primary)->where('a.primary_revision', $revision)
             ->get(['a.step_no', 'a.primary_quantity', 'a.actual_quantity', 't.release_id', 't.quantity', 't.returned_qty', 't.written_off_qty']);
-        $net = fn (BigRational $sum, $row) => $sum->plus($this->substitutes->projectMilliunits($row,
-            self::milliunits($row->quantity) - self::milliunits($row->returned_qty) - self::milliunits($row->written_off_qty)))->simplified();
+        $net = fn (BigRational $sum, $row) => $sum->plus($this->substitutes->projectDecimilliunits($row,
+            self::decimilliunits($row->quantity) - self::decimilliunits($row->returned_qty) - self::decimilliunits($row->written_off_qty)))->simplified();
         $extra = 0;
         if ($approval && ! $fractionalRedelivery) {
             $this->substitutes->equivalent($approval, $quantity);
         }
-        $quantity = $replacement ? BigRational::zero() : $this->substitutes->projectMilliunits($approval, self::milliunits($quantity));
+        $quantity = $replacement ? BigRational::zero() : $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity));
         if ($approval) {
             $stepLimit = BigRational::of($counts[$releaseId])->multipliedBy($bomQuantity($matches($plan)->where('step', $approval->step_no)));
             $stepIssued = $alternates->where('release_id', $releaseId)->where('step_no', $approval->step_no)->reduce($net, BigRational::zero());
             Execution::require($stepIssued->plus($quantity)->isLessThanOrEqualTo($stepLimit), '替代用量超过该锁版工序的主料应领量。');
         } else {
-            $extra = self::milliunits(DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
+            $extra = self::decimilliunits(DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
                 ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity'));
         }
         $used = $alternates->reduce($net, $quantity->plus($issued));
@@ -362,7 +394,7 @@ class MaterialHandoffService
     public function returnable(WorkOrder $order, MaterialLot $lot, object $row, ?array $inventory = null): float
     {
         $lotBalance = round($this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id)
-            - $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id), 3);
+            - $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id), 4);
         $free = $lotBalance;
         if (in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)) {
             $stepMaterials = app(StepMaterials::class);
@@ -376,9 +408,21 @@ class MaterialHandoffService
 
     private function document(WorkOrder $order, MaterialLot $lot, float $qty, string $type, User $actor, string $ref): StockDocument
     {
+        $materialUnit = $lot->material?->unit_of_measure;
+        $unit = $lot->unit_of_measure ?? $materialUnit;
+
+        if ($materialUnit !== null && filled($lot->unit_of_measure)) {
+            $countUnits = ['pcs', 'pc', 'piece', 'pieces', 'ea', 'each', 'unit', 'units', '个', '件'];
+            $bothCount = in_array(mb_strtolower(trim((string) $lot->unit_of_measure)), $countUnits, true)
+                && in_array(mb_strtolower(trim((string) $materialUnit)), $countUnits, true);
+            if ($bothCount) {
+                $unit = $materialUnit;
+            }
+        }
+
         $doc = $this->stock->createDraft(['type' => $type, 'tenant_id' => $order->tenant_id, 'warehouse_id' => $lot->warehouse_id, 'work_order_id' => $order->id, 'notes' => $ref,
             'lines' => [['material_id' => $lot->material_id, 'material_lot_id' => $lot->id, 'lot_number' => $lot->lot_number,
-                'quantity' => $qty, 'unit_of_measure' => $lot->unit_of_measure]]], $actor);
+                'quantity' => $qty, 'unit_of_measure' => $unit]]], $actor);
 
         return $doc;
     }

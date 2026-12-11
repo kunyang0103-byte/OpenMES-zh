@@ -24,6 +24,7 @@ export class ApiError extends Error {
 }
 
 export const api = axios.create({
+  timeout: 15000,
   headers: { Accept: 'application/json' },
   paramsSerializer: {
     serialize: (params) => {
