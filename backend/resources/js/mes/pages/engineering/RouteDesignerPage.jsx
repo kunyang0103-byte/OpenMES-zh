@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Undo2 } from 'lucide-react';
+import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -211,7 +211,7 @@ function RouteOptions({ graph, onChange }) {
     </div>;
 }
 
-function RoutePalette({ design, data, readOnly, onInsert, onUpdate }) {
+function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUpdate }) {
     const [collapsed, setCollapsed] = useState(false);
     const [tab, setTab] = useState('base');
     const update = (changes) => onUpdate((current) => ({ ...current, ...changes }));
@@ -238,8 +238,17 @@ function RoutePalette({ design, data, readOnly, onInsert, onUpdate }) {
                     <summary>工序模板</summary>
                     <div className="rd-template-list rd-fields">
                         {!data.operation_templates?.length && <small>暂无可复用工序模板。</small>}
-                        {data.operation_templates?.map(({ id, name }) => <Button key={id} variant="secondary"
-                            {...insert(String(id))}><Plus size={14} />{name}</Button>)}
+                        {data.operation_templates?.map((template) => <div key={template.id} className="rd-template-row">
+                            <Button variant="secondary" className="rd-template-insert" title={template.name}
+                                {...insert(String(template.id))}>
+                                <Plus size={14} /><span>{template.name}</span>
+                            </Button>
+                            <Button variant="ghost" className="mes-icon-button rd-template-delete" disabled={readOnly}
+                                title={'删除工序模板「' + template.name + '」'} aria-label={'删除工序模板 ' + template.name}
+                                onClick={() => onDeleteTemplate(template)}>
+                                <Trash2 size={15} />
+                            </Button>
+                        </div>)}
                     </div>
                 </details>
             </>}
@@ -528,6 +537,46 @@ function RouteEditor({ revisionId }) {
         }
     }
 
+    async function deleteTemplate(template) {
+        if (readOnly || busy || !template?.id) return;
+        setCommand('delete-template');
+        setError('');
+        setNotice('');
+        try {
+            await api(engineeringApi + '/operation-templates/' + encodeURIComponent(template.id), {
+                method: 'DELETE',
+            });
+            setData((view) => view ? {
+                ...view,
+                operation_templates: (view.operation_templates ?? []).filter(({ id }) => id !== template.id),
+            } : view);
+            setNotice('已删除工序模板「' + template.name + '」。');
+        } catch (failure) {
+            if (failure.status === 404 || failure.code === 'NOT_FOUND') {
+                setData((view) => view ? {
+                    ...view,
+                    operation_templates: (view.operation_templates ?? []).filter(({ id }) => id !== template.id),
+                } : view);
+                setError('工序模板「' + template.name + '」不存在或已被删除。');
+            } else {
+                reportFailure(failure);
+            }
+        } finally {
+            setCommand('');
+        }
+    }
+
+    function requestDeleteTemplate(template) {
+        if (readOnly || busy || !template?.id) return;
+        setConfirmation({
+            title: '删除工序模板？',
+            message: '确认删除工序模板「' + template.name + '」？已插入到工艺路线中的工序不受影响。',
+            label: '删除模板',
+            destructive: true,
+            action: () => deleteTemplate(template),
+        });
+    }
+
     function insertStep(choice, position) {
         if (readOnly || busy || design.steps.length >= 60) return;
         const template = data.operation_templates?.find(({ id }) => String(id) === choice)?.step;
@@ -726,7 +775,8 @@ function RouteEditor({ revisionId }) {
         </details>}
         {data && !design && !pendingView && <div className="mes-card"><p>该产品版本暂无路线。{engineer && '新建草稿后即可编排工序。'}</p></div>}
         {design && <div className="rd-workbench">
-            <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep} onUpdate={update} />
+            <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep}
+                onDeleteTemplate={requestDeleteTemplate} onUpdate={update} />
             <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
                 readOnly={readOnly || busy} onSelect={selectStep} onMove={moveSteps} onConnect={connect} onInsert={insertStep}
                 onRemoveEdge={(id) => update((current) => ({
@@ -806,6 +856,11 @@ const styles = `
     .rd-palette .mes-tabs { flex-wrap: wrap; }
     .rd-palette .mes-tabs button { flex: 1 0 43%; }
     .rd-template-list { margin-top: .55rem; max-height: 12rem; overflow: auto; }
+    .rd-template-row { display: flex; align-items: stretch; gap: .35rem; min-width: 0; }
+    .rd-template-insert { flex: 1; min-width: 0; justify-content: flex-start; text-align: left; }
+    .rd-template-insert span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rd-template-delete { flex-shrink: 0; color: #64748b; }
+    .rd-template-delete:hover:not(:disabled) { color: #b91c1c; background: #fee2e2; }
     .rd-box, .rd-preview { padding: .7rem; border: 1px solid #dbe5ee; border-radius: 8px; }
     .rd-preview { background: #f1f7fa; }
     .rd-box summary + div { margin-top: .55rem; }

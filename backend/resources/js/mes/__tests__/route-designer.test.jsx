@@ -9,6 +9,7 @@ import { connectionProblem, normalizeDesign } from '../pages/engineering/routeGr
 import { AuthProvider } from '../lib/auth.jsx';
 
 const url = '/api/mes/v1/engineering/routes/34';
+const operationTemplatesUrl = '/api/mes/v1/engineering/operation-templates';
 const initialToken = '01JZ0000000000000000000001';
 const newerToken = '01JZ0000000000000000000002';
 const olderToken = '01JZ0000000000000000000003';
@@ -60,6 +61,7 @@ async function mountEditor(fetchDraft, readDraft = () => draftView, readPreset, 
         if (path === '/api/mes/v1/engineering/inspection-presets') return ok(await readPreset());
         if (path === url + '/draft' && options.method === 'PUT') return fetchDraft(JSON.parse(options.body));
         if ([url + '/publish', url + '/approve'].includes(path) && options.method === 'POST') return mutate(path);
+        if (path.startsWith(operationTemplatesUrl + '/') && options.method === 'DELETE') return mutate(path);
         throw new Error('Unexpected request ' + path);
     });
     vi.stubGlobal('fetch', fetcher);
@@ -183,6 +185,55 @@ it('refreshes quality approval on focus or by button while the draft is clean', 
     await act(async () => window.dispatchEvent(new Event('focus')));
     expect(reads()).toBe(3);
     expect(field('路线名称').value).toBe('未保存的工艺路线');
+});
+
+describe('operation template deletion', () => {
+    const readDraft = () => ({
+        ...draftView,
+        operation_templates: [
+            { id: 101, name: '作业前准备', step: design.steps[0] },
+            { id: 102, name: '作业前准备', step: design.steps[0] },
+        ],
+    });
+    const templateNames = () => [...container.querySelectorAll('.rd-template-list .rd-template-insert')]
+        .map((entry) => entry.textContent);
+    const firstDelete = () => container.querySelector('.rd-template-list [aria-label="删除工序模板 作业前准备"]');
+
+    it('cancels without deleting and preserves unsaved changes after confirming', async () => {
+        const fetcher = await mountEditor(undefined, readDraft, undefined, () => ok({ id: 101, deleted: true }));
+        const deleteRequests = () => fetcher.mock.calls.filter(([, options]) => options.method === 'DELETE');
+
+        await act(async () => firstDelete().click());
+        expect(container.querySelector('dialog[open]').textContent).toContain('删除工序模板？');
+        await act(async () => button('取消').click());
+        expect(deleteRequests()).toHaveLength(0);
+        expect(templateNames()).toEqual(['作业前准备', '作业前准备']);
+
+        await enter(field('路线名称'), '尚未保存的工艺路线');
+        expect(container.textContent).toContain('未保存修改');
+        await act(async () => firstDelete().click());
+        await act(async () => button('删除模板').click());
+
+        expect(deleteRequests()).toEqual([[operationTemplatesUrl + '/101', expect.objectContaining({ method: 'DELETE' })]]);
+        expect(templateNames()).toEqual(['作业前准备']);
+        expect(container.textContent).toContain('已删除工序模板「作业前准备」。');
+        expect(field('路线名称').value).toBe('尚未保存的工艺路线');
+        expect(container.textContent).toContain('未保存修改');
+        expect(fetcher.mock.calls.filter(([path, options]) => path === url && !options.method)).toHaveLength(1);
+    });
+
+    it.each([
+        [403, 'FORBIDDEN', ['作业前准备', '作业前准备'], '您没有执行此工艺路线操作的权限。'],
+        [404, 'NOT_FOUND', ['作业前准备'], '工序模板「作业前准备」不存在或已被删除。'],
+    ])('updates the list and shows an alert after a %i response', async (status, code, remaining, message) => {
+        await mountEditor(undefined, readDraft, undefined, () => Response.json({ ok: false, code }, { status }));
+
+        await act(async () => firstDelete().click());
+        await act(async () => button('删除模板').click());
+
+        expect(templateNames()).toEqual(remaining);
+        expect(container.querySelector('[role="alert"]').textContent).toContain(message);
+    });
 });
 
 describe('route graph', () => {

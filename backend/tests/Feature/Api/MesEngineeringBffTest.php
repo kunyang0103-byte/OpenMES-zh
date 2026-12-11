@@ -201,6 +201,58 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseCount('execution_route_versions', 1);
     }
 
+    public function test_operation_templates_can_be_deleted_with_tenant_and_permission_isolation(): void
+    {
+        $engineer = $this->actor(Execution::ENGINEER);
+        $this->actingAs($engineer);
+        $templates = self::API.'/operation-templates';
+        $action = $this->action('PREPARE', 'instruction', ['text' => 'Check the work area.']);
+        $step = ['id' => 'prepare', 'name' => '检查作业区', 'number' => 1, 'actions' => [
+            ['id' => 'check_area', 'action_version_id' => $action],
+        ]];
+        $first = $this->postJson($templates, ['name' => '作业前准备', 'step' => $step])->assertCreated()->json('data');
+        $firstId = $first['id'];
+        $secondId = $this->postJson($templates, ['name' => '作业前准备', 'step' => $step])->assertCreated()->json('data.id');
+
+        $product = $this->quickStartProduct('PREP-ROUTE');
+        $route = self::API.'/routes/'.$product['revision']['id'];
+        $draft = $this->getJson($route)->assertOk()->json('data.draft');
+        $copiedStep = [...$first['step'], 'id' => 'copied_prepare'];
+        $token = $this->putJson($route.'/draft', [
+            'token' => $draft['token'], 'request_id' => 'copy-operation-template',
+            'design' => [...$draft['design'], 'steps' => [$copiedStep]],
+        ])->assertOk()->json('data.save.token');
+
+        $target = $templates.'/'.$firstId;
+        $this->actingAs($this->actor(Execution::QUALITY))->deleteJson($target)
+            ->assertForbidden()->assertJsonPath('code', 'FORBIDDEN');
+        $this->assertDatabaseHas('execution_operation_templates', ['id' => $firstId, 'tenant_id' => $this->tenant->id]);
+        $this->assertDatabaseHas('execution_operation_templates', ['id' => $secondId, 'tenant_id' => $this->tenant->id]);
+
+        $other = Tenant::create(['name' => 'Other tenant']);
+        $otherEngineer = User::factory()->create(['tenant_id' => $other->id])->givePermissionTo(Execution::ENGINEER);
+        $this->actingAs($otherEngineer)->deleteJson($target)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        $this->assertDatabaseHas('execution_operation_templates', ['id' => $firstId, 'tenant_id' => $this->tenant->id]);
+        $this->assertDatabaseHas('execution_operation_templates', ['id' => $secondId, 'tenant_id' => $this->tenant->id]);
+
+        $this->actingAs($engineer);
+        foreach (['abc', '0', '-1', '999999'] as $id) {
+            $this->deleteJson($templates.'/'.$id)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+        }
+
+        $this->deleteJson($target)->assertOk()->assertJsonPath('data.id', $firstId)->assertJsonPath('data.deleted', true);
+        $this->assertDatabaseMissing('execution_operation_templates', ['id' => $firstId]);
+        $this->assertDatabaseHas('execution_operation_templates', ['id' => $secondId, 'tenant_id' => $this->tenant->id]);
+        $this->getJson($templates)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $secondId);
+        $this->deleteJson($target)->assertNotFound()->assertJsonPath('code', 'NOT_FOUND');
+
+        $this->getJson($route)->assertOk()->assertJsonPath('data.draft_token', $token)
+            ->assertJsonCount(1, 'data.design.steps')->assertJsonPath('data.design.steps.0.id', $copiedStep['id'])
+            ->assertJsonPath('data.design.steps.0.name', $copiedStep['name'])
+            ->assertJsonPath('data.design.steps.0.actions.0.action_version_id', $action)
+            ->assertJsonCount(1, 'data.operation_templates')->assertJsonPath('data.operation_templates.0.id', $secondId);
+    }
+
     public function test_bom_preview_commit_and_crud_keep_formal_snapshots_separate(): void
     {
         $this->actingAs($this->actor(Execution::ENGINEER));

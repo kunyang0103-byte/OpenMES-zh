@@ -99,6 +99,18 @@ class StandardActionController extends Controller
         return Api::ok(self::operation(self::operations($actor)->find($id)), 201);
     }
 
+    public function operationDestroy(Request $request, int $operationTemplate): JsonResponse
+    {
+        $actor = $request->user();
+        $deleted = DB::table('execution_operation_templates')
+            ->where('tenant_id', $actor->tenant_id)
+            ->where('id', $operationTemplate)
+            ->delete();
+        abort_unless($deleted > 0, 404);
+
+        return Api::ok(['id' => $operationTemplate, 'deleted' => true]);
+    }
+
     public function inspectionPresets(Request $request): JsonResponse
     {
         return Api::ok(self::presets());

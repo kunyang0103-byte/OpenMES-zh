@@ -108,6 +108,7 @@ Route::prefix('api/mes/v1/engineering')
                 Route::post('standard-actions/{segment}/versions', 'store');
                 Route::post('operation-templates', 'operationStore');
                 Route::post('revisions/{revision}/operation-templates', 'operationStore');
+                Route::delete('operation-templates/{operationTemplate}', 'operationDestroy');
             });
         });
 

@@ -142,7 +142,7 @@ class EngineeringEndpoint
             }
             $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
             abort_if($id === false, 404);
-            if ($name === 'media') {
+            if (in_array($name, ['media', 'operationTemplate'], true)) {
                 $route->setParameter($name, $id);
 
                 continue;

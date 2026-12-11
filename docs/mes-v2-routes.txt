@@ -1,4 +1,5 @@
 DELETE /api/mes/v1/engineering/lines/{line} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@destroy
+DELETE /api/mes/v1/engineering/operation-templates/{operationTemplate} App\Http\Controllers\Api\Mes\Engineering\StandardActionController@operationDestroy
 DELETE /api/mes/v1/engineering/products/{product} App\Http\Controllers\Api\Mes\Engineering\ProductController@destroy
 DELETE /api/mes/v1/engineering/revisions/{revision}/route/draft App\Http\Controllers\Api\Mes\Engineering\RouteVersionController@discard
 DELETE /api/mes/v1/engineering/routes/{revision}/draft App\Http\Controllers\Api\Mes\Engineering\RouteVersionController@discard

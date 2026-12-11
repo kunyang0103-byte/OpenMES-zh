@@ -130,6 +130,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/standard-actions/{segment}/versions` | `ActionInput` | `ActionVersion` · 201 |
 | GET | `/operation-templates` | `List` | `Page<OperationTemplate>` |
 | POST | `/revisions/{id}/operation-templates` | `{name:S(120),step:RouteStep}` | `OperationTemplate` · 201 |
+| DELETE | `/operation-templates/{id}` | — | `{id:Id,deleted:true}` |
 | GET | `/revisions/{id}/route` | `{version?:Count}` · default 0 for current draft | `RouteView` |
 | GET | `/revisions/{id}/route/options` | — | `RouteOptions` |
 | POST | `/revisions/{id}/route/draft` | `{version?:Id}` · source published version, defaults to latest, then template seed | `Draft` · 201 |
