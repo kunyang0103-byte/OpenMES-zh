@@ -8,8 +8,9 @@ DELETE /api/mes/v1/engineering/templates/{template}/bom/{item} App\Http\Controll
 DELETE /api/mes/v1/engineering/workstations/{workstation} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationDestroy
 DELETE /api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence} App\Http\Controllers\Api\Mes\Execution\OrderTravelerController@inspect
 DELETE /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@revokeBadge
-DELETE /api/mes/v1/settings/capability-qualifications/{qualification} App\Http\Controllers\Api\Mes\Core\SettingsController@deleteCapabilityQualification
+DELETE /api/mes/v1/settings/capability-packs/{pack} App\Http\Controllers\Api\Mes\Core\SettingsController@deleteCapabilityPack
 DELETE /api/mes/v1/settings/certifications/{id} App\Http\Controllers\Api\Mes\Core\SettingsController@deleteCertification
+DELETE /api/mes/v1/settings/crafts/{craft} App\Http\Controllers\Api\Mes\Core\SettingsController@deleteCraft
 DELETE /api/mes/v1/settings/lot-sequences/{lotSequence} App\Http\Controllers\Api\Mes\Core\LotSequenceController@destroy
 DELETE /api/mes/v1/settings/qualifications/{qualification} App\Http\Controllers\Api\Mes\Core\SettingsController@deleteQualification
 DELETE /api/mes/v1/settings/station-terminals/{station}/binding App\Http\Controllers\Api\Mes\Core\SettingsController@unbind
@@ -84,7 +85,9 @@ GET|HEAD /api/mes/v1/quality/summary App\Http\Controllers\Api\Mes\Execution\Qual
 GET|HEAD /api/mes/v1/reports/shift-time App\Http\Controllers\Api\Mes\Core\ShiftReportController@index
 GET|HEAD /api/mes/v1/settings/account-pin App\Http\Controllers\Api\Mes\Core\SettingsController@accountPin
 GET|HEAD /api/mes/v1/settings/audit-logs App\Http\Controllers\Api\Mes\Core\SettingsController@auditLogs
+GET|HEAD /api/mes/v1/settings/capability-packs App\Http\Controllers\Api\Mes\Core\SettingsController@capabilityPacks
 GET|HEAD /api/mes/v1/settings/certifications App\Http\Controllers\Api\Mes\Core\SettingsController@certifications
+GET|HEAD /api/mes/v1/settings/crafts App\Http\Controllers\Api\Mes\Core\SettingsController@crafts
 GET|HEAD /api/mes/v1/settings/erp-sync App\Http\Controllers\Api\Mes\Core\SettingsController@erpSync
 GET|HEAD /api/mes/v1/settings/erp-sync/status App\Http\Controllers\Api\Mes\Core\SettingsController@erpSync
 GET|HEAD /api/mes/v1/settings/label-templates App\Http\Controllers\Api\Mes\Core\SettingsController@labelTemplates
@@ -96,6 +99,7 @@ GET|HEAD /api/mes/v1/settings/roles App\Http\Controllers\Api\Mes\Core\SettingsCo
 GET|HEAD /api/mes/v1/settings/station-terminals App\Http\Controllers\Api\Mes\Core\SettingsController@stationTerminals
 GET|HEAD /api/mes/v1/settings/terminals App\Http\Controllers\Api\Mes\Core\SettingsController@terminals
 GET|HEAD /api/mes/v1/settings/user-badges App\Http\Controllers\Api\Mes\Core\SettingsController@badges
+GET|HEAD /api/mes/v1/settings/user-crafts App\Http\Controllers\Api\Mes\Core\SettingsController@userCrafts
 GET|HEAD /api/mes/v1/settings/users App\Http\Controllers\Api\Mes\Core\SettingsController@users
 GET|HEAD /api/mes/v1/settings/users/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@showUser
 GET|HEAD /api/mes/v1/shipping/dispatch-scan App\Http\Controllers\Api\Mes\Execution\ShippingController@dispatch
@@ -255,9 +259,9 @@ POST /api/mes/v1/quality/scrap/replacement App\Http\Controllers\Api\Mes\Executio
 POST /api/mes/v1/reports/shift-time/corrections App\Http\Controllers\Api\Mes\Core\ShiftReportController@store
 POST /api/mes/v1/reports/shift-time/corrections/{id}/approve App\Http\Controllers\Api\Mes\Core\ShiftReportController@approve
 POST /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@assignBadge
-POST /api/mes/v1/settings/capability-qualifications App\Http\Controllers\Api\Mes\Core\SettingsController@saveCapabilityQualification
-POST /api/mes/v1/settings/capability-qualifications/{qualification}/approve App\Http\Controllers\Api\Mes\Core\SettingsController@approveCapabilityQualification
+POST /api/mes/v1/settings/capability-packs App\Http\Controllers\Api\Mes\Core\SettingsController@saveCapabilityPack
 POST /api/mes/v1/settings/certifications App\Http\Controllers\Api\Mes\Core\SettingsController@saveCertification
+POST /api/mes/v1/settings/crafts App\Http\Controllers\Api\Mes\Core\SettingsController@saveCraft
 POST /api/mes/v1/settings/lot-sequences App\Http\Controllers\Api\Mes\Core\LotSequenceController@store
 POST /api/mes/v1/settings/lot-sequences/preview App\Http\Controllers\Api\Mes\Core\LotSequenceController@preview
 POST /api/mes/v1/settings/qualifications App\Http\Controllers\Api\Mes\Core\SettingsController@saveQualification
@@ -265,6 +269,7 @@ POST /api/mes/v1/settings/qualifications/{qualification}/approve App\Http\Contro
 POST /api/mes/v1/settings/station-terminals/{station}/bind App\Http\Controllers\Api\Mes\Core\SettingsController@bind
 POST /api/mes/v1/settings/terminals/{station}/bind App\Http\Controllers\Api\Mes\Core\SettingsController@bind
 POST /api/mes/v1/settings/user-badges/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@assignBadge
+POST /api/mes/v1/settings/user-crafts/batch App\Http\Controllers\Api\Mes\Core\SettingsController@batchUserCrafts
 POST /api/mes/v1/settings/users App\Http\Controllers\Api\Mes\Core\SettingsController@saveUser
 POST /api/mes/v1/settings/users/batch App\Http\Controllers\Api\Mes\Core\SettingsController@batchCreateUsers
 POST /api/mes/v1/shipping/shipments App\Http\Controllers\Api\Mes\Execution\ShippingController@create
@@ -328,6 +333,7 @@ PUT /api/mes/v1/engineering/revisions/{revision}/route/draft App\Http\Controller
 PUT /api/mes/v1/engineering/routes/{revision}/draft App\Http\Controllers\Api\Mes\Engineering\RouteVersionController@save
 PUT /api/mes/v1/quality/iqc/plans/{plan} App\Http\Controllers\Api\Mes\Execution\QualityController@plan
 PUT /api/mes/v1/settings/account-pin App\Http\Controllers\Api\Mes\Core\SettingsController@accountPin
+PUT /api/mes/v1/settings/user-crafts/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@saveUserCrafts
 PUT /api/mes/v1/settings/users/{user}/roles App\Http\Controllers\Api\Mes\Core\SettingsController@saveUser
 PUT /api/mes/v1/warehouse/bins/{bin} App\Http\Controllers\Api\Mes\Warehouse\InventoryErpController@updateBin
 PUT|PATCH /api/mes/v1/engineering/capabilities/{capability} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@capabilityUpdate
@@ -337,6 +343,8 @@ PUT|PATCH /api/mes/v1/engineering/revisions/{revision} App\Http\Controllers\Api\
 PUT|PATCH /api/mes/v1/engineering/templates/{template} App\Http\Controllers\Api\Mes\Engineering\ProductController@templateUpdate
 PUT|PATCH /api/mes/v1/engineering/templates/{template}/bom/{item} App\Http\Controllers\Api\Mes\Engineering\BomController@update
 PUT|PATCH /api/mes/v1/engineering/workstations/{workstation} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationUpdate
+PUT|PATCH /api/mes/v1/settings/capability-packs/{pack} App\Http\Controllers\Api\Mes\Core\SettingsController@saveCapabilityPack
+PUT|PATCH /api/mes/v1/settings/crafts/{craft} App\Http\Controllers\Api\Mes\Core\SettingsController@saveCraft
 PUT|PATCH /api/mes/v1/settings/lot-sequences/{lotSequence} App\Http\Controllers\Api\Mes\Core\LotSequenceController@update
 PUT|PATCH /api/mes/v1/settings/users/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@saveUser
 PUT|POST /api/mes/v1/wallboard/staffing App\Http\Controllers\Api\Mes\Core\WallboardController@save

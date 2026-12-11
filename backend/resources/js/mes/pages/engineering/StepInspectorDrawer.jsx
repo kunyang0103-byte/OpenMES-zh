@@ -35,7 +35,7 @@ function WorkTask({ task, patch, stations, capabilities, requireStation, preasse
             <Input label="作业名称" maxLength={100} {...field('label')} />
             <Input label="责任岗位" maxLength={100} {...field('responsible')} />
             <ReferenceSelect label="工位" rows={stations} value={task.station} onChange={(station) => patch({ station })} />
-            {!requireStation && <ReferenceSelect label="工位能力" rows={capabilities} value={task.capability_id}
+            {!requireStation && <ReferenceSelect label="工位设备能力（匹配产线工位）" rows={capabilities} value={task.capability_id}
                 onChange={(capability_id) => patch({ capability_id })} />}
         </div>
         {preassembly && <>
@@ -290,14 +290,15 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                 <Input label="责任岗位" maxLength={100} {...field('responsible')} />
                 <Select label="工序类别" options={choices({ general: '一般', important: '重要', key: '关键', special: '特殊' })}
                     {...field('class')} value={step.class ?? 'general'} />
-                <ReferenceSelect label="工艺资质" rows={data.crafts} value={step.craft_id} onChange={(craft_id) => patch({ craft_id })} />
+                <ReferenceSelect label="所需人员小能力（作业技能，可选）" rows={data.crafts} value={step.craft_id} onChange={(craft_id) => patch({ craft_id })} />
+                <p className="mes-muted">留空则本产线作业员均可轮岗上机；指定后仅具备该小能力的员工可操作此工序。</p>
                 <Select label="工位绑定方式" value={step.station_id ? 'station' : step.capability_id ? 'capability' : binding}
-                    options={choices({ capability: '按工位能力映射', station: '指定具体工位' })} onChange={(event) => {
+                    options={choices({ capability: '按工位设备能力映射', station: '指定具体工位' })} onChange={(event) => {
                         setBinding(event.target.value);
                         patch(event.target.value === 'station' ? { capability_id: null } : { station_id: null });
                     }} />
                 {(step.station_id ? 'station' : step.capability_id ? 'capability' : binding) === 'capability'
-                    ? <ReferenceSelect label="工位能力（推荐用于多产线）" rows={data.capabilities} value={step.capability_id}
+                    ? <ReferenceSelect label="工位设备能力（匹配产线工位）" rows={data.capabilities} value={step.capability_id}
                         onChange={(capability_id) => patch({ capability_id })} />
                     : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id} onChange={(station_id) => patch({ station_id })} />}
                 <div className="rd-grid">

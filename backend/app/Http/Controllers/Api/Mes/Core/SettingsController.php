@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\Mes\Concerns\RespondsWithMesJson;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Core\AccountPinRequest;
 use App\Http\Requests\Api\Mes\Core\CertificationRequest;
+use App\Http\Requests\Api\Mes\Core\PersonnelCapabilityRequest;
 use App\Http\Requests\Api\Mes\Core\QualificationRequest;
 use App\Http\Requests\Api\Mes\Core\SettingsRequest;
 use App\Models\AuditLog;
@@ -16,12 +17,11 @@ use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
-use App\Models\WorkstationType;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
+use App\Services\Execution\PersonnelCapabilities;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationCrafts;
-use App\Services\Execution\StationQualifications;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\AccountRights;
@@ -43,7 +43,7 @@ class SettingsController extends Controller
 {
     use RespondsWithMesJson;
 
-    public function __construct(private StationBadgeAccess $badges) {}
+    public function __construct(private StationBadgeAccess $badges, private PersonnelCapabilities $capabilities) {}
 
     public function certifications(CertificationRequest $request): JsonResponse
     {
@@ -89,10 +89,6 @@ class SettingsController extends Controller
         if (isset($filters['line_id'])) {
             Line::where('tenant_id', $actor->tenant_id)->findOrFail($filters['line_id']);
         }
-        $types = WorkstationType::availableTo($actor->tenant_id)->active();
-        if (isset($filters['capability_id'])) {
-            (clone $types)->findOrFail($filters['capability_id']);
-        }
 
         $items = DB::table('execution_qualifications as q')
             ->join('users as u', 'u.id', '=', 'q.user_id')
@@ -129,54 +125,10 @@ class SettingsController extends Controller
                 'line_code' => $w->line?->code, 'line_name' => $w->line?->name,
             ])->values();
 
-        $capabilityItems = DB::table(StationQualifications::TABLE.' as q')
-            ->join('users as u', 'u.id', '=', 'q.user_id')
-            ->join('workstation_types as t', 't.id', '=', 'q.workstation_type_id')
-            ->leftJoin('users as ab', 'ab.id', '=', 'q.assigned_by')
-            ->leftJoin('users as ap', 'ap.id', '=', 'q.approved_by')
-            ->where('q.tenant_key', $actor->tenant_id ?? 0)->where('u.tenant_id', $actor->tenant_id)
-            ->where('u.account_type', 'user')->whereNull('u.deleted_at')
-            ->where(fn ($types) => $types->whereNull('t.tenant_key')->orWhere('t.tenant_key', $actor->tenant_id ?? 0))
-            ->when($filters['user_id'] ?? null, fn ($query, $id) => $query->where('q.user_id', $id))
-            ->when($filters['capability_id'] ?? null, fn ($query, $id) => $query->where('q.workstation_type_id', $id))
-            ->orderBy('t.code')->orderBy('u.name')->orderBy('q.id')
-            ->get(['q.id', 'q.user_id', 'u.name as user_name', 'u.username', 'q.workstation_type_id',
-                't.code as capability_code', 't.name as capability_name', 'q.valid_until', 'q.assigned_by', 'ab.name as assigned_by_name',
-                'q.approved_by', 'ap.name as approved_by_name', 'q.updated_at']);
-        $crafts = DB::table(StationQualifications::CRAFTS.' as g')->join('execution_crafts as c', 'c.id', '=', 'g.craft_id')
-            ->where('c.tenant_key', $actor->tenant_id ?? 0)->whereIn('g.capability_qualification_id', $capabilityItems->pluck('id'))
-            ->orderBy('g.craft_id')->get(['g.capability_qualification_id', 'g.craft_id'])->groupBy('capability_qualification_id');
-        foreach ($capabilityItems as $row) {
-            $row->craft_ids = $crafts->get($row->id, collect())->pluck('craft_id');
-        }
-
         return $this->ok([
             'items' => $items, 'users' => $users, 'workstations' => $workstations,
-            'capability_items' => $capabilityItems, 'capabilities' => $types->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']),
             'crafts' => StationCrafts::options($actor),
         ]);
-    }
-
-    public function saveCapabilityQualification(QualificationRequest $request, StationQualifications $qualifications): JsonResponse
-    {
-        $actor = $request->user();
-        $data = $request->validated();
-        $person = $this->usersInTenant($actor)->where('account_type', 'user')->findOrFail($data['user_id']);
-        $capability = WorkstationType::availableTo($actor->tenant_id)->findOrFail($data['workstation_type_id']);
-
-        return $this->ok($qualifications->assignCapability($person, $capability, $data['valid_until'], $actor, $data['craft_ids'] ?? null));
-    }
-
-    public function approveCapabilityQualification(QualificationRequest $request, int $qualification, StationQualifications $qualifications): JsonResponse
-    {
-        return $this->ok($qualifications->certifyCapability($qualification, $request->user()));
-    }
-
-    public function deleteCapabilityQualification(QualificationRequest $request, int $qualification, StationQualifications $qualifications): JsonResponse
-    {
-        $qualifications->revokeCapability($qualification, $request->user());
-
-        return $this->ok(['id' => $qualification]);
     }
 
     public function saveQualification(QualificationRequest $request, UnitQualityService $quality): JsonResponse
@@ -234,6 +186,69 @@ class SettingsController extends Controller
         DB::table('execution_qualifications')->where('id', $qualification)->delete();
 
         return $this->ok(['id' => $qualification]);
+    }
+
+    public function crafts(PersonnelCapabilityRequest $request): JsonResponse
+    {
+        return $this->ok(['items' => $this->capabilities->craftsList($request->user())]);
+    }
+
+    public function saveCraft(PersonnelCapabilityRequest $request, ?int $craft = null): JsonResponse
+    {
+        $actor = $request->user();
+        $data = $request->validated();
+        $item = $craft === null ? $this->capabilities->createCraft($actor, $data['name'], $data['description'] ?? null)
+            : $this->capabilities->updateCraft($actor, $craft, $data);
+
+        return $this->ok($item, status: $craft === null ? 201 : 200);
+    }
+
+    public function deleteCraft(PersonnelCapabilityRequest $request, int $craft): JsonResponse
+    {
+        $this->capabilities->deleteCraft($request->user(), $craft);
+
+        return $this->ok(['id' => $craft]);
+    }
+
+    public function userCrafts(PersonnelCapabilityRequest $request): JsonResponse
+    {
+        return $this->ok($this->capabilities->userCraftsIndex($request->user(), $request->validated()));
+    }
+
+    public function saveUserCrafts(PersonnelCapabilityRequest $request, int $user): JsonResponse
+    {
+        $actor = $request->user();
+        $person = $this->usersInTenant($actor)->findOrFail($user);
+
+        return $this->ok($this->capabilities->syncUserCrafts($actor, $person, $request->validated('craft_ids')));
+    }
+
+    public function batchUserCrafts(PersonnelCapabilityRequest $request): JsonResponse
+    {
+        $data = $request->validated();
+
+        return $this->ok($this->capabilities->batchSyncUserCrafts(
+            $request->user(), $data['user_ids'], $data['mode'], $data['craft_ids'] ?? [], $data['capability_pack_ids'] ?? [],
+        ));
+    }
+
+    public function capabilityPacks(PersonnelCapabilityRequest $request): JsonResponse
+    {
+        return $this->ok($this->capabilities->packsIndex($request->user(), $request->boolean('active_only')));
+    }
+
+    public function saveCapabilityPack(PersonnelCapabilityRequest $request, ?int $pack = null): JsonResponse
+    {
+        $item = $this->capabilities->savePack($request->user(), $pack, $request->validated());
+
+        return $this->ok($item, status: $pack === null ? 201 : 200);
+    }
+
+    public function deleteCapabilityPack(PersonnelCapabilityRequest $request, int $pack): JsonResponse
+    {
+        $this->capabilities->deletePack($request->user(), $pack);
+
+        return $this->ok(['id' => $pack]);
     }
 
     public function saveCertification(CertificationRequest $request): JsonResponse
@@ -433,7 +448,10 @@ class SettingsController extends Controller
             $this->searchUsers($query, $filters['q']);
         }
 
-        return $this->page($query->orderBy('username')->orderBy('id')->paginate($filters['per_page'] ?? 25), $this->userData(...));
+        $page = $query->orderBy('username')->orderBy('id')->paginate($filters['per_page'] ?? 25);
+        $crafts = $this->capabilities->craftsForUsers($actor, $page->getCollection()->modelKeys());
+
+        return $this->page($page, fn (User $user) => $this->userData($user, $crafts->get($user->id, collect())));
     }
 
     public function showUser(SettingsRequest $request, int $user): JsonResponse
@@ -442,7 +460,9 @@ class SettingsController extends Controller
         $target = $this->usersInTenant($actor)->with($this->userRelations($actor))->findOrFail($user);
         $this->authorize('view', $target);
 
-        return $this->ok($this->userData($target));
+        $crafts = $this->capabilities->craftsForUsers($actor, [$target->id]);
+
+        return $this->ok($this->userData($target, $crafts->get($target->id, collect())));
     }
 
     public function saveUser(SettingsRequest $request, ?int $user = null): JsonResponse
@@ -460,7 +480,9 @@ class SettingsController extends Controller
             throw $this->userUniqueError($exception, $data, $user);
         }
 
-        return $this->ok($this->userData($target), status: $user === null ? 201 : 200);
+        $crafts = $this->capabilities->craftsForUsers($actor, [$target->id]);
+
+        return $this->ok($this->userData($target, $crafts->get($target->id, collect())), status: $user === null ? 201 : 200);
     }
 
     public function batchCreateUsers(SettingsRequest $request): JsonResponse
@@ -469,6 +491,9 @@ class SettingsController extends Controller
         $actor = $request->user();
         $data = $request->validated();
         $defaults = Arr::except($data, ['users', 'default_password']) + ['account_type' => 'user', 'force_password_change' => true];
+        if ($defaults['account_type'] === 'workstation') {
+            $this->validateWorkstationCapabilities($defaults);
+        }
         $index = 0;
         $profile = [];
         try {
@@ -480,6 +505,9 @@ class SettingsController extends Controller
                         if (Arr::only($row, $choices) !== []) {
                             $inherited = Arr::except($inherited, $choices);
                         }
+                    }
+                    if ($defaults['account_type'] !== 'workstation' && ($row['account_type'] ?? null) === 'workstation') {
+                        $inherited = Arr::except($inherited, ['craft_ids', 'capability_pack_ids']);
                     }
                     $profile = $row + $inherited;
                     $profile['password'] ??= $data['default_password'];
@@ -499,7 +527,10 @@ class SettingsController extends Controller
             throw $this->batchRowError($index, $exception);
         }
 
-        return $this->ok(['created_count' => count($users), 'users' => array_map($this->userData(...), $users)], status: 201);
+        $crafts = $this->capabilities->craftsForUsers($actor, array_map(fn (User $user) => $user->id, $users));
+        $items = array_map(fn (User $user) => $this->userData($user, $crafts->get($user->id, collect())), $users);
+
+        return $this->ok(['created_count' => count($users), 'users' => $items], status: 201);
     }
 
     private function batchRowError(int $index, ValidationException $exception): ValidationException
@@ -538,6 +569,7 @@ class SettingsController extends Controller
         $accountType = $data['account_type'] ?? $target->account_type;
         $station = array_key_exists('workstation_id', $data) ? $data['workstation_id'] : $target->workstation_id;
         if ($accountType === 'workstation') {
+            $this->validateWorkstationCapabilities($data);
             if (! $station) {
                 throw ValidationException::withMessages(['workstation_id' => '请选择已启用的工位。']);
             }
@@ -554,10 +586,18 @@ class SettingsController extends Controller
             $lines = Line::where('tenant_id', $actor->tenant_id)->whereKey($data['line_ids'])->pluck('id');
             abort_unless($lines->count() === count($data['line_ids']), 404);
         }
-        $roles = $this->selectedRoles($actor, $target, $accountType, $data);
+        $pack = $this->capabilities->resolvePacksForUser($actor, $data['capability_pack_ids'] ?? []);
+        $roles = $this->selectedRoles($actor, $target, $accountType, $data, $pack['role_names']);
         $grants = $data['execution_grants'] ?? $data['permissions'] ?? null;
         if ($accountType === 'workstation' && $grants) {
             throw ValidationException::withMessages(['execution_grants' => '工位账号不能持有个人执行权限。']);
+        }
+        if ($pack['execution_grants'] !== []) {
+            $grants ??= $target->exists ? $target->getDirectPermissions()->pluck('name')->intersect(Execution::GRANTS)->all() : [];
+            $grants = array_values(array_unique([...$grants, ...$pack['execution_grants']]));
+        }
+        if ($accountType === 'workstation' && $target->exists && ! $target->isWorkstationAccount()) {
+            $this->capabilities->syncUserCrafts($actor, $target, []);
         }
         $target->fill($profile)->save();
         if ($roles !== null) {
@@ -571,8 +611,21 @@ class SettingsController extends Controller
         } elseif ($grants !== null) {
             $this->syncGrants($actor, $target, $grants);
         }
+        if ($accountType === 'user' && (array_key_exists('craft_ids', $data) || $pack['craft_ids'] !== [])) {
+            $craftIds = $data['craft_ids'] ?? StationCrafts::personalCraftIds($target)->all();
+            $this->capabilities->syncUserCrafts($actor, $target, array_values(array_unique([...$craftIds, ...$pack['craft_ids']])));
+        }
 
         return $target->load($this->userRelations($actor));
+    }
+
+    private function validateWorkstationCapabilities(array $data): void
+    {
+        foreach (['craft_ids', 'capability_pack_ids'] as $field) {
+            if (! empty($data[$field])) {
+                throw ValidationException::withMessages([$field => '工位账号不能持有个人小能力或能力包。']);
+            }
+        }
     }
 
     public function roles(SettingsRequest $request): JsonResponse
@@ -686,7 +739,7 @@ class SettingsController extends Controller
         return $changes;
     }
 
-    private function selectedRoles(User $actor, User $target, string $type, array $data): ?Collection
+    private function selectedRoles(User $actor, User $target, string $type, array $data, array $packRoles): ?Collection
     {
         $ids = $data['role_ids'] ?? null;
         $names = $data['roles'] ?? (array_key_exists('role', $data) ? array_filter([$data['role']]) : null);
@@ -700,11 +753,23 @@ class SettingsController extends Controller
 
             return collect([$operator]);
         }
-        if ($ids === null && $names === null) {
+        if ($ids === null && $names === null && $packRoles === []) {
             return null;
         }
-        $selected = $ids !== null ? $roles->whereKey($ids)->get() : $roles->whereIn('name', $names)->get();
-        abort_unless($selected->count() === count($ids ?? $names), 404);
+        if ($ids === null) {
+            $names ??= $target->exists ? $target->getRoleNames()->all() : [];
+            $names = array_values(array_unique([...$names, ...$packRoles]));
+            $selected = $roles->whereIn('name', $names)->get();
+            abort_unless($selected->count() === count($names), 404);
+        } else {
+            $selected = (clone $roles)->whereKey($ids)->get();
+            abort_unless($selected->count() === count($ids), 404);
+            if ($packRoles !== []) {
+                $fromPacks = $roles->whereIn('name', $packRoles)->get();
+                abort_unless($fromPacks->count() === count($packRoles), 404);
+                $selected = $selected->merge($fromPacks);
+            }
+        }
         abort_unless($selected->every(fn (Role $role) => AccountRights::mayAssignRole($actor, $role->name, $target)), 403);
         if ($selected->count() > 1 && $selected->contains('name', ShippedUnitTrace::ROLE)) {
             throw ValidationException::withMessages(['roles' => '售后账号必须单独使用售后角色。']);
@@ -728,12 +793,13 @@ class SettingsController extends Controller
         }
     }
 
-    private function userData(User $user): array
+    private function userData(User $user, Collection $crafts): array
     {
         return [
             ...$user->only('id', 'name', 'username', 'email', 'account_type', 'workstation_id', 'worker_id'),
             'force_password_change' => (bool) $user->force_password_change, 'line_ids' => $user->lines->modelKeys(),
             'lines' => $user->lines->map(fn ($line) => $line->only('id', 'code', 'name'))->values(),
+            'craft_ids' => $crafts->pluck('id'), 'crafts' => $crafts,
             'roles' => $user->roles->sortBy('name')->values()->map($this->roleData(...)),
             'execution_grants' => $user->getDirectPermissions()->pluck('name')->intersect(Execution::GRANTS)->sort()->values(),
             'last_login_at' => $user->last_login_at?->toIso8601String(),

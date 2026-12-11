@@ -155,8 +155,20 @@ describe('MES navigation', () => {
             return Response.json({ data: { lines: [] } });
         } });
         expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
-        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['工位上岗资格', '班报与工时补正', '人员资质证书', '账号安全']);
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['小能力与能力包', '班报与工时补正', '人员资质证书', '账号安全']);
         expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
+    });
+
+    it('keeps the original settings deep link for employee skills', async () => {
+        const path = '/mes/settings?tab=qualifications';
+        await mount(path, [], { fetcher: async (url) => {
+            if (url === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: ['Supervisor'], permissions: [] } });
+            expect(url).toBe('/api/mes/v1/settings/user-crafts');
+            return Response.json({ data: { items: [], lines: [], crafts: [], packs: [] } });
+        } });
+        expect((await find('[role="tablist"][aria-label="设置模块"] [aria-selected="true"]')).textContent).toBe('小能力与能力包');
+        expect((await find('[role="tablist"][aria-label="小能力与能力包管理"] [aria-selected="true"]')).textContent).toBe('员工小能力');
+        expect(window.location.pathname + window.location.search).toBe(path);
     });
 
     it('opens the badge terminal for a paired browser outside the workspace', async () => {

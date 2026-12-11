@@ -66,9 +66,17 @@ Route::prefix('api/mes/v1')
                     Route::post('qualifications', 'saveQualification')->name('qualifications.save');
                     Route::post('qualifications/{qualification}/approve', 'approveQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.approve');
                     Route::delete('qualifications/{qualification}', 'deleteQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('qualifications.delete');
-                    Route::post('capability-qualifications', 'saveCapabilityQualification')->name('capability-qualifications.save');
-                    Route::post('capability-qualifications/{qualification}/approve', 'approveCapabilityQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('capability-qualifications.approve');
-                    Route::delete('capability-qualifications/{qualification}', 'deleteCapabilityQualification')->where('qualification', '[1-9][0-9]{0,15}')->name('capability-qualifications.delete');
+                    Route::get('crafts', 'crafts')->name('crafts');
+                    Route::post('crafts', 'saveCraft')->name('crafts.save');
+                    Route::match(['put', 'patch'], 'crafts/{craft}', 'saveCraft')->where('craft', '[1-9][0-9]{0,15}')->name('crafts.update');
+                    Route::delete('crafts/{craft}', 'deleteCraft')->where('craft', '[1-9][0-9]{0,15}')->name('crafts.delete');
+                    Route::get('user-crafts', 'userCrafts')->name('user-crafts');
+                    Route::put('user-crafts/{user}', 'saveUserCrafts')->name('user-crafts.update');
+                    Route::post('user-crafts/batch', 'batchUserCrafts')->name('user-crafts.batch');
+                    Route::get('capability-packs', 'capabilityPacks')->name('capability-packs');
+                    Route::post('capability-packs', 'saveCapabilityPack')->name('capability-packs.save');
+                    Route::match(['put', 'patch'], 'capability-packs/{pack}', 'saveCapabilityPack')->where('pack', '[1-9][0-9]{0,15}')->name('capability-packs.update');
+                    Route::delete('capability-packs/{pack}', 'deleteCapabilityPack')->where('pack', '[1-9][0-9]{0,15}')->name('capability-packs.delete');
                     Route::get('label-templates', 'labelTemplates')->name('label-templates');
                     Route::prefix('lot-sequences')->name('lot-sequences.')->controller(LotSequenceController::class)
                         ->where(['lotSequence' => '[1-9][0-9]{0,15}'])->group(function () {

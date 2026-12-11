@@ -143,7 +143,7 @@ class Execution
     public static function qualify(User $user, int $station, bool $critical, ?int $capabilityId = null, bool $shiftSupport = false): void
     {
         self::require(StationQualifications::qualifiedForStep($user, $station, $capabilityId, $critical, $shiftSupport),
-            '操作人缺少该工位有效授权或关键岗位资质确认。');
+            '操作人未分配至该工位所属产线或工位未启用。');
     }
 
     public static function nextStep(object $card, array $plan): ?array

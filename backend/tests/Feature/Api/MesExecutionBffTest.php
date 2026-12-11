@@ -119,6 +119,12 @@ class MesExecutionBffTest extends TestCase
 
         $checker = $this->fixture['users']['quality'];
         $checker->givePermissionTo(Execution::OPERATE);
+        $certification = [
+            'tenant_key' => 0, 'user_id' => $this->fixture['users']['operator']->id, 'cert_code' => 'INLINE-REPLAY',
+        ];
+        DB::table('execution_user_certifications')->insert($certification + [
+            'cert_name' => '电气作业证', 'valid_until' => today()->addDay()->toDateString(),
+        ]);
         $otherSession = $this->badge('quality', 1, '70000534')['X-Station-Session'];
         $headers = $this->badge('operator', 1);
         $this->assertDatabaseHas('station_terminals', ['session_id' => $otherSession, 'active_user_id' => $checker->id]);
@@ -137,12 +143,10 @@ class MesExecutionBffTest extends TestCase
         $this->postJson($recordUrl, [...$record, 'values' => ['sensor_seated' => false]], $headers)
             ->assertConflict()->assertJsonPath('code', 'IDEMPOTENCY_MISMATCH');
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['item_id' => 'screw_1_torque', 'numeric_value_scaled' => 20000001]);
-        $permit = DB::table('execution_qualifications')->where('user_id', $this->fixture['users']['operator']->id)
-            ->where('workstation_id', $this->fixture['stations'][1]->id);
-        $originalExpiry = $permit->value('valid_until');
-        $permit->update(['valid_until' => today()->subDay()]);
+        $certification = DB::table('execution_user_certifications')->where($certification);
+        $certification->update(['valid_until' => today()->subDay()->toDateString()]);
         $this->postJson($recordUrl, $record, $headers)->assertForbidden();
-        $permit->update(['valid_until' => $originalExpiry]);
+        $certification->update(['valid_until' => today()->addDay()->toDateString()]);
         $otherLine = Line::factory()->create();
         DB::table('work_orders')->where('id', $order->id)->update(['line_id' => $otherLine->id]);
         $this->postJson($recordUrl, $record, $headers)->assertNotFound();

@@ -15,32 +15,15 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
-import { usePolledResource } from '../../lib/realtime.js';
 import BatchUserEditor from './BatchUserEditor.jsx';
+import CapabilitiesSettings, {
+    CapabilityPackTemplate, CertificationsSettings, CheckOptions, grantOptions, mergeSelections, ResourceError, useSettingsResource, validationMessage,
+} from './CapabilitiesSettings.jsx';
 import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 
 const endpoint = `${MES_API}/settings`;
-const validationMessage = (failure) =>
-    Object.values(failure.details?.errors ?? {}).flat().filter(Boolean).join('；') || failure.message;
 const localTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
-const grantOptions = [
-    ['execution.operate', '逐台生产作业'], ['execution.material_sign', '产线物料签收'],
-    ['execution.engineer', '工艺路线与工程审批'], ['execution.quality', '巡检、返工与质量审批'],
-    ['execution.fqc', '成品逐台放行'], ['execution.supervise', '生产监督'], ['execution.ship', '成品发运'], ['execution.device', '设备测试'],
-];
-
-function useSettingsResource(path, enabled = true) {
-    const { user } = useAuth();
-    return usePolledResource(({ signal }) => api(`${endpoint}/${path}`, { signal, cache: 'no-store' }), {
-        deps: [user?.id, user?.tenant_id, path], enabled: Boolean(user?.id && enabled), intervalMs: 0,
-    });
-}
-
-function ResourceError({ resource }) {
-    return resource.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={resource.refresh}>重试</Button>}>{resource.error.message}</InlineAlert>;
-}
-
 function SearchBox({ label, onSearch, maxLength = 100 }) {
     const [query, setQuery] = useState('');
     return <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); onSearch(query.trim()); }}>
@@ -192,23 +175,16 @@ function TerminalSettings() {
     </div>;
 }
 
-function CheckOptions({ title, options, selected, onChange }) {
-    return <fieldset className="grid gap-2 rounded-md border border-slate-200 p-3">
-        <legend className="px-1 font-semibold">{title}</legend>
-        {options.length ? options.map(([value, label]) => <label key={value} className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={selected.includes(value)} onChange={(event) => onChange(event.target.checked
-                ? [...selected, value] : selected.filter((id) => id !== value))} />{label}
-        </label>) : <span className="text-sm mes-muted">暂无可选项</span>}
-    </fieldset>;
-}
-
 function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     const [accountType, setAccountType] = useState(profile?.account_type ?? 'user');
     const [selectedRoles, setSelectedRoles] = useState(profile?.roles?.map((role) => role.id) ?? []);
     const [grants, setGrants] = useState(profile?.execution_grants ?? []);
+    const [craftIds, setCraftIds] = useState(profile?.craft_ids ?? []);
     const [lines, setLines] = useState(profile?.line_ids ?? []);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
+    const capabilities = useSettingsResource('capability-packs?active_only=1', accountType === 'user');
+    const { items: packs = [], crafts = [] } = capabilities.data?.data ?? {};
     const roleChoices = roles.map((role) => [role.id, role.name]);
     const lineChoices = catalog.lines.map((line) => [line.id, `${line.code} · ${line.name}`]);
     for (const id of profile?.line_ids ?? []) {
@@ -217,14 +193,14 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
 
     async function save(event) {
         event.preventDefault();
-        if (busy) return;
+        if (busy || (accountType === 'user' && !capabilities.data)) return;
         const fields = new FormData(event.currentTarget);
         const body = {
             name: String(fields.get('name')).trim(), username: String(fields.get('username')).trim(), email: String(fields.get('email')).trim() || null,
             account_type: accountType, line_ids: lines, force_password_change: fields.has('force_password_change'),
         };
         if (accountType === 'workstation') body.workstation_id = Number(fields.get('workstation_id'));
-        else { body.role_ids = selectedRoles; body.execution_grants = grants; }
+        else Object.assign(body, { role_ids: selectedRoles, execution_grants: grants, craft_ids: craftIds });
         if (!profile) body.password = fields.get('password');
         setBusy(true);
         onBusy(true);
@@ -233,14 +209,13 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
         try {
             await api(`${endpoint}/users${profile ? `/${profile.id}` : ''}`, { method: profile ? 'PATCH' : 'POST', body });
             saved = true;
-        } catch (failure) { setError(failure); }
+        } catch (failure) { setError(validationMessage(failure)); }
         finally { setBusy(false); onBusy(false); }
         if (saved) onSaved();
     }
 
-    const details = error?.details?.errors;
     return <form onSubmit={save} className="grid gap-3">
-        {error && <InlineAlert tone="danger"><p>{error.message}</p>{details && <ul>{Object.entries(details).map(([key, value]) => <li key={key}>{[value].flat().join(' · ')}</li>)}</ul>}</InlineAlert>}
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
         <fieldset disabled={busy} className="grid gap-3">
             <Input label="姓名" name="name" maxLength={255} required defaultValue={profile?.name} />
             <Input label="登录账号" name="username" maxLength={50} required defaultValue={profile?.username} autoComplete="off" />
@@ -256,13 +231,22 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
                 </Select>
                 <p className="mes-muted">工位账号使用操作员角色。</p>
             </> : <>
+                <ResourceError resource={capabilities} />
+                {capabilities.loading && <p role="status">正在读取岗位能力包与小能力…</p>}
+                {capabilities.data && <CapabilityPackTemplate packs={packs.filter((pack) => pack.is_active)} onApply={(pack) => {
+                    setSelectedRoles((current) => mergeSelections(current, pack.role_ids));
+                    setGrants((current) => mergeSelections(current, pack.execution_grants));
+                    setCraftIds((current) => mergeSelections(current, pack.craft_ids));
+                }} />}
                 <CheckOptions title="角色" options={roleChoices} selected={selectedRoles} onChange={setSelectedRoles} />
                 <CheckOptions title="直接执行权限" options={grantOptions} selected={grants} onChange={setGrants} />
+                {capabilities.data && <CheckOptions title="个人小能力（跨工位通用，可选）" options={crafts.map(({ id, name }) => [id, name])}
+                    selected={craftIds} onChange={setCraftIds} />}
             </>}
             <CheckOptions title="分配产线" options={lineChoices} selected={lines} onChange={setLines} />
             <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked={profile?.force_password_change ?? true} />下次登录时更新密码</label>
         </fieldset>
-        <Button type="submit" disabled={busy}>{busy ? '正在保存…' : '保存用户'}</Button>
+        <Button type="submit" disabled={busy || (accountType === 'user' && !capabilities.data)}>{busy ? '正在保存…' : '保存用户'}</Button>
     </form>;
 }
 
@@ -276,7 +260,8 @@ function UserEditor({ selection, onClose, onSaved }) {
         <div className="grid gap-3">
             {[roles, catalog, profile].map((resource, index) => <ResourceError key={index} resource={resource} />)}
             {(roles.loading || catalog.loading || profile.loading) && <p role="status">正在读取用户与权限…</p>}
-            {editable && roles.data && catalog.data && <UserForm profile={profile.data?.data} roles={roles.data.data} catalog={catalog.data.data} onBusy={setBusy} onSaved={onSaved} />}
+            {editable && roles.data && catalog.data && <UserForm key={selection.id ?? 'new'} profile={profile.data?.data}
+                roles={roles.data.data} catalog={catalog.data.data} onBusy={setBusy} onSaved={onSaved} />}
         </div>
     </AnimatedDrawer>;
 }
@@ -292,6 +277,7 @@ function UserSettings() {
         { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : '个人账号' },
         { key: 'roles', label: '角色', value: (row) => row.roles.map((role) => role.name).join('、') },
         { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
+        { key: 'crafts', label: '个人小能力', value: (row) => row.crafts?.map((craft) => craft.name).join('、') || '—' },
         { key: 'last_login_at', label: '最近登录', value: (row) => localTime(row.last_login_at) },
         { key: 'edit', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => { setSaved(''); setSelection(row); }}>编辑</Button> },
     ];
@@ -315,8 +301,7 @@ function BatchUsers({ onClose, onSaved }) {
     const roles = useSettingsResource('roles?per_page=100');
     const catalog = useSettingsResource('terminals');
 
-    return <BatchUserEditor onClose={onClose} onSaved={onSaved} CheckOptions={CheckOptions}
-        roles={roles.data?.data} catalog={catalog.data?.data} grantOptions={grantOptions}>
+    return <BatchUserEditor onClose={onClose} onSaved={onSaved} roles={roles.data?.data} catalog={catalog.data?.data}>
         <ResourceError resource={roles} />
         <ResourceError resource={catalog} />
         {(roles.loading || catalog.loading) && <p role="status">正在读取角色和产线…</p>}
@@ -487,306 +472,6 @@ function AccountSecurity() {
     return <div className="mes-stack"><PasswordSettings /><PinSettings /></div>;
 }
 
-function CertificationsSettings() {
-    const [filterUserId, setFilterUserId] = useState('');
-    const query = filterUserId.trim() ? `certifications?user_id=${encodeURIComponent(filterUserId.trim())}` : 'certifications';
-    const resource = useSettingsResource(query);
-    const peopleResource = useSettingsResource('people');
-    const people = peopleResource.data?.data ?? [];
-    const [userId, setUserId] = useState('');
-    const [certCode, setCertCode] = useState('');
-    const [certName, setCertName] = useState('');
-    const [certNo, setCertNo] = useState('');
-    const [validUntil, setValidUntil] = useState('');
-    const [pendingDelete, setPendingDelete] = useState(null);
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState('');
-    const [notice, setNotice] = useState('');
-
-    async function saveCert(event) {
-        event.preventDefault();
-        if (busy) return;
-        setBusy(true);
-        setError('');
-        setNotice('');
-        try {
-            await api(`${endpoint}/certifications`, {
-                method: 'POST',
-                body: {
-                    user_id: Number(userId),
-                    cert_code: certCode.trim(),
-                    cert_name: certName.trim(),
-                    cert_no: certNo.trim() || null,
-                    valid_until: validUntil,
-                },
-            });
-            setUserId('');
-            setCertCode('');
-            setCertName('');
-            setCertNo('');
-            setValidUntil('');
-            setNotice('资质证书已保存。');
-            resource.refresh();
-        } catch (failure) {
-            setError(failure.message);
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    async function confirmDelete() {
-        if (!pendingDelete || busy) return;
-        setBusy(true);
-        setError('');
-        try {
-            await api(`${endpoint}/certifications/${pendingDelete.id}`, { method: 'DELETE' });
-            setPendingDelete(null);
-            setNotice('资质证书已删除。');
-            resource.refresh();
-        } catch (failure) {
-            setError(failure.message);
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const personOptions = people.map((person) => ({ value: String(person.id), label: `${person.name} (${person.username} · #${person.id})` }));
-    const columns = [
-        { key: 'user_name', label: '员工姓名', render: (row) => row.user_name ? `${row.user_name} (${row.username ?? ''}) · #${row.user_id}` : `#${row.user_id}` },
-        { key: 'cert_code', label: '资质代码' },
-        { key: 'cert_name', label: '资质名称' },
-        { key: 'cert_no', label: '证书编号', value: (row) => row.cert_no ?? '—' },
-        { key: 'valid_until', label: '有效期至', numeric: true },
-        { key: 'status', label: '状态', render: (row) => {
-            const valid = String(row.valid_until ?? '') >= todayStr;
-            return <Badge tone={valid ? 'ok' : 'danger'}>{valid ? '有效' : '已过期'}</Badge>;
-        } },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => (
-            <Button variant="ghost" disabled={busy} onClick={() => setPendingDelete(row)}>删除</Button>
-        ) },
-    ];
-
-    return <div className="mes-stack">
-        <ResourceError resource={resource} />
-        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        <Card title="录入 / 更新人员资质证书">
-            <form onSubmit={saveCert} className="grid gap-3">
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                    {personOptions.length > 0 ? (
-                        <Select label="员工" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
-                            options={[{ value: '', label: '请选择员工' }, ...personOptions]} />
-                    ) : (
-                        <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
-                    )}
-                    <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="如 electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
-                    <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="如 特种电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
-                    <Input label="证书编号（可选）" maxLength={100} disabled={busy} value={certNo} onChange={(event) => setCertNo(event.target.value)} />
-                    <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
-                </div>
-                <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : '保存资质证书'}</Button></div>
-            </form>
-        </Card>
-        <Card title="人员资质证书名册" actions={personOptions.length > 0 ? (
-            <Select aria-label="按员工筛选" value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)}
-                options={[{ value: '', label: '全部员工' }, ...personOptions]} />
-        ) : (
-            <Input aria-label="按员工 ID 筛选" placeholder="按员工 ID 筛选" type="number" min="1"
-                value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)} />
-        )}>
-            <DataTable label="人员资质证书名册" columns={columns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false} />
-        </Card>
-        <ConfirmDialog open={Boolean(pendingDelete)} title="删除资质证书" onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} busy={busy} destructive>
-            <p>确认删除员工 {pendingDelete?.user_name ?? `#${pendingDelete?.user_id}`} 的「{pendingDelete?.cert_name}（{pendingDelete?.cert_code}）」资质记录吗？</p>
-        </ConfirmDialog>
-    </div>;
-}
-
-function QualificationsSettings() {
-    const [mode, setMode] = useState('capability');
-    const id = useId();
-    return <div className="mes-stack">
-        <AnimatedTabs id={id} label="授权方式" value={mode} onChange={setMode} tabs={[
-            { value: 'capability', label: '按能力授权（推荐）' },
-            { value: 'station', label: '按工位直授（特例）' },
-        ]} />
-        <div role="tabpanel" id={`${id}-panel-${mode}`} aria-labelledby={`${id}-tab-${mode}`}>
-            <QualificationRoster key={mode} capabilityMode={mode === 'capability'} />
-        </div>
-    </div>;
-}
-
-function QualificationRoster({ capabilityMode }) {
-    const { role, can, user } = useAuth();
-    const canAssign = role === 'admin' || can('execution.supervise');
-    const canApprove = (capabilityMode && role === 'admin') || can('execution.engineer') || can('execution.quality');
-    const [filterUserId, setFilterUserId] = useState('');
-    const [filterStationId, setFilterStationId] = useState('');
-    const [craftIds, setCraftIds] = useState(null);
-    const params = new URLSearchParams();
-    const listPath = capabilityMode ? 'capability-qualifications' : 'qualifications';
-    const qualificationName = capabilityMode ? '能力资格' : '工位上岗资格';
-    const targetName = capabilityMode ? '工位能力' : '工位';
-    const approveName = capabilityMode ? '关键能力确认' : '关键工位确认';
-    if (filterUserId) params.set('user_id', filterUserId);
-    if (filterStationId) params.set(capabilityMode ? 'capability_id' : 'workstation_id', filterStationId);
-    const query = params.size ? `qualifications?${params}` : 'qualifications';
-    const resource = useSettingsResource(query);
-    const payload = resource.data?.data;
-    const rows = (capabilityMode ? payload?.capability_items : payload?.items) ?? [];
-    const users = payload?.users ?? [];
-    const workstations = payload?.workstations ?? [];
-    const capabilities = payload?.capabilities ?? [];
-    const crafts = payload?.crafts ?? [];
-    const [userId, setUserId] = useState('');
-    const [stationId, setStationId] = useState('');
-    const existingCraftIds = capabilityMode
-        ? rows.find((row) => String(row.user_id) === userId && String(row.workstation_type_id) === stationId)?.craft_ids
-        : undefined;
-    const selectedCraftIds = craftIds ?? existingCraftIds;
-    const [validUntil, setValidUntil] = useState(() => new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10));
-    const [pendingDelete, setPendingDelete] = useState(null);
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState('');
-    const [notice, setNotice] = useState('');
-
-    async function saveQualification(event) {
-        event.preventDefault();
-        if (busy) return;
-        setBusy(true);
-        setError('');
-        setNotice('');
-        try {
-            await api(`${endpoint}/${listPath}`, {
-                method: 'POST',
-                body: {
-                    user_id: Number(userId), valid_until: validUntil,
-                    ...(capabilityMode
-                        ? { workstation_type_id: Number(stationId), ...(selectedCraftIds ? { craft_ids: selectedCraftIds } : {}) }
-                        : { workstation_id: Number(stationId) }),
-                },
-            });
-            setNotice(`${qualificationName}已授予。`);
-            setCraftIds(null);
-            setUserId('');
-            setStationId('');
-            resource.refresh();
-        } catch (failure) {
-            setError(validationMessage(failure));
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    async function approveQualification(row) {
-        if (busy) return;
-        setBusy(true);
-        setError('');
-        setNotice('');
-        try {
-            await api(`${endpoint}/${listPath}/${row.id}/approve`, { method: 'POST', body: {} });
-            setNotice(`已确认 ${row.user_name} 的${capabilityMode ? '关键能力' : '关键工位资质'} · ${row.capability_code ?? row.workstation_code}。`);
-            resource.refresh();
-        } catch (failure) {
-            setError(validationMessage(failure));
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    async function confirmDelete() {
-        if (!pendingDelete || busy) return;
-        setBusy(true);
-        setError('');
-        try {
-            await api(`${endpoint}/${listPath}/${pendingDelete.id}`, { method: 'DELETE' });
-            setPendingDelete(null);
-            setNotice(`${qualificationName}已撤销。`);
-            resource.refresh();
-        } catch (failure) {
-            setError(validationMessage(failure));
-        } finally {
-            setBusy(false);
-        }
-    }
-
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const userOptions = users.map((u) => ({ value: String(u.id), label: `${u.name} (${u.username} · #${u.id})` }));
-    const stationOptions = capabilityMode
-        ? capabilities.map((item) => ({ value: String(item.id), label: `${item.code} · ${item.name}` }))
-        : workstations.map((w) => ({ value: String(w.id), label: `${w.line_code ?? ''} · ${w.code} · ${w.name}` }));
-    const target = (row) => capabilityMode ? `${row.capability_code} · ${row.capability_name}` : `${row.workstation_code} · ${row.workstation_name}`;
-    const craftNames = new Map(crafts.map((craft) => [craft.id, craft.name]));
-    const approvalBlocker = (row) => {
-        if (row.user_id === user?.id || row.assigned_by === user?.id) return '须由授权人和被授权人之外的人员确认。';
-        if (row.valid_until < todayStr) return '请先续期，已过期的资格不能确认。';
-        return undefined;
-    };
-    const columns = [
-        { key: 'user_name', label: '员工', value: (row) => `${row.user_name} (${row.username} · #${row.user_id})` },
-        ...(!capabilityMode ? [{ key: 'line_code', label: '产线', value: (row) => `${row.line_code} · ${row.line_name}` }] : []),
-        { key: 'target', label: targetName, value: target },
-        ...(capabilityMode && crafts.length ? [{ key: 'craft_ids', label: '作业工种', value: (row) =>
-            (row.craft_ids ?? []).map((craft) => craftNames.get(craft)).filter(Boolean).join('、') || '—' }] : []),
-        { key: 'valid_until', label: '有效期至', numeric: true },
-        { key: 'assigned_by_name', label: '授权人', value: (row) => row.assigned_by_name ?? `#${row.assigned_by}` },
-        { key: 'approved_by_name', label: approveName, render: (row) => row.approved_by_name
-            ? <Badge tone="ok">{row.approved_by_name}</Badge>
-            : <Badge tone="neutral">未确认</Badge> },
-        { key: 'status', label: '状态', render: (row) => {
-            const valid = String(row.valid_until ?? '') >= todayStr;
-            return <Badge tone={valid ? 'ok' : 'danger'}>{valid ? '有效' : '已过期'}</Badge>;
-        } },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => (
-            <div className="mes-button-row">
-                {canApprove && !row.approved_by && (
-                    <Button variant="secondary" disabled={busy || Boolean(approvalBlocker(row))} title={approvalBlocker(row)}
-                        onClick={() => approveQualification(row)}>{approveName}</Button>
-                )}
-                {canAssign && (
-                    <Button variant="ghost" disabled={busy} onClick={() => setPendingDelete(row)}>撤销</Button>
-                )}
-            </div>
-        ) },
-    ];
-
-    return <div className="mes-stack">
-        <ResourceError resource={resource} />
-        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
-        {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        {canAssign && <Card title={`授予${qualificationName}`}>
-            <form onSubmit={saveQualification} className="grid gap-3">
-                {capabilityMode && <p>拥有能力资格的员工，在其已分配产线下所有具备该能力的工位均可上岗。</p>}
-                <div className="grid gap-3 sm:grid-cols-3">
-                    <Select label={capabilityMode ? '员工' : '员工（须已分配目标产线）'} required disabled={busy} value={userId}
-                        onChange={(event) => { setUserId(event.target.value); setCraftIds(null); }}
-                        options={[{ value: '', label: '请选择员工' }, ...userOptions]} />
-                    <Select label={targetName} required disabled={busy} value={stationId}
-                        onChange={(event) => { setStationId(event.target.value); setCraftIds(null); }}
-                        options={[{ value: '', label: `请选择${targetName}` }, ...stationOptions]} />
-                    <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
-                </div>
-                {capabilityMode && crafts.length > 0 && <fieldset disabled={busy}>
-                    <CheckOptions title="作业工种（可选）" options={crafts.map(({ id, name }) => [id, name])} selected={selectedCraftIds ?? []} onChange={setCraftIds} />
-                </fieldset>}
-                <div><Button type="submit" disabled={busy}><Plus size={16} />{busy ? '保存中…' : `授予${qualificationName}`}</Button></div>
-            </form>
-        </Card>}
-        <Card title={`${qualificationName}名册`} actions={<div className="mes-button-row">
-            <Select aria-label="按员工筛选" value={filterUserId} onChange={(event) => setFilterUserId(event.target.value)}
-                options={[{ value: '', label: '全部员工' }, ...userOptions]} />
-            <Select aria-label={capabilityMode ? '按能力筛选' : '按工位筛选'} value={filterStationId} onChange={(event) => setFilterStationId(event.target.value)}
-                options={[{ value: '', label: `全部${targetName}` }, ...stationOptions]} />
-        </div>}>
-            <DataTable label={`${qualificationName}名册`} columns={columns} rows={rows} loading={resource.loading} searchable={false} />
-        </Card>
-        <ConfirmDialog open={Boolean(pendingDelete)} title={`撤销${qualificationName}`} onCancel={() => setPendingDelete(null)} onConfirm={confirmDelete} busy={busy} destructive>
-            {pendingDelete && <p>确认撤销 {pendingDelete.user_name} 的上岗资格（{target(pendingDelete)}）吗？</p>}
-        </ConfirmDialog>
-    </div>;
-}
-
 export default function SettingsPage() {
     const { role, user, can } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
@@ -795,10 +480,9 @@ export default function SettingsPage() {
     const admin = role === 'admin';
     const supervisor = role === 'supervisor' || can('execution.supervise');
     const canManageLotSequences = admin || can('execution.engineer') || can('tab:production');
-    const qualReviewer = can('execution.engineer') || can('execution.quality');
     const tabs = [
         { value: 'terminals', label: '工位终端与工牌', component: TerminalSettings, allowed: admin },
-        { value: 'qualifications', label: '工位上岗资格', component: QualificationsSettings, allowed: admin || supervisor || qualReviewer },
+        { value: 'qualifications', label: '小能力与能力包', component: CapabilitiesSettings, allowed: admin || supervisor },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'certifications', label: '人员资质证书', component: CertificationsSettings, allowed: admin || supervisor },
         { value: 'users', label: '用户与权限', component: UserSettings, allowed: admin },

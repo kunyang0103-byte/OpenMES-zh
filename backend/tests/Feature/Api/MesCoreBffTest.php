@@ -631,16 +631,24 @@ class MesCoreBffTest extends TestCase
             ->assertJsonPath('data.bound_count', 0)->assertCookieExpired(StationBadgeAccess::COOKIE);
     }
 
-    public function test_precise_binding_and_capability_routes_validate_access_and_numeric_ids(): void
+    public function test_precise_binding_and_personnel_settings_routes_validate_access_and_numeric_ids(): void
     {
         $settings = self::API.'/settings';
         $paths = [
             ['GET', "$settings/station-terminals"],
             ['DELETE', "$settings/terminals/bindings/1"],
             ['DELETE', "$settings/terminals/1/binding"],
-            ['POST', "$settings/capability-qualifications"],
-            ['POST', "$settings/capability-qualifications/1/approve"],
-            ['DELETE', "$settings/capability-qualifications/1"],
+            ['GET', "$settings/crafts"],
+            ['POST', "$settings/crafts"],
+            ['PATCH', "$settings/crafts/1"],
+            ['DELETE', "$settings/crafts/1"],
+            ['GET', "$settings/user-crafts"],
+            ['PUT', "$settings/user-crafts/1"],
+            ['POST', "$settings/user-crafts/batch"],
+            ['GET', "$settings/capability-packs"],
+            ['POST', "$settings/capability-packs"],
+            ['PATCH', "$settings/capability-packs/1"],
+            ['DELETE', "$settings/capability-packs/1"],
             ['POST', "$settings/users/batch"],
         ];
         foreach ($paths as [$method, $path]) {
@@ -653,9 +661,12 @@ class MesCoreBffTest extends TestCase
         $this->actingAs($this->actor('Admin'));
         foreach (['0', '99999999999999999999'] as $id) {
             $this->deleteJson("$settings/terminals/bindings/$id")->assertNotFound();
-            $this->postJson("$settings/capability-qualifications/$id/approve")->assertNotFound();
-            $this->deleteJson("$settings/capability-qualifications/$id")->assertNotFound();
+            $this->deleteJson("$settings/crafts/$id")->assertNotFound();
+            $this->deleteJson("$settings/capability-packs/$id")->assertNotFound();
         }
+        $this->postJson("$settings/capability-qualifications")->assertNotFound();
+        $this->postJson("$settings/capability-qualifications/1/approve")->assertNotFound();
+        $this->deleteJson("$settings/capability-qualifications/1")->assertNotFound();
         $this->getJson("$settings/station-terminals?line_id=not-a-line")->assertUnprocessable()->assertJsonValidationErrors('line_id');
         $this->deleteJson("$settings/terminals/1/binding", ['terminal_id' => 0])->assertUnprocessable()->assertJsonValidationErrors('terminal_id');
         $this->postJson("$settings/terminals/1/bind", ['label' => str_repeat('长', 81)])->assertUnprocessable()->assertJsonValidationErrors('label');

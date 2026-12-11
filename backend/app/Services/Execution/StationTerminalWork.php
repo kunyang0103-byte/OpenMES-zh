@@ -37,7 +37,7 @@ class StationTerminalWork
     public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null, ?int $selectedOrderId = null): array
     {
         if (! StationQualifications::canAccessStation($actor, $station, shiftSupport: true)) {
-            return ['job' => null, 'waiting' => '当前人员缺少本工位有效资质。', 'queue' => []];
+            return ['job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => []];
         }
 
         $orders = $this->orders($station, $actor);

@@ -159,6 +159,45 @@ class MesAccountProvisioningTest extends TestCase
         $this->assertDatabaseMissing('users', ['username' => 'batchdenied']);
     }
 
+    public function test_personal_accounts_accept_crafts_and_capability_packs_but_workstation_accounts_reject_them(): void
+    {
+        $settings = '/api/mes/v1/settings';
+        $this->actingAs($this->admin);
+        $wiring = $this->postJson("$settings/crafts", ['name' => '接线'])->assertCreated()->json('data.id');
+        $testing = $this->postJson("$settings/crafts", ['name' => '检测'])->assertCreated()->json('data.id');
+        $pack = $this->postJson("$settings/capability-packs", [
+            'name' => '接线岗位', 'role_ids' => [Role::findByName('Operator', 'web')->id],
+            'execution_grants' => [Execution::OPERATE], 'craft_ids' => [$wiring],
+        ])->assertCreated()->json('data.id');
+        $person = $this->postJson(self::USERS, $this->account('singlecraft') + [
+            'account_type' => 'user', 'password' => self::PASSWORD, 'capability_pack_ids' => [$pack], 'craft_ids' => [$testing],
+        ])->assertCreated()->assertJsonPath('data.roles.0.name', 'Operator')
+            ->assertJsonPath('data.execution_grants', [Execution::OPERATE])->json('data');
+        $this->assertEqualsCanonicalizing([$wiring, $testing], $person['craft_ids']);
+        $this->assertEqualsCanonicalizing([$wiring, $testing], array_column($person['crafts'], 'id'));
+
+        $userUrl = self::USERS.'/'.$person['id'];
+        $this->patchJson($userUrl, ['craft_ids' => []])->assertOk()->assertJsonPath('data.craft_ids', []);
+        $this->patchJson($userUrl, ['capability_pack_ids' => [$pack]])->assertOk()->assertJsonPath('data.craft_ids', [$wiring]);
+        $this->patchJson($userUrl, ['name' => '更名'])->assertOk()->assertJsonPath('data.craft_ids', [$wiring]);
+
+        $line = Line::factory()->create(['tenant_id' => $this->admin->tenant_id]);
+        $station = Workstation::factory()->for($line)->create();
+        $fields = $this->account('singleworkstation') + [
+            'account_type' => 'workstation', 'workstation_id' => $station->id,
+            'role' => 'Operator', 'password' => self::PASSWORD,
+        ];
+        $this->postJson(self::USERS, $fields + ['craft_ids' => [$wiring]])->assertUnprocessable()->assertJsonValidationErrors('craft_ids');
+        $this->postJson(self::USERS, $fields + ['capability_pack_ids' => [$pack]])->assertUnprocessable()
+            ->assertJsonValidationErrors('capability_pack_ids');
+        $workstation = $this->postJson(self::USERS, $fields)->assertCreated()->assertJsonPath('data.craft_ids', [])->json('data.id');
+        $this->patchJson(self::USERS.'/'.$workstation, ['craft_ids' => [$testing]])
+            ->assertUnprocessable()->assertJsonValidationErrors('craft_ids');
+        $this->patchJson(self::USERS.'/'.$workstation, ['capability_pack_ids' => [$pack]])
+            ->assertUnprocessable()->assertJsonValidationErrors('capability_pack_ids');
+        $this->assertDatabaseMissing('execution_user_crafts', ['user_id' => $workstation]);
+    }
+
     #[TestWith(['line_ids', 404])]
     #[TestWith(['workstation_id', 404])]
     #[TestWith(['execution_grants', 422])]

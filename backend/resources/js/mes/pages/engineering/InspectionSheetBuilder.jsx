@@ -248,7 +248,7 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
                 <Input label="自检角色" maxLength={100} {...field('self_role')} />
                 <Input label="互检角色" maxLength={100} {...field('mutual_role')} />
             </div>
-            <Select label="互检工艺资质" options={[{ value: '', label: '无' }, ...referenceChoices(crafts)]}
+            <Select label="互检人员小能力要求（可选）" options={[{ value: '', label: '无' }, ...referenceChoices(crafts)]}
                 value={value.mutual_craft ?? ''} onChange={(event) => patch({ mutual_craft: numberOrNull(event.target.value) })} />
             <label className="rd-check"><input type="checkbox" checked={value.mutual_reauth ?? false}
                 onChange={(event) => patch({ mutual_reauth: event.target.checked })} />个人登录页面互检时重新认证</label>

@@ -71,7 +71,9 @@ class StationAssignments
         }
         Execution::order($order->id, $actor, false, shiftSupport: $shiftSupport);
         Execution::qualify($actor, $station, $critical ?? $step['critical'], isset($step['capability_id']) ? (int) $step['capability_id'] : null, $shiftSupport);
-        Execution::require(! $requireCraft || StationCrafts::permitted($actor, $step, $station), '操作人缺少该工位当前工序所需的作业工种授权。');
+        if ($requireCraft && ! StationCrafts::permitted($actor, $step, $station)) {
+            Execution::require(false, '操作人缺少当前工序所需的小能力（作业工种）：'.($step['craft_name'] ?? '#'.$step['craft_id']).'。');
+        }
         if ($requireCertifications && ($required = $step['required_certifications'] ?? [])) {
             $certifications = DB::table('execution_user_certifications')
                 ->where(['tenant_key' => $actor->tenant_id ?? 0, 'user_id' => $actor->id])

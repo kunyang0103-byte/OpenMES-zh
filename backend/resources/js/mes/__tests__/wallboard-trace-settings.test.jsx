@@ -31,6 +31,19 @@ const board = { business_date: date, as_of: stamp, lines: [lineSnapshot] };
 const ok = (data, meta) => Response.json({ ok: true, data, meta });
 const terminalPath = `${apiRoot}/settings/terminals`;
 const usersPath = `${apiRoot}/settings/users`;
+const userCraftsPath = `${apiRoot}/settings/user-crafts`;
+const craftsPath = `${apiRoot}/settings/crafts`;
+const packsPath = `${apiRoot}/settings/capability-packs`;
+const activePacksPath = `${packsPath}?active_only=1`;
+const operatorRole = { id: 4, name: '操作员' };
+const wiring = { id: 52, name: '电气接线', description: null, user_count: 1, pack_count: 1 };
+const testing = { id: 53, name: '测试', description: '成品检验', user_count: 0, pack_count: 1 };
+const optical = { id: 54, name: 'AOI', description: null, user_count: 0, pack_count: 0 };
+const capabilityCrafts = [wiring, testing, optical];
+const assemblyPack = {
+    id: 62, name: '装配岗位', description: '装配人员模板', is_active: true, role_ids: [operatorRole.id], role_names: [operatorRole.name],
+    execution_grants: ['execution.operate'], craft_ids: [wiring.id, testing.id], crafts: [wiring, testing],
+};
 const station = { id: 6, name: '终检', code: 'ST-6', line_id: 7, execution_capacity: 3 };
 const terminals = [
     { id: 31, label: 'ST-6-PC1', active_worker: { id: 12, name: '在岗员工' }, expires_at: stamp },
@@ -216,6 +229,12 @@ async function mount(children, fetcher, { path = '/wallboard', roles = ['Supervi
 
 function mountAdminSettings(fetcher) {
     return mount(<SettingsPage />, fetcher, { path: '/settings', roles: ['Admin'], permissions: ['manage system settings'] });
+}
+
+function settingsDialog(title) {
+    const found = [...container.querySelectorAll('dialog[open]')].find((element) => element.querySelector('h2')?.textContent === title);
+    expect(found, `dialog ${title}`).toBeDefined();
+    return found;
 }
 
 function button(label, scope = container) {
@@ -585,98 +604,181 @@ describe('系统设置与总览', () => {
         expect(terminalEntry('ST-6-PC2')).toBeUndefined();
     });
 
-    it('defaults to capability qualifications and switches to workstation grants for an exception', async () => {
-        const person = { id: 12, name: '终检员工', username: 'worker12', line_ids: [line.id] };
-        const capability = { id: 82, code: 'FQC', name: '成品终检能力' };
-        const craft = { id: 52, name: '安规检验' };
-        const validUntil = '2099-12-31';
-        const qualificationPath = `${apiRoot}/settings/qualifications`;
-        const capabilityPath = `${apiRoot}/settings/capability-qualifications`;
-        const payload = {
-            users: [person], capabilities: [capability], crafts: [craft],
-            workstations: [{ ...station, line_code: line.code, line_name: line.name }], items: [], capability_items: [],
-        };
-        const save = vi.fn((url, body) => {
-            const row = { ...body, id: 1, user_name: person.name, username: person.username, assigned_by: 4 };
-            if (url === capabilityPath) {
-                payload.capability_items = [{ ...row, capability_code: capability.code, capability_name: capability.name }];
-            } else {
-                payload.items = [{ ...row, workstation_code: station.code, workstation_name: station.name, line_code: line.code, line_name: line.name }];
-            }
-            return ok(row);
-        });
-        await mountAdminSettings((url, options) => {
+    it('filters employees, updates individual skills, and supports all three batch modes', async () => {
+        let member = { user_id: 12, user_name: '终检员工', username: 'worker12', line_ids: [line.id], lines: [line], craft_ids: [], crafts: [] };
+        const inactive = { ...assemblyPack, id: 63, name: '停用模板', is_active: false };
+        const requests = await mountAdminSettings((url, options) => {
             if (url === terminalPath) return ok(terminalRoster());
-            if (options.method === 'POST' && [qualificationPath, capabilityPath].includes(url)) return save(url, JSON.parse(options.body));
-            if (url === qualificationPath) return ok(payload);
+            if (url === userCraftsPath || url.startsWith(`${userCraftsPath}?`)) {
+                return ok({ items: [member], users: [], lines: [line], crafts: capabilityCrafts, packs: [assemblyPack, inactive] });
+            }
+            if (url === `${userCraftsPath}/12` && options.method === 'PUT') {
+                const { craft_ids } = JSON.parse(options.body);
+                member = { ...member, craft_ids, crafts: capabilityCrafts.filter(({ id }) => craft_ids.includes(id)) };
+                return ok(member);
+            }
+            if (url === `${userCraftsPath}/batch` && options.method === 'POST') return ok({ updated_count: 1, items: [] });
             throw new Error(`Unexpected request ${url}`);
         });
 
-        await click('工位上岗资格');
-        expect(button('按能力授权（推荐）').getAttribute('aria-selected')).toBe('true');
-        await change(field('员工'), String(person.id));
-        await change(field('工位能力'), String(capability.id));
-        await change(field('有效期至'), validUntil);
-        await act(async () => field(craft.name).click());
-        await click('授予能力资格');
+        await click('小能力与能力包');
+        expect(button('员工小能力').getAttribute('aria-selected')).toBe('true');
+        expect(container.textContent).toContain('普通工位按员工所属产线默认放行');
+        await change(field('产线'), '7');
+        await change(field('小能力'), '52');
+        await change(field('搜索姓名/账号'), '  worker12  ');
+        await click('搜索');
+        expect(requests.mock.calls.map(([url]) => url)).toContain(`${userCraftsPath}?line_id=7&craft_id=52&q=worker12`);
+        await click('清除筛选');
 
-        const capabilityRoster = container.querySelector('table[aria-label="能力资格名册"]');
-        expect(capabilityRoster.textContent).toContain('FQC · 成品终检能力');
-        expect(capabilityRoster.textContent).toContain(craft.name);
-        await click('按工位直授（特例）');
-        expect(button('按工位直授（特例）').getAttribute('aria-selected')).toBe('true');
-        await change(field('员工（须已分配目标产线）'), String(person.id));
-        await change(field('工位'), String(station.id));
-        await change(field('有效期至'), validUntil);
-        await click('授予工位上岗资格');
+        await click('配置小能力');
+        const editor = settingsDialog('配置小能力 · 终检员工');
+        await act(async () => field(wiring.name, editor).click());
+        await click('保存小能力', editor);
+        const roster = container.querySelector('table[aria-label="员工小能力"]');
+        expect(roster.querySelector('tbody').textContent).toContain(wiring.name);
+        const individual = requests.mock.calls.find(([url]) => url === `${userCraftsPath}/12`);
+        expect([individual[1].method, JSON.parse(individual[1].body)]).toEqual(['PUT', { craft_ids: [wiring.id] }]);
 
-        expect(save.mock.calls).toEqual([
-            [capabilityPath, { user_id: person.id, valid_until: validUntil, workstation_type_id: capability.id, craft_ids: [craft.id] }],
-            [qualificationPath, { user_id: person.id, valid_until: validUntil, workstation_id: station.id }],
-        ]);
-        expect(container.querySelector('table[aria-label="工位上岗资格名册"]').textContent).toContain('ST-6 · 终检');
+        for (const mode of ['add', 'replace', 'remove']) {
+            await act(async () => field('选择员工 终检员工（worker12）', roster).click());
+            expect(container.textContent).toContain('已选 1 人');
+            const batch = button('批量更新小能力').closest('form');
+            expect(batch.textContent).not.toContain(inactive.name);
+            await change(field('操作模式', batch), mode);
+            await act(async () => field(assemblyPack.name, batch).click());
+            await act(async () => field(optical.name, batch).click());
+            await click('批量更新小能力', batch);
+        }
+
+        expect(requests.mock.calls.filter(([url]) => url === `${userCraftsPath}/batch`).map(([, options]) => JSON.parse(options.body)))
+            .toEqual(['add', 'replace', 'remove'].map((mode) => ({ user_ids: [12], mode, craft_ids: [optical.id], capability_pack_ids: [assemblyPack.id] })));
+        expect(container.textContent).toContain('员工小能力已批量更新。');
+        expect(container.textContent).toContain('已选 0 人');
     });
 
-    it('filters, confirms and revokes capability qualifications and preserves crafts on renewal', async () => {
-        const base = `${apiRoot}/settings/qualifications`;
-        const grants = `${apiRoot}/settings/capability-qualifications`;
-        const person = { id: 12, name: '终检员工', username: 'worker12', line_ids: [] };
-        const capability = { id: 82, code: 'FQC', name: '成品终检能力' };
-        const craft = { id: 52, name: '安规检验' };
-        let rows = [{ id: 7, user_id: person.id, user_name: person.name, username: person.username, workstation_type_id: capability.id,
-            capability_code: capability.code, capability_name: capability.name, assigned_by: 999, valid_until: '2099-12-31', craft_ids: [craft.id] }];
-        const save = vi.fn();
+    it('creates, edits and deletes dictionary entries and explains why a referenced entry cannot be deleted', async () => {
+        let rows = [wiring];
         const requests = await mountAdminSettings((url, options) => {
             if (url === terminalPath) return ok(terminalRoster());
-            if (url.startsWith(base)) return ok({ users: [person], capabilities: [capability], crafts: [craft], capability_items: rows });
-            if (url === grants && options.method === 'POST') {
-                save(JSON.parse(options.body));
-                return Response.json({ message: '提交的数据无效。', errors: { execution: ['请选择已启用的工位能力。'] } }, { status: 422 });
+            if (url === userCraftsPath) return ok({ items: [], crafts: rows });
+            if (url === craftsPath && !options.method) return ok({ items: rows });
+            if (url === craftsPath && options.method === 'POST') {
+                rows = [...rows, { id: 55, user_count: 0, pack_count: 0, ...JSON.parse(options.body) }];
+                return ok(rows[1]);
             }
-            if (url === `${grants}/7/approve`) {
-                expect(options.method).toBe('POST');
-                rows = rows.map((row) => ({ ...row, approved_by: 99, approved_by_name: '独立审批人' }));
-                return ok(rows[0]);
+            if (url === `${craftsPath}/55` && options.method === 'PATCH') {
+                rows = [wiring, { ...rows[1], ...JSON.parse(options.body) }];
+                return ok(rows[1]);
             }
-            expect([options.method, url]).toEqual(['DELETE', `${grants}/7`]);
-            rows = [];
-            return ok({ id: 7 });
+            if (url === `${craftsPath}/52` && options.method === 'DELETE') {
+                return Response.json({ message: '无法删除。', errors: { craft: ['该小能力仍关联员工和能力包。'] } }, { status: 422 });
+            }
+            if (url === `${craftsPath}/55` && options.method === 'DELETE') {
+                rows = [wiring];
+                return ok({ id: 55 });
+            }
+            throw new Error(`Unexpected request ${url}`);
         });
-        await click('工位上岗资格');
-        await change(container.querySelector('select[aria-label="按员工筛选"]'), '12');
-        await change(container.querySelector('select[aria-label="按能力筛选"]'), '82');
-        expect(requests.mock.calls.map(([url]) => url)).toContain(`${base}?user_id=12&capability_id=82`);
-        await change(field('员工'), '12');
-        await change(field('工位能力'), '82');
-        expect(field(craft.name).checked).toBe(true);
-        await click('授予能力资格');
-        expect(save).toHaveBeenCalledWith(expect.objectContaining({ craft_ids: [52] }));
-        expect(container.textContent).toContain('请选择已启用的工位能力。');
-        await click('关键能力确认', container.querySelector('table[aria-label="能力资格名册"] tbody'));
-        expect(container.textContent).toContain('独立审批人');
-        await click('撤销');
-        await click('确认', container.querySelector('dialog[open]'));
-        expect(container.textContent).toContain('能力资格已撤销。');
+        await click('小能力与能力包');
+        await click('小能力字典');
+        const table = container.querySelector('table[aria-label="小能力字典"]');
+        const craftRow = (name) => [...table.querySelectorAll('tbody tr')].find((row) => row.cells[0]?.textContent === name);
+        await click('新增小能力');
+        const create = settingsDialog('新增小能力');
+        await change(field('名称', create), '新技能');
+        await click('保存小能力', create);
+        await click('编辑', craftRow('新技能'));
+        const edit = settingsDialog('编辑小能力');
+        expect(field('名称', edit).value).toBe('新技能');
+        await change(field('名称', edit), '焊接');
+        await change(field('说明（可选）', edit), '手工焊接');
+        await click('保存小能力', edit);
+        expect(craftRow('焊接').textContent).toContain('手工焊接');
+
+        await click('删除', craftRow(wiring.name));
+        await click('确认', settingsDialog('删除小能力'));
+        expect(settingsDialog('删除小能力').textContent).toContain('该小能力仍关联员工和能力包。');
+        await click('取消', settingsDialog('删除小能力'));
+        await click('删除', craftRow('焊接'));
+        await click('确认', settingsDialog('删除小能力'));
+        expect(craftRow('焊接')).toBeUndefined();
+        expect(craftRow(wiring.name)).toBeDefined();
+        const writes = requests.mock.calls.filter(([url, options]) => url.startsWith(craftsPath) && options.method);
+        expect(writes.map(([url, { method, body }]) => [url, method, body && JSON.parse(body)])).toEqual([
+            [craftsPath, 'POST', { name: '新技能', description: null }],
+            [`${craftsPath}/55`, 'PATCH', { name: '焊接', description: '手工焊接' }],
+            [`${craftsPath}/52`, 'DELETE', undefined],
+            [`${craftsPath}/55`, 'DELETE', undefined],
+        ]);
+    });
+
+    it('manages capability packs as Admin, excluding Admin role and displaying field errors', async () => {
+        let items = [];
+        const save = vi.fn((body) => {
+            if (body.name === '重名') return Response.json({ message: '提交的数据无效。', errors: { name: ['该岗位能力包名称已存在。'] } }, { status: 422 });
+            items = [{ ...body, id: 76, role_names: [operatorRole.name], crafts: [wiring] }];
+            return ok(items[0]);
+        });
+        const requests = await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === userCraftsPath) return ok({ items: [] });
+            if (url === packsPath && !options.method) return ok({ items, roles: [{ id: 1, name: 'Admin' }, operatorRole], crafts: [wiring] });
+            if ((url === packsPath && options.method === 'POST') || (url === `${packsPath}/76` && options.method === 'PATCH')) {
+                return save(JSON.parse(options.body));
+            }
+            if (url === `${packsPath}/76` && options.method === 'DELETE') {
+                items = [];
+                return ok({ id: 76 });
+            }
+            throw new Error(`Unexpected request ${url}`);
+        });
+        await click('小能力与能力包');
+        await click('岗位能力包');
+        await click('新增岗位能力包');
+        const create = settingsDialog('新增岗位能力包');
+        expect([...create.querySelectorAll('label')].map((label) => label.textContent.trim())).not.toContain('Admin');
+        await change(field('名称', create), '重名');
+        await act(async () => field(operatorRole.name, create).click());
+        await act(async () => field('逐台生产作业', create).click());
+        await act(async () => field(wiring.name, create).click());
+        await click('保存岗位能力包', create);
+        expect(create.textContent).toContain('该岗位能力包名称已存在。');
+        await change(field('名称', create), '装配班组');
+        await click('保存岗位能力包', create);
+
+        const table = container.querySelector('table[aria-label="岗位能力包"]');
+        expect(table.querySelector('tbody').textContent).toContain('装配班组');
+        await click('编辑', table);
+        const edit = settingsDialog('编辑岗位能力包');
+        expect(field('逐台生产作业', edit).checked).toBe(true);
+        await change(field('说明（可选）', edit), '旧班组模板');
+        await act(async () => field('启用状态', edit).click());
+        await click('保存岗位能力包', edit);
+        expect(table.querySelector('tbody').textContent).toContain('停用');
+        await click('删除', table);
+        await click('确认', settingsDialog('删除岗位能力包'));
+
+        expect(save.mock.calls.slice(1)).toEqual([
+            [{ name: '装配班组', description: null, is_active: true, role_ids: [4], execution_grants: ['execution.operate'], craft_ids: [52] }],
+            [{ name: '装配班组', description: '旧班组模板', is_active: false, role_ids: [4], execution_grants: ['execution.operate'], craft_ids: [52] }],
+        ]);
+        expect(requests.mock.calls.filter(([url, options]) => url.startsWith(packsPath) && options.method).map(([url, options]) => [url, options.method]))
+            .toEqual([[packsPath, 'POST'], [packsPath, 'POST'], [`${packsPath}/76`, 'PATCH'], [`${packsPath}/76`, 'DELETE']]);
+        expect(table.querySelector('tbody').textContent).not.toContain('装配班组');
+    });
+
+    it('allows supervisors to read capability packs without Admin controls', async () => {
+        await mount(<SettingsPage />, (url) => {
+            if (url === userCraftsPath) return ok({ items: [] });
+            expect(url).toBe(packsPath);
+            return ok({ items: [assemblyPack], roles: [operatorRole], crafts: capabilityCrafts });
+        }, { path: '/settings?tab=qualifications' });
+        await click('岗位能力包');
+        const table = container.querySelector('table[aria-label="岗位能力包"]');
+        expect(table.textContent).toContain(assemblyPack.name);
+        expect(table.querySelector('tbody button')).toBeNull();
+        expect(container.textContent).not.toContain('新增岗位能力包');
     });
 
     it.each([
@@ -685,7 +787,11 @@ describe('系统设置与总览', () => {
         ['"陈晓,chen', '引号未闭合'],
         [Array.from({ length: 201 }, (_, index) => `陈晓,chen${index}`).join('\n'), '请录入 1 至 200 行待注册用户。'],
     ])('validates batch import separators and input bounds', async (pasted, error) => {
-        await mountAdminSettings((url) => url === terminalPath ? ok(terminalRoster()) : ok([]));
+        await mountAdminSettings((url) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === activePacksPath) return ok({ items: [], roles: [], crafts: [] });
+            return ok([]);
+        });
         await click('用户与权限');
         await click('批量注册');
         const drawer = container.querySelector('dialog[open]');
@@ -704,6 +810,7 @@ describe('系统设置与总览', () => {
         let user = {
             id: 12, name: '终检员工', username: 'worker12', email: 'worker12@example.com', account_type: 'user',
             roles: [], line_ids: [line.id], execution_grants: [], force_password_change: false,
+            craft_ids: [], crafts: [],
         };
         const save = vi.fn((options) => {
             user = { ...user, ...JSON.parse(options.body) };
@@ -713,6 +820,7 @@ describe('系统设置与总览', () => {
             if (url === terminalPath) return ok(terminalRoster());
             if (url === `${usersPath}?page=1&per_page=25`) return ok([user]);
             if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([]);
+            if (url === activePacksPath) return ok({ items: [], crafts: [] });
             if (url === `${usersPath}/12`) return options.method === 'PATCH' ? save(options) : ok(user);
             throw new Error(`Unexpected request ${url}`);
         });
@@ -732,6 +840,60 @@ describe('系统设置与总览', () => {
         expect(row.cells[3].textContent).toBe('—');
     });
 
+    it('applies a capability pack on user creation and saves explicitly edited permissions and crafts', async () => {
+        let user;
+        const requests = await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok(user ? [user] : []);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([operatorRole]);
+            if (url === activePacksPath) return ok({ items: [assemblyPack], crafts: capabilityCrafts });
+            if (url === `${usersPath}/12` && !options.method) return ok(user);
+            if ((url === usersPath && options.method === 'POST') || (url === `${usersPath}/12` && options.method === 'PATCH')) {
+                const body = JSON.parse(options.body);
+                user = {
+                    id: 12, ...body, roles: [operatorRole].filter(({ id }) => body.role_ids.includes(id)),
+                    crafts: capabilityCrafts.filter(({ id }) => body.craft_ids.includes(id)),
+                };
+                return ok(user);
+            }
+            throw new Error(`Unexpected request ${url}`);
+        });
+
+        await click('用户与权限');
+        await click('新增用户');
+        const create = settingsDialog('新增用户');
+        await change(field('姓名', create), '陈晓');
+        await change(field('登录账号', create), 'chen');
+        await change(field('初始密码', create), 'initial-password');
+        await act(async () => field(assemblyPack.name, create).click());
+        await click('一键套用岗位能力包', create);
+        expect(field(operatorRole.name, create).checked).toBe(true);
+        expect(field('逐台生产作业', create).checked).toBe(true);
+        expect(field(wiring.name, create).checked).toBe(true);
+        expect(field(testing.name, create).checked).toBe(true);
+        await act(async () => field(testing.name, create).click());
+        await click('保存用户', create);
+
+        const roster = container.querySelector('table[aria-label="租户用户"]');
+        expect(roster.querySelector('tbody').textContent).toContain(wiring.name);
+        await click('编辑', roster);
+        const edit = settingsDialog('编辑用户');
+        expect(field(wiring.name, edit).checked).toBe(true);
+        expect(field(testing.name, edit).checked).toBe(false);
+        await act(async () => field(wiring.name, edit).click());
+        await click('保存用户', edit);
+        await click('新增用户');
+        expect(field(operatorRole.name, settingsDialog('新增用户')).checked).toBe(false);
+
+        const saves = requests.mock.calls.filter(([url, options]) => url.startsWith(usersPath) && options.method);
+        expect(saves.map(([url, options]) => [url, options.method])).toEqual([[usersPath, 'POST'], [`${usersPath}/12`, 'PATCH']]);
+        const [createBody, editBody] = saves.map(([, options]) => JSON.parse(options.body));
+        expect(createBody).toMatchObject({ role_ids: [operatorRole.id], execution_grants: ['execution.operate'], craft_ids: [wiring.id] });
+        expect(editBody.craft_ids).toEqual([]);
+        expect(createBody).not.toHaveProperty('capability_pack_ids');
+        expect(editBody).not.toHaveProperty('capability_pack_ids');
+    });
+
     it('registers manually entered rows and maps validation errors to row numbers across blank rows', async () => {
         const submit = vi.fn((body) => body.users[1].username === 'taken'
             ? Response.json({ message: '验证失败', errors: { 'users.1.username': ['此登录账号已被使用。'] } }, { status: 422 })
@@ -740,6 +902,7 @@ describe('系统设置与总览', () => {
             if (url === terminalPath) return ok(terminalRoster());
             if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
             if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([{ id: 4, name: '操作员' }]);
+            if (url === activePacksPath) return ok({ items: [], crafts: [] });
             if (url === `${usersPath}/batch` && options.method === 'POST') return submit(JSON.parse(options.body));
             throw new Error(`Unexpected request ${url}`);
         });
@@ -783,6 +946,7 @@ describe('系统设置与总览', () => {
             if (url === terminalPath) return ok(terminalRoster());
             if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
             if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([]);
+            if (url === activePacksPath) return ok({ items: [], crafts: [] });
             if (url === `${usersPath}/batch` && options.method === 'POST') return submit(JSON.parse(options.body));
             throw new Error(`Unexpected request ${url}`);
         });
@@ -813,6 +977,85 @@ describe('系统设置与总览', () => {
                 { name: '林晓', username: 'linxiao', email: null, password: null },
             ],
         }));
+    });
+
+    it('applies batch pack defaults and resolves mixed CSV separators with row-specific overrides', async () => {
+        const submit = vi.fn(() => ok({ created_count: 2, users: [] }));
+        await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([operatorRole]);
+            if (url === activePacksPath) return ok({ items: [assemblyPack], crafts: capabilityCrafts });
+            if (url === `${usersPath}/batch` && options.method === 'POST') return submit(JSON.parse(options.body));
+            throw new Error(`Unexpected request ${url}`);
+        });
+
+        await click('用户与权限');
+        await click('批量注册');
+        const drawer = settingsDialog('批量注册用户');
+        await act(async () => field(assemblyPack.name, drawer).click());
+        await click('一键套用岗位能力包', drawer);
+        expect(field(operatorRole.name, drawer).checked).toBe(true);
+        expect(field('逐台生产作业', drawer).checked).toBe(true);
+        expect(field(testing.name, drawer).checked).toBe(true);
+        await act(async () => field(testing.name, drawer).click());
+
+        await click('文本粘贴 / CSV 导入', drawer);
+        const paste = field('粘贴 Excel 或 CSV 内容', drawer);
+        const header = '姓名,登录账号,邮箱,密码,小能力';
+        await change(paste, `${header}\n陈晓,chen,,,电气接线、测试; aoi；电气接线\n林晓,lin,,,未知技能`);
+        await click('解析到待注册列表', drawer);
+        expect(drawer.querySelector('[role="alert"]').textContent).toContain('第 2 行 小能力：未找到「未知技能」。');
+        expect(button('注册用户', drawer).disabled).toBe(true);
+        expect(submit).not.toHaveBeenCalled();
+
+        await change(paste, `${header}\n陈晓,chen,,,电气接线、测试; aoi；电气接线\n林晓,lin,,`);
+        await click('解析到待注册列表', drawer);
+        expect(field('第 1 行 小能力（可选）', drawer).value).toBe('电气接线、测试; aoi；电气接线');
+        expect(field('第 2 行 小能力（可选）', drawer).value).toBe('');
+        await change(field('统一初始密码', drawer), 'shared-password');
+        await click('注册用户', drawer);
+        expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            role_ids: [operatorRole.id], execution_grants: ['execution.operate'], craft_ids: [wiring.id],
+            users: [
+                { name: '陈晓', username: 'chen', email: null, password: null, craft_ids: [wiring.id, testing.id, optical.id] },
+                { name: '林晓', username: 'lin', email: null, password: null },
+            ],
+        }));
+        expect(submit.mock.calls[0][0]).not.toHaveProperty('capability_pack_ids');
+    });
+
+    it.each([false, true])('omits personal capability fields when creating workstation accounts (batch=%s)', async (batch) => {
+        const submit = vi.fn(() => ok(batch ? { created_count: 1, users: [] } : { id: 15 }));
+        await mountAdminSettings((url, options) => {
+            if (url === terminalPath) return ok(terminalRoster());
+            if (url === `${usersPath}?page=1&per_page=25`) return ok([]);
+            if (url === `${apiRoot}/settings/roles?per_page=100`) return ok([operatorRole]);
+            if (url === activePacksPath) return ok({ items: [assemblyPack], crafts: capabilityCrafts });
+            if (url === (batch ? `${usersPath}/batch` : usersPath) && options.method === 'POST') return submit(JSON.parse(options.body));
+            throw new Error(`Unexpected request ${url}`);
+        });
+
+        await click('用户与权限');
+        await click(batch ? '批量注册' : '新增用户');
+        const drawer = settingsDialog(batch ? '批量注册用户' : '新增用户');
+        await act(async () => field(assemblyPack.name, drawer).click());
+        await click('一键套用岗位能力包', drawer);
+        await change(field('账号类型', drawer), 'workstation');
+        await change(field('固定工位', drawer), String(station.id));
+        await change(field(batch ? '第 1 行 姓名' : '姓名', drawer), '终检工位');
+        await change(field(batch ? '第 1 行 登录账号' : '登录账号', drawer), 'station06');
+        await change(field(batch ? '统一初始密码' : '初始密码', drawer), 'initial-password');
+        await click(batch ? '注册用户' : '保存用户', drawer);
+
+        expect(submit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account_type: 'workstation', workstation_id: station.id }));
+        const [body] = submit.mock.calls[0];
+        expect(body).not.toHaveProperty('capability_pack_ids');
+        expect(body).not.toHaveProperty('craft_ids');
+        if (batch) {
+            expect(body.users[0]).not.toHaveProperty('capability_pack_ids');
+            expect(body.users[0]).not.toHaveProperty('craft_ids');
+        }
     });
 
     it('sets, changes and disables a tester’s PIN using their current password', async () => {

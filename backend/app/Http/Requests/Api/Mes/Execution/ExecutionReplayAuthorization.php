@@ -13,16 +13,15 @@ use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\Shipment;
 use App\Models\User;
-use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationCrafts;
-use App\Services\Execution\StationQualifications;
 use App\Services\Execution\Testing\TestReportService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -36,28 +35,12 @@ class ExecutionReplayAuthorization
         $qualifications = DB::table('execution_qualifications')->where('user_id', $live->id)
             ->whereDate('valid_until', '>=', today())->orderBy('id')->get(['id', 'workstation_id', 'approved_by', 'valid_until']);
         $crafts = StationCrafts::directGrants($live)->sortKeys()->map(fn ($ids) => $ids->sort()->values());
-        $capabilities = StationQualifications::capabilities($live)->orderBy('q.id')
-            ->get(['q.id', 'q.workstation_type_id', 'q.approved_by', 'q.valid_until']);
-        $capabilityAccess = [];
-        if ($capabilities->isNotEmpty()) {
-            $ids = $capabilities->pluck('workstation_type_id');
-            $stations = Workstation::active()->where('tenant_id', $live->tenant_id)
-                ->whereHas('line', fn ($line) => $line->where('tenant_id', $live->tenant_id)->where('is_active', true))
-                ->where(fn ($query) => $query->whereIn('workstation_type_id', $ids)
-                    ->orWhereHas('executionCapabilities', fn ($types) => $types->whereIn('workstation_types.id', $ids)))
-                ->orderBy('id')->get(['id', 'line_id', 'workstation_type_id']);
-            $additional = StationQualifications::additionalCapabilities($stations->pluck('id'));
-            $capabilityAccess = [
-                'capability_qualifications' => $capabilities->all(),
-                'capability_crafts' => StationCrafts::capabilityGrants($live)->orderBy('q.id')->orderBy('g.craft_id')
-                    ->get(['g.capability_qualification_id', 'g.craft_id'])->all(),
-                'capability_stations' => $stations->map(fn (Workstation $station) => [
-                    'id' => $station->id, 'line_id' => $station->line_id,
-                    'primary' => $station->workstation_type_id,
-                    'additional' => $additional->get($station->id, collect())->intersect($ids)->sort()->values()->all(),
-                ])->all(),
-            ];
-        }
+        $supportLines = app(ShiftSupport::class)->active($live)->pluck('line_id')
+            ->map(fn ($id) => (int) $id)->unique()->sort()->values()->all();
+        $certifications = DB::table('execution_user_certifications')
+            ->where(['tenant_key' => $live->tenant_id ?? 0, 'user_id' => $live->id])
+            ->where('valid_until', '>=', today()->toDateString())
+            ->orderBy('cert_code')->orderBy('id')->get(['cert_code', 'cert_name', 'valid_until']);
 
         // The original command can combine roles, grants, delegated line
         // access and multiple qualified stations. Reuse its authorization
@@ -65,9 +48,11 @@ class ExecutionReplayAuthorization
         return hash('sha256', Execution::json([
             'roles' => $live->getRoleNames()->sort()->values()->all(),
             'permissions' => $live->getAllPermissions()->pluck('name')->sort()->values()->all(),
-            'lines' => $live->lines()->orderBy('lines.id')->pluck('lines.id')->all(),
+            'lines' => $live->lines()->where('lines.is_active', true)->orderBy('lines.id')->pluck('lines.id')->all(),
             'qualifications' => $qualifications->all(), 'crafts' => $crafts->all(),
-            ...$capabilityAccess,
+            'shift_support_lines' => $supportLines,
+            'user_crafts' => StationCrafts::personalCraftIds($live)->sort()->values()->all(),
+            'certifications' => $certifications->all(),
         ]));
     }
 

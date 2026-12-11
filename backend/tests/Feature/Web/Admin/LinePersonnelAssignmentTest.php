@@ -30,12 +30,19 @@ class LinePersonnelAssignmentTest extends TestCase
         $admin = User::factory()->admin()->create();
         $line = Line::factory()->create();
         $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $secondStation = Workstation::factory()->create(['line_id' => $line->id]);
         $quality = User::factory()->supervisor()->create(['name' => 'Quality']);
         $quality->givePermissionTo([Execution::QUALITY, Execution::FINAL]);
         $operator = User::factory()->operator()->create(['name' => 'Assembly']);
         $rights = $quality->getAllPermissions()->pluck('name')->sort()->values()->all();
         $qualify = ['person_id' => $quality->id, 'station_id' => $station->id, 'expiry' => today()->addDay()->toDateString()];
 
+        try {
+            Execution::qualify($operator, $station->id, false);
+            $this->fail('An operator outside the line was allowed to take station work.');
+        } catch (ValidationException $error) {
+            $this->assertSame(['操作人未分配至该工位所属产线或工位未启用。'], $error->errors()['execution']);
+        }
         $this->actingAs($admin)->post('/operator/execution/qualify', $qualify)->assertSessionHasErrors('execution');
         $this->get(route('admin.lines.show', $line))->assertOk()->assertInertia(fn ($page) => $page
             ->where('availableOperators.0.id', $operator->id)->where('availableOperators.1.id', $quality->id)
@@ -50,15 +57,14 @@ class LinePersonnelAssignmentTest extends TestCase
         $this->assertSame($rights, $quality->fresh()->getAllPermissions()->pluck('name')->sort()->values()->all());
         $this->assertFalse($operator->fresh()->can('create work orders'));
         $this->assertDatabaseCount('execution_qualifications', 0);
+        Execution::qualify($operator, $station->id, false);
+        Execution::qualify($operator, $secondStation->id, true);
+        Execution::qualify($quality, $secondStation->id, true);
 
         $this->post('/operator/execution/qualify', $qualify)->assertSessionHasNoErrors();
         $permit = DB::table('execution_qualifications')->sole();
-        try {
-            Execution::qualify($quality, $station->id, true);
-            $this->fail('A line member cannot work a critical station until independent verification.');
-        } catch (ValidationException $error) {
-            $this->assertArrayHasKey('execution', $error->errors());
-        }
+        $this->assertNull($permit->approved_by);
+        Execution::qualify($quality, $station->id, true);
         $this->post('/operator/execution/certify', ['qualification_id' => $permit->id])->assertSessionHasErrors('execution');
         $this->actingAs($quality)->post('/operator/execution/certify', ['qualification_id' => $permit->id])->assertSessionHasErrors('execution');
         $reviewer = User::factory()->operator()->create()->givePermissionTo(Execution::ENGINEER);

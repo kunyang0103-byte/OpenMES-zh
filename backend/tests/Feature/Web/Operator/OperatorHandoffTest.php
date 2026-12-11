@@ -94,17 +94,14 @@ class OperatorHandoffTest extends TestCase
         $manager->lines()->attach($this->line);
         Shift::create(['line_id' => $this->line->id, 'name' => 'Day shift', 'start_time' => '06:00', 'end_time' => '18:00', 'is_active' => true]);
         app(ShiftSupport::class)->grant($manager, $this->line->id, $incoming->id, 'Fill an open station');
-        foreach ([$this->outgoing, $incoming] as $operator) {
-            DB::table('execution_qualifications')->insert(['user_id' => $operator->id, 'workstation_id' => $this->station->id,
-                'assigned_by' => $this->outgoing->id, 'approved_by' => $operator->id === $this->outgoing->id ? $incoming->id : null,
-                'valid_until' => today()->addDay()]);
-        }
+        $this->certifyHandoffOperator($this->outgoing, $manager);
         $revision = ProductRevision::factory()->released()->create();
         $order = WorkOrder::factory()->inProgress()->create(['line_id' => $this->line->id, 'product_type_id' => $revision->product_type_id,
             'product_revision_id' => $revision->id, 'planned_start_at' => null]);
         $plan = ['version' => 1, 'bom' => [], 'steps' => [
             ['number' => 1, 'station' => $this->station->id, 'name' => 'Assembly', 'critical' => true,
-                'timed' => true, 'test' => false, 'ipqc_every' => 0, 'checks' => [], 'sop' => false],
+                'timed' => true, 'test' => false, 'ipqc_every' => 0, 'checks' => [], 'sop' => false,
+                'required_certifications' => ['HANDOFF-ELEC']],
         ]];
         $release = DB::table('execution_releases')->insertGetId(['work_order_id' => $order->id, 'product_revision_id' => $revision->id,
             'version' => 1, 'plan' => Execution::json($plan), 'created_at' => now()]);
@@ -135,10 +132,19 @@ class OperatorHandoffTest extends TestCase
         $this->post('/operator/handoff/take-over', ['serial' => $unit->psn])->assertSessionHasErrors('execution');
         $this->assertDatabaseMissing('execution_time_segments', ['user_id' => $incoming->id]);
 
-        DB::table('execution_qualifications')->where('user_id', $incoming->id)->update(['approved_by' => $this->outgoing->id]);
+        $this->certifyHandoffOperator($incoming, $manager);
         $this->post('/operator/handoff/take-over', ['serial' => $unit->psn])->assertSessionHasNoErrors()
             ->assertSessionMissing(OperatorHandoff::CONTEXT);
         $this->assertDatabaseHas('execution_time_segments', ['user_id' => $incoming->id, 'ended_at' => null, 'source' => 'scan']);
         $this->assertDatabaseCount('execution_time_runs', 1);
+    }
+
+    private function certifyHandoffOperator(User $operator, User $verifier): void
+    {
+        DB::table('execution_user_certifications')->insert([
+            'tenant_key' => $operator->tenant_id ?? 0, 'user_id' => $operator->id,
+            'cert_code' => 'HANDOFF-ELEC', 'cert_name' => '交接电气作业证', 'valid_until' => today()->addDay()->toDateString(),
+            'verified_by' => $verifier->id,
+        ]);
     }
 }

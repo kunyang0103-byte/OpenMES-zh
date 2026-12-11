@@ -83,7 +83,7 @@ class ExecutionStationAssignmentsTest extends TestCase
         $production = app(UnitProductionService::class);
         $worklist = app(UnitWorklist::class);
 
-        $this->assertSame([$this->left->id], $worklist->forOrder($first->workOrder, $actor)['tasks'][0]['stations']);
+        $this->assertSame([$this->left->id, $this->right->id], $worklist->forOrder($first->workOrder, $actor)['tasks'][0]['stations']);
         $this->assertSame([$this->left->id, $this->right->id], $worklist->forOrder($first->workOrder, $otherActor)['tasks'][0]['stations']);
         $data = ['number' => 1, 'station_id' => $this->left->id, 'serial' => $first->psn, 'time_mode' => 'scan'];
         $this->actingAs($actor, 'web')->postJson('/operator/execution/start', [...$data, 'unit_id' => $second->id])->assertUnprocessable()->assertJsonValidationErrors('execution');
@@ -114,11 +114,8 @@ class ExecutionStationAssignmentsTest extends TestCase
         $supervisor = $this->fixture['users']['supervisor'];
         $operator = $this->fixture['users']['operator'];
         $tester = $this->fixture['users']['tester'];
-        $this->permit($operator, $this->left);
-        $this->permit($tester, $this->left);
-        $qualification = DB::table('execution_qualifications')->where('user_id', $operator->id)->value('id');
         $catalog = '/operator/execution/create-craft';
-        $grants = '/operator/execution/qualification-crafts';
+        $grants = '/api/mes/v1/settings/user-crafts/'.$operator->id;
         $as = function (User $user): self {
             $this->app['session']->flush();
             $this->app['auth']->forgetGuards();
@@ -131,8 +128,8 @@ class ExecutionStationAssignmentsTest extends TestCase
         $craft = DB::table('execution_crafts')->value('id');
         $foreignCraft = DB::table('execution_crafts')->insertGetId(['tenant_key' => 123456, 'name' => '外组织工种',
             'created_by' => $supervisor->id, 'created_at' => now()]);
-        $this->postJson($grants, ['qualification_id' => $qualification, 'craft_ids' => [$foreignCraft]])
-            ->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->putJson($grants, ['craft_ids' => [$foreignCraft]])
+            ->assertUnprocessable()->assertJsonValidationErrors('craft_ids');
 
         $unit = $this->unit('craft-grant', ['craft_id' => $craft, 'craft_name' => '管路装配']);
         $data = ['number' => 1, 'station_id' => $this->left->id, 'serial' => $unit->psn, 'time_mode' => 'scan', 'unit_id' => $unit->id];
@@ -140,28 +137,23 @@ class ExecutionStationAssignmentsTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->assertDatabaseCount('execution_station_claims', 0);
 
-        $this->postJson($grants, ['qualification_id' => $qualification, 'craft_ids' => [$craft]])->assertForbidden();
-        $as($supervisor)->post($grants, ['qualification_id' => $qualification, 'craft_ids' => [$craft]])
-            ->assertSessionHasNoErrors();
+        $this->putJson($grants, ['craft_ids' => [$craft]])->assertForbidden();
+        $as($supervisor)->putJson($grants, ['craft_ids' => [$craft]])->assertOk();
         $this->get('/operator/execution?area=setup')->assertInertia(fn (Assert $page) => $page
-            ->has('crafts', 1)->where('qualifications.1.crafts.0.name', '管路装配')->etc());
+            ->has('crafts', 1)->where('crafts.0.name', '管路装配')->etc());
 
-        DB::table('execution_qualifications')->where('id', $qualification)->update(['approved_by' => null]);
-        $as($operator)->postJson('/operator/execution/start', $data)
-            ->assertUnprocessable()->assertJsonValidationErrors('execution');
-        DB::table('execution_qualifications')->where('id', $qualification)->update(['approved_by' => $this->fixture['users']['engineer']->id]);
-        $this->post('/operator/execution/start', $data)->assertSessionHasNoErrors();
+        $this->assertDatabaseCount('execution_qualifications', 0);
+        $as($operator)->post('/operator/execution/start', $data)->assertSessionHasNoErrors();
         $this->assertDatabaseHas('execution_station_claims', ['card_id' => Execution::card($unit)->id, 'claimed_by' => $operator->id]);
         $card = Execution::card($unit);
         $step = Execution::plan($card->release_id)['steps'][0];
         $this->assertFalse(StationCrafts::permitted($tester, $step, $this->left->id));
         $this->assertSame($this->left->id, app(StationAssignments::class)->at($unit, $card, $step, $tester,
             critical: true, requireCraft: false));
-        $as($supervisor)->post($grants, ['qualification_id' => $qualification, 'craft_ids' => []])
-            ->assertSessionHasNoErrors();
+        $as($supervisor)->putJson($grants, ['craft_ids' => []])->assertOk();
         $as($operator)->postJson('/operator/execution/finish', [...$data, 'checks' => []])
             ->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->assertDatabaseCount('execution_qualification_crafts', 0);
+        $this->assertDatabaseCount('execution_user_crafts', 0);
         $this->assertFalse(StationCrafts::permitted($operator, $step, $this->left->id));
     }
 
@@ -271,9 +263,9 @@ class ExecutionStationAssignmentsTest extends TestCase
         $this->rejected(fn () => $requirements->record($unit, 1, 'signer', 'review', $this->right->id, null, null, $actor), '不同人员');
         $requirements->record($unit, 1, 'signer', 'review', $this->right->id, null, null, $other);
         $quality = app(UnitQualityService::class);
-        $this->rejected(fn () => $quality->capture($unit, $this->testEntry($unit, $other, $this->left, now()->toIso8601String()), $other), '待测工序');
-        $this->rejected(fn () => $quality->capture($unit, $this->testEntry($unit, $other, $this->right, now()->subSecond()->toIso8601String()), $other), '早于');
-        $quality->capture($unit, $this->testEntry($unit, $other, $this->right, now()->toIso8601String()), $other);
+        $this->rejected(fn () => $quality->capture($unit, $this->deviceTestEntry($unit, $other, $this->left, now()->toIso8601String()), $other), '待测工序');
+        $this->rejected(fn () => $quality->capture($unit, $this->deviceTestEntry($unit, $other, $this->right, now()->subSecond()->toIso8601String()), $other), '早于');
+        $quality->capture($unit, $this->deviceTestEntry($unit, $other, $this->right, now()->toIso8601String()), $other);
         $this->rejected(fn () => $production->returnStation($unit, 1, $this->right->id, $actor, '换工位'), '已有测试');
         $production->finish($unit, 1, $this->right->id, [], $actor);
         $this->assertDatabaseCount('execution_tests', 1);
@@ -377,7 +369,7 @@ class ExecutionStationAssignmentsTest extends TestCase
         return $unit;
     }
 
-    private function testEntry(SerialUnit $unit, User $tester, Workstation $station, string $endedAt): \App\Models\UnitStepHistory
+    private function deviceTestEntry(SerialUnit $unit, User $tester, Workstation $station, string $endedAt): \App\Models\UnitStepHistory
     {
         return $unit->history()->create(['operator_id' => $tester->id, 'workstation_id' => $station->id, 'result' => 'pass',
             'processed_at' => now(), 'parameters' => ['run_id' => 'run-1', 'ended_at' => $endedAt]]);

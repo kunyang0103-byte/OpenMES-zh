@@ -14,6 +14,7 @@ use App\Models\StockDocument;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProductionTimeService;
+use App\Services\Execution\ShiftSupport;
 use App\Services\Warehouse\StockDocumentService;
 use Database\Seeders\IssueTypesSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -864,12 +865,18 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->lot = $r->inspection->lot_number;
         $this->asRole('receiving')->post("/operator/receiving/{$r->id}/put-away", ['lot_code' => $this->lot, 'location_code' => 'CDU-R01'])->assertSessionHasNoErrors();
         $this->transfer(2, 'A-ISSUE');
-        DB::table('execution_qualifications')->where('workstation_id', $this->stations[0])->where('user_id', $this->fixture['users']['operator']->id)
-            ->update(['valid_until' => today()->subDay()]);
+        $operator = $this->fixture['users']['operator'];
+        $release = DB::table('execution_releases')->where('id', $this->order->execution_release_id);
+        $plan = Execution::plan($this->order->execution_release_id);
+        $craft = DB::table('execution_crafts')->insertGetId([
+            'tenant_key' => 0, 'name' => '上线装配', 'created_by' => $this->fixture['users']['supervisor']->id, 'created_at' => now(),
+        ]);
+        $plan['steps'][0]['craft_id'] = $craft;
+        $release->update(['plan' => Execution::json($plan)]);
         $this->launch(1, false);
-        $this->act('supervisor', 'qualify', ['person_id' => $this->fixture['users']['operator']->id, 'station_id' => $this->stations[0], 'expiry' => today()->addYear()->toDateString()]);
-        $this->launch(1, false);
-        $this->act('quality', 'certify', ['qualification_id' => DB::table('execution_qualifications')->where('user_id', $this->fixture['users']['operator']->id)->where('workstation_id', $this->stations[0])->value('id')]);
+        DB::table('execution_user_crafts')->insert([
+            'user_id' => $operator->id, 'craft_id' => $craft, 'assigned_by' => $this->fixture['users']['supervisor']->id,
+        ]);
         $this->launch(1);
         $unit = SerialUnit::findByIdentifier('E-PSN-1');
         $last = $unit->batch->steps()->where('step_number', 2)->sole();
@@ -1105,8 +1112,12 @@ class SerialExecutionWorkflowTest extends TestCase
         $tester = $this->fixture['users']['tester'];
         DB::table('execution_qualifications')->where(['user_id' => $tester->id, 'workstation_id' => $this->stations[1]])->delete();
         $this->asRole('tester')->getJson($traveler)->assertOk()
-            ->assertJsonPath('data.test_reports.0.reports.0.can_download_original', true);
+            ->assertJsonPath('data.test_reports.0.reports.1.id', $linked->id)
+            ->assertJsonPath('data.test_reports.0.reports.1.can_download_original', true);
         $this->get($linkedUrl)->assertOk()->assertContent($bytes);
+        $this->get($pendingUrl)->assertOk()->assertSee('PENDING-HISTORY');
+        $tester->lines()->detach($this->fixture['line']->id);
+        $this->asRole('tester')->getJson($linkedUrl)->assertNotFound();
         $this->getJson($pendingUrl)->assertForbidden();
 
         $this->fixture['stations'][1]->delete();
@@ -1120,10 +1131,12 @@ class SerialExecutionWorkflowTest extends TestCase
         $this->asRole('fqc')->getJson($linkedUrl)->assertNotFound();
     }
 
-    public function test_additional_capability_permits_unlinked_reports_only_on_permanent_lines(): void
+    public function test_capability_station_allows_unlinked_reports_only_on_permanent_lines(): void
     {
+        $this->travelTo(now()->setTime(10, 0));
         $unit = $this->setupReportTasks('device');
         $tester = $this->fixture['users']['tester'];
+        $tester->givePermissionTo(Execution::OPERATE);
         $bench = \App\Models\Workstation::findOrFail($this->stations[1]);
         $primary = \App\Models\WorkstationType::factory()->create();
         $additional = \App\Models\WorkstationType::factory()->create();
@@ -1131,28 +1144,26 @@ class SerialExecutionWorkflowTest extends TestCase
         $bench->executionCapabilities()->attach($additional->id);
         $card = \App\Services\Execution\Execution::card($unit);
         $plan = \App\Services\Execution\Execution::plan($card->release_id);
-        $plan['steps'][1]['capability_id'] = $primary->id;
+        $plan['steps'][1]['capability_id'] = $additional->id;
         DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => json_encode($plan, JSON_THROW_ON_ERROR)]);
-        $direct = DB::table('execution_qualifications')->where(['user_id' => $tester->id, 'workstation_id' => $bench->id]);
-        $previous = $direct->firstOrFail();
-        $direct->delete();
-        DB::table('execution_capability_qualifications')->insert([
-            'tenant_key' => $tester->tenant_id ?? 0, 'user_id' => $tester->id, 'workstation_type_id' => $additional->id,
-            'assigned_by' => $this->fixture['users']['engineer']->id, 'approved_by' => $this->fixture['users']['quality']->id,
-            'valid_until' => today()->addDay(),
-        ]);
+        DB::table('execution_qualifications')->where(['user_id' => $tester->id, 'workstation_id' => $bench->id])->delete();
 
         $this->asRole('tester')->postJson('/api/v1/test-reports', $this->instrumentReport('UNLINKED-CAPABILITY'))
             ->assertAccepted()->assertJsonPath('status', 'pending');
         $report = DB::table('execution_test_reports')->sole();
         $download = '/operator/execution/test-reports/'.$report->id.'/original';
         $this->asRole('tester')->get($download)->assertOk()->assertSee('UNLINKED-CAPABILITY');
-        $this->post('/operator/execution/test-reports/tasks', [
-            'sn' => $unit->serial_no, 'unit_id' => $unit->id, 'number' => 2, 'station_id' => $bench->id,
-        ])->assertSessionHasErrors('execution');
+        $this->openReportTask($unit);
 
         $otherLine = \App\Models\Line::factory()->create(['tenant_id' => $tester->tenant_id]);
         $tester->lines()->sync([$otherLine->id]);
+        \App\Models\Shift::create([
+            'line_id' => $bench->line_id, 'name' => '临时支援班次', 'start_time' => '06:00', 'end_time' => '18:00', 'is_active' => true,
+        ]);
+        $support = app(ShiftSupport::class);
+        $support->grant($this->fixture['users']['supervisor'], $bench->line_id, $tester->id, '测试班次临时支援');
+        $this->assertTrue($support->allows($tester, $bench->line_id));
+        $this->assertFalse($support->permanent($tester, $bench->line_id));
         $this->asRole('tester')->getJson($download)->assertForbidden();
         $this->asRole('tester')->postJson('/api/v1/test-reports', $this->instrumentReport('UNLINKED-OTHER-LINE'))->assertUnprocessable();
         $this->asRole('tester')->postJson('/operator/execution/test-reports/upload', [
@@ -1160,7 +1171,6 @@ class SerialExecutionWorkflowTest extends TestCase
         ])->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->assertDatabaseCount('execution_test_reports', 1);
 
-        DB::table('execution_qualifications')->insert((array) $previous);
         $this->expectException(\Illuminate\Database\Eloquent\ModelNotFoundException::class);
         $step = $plan['steps'][1];
         unset($step['capability_id'], $step['stations'], $step['craft_id']);

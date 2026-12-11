@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Line;
 use App\Models\SerialUnit;
 use App\Models\StationTerminal;
 use App\Models\Tenant;
@@ -375,8 +376,9 @@ class ProcessInspectionWorkflowTest extends TestCase
         $data = ['action_id' => self::ACTION, 'role' => 'mutual'];
         $badge = ['quality_method' => 'badge', 'badge_code' => '70000166'];
         $this->action('inspection_sign', [...$data, ...$badge])->assertUnprocessable();
-        $permit = DB::table('execution_qualifications')->where(['user_id' => $checker->id, 'workstation_id' => $this->station])->value('id');
-        StationCrafts::replace($supervisor, $permit, [$craft]);
+        DB::table('execution_user_crafts')->insert([
+            'user_id' => $checker->id, 'craft_id' => $craft, 'assigned_by' => $supervisor->id, 'created_at' => now(),
+        ]);
         $this->action('inspection_sign', [...$data, ...$badge])->assertOk();
         $this->record($this->values('21.0'))->assertOk();
         $this->action('inspection_sign', [...$data, 'quality_method' => 'pin', 'quality_credential' => '5584', 'signer_id' => $checker->id])->assertOk();
@@ -590,11 +592,10 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->postJson('/station-terminal/scan', $scan, $headers)
             ->assertOk()->assertJsonPath('job.next.kind', 'inspection_sheet');
         $this->postJson('/station-terminal/scan', $scan, $headers)->assertOk()->assertJsonPath('replayed', true);
-        $permit = DB::table('execution_qualifications')->where(['workstation_id' => $this->station, 'user_id' => $operator->id]);
-        $validUntil = $permit->value('valid_until');
-        $permit->update(['valid_until' => today()->subDay()->toDateString()]);
+        $otherLine = Line::factory()->create(['tenant_id' => $operator->tenant_id]);
+        $operator->lines()->attach($otherLine);
         $this->postJson('/station-terminal/scan', $scan, $headers)->assertForbidden()->assertJsonMissingPath('unit');
-        $permit->update(['valid_until' => $validUntil]);
+        $operator->lines()->detach($otherLine);
         $this->travel(2)->seconds();
         $job = $this->postJson('/station-terminal/scan', ['code' => $this->unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
             ->assertOk()->assertJsonPath('status', 'pending')->assertJsonPath('job.finish_requested', true)->json('job');

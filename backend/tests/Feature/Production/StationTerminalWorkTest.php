@@ -15,11 +15,9 @@ use App\Models\User;
 use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
-use App\Models\WorkstationType;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationBadgeAccess;
-use App\Services\Execution\StationQualifications;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -81,6 +79,12 @@ class StationTerminalWorkTest extends TestCase
         $plan = Execution::plan($card->release_id);
         $plan += ['doc_code' => 'SOP-TEST', 'doc_revision' => 'A.1', 'general_standards' => 'Inspect the fixture.'];
         $plan['steps'][0] += ['sop_media_ids' => [$media], 'stage' => 'online', 'safety_notes' => 'Wear gloves.'];
+        $craft = DB::table('execution_crafts')->insertGetId([
+            'tenant_key' => 0, 'name' => '夹具操作', 'created_by' => $this->admin->id, 'created_at' => now(),
+        ]);
+        $plan['steps'][0]['craft_id'] = $craft;
+        $this->asPersonalUser($this->admin)->putJson('/api/mes/v1/settings/user-crafts/'.$worker->id, ['craft_ids' => [$craft]])->assertOk();
+        $this->actingAsGuest();
         DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
         app(UnitLabelService::class)->recordPreparation($unit, $card, Execution::plan($card->release_id)['steps'][0],
             (string) Str::uuid(), $this->station->id, $worker);
@@ -98,9 +102,11 @@ class StationTerminalWorkTest extends TestCase
         $this->get($sopUrl, ['X-Station-Session' => $session])->assertOk()->assertStreamedContent('reference');
         $this->getJson($sopUrl, ['X-Station-Session' => 'stale-session'])->assertConflict();
         $this->getJson(str_replace('step=1', 'step=2', $sopUrl), ['X-Station-Session' => $session])->assertNotFound();
-        DB::table('execution_qualifications')->where('user_id', $worker->id)->update(['valid_until' => today()->subDay()]);
+        $grant = DB::table('execution_user_crafts')->where(['user_id' => $worker->id, 'craft_id' => $craft]);
+        $row = $grant->sole();
+        $grant->delete();
         $this->getJson($sopUrl, ['X-Station-Session' => $session])->assertNotFound();
-        DB::table('execution_qualifications')->where('user_id', $worker->id)->update(['valid_until' => today()->addDay()]);
+        DB::table('execution_user_crafts')->insert((array) $row);
         $this->get($photoUrl, ['X-Station-Session' => $session])->assertOk()->assertHeader('Content-Type', 'image/png')
             ->assertStreamedContent('photo');
         $this->getJson($photoUrl, ['X-Station-Session' => 'stale-session'])->assertConflict();
@@ -278,6 +284,7 @@ class StationTerminalWorkTest extends TestCase
     public function test_remote_signer_can_replay_a_duplicate_scan_only_with_the_original_claim_and_current_access(string $receiptFormat): void
     {
         $signer = $this->worker('70000001');
+        $signer->givePermissionTo(Execution::MATERIAL_SIGN);
         $producer = $this->worker('70000002');
         $unit = $this->unit('REMOTE-SIGNER-DUPLICATE');
         $card = Execution::card($unit);
@@ -338,7 +345,20 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer');
         $retry()->assertOk()->assertJsonPath('replayed', true);
 
-        DB::table('execution_qualifications')->where('user_id', $signer->id)->where('workstation_id', $this->station->id)->delete();
+        if ($receiptFormat !== 'unstamped') {
+            $craft = DB::table('execution_crafts')->insertGetId([
+                'tenant_key' => 0, 'name' => '夹具调试', 'created_by' => $this->admin->id, 'created_at' => now(),
+            ]);
+            $assignment = ['tenant_key' => 0, 'user_id' => $signer->id, 'craft_id' => $craft];
+            DB::table('execution_user_crafts')->insert($assignment + ['assigned_by' => $this->admin->id, 'created_at' => now()]);
+            $retry()->assertForbidden();
+            $this->travel(2)->seconds();
+            $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'signer');
+            DB::table('execution_user_crafts')->where($assignment)->delete();
+            $retry()->assertOk()->assertJsonPath('replayed', true);
+        }
+
+        $signer->revokePermissionTo(Execution::OPERATE);
         $retry()->assertForbidden();
     }
 
@@ -803,92 +823,75 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseCount('execution_time_runs', 2);
     }
 
-    public function test_critical_step_requires_the_exact_approved_capability_and_its_craft_even_on_replay(): void
+    public function test_critical_step_checks_personal_craft_and_certification_on_command_replay(): void
     {
         $operator = $this->fixture['users']['operator'];
-        $reviewer = $this->fixture['users']['engineer'];
-        $supervisor = $this->fixture['users']['supervisor'];
-        $operator->givePermissionTo(Execution::ENGINEER);
-        $supervisor->givePermissionTo(Execution::ENGINEER);
-        $primary = WorkstationType::factory()->create();
-        $required = WorkstationType::factory()->create();
-        $this->station->update(['workstation_type_id' => $primary->id]);
-        $this->station->executionCapabilities()->attach($required->id);
         $craft = DB::table('execution_crafts')->insertGetId([
-            'tenant_key' => 0, 'name' => 'Torque inspection', 'created_by' => $supervisor->id, 'created_at' => now(),
+            'tenant_key' => 0, 'name' => '扭矩检查', 'created_by' => $this->admin->id, 'created_at' => now(),
         ]);
-        $unit = $this->unit('CAPABILITY-EXACT');
+        $certification = [
+            'tenant_key' => 0, 'user_id' => $operator->id, 'cert_code' => 'TORQUE',
+        ];
+        DB::table('execution_user_certifications')->insert($certification + [
+            'cert_name' => '扭矩作业证', 'valid_until' => today()->addDay()->toDateString(),
+        ]);
+        $unit = $this->unit('PERSONAL-CRAFT-REPLAY');
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
-        $plan['steps'][0] = array_replace($plan['steps'][0], ['critical' => true, 'capability_id' => $required->id, 'craft_id' => $craft]);
+        $plan['steps'][0] = array_replace($plan['steps'][0], [
+            'critical' => true, 'craft_id' => $craft, 'required_certifications' => ['TORQUE'],
+        ]);
         DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
 
-        $qualifications = '/api/mes/v1/settings/capability-qualifications';
-        $grant = ['user_id' => $operator->id, 'workstation_type_id' => $required->id, 'valid_until' => today()->addDay()->toDateString()];
-        $original = $this->asPersonalUser($supervisor)->postJson($qualifications, [...$grant, 'workstation_type_id' => $primary->id, 'craft_ids' => [$craft]])
-            ->assertOk()->json('data.id');
-        $this->asPersonalUser($reviewer)->postJson("$qualifications/$original/approve")->assertOk();
+        $grant = '/api/mes/v1/settings/user-crafts/'.$operator->id;
         $start = '/api/mes/v1/orders/execution/start';
         $work = ['unit_id' => $unit->id, 'step' => 1, 'station_id' => $this->station->id, 'serial' => $unit->serial_no, 'time_mode' => 'scan'];
         $headers = ['Idempotency-Key' => (string) Str::uuid()];
 
-        $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->asPersonalUser($supervisor)->postJson($qualifications, [...$grant, 'approve_critical' => true])
-            ->assertUnprocessable()->assertJsonValidationErrors('approve_critical');
-        $qualification = $this->postJson($qualifications, $grant)->assertOk()->assertJsonPath('data.approved_by', null)->json('data.id');
-        $approval = "$qualifications/$qualification/approve";
-        $this->postJson($approval)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->asPersonalUser($operator)->postJson($approval)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->postJson($start, $work, $headers)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->asPersonalUser($reviewer)->postJson($approval)->assertOk()->assertJsonPath('data.approved_by', $reviewer->id);
-        $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertUnprocessable()->assertJsonValidationErrors('execution');
-
-        $this->asPersonalUser($supervisor)->postJson($qualifications, [...$grant, 'craft_ids' => [$craft]])
-            ->assertOk()->assertJsonPath('data.id', $qualification)->assertJsonPath('data.approved_by', null);
-        $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertUnprocessable()->assertJsonValidationErrors('execution');
-        $this->asPersonalUser($reviewer)->postJson($approval)->assertOk();
+        $this->asPersonalUser($operator)->postJson($start, $work, $headers)
+            ->assertUnprocessable()->assertJsonValidationErrors('execution')
+            ->assertJsonPath('errors.execution.0', fn (string $error) => str_contains($error, '操作人缺少当前工序所需的小能力'));
         $this->assertDatabaseCount('execution_passes', 0);
+        $this->assertDatabaseCount('execution_qualifications', 0);
+
+        $this->asPersonalUser($this->admin)->putJson($grant, ['craft_ids' => [$craft]])->assertOk();
         $originalResponse = $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertOk();
         $this->postJson($start, $work, $headers)->assertOk()->assertExactJson($originalResponse->json());
         $this->assertDatabaseCount('station_operations', 1);
 
-        $this->station->executionCapabilities()->detach($required->id);
+        $certification = DB::table('execution_user_certifications')->where($certification);
+        $certification->update(['valid_until' => today()->subDay()->toDateString()]);
         $this->postJson($start, $work, $headers)->assertForbidden();
-        $this->station->executionCapabilities()->attach($required->id);
+        $certification->update(['valid_until' => today()->addDay()->toDateString()]);
         $this->postJson($start, $work, $headers)->assertOk()->assertExactJson($originalResponse->json());
 
-        $this->asPersonalUser($supervisor)->postJson($qualifications, [...$grant, 'craft_ids' => []])->assertOk();
-        $this->asPersonalUser($reviewer)->postJson($approval)->assertOk();
+        $this->asPersonalUser($this->admin)->putJson($grant, ['craft_ids' => []])->assertOk();
         $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertForbidden();
-        $this->asPersonalUser($supervisor)->deleteJson("$qualifications/$qualification")->assertOk();
-        $this->assertDatabaseMissing(StationQualifications::CRAFTS, ['capability_qualification_id' => $qualification]);
-        $this->asPersonalUser($operator)->postJson($start, $work, $headers)->assertForbidden();
+        $this->assertDatabaseMissing('execution_user_crafts', ['user_id' => $operator->id, 'craft_id' => $craft]);
         $this->assertDatabaseCount('execution_passes', 1);
+        $this->assertDatabaseCount('station_operations', 1);
     }
 
-    public function test_capability_qualifications_cannot_cross_tenant_boundaries(): void
+    public function test_personal_craft_grants_cannot_cross_tenant_boundaries(): void
     {
+        $operator = $this->fixture['users']['operator'];
         $foreign = User::factory()->admin()->for(Tenant::factory())->create(['account_type' => 'user']);
-        $foreignCapability = WorkstationType::factory()->create(['tenant_key' => $foreign->tenant_id]);
         $foreignCraft = DB::table('execution_crafts')->insertGetId([
-            'tenant_key' => $foreign->tenant_id, 'name' => 'Foreign capability craft', 'created_by' => $foreign->id, 'created_at' => now(),
+            'tenant_key' => $foreign->tenant_id, 'name' => '外组织小能力', 'created_by' => $foreign->id, 'created_at' => now(),
         ]);
-        $capability = WorkstationType::factory()->create(['tenant_key' => 0]);
-        $url = '/api/mes/v1/settings/capability-qualifications';
-        $data = ['user_id' => $this->fixture['users']['operator']->id, 'workstation_type_id' => $capability->id,
-            'valid_until' => today()->addDay()->toDateString()];
-        $this->actingAs($this->admin)->postJson($url, [...$data, 'user_id' => $foreign->id])->assertNotFound();
-        $this->postJson($url, [...$data, 'workstation_type_id' => $foreignCapability->id])->assertNotFound();
-        $this->postJson($url, [...$data, 'craft_ids' => [$foreignCraft]])->assertUnprocessable()->assertJsonValidationErrors('craft_ids');
-        $this->assertDatabaseCount(StationQualifications::TABLE, 0);
+        $localCraft = DB::table('execution_crafts')->insertGetId([
+            'tenant_key' => 0, 'name' => '本组织小能力', 'created_by' => $this->admin->id, 'created_at' => now(),
+        ]);
+        $url = '/api/mes/v1/settings/user-crafts';
 
-        $id = $this->postJson($url, $data)->assertOk()->json('data.id');
-        $this->getJson('/api/mes/v1/settings/qualifications?capability_id='.$capability->id)
-            ->assertOk()->assertJsonPath('data.capability_items.0.id', $id);
-        $this->actingAs($foreign)->getJson('/api/mes/v1/settings/qualifications')->assertOk()->assertJsonPath('data.capability_items', []);
-        $this->postJson("$url/$id/approve")->assertNotFound();
-        $this->deleteJson("$url/$id")->assertNotFound();
-        $this->assertDatabaseHas(StationQualifications::TABLE, ['id' => $id, 'approved_by' => null]);
+        $this->asPersonalUser($this->admin)->putJson("$url/$foreign->id", ['craft_ids' => [$localCraft]])->assertNotFound();
+        $this->putJson("$url/$operator->id", ['craft_ids' => [$foreignCraft]])
+            ->assertUnprocessable()->assertJsonValidationErrors('craft_ids');
+        $this->assertDatabaseCount('execution_user_crafts', 0);
+
+        $this->putJson("$url/$operator->id", ['craft_ids' => [$localCraft]])->assertOk();
+        $this->asPersonalUser($foreign)->putJson("$url/$operator->id", ['craft_ids' => []])->assertNotFound();
+        $this->assertDatabaseHas('execution_user_crafts', ['user_id' => $operator->id, 'craft_id' => $localCraft]);
     }
 
     private function asPersonalUser(User $user): self

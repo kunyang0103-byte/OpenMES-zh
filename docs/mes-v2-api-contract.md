@@ -657,7 +657,7 @@ Recovery = {binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"r
 
 Register creates or links one unresolved case for the installed part, captures the original binding, and creates a unit hold. Quarantine requires the physical part and an authorized quarantine bin scan. Removal preserves genealogy and excludes the quarantined stock from reuse. Emergency reissue derives the allowed demand from the case, creates exactly one `emergency_reissue` voucher for that case, and delegates issue and receipt to the warehouse endpoints. Reinstall requires an eligible signed transfer for that voucher, the matching replacement scan and a valid repair pass, then consumes the quantity and creates the replacement binding atomically. Keep the old and new bindings visible. Close requires recorded disposition of the old part, an eligible completed retest where configured, and qualified quality signature. Release only the case hold. Repeat with the same command receipt and reject transitions that skip a state.
 
-Rework invalidates affected passes and advances the applicable cycle. Retest must be recorded against that cycle and pinned policy, with accepted passing results to close. Scrap records its approval reference and signed salvage records the recovered quantity into a linked lot only after inspection. FQC challenge is valid for 120 seconds and binds actor, session, unit, release and checks. Require all frozen checks, qualification and independent reauthentication with PIN or password before recording the FQC signature. Replaying the same successfully committed challenge returns the existing result. [Rework and FQC](../backend/app/Services/Execution/UnitQualityService.php) · [Signature service](../backend/app/Services/Execution/UnitQualitySignature.php) · [Configured retest](../backend/app/Services/Execution/QualityDispositionService.php) · [Salvage](../backend/app/Services/Quality/ComponentRecoveryService.php) · [Scrap registration](../backend/app/Services/Execution/WorkOrderPlanService.php)
+Rework invalidates affected passes and advances the applicable cycle. Retest must be recorded against that cycle and pinned policy, with accepted passing results to close. Scrap records its approval reference and signed salvage records the recovered quantity into a linked lot only after inspection. FQC challenge is valid for 120 seconds and binds actor, session, unit, release and checks. Require the FQC permission, permanent line access, all frozen checks and independent reauthentication with PIN or password before recording the FQC signature. Replaying the same successfully committed challenge returns the existing result. [Rework and FQC](../backend/app/Services/Execution/UnitQualityService.php) · [Signature service](../backend/app/Services/Execution/UnitQualitySignature.php) · [Configured retest](../backend/app/Services/Execution/QualityDispositionService.php) · [Salvage](../backend/app/Services/Quality/ComponentRecoveryService.php) · [Scrap registration](../backend/app/Services/Execution/WorkOrderPlanService.php)
 
 ## Logistics and trace
 
@@ -774,13 +774,21 @@ Require existing line visibility for the display and `execution.supervise` for s
 | PUT | `/users/{id}/roles` | `{role_ids:Id[]}` | `ManagedUser` |
 | GET | `/roles` | `List` | `Page<Role>` |
 | GET | `/people` | — | `PersonRef[]` |
-| GET | `/qualifications` | `{workstation_id?:Id,user_id?:Id,line_id?:Id,capability_id?:Id}` | `Qualifications` |
+| GET | `/qualifications` | `{workstation_id?:Id,user_id?:Id,line_id?:Id}` | `Qualifications` |
 | POST | `/qualifications` | `{user_id:Id,workstation_id:Id,valid_until:Date,approve_critical?:boolean}` | `StationQualification & {created_at:string\|null}` |
 | POST | `/qualifications/{qualification}/approve` | — | `StationQualification & {created_at:string\|null}` |
 | DELETE | `/qualifications/{qualification}` | — | `{id:Id}` |
-| POST | `/capability-qualifications` | `{user_id:Id,workstation_type_id:Id,valid_until:Date,craft_ids?:Id[],approve_critical?:false}` | `CapabilityQualification & {created_at:string}` |
-| POST | `/capability-qualifications/{qualification}/approve` | — | `CapabilityQualification & {created_at:string}` |
-| DELETE | `/capability-qualifications/{qualification}` | — | `{id:Id}` |
+| GET | `/crafts` | — | `{items:Craft[]}` |
+| POST | `/crafts` | `CraftInput` | `Craft` · 201 |
+| PUT, PATCH | `/crafts/{craft}` | `CraftInput` | `Craft` |
+| DELETE | `/crafts/{craft}` | — | `{id:Id}` |
+| GET | `/user-crafts` | `{q?:S(120),user_id?:Id,line_id?:Id,craft_id?:Id}` | `UserCraftRoster` |
+| PUT | `/user-crafts/{user}` | `{craft_ids:Id[]}` | `UserCrafts` |
+| POST | `/user-crafts/batch` | `{mode:"add"\|"replace"\|"remove",user_ids:Id[],craft_ids?:Id[],capability_pack_ids?:Id[]}` | `{updated_count:Count,items:UserCrafts[]}` |
+| GET | `/capability-packs` | `{active_only?:boolean}` | `{items:CapabilityPack[],roles:RoleRef[],crafts:CraftOption[]}` |
+| POST | `/capability-packs` | `CapabilityPackInput` | `CapabilityPack` · 201 |
+| PUT, PATCH | `/capability-packs/{pack}` | `Patch<CapabilityPackInput>` | `CapabilityPack` |
+| DELETE | `/capability-packs/{pack}` | — | `{id:Id}` |
 | GET | `/label-templates` | `List & {type?:LabelType,is_active?:boolean}` | `Page<Label>` |
 | POST | `/label-templates` | `LabelInput` | `Label` · 201 |
 | GET | `/label-templates/{id}` | — | `Label` |
@@ -817,7 +825,8 @@ ExecutionGrant = "execution.operate"|"execution.material_sign"|"execution.engine
                  "execution.fqc"|"execution.supervise"|"execution.ship"|"execution.device"
 UserAssignments = {workstation_id?:Id|null,line_ids?:Id[],force_password_change?:boolean,
                    role_ids?:Id[],roles?:S(100)[],role?:S(100)|null,
-                   execution_grants?:ExecutionGrant[],permissions?:ExecutionGrant[]}
+                   execution_grants?:ExecutionGrant[],permissions?:ExecutionGrant[],
+                   craft_ids?:Id[],capability_pack_ids?:Id[]}
 UserProfile = UserAssignments & {name:S(255),username:S(50),email?:string|null,account_type:AccountType,worker_id?:Id|null}
 UserInput = UserProfile & {password:S(512)}
 BatchUserDefaults = UserAssignments & {account_type?:AccountType}
@@ -825,20 +834,29 @@ BatchUserRow = BatchUserDefaults & {name:S(255),username:S(50),email?:string|nul
 BatchUserInput = BatchUserDefaults & {default_password?:string|null,users:BatchUserRow[]}
 ManagedUser = {id:Id,name:string,username:string,email:string|null,account_type:AccountType,workstation_id:Id|null,
                worker_id:Id|null,line_ids:Id[],lines:CodeRef[],force_password_change:boolean,roles:Role[],
-               execution_grants:ExecutionGrant[],last_login_at:Time|null}
+               execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[],last_login_at:Time|null}
 Role = {id:Id,name:string,permissions:string[]}
+RoleRef = {id:Id,name:string}
 PersonRef = ActorRef & {username:string}
 WorkstationRef = CodeRef & {line_id:Id,line_code:string|null,line_name:string|null}
 Qualification = {id:Id,user_id:Id,assigned_by:Id,approved_by:Id|null,valid_until:Date,updated_at:string|null}
 StationQualification = Qualification & {workstation_id:Id}
-CapabilityQualification = Qualification & {tenant_key:Count,workstation_type_id:Id}
 QualificationNames = {user_name:string,username:string,assigned_by_name:string|null,approved_by_name:string|null}
 StationQualificationItem = StationQualification & QualificationNames &
                            {workstation_code:string,workstation_name:string,line_id:Id,line_code:string,line_name:string}
-CapabilityQualificationItem = Qualification & QualificationNames &
-                              {workstation_type_id:Id,capability_code:string,capability_name:string,craft_ids:Id[]}
 Qualifications = {items:StationQualificationItem[],users:(PersonRef & {line_ids:Id[]})[],workstations:WorkstationRef[],
-                  capability_items:CapabilityQualificationItem[],capabilities:CodeRef[],crafts:{id:Id,name:string}[]}
+                  crafts:CraftOption[]}
+CraftInput = {name:S(100),description?:S(255)|null}
+CraftRef = {id:Id,name:string}
+CraftOption = CraftRef & {description:string|null}
+Craft = CraftOption & {created_at:string|null,user_count:Count,pack_count:Count}
+UserCrafts = {user_id:Id,craft_ids:Id[],crafts:CraftRef[]}
+UserCraftRoster = {items:(UserCrafts & {user_name:string,username:string,line_ids:Id[],lines:CodeRef[]})[],
+                   users:PersonRef[],lines:CodeRef[],crafts:CraftOption[],packs:CapabilityPack[]}
+CapabilityPackInput = CraftInput & {is_active?:boolean,role_ids?:Id[],role_names?:S(100)[],
+                                   execution_grants?:ExecutionGrant[],craft_ids?:Id[]}
+CapabilityPack = CraftRef & {description:string|null,is_active:boolean,role_ids:Id[],role_names:string[],
+                             execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[]}
 LabelType = "work_order"|"finished_goods"|"workstation_step"|"pallet"|"serial_unit"|"carton"|"material_lot"
 LabelField = "wo_number"|"pallet_no"|"carton_no"|"serial_no"|"psn"|"product"|"quantity"|"barcode"|
              "qr"|"lot"|"material"|"status"|"supplier_lot"|"location"|"prod_date"
@@ -872,13 +890,19 @@ Terminal and badge administration require Admin and tenant-scoped targets. Both 
 
 Bind from the physical station browser. A browser without an active binding can add a terminal to an already-bound workstation. The label is optional. `replace_terminal_id` explicitly selects a terminal on that workstation to replace. A browser already bound to the target must send `replace:true` to renew its own binding, and any provided `replace_terminal_id` must match its current device. A replacement request with a stale browser cookie and no explicit terminal returns 409. A browser bound to another workstation must be unbound first. Binding conflicts return 409 `STATE_CONFLICT`. A successful bind sets the 90-day `station_terminal` cookie, invalidates the personal login, rotates CSRF and returns `X-CSRF-TOKEN` and the terminal URL. Replacing or unbinding a terminal closes its active badge session. The station binding DELETE unbinds all its terminals when `terminal_id` is omitted or null and only that terminal when given. The terminal ID DELETE unbinds one device. Either DELETE clears the browser cookie when it removes that browser's own active binding. Badge revocation also ends the affected worker's terminal session. Return a generated badge code once over the response and omit raw codes from normal reads and audit. [Binding service](../backend/app/Services/Execution/StationBadgeAccess.php)
 
-The qualifications GET returns direct workstation grants in `items` and workstation-type grants in `capability_items`. `user_id` filters both lists. `workstation_id` and `line_id` filter `items`, and `capability_id` filters `capability_items`. The selector lists include tenant personal accounts with their line IDs, active workstations on active tenant lines, active capability types available to the tenant, and tenant craft definitions. Capability assignments and deletions require Admin or `execution.supervise`. Assignment upserts by tenant, user and `workstation_type_id`, requires an active capability and an expiry of today or later, and clears any prior approval. Supply up to 1,000 distinct tenant `craft_ids` to replace the craft grants in the same transaction. An empty list clears them and omission preserves them. Fetch `GET /qualifications` for the resulting `craft_ids`. [Qualification request](../backend/app/Http/Requests/Api/Mes/Core/QualificationRequest.php) · [Capability qualification service](../backend/app/Services/Execution/StationQualifications.php)
+The qualifications API preserves the optional direct workstation ledger. Its GET returns records in `items` and tenant-scoped selectors for people, workstations and crafts. Filter records by `user_id`, `workstation_id` or `line_id`. A ledger write records an expiry of today or later. Approval of a current ledger record remains an independent action by an eligible reviewer. Ordinary and critical production use the same station access rule and require neither a ledger entry nor ledger approval. [Qualification request](../backend/app/Http/Requests/Api/Mes/Core/QualificationRequest.php) · [Direct qualification service](../backend/app/Services/Execution/UnitQualityService.php)
 
-Critical capability approval uses the separate `/capability-qualifications/{qualification}/approve` write. Sending `approve_critical:true` on assignment returns 422. An Admin or a holder of `execution.engineer` or `execution.quality` may approve a current qualification when another person assigned it and another person holds it. The direct-workstation approval endpoint also requires an independent reviewer with `execution.engineer` or `execution.quality`. Where execution requires qualification, a valid direct workstation grant or a valid grant for the applicable capability can qualify the operator. If a step specifies `capability_id`, a capability grant must match that type on the workstation. Critical work requires approval of the qualifying grant. Operations that enforce a step's craft requirement also check for that craft on a valid direct or applicable capability grant. [Direct qualification service](../backend/app/Services/Execution/UnitQualityService.php) · [Execution assignment checks](../backend/app/Services/Execution/StationAssignments.php) · [Craft checks](../backend/app/Services/Execution/StationCrafts.php)
+Execution requires the command's permission and an enabled workstation on an enabled line in the same tenant. A personal operator account gets station access through permanent line membership or active shift support for commands that explicitly allow it. Admin and Supervisor roles keep permanent access to lines in their tenant. Pending unlinked test reports, FQC and repair require permanent access. When a step specifies `craft_id`, the operator needs that personal craft or a valid legacy craft grant at the station. Personal crafts apply across accessible stations. Steps still enforce the unexpired certifications listed in `required_certifications`. Workstation types continue to resolve route-to-workstation assignments. An idempotent command or scan returns 403 if the caller's authorization stamp changed, including changes to line membership, active shift support, personal crafts or active certifications. [Execution assignment checks](../backend/app/Services/Execution/StationAssignments.php) · [Craft checks](../backend/app/Services/Execution/StationCrafts.php) · [Replay authorization](../backend/app/Http/Requests/Api/Mes/Execution/ExecutionReplayAuthorization.php)
+
+Crafts, personnel assignments and capability packs are scoped to the caller's tenant or standalone installation. Personal Admin accounts and holders of `execution.supervise` can manage crafts and assignments and list packs. Holders of `execution.engineer` or `execution.quality` can also list crafts. Only Admin may create, update or delete packs. Names are unique per tenant within each catalog. A craft deletion returns 422 while it is referenced by a personal assignment, a pack, a legacy qualification craft, a route version or a standard action version. Pack deletion removes its craft links. Personal grants already applied to accounts persist. Packs may specify either `role_ids` or `role_names`, with up to 100 distinct entries. Admin is excluded from packs, and a pack containing After Sales must use it as its sole role. [Personnel requests](../backend/app/Http/Requests/Api/Mes/Core/PersonnelCapabilityRequest.php) · [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
+
+The personal craft PUT replaces the account's complete list. The batch endpoint accepts 1–200 distinct personal user IDs and up to 200 distinct craft IDs and 50 distinct active pack IDs. It combines explicit crafts with the selected packs' crafts. `add` grants the selected crafts, `remove` revokes them and `replace` sets the complete list. An empty selection clears assignments in replace mode and returns 422 in add or remove mode. Pack roles and execution grants are applied through user provisioning. A failed batch leaves all assignments intact. Foreign or missing user or catalog targets return 404. Invalid craft or pack selections and workstation account targets return 422. [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
 
 Email may be omitted, null or blank at user creation, including batch creation and the legacy web registration form. The server trims email strings, stores blank addresses as null, and validates nonempty addresses for format, the 255-character limit and uniqueness across non-deleted accounts. A user update preserves email when the field is omitted and clears it when the value is null or blank. Managed users return `email: null` when unset. User and role writes apply the current user-management policy and tenant scope. Workstation accounts require an eligible active workstation and the `Operator` role, with personal execution grants reserved for personal accounts. [User validation](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Registration validation](../backend/app/Http/Requests/RegisterRequest.php) · [Nullable email migration](../backend/database/migrations/2026_12_11_090200_make_users_email_nullable.php)
 
 `POST /users/batch` is an Admin-only creation request for 1–200 rows. Each row supplies its own `name` and `username` and uses its own password or `default_password`, subject to the configured password rules and 512-character limit. Blank passwords are treated as absent. Common account options can be set at the top level and overridden per row. The defaults are `account_type:"user"` and `force_password_change:true`. A row's role option replaces inherited `role_ids`, `roles` or `role` as a group. Its grant option likewise replaces inherited `execution_grants` or `permissions`. A personal account row that overrides a workstation account default drops the inherited workstation ID. Role lists allow up to 100 entries, and line lists allow up to 1,000 distinct IDs. Duplicate usernames and duplicate nonempty emails within the batch are validation errors. All users, roles, line assignments and direct grants commit in one transaction, with returned users in request order. A failed row rolls back the batch. Row-level validation errors use paths such as `users.0.username` and `users.1.workstation_id`. [Settings request](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
+
+Personal user creation, profile updates and batch provisioning accept up to 200 distinct `craft_ids` and 50 distinct active `capability_pack_ids`. Omitted `craft_ids` preserves the user's current crafts, and a supplied list replaces them before pack crafts are added. Pack roles and direct execution permissions are combined with the user's selected roles and permissions in the same transaction. In a batch, each supplied row list replaces its corresponding default list. Workstation rows ignore inherited craft and pack defaults and return 422 for nonempty explicit selections. Managed user responses include the resulting `craft_ids` and `crafts`. [User validation](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
 
 Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
 

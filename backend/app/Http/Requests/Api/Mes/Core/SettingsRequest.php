@@ -48,10 +48,14 @@ class SettingsRequest extends CoreRequest
     {
         return [
             'default_password' => '统一初始密码',
+            'craft_ids' => '小能力',
+            'capability_pack_ids' => '岗位能力包',
             'users.*.name' => '姓名',
             'users.*.username' => '登录账号',
             'users.*.email' => '邮箱',
             'users.*.password' => '独立密码',
+            'users.*.craft_ids' => '小能力',
+            'users.*.capability_pack_ids' => '岗位能力包',
         ];
     }
 
@@ -193,6 +197,10 @@ class SettingsRequest extends CoreRequest
             $prefix.'workstation_id' => 'nullable|integer|min:1',
             $prefix.'line_ids' => 'sometimes|array|list|max:1000',
             $prefix.'line_ids.*' => 'integer|min:1|distinct',
+            $prefix.'craft_ids' => 'sometimes|array|list|max:200',
+            $prefix.'craft_ids.*' => 'integer|min:1|distinct',
+            $prefix.'capability_pack_ids' => 'sometimes|array|list|max:50',
+            $prefix.'capability_pack_ids.*' => 'integer|min:1|distinct',
             $prefix.'force_password_change' => 'sometimes|boolean',
             $prefix.'role_ids' => "sometimes|array|list|max:100|prohibits:{$prefix}roles,{$prefix}role",
             $prefix.'role_ids.*' => 'integer|min:1|distinct',

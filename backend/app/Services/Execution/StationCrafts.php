@@ -3,38 +3,40 @@
 namespace App\Services\Execution;
 
 use App\Models\User;
-use App\Models\Workstation;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class StationCrafts
 {
     public static function options(User $actor): Collection
     {
         return DB::table('execution_crafts')->where('tenant_key', $actor->tenant_id ?? 0)
-            ->orderBy('name')->get(['id', 'name']);
+            ->orderBy('name')->get(['id', 'name', 'description']);
     }
 
     public static function definition(User $actor, int $id): object
     {
         $craft = DB::table('execution_crafts')->where('tenant_key', $actor->tenant_id ?? 0)
-            ->where('id', $id)->first(['id', 'name']);
+            ->where('id', $id)->first(['id', 'name', 'description']);
         Execution::require($craft !== null, '请选择本组织内的作业工种。');
 
         return $craft;
     }
 
-    public static function create(User $actor, string $name): void
+    public static function create(User $actor, string $name, ?string $description = null): object
     {
-        Execution::authorize($actor, Execution::SUPERVISE);
-        $name = trim($name);
-        Execution::require($name !== '', '请填写作业工种名称。');
-        $created = DB::table('execution_crafts')->insertOrIgnore([
-            'tenant_key' => $actor->tenant_id ?? 0, 'name' => $name,
-            'created_by' => $actor->id, 'created_at' => now(),
-        ]);
-        Execution::require($created === 1, '该作业工种已存在。');
+        abort_unless(! $actor->isWorkstationAccount() && ! $actor->force_password_change
+            && ($actor->hasRole('Admin') || Execution::can($actor, Execution::SUPERVISE)), 403);
+
+        try {
+            $craft = app(PersonnelCapabilities::class)->createCraft($actor, $name, $description);
+        } catch (ValidationException $exception) {
+            Execution::require(false, $exception->validator->errors()->first());
+        }
+
+        return (object) ['id' => $craft->id, 'name' => $craft->name, 'description' => $craft->description, 'created_at' => $craft->created_at];
     }
 
     public static function replace(User $actor, int $qualificationId, array $craftIds): void
@@ -75,15 +77,17 @@ class StationCrafts
 
     public static function forUser(User $actor, ?Collection $stations = null): array
     {
-        $capabilities = self::capabilityGrants($actor)->get(['q.workstation_type_id', 'g.craft_id'])
-            ->groupBy('workstation_type_id')->map(fn (Collection $rows) => $rows->pluck('craft_id'));
-        $stations = $capabilities->isEmpty() ? collect() : ($stations ?? Workstation::whereHas('line',
-            fn ($line) => $line->where('tenant_id', $actor->tenant_id))->get(['id', 'workstation_type_id']))->keyBy('id');
+        return ['personal' => self::personalCraftIds($actor), 'direct' => self::directGrants($actor)];
+    }
 
-        return [
-            'direct' => self::directGrants($actor), 'capabilities' => $capabilities, 'stations' => $stations,
-            'additional' => $stations->isEmpty() ? collect() : StationQualifications::additionalCapabilities($stations->keys()),
-        ];
+    public static function personalCraftIds(User $actor): Collection
+    {
+        $tenant = $actor->tenant_id ?? 0;
+
+        return DB::table('execution_user_crafts as uc')
+            ->join('execution_crafts as c', 'c.id', '=', 'uc.craft_id')
+            ->where(['uc.tenant_key' => $tenant, 'c.tenant_key' => $tenant, 'uc.user_id' => $actor->id])
+            ->pluck('uc.craft_id')->map(fn ($id) => (int) $id);
     }
 
     public static function directGrants(User $actor): Collection
@@ -94,32 +98,23 @@ class StationCrafts
 
     public static function allows(array $grants, array $step, int $station): bool
     {
-        if (! isset($step['craft_id']) || $grants['direct']->get($station)?->contains((int) $step['craft_id'])) {
+        if (! isset($step['craft_id'])) {
             return true;
         }
-        $bench = $grants['stations']->get($station);
+        $craftId = (int) $step['craft_id'];
 
-        return $bench && StationQualifications::stepCapabilityIds($bench, $step['capability_id'] ?? null, $grants['additional']->get($station, collect()))
-            ->contains(fn ($capability) => $grants['capabilities']->get($capability)?->contains((int) $step['craft_id']));
+        return ($grants['personal'] ?? collect())->contains($craftId) || ($grants['direct']->get($station)?->contains($craftId) ?? false);
     }
 
     public static function permitted(User $actor, array $step, int $station): bool
     {
-        if (! isset($step['craft_id']) || self::validGrants($actor)->where('q.workstation_id', $station)->where('g.craft_id', $step['craft_id'])->exists()) {
+        if (! isset($step['craft_id'])) {
             return true;
         }
-        $bench = StationQualifications::station($actor, $station);
+        $craftId = (int) $step['craft_id'];
 
-        return $bench && self::capabilityGrants($actor)->where('g.craft_id', $step['craft_id'])
-            ->whereIn('q.workstation_type_id', StationQualifications::stepCapabilityIds($bench, $step['capability_id'] ?? null))->exists();
-    }
-
-    public static function capabilityGrants(User $actor): Builder
-    {
-        return StationQualifications::capabilities($actor)
-            ->join(StationQualifications::CRAFTS.' as g', 'g.capability_qualification_id', '=', 'q.id')
-            ->join('execution_crafts as c', 'c.id', '=', 'g.craft_id')
-            ->where('c.tenant_key', $actor->tenant_id ?? 0);
+        return self::personalCraftIds($actor)->contains($craftId)
+            || self::validGrants($actor)->where('q.workstation_id', $station)->where('g.craft_id', $craftId)->exists();
     }
 
     private static function validGrants(User $actor): Builder
