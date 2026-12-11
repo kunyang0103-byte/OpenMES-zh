@@ -20,13 +20,17 @@ return new class extends Migration
             return;
         }
 
-        DB::table('system_settings')
-            ->where('key', 'language')
-            ->where('value', json_encode('en'))
-            ->update([
-                'value' => json_encode('zh-CN'),
-                'description' => 'Application language (zh-CN, en, pl, tr, de, vi)',
-            ]);
+        $raw = DB::table('system_settings')->where('key', 'language')->value('value');
+        $decoded = json_decode((string) $raw, true);
+
+        if ($decoded === 'en') {
+            DB::table('system_settings')
+                ->where('key', 'language')
+                ->update([
+                    'value' => json_encode('zh-CN'),
+                    'description' => 'Application language (zh-CN, en, pl, tr, de, vi)',
+                ]);
+        }
     }
 
     public function down(): void
