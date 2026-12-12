@@ -7,9 +7,11 @@ use App\Models\MaterialLot;
 use App\Models\ProductType;
 use App\Models\StockDocument;
 use App\Models\StockMovement;
+use App\Models\Tenant;
 use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use App\Services\Warehouse\StockDocumentService;
+use App\Support\TenantContext;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -35,6 +37,15 @@ class StockDocumentServiceTest extends TestCase
     private function rawWarehouse(): Warehouse
     {
         return Warehouse::factory()->rawMaterial()->isDefault()->create(['code' => 'RAW-1']);
+    }
+
+    private function materialIssueAttributes(): array
+    {
+        return [
+            'type' => StockDocument::TYPE_MATERIAL_ISSUE,
+            'warehouse_id' => $this->rawWarehouse()->id,
+            'lines' => [['material_id' => Material::factory()->create()->id, 'quantity' => 1]],
+        ];
     }
 
     public function test_posting_a_material_issue_reduces_balances_and_writes_the_ledger(): void
@@ -344,6 +355,66 @@ class StockDocumentServiceTest extends TestCase
         $year = now()->year;
         $this->assertSame("MI/{$year}/0001", $first->document_no);
         $this->assertSame("MI/{$year}/0002", $second->document_no);
+    }
+
+    public function test_suffixed_numbers_do_not_derail_draft_numbering_inside_a_transaction(): void
+    {
+        $attributes = $this->materialIssueAttributes();
+        $year = now()->year;
+        foreach (['0030', '0398', '0900-S41', '0029-S40'] as $suffix) {
+            $this->service->createDraft($attributes + ['document_no' => "MI/{$year}/{$suffix}"]);
+        }
+
+        $draft = DB::transaction(fn () => $this->service->createDraft($attributes));
+
+        $this->assertSame("MI/{$year}/0399", $draft->document_no);
+    }
+
+    public function test_a_later_explicit_lower_number_does_not_rewind_the_sequence(): void
+    {
+        $attributes = $this->materialIssueAttributes();
+        $year = now()->year;
+        $this->service->createDraft($attributes + ['document_no' => "MI/{$year}/0010"]);
+        $this->service->createDraft($attributes + ['document_no' => "MI/{$year}/0005"]);
+
+        $this->assertSame("MI/{$year}/0011", $this->service->createDraft($attributes)->document_no);
+    }
+
+    public function test_document_numbers_continue_in_numeric_order_past_four_digits(): void
+    {
+        $attributes = $this->materialIssueAttributes();
+        $year = now()->year;
+        $this->service->createDraft($attributes + ['document_no' => "MI/{$year}/9999"]);
+
+        $this->assertSame("MI/{$year}/10000", $this->service->createDraft($attributes)->document_no);
+        $this->assertSame("MI/{$year}/10001", $this->service->createDraft($attributes)->document_no);
+    }
+
+    public function test_soft_deleting_the_highest_number_does_not_rewind_the_sequence(): void
+    {
+        $attributes = $this->materialIssueAttributes();
+        $year = now()->year;
+        $draft = $this->service->createDraft($attributes + ['document_no' => "MI/{$year}/0050"]);
+        $draft->delete();
+
+        $this->assertSoftDeleted($draft);
+        $this->assertSame("MI/{$year}/0051", $this->service->createDraft($attributes)->document_no);
+    }
+
+    public function test_another_tenants_higher_document_number_does_not_advance_the_sequence(): void
+    {
+        $context = app(TenantContext::class);
+        $other = Tenant::factory()->create();
+        $current = Tenant::factory()->create();
+        $year = now()->year;
+        $context->within($other->id, fn () => StockDocument::factory()->create([
+            'document_no' => "MI/{$year}/0500",
+        ]));
+
+        $draft = $context->within($current->id, fn () => $this->service->createDraft($this->materialIssueAttributes()));
+
+        $this->assertSame($current->id, $draft->tenant_id);
+        $this->assertSame("MI/{$year}/0001", $draft->document_no);
     }
 
     public function test_a_product_line_on_a_material_document_is_dropped(): void

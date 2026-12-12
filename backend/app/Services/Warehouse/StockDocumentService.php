@@ -62,19 +62,17 @@ class StockDocumentService
         $type = $attributes['type'];
         $warehouse = $this->resolveWarehouse($attributes['warehouse_id'] ?? null, $type);
 
-        // A generated number can collide with a concurrent create; the partial
-        // unique index catches it and the next attempt reads the new high-water
-        // mark. An explicitly supplied number is the caller's to own, so a clash
-        // there is a real error and is not retried.
+        // Advance on each collision even if the transaction still sees the same
+        // maximum. Explicit numbers belong to the caller and are never retried.
         $attempts = isset($attributes['document_no']) ? 1 : self::NUMBER_ATTEMPTS;
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                return DB::transaction(function () use ($attributes, $lines, $type, $warehouse, $user, $sourceKey) {
+                return DB::transaction(function () use ($attributes, $lines, $type, $warehouse, $user, $sourceKey, $attempt) {
                     $document = StockDocument::create([
                         ...$attributes,
                         'warehouse_id' => $warehouse->id,
-                        'document_no' => $attributes['document_no'] ?? $this->nextDocumentNumber($type),
+                        'document_no' => $attributes['document_no'] ?? $this->nextDocumentNumber($type, $attempt - 1),
                         'status' => StockDocument::STATUS_DRAFT,
                         'created_by_id' => $attributes['created_by_id'] ?? $user?->id,
                     ]);
@@ -226,12 +224,10 @@ class StockDocumentService
     }
 
     /**
-     * Next free document number for a type: TYPE-PREFIX/YYYY/NNNN, sequential
-     * per year. Two concurrent creates can compute the same number; the partial
-     * unique index on (document_no, tenant) rejects the loser and createDraft()
-     * retries it (see NUMBER_ATTEMPTS).
+     * Document numbers are unique per tenant across types. Only numeric
+     * sequences under the current prefix and year advance the counter.
      */
-    public function nextDocumentNumber(string $type): string
+    public function nextDocumentNumber(string $type, int $offset = 0): string
     {
         $prefix = match ($type) {
             StockDocument::TYPE_MATERIAL_ISSUE => 'MI',
@@ -242,17 +238,23 @@ class StockDocumentService
         };
 
         $year = now()->year;
-        $pattern = "{$prefix}/{$year}/%";
+        $base = "{$prefix}/{$year}/";
+        $pattern = $base.'%';
 
-        $last = StockDocument::withTrashed()
-            ->where('type', $type)
+        $existing = StockDocument::withTrashed()
             ->where('document_no', 'like', $pattern)
-            ->orderByDesc('id')
-            ->value('document_no');
+            ->pluck('document_no');
 
-        $sequence = $last ? ((int) substr($last, strrpos($last, '/') + 1)) + 1 : 1;
+        $max = 0;
+        $baseLength = strlen($base);
+        foreach ($existing as $documentNo) {
+            $suffix = substr($documentNo, $baseLength);
+            if ($suffix !== '' && ctype_digit($suffix)) {
+                $max = max($max, (int) $suffix);
+            }
+        }
 
-        return sprintf('%s/%d/%04d', $prefix, $year, $sequence);
+        return sprintf('%s/%d/%04d', $prefix, $year, $max + 1 + max(0, $offset));
     }
 
     /**
