@@ -615,6 +615,40 @@ Manual test requires the frozen `manual` policy and an authorized actor. Verify 
 
 ## Quality and bad-part closed loop
 
+### Tablet process inspection (IPQC)
+
+The quality workbench and `/mes/ipqc` use the personal session cookie. Queue, lookup and detail require `execution.quality` and respect tenant and work-order line visibility. The quality summary also accepts `execution.fqc` and returns zero for `pending_ipqc` without the quality grant.
+
+| Method | Path | Query | Response |
+| --- | --- | --- | --- |
+| GET | `/api/mes/v1/quality/summary` | — | `data` includes `pending_ipqc`, the count of actionable unit steps across visible lines. |
+| GET | `/api/mes/v1/quality/ipqc-queue` | `line_id?,status?,q?,page?,per_page?` | Top-level `data` array, `meta` pagination, `lines` and `counts`. Search by SN, PSN or order number. |
+| GET | `/api/mes/v1/quality/ipqc-lookup` | `q` | Exact SN or PSN lookup returns the same detail as the unit endpoint, with the preferred step selected. |
+| GET | `/api/mes/v1/quality/ipqc-units/{serialUnit}` | `step?,cycle?` | `data` includes `unit_id,unit,order,release,step,steps,active_step`. An unknown step gives 404 and a supplied stale cycle gives 409. |
+| GET | `/api/mes/v1/orders/{workOrder}/sop-media/{media}` | `unit_id?,thumb?` | Order viewers and scoped users with `execution.quality` may read authorized release media. Keep `unit_id` to pin the unit release. Use `thumb=1` for the thumbnail and omit it for the original. |
+
+The default `status=actionable` combines `ready` and `ng`. Those filters map to `queue_state` and count keys `ready_for_ipqc` and `ipqc_ng` respectively. Other filters are `waiting_self`, `held` and `all`. Counts apply after line and text filtering and before status filtering and pagination. A row identifies the unit, order, line, `step_no`, station, cycle and operator and includes `reinspection`, `completed_ipqc` and `total_ipqc`. Detail may also show completed or unavailable steps. The selected step supplies `sop.media[].{thumb_url,url}`, hold information and `inspection` with sheets, self values, IPQC values, evidence, signatures and the current gate.
+
+Lookup and detail return `steps[].editable` and `active_step.editable` as booleans. Use the selected step's flag to enable recording, mutual signing and NG holds. Finished production steps, unavailable steps and steps awaiting station assignment are read-only. A held step only permits evidence changes for listed failures when a station is assigned. If the flag is absent, treat `held`, `unavailable` and `completed` as read-only for review and signing.
+
+All writes below include `{step,cycle,release,station_id}` from the selected unit step. Send the sheet ID as `action_id` and the item definition ID as `item_id`.
+
+| Method | Path | Additional request fields | Response data |
+| --- | --- | --- | --- |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/record` | `{action_id,inspector_role:"ipqc",items:[{item_id,value,note?}]}` | Updated sheet state |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence` | Multipart `action_id,item_id,photo` | `{evidence}` · 201 |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/mobile-token` | `{action_id,item_id}` | `{id,url,upload_url,expires_at,max_uploads}` · 201. Operators and users with `execution.quality` may issue a mobile photo grant under the same station, cycle and failed-item restrictions as direct uploads. |
+| DELETE | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | `{action_id?,item_id?,reason:S(1500)}` | `{id,invalidated_at}` |
+| GET | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | — | Verified photo bytes for authorized operators, quality staff and supervisors (`execution.supervise`) |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/sign` | `{action_id,role:"mutual",quality_method,quality_credential?}` | Updated sheet state |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/ng-hold` | `{reason?:S(1500)}` | `{hold_id}` for the active inspection hold |
+
+For each `ipqc_verify` item the inspector reviews the operator's read-only value, verdict, recorder and note, then enters an independent value manually. The self-inspection must be recorded first and its recorder cannot verify that item. Submit booleans as JSON booleans and fractional measurements as decimal strings. Notes allow 2,000 characters. Send only edited items, one sheet per request. Refreshes preserve unsaved entries for the same unit, step and cycle.
+
+In addition to the operator workflow, `execution.quality` permits adding and invalidating inspection photos and freezing a unit for a recorded self or IPQC failure. The tablet submits JPEG, PNG or WebP up to 8 MiB. During a hold, evidence changes are restricted to the listed failed items in that cycle. After rework, use the new cycle for retest and clear the hold through the quality workbench.
+
+Mutual signing requires a different person from every self-inspection recorder on the sheet. Resolve missing required values, missing IPQC reviews, missing photos and invalid evidence first. Use `quality_method:"session"` unless `mutual_reauth` requires a personal PIN or password (`pin` or `password` with `quality_credential`). Quality and FQC signers are exempt from routine operator certification checks for mutual signing. Line access, station assignment, signer eligibility and any explicit `mutual_craft` requirement still apply. Operator signers retain their certification checks. [IPQC queue](../backend/app/Services/Execution/IpqcQueueService.php) · [Inspection rules](../backend/app/Services/Execution/ProcessInspectionService.php)
+
 ### IQC plans, sampling and disposition
 
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |

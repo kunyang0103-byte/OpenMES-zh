@@ -19,7 +19,8 @@ class MobilePhotoTokenService
     {
         return DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $station, $actor, $shiftSupport, $workerSessionHash) {
             $unit = $this->inspection->lockUnit($unit->id, $actor, $shiftSupport);
-            [, $sheet, $key] = $this->inspection->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
+            [, $sheet, $key] = $this->inspection->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
+                photoItem: $itemId, allowQuality: true);
             $this->inspection->item($sheet, $itemId, photo: true);
             $raw = bin2hex(random_bytes(32));
             $expires = now()->addMinutes(15);

@@ -1,0 +1,614 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Camera, ScanBarcode } from 'lucide-react';
+import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import { prepareTabletPhoto } from '../../components/inspection/photoUpload.js';
+import Badge from '../../components/ui/Badge.jsx';
+import Button from '../../components/ui/Button.jsx';
+import EmptyState from '../../components/ui/EmptyState.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Select from '../../components/ui/Select.jsx';
+import { api, MES_API } from '../../lib/api.js';
+import { roleLabel, useAuth } from '../../lib/auth.jsx';
+import { formatDateTime } from '../../lib/format.js';
+import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
+import { formatNumericSpec, InspectionInput } from '../terminal/InspectionInput.jsx';
+import { inspectionModel, inspectionRoles, itemKey, itemValue, roleName } from '../terminal/inspectionState.js';
+import SopLightboxModal from '../terminal/SopLightboxModal.jsx';
+import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
+import './ipqc.css';
+
+const filters = {
+    actionable: '待处理', ready: '可立即复核', ng: '有 NG', waiting_self: '待自检', held: '已冻结', all: '全部',
+};
+const states = {
+    ipqc_ng: ['有 NG 待冻结', 'danger'], ready_for_ipqc: ['可复核', 'teal'], held: ['已冻结', 'warning'],
+    waiting_self: ['待自检', 'neutral'], unavailable: ['暂不可检', 'neutral'], completed: ['已完成', 'ok'],
+};
+const countKeys = { ready: 'ready_for_ipqc', ng: 'ipqc_ng' };
+const photoPolicies = { required: '必拍照片', required_on_ng: 'NG 时必拍', optional: '选拍照片' };
+
+function CameraScanner({ onScan, close }) {
+    const video = useRef(null);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+        let stopped = false;
+        let stream;
+        let timer;
+        const stop = () => {
+            stopped = true;
+            clearTimeout(timer);
+            stream?.getTracks().forEach((track) => track.stop());
+            stream = null;
+        };
+        const fail = () => {
+            if (!stopped) setFailed(true);
+            stop();
+        };
+        async function start() {
+            const detector = new window.BarcodeDetector();
+            stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } } });
+            if (stopped) return stop();
+            const player = video.current;
+            player.srcObject = stream;
+            await player.play();
+            async function read() {
+                if (stopped) return;
+                const matches = player.readyState >= 2 && player.videoWidth > 0 ? await detector.detect(player) : [];
+                if (stopped) return;
+                const code = matches.find((item) => item.rawValue?.trim())?.rawValue.trim();
+                if (code) {
+                    stop();
+                    onScan(code);
+                } else {
+                    timer = setTimeout(() => read().catch(fail), 250);
+                }
+            }
+            await read();
+        }
+        start().catch(fail);
+        return stop;
+    }, [onScan]);
+
+    return <AnimatedModal open title="扫描单台条码" onClose={close}>
+        {failed ? <InlineAlert tone="danger">无法使用摄像头，请检查相机权限或手动输入条码。</InlineAlert>
+            : <video ref={video} muted playsInline aria-label="条码取景框" className="w-full" />}
+        <Button variant="secondary" onClick={close}>关闭扫码</Button>
+    </AnimatedModal>;
+}
+
+function ScanBar({ onSelect, disabled, camera, setCamera, setBusy }) {
+    const [code, setCode] = useState('');
+    const [looking, setLooking] = useState(false);
+    const [error, setError] = useState('');
+    const request = useRef(null);
+    useEffect(() => () => request.current?.abort(), []);
+    const scan = useCallback(async (value) => {
+        setCamera(false);
+        setError('');
+        setLooking(true);
+        setBusy(true);
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        try {
+            const { data } = await api(`${QUALITY_API}/ipqc-lookup?q=${encodeURIComponent(value)}`, { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            onSelect(data.unit_id, data.step, data.active_step ? data : null);
+            setCode('');
+        } catch (failure) {
+            if (!controller.signal.aborted) setError(qualityError(failure));
+        } finally {
+            if (!controller.signal.aborted) {
+                setLooking(false);
+                setBusy(false);
+            }
+        }
+    }, [onSelect, setCamera, setBusy]);
+    const canScan = typeof window !== 'undefined' && window.isSecureContext && 'BarcodeDetector' in window
+        && navigator.mediaDevices?.getUserMedia;
+
+    return <>
+        <form className="ipqc-scan" onSubmit={(event) => {
+            event.preventDefault();
+            if (!disabled && !looking && code.trim()) scan(code.trim());
+        }}>
+            <Input scanner label="扫描或输入 SN / PSN" placeholder="扫描单台条码后回车" autoComplete="off"
+                value={code} disabled={disabled || looking} onChange={(event) => setCode(event.target.value)} />
+            <Button type="submit" disabled={disabled || looking || !code.trim()}><ScanBarcode size={20} />{looking ? '查询中…' : '查找单台'}</Button>
+            {canScan && <Button variant="secondary" disabled={disabled || looking} onClick={() => setCamera(true)}>相机扫码</Button>}
+        </form>
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+        {camera && <CameraScanner onScan={scan} close={() => setCamera(false)} />}
+    </>;
+}
+
+function Serial({ unit }) {
+    return <strong className="ipqc-serial">{unit.sn && <>SN {unit.sn} </>}{unit.psn && <>PSN {unit.psn}</>}</strong>;
+}
+
+function StepInfo({ step }) {
+    const [label, tone] = states[step.queue_state] ?? states.waiting_self;
+    return <>
+        <span>工序 {step.step_no} · {step.step_name} · {step.station_name || '待认领工位'}</span>
+        <span className="mes-button-row">
+            <Badge tone={tone}>{label}</Badge>
+            <span>第 {step.cycle} 轮</span>
+            {step.reinspection && <Badge tone="warning">返工复测</Badge>}
+        </span>
+    </>;
+}
+
+function Queue({ query, selected, select, setPage, disabled }) {
+    const rows = query.data ?? [];
+    return <aside className="ipqc-queue" aria-label="待检列表" aria-busy={query.loading}>
+        {query.loading && !query.data && <p role="status">正在读取巡检队列…</p>}
+        {query.error && <InlineAlert tone="danger">{qualityError(query.error)}</InlineAlert>}
+        {!query.loading && !query.error && !rows.length && <EmptyState title="当前筛选下暂无待检单台" />}
+        {rows.map((row) => <button type="button" className="ipqc-ticket mes-card" key={`${row.unit_id}-${row.step_no}-${row.cycle}`}
+            aria-pressed={selected?.unitId === row.unit_id && selected.step === row.step_no}
+            disabled={disabled} onClick={() => select(row.unit_id, row.step_no)}>
+            <Serial unit={row} />
+            <span className="mes-muted">{row.order_no} · {row.line_name}</span>
+            <StepInfo step={row} />
+            <span className="ipqc-between">
+                <strong>{row.total_ipqc === 0 && row.needs_mutual_sign
+                    ? '待互检签字' : `已复核 ${row.completed_ipqc} / ${row.total_ipqc}`}</strong>
+                <span className="mes-muted">{row.operator_name || '暂无操作工'}</span>
+            </span>
+        </button>)}
+        <QualityPager meta={query.meta} onPage={setPage} />
+    </aside>;
+}
+
+function Gallery({ items, zoom, remove, disabled }) {
+    return <div className="mes-button-row">
+        {items.map((photo, index) => <div className="ipqc-photo" key={photo.id ?? photo.url}>
+            <button type="button" onClick={() => zoom({ items, index })}>
+                <img src={photo.thumb_url || photo.url} loading="lazy" alt={photo.caption || '检验照片'} />
+            </button>
+            {remove && <Button variant="secondary" disabled={disabled} onClick={() => remove(photo)}>作废照片</Button>}
+        </div>)}
+    </div>;
+}
+
+function SopGuide({ sop, zoom, close }) {
+    const lists = [['劳保要求', sop.ppe], ['工装设备 / 量具', sop.tools], ['车间辅料', sop.consumables]];
+    return <AnimatedModal open size="lg" title="作业指导（SOP）" onClose={close}>
+        <div className="ipqc-stack">
+            {sop.safety_notes && <InlineAlert tone="warning" title="安全警示">{sop.safety_notes}</InlineAlert>}
+            {sop.instruction && <p className="whitespace-pre-wrap">{sop.instruction}</p>}
+            {lists.map(([title, rows]) => rows?.length > 0 && <section key={title}>
+                <strong>{title}</strong>
+                {rows.map((entry, index) => <p key={index}>{typeof entry === 'string' ? entry :
+                    [entry.name, entry.model || entry.spec, entry.code, entry.qty_note, entry.quantity || entry.qty].filter(Boolean).join(' · ')}</p>)}
+            </section>)}
+            {sop.media?.length ? <Gallery items={sop.media} zoom={zoom} /> : <p className="mes-muted">本工序暂无图纸。</p>}
+        </div>
+    </AnimatedModal>;
+}
+
+function Verdict({ value }) {
+    const [tone, text] = {
+        ok: ['ok', '合格'], ng: ['danger', '不合格'], invalid: ['danger', '数值格式有误'],
+    }[value] ?? ['neutral', '待复核'];
+    return <Badge tone={tone}>{text}</Badge>;
+}
+
+function showValue(item, value) {
+    if (typeof value === 'boolean') return value ? '合格 / OK' : '不合格 / NG';
+    if (item.type === 'numeric') return [displayInspectionDecimal(value, item.precision), item.unit].filter(Boolean).join(' ');
+    return value;
+}
+
+function InspectionItem({ item, self, review, edited, operator, editable, canCapture, busy, update, upload, remove, zoom, missing }) {
+    const photos = self.photos.map((photo) => ({ ...photo, caption: photo.original_name || photo.filename || item.label }));
+    const ready = ['ok', 'ng'].includes(self.verdict) && self.value != null && self.value !== '';
+    const allowPhoto = Object.hasOwn(photoPolicies, item.photo_policy) && canCapture;
+    return <article className="ipqc-item ipqc-stack">
+        <div className="mes-button-row">
+            <h4>{item.label}</h4>
+            {item.required && <Badge>必检</Badge>}
+            {item.ipqc_verify && <Badge tone="info">IPQC 复核</Badge>}
+            {item.category && <Badge>{item.category}</Badge>}
+        </div>
+        {(item.standard || item.method) && <p className="mes-muted">
+            {[item.standard && '标准 · ' + item.standard, item.method && '方法 · ' + item.method].filter(Boolean).join('　')}
+        </p>}
+        {item.type === 'numeric' && <strong>{formatNumericSpec(item)}</strong>}
+        <div className="ipqc-reference">
+            {ready ? <>
+                <div className="mes-button-row">
+                    <strong>自检值 {showValue(item, self.value)}</strong>
+                    <Verdict value={self.verdict} />
+                    <span>记录人 {self.saved.recorded_by_name || operator || '未提供'}</span>
+                </div>
+                <p>自检备注 · {self.note || '无'}</p>
+            </> : <Badge>待工人自检</Badge>}
+        </div>
+        {review && <div className="ipqc-stack">
+            <div className="mes-button-row">
+                <strong>IPQC 复核</strong><Verdict value={review.verdict} />
+                {edited && <Badge tone="warning">未保存</Badge>}
+            </div>
+            {editable && !ready && <p className="mes-muted">等待工人完成自检后方可复核</p>}
+            {editable && ready ? <>
+                <InspectionInput item={{ ...item, label: item.label + ' IPQC 复核' }} inputClassName="mes-input"
+                    booleanLabels={['合格 / OK', '不合格 / NG']} row={review} edited={edited} editable={!busy} update={update} />
+                <Input label="复核备注" aria-label={item.label + '复核备注'} maxLength={2000} disabled={busy}
+                    value={review.note} onChange={(event) => update(
+                        item.type === 'numeric' && !edited ? displayInspectionDecimal(review.value, item.precision) : review.value,
+                        event.target.value,
+                    )} />
+            </> : review.verdict !== 'pending' && <p>复核值 {showValue(item, review.value)} · 复核备注 {review.note || '无'}</p>}
+        </div>}
+        {(photos.length > 0 || allowPhoto) && <div className="ipqc-stack">
+            <Gallery items={photos} zoom={zoom} remove={allowPhoto ? remove : null} disabled={busy} />
+            <div className="mes-button-row">
+                {allowPhoto && <label className="mes-button mes-button--secondary ipqc-upload">
+                    <Camera size={18} />平板拍照 / 上传照片
+                    <input type="file" accept="image/*" capture="environment" aria-label={item.label + '拍照或上传照片'}
+                        disabled={busy} onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = '';
+                            if (file) upload(file);
+                        }} />
+                </label>}
+                {missing ? <Badge tone="danger">缺少照片</Badge> : <span className="mes-muted">{photoPolicies[item.photo_policy]}</span>}
+            </div>
+        </div>}
+    </article>;
+}
+
+function ActionDialog({ dialog, busy, error, close, submit }) {
+    const signing = dialog.kind === 'sign';
+    const holding = dialog.kind === 'hold';
+    const title = signing ? '互检签字' : holding ? '确认 NG 冻结' : '作废检验照片';
+    return <AnimatedModal open title={title} onClose={close}>
+        <form className="ipqc-stack" onSubmit={(event) => {
+            event.preventDefault();
+            const values = Object.fromEntries(new FormData(event.currentTarget));
+            if (!signing) {
+                values.reason = values.reason.trim();
+                if (!values.reason) return;
+            }
+            submit(values);
+        }}>
+            {signing ? <>
+                <strong>{dialog.sheet.parameters.title}</strong>
+                <Select name="quality_method" label="本人核验方式" options={[
+                    { value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' },
+                ]} />
+                <Input name="quality_credential" type="password" label="个人 PIN 或密码" autoComplete="off" maxLength={512} required />
+            </> : <>
+                <p>{holding ? '冻结本台并通知质量人员处理。' : '作废后需重新核对照片和签字。'}</p>
+                <Input name="reason" label={holding ? '冻结原因' : '作废原因'} required pattern=".*\S.*" maxLength={1500} />
+            </>}
+            {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+            <div className="mes-dialog-actions">
+                <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
+                <Button type="submit" variant={signing ? 'primary' : 'danger'} disabled={busy}>
+                    {signing ? '确认签字' : holding ? '确认冻结' : '确认作废'}
+                </Button>
+            </div>
+        </form>
+    </AnimatedModal>;
+}
+
+function needsPhoto(item, self, review, gateMissing) {
+    if (item.photo_policy === 'required' || (item.photo_policy === 'required_on_ng' && [self.verdict, review?.verdict].includes('ng'))) {
+        return !self.photos.length || gateMissing;
+    }
+    return false;
+}
+
+function needsMutual(sheet, signatures) {
+    return inspectionRoles(sheet.parameters).includes('mutual')
+        && !signatures.some((row) => row.action_id === sheet.id && row.role_type === 'mutual');
+}
+
+function SheetSignatures({ signatures }) {
+    if (!signatures.length) return null;
+    return <div className="mes-button-row">
+        {signatures.map((row) => <Badge key={row.role_type} tone="ok">
+            {row.role_type === 'supervisor' ? '主管签认' : roleName(row.role_type) + '签名'} · {row.signer_name || '姓名未提供'} · {formatDateTime(row.signed_at)}
+        </Badge>)}
+    </div>;
+}
+
+function canSign(id, model) {
+    return ['missing_items', 'missing_ipqc_items', 'missing_photos', 'invalid_evidence', 'ipqc_unrecorded']
+        .every((key) => !model[key].some((entry) => entry.action_id === id));
+}
+
+function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, setModal }) {
+    const [drafts, setDrafts] = useState({});
+    const [error, setError] = useState('');
+    const [message, setMessage] = useState('');
+    const [viewer, setViewer] = useState(null);
+    const detail = query.data;
+    const step = detail?.active_step;
+    const cycle = step?.cycle;
+    const previousCycle = useRef(null);
+    useEffect(() => {
+        // A failed poll has no cycle. Keep the draft until the server confirms a different round.
+        if (query.error) {
+            setModal(null);
+            setViewer(null);
+        }
+        if (cycle == null) return;
+        if (previousCycle.current != null && cycle !== previousCycle.current) {
+            setDrafts({});
+            setModal(null);
+            setViewer(null);
+            setError('');
+            setMessage('检验轮次已更新，请重新填写本轮复核值。');
+        }
+        previousCycle.current = cycle;
+    }, [cycle, query.error, setModal]);
+
+    if (query.error) return <InlineAlert tone="danger" title="巡检详情读取失败">{qualityError(query.error)}</InlineAlert>;
+    if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <EmptyState title="本台暂无可巡检工序" />;
+
+    const { unitId } = selected;
+    const state = step.inspection;
+    const { gate } = state;
+    const held = step.queue_state === 'held';
+    const editable = typeof step.editable === 'boolean'
+        ? step.editable
+        : (!['held', 'unavailable', 'completed'].includes(step.queue_state) && step.station_id != null);
+    const model = inspectionModel(state, {}, editable ? drafts : {});
+    const signatures = (state.signatures ?? []).filter((row) => !row.invalidated_at
+        && !model.stale_signatures.some((ref) => ref.action_id === row.action_id && ref.role_type === row.role_type));
+    const focus = { step: step.step_no, cycle, release: detail.release, station_id: step.station_id };
+    const failed = [...(gate.ng_items ?? []), ...(gate.ng_ipqc_items ?? [])];
+    const failures = step.hold?.inspection_failures ?? failed;
+    const reviewRows = Object.values(model.ipqcItems);
+    const reviewed = reviewRows.filter((row) => ['ok', 'ng'].includes(row.verdict)).length;
+    const hasDrafts = model.ipqc_unrecorded.length > 0;
+    const incomplete = model.ipqc_unrecorded.some(({ action_id, item_id }) => {
+        const key = itemKey(action_id, item_id);
+        return !['ok', 'ng'].includes(model.ipqcItems[key].verdict) || model.items[key].verdict === 'pending';
+    });
+    const missing = new Set();
+    for (const sheet of model.sheets) {
+        for (const item of sheet.parameters.items) {
+            const key = itemKey(sheet.id, item.id);
+            const gateMissing = model.missing_photos.some((row) => row.action_id === sheet.id && row.item_id === item.id);
+            if (needsPhoto(item, model.items[key], model.ipqcItems[key], gateMissing)) missing.add(key);
+        }
+    }
+
+    function updateDraft(key, item, value, note) {
+        const saved = model.ipqcItems[key].saved;
+        const savedValue = itemValue(item, saved);
+        const nextNote = note ?? '';
+        const unchanged = value === savedValue || (item.type === 'numeric'
+            && value === displayInspectionDecimal(savedValue, item.precision));
+        setDrafts((current) => {
+            if (unchanged && nextNote === (saved?.note ?? '')) {
+                const next = { ...current };
+                delete next[key];
+                return next;
+            }
+            return { ...current, [key]: { value, note: nextNote } };
+        });
+    }
+    function open(dialog) {
+        setError('');
+        setMessage('');
+        setModal(dialog);
+    }
+    function close() {
+        if (!busy) open(null);
+    }
+    function zoom(value) {
+        setViewer(value);
+        if (!modal) setModal({ kind: 'photo' });
+    }
+    async function write(operation, success) {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        setMessage('');
+        try {
+            await operation();
+            setModal(null);
+            setMessage(success);
+            refresh();
+        } catch (failure) {
+            setError(qualityError(failure));
+            if (!modal || failure.status === 409) refresh();
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    function save() {
+        write(async () => {
+            for (const sheet of model.sheets) {
+                const items = model.ipqc_unrecorded.filter((row) => row.action_id === sheet.id).map(({ item_id }) => {
+                    const { value, note } = drafts[itemKey(sheet.id, item_id)];
+                    return { item_id, value: typeof value === 'string' ? value.trim() : value, note: note.trim() || null };
+                });
+                if (!items.length) continue;
+                await api(`${MES_API}/orders/units/${unitId}/inspection/record`, {
+                    method: 'POST', body: { ...focus, inspector_role: 'ipqc', action_id: sheet.id, items },
+                });
+                // Partial success must never resubmit a completed sheet or lose the remaining ones.
+                setDrafts((current) => {
+                    const next = { ...current };
+                    for (const item of items) delete next[itemKey(sheet.id, item.item_id)];
+                    return next;
+                });
+            }
+        }, 'IPQC 复核已保存。');
+    }
+    function upload(action_id, item_id, file) {
+        write(async () => {
+            const body = new FormData();
+            Object.entries({ ...focus, action_id, item_id }).forEach(([key, value]) => body.append(key, value));
+            body.append('photo', await prepareTabletPhoto(file));
+            await api(`${MES_API}/orders/units/${unitId}/inspection/evidence`, { method: 'POST', body });
+        }, '检验照片已上传。');
+    }
+    function sign(sheet, credentials = { quality_method: 'session' }) {
+        write(() => api(`${MES_API}/orders/units/${unitId}/inspection/sign`, {
+            method: 'POST', body: { ...focus, action_id: sheet.id, role: 'mutual', ...credentials },
+        }), '互检签字已完成。');
+    }
+    function submit(values) {
+        if (modal.kind === 'sign') return sign(modal.sheet, values);
+        if (modal.kind === 'hold') {
+            return write(() => api(`${MES_API}/orders/units/${unitId}/inspection/ng-hold`, {
+                method: 'POST', body: { ...focus, reason: values.reason },
+            }), '已冻结本台，请前往冻结与返工处理。');
+        }
+        const { photo } = modal;
+        write(() => api(`${MES_API}/orders/units/${unitId}/inspection/evidence/${photo.id}`, {
+            method: 'DELETE', body: { ...focus, action_id: photo.action_id, item_id: photo.item_id, reason: values.reason },
+        }), '检验照片已作废。');
+    }
+
+    return <>
+        <header className="mes-card ipqc-stack">
+            <div className="ipqc-between">
+                <Serial unit={detail.unit} />
+                <Button variant="secondary" disabled={busy} onClick={() => open({ kind: 'sop' })}>查看 SOP 图纸</Button>
+            </div>
+            <p>{detail.order_no} · {detail.product} · {detail.line_name}</p>
+            <StepInfo step={step} />
+            {detail.steps.length > 1 && <div className="mes-button-row" aria-label="切换工序">
+                {detail.steps.map((entry) => <Button key={entry.step_no} disabled={busy} aria-pressed={entry.step_no === step.step_no}
+                    variant={entry.step_no === step.step_no ? 'primary' : 'secondary'} onClick={() => select(unitId, entry.step_no)}>
+                    {entry.step_no} · {entry.step_name}
+                </Button>)}
+            </div>}
+        </header>
+        {!step.station_id && <InlineAlert tone="warning">本工序尚未被操作工认领工位，暂不可提交 IPQC 复核。</InlineAlert>}
+        {held && <InlineAlert tone="danger" title="本台已冻结">
+            {step.hold?.reason} <Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
+        </InlineAlert>}
+        {step.reinspection && <InlineAlert tone="warning" title={`返工复测 · 第 ${cycle} 轮`}>
+            请完成本轮检验、照片及签字，再前往<Link className="underline" to="/quality?tab=holds">冻结与返工</Link>解除冻结。
+        </InlineAlert>}
+        {model.invalid_evidence.length > 0 && <InlineAlert tone="danger">
+            有检验照片未通过校验，请作废异常照片并重新拍摄后再签字。
+        </InlineAlert>}
+        {model.sheets.map((sheet) => <section className="ipqc-stack ipqc-sheet" key={sheet.id}>
+            <h3>{sheet.parameters.title || sheet.name}</h3>
+            <SheetSignatures signatures={signatures.filter((row) => row.action_id === sheet.id)} />
+            {sheet.parameters.items.map((item) => {
+                const key = itemKey(sheet.id, item.id);
+                const failedWhileHeld = held && failures.some((row) => row.action_id === sheet.id && row.item_id === item.id);
+                return <InspectionItem key={item.id} item={item} self={model.items[key]} review={model.ipqcItems[key]}
+                    edited={editable && Boolean(drafts[key])} operator={step.operator_name} editable={editable} busy={busy}
+                    canCapture={step.station_id != null && (editable || failedWhileHeld)} missing={missing.has(key)}
+                    update={(value, note) => updateDraft(key, item, value, note)}
+                    upload={(file) => upload(sheet.id, item.id, file)} remove={(photo) => open({ kind: 'remove', photo })} zoom={zoom} />;
+            })}
+        </section>)}
+        <footer className="ipqc-actions ipqc-stack">
+            {error && !modal && <InlineAlert tone="danger">{error}</InlineAlert>}
+            {message && <InlineAlert tone="ok">{message}</InlineAlert>}
+            <div className="mes-button-row" aria-live="polite">
+                <strong>IPQC 复核 {reviewed} / {reviewRows.length}</strong>
+                <Badge tone={model.ng_items.length + model.ng_ipqc_items.length ? 'danger' : 'neutral'}>
+                    NG {model.ng_items.length + model.ng_ipqc_items.length}
+                </Badge>
+                <Badge tone={missing.size ? 'warning' : 'neutral'}>缺照 {missing.size}</Badge>
+                {incomplete && <span className="mes-muted">请检查未保存的复核值。</span>}
+            </div>
+            {editable && <div className="mes-button-row">
+                <Button disabled={busy || query.loading || !hasDrafts || incomplete} onClick={save}>保存 IPQC 复核</Button>
+                {model.sheets.filter((sheet) => needsMutual(sheet, signatures)).map((sheet) => <Button key={sheet.id}
+                    variant="secondary" disabled={busy || query.loading || !canSign(sheet.id, model)}
+                    onClick={() => sheet.parameters.mutual_reauth ? open({ kind: 'sign', sheet }) : sign(sheet)}>
+                    {model.sheets.length > 1 && (sheet.parameters.title || sheet.name) + ' · '}互检签字
+                </Button>)}
+                {failed.length > 0 && <Button variant="danger" disabled={busy || query.loading}
+                    onClick={() => open({ kind: 'hold' })}>一键 NG 冻结</Button>}
+            </div>}
+        </footer>
+        {modal?.kind === 'sop' && <SopGuide sop={step.sop ?? {}} zoom={zoom} close={close} />}
+        {viewer && <SopLightboxModal open items={viewer.items} index={viewer.index} sessionId={null}
+            title={modal?.kind === 'photo' ? '检验照片大图' : undefined}
+            onSelect={(index) => setViewer({ ...viewer, index })} onClose={() => {
+                setViewer(null);
+                if (modal?.kind === 'photo') close();
+            }} />}
+        {['hold', 'sign', 'remove'].includes(modal?.kind) && <ActionDialog dialog={modal} {...{ busy, error, close, submit }} />}
+    </>;
+}
+
+export default function IpqcWorkspace({ standalone = false, onChange = () => {} }) {
+    const { user, role } = useAuth();
+    const [line, setLine] = useState('');
+    const [status, setStatus] = useState('actionable');
+    const [page, setPage] = useState(1);
+    const [selected, setSelected] = useState(null);
+    const [showList, setShowList] = useState(true);
+    const [camera, setCamera] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [modal, setModal] = useState(null);
+    const [revision, setRevision] = useState(0);
+    const params = new URLSearchParams({ status, page, per_page: 20 });
+    if (line) params.set('line_id', line);
+    const queue = useQualityQuery(`${QUALITY_API}/ipqc-queue?${params}`, revision);
+    const detail = useQualityQuery(
+        selected ? `${QUALITY_API}/ipqc-units/${selected.unitId}?step=${selected.step}` : null,
+        revision, selected?.revision === revision ? selected.snapshot : null,
+    );
+    const layout = useRef(null);
+    const select = useCallback((unitId, step, snapshot) => {
+        setSelected({ unitId, step, snapshot, revision });
+        setShowList(false);
+    }, [revision]);
+    useEffect(() => {
+        if (selected && layout.current?.getBoundingClientRect().top < 0) {
+            layout.current.scrollIntoView({ block: 'start' });
+        }
+    }, [selected, showList]);
+
+    function refresh() {
+        setRevision((value) => value + 1);
+        onChange();
+    }
+    useEffect(() => {
+        if (busy || modal || camera) return;
+        const timer = setInterval(() => setRevision((value) => value + 1), 15_000);
+        return () => clearInterval(timer);
+    }, [busy, modal, camera]);
+
+    return <div className={`ipqc ipqc-stack${standalone ? ' ipqc-standalone' : ''}`} data-view={showList ? 'queue' : 'detail'}>
+        <header className="ipqc-between">
+            {standalone ? <>
+                <Link className="mes-button mes-button--secondary" to="/quality">← 返回质量工作台</Link>
+                <h1>平板过程巡检（IPQC）</h1>
+                <span className="mes-button-row">{user?.name ?? user?.username}<Badge tone="teal">{roleLabel(role)}</Badge></span>
+            </> : <Link className="mes-button mes-button--secondary" to="/ipqc">进入平板全屏巡检</Link>}
+        </header>
+        <div className="mes-card ipqc-stack">
+            <ScanBar onSelect={select} disabled={busy} {...{ camera, setCamera, setBusy }} />
+            <div className="ipqc-filters mes-button-row">
+                <Select aria-label="产线" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}
+                    options={[{ value: '', label: '全部产线' }, ...(queue.lines ?? []).map((row) => ({ value: row.id, label: row.name }))]} />
+                {Object.entries(filters).map(([key, label]) => <Button key={key} aria-pressed={status === key}
+                    variant={status === key ? 'primary' : 'secondary'} onClick={() => { setStatus(key); setPage(1); }}>
+                    {label} {queue.counts?.[countKeys[key] ?? key] ?? '—'}
+                </Button>)}
+                <Button variant="secondary" disabled={busy || queue.loading || detail.loading} onClick={refresh}>刷新</Button>
+            </div>
+        </div>
+        <div className="ipqc-layout" ref={layout}>
+            <Queue query={queue} {...{ selected, select, setPage }} disabled={busy} />
+            <section className="ipqc-detail ipqc-stack" aria-label="巡检详情">
+                <Button className="ipqc-back" variant="secondary" disabled={busy} onClick={() => setShowList(true)}>← 返回待检列表</Button>
+                {selected ? <UnitDetail key={`${selected.unitId}-${selected.step}`} query={detail}
+                    {...{ selected, select, refresh, busy, setBusy, modal, setModal }} />
+                    : <EmptyState title="请选择待检单台" description="点击左侧工序卡片或扫描 SN / PSN 条码开始巡检。" />}
+            </section>
+        </div>
+    </div>;
+}

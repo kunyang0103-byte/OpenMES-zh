@@ -12,6 +12,7 @@ import MesShell from './layouts/MesShell.jsx';
 const LoginPage = lazy(() => import('./pages/LoginPage.jsx'));
 const HomeOverviewPage = lazy(() => import('./pages/home/HomeOverviewPage.jsx'));
 const TerminalPage = lazy(() => import('./pages/terminal/TerminalPage.jsx'));
+const IpqcTabletPage = lazy(() => import('./pages/quality/IpqcTabletPage.jsx'));
 const WallboardPage = lazy(() => import('./pages/wallboard/WallboardPage.jsx'));
 const MobileUploadPage = lazy(() => import('./pages/terminal/MobileUploadPage.jsx'));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage.jsx'));
@@ -111,6 +112,7 @@ export function MesRoutes() {
                 <Routes>
                     <Route path="/login" element={<RouteContent><LoginPage /></RouteContent>} />
                     <Route path="/terminal" element={<TerminalEntry />} />
+                    <Route path="/ipqc" element={<RequireSession><RouteContent><RequirePermission page={pages.ipqc}><IpqcTabletPage /></RequirePermission></RouteContent></RequireSession>} />
                     <Route path="/wallboard" element={<RequireSession><RouteContent><RequirePermission page={pages.wallboard}><WallboardPage /></RequirePermission></RouteContent></RequireSession>} />
                     <Route path="/mobile-upload" caseSensitive element={<RouteContent><MobileUploadPage /></RouteContent>} />
                     <Route element={<Workspace />}>

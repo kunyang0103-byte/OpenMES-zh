@@ -2,16 +2,16 @@ import React from 'react';
 import Button from '../../components/ui/Button.jsx';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 
-export function InspectionInput({ item, row, edited, editable, update }) {
+export function InspectionInput({ item, row, edited, editable, update, inputClassName, booleanLabels = ['OK', 'NG'] }) {
     if (item.type === 'boolean' || item.type === 'enum') {
-        const options = item.type === 'boolean' ? [[true, 'OK'], [false, 'NG']] : item.options.map((option) => [option, option]);
+        const options = item.type === 'boolean' ? [[true, booleanLabels[0]], [false, booleanLabels[1]]] : item.options.map((option) => [option, option]);
         return <div role="group" aria-label={item.label} className="mes-button-row">
             {options.map(([value, label]) => <Button key={String(value)} aria-pressed={row.value === value}
                 variant={row.value === value ? (row.verdict === 'ng' ? 'danger' : 'primary') : 'secondary'}
                 disabled={!editable} onClick={() => update(value, row.note)}>{label}</Button>)}
         </div>;
     }
-    return <input type="text" inputMode={item.type === 'numeric' ? 'decimal' : undefined}
+    return <input type="text" className={inputClassName} inputMode={item.type === 'numeric' ? 'decimal' : undefined}
         maxLength={item.type === 'numeric' ? 20 : 2000} autoComplete="off"
         aria-label={item.label} aria-invalid={row.verdict === 'invalid'} disabled={!editable}
         value={item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value}

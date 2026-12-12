@@ -117,19 +117,20 @@ class UnitQualityService
         $this->applyHold($card, $batchScope, $actor);
     }
 
-    public function holdProcessInspection(SerialUnit $unit, object $card, int $step, int $cycle, array $failures, int $station, User $actor): int
+    public function holdProcessInspection(SerialUnit $unit, object $card, int $step, int $cycle, array $failures, int $station, User $actor, ?string $reason = null): int
     {
+        $text = ($reason !== null && trim($reason) !== '') ? trim($reason) : __('Process inspection failed.');
         $id = DB::table('execution_holds')->insertGetId([
             'batch_id' => $card->batch_id, 'card_id' => $card->id, 'kind' => ProcessInspectionService::HOLD_KIND, 'step_no' => $step,
             'inspection_cycle' => $cycle, 'inspection_failures' => Execution::json($failures),
-            'reason' => __('Process inspection failed.'), 'raised_by' => $actor->id, 'created_at' => now(),
+            'reason' => $text, 'raised_by' => $actor->id, 'created_at' => now(),
         ]);
         DB::table('execution_reworks')->where(['card_id' => $card->id, 'test_step' => $step, 'status' => 'awaiting_retest'])
             ->whereNotNull('inspection_hold_id')->whereNull('closed_at')
             ->update(['status' => 'retest_failed', 'closed_at' => now(), 'updated_at' => now()]);
         $this->applyHold($card, false, $actor);
         Execution::event($unit, $actor, 'process_inspection_hold', ['hold_id' => $id, 'step' => $step, 'cycle' => $cycle,
-            'failed_items' => $failures], $station);
+            'failed_items' => $failures, 'reason' => $text], $station);
 
         return $id;
     }

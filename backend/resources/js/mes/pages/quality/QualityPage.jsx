@@ -12,6 +12,7 @@ import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 
 const tabs = [
+    { value: 'ipqc', label: '过程检测（IPQC）', kpi: 'pending_ipqc', countLabel: '待 IPQC 复核', Component: lazy(() => import('./IpqcTab.jsx')) },
     { value: 'bad-parts', label: '坏件闭环', kpi: 'active_bad_parts', countLabel: '进行中坏件闭环', Component: lazy(() => import('./BadPartClosedLoopTab.jsx')) },
     { value: 'fqc', label: 'FQC 终检放行', kpi: 'pending_fqc', countLabel: '待 FQC 放行', Component: lazy(() => import('./FqcQueueTab.jsx')) },
     { value: 'holds', label: '冻结与返工', kpi: 'open_holds', countLabel: '冻结中', Component: lazy(() => import('./HoldsReworkTab.jsx')) },
@@ -22,10 +23,14 @@ const tabs = [
 export const QUALITY_API = `${MES_API}/quality`;
 const ROUTES_API = `${MES_API}/engineering/routes`;
 
-export function useQualityQuery(path, revision = 0) {
+export function useQualityQuery(path, revision = 0, initialData) {
     const [result, setResult] = useState(null);
     useEffect(() => {
         if (!path) return;
+        if (initialData) {
+            setResult({ path, revision, data: initialData });
+            return;
+        }
         const controller = new AbortController();
         api(path, { signal: controller.signal }).then((response) => {
             if (!controller.signal.aborted) setResult({ path, revision, ...response });
@@ -33,11 +38,14 @@ export function useQualityQuery(path, revision = 0) {
             if (!controller.signal.aborted) setResult({ path, revision, error });
         });
         return () => controller.abort();
-    }, [path, revision]);
+    }, [path, revision, initialData]);
 
     if (!path) return {};
+    if (initialData) return { data: initialData };
     if (result?.path === path && result.revision === revision) return result;
-    return { loading: true, ...(result?.path === path && { data: result.data, meta: result.meta }) };
+    return { loading: true, ...(result?.path === path && {
+        data: result.data, meta: result.meta, lines: result.lines, counts: result.counts,
+    }) };
 }
 
 export function qualityError(error) {
@@ -63,6 +71,7 @@ export default function QualityPage() {
     const canSummary = hasAny(['execution.quality', 'execution.fqc']);
     const summary = useQualityQuery(canSummary ? `${QUALITY_API}/summary` : null, revision);
     const available = tabs.filter(({ value }) => ({
+        ipqc: can('execution.quality'),
         'bad-parts': hasAny(['execution.quality', 'execution.operate', 'receiving.receive']),
         fqc: can('execution.fqc'),
         holds: can('execution.quality'),

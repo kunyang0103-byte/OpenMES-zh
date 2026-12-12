@@ -144,8 +144,8 @@ svg { flex: none; }
 
 .mes-progress { height: .625rem; background: #e2e8f0; border-radius: 99px; overflow: hidden; }
 .mes-progress > div { height: 100%; border-radius: inherit; background: var(--color-mes-teal); transform-origin: left; }
-.mes-tabs { display: flex; gap: .25rem; padding: .25rem; background: #eaf0f5; border-radius: 10px; }
-.mes-tabs > button { position: relative; isolation: isolate; flex: 1; min-height: var(--mes-touch); border-radius: 7px; color: var(--mes-muted); font-size: .875rem; font-weight: 650; }
+.mes-tabs { display: flex; gap: .25rem; padding: .25rem; background: #eaf0f5; border-radius: 10px; overflow-x: auto; scrollbar-width: thin; }
+.mes-tabs > button { position: relative; isolation: isolate; flex: 1 0 auto; white-space: nowrap; padding-inline: .75rem; min-height: var(--mes-touch); border-radius: 7px; color: var(--mes-muted); font-size: .875rem; font-weight: 650; }
 .mes-tabs button[aria-selected="true"] { color: #115e59; }
 .mes-tab-indicator { position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: #fff; box-shadow: var(--shadow-mes-card); }
 

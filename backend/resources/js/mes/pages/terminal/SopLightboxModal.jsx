@@ -5,15 +5,20 @@ const initialView = { scale: 1, x: 0, y: 0 };
 const clamp = (scale) => Math.max(0.5, Math.min(6, scale));
 const distance = ([a, b]) => Math.hypot(a.x - b.x, a.y - b.y);
 
-function Viewer({ items, index, sessionId, release, onSelect, onClose }) {
+function Viewer({ items, index, sessionId, release, onSelect, onClose, title = '作业指导大图' }) {
     const dialog = useRef(null);
     const previousFocusRef = useRef(null);
     const pointers = useRef(new Map());
     const [view, setView] = useState(initialView);
     const item = items[index];
-    const image = useSopPhoto(item, sessionId, release);
+    const stationImage = useSopPhoto(sessionId ? item : null, sessionId, release);
     useSopPhoto(items[index - 1], sessionId, release);
     useSopPhoto(items[index + 1], sessionId, release);
+    const [failed, setFailed] = useState(null);
+    const image = sessionId ? stationImage : {
+        src: item.url, error: failed === item.url,
+        onError: () => setFailed(item.url), retry: () => setFailed(null),
+    };
 
     useLayoutEffect(() => {
         const node = dialog.current;
@@ -58,7 +63,7 @@ function Viewer({ items, index, sessionId, release, onSelect, onClose }) {
     }
     const end = (event) => pointers.current.delete(event.pointerId);
 
-    return <dialog className="st-lightbox" ref={dialog} aria-label="作业指导大图"
+    return <dialog className="st-lightbox" ref={dialog} aria-label={title}
         onCancel={(event) => { event.preventDefault(); onClose(); }}>
         <div className="st-heading">
             <strong>第 {index + 1} / {items.length} 张</strong>

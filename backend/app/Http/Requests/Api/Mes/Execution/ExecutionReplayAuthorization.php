@@ -120,8 +120,13 @@ class ExecutionReplayAuthorization
                 $cycle = (int) ($data['cycle'] ?? Execution::stepCycle($card, $step['number']));
                 $actual = $assignments->atCycle($card, $step, $cycle);
                 abort_unless($actual === (int) $data['station_id'] || ($actual === null && $request->command() === 'return-station'), 403);
+                $qualityBypass = Execution::can($actor, Execution::QUALITY);
+                $qualityMutual = $request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'
+                    && (Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL));
                 $independent = ($request->command() === 'sign' && ($data['role'] ?? null) === 'supervisor')
-                    || ($request->command() === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc');
+                    || ($request->command() === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc')
+                    || ($qualityBypass && in_array($request->command(), ['evidence-upload', 'evidence-delete', 'ng-hold', 'mobile-token'], true))
+                    || $qualityMutual;
                 $assignments->qualify($order, $step, (int) $data['station_id'], $actor,
                     shiftSupport: $stationActions,
                     requireCraft: ! $independent && ! ($request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'),

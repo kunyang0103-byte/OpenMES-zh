@@ -15,7 +15,7 @@ class SopMediaRequest extends ExecutionRequest
 
         $order = Execution::order((int) $this->route('workOrder'), $actor, lock: false);
 
-        return $actor->can('view', $order);
+        return $actor->can('view', $order) || Execution::can($actor, Execution::QUALITY);
     }
 
     public function rules(): array
@@ -23,6 +23,7 @@ class SopMediaRequest extends ExecutionRequest
         return [
             ...parent::rules(),
             'unit_id' => 'nullable|integer|min:1',
+            'thumb' => 'sometimes|boolean',
         ];
     }
 }

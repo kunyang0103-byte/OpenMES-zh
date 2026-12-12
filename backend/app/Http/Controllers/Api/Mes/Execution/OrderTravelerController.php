@@ -274,7 +274,7 @@ class OrderTravelerController
         $row = RouteSopMedia::forRelease($release, $actor->tenant_id, Execution::plan($release)['steps'])->get($media);
         abort_unless($row, 404);
 
-        return RouteSopMedia::stream($row);
+        return RouteSopMedia::stream($row, $request->boolean('thumb'));
     }
 
     public static function unitData(SerialUnit $unit): array
@@ -562,18 +562,31 @@ class OrderTravelerController
             abort_if($state['sheets'] === [], 404);
             $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
         }
-        $signerNames = collect([$state, ...$state['previous_cycles']])
-            ->flatMap(fn (array $cycleState) => collect($cycleState['signatures'] ?? [])->pluck('signer_id'))
-            ->filter()
-            ->unique()
-            ->values();
-        $namesById = $signerNames->isEmpty()
-            ? collect()
-            : User::where('tenant_id', $unit->tenant_id)->withTrashed()->whereIn('id', $signerNames)->pluck('name', 'id');
 
-        $present = function (array $state) use ($unit, $action, $terminal, $namesById) {
+        return self::presentSheetState($unit, $state, $action, $terminal);
+    }
+
+    public static function presentSheetState(SerialUnit $unit, array $state, ?string $action = null, bool $terminal = false, bool $includeRecorders = false): array
+    {
+        $userIds = collect([$state, ...$state['previous_cycles']])->flatMap(function ($cycle) use ($includeRecorders) {
+            $ids = $cycle['signatures']->pluck('signer_id');
+
+            return $includeRecorders ? $ids->concat($cycle['items']->pluck('recorded_by'))->concat($cycle['ipqc_items']->pluck('recorded_by')) : $ids;
+        })->filter()->unique()->values();
+        $namesById = $userIds->isEmpty()
+            ? collect()
+            : User::where('tenant_id', $unit->tenant_id)->withTrashed()->whereIn('id', $userIds)->pluck('name', 'id');
+
+        $present = function (array $state) use ($unit, $action, $terminal, $namesById, $includeRecorders) {
             foreach (['items', 'ipqc_items', 'signatures', 'evidences'] as $key) {
                 $state[$key] = $state[$key]->filter(fn ($row) => $action === null || $row->action_id === $action)->values();
+            }
+            if ($includeRecorders) {
+                foreach (['items', 'ipqc_items'] as $key) {
+                    $state[$key] = $state[$key]->map(fn ($row) => (object) [
+                        ...(array) $row, 'recorded_by_name' => $namesById->get($row->recorded_by),
+                    ]);
+                }
             }
             $state['signatures'] = $state['signatures']->map(fn ($row) => (object) [
                 ...(array) $row,
@@ -649,7 +662,7 @@ class OrderTravelerController
                     return ExecutionJson::success($this->sheets->prepareTerminalMutualSignature($unit, $step, $cycle, $action,
                         $request->attributes->get('stationTerminal'), $actor, $data));
                 case 'ng-hold':
-                    $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal);
+                    $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal, $data['reason'] ?? null);
 
                     return ExecutionJson::success(['hold_id' => $hold]);
             }

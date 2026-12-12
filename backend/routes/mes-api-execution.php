@@ -93,6 +93,9 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(QualityController::class)->group(function () {
             Route::get('quality/summary', 'summary')->name('summary');
+            Route::get('quality/ipqc-queue', 'ipqcQueue')->name('ipqc-queue');
+            Route::get('quality/ipqc-lookup', 'ipqcLookup')->name('ipqc-lookup');
+            Route::get('quality/ipqc-units/{serialUnit}', 'ipqcUnit')->name('ipqc-unit');
             Route::get('quality/iqc', 'iqc')->name('iqc');
             Route::get('quality/iqc/plans', 'plans')->name('plans');
             Route::post('quality/iqc/plans', 'plan')->name('plan-create');

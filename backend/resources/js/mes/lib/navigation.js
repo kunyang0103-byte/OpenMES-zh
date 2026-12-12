@@ -1,5 +1,5 @@
 import {
-    Boxes, ClipboardList, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
+    Boxes, ClipboardCheck, ClipboardList, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
     Search, Settings, ShieldCheck, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
 import { matchPath } from 'react-router-dom';
@@ -38,6 +38,7 @@ export const pages = {
     order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
     quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
+    ipqc: { path: '/ipqc', title: '平板过程巡检', icon: ClipboardCheck, permissions: [quality] },
     shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
     terminal: { path: '/terminal', title: '固定工位终端', icon: ScanBarcode, permissions: [operate, materialSign, 'execution.device', supervise], roles: ['operator'] },

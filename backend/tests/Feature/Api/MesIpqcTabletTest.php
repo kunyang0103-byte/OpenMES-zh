@@ -1,0 +1,574 @@
+<?php
+
+namespace Tests\Feature\Api;
+
+use App\Models\Batch;
+use App\Models\BatchStep;
+use App\Models\Line;
+use App\Models\SerialUnit;
+use App\Models\Tenant;
+use App\Models\User;
+use App\Models\WorkOrder;
+use App\Services\Execution\Execution;
+use App\Services\Execution\InspectionDefinition;
+use App\Services\Execution\IpqcQueueService;
+use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\StationCrafts;
+use App\Services\Execution\UnitQualityService;
+use Database\Seeders\RolesAndPermissionsSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Support\ProcessInspectionFixture;
+use Tests\Support\SerialExecutionFixture;
+use Tests\TestCase;
+
+class MesIpqcTabletTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const API = '/api/mes/v1/quality';
+
+    private const QUEUE = self::API.'/ipqc-queue';
+
+    private const LOOKUP = self::API.'/ipqc-lookup';
+
+    private const UNITS = self::API.'/ipqc-units';
+
+    private array $fixture;
+
+    private User $quality;
+
+    private User $operator;
+
+    private int $station;
+
+    private int $craft;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+        Storage::fake('local');
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        $this->station = $this->fixture['stations'][0]->id;
+        $this->operator = $this->fixture['users']['operator'];
+        $this->quality = $this->onlyPermission('quality', Execution::QUALITY);
+        $this->assertFalse($this->quality->can('view work orders'));
+        $supervisor = $this->fixture['users']['supervisor'];
+        $this->craft = StationCrafts::create($supervisor, '电压检测')->id;
+        DB::table('execution_user_crafts')->insert(['user_id' => $this->operator->id, 'craft_id' => $this->craft,
+            'assigned_by' => $supervisor->id, 'created_at' => now()]);
+        DB::table('execution_user_certifications')->insert(['tenant_key' => $this->operator->tenant_id ?? 0,
+            'user_id' => $this->operator->id, 'cert_code' => 'ELEC', 'cert_name' => '电工证', 'valid_until' => today()->addMonth()->toDateString()]);
+    }
+
+    public function test_queue_filters_summary_pagination_and_line_and_tenant_isolation(): void
+    {
+        $ready = $this->unit('READY');
+        $ng = $this->unit('FAILED');
+        $held = $this->unit('HELD');
+        $this->unit('WAIT');
+        $multi = $this->unit('MULTI', ['stations' => [$this->station, $this->fixture['stations'][1]->id]]);
+        $this->recordSelf($ready);
+        $this->recordSelf($ng, '190');
+        $this->recordSelf($held, '240');
+        app(ProcessInspectionService::class)->triggerNgHold($held, 90, 1, $this->station, $this->quality);
+        $this->assertDatabaseHas('execution_holds', ['reason' => __('Process inspection failed.')]);
+        $other = $this->unit('OTHER');
+        $foreign = $this->unit('FOREIGN');
+        $this->recordSelf($other);
+        $this->recordSelf($foreign);
+        $line = Line::factory()->create();
+        DB::table('work_orders')->where('id', $other->work_order_id)->update(['line_id' => $line->id]);
+        $tenant = Tenant::factory()->create();
+        DB::table('work_orders')->where('id', $foreign->work_order_id)->update(['tenant_id' => $tenant->id]);
+        DB::table('serial_units')->where('id', $foreign->id)->update(['tenant_id' => $tenant->id]);
+
+        $this->actingAs($this->quality, 'web')->getJson(self::API.'/summary')->assertOk()->assertJsonPath('data.pending_ipqc', 2);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.unit_id', $ng->id)->assertJsonPath('data.0.queue_state', 'ipqc_ng')
+            ->assertJsonPath('data.0.ng_count', 1)->assertJsonPath('data.0.missing_photos', 1)
+            ->assertJsonPath('data.1.unit_id', $ready->id)->assertJsonPath('data.1.operator_name', $this->operator->name)
+            ->assertJsonPath('data.1.actionable_ipqc', 1)->assertJsonPath('data.1.pending_ipqc', 1)
+            ->assertJsonPath('data.1.station_code', $this->fixture['stations'][0]->code)
+            ->assertJsonCount(1, 'lines')->assertJsonPath('lines.0.id', $this->fixture['line']->id)
+            ->assertJson(['counts' => ['actionable' => 2, 'ready_for_ipqc' => 1, 'ipqc_ng' => 1,
+                'waiting_self' => 2, 'held' => 1, 'all' => 5]]);
+        foreach (['actionable' => 2, 'ready' => 1, 'ng' => 1, 'waiting_self' => 2, 'held' => 1, 'all' => 5] as $status => $count) {
+            $this->getJson(self::QUEUE.'?status='.$status)->assertOk()->assertJsonCount($count, 'data')
+                ->assertJsonPath('meta.total', $count)->assertJsonPath('counts.all', 5);
+        }
+        $this->getJson(self::QUEUE.'?status=all&per_page=2&page=3')->assertOk()->assertJsonPath('meta.last_page', 3)
+            ->assertJsonPath('data.0.unit_id', $held->id)->assertJsonPath('data.0.queue_state', 'held');
+        $this->getJson(self::QUEUE.'?status=waiting_self&q=multi')->assertOk()->assertJsonPath('data.0.unit_id', $multi->id)
+            ->assertJsonPath('data.0.station_id', null);
+        foreach (['sn-rea', 'psn-rea', 'wo-rea'] as $text) {
+            $this->getJson(self::QUEUE.'?line_id='.$this->fixture['line']->id.'&q='.$text)
+                ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.unit_id', $ready->id);
+        }
+        $this->getJson(self::QUEUE.'?status=all&line_id='.$line->id)->assertOk()->assertJsonPath('counts.all', 0);
+        foreach ([$other, $foreign] as $hidden) {
+            $this->getJson(self::LOOKUP.'?q='.$hidden->psn)->assertNotFound();
+            $this->getJson(self::UNITS.'/'.$hidden->id)->assertNotFound();
+        }
+        $this->loginAsUser($this->onlyPermission('fqc', Execution::FINAL));
+        $this->getJson(self::API.'/summary')->assertOk()->assertJsonPath('data.pending_ipqc', 0);
+        $this->getJson(self::QUEUE)->assertForbidden();
+    }
+
+    public function test_mutual_only_sheet_follows_current_station_claim_and_ignores_released_claims(): void
+    {
+        $unit = $this->unit('CLAIM', ['stations' => [$this->station, $this->fixture['stations'][1]->id]], verify: false);
+        $card = Execution::card($unit);
+        DB::table('execution_station_claims')->insert([
+            'card_id' => $card->id, 'step_no' => 90, 'cycle' => 1, 'workstation_id' => $this->station,
+            'claimed_by' => $this->operator->id, 'claimed_at' => now(),
+        ]);
+        $this->recordSelf($unit);
+        $this->actingAs($this->quality, 'web')->getJson(self::QUEUE)->assertOk()
+            ->assertJsonPath('data.0.total_ipqc', 0)->assertJsonPath('data.0.needs_mutual_sign', true)
+            ->assertJsonPath('data.0.station_id', $this->station)->assertJsonPath('data.0.queue_state', 'ready_for_ipqc');
+        DB::table('execution_station_claims')->where('card_id', $card->id)->update(['released_at' => now()]);
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonPath('data.0.station_id', null)
+            ->assertJsonPath('data.0.queue_state', 'waiting_self');
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()->assertJsonPath('data.active_step.editable', false)
+            ->assertJsonPath('data.steps.0.editable', false);
+        $this->postJson($this->base($unit).'/sign', $this->focus($unit) + ['role' => 'mutual'])->assertUnprocessable();
+    }
+
+    public function test_queue_uses_a_fixed_query_budget_and_respects_prior_actions_and_order_blocks(): void
+    {
+        $unit = $this->unit('ONE');
+        $this->recordSelf($unit);
+        $service = app(IpqcQueueService::class);
+        $service->queue($this->quality, []);
+        $queries = 0;
+        DB::listen(function () use (&$queries) {
+            $queries++;
+        });
+        $this->assertSame(1, $service->summaryCount($this->quality));
+        $single = $queries;
+        foreach (['TWO', 'THREE', 'FOUR'] as $serial) {
+            $this->recordSelf($this->unit($serial));
+        }
+        $queries = 0;
+        $this->assertSame(4, $service->summaryCount($this->quality));
+        $this->assertSame($single, $queries);
+
+        $blocked = $this->unit('ACTION', prefix: [['kind' => 'check_item', 'id' => 'prior', 'name' => '前序确认', 'parameters' => []]]);
+        $this->actingAs($this->quality, 'web')->getJson(self::QUEUE.'?status=all&q=ACTION')->assertOk()
+            ->assertJsonPath('data.0.sequence_ready', false)->assertJsonPath('data.0.queue_state', 'waiting_self');
+        DB::table('execution_passes')->insert(['card_id' => Execution::card($blocked)->id, 'step_no' => 90, 'cycle' => 1,
+            'production_record' => Execution::json(['action_records' => ['prior' => ['value' => true]]])]);
+        $this->recordSelf($blocked);
+        $this->getJson(self::QUEUE.'?q=ACTION')->assertOk()->assertJsonPath('data.0.sequence_ready', true);
+        DB::table('work_orders')->where('id', $blocked->work_order_id)->update(['status' => WorkOrder::STATUS_PAUSED]);
+        $this->getJson(self::QUEUE.'?status=all&q=ACTION')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson(self::UNITS.'/'.$blocked->id)->assertOk()->assertJsonPath('data.active_step.queue_state', 'unavailable')
+            ->assertJsonPath('data.active_step.editable', false)->assertJsonPath('data.steps.0.editable', false);
+    }
+
+    public function test_read_endpoints_validate_filters_and_reject_guests_operators_and_terminal_units(): void
+    {
+        $unit = $this->unit('ACCESS');
+        $paths = [self::QUEUE, self::LOOKUP.'?q='.$unit->serial_no, self::UNITS.'/'.$unit->id];
+        foreach ($paths as $path) {
+            $this->getJson($path)->assertUnauthorized();
+        }
+        $this->loginAsUser($this->onlyPermission('operator', Execution::OPERATE));
+        foreach ($paths as $path) {
+            $this->getJson($path)->assertForbidden();
+        }
+        $this->loginAsUser($this->quality);
+        $this->getJson(self::QUEUE.'?status=bad&line_id=-1&per_page=101')->assertUnprocessable()
+            ->assertJsonValidationErrors(['status', 'line_id', 'per_page']);
+        $this->getJson(self::LOOKUP.'?q=')->assertUnprocessable();
+        $this->getJson(self::LOOKUP.'?q=UNKNOWN')->assertNotFound();
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=0&cycle=0')->assertUnprocessable();
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=91')->assertNotFound();
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=90&cycle=2')->assertConflict();
+        $empty = $this->unit('EMPTY', ['actions' => []]);
+        $this->getJson(self::UNITS.'/'.$empty->id)->assertUnprocessable();
+        foreach (SerialUnit::TERMINAL_STATUSES as $status) {
+            DB::table('serial_units')->where('id', $unit->id)->update(['status' => $status]);
+            $this->getJson(self::LOOKUP.'?q='.$unit->serial_no)->assertUnprocessable();
+            $this->getJson(self::UNITS.'/'.$unit->id)->assertUnprocessable();
+            $this->getJson(self::QUEUE.'?status=all')->assertJsonCount(0, 'data');
+        }
+    }
+
+    public function test_serial_lookup_detail_and_sop_thumbnail_are_scoped_to_the_frozen_release_and_line(): void
+    {
+        $bytes = UploadedFile::fake()->image('fixture.png', 640, 320)->get();
+        $path = 'execution-sop-media/fixture.png';
+        Storage::disk('local')->put($path, $bytes);
+        $media = DB::table('execution_route_sop_media')->insertGetId([
+            'product_revision_id' => $this->fixture['revisions']['A']->id, 'step_id' => 'step_90', 'path' => $path,
+            'mime_type' => 'image/png', 'size_bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes),
+            'original_name' => 'fixture.png', 'caption' => '测量位置', 'uploaded_by' => $this->operator->id,
+        ]);
+        $unit = $this->unit('LOOKUP', ['sop_media_ids' => [$media], 'instruction' => '测量电压', 'safety_notes' => '佩戴手套',
+            'ppe' => ['绝缘手套'], 'tools' => ['万用表'], 'consumables' => ['标签']]);
+        $this->recordSelf($unit);
+        $this->loginAsUser($this->quality);
+        foreach ([$unit->serial_no, $unit->psn, 'sn-%20lookup', 'psn-%20look%20up'] as $serial) {
+            $this->getJson(self::LOOKUP.'?q=%20'.$serial.'%20')->assertOk()->assertJsonPath('data.unit.id', $unit->id)
+                ->assertJsonPath('data.active_step.step_no', 90)->assertJsonPath('data.active_step.queue_state', 'ready_for_ipqc');
+        }
+        $url = "/api/mes/v1/orders/{$unit->work_order_id}/sop-media/$media?unit_id=$unit->id";
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=90&cycle=1')->assertOk()
+            ->assertJsonPath('data.release', Execution::card($unit)->release_id)
+            ->assertJsonPath('data.active_step.sop.instruction', '测量电压')
+            ->assertJsonPath('data.active_step.sop.tools.0', '万用表')
+            ->assertJsonPath('data.active_step.sop.media.0.url', $url)
+            ->assertJsonPath('data.active_step.sop.media.0.thumb_url', $url.'&thumb=1')
+            ->assertJsonPath('data.active_step.inspection.items.0.recorded_by_name', $this->operator->name)
+            ->assertJsonPath('data.active_step.inspection.sheets.0.id', 'electrical')
+            ->assertJsonPath('data.active_step.inspection.gate.missing_ipqc_items.0.item_id', 'voltage');
+        $this->get($url)->assertOk()->assertStreamedContent($bytes);
+        $thumb = $this->get($url.'&thumb=1')->assertOk()->streamedContent();
+        $this->assertSame([320, 160], array_slice(getimagesizefromstring($thumb), 0, 2));
+        $this->getJson($url.'&thumb=invalid')->assertUnprocessable();
+        $this->quality->lines()->detach();
+        $this->get($url.'&thumb=1')->assertNotFound();
+        $this->getJson(self::LOOKUP.'?q='.$unit->serial_no)->assertNotFound();
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_quality_evidence_mobile_token_and_ng_hold_replay_and_failed_item_boundary(bool $dualRole): void
+    {
+        if ($dualRole) {
+            $this->quality->givePermissionTo(Execution::OPERATE);
+        }
+        $this->assertSame($dualRole, Execution::can($this->quality, Execution::OPERATE));
+        $this->assertDatabaseMissing('execution_user_certifications', ['user_id' => $this->quality->id]);
+        $this->assertDatabaseMissing('execution_user_crafts', ['user_id' => $this->quality->id]);
+        $unit = $this->unit('HOLD');
+        $this->recordSelf($unit);
+        $this->loginAsUser($this->quality);
+        $base = $this->base($unit);
+        $focus = $this->focus($unit);
+        $mobile = $focus + ['item_id' => 'voltage'];
+        $headers = $this->key();
+        $tokenId = $this->postJson("$base/mobile-token", $mobile, $headers)->assertCreated()->json('data.id');
+        $this->postJson("$base/mobile-token", $mobile, $headers)->assertCreated()->assertJsonPath('data.id', $tokenId);
+        $this->assertDatabaseCount('execution_photo_upload_tokens', 1);
+        $this->uploadAndInvalidate($unit);
+        $record = $focus + ['inspector_role' => 'ipqc', 'items' => [['item_id' => 'voltage', 'value' => '240']]];
+        $headers = $this->key();
+        $first = $this->postJson("$base/record", $record, $headers)->assertOk()
+            ->assertJsonPath('data.gate.ng_ipqc_items.0.item_id', 'voltage');
+        $this->postJson("$base/record", $record, $headers)->assertOk()->assertExactJson($first->json());
+        $this->getJson(self::QUEUE.'?status=ng')->assertOk()->assertJsonPath('data.0.completed_ipqc', 1)
+            ->assertJsonPath('data.0.ng_ipqc', 1)->assertJsonPath('data.0.actionable_ipqc', 1);
+        $headers = $this->key();
+        $reason = '复核电压超出上限';
+        $hold = $focus + ['reason' => '  '.$reason.'  '];
+        $id = $this->postJson("$base/ng-hold", $hold, $headers)->assertOk()->json('data.hold_id');
+        $this->postJson("$base/ng-hold", $hold, $headers)->assertOk()->assertJsonPath('data.hold_id', $id);
+        $this->postJson("$base/ng-hold", $hold)->assertOk()->assertJsonPath('data.hold_id', $id);
+        $this->postJson("$base/ng-hold", ['reason' => '另一原因'] + $hold, $headers)->assertConflict();
+        $this->assertDatabaseCount('execution_holds', 1);
+        $this->assertDatabaseHas('execution_holds', ['id' => $id, 'reason' => $reason, 'raised_by' => $this->quality->id]);
+        $event = $unit->history()->get()->first(fn ($row) => $row->parameters['event'] === 'process_inspection_hold');
+        $this->assertSame($reason, $event->parameters['reason']);
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()->assertJsonPath('data.active_step.hold.reason', $reason)
+            ->assertJsonPath('data.active_step.editable', false)->assertJsonPath('data.steps.0.editable', false)
+            ->assertJsonPath('data.active_step.hold.inspection_failures.0.item_id', 'voltage');
+        $this->postJson("$base/record", $record)->assertUnprocessable();
+        $this->post("$base/evidence", $focus + ['item_id' => 'visual', 'photo' => UploadedFile::fake()->image('other.png')])
+            ->assertUnprocessable();
+        $this->uploadAndInvalidate($unit);
+        $this->assertDatabaseCount(ProcessInspectionService::EVIDENCE, 2);
+        $this->assertSame(0, DB::table(ProcessInspectionService::EVIDENCE)->whereNull('invalidated_at')->count());
+    }
+
+    #[TestWith([null])]
+    #[TestWith([''])]
+    public function test_empty_hold_reason_uses_default_and_unqualified_operators_remain_blocked(?string $reason): void
+    {
+        $unit = $this->unit('DEFAULT');
+        $this->recordSelf($unit, '240');
+        $base = $this->base($unit);
+        $focus = $this->focus($unit);
+        $this->loginAsUser($this->onlyPermission('tester', Execution::OPERATE));
+        $this->postJson("$base/mobile-token", $focus + ['item_id' => 'voltage'])->assertUnprocessable();
+        $this->postJson("$base/ng-hold", $focus)->assertUnprocessable();
+        $this->loginAsUser($this->quality);
+        $id = $this->postJson("$base/ng-hold", $focus + ['reason' => $reason])->assertOk()->json('data.hold_id');
+        $this->assertDatabaseHas('execution_holds', ['id' => $id, 'reason' => __('Process inspection failed.')]);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_independent_mutual_signature_and_replay_without_craft_or_certifications(bool $reauth): void
+    {
+        $unit = $this->unit('MUTUAL', reauth: $reauth);
+        $this->recordSelf($unit);
+        $this->assertDatabaseMissing('execution_user_certifications', ['user_id' => $this->quality->id]);
+        $this->assertDatabaseMissing('execution_user_crafts', ['user_id' => $this->quality->id]);
+        $pin = (string) random_int(1000, 9999);
+        $this->quality->update(['pin' => Hash::make($pin)]);
+        $this->loginAsUser($this->quality);
+        $base = $this->base($unit);
+        $focus = $this->focus($unit);
+        $this->postJson("$base/record", $focus + ['inspector_role' => 'ipqc', 'items' => [['item_id' => 'voltage', 'value' => '220']]])
+            ->assertOk();
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.0.needs_mutual_sign', true)
+            ->assertJsonPath('data.0.pending_ipqc', 0)->assertJsonPath('data.0.queue_state', 'ready_for_ipqc');
+        $sign = $focus + ['role' => 'mutual'];
+        if ($reauth) {
+            $this->postJson("$base/sign", $sign)->assertUnprocessable();
+            $sign += ['quality_method' => 'pin', 'quality_credential' => $pin];
+        }
+        $headers = $this->key();
+        $first = $this->postJson("$base/sign", $sign, $headers)->assertOk();
+        $this->postJson("$base/sign", $sign, $headers)->assertOk()->assertExactJson($first->json());
+        $this->assertDatabaseCount(ProcessInspectionService::SIGNATURES, 1);
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, ['signer_id' => $this->quality->id,
+            'role_type' => 'mutual', 'method' => $reauth ? 'pin' : 'session']);
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()
+            ->assertJsonPath('data.active_step.queue_state', 'completed')->assertJsonPath('data.active_step.editable', true)
+            ->assertJsonPath('data.active_step.inspection.signatures.0.signer_name', $this->quality->name)
+            ->assertJsonPath('data.active_step.inspection.ipqc_items.0.recorded_by_name', $this->quality->name);
+        DB::table(ProcessInspectionService::SIGNATURES)->update(['payload_digest' => str_repeat('0', 64)]);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.0.needs_mutual_sign', true);
+        $this->quality->lines()->detach();
+        $this->postJson("$base/sign", $sign, $headers)->assertForbidden();
+    }
+
+    public function test_self_value_precedes_ipqc_and_self_recorder_cannot_verify_or_mutually_sign(): void
+    {
+        $unit = $this->unit('SEPARATION');
+        $base = $this->base($unit);
+        $record = $this->focus($unit) + ['inspector_role' => 'ipqc', 'items' => [['item_id' => 'voltage', 'value' => '220']]];
+        $this->actingAs($this->quality, 'web')->postJson("$base/record", $record)->assertUnprocessable();
+        $this->postJson("$base/record", ['inspector_role' => 'self'] + $record)->assertForbidden();
+        $this->recordSelf($unit);
+        $this->operator->givePermissionTo(Execution::QUALITY);
+        $this->loginAsUser($this->operator);
+        $this->postJson("$base/record", $record)->assertForbidden();
+        $this->loginAsUser($this->quality);
+        $this->postJson("$base/record", $record)->assertOk();
+        $this->loginAsUser($this->operator);
+        $this->postJson("$base/sign", $this->focus($unit) + ['role' => 'mutual'])->assertUnprocessable();
+        $this->assertDatabaseCount(ProcessInspectionService::SIGNATURES, 0);
+    }
+
+    public function test_first_sheet_can_be_signed_before_the_next_sheet_has_any_values(): void
+    {
+        $first = InspectionDefinition::freeze([
+            'title' => '接线确认', 'sign_policy' => 'mutual',
+            'items' => [['id' => 'wiring', 'label' => '接线正确', 'required' => true, 'type' => 'boolean']],
+        ]);
+        $unit = $this->unit('SHEETS', prefix: [
+            ['id' => 'first', 'kind' => 'inspection_sheet', 'name' => '接线确认', 'parameters' => $first],
+        ]);
+        app(ProcessInspectionService::class)->recordItems($unit, 90, 1, 'first',
+            [['item_id' => 'wiring', 'value' => true]], $this->station, $this->operator);
+        $this->loginAsUser($this->quality);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.0.queue_state', 'ready_for_ipqc')
+            ->assertJsonPath('data.0.sequence_ready', true)->assertJsonPath('data.0.pending_ipqc', 1)
+            ->assertJsonPath('data.0.actionable_ipqc', 0)->assertJsonPath('data.0.missing_items', 1);
+        $this->postJson($this->base($unit).'/sign', ['action_id' => 'first', 'role' => 'mutual'] + $this->focus($unit))->assertOk();
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonPath('data.0.queue_state', 'waiting_self');
+        $this->recordSelf($unit);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonPath('data.0.actionable_ipqc', 1);
+    }
+
+    public function test_route_back_exposes_upstream_reinspection_but_respects_independent_holds(): void
+    {
+        $unit = $this->unit('ROUTE-BACK', withRetest: true);
+        $card = Execution::card($unit);
+        $this->finishFirstStep($card);
+        $quality = app(UnitQualityService::class);
+        $quality->openRework($unit, 90, 100, '返回电气检测', $this->quality);
+        $quality->repair($unit, 'claim', '', $this->operator);
+        $quality->repair($unit, 'repair', '已更换接线', $this->operator);
+        $this->recordSelf($unit, cycle: 2);
+        $this->loginAsUser($this->quality);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.step_no', 90)
+            ->assertJsonPath('data.0.cycle', 2)->assertJsonPath('data.0.reinspection', true)
+            ->assertJsonPath('data.0.queue_state', 'ready_for_ipqc');
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()->assertJsonPath('data.active_step.editable', true)
+            ->assertJsonPath('data.steps.0.editable', true)->assertJsonPath('data.steps.1.editable', false);
+
+        $unit->update(['extra_data' => ['hold' => true]]);
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=90')->assertOk()->assertJsonPath('data.active_step.editable', false);
+        $unit->update(['extra_data' => []]);
+        $this->getJson(self::QUEUE)->assertOk()->assertJsonCount(1, 'data');
+        DB::table('execution_holds')->insert([
+            'batch_id' => $card->batch_id, 'kind' => 'ipqc', 'step_no' => 100, 'reason' => '独立批次冻结',
+            'raised_by' => $this->quality->id, 'created_at' => now(),
+        ]);
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson(self::UNITS.'/'.$unit->id.'?step=90')->assertOk()->assertJsonPath('data.active_step.queue_state', 'unavailable')
+            ->assertJsonPath('data.active_step.editable', false);
+    }
+
+    public function test_finished_step_keeps_original_cycle_station_and_read_only_results_after_later_rework(): void
+    {
+        $unit = $this->unit('FINISHED', ['stations' => [$this->station, $this->fixture['stations'][1]->id]], withRetest: true);
+        $card = Execution::card($unit);
+        DB::table('execution_station_claims')->insert([
+            'card_id' => $card->id, 'step_no' => 90, 'cycle' => 1, 'workstation_id' => $this->station,
+            'claimed_by' => $this->operator->id, 'claimed_at' => now(),
+        ]);
+        $this->recordSelf($unit);
+        $this->finishFirstStep($card);
+        DB::table('execution_station_claims')->where('card_id', $card->id)->update(['finished_at' => now(), 'released_at' => now()]);
+        app(UnitQualityService::class)->openRework($unit, 100, 100, '重新测试', $this->quality);
+        $this->assertSame(2, Execution::card($unit)->cycle);
+        $this->actingAs($this->quality, 'web')->getJson(self::UNITS.'/'.$unit->id.'?step=90&cycle=1')->assertOk()
+            ->assertJsonPath('data.active_step.queue_state', 'completed')->assertJsonPath('data.active_step.cycle', 1)
+            ->assertJsonPath('data.active_step.station_id', $this->station)->assertJsonPath('data.active_step.editable', false)
+            ->assertJsonPath('data.steps.0.editable', false)->assertJsonPath('data.active_step.inspection.items.0.item_id', 'voltage');
+    }
+
+    private function finishFirstStep(object $card): void
+    {
+        DB::table('execution_passes')->insert(['card_id' => $card->id, 'step_no' => 90, 'cycle' => 1,
+            'finished_at' => now(), 'finished_by' => $this->operator->id]);
+    }
+
+    public function test_reinspection_uses_the_new_cycle_and_keeps_historical_names_and_evidence(): void
+    {
+        $unit = $this->unit('RETEST', ['failure_routing' => ['mode' => 'direct_recheck', 'target_step' => 90]]);
+        $this->recordSelf($unit);
+        $this->loginAsUser($this->quality);
+        $focus = $this->focus($unit);
+        $base = $this->base($unit);
+        $this->postJson("$base/record", $focus + ['inspector_role' => 'ipqc', 'items' => [['item_id' => 'voltage', 'value' => '190']]])
+            ->assertOk();
+        $photo = $this->post("$base/evidence", $focus + ['item_id' => 'voltage', 'photo' => UploadedFile::fake()->image('test.png')])
+            ->assertCreated()->json('data.evidence');
+        $this->postJson("$base/ng-hold", $focus)->assertOk();
+        app(UnitQualityService::class)->openRework($unit, 90, 90, '复测', $this->quality);
+        $this->getJson(self::QUEUE.'?status=all')->assertOk()->assertJsonPath('data.0.cycle', 2)
+            ->assertJsonPath('data.0.reinspection', true)->assertJsonPath('data.0.queue_state', 'waiting_self')
+            ->assertJsonPath('data.0.ng_count', 0)->assertJsonPath('data.0.self_recorded_ipqc', 0);
+        $this->recordSelf($unit, cycle: 2);
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()->assertJsonPath('data.active_step.queue_state', 'ready_for_ipqc')
+            ->assertJsonPath('data.active_step.inspection.previous_cycles.0.items.0.recorded_by_name', $this->operator->name)
+            ->assertJsonPath('data.active_step.inspection.previous_cycles.0.ipqc_items.0.recorded_by_name', $this->quality->name)
+            ->assertJsonPath('data.active_step.inspection.previous_cycles.0.evidences.0.url', $photo['url']);
+        $this->postJson("$base/ng-hold", $focus)->assertConflict();
+    }
+
+    private function uploadAndInvalidate(SerialUnit $unit): void
+    {
+        $url = $this->base($unit).'/evidence';
+        $payload = $this->focus($unit) + ['item_id' => 'voltage', 'photo' => UploadedFile::fake()->image('test.png')];
+        $headers = $this->key();
+        $first = $this->post($url, $payload, $headers)->assertCreated();
+        $this->post($url, $payload, $headers)->assertCreated()->assertExactJson($first->json());
+        $photo = $first->json('data.evidence');
+        $this->assertSame($url.'/'.$photo['id'], $photo['url']);
+        $this->getJson(self::UNITS.'/'.$unit->id)->assertOk()
+            ->assertJsonPath('data.active_step.inspection.evidences.0.url', $photo['url'])
+            ->assertJsonMissingPath('data.active_step.inspection.evidences.0.path');
+        $this->loginAsUser($this->onlyPermission('supervisor', Execution::SUPERVISE));
+        $this->get($photo['url'])->assertOk()->assertHeader('Content-Type', 'image/png');
+        $this->loginAsUser($this->quality);
+        $headers = $this->key();
+        $data = $this->focus($unit) + ['item_id' => 'voltage', 'reason' => '照片模糊'];
+        $first = $this->deleteJson($photo['url'], $data, $headers)->assertOk();
+        $this->deleteJson($photo['url'], $data, $headers)->assertOk()->assertExactJson($first->json());
+        $this->assertNotNull(DB::table(ProcessInspectionService::EVIDENCE)->find($photo['id'])->invalidated_at);
+    }
+
+    private function key(): array
+    {
+        return ['Idempotency-Key' => (string) Str::uuid()];
+    }
+
+    private function onlyPermission(string $name, string $permission): User
+    {
+        $actor = $this->fixture['users'][$name];
+        $actor->syncRoles([]);
+        $actor->syncPermissions([$permission]);
+
+        return $actor->refresh();
+    }
+
+    private function loginAsUser(User $user): void
+    {
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($user, 'web');
+    }
+
+    private function focus(SerialUnit $unit): array
+    {
+        return ['step' => 90, 'cycle' => 1, 'action_id' => 'electrical',
+            'station_id' => $this->station, 'release' => Execution::card($unit)->release_id];
+    }
+
+    private function base(SerialUnit $unit): string
+    {
+        return "/api/mes/v1/orders/units/$unit->id/inspection";
+    }
+
+    private function recordSelf(SerialUnit $unit, string $value = '220', int $cycle = 1): void
+    {
+        app(ProcessInspectionService::class)->recordItems($unit, 90, $cycle, 'electrical',
+            [['item_id' => 'voltage', 'value' => $value]], $this->station, $this->operator);
+    }
+
+    private function unit(string $serial, array $extra = [], bool $reauth = false, array $prefix = [], bool $verify = true, bool $withRetest = false): SerialUnit
+    {
+        $sheet = InspectionDefinition::freeze([
+            'title' => '电压检查', 'sign_policy' => 'mutual', 'mutual_reauth' => $reauth,
+            'items' => [
+                ['id' => 'voltage', 'label' => '电压', 'type' => 'numeric', 'min' => '210', 'max' => '230',
+                    'required' => true, 'ipqc_verify' => $verify, 'photo_policy' => 'required_on_ng'],
+                ['id' => 'visual', 'label' => '外观', 'type' => 'boolean', 'required' => false, 'photo_policy' => 'optional'],
+            ],
+        ]);
+        $step = [
+            'id' => 'step_90', 'number' => 90, 'name' => '电气检测', 'station' => $this->station,
+            'class' => 'special', 'critical' => true, 'timed' => false, 'test' => false, 'sop' => false,
+            'craft_id' => $this->craft, 'required_certifications' => ['电工证'], 'checks' => [], 'ipqc_every' => 0,
+            'actions' => [...$prefix, ['id' => 'electrical', 'kind' => 'inspection_sheet', 'name' => '电压检查', 'parameters' => $sheet]],
+            ...$extra,
+        ];
+        $steps = [$step];
+        if ($withRetest) {
+            $steps[] = ['id' => 'step_100', 'number' => 100, 'name' => '复测', 'test' => true] + $step;
+        }
+        $revision = $this->fixture['revisions']['A'];
+        $order = WorkOrder::factory()->inProgress()->create([
+            'order_no' => 'WO-'.$serial, 'line_id' => $this->fixture['line']->id, 'product_type_id' => $revision->product_type_id,
+            'product_revision_id' => $revision->id, 'planned_qty' => 1, 'planned_start_at' => null,
+            'process_snapshot' => ['steps' => array_map(fn ($operation) => [
+                'step_number' => $operation['number'], 'name' => $operation['name'], 'workstation_id' => $this->station,
+            ], $steps)],
+        ]);
+        $release = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order->id, 'product_revision_id' => $revision->id, 'version' => 1, 'created_at' => now(),
+            'plan' => Execution::json(['version' => 1, 'steps' => $steps, 'bom' => [], 'fqc' => ['外观']]),
+        ]);
+        $order->forceFill(['execution_release_id' => $release, 'status' => WorkOrder::STATUS_IN_PROGRESS])->saveQuietly();
+        $batch = Batch::factory()->inProgress()->create(['work_order_id' => $order->id, 'target_qty' => 1]);
+        foreach ($steps as $operation) {
+            BatchStep::factory()->create(['batch_id' => $batch->id, 'step_number' => $operation['number'], 'workstation_id' => $this->station]);
+        }
+        $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => 'PSN-'.$serial,
+            'serial_no' => 'SN-'.$serial, 'status' => SerialUnit::STATUS_IN_PRODUCTION]);
+        DB::table('execution_cards')->insert([
+            'work_order_id' => $order->id, 'release_id' => $release, 'batch_id' => $batch->id,
+            'serial_unit_id' => $unit->id, 'ordinal' => 1, 'created_at' => now(),
+        ]);
+
+        return $unit;
+    }
+}

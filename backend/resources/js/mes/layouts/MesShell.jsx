@@ -129,7 +129,8 @@ export default function MesShell() {
     const { pathname, search } = useLocation();
     const navigate = useNavigate();
     const { toast } = useToast();
-    const [collapsed, setCollapsed] = useState(false);
+    const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 1024px)').matches);
     const [mobileOpen, setMobileOpen] = useState(false);
     const [signingOut, setSigningOut] = useState(false);
     const page = currentPage(pathname);
@@ -178,6 +179,7 @@ export default function MesShell() {
                         <span aria-current="page">{denied ? accessDeniedTitle : page?.title ?? '页面不存在'}</span>
                     </nav>
                     <div className="mes-topbar__controls">
+                        {canAccessPage(pages.ipqc, { hasAny, role }) && <Shortcut page={pages.ipqc} />}
                         {canAccessPage(pages.terminal, { hasAny, role }) && <Shortcut page={pages.terminal} />}
                         {canAccessPage(pages.wallboard, { hasAny, role }) && <Shortcut page={pages.wallboard} />}
                         <Badge className="mes-org"><Building2 size={14} aria-hidden="true" />{orgName}</Badge>

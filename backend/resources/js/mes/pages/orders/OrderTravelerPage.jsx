@@ -1022,7 +1022,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     const ipqcVerdict = ipqcEdited ? inspectVerdict(item, ipqcValue) : ipqcRow?.verdict;
                     const choices = item.type === 'enum' ? item.options : item.type === 'boolean' ? ['true', 'false'] : null;
                     const photos = (state.evidences ?? []).filter((photo) => photo.action_id === sheet.id && photo.item_id === item.id);
-                    const canCapture = working || failedItems.some((row) => row.action_id === sheet.id && row.item_id === item.id);
+                    const canCapture = working || canIpqc || failedItems.some((row) => row.action_id === sheet.id && row.item_id === item.id);
                     return (
                         <div key={item.id} className="grid gap-2 rounded-lg border border-slate-200 p-3">
                             <div className="mes-button-row">
@@ -1070,7 +1070,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                                     ))}
                                 </div>
                             )}
-                            <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={working ? (photo) => setAction(actionConfig(
+                            <PhotoThumbnails photos={photos} setPreview={setPreview} onInvalidate={canCapture ? (photo) => setAction(actionConfig(
                                 `evidence/${photo.id}`, '作废检验照片', <>{stationField}<Input name="reason" label="作废原因" required maxLength={1500} /></>,
                                 (values) => ({ ...values, action_id: sheet.id, item_id: item.id }), { method: 'DELETE' },
                             )) : undefined} />
@@ -1078,7 +1078,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                                 <div className="mes-button-row">
                                     {item.photo_policy !== 'optional' && <Badge tone="info">{item.photo_policy === 'required' ? '必拍照' : 'NG 必拍照'}</Badge>}
                                     <Button variant="secondary" onClick={() => setAction(actionConfig('evidence', '上传检验照片',
-                                        <>{stationField}<Input name="photo" type="file" label={`${item.label} 照片`} accept="image/jpeg,image/png,image/webp" required /></>,
+                                        <>{stationField}<Input name="photo" type="file" label={`${item.label} 照片`} accept="image/jpeg,image/png,image/webp" capture="environment" required /></>,
                                         (values) => {
                                             const form = new FormData();
                                             Object.entries({ ...values, action_id: sheet.id, item_id: item.id }).forEach(([name, entry]) => form.append(name, entry));
@@ -1128,7 +1128,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
 function InspectionPanel({ state, data, identity, progress, stationField, operate, setAction, setPreview }) {
     const auth = useAuth();
     const working = operate && ['active', 'ready'].includes(progress?.state);
-    const hold = operate && progress?.state === 'held' && data.holds?.find((hold) => (
+    const hold = (operate || auth.can('execution.quality')) && progress?.state === 'held' && data.holds?.find((hold) => (
         !hold.cleared_at && hold.kind === 'process_inspection' && same(hold.step_no, identity.step) && same(hold.inspection_cycle, identity.cycle)
     ));
     const failures = fromJson(hold?.inspection_failures);
@@ -1157,9 +1157,11 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
                 </InlineAlert>
             )}
             {state.sheets.map((sheet) => <InspectionSheet key={sheet.id} {...{ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }} />)}
-            {(state.items ?? []).some((row) => row.verdict === 'ng') && working && (
+            {((state.items ?? []).some((row) => row.verdict === 'ng') || (state.ipqc_items ?? []).some((row) => row.verdict === 'ng')) && (working || canIpqc) && (
                 <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
-                    <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结', <>{stationField}<p>冻结本台并通知质量处理。</p></>, (values) => values))}>NG 冻结</Button>
+                    <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结',
+                        <>{stationField}<p>冻结本台并通知质量处理。</p><Input name="reason" label="冻结原因" maxLength={1500} /></>,
+                        ({ reason, ...values }) => ({ ...values, reason: reason.trim() || undefined })))}>NG 冻结</Button>
                 )}>请处理异常并按要求保留照片。</InlineAlert>
             )}
             <InspectionHistory state={state} setPreview={setPreview} />

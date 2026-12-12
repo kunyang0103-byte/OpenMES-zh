@@ -16,6 +16,7 @@ use App\Models\SerialUnitComponent;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\IpqcQueueService;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\ReceivingResolutionService;
 use App\Services\Execution\RouteRequirements;
@@ -45,6 +46,7 @@ class QualityController
         private UnitQualityService $quality,
         private InboundInspectionService $iqcService,
         private ReceivingSamplingService $sampling,
+        private IpqcQueueService $ipqcQueueService,
     ) {}
 
     private function orders(User $actor)
@@ -101,9 +103,26 @@ class QualityController
             'route_approvals' => $routes->count(),
             'open_holds' => $this->holdRows($actor)->whereNull('cleared_at')->count(),
             'active_bad_parts' => BadPartController::visible($actor)->whereNotIn('status', ['closed', 'cancelled'])->count(),
+            'pending_ipqc' => Execution::can($actor, Execution::QUALITY) ? $this->ipqcQueueService->summaryCount($actor) : 0,
             'pending_fqc' => $this->pendingFqc($actor)->count(),
             'rework_queue' => DB::table('execution_reworks')->whereIn('card_id', $cards)->whereNull('closed_at')->count(),
         ]);
+    }
+
+    public function ipqcQueue(ExecutionRequest $request)
+    {
+        return response()->json(['ok' => true, ...$this->ipqcQueueService->queue($request->user(), $request->validated())]);
+    }
+
+    public function ipqcLookup(ExecutionRequest $request)
+    {
+        return ExecutionJson::success($this->ipqcQueueService->lookupBySerial($request->user(), $request->validated('q')));
+    }
+
+    public function ipqcUnit(ExecutionRequest $request, int $serialUnit)
+    {
+        return ExecutionJson::success($this->ipqcQueueService->unitDetail($request->user(), $serialUnit,
+            $request->integer('step') ?: null, $request->integer('cycle') ?: null));
     }
 
     public function iqc(ExecutionRequest $request)

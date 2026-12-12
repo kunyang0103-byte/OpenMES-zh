@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Media\ImageSanitizer;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
@@ -43,13 +44,14 @@ class ProcessInspectionService
     }
 
     /** Resolve the sheet and current cycle exclusively from the frozen release. */
-    public function context(SerialUnit $unit, int $stepNo, int $cycle, string $actionId, int $station, User $actor, bool $shiftSupport = false, bool $mutual = false, ?string $photoItem = null, ?string $independentRole = null): array
+    public function context(SerialUnit $unit, int $stepNo, int $cycle, string $actionId, int $station, User $actor, bool $shiftSupport = false, bool $mutual = false, ?string $photoItem = null, ?string $independentRole = null, bool $allowQuality = false): array
     {
         abort_unless($actor->isUserAccount() && ! $actor->force_password_change && $actor->tenant_id === $unit->tenant_id, 403);
         $production = app(UnitProductionService::class);
         $card = Execution::card($unit);
         $held = $photoItem !== null ? self::activeHold($card, $stepNo, $cycle) : null;
-        if ($mutual || $held || $independentRole !== null) {
+        $qualityPhoto = $allowQuality && Execution::can($actor, Execution::QUALITY);
+        if ($mutual || $held || $independentRole !== null || $qualityPhoto) {
             if ($independentRole !== null) {
                 $allowed = match ($independentRole) {
                     'ipqc' => Execution::can($actor, Execution::QUALITY),
@@ -58,15 +60,16 @@ class ProcessInspectionService
                 };
                 abort_unless($allowed, 403);
             } else {
-                abort_unless(Execution::can($actor, Execution::OPERATE) || ($mutual && Execution::can($actor, Execution::QUALITY)), 403);
+                abort_unless(Execution::can($actor, Execution::OPERATE) || (($mutual || $allowQuality) && Execution::can($actor, Execution::QUALITY)), 403);
             }
             $plan = Execution::plan($card->release_id);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $step = Execution::readyStep($card, $plan, $stepNo);
             Execution::require($step !== null, __('The inspection operation is no longer available.'));
             app(StationAssignments::class)->at($unit, $card, $step, $actor, $station,
-                shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null,
-                requireCertifications: $independentRole === null);
+                shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null && ! $qualityPhoto,
+                requireCertifications: $independentRole === null && ! $qualityPhoto
+                    && ! ($mutual && (Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::FINAL))));
             if ($held) {
                 $failures = collect(json_decode($held->inspection_failures, true, flags: JSON_THROW_ON_ERROR));
                 Execution::require($failures->where('action_id', $actionId)->contains('item_id', $photoItem)
@@ -214,7 +217,7 @@ class ProcessInspectionService
     {
         return $photo->transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $photo, $station, $actor, $source, $shiftSupport) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
+            [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId, allowQuality: true);
             $this->item($sheet, $itemId, photo: true);
             $tenant = $unit->tenant_id ?? 0;
             $path = $photo->store("inspection-evidence/{$tenant}/unit-{$unit->id}/step-{$step}-c{$cycle}");
@@ -236,7 +239,7 @@ class ProcessInspectionService
     {
         DB::transaction(function () use ($unit, $step, $cycle, $actionId, $itemId, $evidenceId, $reason, $station, $actor, $shiftSupport) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            [$card, , $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId);
+            [$card, , $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport, photoItem: $itemId, allowQuality: true);
             $query = DB::table(self::EVIDENCE)->where([...$key, 'id' => $evidenceId, 'item_id' => $itemId]);
             $evidence = (clone $query)->firstOrFail();
             if ($evidence->invalidated_at !== null) {
@@ -253,13 +256,21 @@ class ProcessInspectionService
     public function computeDigest(object $card, int $step, int $cycle, string $actionId): string
     {
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
-        $values = $this->active(self::RESULTS, $key)->orderBy('item_id')->orderBy('inspector_role')
-            ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by', 'inspector_role'])
-            ->map(fn ($row) => [$row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by,
-                ...($row->inspector_role === 'self' ? [] : [$row->inspector_role])])
-            ->all();
-        $photos = $this->active(self::EVIDENCE, $key)->orderBy('item_id')->orderBy('sha256')->get(['item_id', 'sha256'])
-            ->map(fn ($row) => [$row->item_id, $row->sha256])->all();
+        $results = $this->active(self::RESULTS, $key)->orderBy('item_id')->orderBy('inspector_role')
+            ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by', 'inspector_role']);
+        $evidence = $this->active(self::EVIDENCE, $key)->orderBy('item_id')->orderBy('sha256')->get(['item_id', 'sha256']);
+
+        return $this->digestFromRows($results, $evidence);
+    }
+
+    /** Rows must have the same database ordering as computeDigest, including within each sheet. */
+    public function digestFromRows(Collection $results, Collection $evidence): string
+    {
+        $values = $results->values()->map(fn ($row) => [
+            $row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by,
+            ...($row->inspector_role === 'self' ? [] : [$row->inspector_role]),
+        ])->all();
+        $photos = $evidence->values()->map(fn ($row) => [$row->item_id, $row->sha256])->all();
 
         return hash('sha256', Execution::json([$values, $photos]));
     }
@@ -393,13 +404,13 @@ class ProcessInspectionService
 
     private function qualifyMutualSigner(SerialUnit $unit, object $card, int $stepNo, array $sheet, int $station, User $signer, bool $shiftSupport): void
     {
+        $isQuality = Execution::can($signer, Execution::QUALITY) || Execution::can($signer, Execution::FINAL);
         abort_unless($signer->isUserAccount() && ! $signer->force_password_change
-            && (Execution::can($signer, Execution::QUALITY)
-                || Execution::can($signer, Execution::FINAL)
-                || Execution::can($signer, Execution::OPERATE)), 403, __('You are not authorized to perform this action.'));
+            && ($isQuality || Execution::can($signer, Execution::OPERATE)), 403, __('You are not authorized to perform this action.'));
         Execution::order($unit->work_order_id, $signer, lock: false, shiftSupport: $shiftSupport);
         $step = Execution::unitStep(Execution::plan($card->release_id), $stepNo);
-        app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true, shiftSupport: $shiftSupport, requireCraft: false);
+        app(StationAssignments::class)->at($unit, $card, $step, $signer, $station, critical: true,
+            shiftSupport: $shiftSupport, requireCraft: false, requireCertifications: ! $isQuality);
         Execution::require(! isset($sheet['mutual_craft']) || StationCrafts::permitted($signer, ['craft_id' => $sheet['mutual_craft'], 'capability_id' => $step['capability_id'] ?? null], $station),
             __('The mutual checker lacks the configured craft qualification.'));
     }
@@ -441,24 +452,26 @@ class ProcessInspectionService
             return [];
         }
         $actions = StationActionSequence::actions(Execution::unitStep(Execution::plan($card->release_id), $step));
-        $payload = ['reason' => $hold->clear_reason, 'disposition' => 'concession', 'concession_ref' => $hold->concession_ref,
-            'inspection_cycle' => $cycle, 'inspection_digests' => $this->sheetDigests($card, $step, $cycle, $actions)];
+        $digest = $this->concessionDigest($hold, $cycle, $this->sheetDigests($card, $step, $cycle, $actions));
         $signed = DB::table('execution_signatures')->where([
             'action' => 'clear-hold', 'card_id' => $card->id, 'hold_id' => $hold->id, 'user_id' => $hold->concession_approved_by,
-            'payload_digest' => hash('sha256', Execution::json($payload)),
+            'payload_digest' => $digest,
         ])->exists();
 
         return $signed ? json_decode($hold->inspection_failures, true, flags: JSON_THROW_ON_ERROR) : [];
     }
 
+    public function concessionDigest(object $hold, int $cycle, array $digests): string
+    {
+        return hash('sha256', Execution::json(['reason' => $hold->clear_reason, 'disposition' => 'concession',
+            'concession_ref' => $hold->concession_ref, 'inspection_cycle' => $cycle, 'inspection_digests' => $digests]));
+    }
+
     private function evaluateSheet(object $card, int $step, int $cycle, array $action, array &$gate): void
     {
         $actionId = $action['id'];
-        $sheet = $action['parameters'];
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
-        $results = $this->active(self::RESULTS, $key)->get(['inspector_role', 'item_id', 'verdict'])->groupBy('inspector_role');
-        $self = $results->get('self', collect())->pluck('verdict', 'item_id');
-        $ipqc = $results->get('ipqc', collect())->pluck('verdict', 'item_id');
+        $results = $this->active(self::RESULTS, $key)->get(['inspector_role', 'item_id', 'verdict']);
         $photos = [];
         foreach ($this->active(self::EVIDENCE, $key)->orderBy('id')->get() as $evidence) {
             if ($file = $this->verifiedEvidence($evidence)) {
@@ -468,6 +481,22 @@ class ProcessInspectionService
                 $gate['invalid_evidence'][] = ['action_id' => $actionId, 'item_id' => $evidence->item_id, 'evidence_id' => $evidence->id];
             }
         }
+        $signed = InspectionDefinition::roles($action['parameters']) !== [];
+        $digest = $signed ? $this->computeDigest($card, $step, $cycle, $actionId) : null;
+        $signatures = $signed ? DB::table(self::SIGNATURES)->where($key)->orderByDesc('id')->get() : collect();
+        foreach ($this->sheetChecks($action, $results, $photos, $signatures, $digest) as $field => $references) {
+            array_push($gate[$field], ...$references);
+        }
+    }
+
+    /** Shared by the verified production gate and the read-only queue projection. */
+    public function sheetChecks(array $action, Collection $results, array $photos, Collection $signatures, ?string $digest): array
+    {
+        $actionId = $action['id'];
+        $sheet = $action['parameters'];
+        $gate = [];
+        $self = $results->where('inspector_role', 'self')->pluck('verdict', 'item_id');
+        $ipqc = $results->where('inspector_role', 'ipqc')->pluck('verdict', 'item_id');
         foreach ($sheet['items'] as $item) {
             $id = $item['id'];
             $verdict = $self[$id] ?? 'pending';
@@ -491,14 +520,8 @@ class ProcessInspectionService
                 $gate['missing_photos'][] = $reference;
             }
         }
-        $roles = InspectionDefinition::roles($sheet);
-        if ($roles === []) {
-            return;
-        }
-        $digest = $this->computeDigest($card, $step, $cycle, $actionId);
-        $signatures = DB::table(self::SIGNATURES)->where($key)->orderByDesc('id')->get()->groupBy('role_type');
-        foreach ($roles as $role) {
-            $signature = $signatures->get($role)?->first();
+        foreach (InspectionDefinition::roles($sheet) as $role) {
+            $signature = $signatures->firstWhere('role_type', $role);
             $reference = ['action_id' => $actionId, 'role_type' => $role];
             if (! $signature) {
                 $gate['missing_signatures'][] = $reference;
@@ -506,28 +529,42 @@ class ProcessInspectionService
                 $gate['stale_signatures'][] = $reference;
             }
         }
+
+        return $gate;
     }
 
-    public function triggerNgHold(SerialUnit $unit, int $step, int $cycle, int $station, User $actor, bool $shiftSupport = false): int
+    public function triggerNgHold(SerialUnit $unit, int $step, int $cycle, int $station, User $actor, bool $shiftSupport = false, ?string $reason = null): int
     {
-        return DB::transaction(function () use ($unit, $step, $cycle, $station, $actor, $shiftSupport) {
+        return DB::transaction(function () use ($unit, $step, $cycle, $station, $actor, $shiftSupport, $reason) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
-            Execution::authorize($actor, Execution::OPERATE);
+            $qualityBypass = Execution::can($actor, Execution::QUALITY);
+            abort_unless($qualityBypass || Execution::can($actor, Execution::OPERATE), 403);
             $card = Execution::card($unit);
             $existing = self::activeHold($card, $step, $cycle);
             if ($existing && Execution::stepCycle($card, $step) === $cycle) {
                 $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
-                app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station, shiftSupport: $shiftSupport);
+                app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station,
+                    shiftSupport: $shiftSupport, requireCraft: ! $qualityBypass, requireCertifications: ! $qualityBypass);
 
                 return $existing->id;
             }
-            [$card, , $frozen] = app(UnitProductionService::class)->station($unit, $step, $station, $actor, shiftSupport: $shiftSupport);
+            if ($qualityBypass) {
+                $plan = Execution::plan($card->release_id);
+                app(UnitLabelService::class)->assertConfirmed($card, $plan);
+                $frozen = Execution::readyStep($card, $plan, $step);
+                Execution::require($frozen !== null, __('The inspection operation is no longer available.'));
+                app(StationAssignments::class)->at($unit, $card, $frozen, $actor, $station,
+                    shiftSupport: $shiftSupport, requireCraft: false, requireCertifications: false);
+                app(UnitProductionService::class)->assertAvailable($unit, $card, $plan, $frozen, $actor);
+            } else {
+                [$card, , $frozen] = app(UnitProductionService::class)->station($unit, $step, $station, $actor, shiftSupport: $shiftSupport);
+            }
             Execution::require(Execution::stepCycle($card, $step) === $cycle, 'The inspection cycle has changed.');
             $gate = $this->evaluateGate($card, $step, $cycle, StationActionSequence::actions($frozen));
             $failures = [...$gate['ng_items'], ...$gate['ng_ipqc_items']];
             Execution::require($failures !== [], 'The inspection has no failed items.');
 
-            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $failures, $station, $actor);
+            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $failures, $station, $actor, $reason);
         });
     }
 
@@ -549,7 +586,8 @@ class ProcessInspectionService
 
     public function streamEvidence(int $id, User $actor, ?Workstation $station = null): Response
     {
-        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY), 403);
+        abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
+            || Execution::can($actor, Execution::SUPERVISE), 403);
         $evidence = DB::table(self::EVIDENCE)->where('tenant_id', $actor->tenant_id)->where('id', $id)->firstOrFail();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($evidence->serial_unit_id);
         $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $station !== null);
