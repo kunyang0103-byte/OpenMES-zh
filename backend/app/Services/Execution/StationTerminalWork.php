@@ -470,6 +470,15 @@ class StationTerminalWork
         return null;
     }
 
+    private function packStationMatches(object $card, array $pack, int $stationId): bool
+    {
+        $actual = $this->assignments->actual($card, $pack);
+
+        return $actual !== null
+            ? $actual === $stationId
+            : in_array($stationId, StationAssignments::stationIds($pack), true);
+    }
+
     private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?string $session): ?array
     {
         if (! $unit->serial_no || $card->fqc_at || (! Execution::can($actor, Execution::FINAL) && ! Execution::can($actor, Execution::OPERATE))
@@ -479,18 +488,35 @@ class StationTerminalWork
         }
         $inspection = RouteRequirements::inspectionSteps($plan);
         $last = RouteRequirements::inspectionStep($plan);
+        $pack = RouteRequirements::packStep($plan);
         $finished = DB::table('execution_passes')->where('card_id', $card->id)->whereNull('invalidated_at')
             ->whereNotNull('finished_at')->pluck('step_no')->all();
-        if (! $last || array_diff(array_column($inspection, 'number'), $finished)
-            || $this->assignments->actual($card, $last) !== $station->id || ! $this->qualityPermit($station, $actor, $last['capability_id'] ?? null)) {
+        if (! $last || array_diff(array_column($inspection, 'number'), $finished)) {
             return null;
         }
 
-        $state = self::stepState($station, $card, $last)->first();
+        $atLast = $this->assignments->actual($card, $last) === $station->id
+            && $this->qualityPermit($station, $actor, $last['capability_id'] ?? null);
+        // Only FQC-authorized signers may enter standalone FQC mode at the packaging station;
+        // OPERATE-only workers at pack_to_stock must continue into stepJob() (`mode='work'`).
+        $atPack = ! $atLast && $pack !== null && Execution::can($actor, Execution::FINAL)
+            && Execution::readyStep($card, $plan, $pack['number']) !== null
+            && $this->packStationMatches($card, $pack, $station->id)
+            && $this->qualityPermit($station, $actor, $pack['capability_id'] ?? null);
+        if (! $atLast && ! $atPack) {
+            return null;
+        }
+        $target = $atLast ? $last : $pack;
+        $state = self::stepState($station, $card, $target)->first();
 
-        return $this->job($unit->workOrder, $last, $unit, $card) + ['mode' => 'fqc', 'checks' => $plan['fqc'] ?? [],
-            'can_fqc' => Execution::can($actor, Execution::FINAL), 'needs_fqc' => true, 'fqc_status' => 'pending',
-            'presented' => $this->presented($station, $card, $last, $actor, $session, $state)];
+        return $this->job($unit->workOrder, $target, $unit, $card) + [
+            'mode' => 'fqc',
+            'checks' => $plan['fqc'] ?? [],
+            'can_fqc' => Execution::can($actor, Execution::FINAL),
+            'needs_fqc' => true,
+            'fqc_status' => 'pending',
+            'presented' => $this->presented($station, $card, $target, $actor, $session, $state),
+        ];
     }
 
     public static function usesLaborClock(array $step): bool
@@ -517,9 +543,13 @@ class StationTerminalWork
         $job['needs_fqc'] = ! $card->fqc_at && ($step['traveler']['pack_to_stock'] ?? false);
         $job['checks'] = $job['needs_fqc'] ? ($plan['fqc'] ?? []) : [];
         $last = $job['needs_fqc'] ? RouteRequirements::inspectionStep($plan) : null;
-        $job['can_fqc'] = $last !== null && $unit->serial_no && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
+        $fqcStationStep = $last !== null && $this->assignments->actual($card, $last) === $station->id
+            ? $last
+            : ($last !== null && $this->packStationMatches($card, $step, $station->id) ? $step : null);
+        $job['can_fqc'] = $fqcStationStep !== null && $unit->serial_no && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
             && Execution::can($actor, Execution::FINAL)
-            && $this->assignments->actual($card, $last) === $station->id && $this->permanent($unit->workOrder, $actor)
+            && $this->qualityPermit($station, $actor, $fqcStationStep['capability_id'] ?? null)
+            && $this->permanent($unit->workOrder, $actor)
             && array_column(Execution::pendingSteps($card, $plan), 'number') === [$step['number']];
         $job['fqc_status'] = $card->fqc_at ? 'released' : ($job['needs_fqc'] ? 'pending' : 'waiting');
         $job['finish_requested'] = $job['mine'] && $session !== null && $state?->finish_session === $session && $state->finish_requested_by === $actor->id;

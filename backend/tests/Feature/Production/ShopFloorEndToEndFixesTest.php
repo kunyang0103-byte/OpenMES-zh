@@ -31,6 +31,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\TestWith;
 use Spatie\Permission\Models\Role;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
@@ -172,6 +173,100 @@ class ShopFloorEndToEndFixesTest extends TestCase
         $this->executeSecondary($request + ['checks' => []], [])->assertUnprocessable();
         $this->executeSecondary($request + ['checks' => $idle->json('checks')], [])->assertOk()->assertJsonPath('kind', 'fqc');
         $this->assertSame($final->id, Execution::card($unit)->fqc_by);
+    }
+
+    #[TestWith(['badge'])]
+    #[TestWith(['username'])]
+    public function test_inline_fqc_at_separate_packing_station_preserves_operator_session(string $method): void
+    {
+        $final = $this->signer('fqc');
+        $this->operator->syncPermissions([Execution::OPERATE]);
+        $this->assertFalse(Execution::can($this->operator, Execution::FINAL));
+        [$unit, $packing] = $this->splitPackingRoute();
+        $this->finishInspectionStep($unit);
+        $headers = $this->enter($packing);
+        $scan = $this->scan($unit->serial_no, $headers)->assertOk()->assertJsonPath('status', 'started')
+            ->assertJsonPath('job.mode', 'work')->assertJsonPath('job.step', 2)->assertJsonPath('job.mine', true)
+            ->assertJsonPath('job.needs_fqc', true)->assertJsonPath('job.can_fqc', false)->assertJsonPath('job.checks', ['外观']);
+        $session = $headers['X-Station-Session'];
+        $owner = ['workstation_id' => $packing->id, 'card_id' => Execution::card($unit)->id, 'step_no' => 2,
+            'owner_user_id' => $this->operator->id, 'owner_session' => hash('sha256', $session)];
+        $this->assertDatabaseHas('station_terminal_step_state', $owner);
+
+        $identity = $this->identity($unit, 'fqc', $final);
+        if ($method === 'badge') {
+            $this->issue($final, '70003113');
+            $identity = ['unit_id' => $unit->id, 'kind' => 'fqc', 'method' => 'badge', 'badge_code' => '70003113'];
+        }
+        $request = $this->challenge($identity + Arr::only($scan->json('job'), ['step', 'cycle', 'release']), $headers);
+        $this->executeSecondary($request, $headers)->assertUnprocessable();
+        $this->assertNull(Execution::card($unit)->fqc_at);
+        $request['checks'] = $scan->json('job.checks');
+        $this->executeSecondary($request, $headers)->assertOk()->assertJsonPath('kind', 'fqc')->assertJsonPath('signer_id', $final->id);
+        $this->executeSecondary(['operation' => (string) Str::uuid()] + $request, $headers)->assertConflict();
+        $this->assertDatabaseCount('execution_signatures', 1);
+        $card = Execution::card($unit);
+        $this->assertSame($final->id, $card->fqc_by);
+        $this->assertNotNull($card->fqc_at);
+        $this->assertDatabaseHas('station_terminals', ['workstation_id' => $packing->id, 'session_id' => $session,
+            'active_user_id' => $this->operator->id]);
+        $this->assertDatabaseHas('station_terminal_step_state', $owner);
+        $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job.unit', $unit->id)
+            ->assertJsonPath('job.step', 2)->assertJsonPath('job.mine', true)->assertJsonPath('job.needs_fqc', false);
+    }
+
+    public function test_fqc_still_signs_at_inspection_station_when_packing_is_elsewhere(): void
+    {
+        $final = $this->signer('fqc');
+        [$unit] = $this->splitPackingRoute();
+        $headers = $this->finishInspectionStep($unit);
+        $request = $this->challenge($this->identity($unit, 'fqc', $final) + ['step' => 1], $headers);
+        $this->executeSecondary($request + ['checks' => ['外观']], $headers)->assertOk()->assertJsonPath('kind', 'fqc');
+        $this->assertSame($final->id, Execution::card($unit)->fqc_by);
+    }
+
+    public function test_fqc_at_ready_unclaimed_packing_candidate_does_not_claim_packing(): void
+    {
+        $final = $this->signer('fqc');
+        [$unit, , $alternate] = $this->splitPackingRoute();
+        $this->finishInspectionStep($unit);
+        $this->pair($alternate);
+        $request = $this->challenge($this->identity($unit, 'fqc', $final) + ['step' => 2], []);
+        $this->executeSecondary($request + ['checks' => ['外观']], [])->assertOk()->assertJsonPath('kind', 'fqc');
+        $this->assertSame($final->id, Execution::card($unit)->fqc_by);
+        $this->assertDatabaseMissing('execution_station_claims', ['card_id' => Execution::card($unit)->id, 'step_no' => 2]);
+    }
+
+    public function test_fqc_rejects_premature_unrelated_and_unassigned_signers_at_split_stations(): void
+    {
+        $final = $this->signer('fqc');
+        [$unit, $packing] = $this->splitPackingRoute();
+        $identity = $this->identity($unit, 'fqc', $final);
+        $this->pair($packing);
+        $this->postJson(self::SECONDARY.'/identify', $identity)->assertUnprocessable();
+        $this->finishInspectionStep($unit);
+        $this->pair(Workstation::factory()->create(['line_id' => $this->station->line_id]));
+        $this->postJson(self::SECONDARY.'/identify', $identity)->assertUnprocessable();
+        $this->pair($packing);
+        $final->lines()->detach();
+        $this->postJson(self::SECONDARY.'/identify', $identity)->assertForbidden();
+        $this->assertNull(Execution::card($unit)->fqc_at);
+    }
+
+    public function test_packing_claim_blocks_fqc_identification_and_pending_challenge_at_other_candidate(): void
+    {
+        $final = $this->signer('fqc');
+        [$unit, $packing, $alternate] = $this->splitPackingRoute();
+        $this->finishInspectionStep($unit);
+        $token = $this->pair($alternate);
+        $identity = $this->identity($unit, 'fqc', $final);
+        $request = $this->challenge($identity, []);
+        $this->startPacking($unit, $this->enter($packing));
+        $this->withCookie(StationBadgeAccess::COOKIE, $token);
+        $this->postJson(self::SECONDARY.'/identify', $identity)->assertUnprocessable();
+        $this->executeSecondary($request + ['checks' => ['外观']], [])->assertUnprocessable();
+        $this->assertDatabaseCount('execution_signatures', 0);
+        $this->assertNull(Execution::card($unit)->fqc_at);
     }
 
     public function test_one_revoked_fqc_blocks_every_unit_in_the_sealed_carton(): void
@@ -846,6 +941,29 @@ class ShopFloorEndToEndFixesTest extends TestCase
             'status' => $accepted ? WorkOrder::STATUS_ACCEPTED : WorkOrder::STATUS_IN_PROGRESS])->saveQuietly();
 
         return $order;
+    }
+
+    private function splitPackingRoute(): array
+    {
+        $packing = $this->fixture['stations'][1];
+        $alternate = Workstation::factory()->create(['line_id' => $this->station->line_id]);
+        $step = $this->step(2, [$this->action('pack_to_stock')], [
+            'station' => $packing->id, 'stations' => [$packing->id, $alternate->id],
+            'timed' => false, 'traveler' => ['pack_to_stock' => true],
+        ]);
+        [$unit] = $this->units(['PACK-SPLIT'], $this->step(1), following: [$step]);
+
+        return [$unit, $packing, $alternate];
+    }
+
+    private function finishInspectionStep(SerialUnit $unit): array
+    {
+        $headers = $this->enter();
+        $this->scan($unit->serial_no, $headers)->assertOk()->assertJsonPath('status', 'started');
+        $this->travel(3)->seconds();
+        $this->scan($unit->serial_no, $headers)->assertOk()->assertJsonPath('status', 'completed');
+
+        return $headers;
     }
 
     private function packUnits(string ...$serials): array

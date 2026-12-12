@@ -701,13 +701,25 @@ class UnitQualityService
         Execution::require($last && ! $card->fqc_at && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
             && (! empty($plan['fqc']) || ($plan['end_mode'] ?? null) !== 'semi_finished'), '本台当前不可进行成品签放行。');
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
-        app(StationAssignments::class)->at($unit, $card, $last, $actor, $station,
-            shiftSupport: true, requireCraft: false, requireCertifications: false);
+        $pack = RouteRequirements::packStep($plan);
+        $assignments = app(StationAssignments::class);
+        if ($assignments->actual($card, $last) === $station) {
+            $assignments->at($unit, $card, $last, $actor, $station,
+                shiftSupport: true, requireCraft: false, requireCertifications: false);
+        } elseif ($pack !== null
+            && Execution::readyStep($card, $plan, $pack['number']) !== null
+            && ($assignments->actual($card, $pack) === $station
+                || ($assignments->actual($card, $pack) === null && in_array($station, StationAssignments::stationIds($pack), true)))) {
+            $assignments->qualify($unit->workOrder, $pack, $station, $actor,
+                shiftSupport: true, requireCraft: false, requireCertifications: false);
+        } else {
+            Execution::require(false, '请在终检或包装入库对应工位办理成品放行。');
+        }
         abort_unless(DB::table('execution_signatures')->where([
             'id' => $signatureId, 'action' => 'fqc', 'user_id' => $actor->id, 'serial_unit_id' => $unit->id,
             'card_id' => $card->id, 'cycle' => $card->cycle,
         ])->exists(), 403);
-        $this->signFinal($unit, $card, $plan, RouteRequirements::inspectionSteps($plan), RouteRequirements::packStep($plan),
+        $this->signFinal($unit, $card, $plan, RouteRequirements::inspectionSteps($plan), $pack,
             $checks, $actor, $signatureId, $station);
     }
 
