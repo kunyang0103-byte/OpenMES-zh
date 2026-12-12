@@ -269,6 +269,8 @@ function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUp
                     <Select label="BOM 来源" value={design.source} options={choices({ erp: 'ERP 已发布 BOM', trial: '试制 BOM' })}
                         onChange={(event) => {
                             const source = event.target.value;
+                            if (source === design.source) return;
+                            if (design.bom?.length && !window.confirm('切换 BOM 来源将重置当前工序物料映射，是否继续？')) return;
                             update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(({ key }) => ({ key, step_id: null })) : [] });
                         }} />
                     {design.source === 'trial' && <Input label="试制参考号" maxLength={120} {...field('trial_ref')} />}
@@ -317,6 +319,7 @@ function RouteEditor({ revisionId }) {
     const [blueprints, setBlueprints] = useState([]);
     const [blueprintId, setBlueprintId] = useState('');
     const lastSave = useRef(null);
+    const savingPromiseRef = useRef(null);
     const viewRequest = useRef(null);
     const editRevisionRef = useRef(0);
     const pendingPresets = useRef(0);
@@ -454,12 +457,27 @@ function RouteEditor({ revisionId }) {
         if (snapshot) setErrors(routeErrors(failure.details?.errors, snapshot));
     }
 
-    async function save() {
-        if (readOnly || busy || conflict || !dirty || !token || saving === serialized) return;
+    function save() {
+        const previous = savingPromiseRef.current;
+        if (readOnly || busy || conflict || !dirty || !token || previous?.serialized === serialized) return;
+        // Each queued snapshot must use the preceding receipt's token. A failed save stops the queue.
+        const pending = { serialized };
+        savingPromiseRef.current = pending;
+        setSaving(serialized);
+        pending.promise = (previous?.promise ?? Promise.resolve(token))
+            .then((nextToken) => nextToken && persistDraft(nextToken))
+            .finally(() => {
+                if (savingPromiseRef.current === pending) {
+                    savingPromiseRef.current = null;
+                    setSaving(null);
+                }
+            });
+    }
+
+    async function persistDraft(token) {
         const requestId = newOperationId();
         const snapshot = design;
         lastSave.current = requestId;
-        setSaving(serialized);
         setError('');
         setNotice('');
         try {
@@ -484,10 +502,9 @@ function RouteEditor({ revisionId }) {
             setBaseline(serialized);
             setErrors(routeErrors(result.inspection?.errors, snapshot));
             setNotice('草稿已保存。');
+            return receipt.token;
         } catch (failure) {
             if (lastSave.current === requestId) reportFailure(failure, snapshot);
-        } finally {
-            if (lastSave.current === requestId) setSaving(null);
         }
     }
 
@@ -795,7 +812,7 @@ function RouteEditor({ revisionId }) {
             onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
         {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={design} onErrors={setErrors}
             onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
-        {design && <ExcelImportModal open={excelOpen} design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
+        {design && excelOpen && <ExcelImportModal open design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
         <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" onClose={() => setBlueprintOpen(false)}>
             {blueprintOpen && <div className="rd-fields">
                 <InlineAlert tone="warning">套用蓝图将使用选中模板的工序、检验项、辅料及自由流转网络替换当前草稿内容。</InlineAlert>

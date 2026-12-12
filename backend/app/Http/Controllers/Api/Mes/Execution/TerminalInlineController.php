@@ -6,20 +6,28 @@ use App\Enums\PalletStatus;
 use App\Http\Controllers\Web\Packaging\LabelPrintController;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Models\Pallet;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\UnitCarton;
+use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationTerminalExecution;
+use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\Testing\TestReportService;
+use App\Services\Execution\UnitQualityService;
+use App\Services\Execution\UnitQualitySignature;
 use App\Services\Packaging\UnitPackingService;
 use App\Support\UnitSerialisation;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -36,6 +44,125 @@ class TerminalInlineController
 
         return Workstation::where('is_active', true)->whereHas('line', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
             ->findOrFail($binding->workstation_id);
+    }
+
+    public function identifySecondary(StationTerminalWorkRequest $request, StationBadgeAccess $badges, UnitQualitySignature $signatures): JsonResponse
+    {
+        $terminal = $request->attributes->get('stationTerminal');
+        $data = $request->validated();
+        $signer = $badges->secondarySigner($terminal, $data);
+        $unit = OrderTravelerController::unit($signer, $data['unit_id'], shiftSupport: true);
+        $focus = $this->secondaryFocus($unit, $terminal, $signer, $data);
+
+        $checks = $focus['checks'];
+        unset($focus['checks']);
+
+        return response()->json($signatures->prepareSecondary($terminal, $signer, $focus) + ['checks' => $checks]);
+    }
+
+    private function secondaryFocus(SerialUnit $unit, StationTerminal $terminal, User $signer, array $data): array
+    {
+        $station = $terminal->workstation;
+        abort_unless($unit->workOrder->line_id === $station->line_id, 404);
+        $card = Execution::card($unit);
+        OrderTravelerController::checkFocus($card, $data);
+        $job = app(StationTerminalWork::class)->forUnit($unit, $station, $signer, $data['step'] ?? null);
+        $kind = $data['kind'];
+        $next = $job['next'] ?? [];
+        $permitted = match ($kind) {
+            'ipqc' => $next['can_ipqc'] ?? false,
+            'supervisor' => $next['can_supervisor_sign'] ?? false,
+            'fqc' => ($job['mode'] ?? null) === 'fqc' && $job['can_fqc'],
+        };
+        Execution::require($permitted && ! isset($job['choices']), '该工位当前没有匹配的待签项目，请核对设备、工序及签认角色。');
+        $action = $next['action_id'] ?? null;
+        abort_if((isset($data['step']) && (int) $data['step'] !== $job['step'])
+            || (isset($data['cycle']) && (int) $data['cycle'] !== $job['cycle'])
+            || (isset($data['action_id']) && $data['action_id'] !== $action), 409, '待签工序或检验表已变化。');
+
+        return ['kind' => $kind, 'unit_id' => $unit->id, 'step' => $job['step'], 'cycle' => $job['cycle'],
+            'release' => $job['release'], 'action_id' => $action, 'checks' => $kind === 'fqc' ? ($job['checks'] ?? []) : [],
+            'sheet_digest' => $action === null ? null : app(ProcessInspectionService::class)
+                ->computeDigest($card, $job['step'], $job['cycle'], $action)];
+    }
+
+    public function executeSecondary(StationTerminalWorkRequest $request, StationBadgeAccess $badges, UnitQualitySignature $signatures): JsonResponse
+    {
+        $terminal = $request->attributes->get('stationTerminal');
+        $data = $request->validated();
+
+        $challenge = $signatures->secondaryChallenge($terminal, $data);
+        $signer = $badges->secondarySigner($terminal, $challenge);
+        // Database-backed failed attempts must survive a rejected signature.
+        $signatures->verifyInspectionCredential($signer, $signer->id, $data['quality_method'], $data['quality_credential']);
+
+        return DB::transaction(function () use ($terminal, $data, $badges, $signatures, $challenge) {
+            $signer = $badges->secondarySigner($terminal, $challenge);
+            $signatures->assertSecondaryCredential($signer, $data['quality_method'], $data['quality_credential']);
+            $unit = OrderTravelerController::unit($signer, $challenge['unit_id'], lock: true, shiftSupport: true);
+            abort_unless($unit->workOrder->line_id === $terminal->workstation->line_id, 404);
+            $card = Execution::card($unit);
+            OrderTravelerController::checkFocus($card, $challenge);
+            $identity = null;
+            if (isset($data['operation'])) {
+                $identity = ['worker_session' => hash('sha256', 'secondary:'.$terminal->id.':'.$terminal->revision),
+                    'operation_id' => strtolower($data['operation'])];
+                $digest = hash_hmac('sha256', Execution::json($data), (string) config('app.key'));
+                $receipt = DB::table('station_terminal_work_receipts')->where($identity)->first();
+                if ($receipt) {
+                    abort_unless($challenge['expires_at'] > now()->timestamp, 409, '次签核验已过期，请重新核验身份。');
+                    abort_unless(hash_equals($receipt->digest, $digest), 409, '该请求编号已用于其他签认。');
+
+                    return response()->json(json_decode($receipt->result, true, flags: JSON_THROW_ON_ERROR));
+                }
+            }
+            abort_if(DB::table('execution_signatures')->where('id', $challenge['id'])->exists(), 409, '本次签认已使用，请重新核验身份。');
+            $focus = $this->secondaryFocus($unit, $terminal, $signer, $challenge);
+            abort_unless($focus['sheet_digest'] === $challenge['sheet_digest'] && $challenge['expires_at'] > now()->timestamp,
+                409, '签认内容已变化或核验已过期，请重新核验身份。');
+            $this->performSecondary($unit, $terminal, $signer, $challenge, $data);
+            $result = ['status' => 'signed', 'kind' => $focus['kind'], 'unit_id' => $unit->id,
+                'signer_id' => $signer->id, 'message' => '次签已完成。'];
+            if ($identity) {
+                DB::table('station_terminal_work_receipts')->insert([...$identity, 'digest' => $digest,
+                    'result' => Execution::json($result), 'created_at' => now()]);
+            }
+
+            return response()->json($result);
+        });
+    }
+
+    private function performSecondary(SerialUnit $unit, StationTerminal $terminal, User $signer, array $challenge, array $data): void
+    {
+        $station = $terminal->workstation_id;
+        $step = $challenge['step'];
+        $cycle = $challenge['cycle'];
+        $action = $challenge['action_id'];
+        $kind = $challenge['kind'];
+        $method = $data['quality_method'];
+        $card = Execution::card($unit);
+        $inspection = app(ProcessInspectionService::class);
+        $details = ['kind' => $kind, 'step' => $step, 'cycle' => $cycle, 'action_id' => $action,
+            'primary_operator_id' => $terminal->active_user_id, 'signer_id' => $signer->id, 'method' => $method,
+            'badge_id' => $challenge['badge_id'], 'badge_issued_version' => $challenge['badge_issued_version'],
+            'signature_id' => $challenge['id'], 'terminal_id' => $terminal->id];
+        DB::table('execution_signatures')->insert([
+            'id' => $challenge['id'], 'action' => $kind, 'user_id' => $signer->id, 'serial_unit_id' => $unit->id,
+            'card_id' => $card->id, 'cycle' => $card->cycle, 'method' => $method, 'verified_at' => now(),
+            'payload_digest' => hash('sha256', Execution::json([$details, $data['items'] ?? [], $data['checks'] ?? []])),
+        ]);
+        if ($kind === 'ipqc') {
+            Execution::require(! empty($data['items']) && collect($data['items'])->every(fn ($entry) => filled($entry['value'])),
+                '请提交待复核的 IPQC 检验项及实测结果。');
+            $inspection->recordItems($unit, $step, $cycle, $action, $data['items'], $station, $signer,
+                shiftSupport: true, inspectorRole: 'ipqc');
+        } elseif ($kind === 'supervisor') {
+            $inspection->signInspection($unit, $step, $cycle, $action, 'supervisor', $station, $signer,
+                ['quality_method' => $method, 'quality_credential' => $data['quality_credential']], shiftSupport: true, terminal: $terminal);
+        } else {
+            app(UnitQualityService::class)->signFqc($unit, $data['checks'] ?? [], $signer, $station, $challenge['id']);
+        }
+        Execution::event($unit, $signer, 'terminal_secondary_signed', $details, $station);
     }
 
     public function inspect(ExecutionRequest $request, ?int $evidence = null)
@@ -134,8 +261,10 @@ class TerminalInlineController
         $actor = $request->user();
         $data = $request->validated();
         $unit = $this->packTarget($request, $station, lock: true);
-        $this->goods->assertPackable($unit);
         $command = $request->command();
+        if ($command !== 'put-away') {
+            $this->goods->assertPackable($unit);
+        }
         [$carton, $pallet] = $this->packingContainers($request, $unit, $station, $container);
         $result = match ($command) {
             'cartons' => $this->openCarton($request, $unit, $pallet, $station),
@@ -254,7 +383,18 @@ class TerminalInlineController
 
             return;
         }
-        $unit = $this->packTarget($request, $station, lock: true);
+        if ($command === 'put-away') {
+            // The receipt is scoped to the original session. A posted package has already released ownership.
+            Execution::authorize($request->user(), Execution::OPERATE);
+            $unit = OrderTravelerController::unit($request->user(), $data['unit_id'], lock: true);
+            $this->qualifyPacking($unit, $station, $request);
+            $card = Execution::card($unit);
+            OrderTravelerController::checkFocus($card, $data);
+            abort_unless(DB::table('execution_stock_units')->where('card_id', $card->id)
+                ->where('stock_document_id', $saved['stock_document']['id'] ?? null)->exists(), 409);
+        } else {
+            $unit = $this->packTarget($request, $station, lock: true);
+        }
         $this->packingContainers($request, $unit, $station, $request->route('carton') ?? $request->route('pallet'));
         if (in_array($command, ['cartons', 'pallets'], true)) {
             $model = $command === 'cartons' ? UnitCarton::class : Pallet::class;
@@ -280,7 +420,12 @@ class TerminalInlineController
     {
         $actor = $request->user();
         Execution::authorize($actor, Execution::OPERATE);
-        $unit = OrderTravelerController::unit($actor, $request->validated('unit_id'), $lock);
+        $putAway = $request->command() === 'put-away';
+        $unit = OrderTravelerController::unit($actor, $request->validated('unit_id'), $lock && ! $putAway);
+        if ($lock && $putAway) {
+            $unit = $this->goods->lockPackage($unit, $actor)->find($unit->id);
+            abort_unless($unit, 404);
+        }
         abort_unless((int) $unit->workOrder->line_id === (int) $station->line_id, 404);
         $card = Execution::card($unit);
         $data = $request->validated();
@@ -288,6 +433,21 @@ class TerminalInlineController
         $pack = RouteRequirements::packStep(Execution::plan($card->release_id));
         abort_unless($pack && (! isset($data['step']) || (int) $data['step'] === $pack['number']), 409);
         app(StationAssignments::class)->at($unit, $card, $pack, $actor, $station->id);
+        $requiresOwner = ! StationTerminalWork::usesLaborClock($pack);
+        if ($requiresOwner || $putAway) {
+            $session = hash('sha256', $request->header('X-Station-Session'));
+            $state = StationTerminalWork::stepState($station, $card, $pack)
+                ->when($lock, fn ($query) => $query->lockForUpdate())->first();
+            if ($requiresOwner) {
+                $unclaimedPreview = ! $lock && $request->isMethodSafe() && $state?->owner_session === null;
+                abort_unless($unclaimedPreview || ($state?->owner_session === $session && (int) $state->owner_user_id === $actor->id),
+                    403, '请由本台设备的在岗包装操作人办理。');
+            }
+            if ($putAway) {
+                Execution::require($state?->finish_session === $session && (int) $state->finish_requested_by === $actor->id,
+                    '请先回扫本台实物 SN 确认包装完工。');
+            }
+        }
 
         return $unit;
     }

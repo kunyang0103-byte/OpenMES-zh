@@ -12,7 +12,7 @@ const url = '/api/mes/v1/engineering/routes/34';
 const operationTemplatesUrl = '/api/mes/v1/engineering/operation-templates';
 const initialToken = '01JZ0000000000000000000001';
 const newerToken = '01JZ0000000000000000000002';
-const olderToken = '01JZ0000000000000000000003';
+const latestToken = '01JZ0000000000000000000003';
 const design = { title: '首版工艺路线', source: 'trial', steps: [{ id: 'step_a', name: '安装', number: 1 }], bom: [], fqc: [] };
 let container;
 let root;
@@ -336,26 +336,27 @@ describe('draft save governance', () => {
         expect(fetcher.mock.calls.filter(([path]) => path === url)).toHaveLength(1);
     });
 
-    it('ignores an older request receipt arriving after a newer save', async () => {
+    it('queues a second save until the first receipt supplies the next draft token', async () => {
         const transactions = [];
         await mountEditor((body) => new Promise((resolve) => transactions.push({ body, resolve })));
         await enter(field('路线名称'), '第一次提交');
         await act(async () => button('保存草稿').click());
         await enter(field('路线名称'), '第二次提交');
         await act(async () => button('保存草稿').click());
+        expect(transactions).toHaveLength(1);
+        const [first] = transactions;
+        expect(first.body).toMatchObject({ token: initialToken, design: { title: '第一次提交' } });
+
+        await act(async () => first.resolve(receipt(first.body, newerToken)));
         expect(transactions).toHaveLength(2);
-        const [older, newer] = transactions;
-        expect(newer.body.request_id).not.toBe(older.body.request_id);
-        await act(async () => newer.resolve(receipt(newer.body, newerToken)));
-        expect(container.textContent).not.toContain('未保存修改');
-        await enter(field('路线名称'), '保存后继续编辑');
-        await act(async () => older.resolve(receipt(older.body, olderToken)));
-        expect(field('路线名称').value).toBe('保存后继续编辑');
+        const second = transactions[1];
+        expect(second.body.request_id).not.toBe(first.body.request_id);
+        expect(second.body).toMatchObject({ token: newerToken, design: { title: '第二次提交' } });
+        expect(field('路线名称').value).toBe('第二次提交');
         expect(container.textContent).toContain('未保存修改');
-        await act(async () => button('保存草稿').click());
-        const latest = transactions[2];
-        expect(latest.body).toMatchObject({ token: newerToken, design: { title: '保存后继续编辑' } });
-        await act(async () => latest.resolve(receipt(latest.body, olderToken)));
+
+        await act(async () => second.resolve(receipt(second.body, latestToken)));
+        expect(transactions).toHaveLength(2);
         expect(container.textContent).not.toContain('未保存修改');
     });
 

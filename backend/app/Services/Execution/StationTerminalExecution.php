@@ -12,8 +12,10 @@ use App\Services\Execution\Testing\TestReportService;
 use App\Services\Traceability\BindingException;
 use App\Services\Traceability\SerialTraceService;
 use App\Support\UnitSerialisation;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 
 class StationTerminalExecution
@@ -54,7 +56,7 @@ class StationTerminalExecution
                 ->where('i.identifier', $normalized)->whereNotNull('i.reserved_step_no')->whereNull('u.serial_no')->exists();
     }
 
-    public function scan(Workstation $station, User $actor, array $data, string $session): array
+    public function scan(Workstation $station, User $actor, array $data, string $session, StationTerminal $terminal): array
     {
         $scan = $data['code'];
         if (isset($data['unit'], $data['step'], $data['cycle'], $data['release'])) {
@@ -77,7 +79,7 @@ class StationTerminalExecution
         if (! $found || ($found->material_id !== null && ! $found->workOrder?->execution_release_id && isset($data['unit']))) {
             $notFound = '未找到编号「'.$scan.'」对应的设备，请核对标签或联系计划员先在后台生成 SN。';
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), $notFound);
-            $unit = $this->lockUnit($data['unit'], $station, $actor);
+            $unit = $this->lockUnit($data['unit'], $station, $actor, $data['step']);
             $job = $this->requireStep($unit, $station, $actor, $data, $session);
             Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true), $notFound);
             if ($job['next']['kind'] === 'store') {
@@ -89,14 +91,18 @@ class StationTerminalExecution
         $desk = $this->work->desk($station, $actor, session: $session);
         if (($desk['job']['mine'] ?? false) && $desk['job']['unit'] !== $found->id) {
             $activeUnit = SerialUnit::find($desk['job']['unit']);
+            $otherJob = (int) $found->workOrder?->line_id === (int) $station->line_id
+                && $this->work->orders($station, $actor)->whereKey($found->work_order_id)->exists()
+                ? $this->work->forUnit($found, $station, $actor, session: $session) : null;
             $openCoPack = $activeUnit
                 && ($desk['job']['step'] ?? null)
                 && $found->work_order_id === $activeUnit->work_order_id
                 && $activeUnit->packed_at !== null
-                && app(FinishedGoodsService::class)->packageStatus($activeUnit)['state'] === 'open'
-                && collect($desk['job']['actions'] ?? [])->contains('kind', 'pack_to_stock')
-                && $this->work->forUnit($found, $station, $actor, session: $session) !== null;
-            if (! $openCoPack) {
+                && (RouteRequirements::packStep(Execution::plan($desk['job']['release']))['number'] ?? null) === $desk['job']['step']
+                && $otherJob !== null
+                && (app(FinishedGoodsService::class)->packageStatus($activeUnit)['state'] === 'open' || $otherJob['mine'])
+                && (RouteRequirements::packStep(Execution::plan($otherJob['release']))['number'] ?? null) === $otherJob['step'];
+            if (! $openCoPack && ($otherJob['mode'] ?? null) !== 'preparation_required') {
                 Execution::require(($desk['job']['next']['kind'] ?? null) === 'material' && $found->material_id !== null,
                     '当前工位人员已有在制设备，请扫描当前设备实物编号。');
                 $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
@@ -116,16 +122,21 @@ class StationTerminalExecution
         if (! $card) {
             Execution::require(false, $this->work->diagnoseUnitUnavailable($unit, $station, $actor));
         }
-        if ($focus = $this->repeatsPresentedContext($station, $unit, $card, $data, $session)) {
+        $current = $this->work->forUnit($unit, $station, $actor, session: $session);
+        $sealed = ($current['mine'] ?? false) && ($current['next']['kind'] ?? null) === 'finish'
+            && (RouteRequirements::packStep(Execution::plan($card->release_id))['number'] ?? null) === $current['step'];
+        if (! $sealed && ($focus = $this->repeatsPresentedContext($station, $unit, $card, $data, $session))) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $focus);
         }
-        $current = $this->work->forUnit($unit, $station, $actor, session: $session);
         if ($current === null && (int) ($data['unit'] ?? 0) !== $unit->id
             && ($focus = $this->repeatsLastScan($station, $card, $data, $session))) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $focus);
         }
         if ($current === null) {
             Execution::require(false, $this->work->diagnoseUnitUnavailable($unit, $station, $actor));
+        }
+        if ($current['mode'] === 'preparation_required') {
+            return $this->preparationResult($unit, $current, $terminal, $session);
         }
         if (isset($current['choices'])) {
             $selection = collect($current['choices'])->first(fn (array $choice) => (int) ($data['selected_step'] ?? 0) === $choice['step']
@@ -143,18 +154,18 @@ class StationTerminalExecution
                 '所选工序或轮次已变化，请重新扫描本台实物。');
         }
         $step = Execution::step(Execution::plan($card->release_id), $current['step']);
-        $previousScan = StationTerminalWork::stepState($station, $card, $step)->where('presented_session', $session)->value('scanned_at');
-        if ($this->recentScan($previousScan)) {
+        $previousScan = $this->lastPresentation($station, $card, $session, $current['step'], $current['cycle'])?->scanned_at;
+        if (! $sealed && $this->recentScan($previousScan)) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $current);
         }
         Execution::require($current['waiting'] === null, $current['waiting'] ?? '');
         if ($current['mode'] === 'fqc') {
-            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
+            $this->present($station, $card, $step, $actor, $session);
 
             return $this->result('quality', '设备已核对，请逐项确认成品检验。', $unit, $current);
         }
         if ($current['mode'] === 'inspection_hold') {
-            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
+            $this->present($station, $card, $step, $actor, $session);
 
             return $this->result('inspection_held', __('The unit is on hold for process inspection.'), $unit, $current);
         }
@@ -166,29 +177,89 @@ class StationTerminalExecution
                 || ($current['next']['mutual_available'] ?? false)
                 || ($current['next']['independent_available'] ?? false)
                 || ($current['next']['review_pending'] ?? false)) {
-                $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
+                $this->present($station, $card, $step, $actor, $session);
 
                 return $this->result('signer', '设备已核对，请核对并签认当前责任项。', $unit, $current);
             }
-            $this->production->startTerminal($unit, $step['number'], $station->id, $actor, shiftSupport: true);
-            $this->saveState($station, $card, $step, ['presented_by' => $actor->id, 'presented_session' => $session]);
 
-            return $this->result('started', $current['mode'] === 'confirm_label' ? '实物 SN 已确认，工序已开工。' : '已登记本台工序开工。', $unit, $current);
+            return $this->startJob($unit, $card, $step, $current, $station, $actor, $session);
         }
 
-        $this->saveState($station, $card, $step, ['finish_requested_by' => $actor->id, 'finish_session' => $session,
-            'presented_by' => $actor->id, 'presented_session' => $session]);
+        if (($current['next']['kind'] ?? null) !== 'finish') {
+            $blockers = $this->pendingActions($current);
 
-        return $this->completeIfReady($unit, $station, $actor, $step['number'], $session)
-            ?? $this->result('pending', '已登记完工回扫。请完成当前作业要求。', $unit, $current);
+            return $this->result('not_ready', '当前待办：'.implode('、', $blockers).'。请补齐后再回扫本台 SN 完工。', $unit, $current)
+                + ['blockers' => $blockers];
+        }
+
+        $this->present($station, $card, $step, $actor, $session);
+        StationTerminalWork::stepState($station, $card, $step)
+            ->update(['finish_requested_by' => $actor->id, 'finish_session' => $session]);
+        if ($step['traveler']['pack_to_stock'] ?? false) {
+            return $this->result('pending', '已核对本台包装，请扫描成品库位。', $unit, $current);
+        }
+
+        $result = $this->completeIfReady($unit, $station, $actor, $step['number'], $session);
+        Execution::require($result !== null, '工序状态已变化，请刷新后重新扫描本台 SN。');
+
+        // Only the finishing session needs a short debounce marker after presentations are cleared.
+        StationTerminalWork::stepState($station, $card, $step)
+            ->update(['presented_session' => $session, 'scanned_at' => now()->format('Y-m-d H:i:s.u')]);
+
+        return $result;
+    }
+
+    private function pendingActions(array $job): array
+    {
+        $gate = $job['inspection']['gate'] ?? [];
+        $roles = array_column([...($gate['missing_signatures'] ?? []), ...($gate['stale_signatures'] ?? [])], 'role_type');
+        $pending = [];
+        if (collect($job['materials'] ?? [])->contains(fn ($row) => $row['invalid'] || $row['installed'] !== $row['required'])) {
+            $pending[] = '未绑齐合格物料';
+        }
+        if (! empty($gate['missing_items']) || in_array('self', $roles, true)) {
+            $pending[] = '待录自检或签名';
+        }
+        if (! empty($gate['missing_photos']) || ! empty($gate['invalid_evidence'])) {
+            $pending[] = '待补检验照片';
+        }
+        if (! empty($gate['ng_items']) || ! empty($gate['ng_ipqc_items'])) {
+            $pending[] = '待处理不合格项';
+        }
+        if (! empty($gate['missing_ipqc_items'])) {
+            $pending[] = '待 IPQC 复核';
+        }
+        if (in_array('supervisor', $roles, true)) {
+            $pending[] = '待主管签核';
+        }
+        if (in_array('mutual', $roles, true)) {
+            $pending[] = '待互检';
+        }
+        if (collect($job['actions'] ?? [])->contains(fn ($row) => $row['kind'] === 'pack_to_stock' && ! $row['recorded'])) {
+            $pending[] = '待包装封箱或封托';
+        }
+        if ($pending === [] || ($job['next']['kind'] ?? null) !== InspectionDefinition::KIND) {
+            $pending[] = $job['next']['name'] ?? '待完成当前作业';
+        }
+
+        return $pending;
+    }
+
+    private function startJob(SerialUnit $unit, object $card, array $step, array $job, Workstation $station, User $actor, string $session): array
+    {
+        $takeover = $this->production->startTerminal($unit, $step['number'], $station->id, $actor, shiftSupport: true, session: $session);
+        $this->present($station, $card, $step, $actor, $session);
+        $message = $job['mode'] === 'confirm_label' ? '实物 SN 已确认，工序已开工。' : '已登记本台工序开工。';
+
+        return $this->result('started', $takeover ? '原会话已结束，已接手本台工序。' : $message, $unit, $job);
     }
 
     public function action(Workstation $station, User $actor, Request $request, array $data, string $session): array
     {
         if (in_array($data['kind'], ['preparation', 'issue_label', 'launch_process'], true)) {
-            return $this->orderAction($station, $actor, $data);
+            return $this->orderAction($station, $actor, $data, $request->attributes->get('stationTerminal'), $session);
         }
-        $unit = $this->lockUnit($data['unit'], $station, $actor);
+        $unit = $this->lockUnit($data['unit'], $station, $actor, $data['kind'] === 'store' ? $data['step'] : null);
         if ($data['kind'] === 'inspection_revoke_token') {
             $this->photoTokens->revokeToken($data['token_id'], $unit, $data['step'], $data['cycle'], $actor, shiftSupport: true);
 
@@ -372,10 +443,70 @@ class StationTerminalExecution
         return ($job['mine'] ?? false) || (($checker || $heldPhoto) && ($job['presented'] ?? false));
     }
 
-    private function orderAction(Workstation $station, User $actor, array $data): array
+    private function preparationResult(SerialUnit $unit, array $job, StationTerminal $terminal, string $session): array
     {
+        $payload = ['terminal_id' => $terminal->id, 'session_hash' => $session, 'station_id' => $terminal->workstation_id,
+            'unit_id' => $unit->id, 'serial' => $unit->serial_no, 'order_id' => $unit->work_order_id,
+            'release_id' => $job['release'], 'preparation' => $job['preparation']['id'], 'expires_at' => now()->addSeconds(180)->timestamp];
+
+        return $this->result('preparation_required', '本工单尚有贴码前工单准备待确认。', $unit, $job) + [
+            'order_id' => $unit->work_order_id, 'release' => $job['release'], 'preparation' => $job['preparation'],
+            'continuation_token' => Crypt::encryptString(Execution::json($payload)),
+        ];
+    }
+
+    private function continuePreparation(Workstation $station, User $actor, array $data, StationTerminal $terminal, string $session): array
+    {
+        Execution::authorize($actor, Execution::OPERATE);
+        try {
+            $token = json_decode(Crypt::decryptString($data['continuation_token']), true, flags: JSON_THROW_ON_ERROR);
+        } catch (DecryptException|\JsonException) {
+            $token = null;
+        }
+        $rescan = '续办凭证已过期或作业状态已变化，请重新扫描实物 SN。';
+        Execution::require(($token['terminal_id'] ?? null) === $terminal->id && ($token['session_hash'] ?? null) === $session
+            && ($token['station_id'] ?? null) === $station->id && ($token['order_id'] ?? null) === (int) $data['order_id']
+            && ($token['release_id'] ?? null) === (int) $data['release'] && ($token['preparation'] ?? null) === $data['preparation']
+            && ($token['expires_at'] ?? 0) > now()->timestamp, $rescan);
+        $order = Execution::order($data['order_id'], $actor, lock: true, shiftSupport: true);
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+            ->lockForUpdate()->find($token['unit_id']);
+        Execution::require($unit && $order->line_id === $station->line_id && $unit->serial_no === $token['serial']
+            && $order->execution_release_id === $token['release_id'] && $token['expires_at'] > now()->timestamp, $rescan);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $label = $this->labels->record($card);
+        $current = $this->work->pendingPreparation($card, $plan, $station, $actor);
+        Execution::require($label && ! $label->confirmed_at && $card->release_id === $token['release_id']
+            && ($current['id'] ?? null) === $data['preparation'], '工单准备或贴码已由他端办理，请重新扫描实物 SN。');
+        Execution::require($current['station_allowed'], '请到以下工位办理工单准备：'.implode('、', $current['required_station_names']).'。');
+        Execution::eligible($unit, $card);
+        app(WorkOrderPreparation::class)->complete($order, $card->release_id, $current['id'], $station->id, $actor, shiftSupport: true);
+        $job = $this->work->forUnit($unit, $station, $actor, session: $session);
+        if (($job['mode'] ?? null) === 'preparation_required') {
+            return $this->preparationResult($unit, $job, $terminal, $session);
+        }
+        if (($job['mode'] ?? null) !== 'confirm_label') {
+            return $this->result('recorded', '工单准备已确认，请到有权贴码的工位重新扫描实物 SN。');
+        }
+        $step = Execution::unitStep($plan, $job['step']);
+        if (StationTerminalWork::usesLaborClock($step) && DB::table('execution_time_segments')->where('user_id', $actor->id)
+            ->whereNull('ended_at')->whereNull('superseded_at')->where('shift_ends_at', '>', now())->exists()) {
+            return $this->result('recorded', '工单准备已确认，请先完成在制设备作业，再重新扫描实物 SN。');
+        }
+        Execution::require($job['waiting'] === null, $job['waiting'] ?? '');
+        $this->labels->confirm($unit, $station->id, $unit->serial_no, $actor, shiftSupport: true);
+
+        return $this->startJob($unit, $card, $step, $job, $station, $actor, $session);
+    }
+
+    private function orderAction(Workstation $station, User $actor, array $data, StationTerminal $terminal, string $session): array
+    {
+        if ($data['kind'] === 'preparation' && isset($data['continuation_token'])) {
+            return $this->continuePreparation($station, $actor, $data, $terminal, $session);
+        }
         $order = $this->work->orders($station, $actor)->whereKey($data['order_id'])->lockForUpdate()->firstOrFail();
-        $desk = $this->work->desk($station, $actor);
+        $desk = $this->work->desk($station, $actor, session: $session);
         $job = $desk['job'] === null ? $this->work->orderJob($order, $station, $actor) : null;
         Execution::require($job && $job['order_id'] === $order->id && $job['mode'] === $data['kind'] && ! $job['waiting']
             && $job['release'] === (int) $data['release'],
@@ -414,7 +545,7 @@ class StationTerminalExecution
     {
         Execution::require($job['mine'] && $job['finish_requested'], '请先回扫本台实物编号确认包装完工。');
         $inputs = $job['inputs'];
-        app(FinishedGoodsService::class)->store($unit, $code, $actor,
+        app(FinishedGoodsService::class)->storePackage($unit, $code, $actor,
             $inputs['checks'] ?? [], $inputs['records'] ?? [], $inputs['feeders'] ?? [], $station->id);
 
         return $this->result('completed', '包装完工并已登记成品入库。', $unit, $job);
@@ -429,8 +560,6 @@ class StationTerminalExecution
         $inputs = $job['inputs'];
         $this->production->finish($unit, $number, $station->id, $inputs['checks'] ?? [], $actor,
             $inputs['feeders'] ?? [], $inputs['records'] ?? [], shiftSupport: true);
-        StationTerminalWork::stepState($station, Execution::card($unit), ['number' => $number])
-            ->update(['finish_requested_by' => null, 'finish_session' => null]);
 
         return $this->result('completed', '本台工序已完工。', $unit, $job);
     }
@@ -468,13 +597,28 @@ class StationTerminalExecution
             ->update(['inputs' => Execution::json([...$job['inputs'], ...$inputs])]);
     }
 
-    private function saveState(Workstation $station, object $card, array $step, array $values): void
+    private function present(Workstation $station, object $card, array $step, User $actor, string $session): void
     {
-        DB::table('station_terminal_step_state')->upsert([[
-            'workstation_id' => $station->id, 'card_id' => $card->id, 'step_no' => $step['number'],
-            'cycle' => Execution::stepCycle($card, $step['number']), 'scanned_at' => now()->format('Y-m-d H:i:s.u'),
-            ...$values,
-        ]], ['workstation_id', 'card_id', 'step_no', 'cycle'], ['scanned_at', ...array_keys($values)]);
+        $key = ['workstation_id' => $station->id, 'card_id' => $card->id, 'step_no' => $step['number'],
+            'cycle' => Execution::stepCycle($card, $step['number'])];
+        $now = now()->format('Y-m-d H:i:s.u');
+        DB::table('station_terminal_step_state')->insertOrIgnore([...$key, 'scanned_at' => $now]);
+        DB::table('station_terminal_presentations')->upsert([[
+            ...$key, 'session_hash' => $session, 'user_id' => $actor->id, 'scanned_at' => $now, 'created_at' => $now, 'updated_at' => $now,
+        ]], [...array_keys($key), 'session_hash'], ['user_id', 'scanned_at', 'updated_at']);
+    }
+
+    private function lastPresentation(Workstation $station, object $card, string $session, ?int $step = null, ?int $cycle = null): ?object
+    {
+        $where = ['workstation_id' => $station->id, 'card_id' => $card->id];
+        if ($step !== null) {
+            $where += ['step_no' => $step, 'cycle' => $cycle];
+        }
+        $fields = ['step_no', 'cycle', 'scanned_at'];
+
+        return DB::table('station_terminal_presentations')->where($where)->where('session_hash', $session)->select($fields)
+            ->unionAll(DB::table('station_terminal_step_state')->where($where)->where('presented_session', $session)->select($fields))
+            ->latest('scanned_at')->first();
     }
 
     private function repeatsLastScan(Workstation $station, object $card, array $data, string $session): ?array
@@ -484,10 +628,7 @@ class StationTerminalExecution
         }
 
         // The previous operation can still be scanned twice after work has moved off this station.
-        $previous = DB::table('station_terminal_step_state')->where([
-            'workstation_id' => $station->id, 'card_id' => $card->id, 'presented_session' => $session,
-        ])->when(isset($data['selected_step']), fn ($query) => $query->where('step_no', $data['selected_step'])->where('cycle', $data['selected_cycle']))
-            ->latest('scanned_at')->first(['step_no', 'cycle', 'scanned_at']);
+        $previous = $this->lastPresentation($station, $card, $session, $data['selected_step'] ?? null, $data['selected_cycle'] ?? null);
 
         return $previous ? $this->repeatFocus($card, (int) $previous->step_no, (int) $previous->cycle, $previous->scanned_at) : null;
     }
@@ -506,10 +647,7 @@ class StationTerminalExecution
 
         $step = (int) $data[$prefix.'step'];
         $cycle = (int) $data[$prefix.'cycle'];
-        $previousScan = DB::table('station_terminal_step_state')->where([
-            'workstation_id' => $station->id, 'card_id' => $card->id, 'presented_session' => $session,
-            'step_no' => $step, 'cycle' => $cycle,
-        ])->value('scanned_at');
+        $previousScan = $this->lastPresentation($station, $card, $session, $step, $cycle)?->scanned_at;
 
         return $this->repeatFocus($card, $step, $cycle, $previousScan);
     }
@@ -536,12 +674,16 @@ class StationTerminalExecution
         return $job;
     }
 
-    private function lockUnit(int $id, Workstation $station, User $actor): SerialUnit
+    private function lockUnit(int $id, Workstation $station, User $actor, ?int $storageStep = null): SerialUnit
     {
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)
             ->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))->find($id);
         Execution::require($unit !== null, '扫描的设备不属于本工位可执行的工单。');
         Execution::order($unit->work_order_id, $actor, shiftSupport: true);
+        if ($storageStep !== null && $unit->packed_at
+            && (RouteRequirements::packStep(Execution::plan(Execution::card($unit)->release_id))['number'] ?? null) === $storageStep) {
+            return app(FinishedGoodsService::class)->lockPackage($unit, $actor)->find($id);
+        }
 
         return SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($id);
     }

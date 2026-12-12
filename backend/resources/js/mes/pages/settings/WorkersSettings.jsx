@@ -75,6 +75,7 @@ function WorkerRoster() {
     if (page > 1) params.set('page', page);
     const resource = useSettingsResource(params.size ? `workers?${params}` : 'workers');
     const { items = [], lines = [], crafts = [], can_manage_workers: canManage = false } = resource.data?.data ?? {};
+    const unsignedLines = lines.filter((line) => line.is_active !== false && line.material_signer_count === 0);
 
     function filter(next) {
         setFilters(next);
@@ -101,6 +102,7 @@ function WorkerRoster() {
         { key: 'lines', label: '所属产线', value: (row) => row.lines?.map(({ name }) => name).join('、') || '未分配' },
         { key: 'badge_assigned', label: '工牌状态', render: (row) => <div className="flex flex-wrap gap-1">
             <Badge tone={row.badge_assigned ? 'ok' : 'neutral'}>{row.badge_assigned ? '已生效' : '未发牌'}</Badge>
+            <Badge tone={row.has_pin ? 'ok' : 'neutral'}>{row.has_pin ? '已设签名 PIN' : '未设 PIN'}</Badge>
             {row.workbench_login_enabled && <Badge tone="teal">兼工作台</Badge>}
         </div> },
         { key: 'purposes', label: '工牌用途', value: (row) => purposes.filter(([key]) => row[key]).map(([, label]) => label).join('、') || '—' },
@@ -113,7 +115,7 @@ function WorkerRoster() {
             <Button variant="secondary" onClick={() => open('edit', row)}>{canManage ? '权限与工牌' : '配置特殊技能'}</Button> },
     ];
     const meta = resource.data?.meta;
-    return <Card title="工人名册" className="grid gap-3" actions={canManage && <div className="mes-button-row">
+    const roster = <Card title="工人名册" className="grid gap-3" actions={canManage && <div className="mes-button-row">
         <Button onClick={() => open('create')}><Plus size={16} aria-hidden="true" />录入工人</Button>
         <Button variant="secondary" onClick={() => open('batch')}>批量录入工人</Button>
     </div>}>
@@ -146,6 +148,12 @@ function WorkerRoster() {
         {(dialog?.kind === 'lines' || dialog?.kind === 'crafts') && <BatchAssignment kind={dialog.kind} canManage={canManage}
             userIds={selected} items={dialog.kind === 'lines' ? lines : crafts} onClose={() => setDialog(null)} onSaved={saved} />}
     </Card>;
+    return <div className="mes-stack">
+        {unsignedLines.length > 0 && <InlineAlert tone="warning" title={`以下产线缺少物料签收人：${unsignedLines.map((line) => line.name).join('、')}`}>
+            至少为 1 名工人勾选“产线物料签收”并启用工牌，否则该产线领料后无法签收装料。
+        </InlineAlert>}
+        {roster}
+    </div>;
 }
 
 export default function WorkersSettings({ initialTab = 'roster' }) {

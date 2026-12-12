@@ -245,16 +245,19 @@ class StationBadgeAccess
                 $badge = StationBadge::firstOrCreate(['user_id' => $userId], [
                     'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id,
                 ]);
+                $created = $badge->wasRecentlyCreated;
                 $badge = StationBadge::lockForUpdate()->findOrFail($badge->id);
                 $fingerprint = $this->fingerprint($user->tenant_id, $code);
                 if ($badge->fingerprint === $fingerprint && $badge->worker_id === $user->worker_id) {
+                    $badge->increment('issued_version');
+
                     return;
                 }
-
                 $replacing = $badge->fingerprint !== null;
-                $badge->update([
+                $badge->forceFill([
+                    'issued_version' => $created ? 1 : $badge->issued_version + 1,
                     'tenant_id' => $user->tenant_id, 'worker_id' => $user->worker_id, 'fingerprint' => $fingerprint,
-                ]);
+                ])->save();
                 $this->closeUserTerminal($userId, 'badge_replaced');
                 $this->audit($badge, $replacing ? 'badge_replaced' : 'badge_assigned', $admin->id, $userId);
             }, 3);
@@ -503,11 +506,62 @@ class StationBadgeAccess
             }, 3));
     }
 
-    public function signingUser(?int $tenantId, string $code): ?User
+    public function secondarySigner(StationTerminal $terminal, array $data): User
+    {
+        $identifying = ! isset($data['signer_id']);
+        if ($identifying) {
+            $key = 'secondary-identify:'.$terminal->id;
+            if (RateLimiter::hit($key, 60) > self::BADGE_ATTEMPTS_PER_MINUTE) {
+                $this->rejectScanLimit($key);
+            }
+        }
+        $users = User::where('tenant_id', $terminal->tenant_id)->where('account_type', 'user');
+        if ($identifying && $data['method'] === 'badge') {
+            $signer = $this->signingUser($terminal->tenant_id, $data['badge_code'], secondary: true);
+        } elseif ($identifying) {
+            $signer = $users->where('username', $data['username'])->first();
+        } else {
+            $signer = $users->find($data['signer_id']);
+        }
+        abort_unless($signer && $signer->isUserAccount() && ! $signer->force_password_change
+            && ($signer->worker_id === null || $this->hasActiveWorker($signer))
+            && $this->hasLineAccess($signer, $terminal), 403, '次签人账号不可用或未获本产线授权。');
+        abort_if((int) $terminal->active_user_id === $signer->id, 403, '次签人须与在岗主操作人不同。');
+        Execution::authorize($signer, match ($data['kind']) {
+            'ipqc' => Execution::QUALITY, 'supervisor' => Execution::SUPERVISE, 'fqc' => Execution::FINAL,
+        });
+        if (! $identifying && $data['badge_id'] !== null) {
+            $badge = $signer->stationBadge()->where('tenant_id', $terminal->tenant_id)->where('worker_id', $signer->worker_id)
+                ->whereNotNull('fingerprint')->where('issued_version', $data['badge_issued_version'])->sharedLock()->find($data['badge_id']);
+            abort_unless($badge, 409, '次签工牌已变更，请重新刷卡核验。');
+            $signer->setRelation('stationBadge', $badge);
+        }
+
+        if (! $identifying) {
+            // Match scan()'s badge-before-terminal order. Reject a transfer even if the desk is empty again.
+            $locked = StationTerminal::where('tenant_id', $terminal->tenant_id)->where('token_hash', $terminal->token_hash)
+                ->where('bound_at', '>', now()->subDays(self::BINDING_DAYS))->lockForUpdate()->find($terminal->id);
+            abort_unless($locked && $locked->revision === $terminal->revision && $locked->session_id === $terminal->session_id
+                && $locked->active_user_id === $terminal->active_user_id && $locked->workstation_id === $terminal->workstation_id
+                && $this->station($locked) && (! $locked->active_user_id || $this->currentUser($locked, persist: false)),
+                409, '终端或主操作人已变化，请重新核验身份。');
+        }
+
+        return $signer;
+    }
+
+    public function signingUser(?int $tenantId, string $code, bool $secondary = false): ?User
     {
         $badge = StationBadge::where('tenant_id', $tenantId)->where('fingerprint', $this->fingerprint($tenantId, $code))->first();
 
-        return $badge ? $this->badgeUser($badge, $tenantId, forSigning: true) : null;
+        if (! $badge) {
+            return null;
+        }
+        $user = $secondary
+            ? User::where('tenant_id', $tenantId)->where('worker_id', $badge->worker_id)->find($badge->user_id)
+            : $this->badgeUser($badge, $tenantId, forSigning: true);
+
+        return $user?->setRelation('stationBadge', $badge);
     }
 
     private function badgeUser(StationBadge $badge, ?int $tenantId, bool $forSigning = false): ?User
@@ -560,6 +614,18 @@ class StationBadgeAccess
                 $at = $at->min(now()->setTimestamp($cutoff));
             }
             $this->time->leaveStation($terminal->workstation_id, $actor, $at, $reason);
+        }
+
+        if ($terminal->session_id) {
+            $session = hash('sha256', $terminal->session_id);
+            $state = DB::table('station_terminal_step_state')->where('workstation_id', $terminal->workstation_id);
+            (clone $state)->where('owner_session', $session)->update([
+                'owner_user_id' => null, 'owner_session' => null, 'finish_requested_by' => null, 'finish_session' => null,
+            ]);
+            (clone $state)->where('finish_session', $session)->update(['finish_requested_by' => null, 'finish_session' => null]);
+            (clone $state)->where('presented_session', $session)->update(['presented_session' => null, 'presented_by' => null]);
+            DB::table('station_terminal_presentations')->where('workstation_id', $terminal->workstation_id)
+                ->where('session_hash', $session)->delete();
         }
 
         $this->audit($terminal, $reason, $actor?->id, $terminal->active_user_id);

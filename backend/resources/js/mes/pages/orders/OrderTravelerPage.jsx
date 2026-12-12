@@ -680,15 +680,17 @@ function formatSpecLine(item) {
     return `${item.unit ? `${item.unit} · ` : ''}${range ? `限值 ${range} · ` : ''}最多 ${item.precision ?? 6} 位小数`;
 }
 
-function SupervisorSignFields() {
-    const [method, setMethod] = useState('session');
+function PersonalSignFields({ supervisor, reauth = false }) {
+    const [method, setMethod] = useState(reauth ? 'password' : 'session');
+    const signer = supervisor ? '主管' : '互检人员';
     return <>
-        <Select name="quality_method" label="主管签署核验方式" value={method} onChange={(event) => setMethod(event.target.value)}
-            options={[{ value: 'session', label: '当前登录会话' }, { value: 'password', label: '个人密码' },
-                { value: 'pin', label: '个人 PIN' }, { value: 'badge', label: '员工卡' }]} />
-        {method === 'badge' && <Input name="badge_code" label="主管工牌" scanner required maxLength={100} />}
+        <Select name="quality_method" label={`${signer}签署核验方式`} value={method} onChange={(event) => setMethod(event.target.value)}>
+            {!reauth && <option value="session">当前工作台本人会话</option>}
+            <option value="password">个人密码</option>
+            <option value="pin">个人 PIN</option>
+        </Select>
         {['password', 'pin'].includes(method) && <Input name="quality_credential"
-            label={method === 'pin' ? '主管个人 PIN' : '主管个人密码'} type="password" autoComplete="off" required maxLength={512} />}
+            label={`${signer}${method === 'pin' ? '个人 PIN' : '个人密码'}`} type="password" autoComplete="off" required maxLength={512} />}
     </>;
 }
 
@@ -955,6 +957,8 @@ function InspectionHistory({ state, setPreview }) {
 }
 
 function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }) {
+    const auth = useAuth();
+    const personalMutual = ['admin', 'supervisor'].includes(auth.role) && !auth.user?.badge_assigned;
     const [draft, setDraft] = useState({});
     const [ipqcDraft, setIpqcDraft] = useState({});
     const params = sheet.parameters;
@@ -1099,14 +1103,15 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                             <Button key={role} variant="secondary" onClick={() => setAction(actionConfig(
                                 'sign', roleLabel(role), <>
                                     {stationField}
-                                    {role === 'mutual' && <Input name="badge_code" label="互检人员工牌" scanner required maxLength={100} />}
-                                    {role === 'mutual' && params.mutual_reauth && <>
+                                    {role === 'mutual' && !personalMutual && <Input name="badge_code" label="互检人员工牌" scanner required maxLength={100} />}
+                                    {role === 'mutual' && !personalMutual && params.mutual_reauth && <>
                                         <Select name="quality_method" label="本人核验方式" options={[{ value: 'password', label: '个人密码' }, { value: 'pin', label: '个人 PIN' }]} />
                                         <Input name="quality_credential" label="互检人员的个人密码 / PIN" type="password" autoComplete="off" required maxLength={512} />
                                     </>}
-                                    {role === 'supervisor' && <SupervisorSignFields />}
+                                    {role === 'mutual' && personalMutual && <PersonalSignFields reauth={params.mutual_reauth} />}
+                                    {role === 'supervisor' && <PersonalSignFields supervisor />}
                                 </>, (values) => ({
-                                    quality_method: role === 'mutual' ? 'badge' : 'session',
+                                    quality_method: role === 'mutual' && !personalMutual ? 'badge' : 'session',
                                     ...values,
                                     action_id: sheet.id,
                                     role,

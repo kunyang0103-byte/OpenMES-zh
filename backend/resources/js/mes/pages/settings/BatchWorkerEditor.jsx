@@ -5,7 +5,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { validationMessage } from './CapabilitiesSettings.jsx';
-import { defaultAccess, WorkerAccessFields } from './WorkerFields.jsx';
+import { defaultAccess, WorkerAccessFields, WorkerPinField } from './WorkerFields.jsx';
 
 const fields = [
     ['employee_code', '工号', 50], ['name', '姓名', 255], ['badge_code', '自定义工牌码', 128], ['craftNames', '特殊技能'],
@@ -13,7 +13,7 @@ const fields = [
 const header = '工号,姓名,工牌码（留空默认同工号）,特殊技能（可选，顿号分隔）';
 const templateUrl = 'data:text/csv;charset=utf-8,' + encodeURIComponent(`\uFEFF${header}\r\n`);
 const labels = { employee_code: '工号', name: '姓名', badge_code: '工牌码', craft_ids: '特殊技能', line_ids: '所属产线',
-    can_operate_station: '工位作业', can_material_sign: '物料签收', workers: '工人列表' };
+    can_operate_station: '工位作业', can_material_sign: '物料签收', workers: '工人列表', default_pin: '统一默认签名 PIN' };
 const maxWorkers = 200;
 
 // Excel copies cells as TSV. CSV uploads may contain quoted commas, line breaks and escaped quotes.
@@ -126,7 +126,10 @@ export default function BatchWorkerEditor({ lines, crafts, onClose, onSaved }) {
         setBusy(true);
         try {
             const workers = submitted.map(({ row, number }) => workerPayload(row, number, crafts));
-            const result = await api(`${MES_API}/settings/workers/batch`, { method: 'POST', body: { ...access, issue_badge: true, workers } });
+            const defaultPin = new FormData(event.currentTarget).get('default_pin');
+            const result = await api(`${MES_API}/settings/workers/batch`, { method: 'POST', body: {
+                ...access, issue_badge: true, workers, ...(defaultPin ? { default_pin: defaultPin } : {}),
+            } });
             onSaved(`已批量录入 ${result.data.created_count} 名工人。`);
         } catch (failure) { setErrors(batchErrors(failure, submitted)); }
         finally { setBusy(false); }
@@ -137,6 +140,7 @@ export default function BatchWorkerEditor({ lines, crafts, onClose, onSaved }) {
             <fieldset disabled={busy} className="grid gap-3">
                 <legend className="mb-2 font-semibold">批次公共设置</legend>
                 <WorkerAccessFields lines={lines} crafts={crafts} value={access} onChange={setAccess} batch />
+                <WorkerPinField batch />
                 <div className="mes-button-row">
                     <Button variant="secondary" aria-pressed={mode === 'rows'} onClick={() => changeMode('rows')}>逐行录入</Button>
                     <Button variant="secondary" aria-pressed={mode === 'paste'} onClick={() => changeMode('paste')}>Excel / CSV 粘贴与上传</Button>

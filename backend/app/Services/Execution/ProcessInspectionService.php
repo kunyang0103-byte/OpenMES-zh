@@ -65,7 +65,8 @@ class ProcessInspectionService
             $step = Execution::readyStep($card, $plan, $stepNo);
             Execution::require($step !== null, __('The inspection operation is no longer available.'));
             app(StationAssignments::class)->at($unit, $card, $step, $actor, $station,
-                shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null);
+                shiftSupport: $shiftSupport, requireCraft: ! $mutual && $independentRole === null,
+                requireCertifications: $independentRole === null);
             if ($held) {
                 $failures = collect(json_decode($held->inspection_failures, true, flags: JSON_THROW_ON_ERROR));
                 Execution::require($failures->where('action_id', $actionId)->contains('item_id', $photoItem)
@@ -97,6 +98,10 @@ class ProcessInspectionService
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
                 independentRole: $ipqc ? 'ipqc' : null);
+            if (! $ipqc) {
+                $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
+                app(StepCrew::class)->assertStepCrewReady($unit, $card, $frozen, $actor, $shiftSupport);
+            }
             $changed = [];
             $ids = [];
             foreach ($values as $entry) {
@@ -319,19 +324,20 @@ class ProcessInspectionService
             if ($role === 'mutual') {
                 Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
             }
+            $badge = $role === 'mutual' ? UnitQualitySignature::badgeStamp($signer) : [];
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
             if ((clone $signature)->where(['signer_id' => $signer->id, 'payload_digest' => $digest])->exists()) {
                 return;
             }
             $signature->update(['invalidated_at' => now(), 'updated_at' => now()]);
-            DB::table(self::SIGNATURES)->insert([...$key, 'role_type' => $role,
+            DB::table(self::SIGNATURES)->insert([...$key, ...$badge, 'role_type' => $role,
                 'role_label' => $sheet[$role.'_role'] ?? match ($role) {
                     'self' => 'Self-check', 'mutual' => 'Mutual check', 'supervisor' => 'Supervisor',
                 },
                 'signer_id' => $signer->id, 'station_id' => $station, 'method' => $method, 'payload_digest' => $digest,
                 'signed_at' => now(), 'created_at' => now(), 'updated_at' => now()]);
             Execution::event($unit, $signer, 'inspection_signed', ['step' => $step, 'cycle' => $cycle, 'action_id' => $actionId,
-                'role' => $role, 'digest' => $digest, 'method' => $method], $station);
+                'role' => $role, 'digest' => $digest, 'method' => $method, ...$badge], $station);
         });
     }
 

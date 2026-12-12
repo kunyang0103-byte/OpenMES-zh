@@ -349,6 +349,8 @@ class PhaseOneQcCrewTest extends TestCase
         $this->sign('quality', 'mutual')->assertOk();
         $this->sign('supervisor', 'supervisor')->assertOk();
         $legacy = DB::table(ProcessInspectionService::RESULTS)->where('inspector_role', 'self')->sole();
+        $terminalHardening = require database_path('migrations/2026_12_12_100000_harden_terminal_ownership_and_badge_version.php');
+        $terminalHardening->down();
         $signatures = DB::table(ProcessInspectionService::SIGNATURES)->whereIn('role_type', ['self', 'mutual'])->orderBy('id')->get();
         $migration = require database_path('migrations/2026_12_10_110000_extend_inspections_and_crew_safety_tables.php');
         $migration->down();
@@ -359,9 +361,10 @@ class PhaseOneQcCrewTest extends TestCase
         $this->assertInsertRejected(ProcessInspectionService::RESULTS, (array) DB::table(ProcessInspectionService::RESULTS)->sole());
         $this->assertInsertRejected(ProcessInspectionService::SIGNATURES, [...(array) $signatures[0], 'role_type' => 'supervisor']);
         $migration->up();
+        $terminalHardening->up();
         $this->assertTrue(Schema::hasTable(StepCrew::TABLE));
         $this->assertDatabaseHas(ProcessInspectionService::RESULTS, ['id' => $legacy->id, 'inspector_role' => 'self']);
-        $this->assertEquals($signatures, DB::table(ProcessInspectionService::SIGNATURES)->orderBy('id')->get());
+        $this->assertEquals($signatures, DB::table(ProcessInspectionService::SIGNATURES)->orderBy('id')->get(array_keys((array) $signatures[0])));
         $this->record('quality', ['length' => '2.02'], 'ipqc')->assertOk();
         $this->sign('supervisor', 'supervisor')->assertOk();
         $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, ['role_type' => 'supervisor', 'invalidated_at' => null]);
@@ -523,5 +526,21 @@ class PhaseOneQcCrewTest extends TestCase
     private function person(string $role): User
     {
         return $this->fixture['users'][$role];
+    }
+
+    public function test_supervised_sheet_requires_a_guardian_when_recording_and_again_after_checkout(): void
+    {
+        $this->launch($this->verifiedSheet(), ['min_operators' => 2], timed: true);
+        $this->execute('start')->assertOk();
+        $member = $this->person('quality');
+        $guardian = ['method' => 'password', 'credential' => ProcessInspectionFixture::PASSWORD,
+            'role' => 'guardian', 'user_id' => $member->id];
+        $this->record('operator', ['length' => '2.05'])->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->execute('crew-checkin', $guardian)->assertOk();
+        $this->record('operator', ['length' => '2.05'])->assertOk();
+        $this->travel(1)->minutes();
+        $this->execute('crew-checkout', ['user_id' => $member->id])->assertOk();
+        $blocked = $this->record('operator', ['length' => '2.07'])->assertUnprocessable();
+        $this->assertStringContainsString('监护人', $blocked->json('message'));
     }
 }

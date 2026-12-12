@@ -9,6 +9,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 工位终端常驻显示 SOP 分栏，操作员可边作业边查看指导图。点开缩略图后，可在灯箱中缩放、拖动和切换原图。
+- 扫描实物 SN 时，终端会列出贴码前尚未完成的工单准备项。本站可办理时，逐项确认后可继续贴码开工。需换站时，终端会提示可办理的工位。
+- 质检员、主管和终检员可在原终端分别完成 IPQC 复核、主管签核和 FQC 放行。现场次签保留主操作人的在岗会话和作业权。
+- 管理员可为车间工人设置或清除 4–8 位签名 PIN，批量建档时可设置默认 PIN。未开通工作台密码登录的工人也能刷工牌并用 PIN 完成互检签名。
+- 车间工人名册会标出没有物料签收人的产线。账号列表显示直接授权与角色继承合并后的有效权限。
 - OpenMES v2 has an opt-in React workspace at `/mes` with sign-in, station terminal, wallboard, and mobile photo upload screens. Set `MES_UI_DEFAULT=mes` to make it the default entry point.
 - Published routes can require structured process inspections with item tolerances, photo evidence, and independent signatures. Failed inspections can enter rework and retain their original records and photos for review.
 - Routes can launch units on a process serial number and bind the final serial at a configured operation while preserving unit genealogy.
@@ -24,11 +29,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- 简化扫码流程。普通工序开工时自动记录已展示且无需确认的指导内容。回扫 SN 时若仍有待办，终端会列出缺少的物料、照片或签核，补齐后再回扫完工。
+- Step 90 等要求安全监护的多人作业工序提前核验到岗情况。录入作业或自检记录前，须有另一名具备有效资质的监护人签到，并满足最低人数要求。
+- 主管可从班报工时段一键发起补正，自动带入工序执行记录 `pass_id`、工时段编号、设备序列号、人员和起止时间，填写原因后提交给其他主管审批。
+- 工艺工程师可维护特殊技能库并加载预设，人员技能分配仍由主管或管理员办理。
 - Station terminals wait for a device scan after badge-in and step completion, restore only the operator's own active unit on refresh, and report the blocking station, route step, or unit state in Simplified Chinese when an unavailable device is scanned.
 - Ordinary and critical stations use the same line access rules and check required crafts and valid certificates at each operation. Station types still match routes to stations. Personnel qualifications based on station type and secondary approval for critical stations are retired.
 
 ### Fixed
 
+- 非计时包装工序的作业权随在岗操作人和终端会话锁定，避免其他终端扫码抢占。封箱或封托后须由原操作人在本机回扫实物 SN，再扫库位入库。
+- 工艺路线设计器按点击顺序保存草稿，收到上一笔的新版本令牌后再提交下一笔，避免连续保存引发版本冲突。
+- 工艺 Excel 导入将检验表插入工序完工动作之前。领料表按物料、工序和供料方式合并明细，从 ERP BOM 切换到试制 BOM 前需确认。
 - Shared tools and line shift deletions stay in sync. MES shipping writes and replays use the same line access checks, and OEE excludes downtime reasons from other tenant scopes.
 - Standalone installations can view the production wallboard and manage shift staffing without a tenant record.
 - Process engineers can define operations, assign workstations and edit versioned routes from the native product and process-template pages. Delegated production setup follows their engineering permission and company scope.

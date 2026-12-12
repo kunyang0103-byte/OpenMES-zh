@@ -120,10 +120,12 @@ class ExecutionReplayAuthorization
                 $cycle = (int) ($data['cycle'] ?? Execution::stepCycle($card, $step['number']));
                 $actual = $assignments->atCycle($card, $step, $cycle);
                 abort_unless($actual === (int) $data['station_id'] || ($actual === null && $request->command() === 'return-station'), 403);
+                $independent = ($request->command() === 'sign' && ($data['role'] ?? null) === 'supervisor')
+                    || ($request->command() === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc');
                 $assignments->qualify($order, $step, (int) $data['station_id'], $actor,
                     shiftSupport: $stationActions,
-                    requireCraft: ! (($request->command() === 'sign' && in_array($data['role'] ?? null, ['mutual', 'supervisor'], true))
-                        || ($request->command() === 'record' && ($data['inspector_role'] ?? 'self') === 'ipqc')));
+                    requireCraft: ! $independent && ! ($request->command() === 'sign' && ($data['role'] ?? null) === 'mutual'),
+                    requireCertifications: ! $independent);
             }
         }
         foreach (array_filter([$request->route('workOrder'), $data['order_id'] ?? null, $data['target_order'] ?? null]) as $order) {

@@ -98,7 +98,9 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
 
         $headers = $this->terminal($this->stationB);
         $this->getJson('/station-terminal/work', $headers)->assertOk()->assertJsonPath('job', null)->assertJsonPath('queue', []);
-        $this->failedScan('CS-00001', $headers, '请先完成锁定工艺中的贴码前工单准备');
+        $preparation = $this->scan('CS-00001', $headers)->assertOk()->assertJsonPath('status', 'preparation_required')
+            ->assertJsonPath('job', null)->assertJsonPath('preparation.id', 'check-tools');
+        $this->assertNotEmpty($preparation->json('continuation_token'));
         $this->personal($this->operator);
         $this->postJson($path.'/preparations', [
             'release_id' => $order->execution_release_id, 'action_id' => 'check-tools', 'station_id' => $this->stationB->id,

@@ -57,6 +57,19 @@ class WorkerRoster
         return StationBadge::where('tenant_id', $actor->tenant_id)->whereNotNull('fingerprint');
     }
 
+    public function materialSignerCounts(User $actor): Collection
+    {
+        $grant = fn ($permissions) => $permissions->where('name', Execution::MATERIAL_SIGN);
+        $signers = $this->targets($actor)
+            ->whereHas('worker', fn ($worker) => $worker->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->whereHas('stationBadge', fn ($badge) => $badge->where('tenant_id', $actor->tenant_id)
+                ->whereNotNull('fingerprint')->whereColumn('station_badges.worker_id', 'users.worker_id'))
+            ->where(fn ($users) => $users->whereHas('permissions', $grant)->orWhereHas('roles.permissions', $grant));
+
+        return DB::table('line_user')->whereIn('user_id', $signers->select('id'))
+            ->groupBy('line_id')->selectRaw('line_id, count(distinct user_id) as total')->pluck('total', 'line_id');
+    }
+
     public function items(User $actor, ModelCollection $users): Collection
     {
         $users->load([
@@ -78,6 +91,7 @@ class WorkerRoster
             return [
                 'user_id' => $user->id, 'name' => $user->name, 'username' => $user->username,
                 'employee_code' => $user->worker?->code ?? $user->username,
+                'has_pin' => filled($user->pin),
                 'workbench_login_enabled' => $user->canLoginWorkbench(),
                 'line_ids' => $user->lines->modelKeys(), 'lines' => $user->lines->map(fn (Line $line) => $line->only('id', 'code', 'name')),
                 'craft_ids' => $crafts->pluck('id'), 'crafts' => $crafts,

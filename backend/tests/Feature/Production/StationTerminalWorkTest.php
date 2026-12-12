@@ -55,7 +55,7 @@ class StationTerminalWorkTest extends TestCase
         $this->admin = User::factory()->admin()->create(['account_type' => 'user']);
     }
 
-    public function test_scanned_label_starts_once_and_pending_check_completes_without_a_third_sn_scan(): void
+    public function test_scanned_label_starts_once_and_manual_check_requires_a_final_sn_scan(): void
     {
         $worker = $this->worker('70000001');
         $unit = $this->unit('TERMINAL-SN-01', true);
@@ -126,13 +126,13 @@ class StationTerminalWorkTest extends TestCase
         $this->scan('TERMINAL-SN-01', $session, $operation)->assertOk()->assertJsonPath('replayed', true);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
 
-        $pending = $this->scan('TERMINAL-SN-01', $session)->assertOk()->assertJsonPath('status', 'pending')
-            ->assertJsonPath('job.finish_requested', true);
-        $job = $pending->json('job');
+        $job = $this->assertNotReady($this->scan('TERMINAL-SN-01', $session));
         $this->postJson('/station-terminal/action', [
             'operation' => (string) Str::uuid(), 'kind' => 'manual', 'unit' => $unit->id, 'step' => $job['step'],
             'cycle' => $job['cycle'], 'release' => $job['release'], 'checks' => ['confirm_fixture'],
-        ], ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
+        ], ['X-Station-Session' => $session])->assertOk()->assertJsonPath('status', 'recorded')->assertJsonPath('job.next.kind', 'finish');
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_by' => $worker->id]);
         $this->assertDatabaseHas('execution_time_runs', ['state' => 'completed']);
         $this->assertDatabaseCount('execution_passes', 1);
@@ -394,7 +394,7 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
     }
 
-    public function test_refresh_keeps_an_explicit_finish_intent_pending_and_the_operator_can_cancel_it(): void
+    public function test_refresh_does_not_restore_a_premature_finish_request_and_final_scan_replay_is_scoped(): void
     {
         $worker = $this->worker('70000006');
         $unit = $this->unit('TERMINAL-CANCEL-FINISH', true);
@@ -406,16 +406,16 @@ class StationTerminalWorkTest extends TestCase
         $headers = ['X-Station-Session' => $session];
         $this->scan($unit->serial_no, $session)->assertJsonPath('status', 'started');
         $this->travel(2)->seconds();
-        $job = $this->scan($unit->serial_no, $session)->assertJsonPath('status', 'pending')->json('job');
+        $job = $this->assertNotReady($this->scan($unit->serial_no, $session));
         $focus = ['unit' => $unit->id, 'step' => $job['step'], 'cycle' => $job['cycle'], 'release' => $job['release']];
 
         app(UnitProductionService::class)->recordStationActions($unit, $job['step'], $this->station->id, ['confirm_fixture'], [], $worker);
         $this->getJson('/station-terminal/work?'.http_build_query($focus), $headers)->assertOk()
-            ->assertJsonPath('job.finish_requested', true)->assertJsonPath('job.next.kind', 'finish');
+            ->assertJsonPath('job.finish_requested', false)->assertJsonPath('job.next.kind', 'finish');
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
 
         $this->postJson('/station-terminal/action', $focus + ['kind' => 'cancel_finish', 'operation' => (string) Str::uuid()], $headers)
-            ->assertOk()->assertJsonPath('status', 'finish_cancelled')->assertJsonPath('job.finish_requested', false);
+            ->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->postJson('/station-terminal/action', $focus + ['kind' => 'continue', 'operation' => (string) Str::uuid()], $headers)
             ->assertUnprocessable();
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
@@ -429,7 +429,7 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($unit->serial_no, $session, $operation)->assertForbidden();
     }
 
-    public function test_station_skips_the_material_shortage_and_a_real_lot_scan_finishes_the_selected_unit(): void
+    public function test_station_skips_shortage_and_requires_sn_rescan_after_binding_the_last_lot(): void
     {
         $worker = $this->worker('70000003');
         $shortage = $this->unit('MATERIAL-SHORT', material: true, priority: 9);
@@ -449,15 +449,16 @@ class StationTerminalWorkTest extends TestCase
         $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.next.kind', 'material')
             ->assertJsonPath('job.next.materials.0.bound_identifiers', []);
         $this->travel(2)->seconds();
-        $pending = $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'pending');
-        $job = $pending->json('job');
+        $job = $this->assertNotReady($this->scan($ready->serial_no, $session));
         $lotScan = ['operation' => (string) Str::uuid(), 'code' => $lot->lot_number,
             'unit' => $ready->id, 'step' => $job['step'], 'cycle' => $job['cycle'], 'release' => $job['release']];
         $this->postJson('/station-terminal/scan', [...$lotScan, 'code' => 'WRONG-LOT'], ['X-Station-Session' => $session])->assertUnprocessable();
         $this->postJson('/station-terminal/scan', $lotScan, ['X-Station-Session' => $session])
-            ->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
+            ->assertOk()->assertJsonPath('status', 'material_saved')->assertJsonPath('job.next.kind', 'finish');
         $this->postJson('/station-terminal/scan', $lotScan, ['X-Station-Session' => $session])
             ->assertOk()->assertJsonPath('replayed', true);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_at' => null]);
+        $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
         $this->assertDatabaseHas('serial_unit_components', ['serial_unit_id' => $ready->id, 'material_lot_id' => $lot->id,
             'bound_by_id' => $worker->id, 'workstation_id' => $this->station->id]);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_by' => $worker->id]);
@@ -568,15 +569,15 @@ class StationTerminalWorkTest extends TestCase
 
     public function test_recent_scans_from_an_earlier_cycle_do_not_debounce_the_current_cycle(): void
     {
-        $this->worker('70000011');
+        $worker = $this->worker('70000011');
         $unit = $this->unit('TERMINAL-CURRENT-CYCLE');
         $this->pair();
         $session = $this->badge('70000011', 0)->assertOk()->json('worker.session_id');
         $card = Execution::card($unit);
         DB::table('execution_cards')->where('id', $card->id)->update(['cycle' => 2]);
-        DB::table('station_terminal_step_state')->insert([
+        DB::table('station_terminal_presentations')->insert([
             'workstation_id' => $this->station->id, 'card_id' => $card->id, 'step_no' => 1, 'cycle' => 1,
-            'scanned_at' => now(), 'presented_session' => hash('sha256', $session),
+            'scanned_at' => now(), 'session_hash' => hash('sha256', $session), 'user_id' => $worker->id,
         ]);
 
         $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.cycle', 2);
@@ -649,6 +650,14 @@ class StationTerminalWorkTest extends TestCase
             'ended_at' => now()->toDateTimeString()]);
         $this->assertDatabaseHas('execution_passes', ['card_id' => Execution::card($unit)->id, 'finished_at' => null]);
         $this->assertFalse($worker->lines()->whereKey($this->station->line_id)->exists());
+    }
+
+    private function assertNotReady(TestResponse $response): array
+    {
+        $response->assertOk()->assertJsonPath('status', 'not_ready')->assertJsonPath('job.finish_requested', false);
+        $this->assertNotEmpty($response->json('blockers'));
+
+        return $response->json('job');
     }
 
     private function worker(string $badge): User
@@ -945,7 +954,7 @@ class StationTerminalWorkTest extends TestCase
         $session = $this->badge('70000093', 0)->assertOk()->json('worker.session_id');
         $headers = ['X-Station-Session' => $session];
 
-        $this->scan($u1->serial_no, $session)->assertOk();
+        $this->scan($u1->serial_no, $session)->assertOk()->assertJsonPath('job.mine', true)->assertJsonPath('job.active', true);
         $focus1 = ['unit' => $u1->id, 'step' => 1, 'cycle' => 1, 'release' => $release];
         $carton = $this->postJson('/station-terminal/inline/packaging/cartons', ['focus' => $focus1, 'code' => 'CTN-SAME-WO'], $headers)
             ->assertCreated()->json('data.container.id');
@@ -953,14 +962,15 @@ class StationTerminalWorkTest extends TestCase
             ->assertOk()->assertJsonPath('data.package.carton_id', $carton);
 
         // Single operator can scan second unit of the same WO while carton is still open
-        $this->scan($u2->serial_no, $session)->assertOk();
+        $this->scan($u2->serial_no, $session)->assertOk()->assertJsonPath('job.mine', true)->assertJsonPath('job.active', true);
         $focus2 = ['unit' => $u2->id, 'step' => 1, 'cycle' => 1, 'release' => $release];
         $this->postJson('/station-terminal/inline/packaging/scan-unit', ['focus' => $focus2, 'serial' => $u2->serial_no, 'carton_id' => $carton], $headers)
             ->assertOk()->assertJsonPath('data.package.carton_id', $carton);
         $this->postJson("/station-terminal/inline/packaging/cartons/$carton/close", ['focus' => $focus2], $headers)->assertOk();
 
         // Rescan u2 to set finish_requested and put away entire carton in one FG bin scan
-        $this->scan($u2->serial_no, $session)->assertOk()->assertJsonPath('job.next.kind', 'store');
+        $this->scan($u2->serial_no, $session)->assertOk()->assertJsonPath('status', 'pending')
+            ->assertJsonPath('job.finish_requested', true)->assertJsonPath('job.next.kind', 'store');
         $this->postJson('/station-terminal/inline/packaging/put-away', ['focus' => $focus2, 'bin' => $bin->code, 'carton_id' => $carton], $headers)
             ->assertOk()->assertJsonPath('data.stock_document.status', 'posted');
 

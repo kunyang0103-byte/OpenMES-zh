@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { clearSessionCache } from './sopMediaCache.js';
 import { api, ApiError } from '../../lib/api.js';
 import { focusOf, isUncertain, readDesk, sessionKey, stationRoot } from './terminalApi.js';
 
@@ -13,7 +14,13 @@ export default function useStationDesk() {
     const writing = useRef(false);
 
     const update = useCallback((patch) => {
-        displayed.current = { ...displayed.current, ...patch };
+        const previous = displayed.current;
+        const current = { ...previous, ...patch };
+        if (sessionKey(previous.session) !== sessionKey(current.session)
+            || previous.desk?.job?.release !== current.desk?.job?.release) {
+            clearSessionCache(previous.session?.worker?.session_id);
+        }
+        displayed.current = current;
         setState(displayed.current);
     }, []);
     const report = useCallback((message, status = 'error', code = null) => {
@@ -38,11 +45,15 @@ export default function useStationDesk() {
             });
             if (!sameSession) setRetry(null);
             if (!session.worker || session.personal_login || session.worker.can_operate === false) return;
-            const focus = sameSession && previous.desk?.job?.unit ? focusOf(previous.desk.job) : {};
+            const prior = sameSession ? previous.desk : null;
+            const focus = prior?.status === 'preparation_required' ? { unit: prior.unit, ...prior.focus } : focusOf(prior?.job);
             const desk = await readDesk(session, focus, signal);
             if (!signal.aborted) update({ desk, error: null });
         } catch (error) {
-            if (!signal.aborted) update({ error });
+            if (!signal.aborted) {
+                if ([401, 403, 409].includes(error.status)) clearSessionCache(displayed.current.session?.worker?.session_id);
+                update({ error });
+            }
         } finally {
             if (read.current === controller) read.current = null;
         }
@@ -54,6 +65,7 @@ export default function useStationDesk() {
         const timer = setInterval(poll, 5000);
         document.addEventListener('visibilitychange', poll);
         return () => {
+            clearSessionCache(displayed.current.session?.worker?.session_id);
             clearInterval(timer);
             document.removeEventListener('visibilitychange', poll);
             read.current?.abort();
@@ -78,9 +90,15 @@ export default function useStationDesk() {
             }
             const result = await perform();
             if (apply && result && Object.hasOwn(result, 'job') && result.status !== 'choose') update({ desk: result });
-            if (result?.message || message) report(result?.message || message, 'success');
+            if (result?.status === 'not_ready') {
+                const blockers = (result.blockers ?? []).filter((item) => !result.message?.includes(item));
+                report([result.message || '当前还有待办，请补齐后再回扫。', ...blockers].join('\n'), 'warning');
+            } else if (result?.status === 'preparation_required') {
+                report(result.message || '请先完成工单准备。', 'warning');
+            } else if (result?.message || message) report(result?.message || message, 'success');
             return result;
         } catch (error) {
+            if ([401, 403].includes(error.status)) clearSessionCache(expected?.worker?.session_id);
             if (isUncertain(error) && recoverable) {
                 setRetry({ perform, message, expected, apply });
                 report('暂未收到操作结果。可用原请求编号重试。');

@@ -30,18 +30,23 @@ class AuthenticateStationBadge
             }
         }
 
-        $perform = function () use ($request, $next) {
-            $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))->lockForUpdate()->first();
+        $media = $request->isMethodSafe() && $request->routeIs('station-terminal.sop-media', 'station-terminal.reference-photo', 'mes-inline.evidence');
+        $secondary = $request->routeIs('station-terminal.secondary-sign.*');
+        $perform = function () use ($request, $next, $media, $secondary) {
+            $lock = ! $media && ! $secondary;
+            $terminal = $this->badges->binding($request->cookie(StationBadgeAccess::COOKIE))
+                ->when($lock, fn ($query) => $query->lockForUpdate())->first();
             if (! $terminal || ! $this->badges->station($terminal)) {
                 return response()->json(['message' => '此浏览器尚未绑定有效工位。'], 403);
             }
-            $actor = $this->badges->currentUser($terminal);
-            if (! $actor) {
+            $actor = $this->badges->currentUser($terminal, persist: ! $media && ! $secondary);
+            if (! $actor && (! $secondary || $terminal->active_user_id !== null)) {
                 return response()->json(['message' => '请在工位刷本人卡。'], 401);
             }
 
             $writing = ! $request->isMethodSafe();
-            if (($writing || $request->hasHeader('X-Station-Session')) && $request->header('X-Station-Session') !== $terminal->session_id) {
+            if (($media && ! filled($terminal->session_id))
+                || (($writing || $media || $request->hasHeader('X-Station-Session')) && $request->header('X-Station-Session') !== $terminal->session_id)) {
                 return response()->json(['message' => '工位人员已变化，请重新确认当前作业。'], 409);
             }
 
@@ -51,7 +56,7 @@ class AuthenticateStationBadge
             Auth::shouldUse('station-badge');
             try {
                 $response = $next($request);
-                if ($writing && $response->isSuccessful()) {
+                if ($writing && ! $secondary && $response->isSuccessful()) {
                     $this->badges->refresh($terminal, $actor);
                 }
                 $response->headers->set('Cache-Control', 'private, no-store');
@@ -62,6 +67,11 @@ class AuthenticateStationBadge
                 Auth::shouldUse($defaultGuard);
             }
         };
+
+        // Keep secondary identification and credential attempts outside the work transaction.
+        if ($media || $secondary) {
+            return $perform();
+        }
 
         return $photo ? $photo->transaction($perform) : DB::transaction($perform);
     }

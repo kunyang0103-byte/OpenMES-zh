@@ -77,10 +77,7 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             setMedia((current) => current.filter((entry) => entry.id !== item.id));
             onChangeIds(selectedIds.filter((id) => id !== item.id));
         } catch (failure) {
-            if (selectedIds.includes(item.id)) {
-                onChangeIds(selectedIds.filter((id) => id !== item.id));
-            }
-            setError(`${failure.message}（已从当前工序解绑，原文件因已有发布版本或工单引用而保留）`);
+            setError(`删除文件失败，当前工序的图片关联保持不变。${failure.message}`);
         } finally {
             setBusy(false);
         }
@@ -114,8 +111,13 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
                                     <div className="mes-button-row">
                                         {!linked
                                             ? <Button variant="secondary" disabled={busy} onClick={() => onChangeIds([...selectedIds, id])}>关联本工序</Button>
-                                            : row ? <Button variant="ghost" disabled={busy} onClick={() => removeMedia(row)}><Trash2 size={14} />删除</Button>
-                                                : <Button variant="ghost" disabled={busy} onClick={() => onChangeIds(selectedIds.filter((entry) => entry !== id))}>取消关联</Button>}
+                                            : <>
+                                                <Button variant="secondary" disabled={busy} onClick={() => {
+                                                    setError('');
+                                                    onChangeIds(selectedIds.filter((entry) => entry !== id));
+                                                }}>取消关联</Button>
+                                                <Button variant="danger" disabled={busy || !row} onClick={() => removeMedia(row)}><Trash2 size={14} />删除文件</Button>
+                                            </>}
                                     </div>
                                 )}
                             </div>

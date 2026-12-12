@@ -79,29 +79,31 @@ export function PhotoPreview({ url, title, close }) {
     </AnimatedModal>;
 }
 
-export function CredentialForm({ challenge, busy, onSign, onReset }) {
+export function CredentialForm({ challenge, busy, onSign, onReset, children, disabled = false }) {
     const remaining = useCountdown(challenge.expires_at);
     const [method, setMethod] = useState(challenge.methods[0]);
     const [credential, setCredential] = useState('');
     return <form className="mes-form" onSubmit={(event) => {
         event.preventDefault();
-        if (remaining === 0 || busy) return;
+        if (remaining === 0 || busy || disabled || !method) return;
         onSign({ quality_challenge: challenge.challenge, quality_method: method, quality_credential: credential });
         setCredential('');
     }}>
+        {children}
         <p>核验剩余 <strong className="mes-numeric">{countdownText(remaining)}</strong></p>
         {remaining === 0 && <InlineAlert tone="warning">核验已过期，请重新发起。</InlineAlert>}
-        <label className="st-field">核验方式
+        {challenge.methods.length > 1 && <label className="st-field">核验方式
             <select value={method} onChange={(event) => { setMethod(event.target.value); setCredential(''); }}>
                 {challenge.methods.map((item) => <option key={item} value={item}>{item === 'pin' ? '个人 PIN' : '个人密码'}</option>)}
             </select>
-        </label>
-        <label className="st-field">{method === 'pin' ? '个人 PIN' : '个人密码'}
+        </label>}
+        <label className="st-field">{method === 'pin' ? '车间签名 PIN（4–8 位数字）' : '个人密码'}
             <input autoFocus type="password" autoComplete="off" inputMode={method === 'pin' ? 'numeric' : undefined}
-                required value={credential} maxLength={512} onChange={(event) => setCredential(event.target.value)} />
+                required value={credential} maxLength={method === 'pin' ? 8 : 512}
+                pattern={method === 'pin' ? '[0-9]{4,8}' : undefined} onChange={(event) => setCredential(event.target.value)} />
         </label>
         <div className="mes-button-row">
-            <Button type="submit" disabled={busy || remaining === 0}>核验并签认</Button>
+            <Button type="submit" disabled={busy || disabled || !method || remaining === 0}>核验并签认</Button>
             <Button variant="secondary" disabled={busy} onClick={onReset}>重新核验</Button>
         </div>
     </form>;

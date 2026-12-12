@@ -66,6 +66,17 @@ class StationTerminalWork
                 ->whereColumn('s.run_id', 'r.id')->where('s.user_id', $actor->id)->whereNull('s.ended_at')
                 ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now()))
             ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no', 'p.cycle']);
+        if ($session !== null) {
+            $owned = DB::table('station_terminal_step_state as s')
+                ->join('execution_cards as c', 'c.id', '=', 's.card_id')
+                ->join('execution_passes as p', fn ($join) => $join->on('p.card_id', '=', 's.card_id')
+                    ->on('p.step_no', '=', 's.step_no')->on('p.cycle', '=', 's.cycle'))
+                ->where(['s.workstation_id' => $station->id, 's.owner_user_id' => $actor->id, 's.owner_session' => $session])
+                ->whereIn('c.work_order_id', (clone $orders)->select('id'))
+                ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
+                ->orderByDesc('s.scanned_at')->orderByDesc('p.id')->get(['c.serial_unit_id', 'p.step_no', 'p.cycle']);
+            $active = $active->concat($owned);
+        }
         $units = SerialUnit::with('workOrder.productType')->whereKey($active->pluck('serial_unit_id')->unique()->all())->get()->keyBy('id');
         foreach ($active as $run) {
             $unit = $units->get($run->serial_unit_id);
@@ -211,6 +222,10 @@ class StationTerminalWork
         $label = $needsLabel ? $this->labels->record($card) : null;
         if ($needsLabel && ! $label?->confirmed_at) {
             $step = UnitLabelService::labelStep($plan);
+            if ($label && Execution::can($actor, Execution::OPERATE)
+                && ($pending = $this->pendingPreparation($card, $plan, $station, $actor))) {
+                return $this->job($order, $step, $unit, $card) + ['mode' => 'preparation_required', 'preparation' => $pending];
+            }
             if (! $label
                 || ($label->workstation_id !== null && (int) $label->workstation_id !== $station->id)
                 || ($label->workstation_id === null && ! in_array($station->id, StationAssignments::stationIds($step), true))
@@ -270,6 +285,21 @@ class StationTerminalWork
         }
 
         return $available[0] ?? $waiting;
+    }
+
+    public function pendingPreparation(object $card, array $plan, Workstation $station, User $actor): ?array
+    {
+        $current = collect(app(WorkOrderPreparation::class)->forTraveler($card->release_id, $plan))->firstWhere('current', true);
+        if (! $current) {
+            return null;
+        }
+        $step = $current['step'];
+        $ids = StationAssignments::stationIds($step);
+        $names = Workstation::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $ids)->pluck('name', 'id');
+
+        return ['id' => $current['id'], 'name' => $current['name'], 'text' => $current['text'],
+            'step_no' => $step['number'], 'step_name' => $step['name'], 'station_allowed' => in_array($station->id, $ids, true),
+            'required_station_names' => array_map(fn ($id) => $names->get($id, '工位 '.$id), $ids)];
     }
 
     public function diagnoseUnitUnavailable(SerialUnit $unit, Workstation $station, User $actor): string
@@ -431,7 +461,7 @@ class StationTerminalWork
                 return $this->job($unit->workOrder, $step, $unit, $card) + [
                     'mode' => 'inspection_hold', 'hold_id' => $hold->id,
                     'next' => ['kind' => 'inspection_hold', 'name' => 'Process inspection hold'],
-                    'presented' => $session !== null && $state?->presented_session === $session && $state->presented_by === $actor->id,
+                    'presented' => $this->presented($station, $card, $step, $actor, $session, $state),
                     'inspection' => $this->inspection->getSheetState($card, $number, $cycle),
                 ];
             }
@@ -442,7 +472,7 @@ class StationTerminalWork
 
     private function finalQuality(SerialUnit $unit, object $card, array $plan, Workstation $station, User $actor, ?string $session): ?array
     {
-        if (! $unit->serial_no || $card->fqc_at || ! Execution::can($actor, Execution::FINAL)
+        if (! $unit->serial_no || $card->fqc_at || (! Execution::can($actor, Execution::FINAL) && ! Execution::can($actor, Execution::OPERATE))
             || (empty($plan['fqc']) && ($plan['end_mode'] ?? null) === 'semi_finished')
             || ! $this->permanent($unit->workOrder, $actor) || PreassemblyInventory::isBranchOrder($unit->work_order_id)) {
             return null;
@@ -458,21 +488,42 @@ class StationTerminalWork
 
         $state = self::stepState($station, $card, $last)->first();
 
-        return $this->job($unit->workOrder, $last, $unit, $card) + ['mode' => 'fqc', 'checks' => $plan['fqc'],
-            'presented' => $session !== null && $state?->presented_session === $session && $state->presented_by === $actor->id];
+        return $this->job($unit->workOrder, $last, $unit, $card) + ['mode' => 'fqc', 'checks' => $plan['fqc'] ?? [],
+            'can_fqc' => Execution::can($actor, Execution::FINAL), 'needs_fqc' => true, 'fqc_status' => 'pending',
+            'presented' => $this->presented($station, $card, $last, $actor, $session, $state)];
+    }
+
+    public static function usesLaborClock(array $step): bool
+    {
+        return ($step['timed'] ?? false) || ! ($step['traveler']['pack_to_stock'] ?? false);
     }
 
     private function stepJob(SerialUnit $unit, object $card, array $plan, array $step, Workstation $station, User $actor, ?string $session): array
     {
         $job = $this->job($unit->workOrder, $step, $unit, $card);
-        $clock = $this->time->status($card, $step['number'], $actor);
         $actual = $this->assignments->actual($card, $step);
-        $job['active'] = $clock !== null || ($actual === $station->id && isset($step['stations']));
-        $job['mine'] = ($clock['participating'] ?? false) && $clock['state'] === 'active' && (int) $clock['station_id'] === $station->id;
-        $job['waiting'] = $job['active'] ? null : $this->initialBlocker($unit, $card, $plan, $step, $station);
         $state = self::stepState($station, $card, $step)->first();
+        if (self::usesLaborClock($step)) {
+            $clock = $this->time->status($card, $step['number'], $actor);
+            $job['active'] = $clock !== null || ($actual === $station->id && isset($step['stations']));
+            $job['mine'] = ($clock['participating'] ?? false) && $clock['state'] === 'active' && (int) $clock['station_id'] === $station->id;
+        } else {
+            $openPass = $actual !== null && StationActionSequence::pass($card, $step)->whereNull('finished_at')->exists();
+            $job['active'] = $openPass || ($actual === $station->id && isset($step['stations']));
+            $job['mine'] = $openPass && $actual === $station->id && $session !== null
+                && $state?->owner_session === $session && (int) $state->owner_user_id === $actor->id;
+        }
+        $job['waiting'] = $job['active'] ? null : $this->initialBlocker($unit, $card, $plan, $step, $station);
+        $job['needs_fqc'] = ! $card->fqc_at && ($step['traveler']['pack_to_stock'] ?? false);
+        $job['checks'] = $job['needs_fqc'] ? ($plan['fqc'] ?? []) : [];
+        $last = $job['needs_fqc'] ? RouteRequirements::inspectionStep($plan) : null;
+        $job['can_fqc'] = $last !== null && $unit->serial_no && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
+            && Execution::can($actor, Execution::FINAL)
+            && $this->assignments->actual($card, $last) === $station->id && $this->permanent($unit->workOrder, $actor)
+            && array_column(Execution::pendingSteps($card, $plan), 'number') === [$step['number']];
+        $job['fqc_status'] = $card->fqc_at ? 'released' : ($job['needs_fqc'] ? 'pending' : 'waiting');
         $job['finish_requested'] = $job['mine'] && $session !== null && $state?->finish_session === $session && $state->finish_requested_by === $actor->id;
-        $job['presented'] = $job['mine'] || ($session !== null && $state?->presented_session === $session && $state->presented_by === $actor->id);
+        $job['presented'] = $job['mine'] || $this->presented($station, $card, $step, $actor, $session, $state);
         $job['inputs'] = $state ? json_decode($state->inputs ?? '{}', true, 512, JSON_THROW_ON_ERROR) : [];
         if (ProcessInspectionService::sheets(StationActionSequence::actions($step)) !== []) {
             $job['inspection'] = $this->inspection->getSheetState($card, $step['number'], $job['cycle']);
@@ -516,22 +567,29 @@ class StationTerminalWork
         }
         if (($row['kind'] ?? null) === InspectionDefinition::KIND) {
             $sheet = $row['parameters'];
-            $canMutual = $this->assignments->actual($card, $step) === $station->id
+            $gate = $job['inspection']['gate'];
+            $pendingRoles = collect([...$gate['missing_signatures'], ...$gate['stale_signatures']])
+                ->whereStrict('action_id', $row['id'])->pluck('role_type');
+            $needsIpqc = collect([...$gate['missing_ipqc_items'], ...$gate['ng_ipqc_items']])->containsStrict('action_id', $row['id']);
+            $needsSupervisor = ($sheet['supervisor_sign'] ?? false) && $pendingRoles->contains('supervisor');
+            $selfRecorder = $job['inspection']['items']->where('action_id', $row['id'])
+                ->where('verdict', '!=', 'pending')->contains('recorded_by', $actor->id);
+            $canMutual = ! $selfRecorder && $pendingRoles->contains('mutual') && $this->assignments->actual($card, $step) === $station->id
                 && $this->permanent($unit->workOrder, $actor) && $this->qualityPermit($station, $actor, $step['capability_id'] ?? null)
-                && in_array('mutual', InspectionDefinition::roles($sheet), true)
+                && $this->qualified($unit->workOrder, $step, $station, $actor, requireCraft: false)
                 && (Execution::can($actor, Execution::QUALITY)
                     || Execution::can($actor, Execution::FINAL)
                     || Execution::can($actor, Execution::OPERATE))
                 && (! isset($sheet['mutual_craft']) || StationCrafts::permitted($actor, ['craft_id' => $sheet['mutual_craft'], 'capability_id' => $step['capability_id'] ?? null], $station->id));
-            $quality = Execution::can($actor, Execution::QUALITY);
-            $supervisor = Execution::can($actor, Execution::SUPERVISE);
-            $canReview = (($sheet['supervisor_sign'] ?? false) && $supervisor
-                    || ($quality && in_array(true, array_column($sheet['items'], 'ipqc_verify'), true)))
-                && $this->assignments->actual($card, $step) === $station->id
-                && $this->qualified($unit->workOrder, $step, $station, $actor, requireCraft: false);
+            $onLine = $this->assignments->actual($card, $step) === $station->id
+                && StationQualifications::canAccessStation($actor, $station, shiftSupport: true);
+            $canIpqc = $needsIpqc && $onLine && Execution::can($actor, Execution::QUALITY);
+            $canSupervisor = ! $selfRecorder && $needsSupervisor && $onLine && Execution::can($actor, Execution::SUPERVISE);
 
             return ['kind' => InspectionDefinition::KIND, 'name' => $sheet['title'], 'action_id' => $row['id'],
-                'mutual_available' => $canMutual, 'independent_available' => $canReview];
+                'mutual_available' => $canMutual, 'independent_available' => $canIpqc || $canSupervisor,
+                'can_mutual' => $canMutual, 'can_ipqc' => $canIpqc, 'can_supervisor_sign' => $canSupervisor,
+                'needs_ipqc' => $needsIpqc, 'needs_supervisor_sign' => $needsSupervisor];
         }
         if (($row['kind'] ?? null) === UnitProductionService::BIND_FINAL_SN) {
             return ['kind' => UnitProductionService::BIND_FINAL_SN, 'name' => $row['name'], 'action_id' => $row['id'],
@@ -584,7 +642,8 @@ class StationTerminalWork
             $packed = app(FinishedGoodsService::class)->packageStatus($unit)['state'] === 'sealed';
 
             return $packed && $card->fqc_at
-                ? ['kind' => 'store', 'name' => '扫描成品库位']
+                ? ($job['finish_requested'] ? ['kind' => 'store', 'name' => '扫描成品库位']
+                    : ['kind' => 'finish', 'name' => '请回扫本台实物 SN 确认包装完工。'])
                 : ['kind' => 'wait', 'name' => $card->fqc_at ? '等待本台完成包装封装' : '等待本台 FQC 放行'];
         }
 
@@ -612,6 +671,15 @@ class StationTerminalWork
         }
 
         return ['kind' => 'wait', 'name' => '等待另一位具备工位资质的责任人员签认'];
+    }
+
+    private function presented(Workstation $station, object $card, array $step, User $actor, ?string $session, ?object $state): bool
+    {
+        return $session !== null && (($state?->presented_session === $session && (int) $state->presented_by === $actor->id)
+            || DB::table('station_terminal_presentations')->where([
+                'workstation_id' => $station->id, 'card_id' => $card->id, 'step_no' => $step['number'],
+                'cycle' => Execution::stepCycle($card, $step['number']), 'session_hash' => $session, 'user_id' => $actor->id,
+            ])->exists());
     }
 
     public static function stepState(Workstation $station, object $card, array $step): Query

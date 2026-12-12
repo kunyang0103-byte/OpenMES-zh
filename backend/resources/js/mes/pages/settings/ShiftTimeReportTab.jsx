@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useId, useImperativeHandle, useRef, useState } from 'react';
 import { Clock3, Timer, Users } from 'lucide-react';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -28,39 +28,61 @@ const shiftColumns = [
     { key: 'completed_units', label: '完工数量', numeric: true }, { key: 'pending', label: '待处理', numeric: true },
 ];
 const segmentColumns = [
-    { key: 'id', label: '工时段 ID', numeric: true }, { key: 'order_no', label: '工单' },
-    { key: 'serial_no', label: '序列号', value: (row) => row.serial_no ?? row.psn }, { key: 'step', label: '工序', numeric: true },
-    { key: 'station_id', label: '工位 ID', numeric: true }, { key: 'user_id', label: '扫码人 ID', numeric: true },
+    { key: 'id', label: '工时段 ID', numeric: true }, { key: 'pass_id', label: '工序执行记录 ID', numeric: true },
+    { key: 'order_no', label: '工单' }, { key: 'serial_no', label: '序列号', value: (row) => row.serial_no ?? row.psn },
+    { key: 'step', label: '工序', numeric: true, value: (row) => row.step_no ?? row.step },
+    { key: 'station_id', label: '工位 ID', numeric: true, value: (row) => row.workstation_id ?? row.station_id },
+    { key: 'user_id', label: '扫码人 ID', numeric: true },
     { key: 'started_at', label: '开始', value: (row) => localTime(row.started_at) }, { key: 'ended_at', label: '结束', value: (row) => localTime(row.ended_at) },
 ];
 
-function CorrectionForm({ onSaved, canReview }) {
-    const [kind, setKind] = useState('person');
-    const [busy, setBusy] = useState(false);
+const emptyCorrection = { serial: '', pass_id: '', segment_id: '', user_id: '', kind: 'person', started_at: '', ended_at: '', reason: '' };
+
+function localMinute(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+function CorrectionForm({ ref, onSaved, canReview, busy, setBusy }) {
+    const [fields, setFields] = useState(emptyCorrection);
     const [notice, setNotice] = useState(null);
     const reasonId = useId();
+    const reason = useRef(null);
+    const field = (name) => ({ name, value: fields[name], onChange: (event) => setFields({ ...fields, [name]: event.target.value }) });
+
+    useImperativeHandle(ref, () => ({
+        prefill(row) {
+            setNotice(null);
+            setFields({
+                serial: row.serial_no ?? row.psn ?? '', pass_id: String(row.pass_id ?? ''), segment_id: String(row.id ?? ''),
+                user_id: row.user_id != null ? String(row.user_id) : '', kind: row.user_id != null ? 'person' : 'equipment',
+                started_at: localMinute(row.started_at), ended_at: localMinute(row.ended_at), reason: '',
+            });
+            reason.current.form.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+            reason.current.focus({ preventScroll: true });
+        },
+    }), []);
 
     async function submit(event) {
         event.preventDefault();
         if (busy) return;
-        const form = event.currentTarget;
-        const fields = new FormData(form);
-        const startedAt = new Date(fields.get('started_at'));
-        const endedAt = new Date(fields.get('ended_at'));
-        if (endedAt <= startedAt) { setNotice({ tone: 'danger', text: '结束时间须晚于开始时间。' }); return; }
+        const startedAt = new Date(fields.started_at);
+        const endedAt = new Date(fields.ended_at);
+        if (!(endedAt > startedAt)) { setNotice({ tone: 'danger', text: '结束时间须晚于开始时间。' }); return; }
         const body = {
-            serial: String(fields.get('serial')).trim(), pass_id: Number(fields.get('pass_id')), kind,
-            started_at: startedAt.toISOString(), ended_at: endedAt.toISOString(), reason: String(fields.get('reason')).trim(),
+            serial: fields.serial.trim(), pass_id: Number(fields.pass_id), kind: fields.kind,
+            started_at: startedAt.toISOString(), ended_at: endedAt.toISOString(), reason: fields.reason.trim(),
         };
         if (!body.serial || !body.reason) { setNotice({ tone: 'danger', text: '请填写序列号和补正原因。' }); return; }
-        if (fields.get('segment_id')) body.segment_id = Number(fields.get('segment_id'));
-        if (fields.get('user_id')) body.user_id = Number(fields.get('user_id'));
+        if (fields.segment_id) body.segment_id = Number(fields.segment_id);
+        if (fields.kind === 'person' && canReview && fields.user_id) body.user_id = Number(fields.user_id);
         setBusy(true);
         setNotice(null);
         try {
             await api(`${endpoint}/corrections`, { method: 'POST', body });
-            form.reset();
-            setKind('person');
+            setFields(emptyCorrection);
             setNotice({ tone: 'ok', text: '工时补正已提交，等待其他主管审批。' });
             onSaved();
         } catch (error) { setNotice({ tone: 'danger', text: error.message }); }
@@ -70,19 +92,22 @@ function CorrectionForm({ onSaved, canReview }) {
     return <Card title="提交工时补正">
         <form onSubmit={submit} className="grid gap-3">
             <fieldset disabled={busy} className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-3">
-                <Input label="整机序列号" autoComplete="off" required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} name="serial" />
-                <Input label="工序执行记录 ID" name="pass_id" type="number" min="1" required />
-                <Select label="工时类别" name="kind" value={kind} onChange={(event) => setKind(event.target.value)}>
+                <Input label="整机序列号" autoComplete="off" required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} {...field('serial')} />
+                <Input label="工序执行记录 ID" {...field('pass_id')} type="number" min="1" required />
+                <Select label="工时类别" {...field('kind')}>
                     <option value="person">人员工时</option><option value="equipment">设备时段</option>
                 </Select>
-                <Input label="原工时段 ID（选填）" name="segment_id" type="number" min="1" />
-                {kind === 'person' && canReview && <Input label="扫码人 ID（选填）" name="user_id" type="number" min="1" />}
-                <Input label="补正开始时间" name="started_at" type="datetime-local" required />
-                <Input label="补正结束时间" name="ended_at" type="datetime-local" required />
-                <div className="mes-field col-span-full"><label htmlFor={reasonId}>补正原因</label><textarea id={reasonId} name="reason" className="mes-input" rows={2} maxLength={1000} required /></div>
+                <Input label="原工时段 ID（选填）" {...field('segment_id')} type="number" min="1" />
+                {fields.kind === 'person' && canReview && <Input label="扫码人 ID（选填）" {...field('user_id')} type="number" min="1" />}
+                <Input label="补正开始时间" {...field('started_at')} type="datetime-local" required />
+                <Input label="补正结束时间" {...field('ended_at')} type="datetime-local" required />
+                <div className="mes-field col-span-full"><label htmlFor={reasonId}>补正原因</label><textarea ref={reason} id={reasonId} {...field('reason')} className="mes-input" rows={2} maxLength={1000} required /></div>
             </fieldset>
             {notice && <InlineAlert tone={notice.tone}>{notice.text}</InlineAlert>}
-            <Button type="submit" className="w-fit" disabled={busy}>{busy ? '正在提交…' : '提交补正'}</Button>
+            <div className="mes-button-row">
+                <Button type="submit" disabled={busy}>{busy ? '正在提交…' : '提交补正'}</Button>
+                <Button variant="secondary" disabled={busy} onClick={() => { setFields(emptyCorrection); setNotice(null); }}>重置表单</Button>
+            </div>
         </form>
     </Card>;
 }
@@ -147,6 +172,13 @@ export default function ShiftTimeReportTab() {
     }, { deps: [user?.id, lineId, businessDate, shift], enabled: Boolean(lineId && businessDate), intervalMs: 0 });
     const data = report.data;
     const canReview = can('execution.supervise');
+    const canCorrect = Boolean(lineId && (canReview || can('execution.operate')));
+    const correction = useRef(null);
+    const [submitting, setSubmitting] = useState(false);
+    const columns = canCorrect ? [...segmentColumns, {
+        key: 'correct', label: '操作', sortable: false, render: (row) =>
+            <Button variant="secondary" disabled={submitting} onClick={() => correction.current.prefill(row)}>发起补正</Button>,
+    }] : segmentColumns;
     const shiftOptions = [...new Set(['白班', '夜班', ...(board.data?.lines ?? []).map((row) => row.shift?.name), ...(data?.shifts ?? []).map((row) => row.shift.name)].filter(Boolean))];
     const segments = data?.shifts?.flatMap((row) => row.segments ?? []) ?? [];
 
@@ -173,9 +205,9 @@ export default function ShiftTimeReportTab() {
                 <Card className="grid gap-2 border-t-2 border-t-teal-600"><p className="flex items-center gap-2 text-teal-800"><Users size={18} />{adjustedLabel}</p><strong className="text-3xl tabular-nums text-teal-900">{hours(data.crew_adjusted_man_hours)}</strong></Card>
             </div>
             <Card title={`${data.line?.name ?? '产线'}班次汇总`}><DataTable label="班次汇总" columns={shiftColumns} rows={data.shifts ?? []} searchable={false} rowKey={({ shift: row }) => row.start} /></Card>
-            {segments.length > 0 && <Card title="扫码工时段" actions={<Clock3 size={18} />}><DataTable label="扫码工时段" columns={segmentColumns} rows={segments} /></Card>}
+            {segments.length > 0 && <Card title="扫码工时段" actions={<Clock3 size={18} />}><DataTable label="扫码工时段" columns={columns} rows={segments} /></Card>}
             <PendingCorrections rows={data.pending_corrections ?? []} user={user} canReview={canReview} refresh={report.refresh} />
         </>}
-        {lineId && (canReview || can('execution.operate')) && <CorrectionForm onSaved={report.refresh} canReview={canReview} />}
+        {canCorrect && <CorrectionForm ref={correction} onSaved={report.refresh} canReview={canReview} busy={submitting} setBusy={setSubmitting} />}
     </div>;
 }

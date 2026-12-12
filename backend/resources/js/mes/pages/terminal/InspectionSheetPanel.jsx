@@ -5,11 +5,20 @@ import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
+import { InspectionInput, formatNumericSpec } from './InspectionInput.jsx';
+import SecondarySignModal from './SecondarySignModal.jsx';
 import MutualSignModal from './MutualSignModal.jsx';
-import { inspectionModel, inspectionRoles, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
+import { inspectionRoles, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, multipart } from './terminalApi.js';
 import { countdownText, Pulse, StationModal, useCountdown, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
+
+function verifiedValue(item, saved) {
+    const value = item.type === 'boolean' ? saved.text_value : itemValue(item, saved);
+    if (value == null || value === '') return '—';
+    if (item.type === 'boolean') return value === true || value === 'true' ? '合格' : '不合格';
+    return item.type === 'numeric' ? displayInspectionDecimal(value, item.precision) : value;
+}
 
 function EvidencePhoto({ photo, sessionId, onZoom }) {
     const name = photo.original_name ?? photo.filename;
@@ -55,54 +64,17 @@ function MobileQrModal({ grant, photos, refresh, label, close }) {
     </AnimatedModal>;
 }
 
-function InspectionInput({ item, row, edited, editable, update }) {
-    if (item.type === 'boolean' || item.type === 'enum') {
-        const options = item.type === 'boolean' ? [[true, 'OK'], [false, 'NG']] : item.options.map((option) => [option, option]);
-        return <div role="group" aria-label={item.label} className="mes-button-row">
-            {options.map(([value, label]) => <Button key={String(value)} aria-pressed={row.value === value}
-                variant={row.value === value ? (row.verdict === 'ng' ? 'danger' : 'primary') : 'secondary'}
-                disabled={!editable} onClick={() => update(value, row.note)}>{label}</Button>)}
-        </div>;
-    }
-    return <input type="text" inputMode={item.type === 'numeric' ? 'decimal' : undefined}
-        maxLength={item.type === 'numeric' ? 20 : 2000} autoComplete="off"
-        aria-label={item.label} aria-invalid={row.verdict === 'invalid'} disabled={!editable}
-        value={item.type === 'numeric' && !edited ? displayInspectionDecimal(row.value, item.precision) : row.value}
-        onChange={(event) => update(event.target.value, row.note)} />;
-}
-
-function formatNumericSpec(item) {
-    const min = displayInspectionDecimal(item.min, item.precision);
-    const max = displayInspectionDecimal(item.max, item.precision);
-    const nominal = displayInspectionDecimal(item.nominal, item.precision);
-    const tol = displayInspectionDecimal(item.tolerance, item.precision);
-    const minOp = item.min_inclusive === false ? '>' : '≥';
-    const maxOp = item.max_inclusive === false ? '<' : '≤';
-    let range = '实测值';
-    if (min != null && max != null) {
-        range = item.min_inclusive === false || item.max_inclusive === false
-            ? `${minOp} ${min} 且 ${maxOp} ${max}`
-            : `${min}–${max}`;
-    } else if (min != null) {
-        range = `${minOp} ${min}`;
-    } else if (max != null) {
-        range = `${maxOp} ${max}`;
-    }
-    const target = nominal != null ? `（名义 ${nominal}${tol != null ? ` ± ${tol}` : ''}）` : '';
-    return `${range}${item.unit ? ' ' + item.unit : ''}${target}`;
-}
-
-export function InspectionSheetPanel({ inspection, actionId, model: givenModel, drafts, onDraft, onSaved, busy, editable, signable,
-    independentAvailable = false, photoEditable = editable, worker, request, refresh, highlight }) {
+export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDraft, onSaved, busy, editable, signable,
+    job, permissions, ipqcDrafts, setIpqcDrafts, photoEditable = editable, worker, request, refresh, highlight }) {
     const [zoom, setZoom] = useState(null);
     const [qr, setQr] = useState(null);
     const [invalidation, setInvalidation] = useState(null);
     const [mutual, setMutual] = useState(null);
     const [historyOpen, setHistoryOpen] = useState(false);
-    const [ipqcDrafts, setIpqcDrafts] = useState({});
-    const model = givenModel && Object.keys(ipqcDrafts).length === 0
-        ? givenModel
-        : inspectionModel(inspection, drafts, ipqcDrafts);
+    const [secondary, setSecondary] = useState(null);
+    const canIpqc = permissions?.can_ipqc ?? permissions?.independent_available;
+    const canSupervisor = permissions?.can_supervisor_sign ?? permissions?.independent_available;
+    const canMutual = permissions?.can_mutual ?? permissions?.mutual_available;
     const activeSheets = model.sheets.filter((sheet) => sheet.id === actionId);
     const sessionId = worker?.session_id;
 
@@ -129,6 +101,13 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                 return verdict === 'ok' || verdict === 'ng';
             }).length;
             const recorder = [...new Set(inspection.items.filter((row) => row.action_id === id && row.verdict !== 'pending').map((row) => row.recorded_by))];
+            const pendingIpqc = sheet.items.filter((item) => {
+                const key = itemKey(id, item.id);
+                const saved = model.items[key].saved;
+                return item.ipqc_verify && saved && saved.verdict !== 'pending' && model.ipqcItems[key].saved?.verdict !== 'ok';
+            });
+            const needsIpqc = permissions?.needs_ipqc && (!canIpqc || editable);
+            const needsSupervisor = permissions?.needs_supervisor_sign && sheet.supervisor_sign && !canSupervisor;
             return <article key={id} className="st-stack">
                 <div className="st-heading"><h3>{sheet.title}</h3><span className="mes-numeric">{recorded} / {sheet.items.length} 已记录</span></div>
                 <AnimatedProgressBar value={recorded} max={sheet.items.length} label="检验记录进度" />
@@ -141,7 +120,7 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                     const edited = Object.hasOwn(drafts ?? {}, key);
                     const update = (value, note) => onDraft(key, { value, note });
                     const ipqcEdited = Object.hasOwn(ipqcDrafts, key);
-                    const canIpqcEdit = Boolean(item.ipqc_verify && independentAvailable && !editable && row.saved && row.saved.verdict !== 'pending');
+                    const canIpqcEdit = Boolean(item.ipqc_verify && canIpqc && !editable && row.saved && row.saved.verdict !== 'pending');
                     const updateIpqc = (value, note) => setIpqcDrafts((prev) => ({ ...prev, [key]: { value, note } }));
                     return <div key={key} className="st-inspection-row" id={rowId} tabIndex={-1} data-highlighted={highlight?.id === rowId || undefined}>
                         <Pulse
@@ -183,7 +162,7 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                                 </div>
                                 {ipqcRow?.saved && ipqcRow.saved.verdict !== 'pending' && !canIpqcEdit && (
                                     <p className="text-sm mes-muted">
-                                        复核值：{itemValue(item, ipqcRow.saved) || '—'}{item.unit ? ` ${item.unit}` : ''}
+                                        复核值：{verifiedValue(item, ipqcRow.saved)}{item.unit ? ` ${item.unit}` : ''}
                                         {ipqcRow.saved.note ? ` · ${ipqcRow.saved.note}` : ''}
                                     </p>
                                 )}
@@ -239,7 +218,7 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                     });
                     if (await request('/inspection/record', { action_id: id, items })) onSaved(changed.map((ref) => itemKey(id, ref.item_id)));
                 }}>保存检验记录</Button>}
-                {!editable && independentAvailable && ipqcChanged.length > 0 && <Button disabled={ipqcBadFormat || busy} onClick={async () => {
+                {!editable && canIpqc && ipqcChanged.length > 0 && <Button disabled={ipqcBadFormat || busy} onClick={async () => {
                     const items = ipqcChanged.map((item_id) => {
                         const { value, note } = ipqcDrafts[itemKey(id, item_id)];
                         return { item_id, value: typeof value === 'string' ? value.trim() || null : value, note: (note ?? '').trim() || null };
@@ -248,6 +227,10 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                         setIpqcDrafts((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => !key.startsWith(id + ':'))));
                     }
                 }}>保存 IPQC 复核</Button>}
+                {needsIpqc && <Button disabled={busy || !pendingIpqc.length || changed.length > 0}
+                    onClick={() => setSecondary('ipqc')}>质检员现场复核（IPQC）</Button>}
+                {secondary && permissions?.action_id === id && <SecondarySignModal kind={secondary}
+                    {...{ job, sheet, pendingIpqc, model, request, busy }} close={() => setSecondary(null)} />}
                 {inspectionRoles(sheet).length > 0 && <div className="st-signatures st-stack" id={inspectionRowId(id)} tabIndex={-1}
                     data-highlighted={highlight?.id === inspectionRowId(id) || undefined}>
                     <Pulse key={highlight?.id === inspectionRowId(id) ? highlight.sequence : 'signatures'}
@@ -259,7 +242,12 @@ export function InspectionSheetPanel({ inspection, actionId, model: givenModel, 
                             {inspectionRoles(sheet).map((role) => {
                                 const signed = inspection.signatures.find((row) => row.action_id === id && row.role_type === role && !row.invalidated_at);
                                 const valid = signed && !changed.length && !model.stale_signatures.some((ref) => ref.action_id === id && ref.role_type === role);
-                                const allowed = role === 'self' ? editable : role === 'supervisor' ? (signable && independentAvailable) : signable;
+                                const allowed = role === 'self' ? editable : role === 'supervisor' ? (signable && canSupervisor)
+                                    : signable && (editable || canMutual !== false);
+                                if (!valid && role === 'supervisor' && needsSupervisor) {
+                                    return <Button key={role} disabled={busy || !recorded || missing || changed.length > 0}
+                                        onClick={() => setSecondary('supervisor')}>主管现场签核</Button>;
+                                }
                                 return valid ? <Badge key={role} tone="ok">{roleName(role)}已签 · {String(signed.signer_id) === String(worker?.user_id)
                                     ? worker.name : '员工 #' + signed.signer_id}</Badge>
                                     : <Button key={role} variant="secondary" disabled={!allowed || !recorded || missing || changed.length > 0 || busy}

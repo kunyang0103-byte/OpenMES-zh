@@ -1,7 +1,14 @@
 import React from 'react';
+import Input from '../../components/ui/Input.jsx';
 import { CheckOptions } from './CapabilitiesSettings.jsx';
 
 export const defaultAccess = { line_ids: [], craft_ids: [], can_operate_station: true, can_material_sign: false };
+
+export function WorkerPinField({ batch = false, disabled }) {
+    return <Input name={batch ? 'default_pin' : 'pin'} type="password" inputMode="numeric" autoComplete="new-password"
+        pattern="[0-9]{4,8}" maxLength={8} disabled={disabled} title="请输入 4–8 位数字"
+        label={batch ? '统一默认签名 PIN（4–8 位数字，可选）' : '车间签名 PIN（4–8 位数字，仅用于终端互检签认，不可登录工作台）'} />;
+}
 
 export function WorkerChoices({ title, items, selected, onChange }) {
     const options = items.map(({ id, code, name }) => [id, code ? `${code} · ${name}` : name]);

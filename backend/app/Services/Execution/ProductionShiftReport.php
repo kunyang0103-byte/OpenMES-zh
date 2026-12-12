@@ -97,7 +97,7 @@ class ProductionShiftReport
             ->orderBy('s.started_at')->orderBy('s.id')->get([
                 's.id', 's.user_id', 'a.name as person', 'r.workstation_id', 'w.code as station_code', 'w.name as station',
                 's.started_at', 's.ended_at', 's.shift_started_at', 's.shift_ends_at', 's.shift_name', 's.source', 's.end_reason',
-                'o.order_no', 'u.serial_no', 'u.psn', 'p.step_no', 'p.cycle',
+                'o.order_no', 'u.serial_no', 'u.psn', 'p.id as pass_id', 'p.step_no', 'p.cycle',
             ]);
 
         $shifts = [];
@@ -109,7 +109,8 @@ class ProductionShiftReport
                 'workers' => $this->totals($segments->whereNotNull('user_id'), 'user_id', 'person'),
                 'equipment' => $this->totals($segments->whereNull('user_id'), 'workstation_id', 'station'),
                 'segments' => $segments->map(fn ($row) => [
-                    ...((array) $row), 'state' => $row->ended_at ? 'closed' : (Carbon::parse($row->shift_ends_at)->lte(now()) ? 'missing_end' : 'active'),
+                    ...((array) $row), 'pass_id' => (int) $row->pass_id,
+                    'state' => $row->ended_at ? 'closed' : (Carbon::parse($row->shift_ends_at)->lte(now()) ? 'missing_end' : 'active'),
                 ])->values(),
             ];
         }

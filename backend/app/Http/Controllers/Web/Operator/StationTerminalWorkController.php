@@ -60,7 +60,8 @@ class StationTerminalWorkController
         Execution::authorize($request->user(), Execution::OPERATE);
         $data = $request->validated();
 
-        return $this->mutate($request, $data, fn () => $this->execution->scan($this->station($request), $request->user(), $data, $this->session($request)));
+        return $this->mutate($request, $data, fn () => $this->execution->scan(
+            $this->station($request), $request->user(), $data, $this->session($request), $request->attributes->get('stationTerminal')));
     }
 
     public function action(StationTerminalWorkRequest $request): JsonResponse
@@ -96,11 +97,9 @@ class StationTerminalWorkController
         return $this->json(['crew_checkins' => $members, ...$this->work->desk($station, $actor, $unit->id, $this->session($request), $focus)]);
     }
 
-    public function sopMedia(Request $request, int $media)
+    public function sopMedia(StationTerminalWorkRequest $request, int $media)
     {
-        $data = $request->validate([
-            'order' => 'required|integer|min:1', 'step' => 'required|integer|min:1', 'unit' => 'nullable|integer|min:1',
-        ]);
+        $data = $request->validated();
         $station = $this->station($request);
         $actor = $request->user();
         $order = $this->work->orders($station, $actor)->findOrFail($data['order']);
@@ -115,7 +114,7 @@ class StationTerminalWorkController
         $row = $this->work->sopMedia($job, $station, $actor)->get($media);
         abort_unless($row, 404);
 
-        return RouteSopMedia::stream($row);
+        return RouteSopMedia::stream($row, $request->boolean('thumb'));
     }
 
     public function referencePhoto(Request $request, int $order, int $step, int $photo)
@@ -257,14 +256,22 @@ class StationTerminalWorkController
                     if ($remoteDuplicate) {
                         // Use the original presentation, if still available, to order events within the receipt's second.
                         if ($claimedAt->gt($recordedAt)) {
-                            $presentedAt = DB::table('station_terminal_step_state')->where($operation)
-                                ->where('workstation_id', $station->id)->where('presented_session', $this->session($request))
-                                ->where('scanned_at', '<', Carbon::parse($recordedAt)->addSecond())->value('scanned_at');
+                            $presentedAt = DB::table('station_terminal_presentations')->where($operation)
+                                ->where('workstation_id', $station->id)->where('session_hash', $this->session($request))
+                                ->where('scanned_at', '<', Carbon::parse($recordedAt)->addSecond())->value('scanned_at')
+                                ?? DB::table('station_terminal_step_state')->where($operation)
+                                    ->where('workstation_id', $station->id)->where('presented_session', $this->session($request))
+                                    ->where('scanned_at', '<', Carbon::parse($recordedAt)->addSecond())->value('scanned_at');
                             abort_if($presentedAt && $claimedAt->gt($presentedAt), 403);
                         }
                         // The active production run still has to belong to the claimed station.
-                        $run = app(ProductionTimeService::class)->status($card, $step['number'], $actor);
-                        abort_unless((int) ($run['station_id'] ?? 0) === (int) $claim->workstation_id, 403);
+                        if (StationTerminalWork::usesLaborClock($step)) {
+                            $run = app(ProductionTimeService::class)->status($card, $step['number'], $actor);
+                            abort_unless((int) ($run['station_id'] ?? 0) === (int) $claim->workstation_id, 403);
+                        } else {
+                            abort_unless(DB::table('station_terminal_step_state')->where($operation)
+                                ->where('workstation_id', $claim->workstation_id)->whereNotNull('owner_session')->exists(), 403);
+                        }
                     }
                 }
                 if ($remoteDuplicate) {
@@ -310,9 +317,11 @@ class StationTerminalWorkController
                 ->where('finished_at', '>=', $second->copy()->subSecond())->where('finished_at', '<', $end);
         } else {
             $from = $status === 'duplicate' ? $second->copy()->subSeconds(2) : $second;
-            $query = DB::table('station_terminal_step_state')->where([
-                'card_id' => $card->id, 'workstation_id' => $this->station($request)->id, 'presented_session' => $this->session($request),
-            ])->where('scanned_at', '>=', $from)->where('scanned_at', '<', $end);
+            $location = ['card_id' => $card->id, 'workstation_id' => $this->station($request)->id];
+            $between = fn ($table) => DB::table($table)->where($location)->where('scanned_at', '>=', $from)
+                ->where('scanned_at', '<', $end)->select('step_no', 'cycle');
+            $query = $between('station_terminal_presentations')->where('session_hash', $this->session($request))
+                ->union($between('station_terminal_step_state')->where('presented_session', $this->session($request)));
         }
         $operations = $query->limit(2)->get(['step_no', 'cycle']);
         abort_unless($operations->count() === 1, 403);
@@ -341,7 +350,7 @@ class StationTerminalWorkController
 
     private function deskResult(Request $request, array $result): JsonResponse
     {
-        if (($result['status'] ?? null) === 'completed') {
+        if (in_array($result['status'] ?? null, ['completed', 'preparation_required'], true)) {
             return $this->json($result + ['job' => null, 'waiting' => null, 'queue' => []]);
         }
 

@@ -22,12 +22,14 @@ class WorkerSettingsController extends Controller
     public function workers(WorkerSettingsRequest $request): JsonResponse
     {
         $actor = $request->user();
+        $signers = $this->roster->materialSignerCounts($actor);
         $page = $this->roster->paginate($actor, $request->validated());
 
         return $this->ok([
             'items' => $this->roster->items($actor, $page->getCollection()),
             'lines' => Line::where('tenant_id', $actor->tenant_id)->where('is_active', true)
-                ->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']),
+                ->orderBy('code')->orderBy('id')->get(['id', 'code', 'name'])
+                ->map(fn (Line $line) => $line->only('id', 'code', 'name') + ['material_signer_count' => (int) $signers->get($line->id, 0)]),
             'crafts' => StationCrafts::options($actor),
             'can_manage_workers' => $actor->hasRole('Admin'),
         ], meta: [

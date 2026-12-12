@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\AuditLog;
 use App\Models\Line;
 use App\Models\User;
 use App\Services\Traceability\ShippedUnitTrace;
@@ -45,7 +46,12 @@ class PersonnelCapabilities
                 }
             }
 
-            return ['created' => $created, 'skipped' => $skipped, 'items' => $this->craftsList($actor)];
+            $items = $this->craftsList($actor);
+            foreach ($items->whereInStrict('name', $created) as $item) {
+                $this->auditCraft($actor, $item->id, 'created', null, ['name' => $item->name, 'description' => $item->description]);
+            }
+
+            return ['created' => $created, 'skipped' => $skipped, 'items' => $items];
         }, 3);
     }
 
@@ -60,11 +66,12 @@ class PersonnelCapabilities
                     'created_by' => $actor->id,
                     'created_at' => now(),
                 ]);
+                $this->auditCraft($actor, $id, 'created', null, $data);
 
                 return $this->craftItem($this->craftsWithCounts($actor)->where('c.id', $id)->firstOrFail());
             }, 3);
         } catch (UniqueConstraintViolationException) {
-            throw ValidationException::withMessages(['name' => '该小能力名称已存在。']);
+            throw ValidationException::withMessages(['name' => '该特殊技能名称已存在。']);
         }
     }
 
@@ -73,20 +80,23 @@ class PersonnelCapabilities
         try {
             return DB::transaction(function () use ($actor, $id, $data) {
                 $craft = $this->craftQuery($actor)->where('id', $id);
-                $existing = (clone $craft)->lockForUpdate()->firstOrFail();
+                $existing = (clone $craft)->lockForUpdate()->firstOrFail(['name', 'description']);
                 $values = $this->namedItem(
                     $data['name'] ?? $existing->name,
                     array_key_exists('description', $data) ? $data['description'] : $existing->description,
                 );
                 $changes = array_intersect_key($values, $data);
-                if ($changes !== []) {
+                $before = (array) $existing;
+                $after = array_replace($before, $changes);
+                if ($after !== $before) {
                     $craft->update($changes);
+                    $this->auditCraft($actor, $id, 'updated', $before, $after);
                 }
 
                 return $this->craftItem($this->craftsWithCounts($actor)->where('c.id', $id)->firstOrFail());
             }, 3);
         } catch (UniqueConstraintViolationException) {
-            throw ValidationException::withMessages(['name' => '该小能力名称已存在。']);
+            throw ValidationException::withMessages(['name' => '该特殊技能名称已存在。']);
         }
     }
 
@@ -94,30 +104,31 @@ class PersonnelCapabilities
     {
         DB::transaction(function () use ($actor, $id) {
             $craft = $this->craftQuery($actor)->where('id', $id);
-            (clone $craft)->lockForUpdate()->firstOrFail();
-            $assignments = DB::table('execution_user_crafts')->where('craft_id', $id);
+            $existing = (clone $craft)->lockForUpdate()->firstOrFail(['name', 'description']);
+            $assignments = DB::table('execution_user_crafts')->where('tenant_key', $actor->tenant_id ?? 0)->where('craft_id', $id);
             $trashedUsers = User::onlyTrashed()->where('tenant_id', $actor->tenant_id)->select('id');
             if ((clone $assignments)->whereNotIn('user_id', $trashedUsers)->exists()) {
-                throw ValidationException::withMessages(['craft' => '已有人员持有该小能力，请先解除人员分配。']);
+                throw ValidationException::withMessages(['craft' => '已有人员持有该特殊技能，请先由主管或管理员解除人员分配。']);
             }
             if (DB::table('execution_capability_pack_crafts')->where('craft_id', $id)->exists()) {
-                throw ValidationException::withMessages(['craft' => '岗位能力包仍包含该小能力，请先解除引用。']);
+                throw ValidationException::withMessages(['craft' => '岗位能力包仍包含该特殊技能，请先解除引用。']);
             }
             if (DB::table('execution_qualification_crafts')->where('craft_id', $id)->exists()) {
-                throw ValidationException::withMessages(['craft' => '工位资质仍引用该小能力，请先解除引用。']);
+                throw ValidationException::withMessages(['craft' => '工位资质仍引用该特殊技能，请先解除引用。']);
             }
             if ($this->usedInRoutes($actor, $id) || $this->usedInStandardActions($actor, $id)) {
-                throw ValidationException::withMessages(['craft' => '工艺路线或标准动作仍引用该小能力，无法删除。']);
+                throw ValidationException::withMessages(['craft' => '工艺路线或标准动作仍引用该特殊技能，无法删除。']);
             }
             if ($this->usedInOperationTemplates($actor, $id)) {
-                throw ValidationException::withMessages(['craft' => '工序模板仍引用该小能力，无法删除。']);
+                throw ValidationException::withMessages(['craft' => '工序模板仍引用该特殊技能，无法删除。']);
             }
             if ($this->usedInReleases($actor, $id)) {
-                throw ValidationException::withMessages(['craft' => '已下达工单的工艺快照仍引用该小能力，无法删除。']);
+                throw ValidationException::withMessages(['craft' => '已下达工单的工艺快照仍引用该特殊技能，无法删除。']);
             }
 
             $assignments->whereIn('user_id', $trashedUsers)->delete();
             $craft->delete();
+            $this->auditCraft($actor, $id, 'deleted', (array) $existing, null);
         }, 3);
     }
 
@@ -319,6 +330,15 @@ class PersonnelCapabilities
             'execution_grants' => $packs->flatMap(fn (object $pack) => $this->decodeJson($pack->execution_grants))->unique()->values()->all(),
             'craft_ids' => $this->packCrafts($actor, $packIds)->collapse()->pluck('id')->unique()->sort()->values()->all(),
         ];
+    }
+
+    private function auditCraft(User $actor, int $id, string $action, ?array $before, ?array $after): void
+    {
+        AuditLog::create([
+            'tenant_id' => $actor->tenant_id, 'user_id' => $actor->id,
+            'entity_type' => 'execution_craft', 'entity_id' => $id, 'action' => $action,
+            'before_state' => $before, 'after_state' => $after,
+        ]);
     }
 
     private function craftQuery(User $actor): Builder

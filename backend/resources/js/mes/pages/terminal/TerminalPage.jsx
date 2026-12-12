@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { AnimatedModal, ScanFeedbackBanner } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -14,6 +14,8 @@ import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
 import { materialKey } from './MaterialBindChecklist.jsx';
 import MaterialSignDesk from './MaterialSignDesk.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
+import OrderPreparationCard from './OrderPreparationCard.jsx';
+import { clearSessionCache } from './sopMediaCache.js';
 import TerminalJob from './TerminalJob.jsx';
 import { countdownText, StationFeedback, useCountdown } from './TerminalUI.jsx';
 import { focusOf, inlineFocus, multipart, payload, stationRoot, stationWrite } from './terminalApi.js';
@@ -26,6 +28,13 @@ const unitLabel = (job) => ({
     id: 'unit:' + job.unit, status: 'queued', type: 'unit', subject_id: job.unit,
     code: job.serial, document_url: stationRoot + '/label/' + job.unit,
 });
+
+function ScanFeedbackBanner(props) {
+    if (props.status === 'warning') return <InlineAlert tone="warning">
+        <span className="whitespace-pre-line">{props.message}</span>
+    </InlineAlert>;
+    return <MotionScanFeedback {...props} />;
+}
 
 function Gate({ session, error, feedback, busy, refresh, logout }) {
     return <main className="st-gate">
@@ -51,7 +60,8 @@ function Gate({ session, error, feedback, busy, refresh, logout }) {
 function StationCockpit({ model }) {
     const { session, desk, busy, feedback, report, refresh, run, retry, error } = model;
     const { station, worker } = session;
-    const job = desk?.job;
+    const [pendingPreparation, setPendingPreparation] = useState(null);
+    const job = pendingPreparation || desk?.job?.mode === 'preparation_required' ? null : desk?.job;
     const focusKey = contextKey(job);
     const queue = useLabelQueue(station.id);
     const addLabels = queue.add;
@@ -83,26 +93,17 @@ function StationCockpit({ model }) {
     const scans = remembered?.scans ?? {};
     const scanMode = packagingScanMode(job, packing);
 
-    const focusScanner = useCallback((force = true) => {
-        if (document.querySelector('dialog[open]')) return;
-        const active = document.activeElement;
-        if (active !== scanner.current && active?.matches('input, textarea, select, [contenteditable="true"]')) return;
-        if (!force && active?.matches('[data-highlighted="true"]')) return;
-        scanner.current?.focus({ preventScroll: true });
+    const focusScanner = useCallback(() => {
+        if (!document.querySelector('dialog[open]')) scanner.current?.focus({ preventScroll: true });
     }, []);
 
     useEffect(() => {
-        const focus = () => focusScanner(false);
-        const restore = (event) => { if (event.target.tagName === 'DIALOG') focusScanner(); };
-        window.addEventListener('focus', focus);
-        document.addEventListener('close', restore, true);
-        return () => {
-            window.removeEventListener('focus', focus);
-            document.removeEventListener('close', restore, true);
+        const restore = (event) => {
+            if (event.target.matches('dialog:not(.st-lightbox)')) focusScanner();
         };
+        document.addEventListener('close', restore, true);
+        return () => document.removeEventListener('close', restore, true);
     }, [focusScanner]);
-    useEffect(() => { if (!busy) focusScanner(); }, [busy, worker?.session_id, focusScanner]);
-    useEffect(() => { if (!busy) focusScanner(false); }, [session, desk, busy, focusScanner]);
     useEffect(() => {
         if (job?.mode === 'confirm_label' && job.can_print) addLabels([unitLabel(job)]);
     }, [job, addLabels]);
@@ -110,13 +111,15 @@ function StationCockpit({ model }) {
         setIntent('auto');
         setMasked(true);
         setChoices(null);
+        setPendingPreparation(null);
         setPreview(null);
         setBadPartFocus(null);
         setMaterialSignOpen(false);
         setLedger(null);
         setSelection(null);
         if (scanner.current) scanner.current.value = '';
-    }, [worker?.session_id]);
+        focusScanner();
+    }, [worker?.session_id, focusScanner]);
 
     function write(path, values, method, options) {
         return run(stationWrite(session, path, values, method), { expected: session, ...options });
@@ -130,7 +133,24 @@ function StationCockpit({ model }) {
         return write('/crew-checkout', { ...focusOf(job), user_id: userId }, 'POST', { recoverable: false });
     }
 
+    function acceptPreparation(result, serial) {
+        if (result.status === 'preparation_required') {
+            setPendingPreparation({ ...result, serial: result.serial || serial });
+        } else if (result.job || ['completed', 'recorded'].includes(result.status)) {
+            setPendingPreparation(null);
+            focusScanner();
+        }
+    }
+
     function action(kind, values = {}) {
+        if (kind === 'preparation') {
+            const send = stationWrite(session, '/action', { kind, ...values });
+            return run(async () => {
+                const result = await send();
+                acceptPreparation(result, pendingPreparation.serial);
+                return result;
+            }, { expected: session });
+        }
         return write('/action', { ...focusOf(job), kind, ...values }, 'POST', {
             recoverable: !['fqc_prepare', 'fqc'].includes(kind),
         });
@@ -145,7 +165,8 @@ function StationCockpit({ model }) {
             options.accept?.(result);
             return result;
         }, {
-            expected: session, apply: false, recoverable: !path.includes('/sign'), message: options.message ?? '操作已保存。',
+            expected: session, apply: false, recoverable: !path.includes('/sign') && !path.startsWith('/secondary-sign/'),
+            message: options.message ?? '操作已保存。',
         });
     }
 
@@ -204,7 +225,7 @@ function StationCockpit({ model }) {
         if (!worker) return report('请先刷有效员工卡上岗。');
         const current = job && normalized(code) === normalized(job.serial);
         if (current && job.mine && inspectionBlocked) {
-            report('完工条件尚未齐备，请检查步骤 3。');
+            report('存在未保存的检验记录或不合格项，请查看完工就绪与回扫栏。', 'warning');
             focusScanner();
             return null;
         }
@@ -233,6 +254,7 @@ function StationCockpit({ model }) {
         const send = stationWrite(session, '/scan', { code, ...focusOf(job), ...selectedContext });
         return run(async () => {
             const result = await send();
+            acceptPreparation(result, code);
             if (result.status === 'choose') setChoices({ type: 'step', code, options: result.choices, release: result.release });
             if (job?.next?.kind === 'material' && !current) acceptMaterials(result, code);
             return result;
@@ -249,6 +271,10 @@ function StationCockpit({ model }) {
             setChoices({ type: 'badge', code, intent: result.badge_intent });
             return;
         }
+        if (result.status === 'left' || (result.worker && result.worker.session_id !== worker?.session_id)) {
+            clearSessionCache(worker?.session_id);
+            setPendingPreparation(null);
+        }
         setIntent('auto');
         setMasked(true);
         report(result.status === 'left' ? '已离岗。' : result.status === 'debounced' ? '已识别同一次刷卡。'
@@ -258,7 +284,8 @@ function StationCockpit({ model }) {
 
     function scan(event) {
         event.preventDefault();
-        if (locked) return;
+        focusScanner();
+        if (locked) return report('正在处理上一次扫码，请稍候', 'warning');
         const code = scanner.current.value.trim();
         if (!code) return;
         scanner.current.value = '';
@@ -340,7 +367,7 @@ function StationCockpit({ model }) {
                             maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
                             onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
                         <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
-                        <Button type="submit" disabled={locked}>确认</Button>
+                        <Button type="submit">确认</Button>
                         {intent !== 'auto' && <Button variant="ghost" onClick={() => switchIntent('auto')}>取消</Button>}
                     </form>
                 </section>
@@ -358,7 +385,12 @@ function StationCockpit({ model }) {
                     </div>
                 )}
                 {worker ? <div className="st-stage">
-                    {job ? <TerminalJob key={worker.session_id + ':' + focusKey}
+                    {pendingPreparation ? <OrderPreparationCard pending={pendingPreparation} detail={desk?.job}
+                        busy={locked} action={action} onBack={() => {
+                            setPendingPreparation(null);
+                            report(null);
+                            focusScanner();
+                        }} /> : job ? <TerminalJob key={worker.session_id + ':' + focusKey}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
                             focusScanner, previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
                             crewCheckin, crewCheckout }} />

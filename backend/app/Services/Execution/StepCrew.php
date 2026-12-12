@@ -86,32 +86,53 @@ class StepCrew
             ->get(['c.*', 'u.name as user_name', 'u.username']);
     }
 
+    public function assertStepCrewReady(SerialUnit $unit, object $card, array $step, ?User $actor, bool $shiftSupport): void
+    {
+        $minimum = (int) ($step['min_operators'] ?? 1);
+        if ($minimum < 2) {
+            return;
+        }
+        [$count, $guardian] = $this->qualifiedCrew($unit, $card, $step, $actor, $shiftSupport);
+        $needsGuardian = ($step['critical'] ?? false) || ($step['class'] ?? $step['traveler']['class'] ?? null) === 'special'
+            || collect(ProcessInspectionService::sheets(StationActionSequence::actions($step)))
+                ->contains(fn ($action) => $action['parameters']['supervisor_sign'] ?? false);
+        Execution::require(! $needsGuardian || $guardian, '本工序须由持有效资质的异人安全监护人（角色选「监护人」）签到在岗后方可录入作业或检验记录。');
+        Execution::require($count >= $minimum, '本工序须至少 '.$minimum.' 名人员协同/监护作业，当前已到位 '.$count.' 人。');
+    }
+
     public function countOperators(SerialUnit $unit, object $card, array $step, ?User $actor, bool $shiftSupport): int
+    {
+        return $this->qualifiedCrew($unit, $card, $step, $actor, $shiftSupport)[0];
+    }
+
+    private function qualifiedCrew(SerialUnit $unit, object $card, array $step, ?User $actor, bool $shiftSupport): array
     {
         $pass = StationActionSequence::pass($card, $step)->first();
         $coordinator = $this->time->coordinator($pass);
         $primary = $actor?->id ?? $coordinator ?? $pass?->started_by ?? $this->assignments->record($card, $step)?->claimed_by;
         $station = $this->assignments->actual($card, $step);
         $crew = $this->active($card->id, $step['number'], Execution::stepCycle($card, $step['number']))->where('workstation_id', $station);
-        if ($step['timed'] && $pass) {
+        if (($step['timed'] ?? false) && $pass) {
             $crew = $crew->whereIn('user_id', $this->time->activeCrew($pass));
         }
         $members = User::where('tenant_id', $unit->tenant_id)->whereIn('id', $crew->pluck('user_id'))
             ->where('account_type', 'user')->where('force_password_change', false)->get();
-        $count = $members->filter(function (User $member) use ($unit, $step, $station, $primary, $shiftSupport) {
-            if ($member->id === (int) $primary) {
+        $qualified = $members->filter(function (User $member) use ($unit, $step, $station, $primary, $shiftSupport) {
+            if ($station === null || $member->id === (int) $primary) {
                 return false;
             }
             try {
-                $this->assignments->qualify($unit->workOrder, $step, $station, $member, shiftSupport: $shiftSupport);
+                $this->assignments->qualify($unit->workOrder, $step, $station, $member, shiftSupport: $shiftSupport,
+                    requireCraft: true, requireCertifications: true);
             } catch (ValidationException|ModelNotFoundException) {
                 return false;
             }
 
             return true;
-        })->count();
+        })->modelKeys();
+        $guardian = $crew->whereIn('user_id', $qualified)->contains('role', 'guardian');
 
-        return $count + (int) ($primary !== null);
+        return [count($qualified) + (int) ($primary !== null), $guardian];
     }
 
     public function close(Builder $query, User $actor, string $reason, Carbon $at): void

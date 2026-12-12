@@ -16,7 +16,7 @@ import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
 import BatchUserEditor from './BatchUserEditor.jsx';
-import { CheckOptions, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
+import { CheckOptions, CraftCatalog, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
 import WorkbenchPermissions, { roleLabel } from './WorkbenchPermissions.jsx';
 import WorkersSettings from './WorkersSettings.jsx';
 import LotSequencesTab from './LotSequencesTab.jsx';
@@ -130,6 +130,24 @@ function TerminalSettings() {
     </div>;
 }
 
+const permissionNames = {
+    'execution.engineer': '工艺路线与工程审批', 'create work orders': '创建工单', 'edit work orders': '编辑工单', 'view work orders': '查看工单',
+    'receiving.receive': '收货登记', 'receiving.close': '收货结单', 'tab:warehouse': '仓库工作台',
+    'warehouse.issue': '物料发放', 'warehouse.inventory': '库存管理', 'execution.quality': '过程质量审批',
+    'inspections.perform': '执行检验', 'inspections.disposition': '检验处置', 'execution.fqc': '成品终检放行',
+    'execution.supervise': '生产监督', 'execution.ship': '成品发运', 'execution.device': '设备测试',
+    'execution.operate': '工位作业', 'execution.material_sign': '产线物料签收',
+};
+const effectiveLabel = '最终有效权限（含角色继承）';
+
+function EffectivePermissions({ profile }) {
+    if (!profile.effective_permissions) return '未获取权限信息';
+    if (!profile.effective_permissions.length) return '暂无模块权限';
+    return <div className="flex min-w-48 flex-wrap gap-1">
+        {profile.effective_permissions.map((key) => <Badge key={key} tone="teal">{permissionNames[key] ?? key}</Badge>)}
+    </div>;
+}
+
 function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     const { user } = useAuth();
     const [accountType, setAccountType] = useState(profile?.account_type ?? 'user');
@@ -142,6 +160,7 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
     const [selectedRoles, setSelectedRoles] = useState(profile?.roles?.map((role) => role.id) ?? []);
     const [grants, setGrants] = useState(profile?.workbench_permissions ?? profile?.execution_grants ?? []);
     const [lines, setLines] = useState(profile?.line_ids ?? []);
+    const exemptFromLine = roles.some(({ id, name }) => selectedRoles.includes(id) && ['Admin', 'After Sales'].includes(name));
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
     const lineChoices = catalog.lines.map((line) => [line.id, `${line.code} · ${line.name}`]);
@@ -206,7 +225,14 @@ function UserForm({ profile, roles, catalog, onBusy, onSaved }) {
                 {grants.some((grant) => ['execution.operate', 'execution.material_sign', 'execution.quality', 'execution.fqc'].includes(grant))
                     && <p className="mes-muted">工牌状态：{profile?.badge_assigned ? '已生效' : '未发牌'}。可在「车间工人与工牌」中管理工牌。</p>}
             </>}
+            {profile && <section className="grid gap-1" aria-label={effectiveLabel}>
+                <strong>{effectiveLabel}</strong>
+                <EffectivePermissions profile={profile} />
+                <p className="mes-muted">以上为当前已保存的权限，修改角色或授权后需保存才能生效。</p>
+            </section>}
             <CheckOptions title="分配产线" options={lineChoices} selected={lines} onChange={setLines} />
+            {profile && accountType === 'user' && !exemptFromLine && !lines.length &&
+                <InlineAlert tone="warning">未分配产线将导致工单、流转卡或大屏列表为空。</InlineAlert>}
         </fieldset>
         <Button type="submit" disabled={busy}>{busy ? '正在保存…' : '保存用户'}</Button>
     </form>;
@@ -239,6 +265,7 @@ function UserSettings() {
         { key: 'name', label: '姓名' }, { key: 'username', label: '账号' }, { key: 'email', label: '邮箱', value: (row) => row.email || '—' },
         { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : row.workbench_login_enabled === false ? '仅工牌' : '工作台账号' },
         { key: 'roles', label: '角色', value: (row) => row.roles.map(roleLabel).join('、') },
+        { key: 'effective_permissions', label: effectiveLabel, sortable: false, render: (row) => <EffectivePermissions profile={row} /> },
         { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
         { key: 'badge_assigned', label: '工牌状态', value: (row) => row.badge_assigned ? '已生效' : '未发牌' },
         { key: 'last_login_at', label: '最近登录', value: (row) => localTime(row.last_login_at) },
@@ -453,6 +480,7 @@ export default function SettingsPage() {
     const tabs = [
         { value: 'terminals', label: '工位终端', component: TerminalSettings, allowed: admin },
         { value: 'workers', label: '车间工人与工牌', component: WorkersSettings, allowed: admin || supervisor },
+        { value: 'crafts', label: '特殊技能库', component: CraftCatalog, allowed: !admin && !supervisor && can('execution.engineer') },
         { value: 'users', label: '工作台账号与权限', component: UserSettings, allowed: admin },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
         { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },

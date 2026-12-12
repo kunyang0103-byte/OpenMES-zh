@@ -207,6 +207,10 @@ export function CertificationsSettings() {
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         <Card title="录入 / 更新人员资质证书">
             <form onSubmit={saveCert} className="grid gap-3">
+                <Button variant="secondary" className="w-fit" disabled={busy} onClick={() => {
+                    setCertCode('electrician');
+                    setCertName('电工证');
+                }}>填入：电工证（electrician）</Button>
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                     {personOptions.length > 0 ? (
                         <Select label="员工" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)}
@@ -214,8 +218,8 @@ export function CertificationsSettings() {
                     ) : (
                         <Input label="员工用户 ID" type="number" min="1" required disabled={busy} value={userId} onChange={(event) => setUserId(event.target.value)} />
                     )}
-                    <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="如 electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
-                    <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="如 特种电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
+                    <Input label="资质代码" maxLength={64} required disabled={busy} placeholder="electrician" value={certCode} onChange={(event) => setCertCode(event.target.value)} />
+                    <Input label="资质名称" maxLength={100} required disabled={busy} placeholder="电工证" value={certName} onChange={(event) => setCertName(event.target.value)} />
                     <Input label="证书编号（可选）" maxLength={100} disabled={busy} value={certNo} onChange={(event) => setCertNo(event.target.value)} />
                     <Input label="有效期至" type="date" required disabled={busy} value={validUntil} onChange={(event) => setValidUntil(event.target.value)} />
                 </div>

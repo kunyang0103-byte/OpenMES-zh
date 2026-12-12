@@ -22,7 +22,8 @@ class PersonnelCapabilityRequest extends CoreRequest
         return match ($this->route()?->getActionMethod()) {
             'crafts' => $supervisesWorkers || Execution::can($actor, Execution::ENGINEER)
                 || Execution::can($actor, Execution::QUALITY),
-            'saveCraft', 'deleteCraft', 'userCrafts', 'saveUserCrafts', 'batchUserCrafts' => $supervisesWorkers,
+            'saveCraft', 'deleteCraft' => $supervisesWorkers || Execution::can($actor, Execution::ENGINEER),
+            'userCrafts', 'saveUserCrafts', 'batchUserCrafts' => $supervisesWorkers,
             'capabilityPacks' => Execution::can($actor, Execution::SUPERVISE),
             default => false,
         };

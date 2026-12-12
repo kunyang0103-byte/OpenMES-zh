@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Execution;
 
+use App\Services\Execution\StationBadgeAccess;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
@@ -10,6 +11,11 @@ class StationTerminalWorkRequest extends FormRequest
     public function rules(): array
     {
         return match ($this->route()->getName()) {
+            'station-terminal.sop-media' => [
+                'order' => 'required|integer|min:1', 'step' => 'required|integer|min:1',
+                'unit' => 'nullable|integer|min:1', 'thumb' => 'sometimes|boolean',
+            ],
+            'station-terminal.secondary-sign.identify', 'station-terminal.secondary-sign.execute' => $this->secondaryRules(),
             'station-terminal.work' => [
                 'unit' => 'required_with:step,cycle,release|integer|min:1',
                 'step' => 'required_with:cycle,release|integer|min:1',
@@ -19,6 +25,27 @@ class StationTerminalWorkRequest extends FormRequest
             ],
             default => $this->actionRules(),
         };
+    }
+
+    private function secondaryRules(): array
+    {
+        $context = ['unit_id' => 'required|integer|min:1', 'step' => 'sometimes|integer|min:1',
+            'cycle' => 'sometimes|integer|min:1', 'release' => 'sometimes|integer|min:1',
+            'action_id' => 'sometimes|string|max:48'];
+        if ($this->routeIs('station-terminal.secondary-sign.identify')) {
+            return $context + [
+                'kind' => 'required|in:ipqc,supervisor,fqc', 'method' => 'required|in:badge,username',
+                'badge_code' => ['required_if:method,badge', 'prohibited_unless:method,badge', ...StationBadgeAccess::CODE_RULES],
+                'username' => 'required_if:method,username|prohibited_unless:method,username|string|max:255',
+            ];
+        }
+
+        return $context + [
+            'challenge' => 'required|string|max:4096', 'operation' => 'sometimes|uuid',
+            'quality_method' => 'required|in:pin,password', 'quality_credential' => 'required|string|max:512',
+            'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200|distinct:strict',
+            'items' => 'sometimes|array|list|min:1|max:100',
+        ] + array_diff_key(InspectionActionRequest::actionRules('inspection_record'), ['inspector_role' => true]);
     }
 
     private function actionRules(): array
@@ -34,7 +61,8 @@ class StationTerminalWorkRequest extends FormRequest
             $inspection = [...$inspection, ...InspectionActionRequest::terminalMutualRules()];
         }
         $rules = $inspection !== null ? [...$context, ...$inspection] : match ($kind) {
-            'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48'],
+            'preparation' => ['order_id' => $id, 'release' => $id, 'preparation' => 'required|string|max:48',
+                'continuation_token' => 'sometimes|string|max:4096'],
             'issue_label', 'launch_process' => ['order_id' => $id, 'release' => $id,
                 'code' => ['sometimes', 'nullable', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]],
             'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,3|gt:0|max:999999999'],

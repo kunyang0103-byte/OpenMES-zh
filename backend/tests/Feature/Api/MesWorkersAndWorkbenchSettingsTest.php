@@ -139,6 +139,26 @@ class MesWorkersAndWorkbenchSettingsTest extends TestCase
         $this->assertDatabaseMissing('workers', ['code' => 'G0110']);
     }
 
+    public function test_batch_signing_pins_support_defaults_and_overrides_without_workbench_login(): void
+    {
+        $this->actingAs($this->admin)->postJson(self::SETTINGS.'/workers/batch', [
+            'line_ids' => [$this->line->id], 'default_pin' => '062147',
+            'workers' => [
+                ['employee_code' => 'G0121', 'name' => '甲'],
+                ['employee_code' => 'G0122', 'name' => '乙', 'pin' => '059328'],
+            ],
+        ])->assertCreated()->assertJsonPath('data.created_count', 2)
+            ->assertDontSee('062147')->assertDontSee('059328');
+
+        $signatures = app(UnitQualitySignature::class);
+        foreach (['G0121' => '062147', 'G0122' => '059328'] as $code => $pin) {
+            $worker = User::where('username', $code)->sole();
+            $this->assertFalse($worker->canLoginWorkbench());
+            $this->assertTrue(Hash::check($pin, $worker->pin));
+            $this->assertTrue($signatures->verifyInspectionCredential($this->admin, $worker->id, 'pin', $pin)->is($worker));
+        }
+    }
+
     public function test_batch_inherits_defaults_and_bulk_edits_only_requested_fields(): void
     {
         $this->actingAs($this->admin);
@@ -423,5 +443,39 @@ class MesWorkersAndWorkbenchSettingsTest extends TestCase
         $this->patchJson(self::SETTINGS.'/users/'.$person->id, [
             'workbench_permissions' => ['view work orders'], $legacy => ['execution.operate'],
         ])->assertUnprocessable();
+    }
+
+    public function test_admin_can_revoke_but_cannot_overwrite_a_workbench_users_personal_pin(): void
+    {
+        $worker = $this->createWorker();
+        $url = self::SETTINGS.'/workers/'.$worker->id;
+        $this->postJson($url.'/enable-workbench', ['password' => 'New-login-password-123'])->assertOk();
+        $worker->forceFill(['pin' => Hash::make('072615')])->save();
+        $this->assertTrue($worker->refresh()->canLoginWorkbench());
+
+        $this->patchJson($url, ['pin' => '084321'])->assertUnprocessable()->assertJsonValidationErrors('pin')
+            ->assertJsonPath('errors.pin.0', '已开通工作台登录的账号请由本人前往「账号安全」设置签名 PIN。');
+        $this->assertTrue(Hash::check('072615', $worker->refresh()->pin));
+        $this->patchJson($url, ['clear_pin' => true])->assertOk()->assertJsonPath('data.has_pin', false);
+        $this->assertNull($worker->refresh()->pin);
+    }
+
+    public function test_signature_pin_preserves_leading_zeroes_and_can_be_replaced_and_cleared_without_login(): void
+    {
+        $worker = $this->createWorker(['pin' => '0123']);
+        $this->assertTrue(Hash::check('0123', $worker->pin));
+        $url = self::SETTINGS.'/workers/'.$worker->id;
+        foreach (['123', '123456789', '12a4'] as $invalid) {
+            $this->patchJson($url, ['pin' => $invalid])->assertUnprocessable()->assertJsonValidationErrors('pin');
+        }
+        $this->assertTrue(Hash::check('0123', $worker->refresh()->pin));
+        $this->patchJson($url, ['pin' => '01234567'])->assertOk();
+        $this->assertTrue(Hash::check('01234567', $worker->refresh()->pin));
+        $this->assertFalse($worker->canLoginWorkbench());
+        $this->getJson(self::SETTINGS.'/workers?q=G0108')->assertOk()->assertJsonPath('data.items.0.has_pin', true)
+            ->assertJsonMissingPath('data.items.0.pin')->assertDontSee($worker->pin)->assertDontSee('01234567');
+        $this->patchJson($url, ['clear_pin' => true])->assertOk();
+        $this->assertNull($worker->refresh()->pin);
+        $this->getJson(self::SETTINGS.'/workers?q=G0108')->assertOk()->assertJsonPath('data.items.0.has_pin', false);
     }
 }

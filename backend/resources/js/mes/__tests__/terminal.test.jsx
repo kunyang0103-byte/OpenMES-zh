@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { AuthProvider } from '../lib/auth.jsx';
 import { TerminalPage } from '../pages/terminal/TerminalPage.jsx';
 import { MobileUploadPage } from '../pages/terminal/MobileUploadPage.jsx';
-import { fetchDocument } from '../pages/terminal/terminalApi.js';
+import { fetchDocument, stationWrite } from '../pages/terminal/terminalApi.js';
 
 const worker = { id: 12, user_id: 4, name: '王师傅', session_id: 'worker-session', expires_at: '2099-01-01T00:00:00Z' };
 const session = { station: { id: 3, code: 'S03', name: '补水单元工位', line_name: '组装一线' }, worker, revision: 19, personal_login: false };
@@ -91,6 +91,7 @@ async function mountTerminal(state, extra, stationSession = session) {
     stub((path, options, parsed) => {
         if (path === '/station-terminal/session') return Response.json(stationSession);
         if (path === '/station-terminal/work') {
+            if (state.workStatus) return Response.json({ message: '工位会话已变化。' }, { status: state.workStatus });
             const desk = {
                 job: state.job,
                 waiting: state.waiting ?? null,
@@ -221,7 +222,6 @@ describe('fixed station terminal', () => {
             unit_id: 7, step: 4, cycle: 2, release: 41, action_id: 'sheet',
             items: [{ item_id: 'torque', value: '17.999999', note: null }],
         });
-        await click('检查完工条件');
         await until(() => container.textContent.includes('存在 NG，完工已阻止'));
         await scan('SN-1234');
         expect(calls('/station-terminal/scan')).toHaveLength(0);
@@ -233,7 +233,6 @@ describe('fixed station terminal', () => {
         await mountTerminal({ job: { ...jobBase, inspection: sheet({
             photo: 'required', rows: [measurement('20.000000', 'ok')], gate: { missing_photos: [reference] },
         }) } });
-        await click('检查完工条件');
         await click('螺钉 1 扭矩 · 缺少照片');
         const row = await until(() => container.querySelector('#st-inspection-sheet-torque[data-highlighted]'));
         expect(row.textContent).toContain('必拍照片');
@@ -476,6 +475,24 @@ describe('label document preview', () => {
 });
 
 describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-track IPQC', () => {
+    it('专检复核值区分合格与不合格，按精度显示零值并保留空值占位', async () => {
+        const inspection = sheet();
+        const items = [
+            { id: 'surface', label: '外观', type: 'boolean' },
+            { id: 'wiring', label: '接线', type: 'boolean' },
+            { id: 'offset', label: '偏差', type: 'numeric', precision: 2 },
+            { id: 'gap', label: '间隙', type: 'numeric', precision: 2 },
+        ];
+        inspection.sheets[0].parameters.items = items.map((item) => ({ ...item, ipqc_verify: true, photo_policy: 'none' }));
+        inspection.ipqc_items = [
+            { text_value: 'true', verdict: 'ok' }, { text_value: 'false', verdict: 'ng' },
+            { numeric_value: '0.000000', verdict: 'ok' }, { numeric_value: null, verdict: 'ok' },
+        ].map((row, index) => ({ ...row, action_id: 'sheet', item_id: items[index].id }));
+        await mountTerminal({ job: { ...jobBase, inspection } });
+        const values = container.querySelectorAll('.st-inspection-row .st-subpanel p');
+        expect([...values].map((entry) => entry.textContent)).toEqual(['复核值：合格', '复核值：不合格', '复核值：0.00', '复核值：—']);
+    });
+
     it('displays rich SOP, safety PPE, tools, consumables, crew check-in, strict > bound and supervisor/IPQC actions', async () => {
         const strictSheet = {
             cycle: 1,
@@ -506,13 +523,12 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             requests.push([path, JSON.parse(options.body)]);
             return Response.json({ crew_checkins: [], job: richJob, waiting: null });
         });
-        await act(async () => container.querySelector('.st-stepper button').click());
         await until(() => container.textContent.includes('高压危险，必须双人监护'));
         expect(container.textContent).toContain('绝缘手套');
         expect(container.textContent).toContain('兆欧表');
         expect(container.textContent).toContain('热缩管');
 
-        await act(async () => [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '进入本站作业').click());
+        expect(container.querySelector('.st-stepper')).toBeNull();
         await until(() => container.textContent.includes('当前在岗 2 / 要求 ≥ 2 人'));
         expect(container.textContent).toContain('> 2.00 MΩ');
         expect(container.textContent).toContain('IPQC 复核');
@@ -534,7 +550,6 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             general_standards: "整机无划痕，紧固件扭矩达标\n出厂前完成清洁",
         };
         await mountTerminal({ job: stringSopJob });
-        await act(async () => container.querySelector('.st-stepper button').click());
         await until(() => container.textContent.includes('通用工艺标准'));
         expect(container.textContent).toContain('整机无划痕，紧固件扭矩达标');
         expect(container.textContent).toContain('出厂前完成清洁');
@@ -581,13 +596,13 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
             state.job = { ...state.job, next: { ...state.job.next, pending_final_sn: code } };
             return Response.json({ status: 'recorded', job: state.job, waiting: null, queue: [] });
         });
-        const field = await write('.st-step-content input[name="code"]', '最终-SN-01');
-        expect(container.querySelector('.st-stepper [aria-current="step"]').textContent).toContain('本站作业');
+        const field = await write('.st-work input[name="code"]', '最终-SN-01');
+        expect(container.querySelector('.st-sop-dock')).toBeTruthy();
         await act(async () => field.form.requestSubmit());
         const [, options] = calls('/station-terminal/action')[0];
         expect(JSON.parse(options.body)).toMatchObject({ unit: 7, step: 4, cycle: 2, release: 41, kind: 'bind_final_sn', code: '最终-SN-01' });
         await button('回扫最终 SN');
-        expect(container.querySelector('.st-step-content').textContent).toContain('最终-SN-01');
+        expect(container.querySelector('.st-work').textContent).toContain('最终-SN-01');
         expect(await button('取消待确认 SN')).toBeTruthy();
     });
 
@@ -630,5 +645,431 @@ describe('Phase 2 terminal rich SOP, strict inequality, crew check-in and dual-t
         const exitBtn = [...container.querySelectorAll('button')].find((b) => b.textContent.trim() === '退出库位扫码');
         await act(async () => exitBtn.click());
         expect(requests.some(([p, body]) => p === '/station-terminal/action' && JSON.parse(body).kind === 'cancel_finish')).toBe(true);
+    });
+});
+
+describe('固定工位常驻作业区与扫码流程', () => {
+    const media = [
+        { id: 1, url: '/station-terminal/sop-media/1?order=20', caption: '定位图' },
+        { id: 2, url: '/station-terminal/sop-media/2?order=20', caption: '接线图' },
+    ];
+    const picture = () => new Response('图片', { headers: { 'Content-Type': 'image/png' } });
+    const poll = () => act(async () => document.dispatchEvent(new Event('visibilitychange')));
+
+    it('并发缩略图去重，灯箱切图缩放后还原焦点，轮询保留草稿，离岗释放图片', async () => {
+        const station = { ...session };
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        await mountTerminal({ job: { ...jobBase, inspection: sheet(), sop_media: media, sop: '![示意图](https://example.org/diagram.jpg)' } },
+            (path) => {
+                if (path.includes('/sop-media/')) return picture();
+                if (path.endsWith('/badge')) {
+                    station.worker = null;
+                    return Response.json({ ...station, status: 'left' });
+                }
+            }, station);
+        const preview = await until(() => container.querySelector('.st-sop-preview img'));
+        const selector = 'input[aria-label="螺钉 1 扭矩"]';
+        const field = await write(selector, '19.6');
+        const trigger = preview.parentElement;
+        const first = calls('/station-terminal/sop-media/1');
+        expect(first).toHaveLength(1);
+        expect(first[0][0]).toBe(media[0].url + '&thumb=1');
+        expect(first[0][1].headers['X-Station-Session']).toBe(worker.session_id);
+        expect(container.querySelectorAll('.st-sop-strip img')).toHaveLength(3);
+        await act(async () => trigger.focus());
+        await poll();
+        expect(document.activeElement).toBe(trigger);
+        await act(async () => trigger.click());
+        expect(calls('/station-terminal/sop-media/2').at(-1)[0]).toBe(media[1].url);
+        expect(calls('/diagram.jpg')).toHaveLength(0);
+        const key = (key) => act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key })));
+        await key('ArrowRight');
+        expect(container.querySelector('.st-lightbox img').alt).toBe('接线图');
+        await click('放大');
+        expect(container.querySelector('output').textContent).toBe('125%');
+        await click('重置为 100%');
+        await key('ArrowLeft');
+        expect(container.querySelector('.st-lightbox img').alt).toBe('定位图');
+        await key('Escape');
+        expect(document.activeElement).toBe(trigger);
+        expect(container.querySelector('.st-sop-preview img')).toBe(preview);
+        expect(container.querySelector(selector)).toBe(field);
+        expect(field.value).toBe('19.6');
+        await scan('离岗卡');
+        expect(revoke).toHaveBeenCalledTimes(4);
+        expect(container.querySelector('.st-sop-dock')).toBeNull();
+    });
+
+    it.each([403, 409])('受控图返回 %i 时撤销已加载图片并中止同会话预取，单图可以重试', async (status) => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        let denied = true;
+        let signal;
+        await mountTerminal({ job: { ...jobBase, sop_media: media } }, (path, options, url) => {
+            if (url.searchParams.has('thumb')) return picture();
+            if (path.endsWith('/1')) return denied ? new Response(null, { status }) : picture();
+            signal = options.signal;
+            return new Promise(() => {});
+        });
+        await act(async () => container.querySelector('.st-sop-preview').click());
+        expect(signal.aborted).toBe(true);
+        expect(revoke).toHaveBeenCalledTimes(2);
+        expect(container.querySelector('.st-sop-dock img')).toBeNull();
+        denied = false;
+        await click('原图加载失败，重试');
+        expect(container.querySelector('.st-lightbox img').alt).toBe('定位图');
+    });
+
+    it('刷新工位返回 409 时撤销缩略图和原图，并中止同会话预取', async () => {
+        const state = { job: { ...jobBase, sop_media: media } };
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        let signal;
+        await mountTerminal(state, (path, options, url) => {
+            if (url.searchParams.has('thumb') || path.endsWith('/1')) return picture();
+            signal = options.signal;
+            return new Promise(() => {});
+        });
+        await act(async () => container.querySelector('.st-sop-preview').click());
+        expect(container.querySelector('.st-lightbox img')).toBeTruthy();
+        expect(signal.aborted).toBe(false);
+        state.workStatus = 409;
+        await poll();
+        expect(signal.aborted).toBe(true);
+        expect(revoke).toHaveBeenCalledTimes(3);
+        expect(container.querySelector('.st-sop-dock img')).toBeNull();
+    });
+
+    it('会话有效时扫码写入返回 409 不撤销作业图片', async () => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        await mountTerminal({ job: { ...jobBase, sop_media: media } }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) return Response.json({ message: '当前作业尚未完成。' }, { status: 409 });
+            return picture();
+        });
+        await scan(jobBase.serial);
+        expect(container.textContent).toContain('当前作业尚未完成。');
+        expect(revoke).not.toHaveBeenCalled();
+        expect(container.querySelectorAll('.st-sop-strip img')).toHaveLength(2);
+    });
+
+    it('缓存满时优先释放无人查看的图片，全部在用时清空最早图片的所有引用', async () => {
+        let sequence = 0;
+        vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:photo-' + ++sequence);
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        const photos = Array.from({ length: 50 }, (_, id) => ({ id, url: '/station-terminal/sop-media/' + id }));
+        const state = { job: { ...jobBase, sop_media: photos.slice(0, 1) } };
+        await mountTerminal(state, picture);
+        const first = container.querySelector('.st-sop-preview img').getAttribute('src');
+        state.job.sop_media = photos.slice(0, 48);
+        await poll();
+        const unused = container.querySelectorAll('.st-sop-strip img')[47].getAttribute('src');
+        state.job.sop_media = [...photos.slice(0, 47), photos[48]];
+        await poll();
+        expect(revoke).toHaveBeenCalledExactlyOnceWith(unused);
+        expect(container.querySelectorAll(`img[src="${first}"]`)).toHaveLength(2);
+        state.job.sop_media.push(photos[49]);
+        await poll();
+        expect(revoke).toHaveBeenLastCalledWith(first);
+        expect(container.querySelector(`img[src="${first}"]`)).toBeNull();
+        expect(container.querySelectorAll('.st-sop-strip img')).toHaveLength(48);
+    });
+
+    it('轮询与灯箱不重置手工记录，切换版本即释放旧图片', async () => {
+        const state = { job: { ...jobBase, sop_media: media, next: {
+            kind: 'legacy_manual', fields: [{ key: 'length', label: '尺寸' }], checks: ['已核对'],
+        } } };
+        const revoke = vi.spyOn(URL, 'revokeObjectURL');
+        await mountTerminal(state, picture);
+        const input = await write('input[name="record:length"]', '12.3');
+        await act(async () => container.querySelector('.st-sop-preview').click());
+        const next = state.job.next;
+        state.job.next = { kind: 'wait', name: '等待复核' };
+        await poll();
+        state.job.next = next;
+        await poll();
+        await click('关闭大图');
+        expect(container.querySelector('input[name="record:length"]')).toBe(input);
+        expect(input.value).toBe('12.3');
+        state.job.release++;
+        await poll();
+        expect(revoke).toHaveBeenCalledTimes(4);
+    });
+
+    it('切换作业与后台刷新保留测试文件和专检草稿', async () => {
+        const inspection = sheet({ rows: [measurement('20.000000', 'ok')] });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = true;
+        const test = { kind: 'test', mode: 'manual', test: { task: 'task', started: true, can_test: true, mine: true, reports: [] } };
+        const state = { job: { ...jobBase, inspection, next: test, sop_media: media } };
+        await mountTerminal(state, picture);
+        const input = await write('input[name="run_key"]', '测量一');
+        const file = new File(['读数'], '读数.txt');
+        Object.defineProperty(input.form.elements.original, 'files', { value: [file] });
+        state.job = { ...state.job, mine: false, next: { ...next, needs_ipqc: true, can_ipqc: true, can_supervisor_sign: false } };
+        await poll();
+        const value = await write('input[aria-label="螺钉 1 扭矩 IPQC复核"]', '20.1');
+        await act(async () => container.querySelector('.st-sop-preview').click());
+        await poll();
+        await click('关闭大图');
+        expect(value.value).toBe('20.1');
+        expect(container.querySelector('input[aria-label="螺钉 1 扭矩 IPQC复核"]')).toBe(value);
+        state.job = { ...state.job, mine: true, next: test };
+        await poll();
+        expect(container.querySelector('input[name="run_key"]')).toBe(input);
+        expect(input.value).toBe('测量一');
+        expect(input.form.elements.original.files[0]).toBe(file);
+    });
+
+    const pending = { status: 'preparation_required', unit: 7, order_id: 20, release: 41,
+        focus: { step: 4, cycle: 2, release: 41 }, job: null, queue: [], waiting: null, continuation_token: '续办一',
+        preparation: { id: 'clean', name: '工装清洁', text: '清除夹具表面油污', step_name: '工装准备', step_no: 1,
+            station_allowed: true, required_station_names: ['备料工位'] } };
+    it('按顺序确认多项准备，仅提交续办凭证和准备字段，随后直接进入作业', async () => {
+        const state = { job: null };
+        let count = 0;
+        await mountTerminal(state, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) {
+                state.job = { ...jobBase, mode: 'preparation_required' };
+                return Response.json(pending);
+            }
+            if (path.endsWith('/action') && ++count === 1) return Response.json({ ...pending,
+                preparation: { ...pending.preparation, id: 'verify', name: '复查清洁结果' }, continuation_token: '续办二' });
+            state.job = { ...jobBase, inspection: sheet() };
+            return Response.json({ status: 'started', job: state.job });
+        });
+        await scan(jobBase.serial);
+        for (const text of ['清除夹具表面油污', '工装准备', jobBase.serial, jobBase.order_no]) expect(container.textContent).toContain(text);
+        await click('确认工单准备并继续贴码开工');
+        expect(container.textContent).toContain('复查清洁结果');
+        await click('确认工单准备并继续贴码开工');
+        const actions = calls('/station-terminal/action');
+        expect(actions).toHaveLength(2);
+        actions.forEach(([, options], index) => {
+            expect(options.headers.get('X-Station-Session')).toBe(worker.session_id);
+            expect(JSON.parse(options.body)).toEqual({ kind: 'preparation', order_id: 20, release: 41,
+                preparation: index ? 'verify' : 'clean', continuation_token: index ? '续办二' : '续办一',
+                operation: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+        });
+        expect(container.querySelector('.st-inspection-row')).toBeTruthy();
+        expect(container.textContent).not.toContain('确认工单准备并继续贴码开工');
+    });
+
+    it('跨工位准备已记录且本站无作业时关闭准备卡并恢复扫码焦点', async () => {
+        await mountTerminal({ job: null }, (path) => {
+            if (path.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (path.endsWith('/scan')) return Response.json(pending);
+            if (path.endsWith('/action')) return Response.json({ status: 'recorded', job: null });
+        });
+        await scan(jobBase.serial);
+        const confirm = await button('确认工单准备并继续贴码开工');
+        await act(async () => confirm.focus());
+        expect(document.activeElement).toBe(confirm);
+        await act(async () => confirm.click());
+        expect(calls('/station-terminal/action')).toHaveLength(1);
+        expect(container.textContent).not.toContain('贴码前工单准备');
+        expect(container.querySelector('.st-empty--scan')).toBeTruthy();
+        expect(document.activeElement).toBe(container.querySelector('#st-scan'));
+    });
+
+    it('准备工位不匹配时只能返回扫码', async () => {
+        await mountTerminal({ job: null }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
+            : Response.json({ ...pending, preparation: { ...pending.preparation, station_allowed: false } }));
+        await scan(jobBase.serial);
+        expect(container.textContent).toContain('备料工位');
+        expect(container.textContent).not.toContain('确认工单准备并继续贴码开工');
+        await click('返回扫码');
+        expect(document.activeElement.id).toBe('st-scan');
+        expect(calls('/station-terminal/action')).toHaveLength(0);
+    });
+
+    it('提前回扫展示待办清单，不触发完工或卸载检验表', async () => {
+        const job = { ...jobBase, inspection: sheet({ gate: { missing_items: [reference] } }) };
+        await mountTerminal({ job }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
+            : Response.json({ status: 'not_ready', message: '请补齐以下待办', blockers: ['登记扭矩', '上传照片'], job }));
+        const row = container.querySelector('.st-inspection-row');
+        await scan(job.serial);
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        expect(calls('/station-terminal/action')).toHaveLength(0);
+        expect(container.querySelector('.st-workstation > .mes-alert--warning').textContent).toContain('登记扭矩\n上传照片');
+        expect(container.querySelector('.st-inspection-row')).toBe(row);
+        expect(container.textContent).not.toContain('全部条件齐备');
+    });
+});
+
+describe('现场签核不接管主操作人的工位', () => {
+    const base = '/station-terminal/inline/secondary-sign/';
+    const proof = { challenge: '签认凭证', methods: ['pin'], signer_name: '刘师傅', signer_id: 19, expires_at: expiry };
+    const focus = { unit_id: 7, step: 4, cycle: 2, release: 41 };
+    const open = { ipqc: '质检员现场复核（IPQC）', supervisor: '主管现场签核', fqc: '终检员现场 FQC 放行' };
+
+    it.each(['ipqc', 'supervisor', 'fqc'])('识别并提交 %s，刷新后保留主操身份', async (kind) => {
+        const inspection = sheet({ rows: [measurement('20.000000', 'ok')] });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = kind === 'ipqc';
+        inspection.sheets[0].parameters.supervisor_sign = kind === 'supervisor';
+        const job = kind === 'fqc'
+            ? { ...jobBase, mode: 'fqc', next: null, can_fqc: false, needs_fqc: true, checks: ['外观符合要求'] }
+            : { ...jobBase, inspection, next: { ...next, can_ipqc: false, can_supervisor_sign: false, independent_available: true,
+                needs_ipqc: kind === 'ipqc', needs_supervisor_sign: kind === 'supervisor' } };
+        await mountTerminal({ job }, (path) => {
+            if (path === base + 'identify') return Response.json(proof);
+            if (path === base + 'execute') return Response.json({ status: 'signed', message: '次签已完成。' });
+        });
+        await click(open[kind]);
+        const supervisor = kind === 'supervisor';
+        if (supervisor) expect(container.querySelector('dialog').textContent).not.toContain('刷工牌');
+        await write('dialog input', supervisor ? 'lead' : 'badge-19');
+        await click('识别签核人');
+        const context = kind === 'fqc' ? focus : { ...focus, action_id: 'sheet' };
+        const identify = calls(base + 'identify')[0][1];
+        expect(identify.headers.get('X-Station-Session')).toBe(worker.session_id);
+        expect(JSON.parse(identify.body)).toEqual({ ...context, kind, ...(supervisor
+            ? { method: 'username', username: 'lead' } : { method: 'badge', badge_code: 'badge-19' }) });
+        expect(container.querySelector('dialog').textContent).toContain(proof.signer_name);
+        if (kind === 'ipqc') {
+            await click('按自检合格值填充');
+            const input = 'dialog input[aria-label="螺钉 1 扭矩复核实测值"]';
+            expect(container.querySelector(input).value).toBe('20.000000');
+            await write(input, '20.4');
+        } else if (kind === 'fqc') {
+            expect((await button('核验并签认')).disabled).toBe(true);
+            await act(async () => container.querySelector('dialog input[type="checkbox"]').click());
+        } else {
+            expect(container.querySelector('dialog').textContent).toContain('自检 20.000000');
+        }
+        await write('dialog input[type="password"]', '1234');
+        await click('核验并签认');
+        const signed = calls(base + 'execute')[0][1];
+        expect(signed.headers.get('X-Station-Session')).toBe(worker.session_id);
+        expect(JSON.parse(signed.body)).toEqual({ ...context, challenge: proof.challenge, quality_method: 'pin',
+            quality_credential: '1234', operation: expect.stringMatching(/^[a-f0-9-]{36}$/),
+            ...(kind === 'ipqc' ? { items: [{ item_id: 'torque', value: '20.4', note: null }] } : {}),
+            ...(kind === 'fqc' ? { checks: job.checks } : {}) });
+        expect(container.querySelector('dialog[open]')).toBeNull();
+        expect(container.querySelector('.st-operator').textContent).toContain(worker.name);
+        expect(container.textContent).toContain('次签已完成。');
+        expect(calls('/station-terminal/badge')).toHaveLength(0);
+        expect(calls('/station-terminal/work').length).toBeGreaterThan(1);
+    });
+
+    it.each([true, false])('包装工位按终检清单逐项确认并提交，签核凭证提供清单为 %s', async (fromChallenge) => {
+        const checks = ['外观符合要求', '铭牌信息正确'];
+        const job = { ...jobBase, mode: 'work', needs_fqc: true, next: { kind: 'wait', name: '等待本台 FQC 放行' },
+            checks: fromChallenge ? ['包装工位检查项'] : checks };
+        await mountTerminal({ job }, (path) => {
+            if (path.endsWith('/packaging')) return data({
+                unit: { serial_no: jobBase.serial }, package: { state: 'unassigned' }, pallets: [], cartons: [],
+            });
+            if (path === base + 'identify') return Response.json(fromChallenge ? { ...proof, checks } : proof);
+            if (path === base + 'execute') return Response.json({ status: 'signed' });
+        });
+        await click(open.fqc);
+        await write('dialog input', 'badge-19');
+        await click('识别签核人');
+        const boxes = [...container.querySelectorAll('dialog input[type="checkbox"]')];
+        expect(boxes.map((box) => box.parentElement.textContent.trim())).toEqual(checks);
+        await write('dialog input[type="password"]', '1234');
+        await act(async () => boxes[1].click());
+        expect((await button('核验并签认')).disabled).toBe(true);
+        await act(async () => boxes[0].click());
+        await click('核验并签认');
+        const body = JSON.parse(calls(base + 'execute')[0][1].body);
+        expect(body).toMatchObject({ unit_id: job.unit, release: job.release, challenge: proof.challenge, checks });
+        expect(body).not.toHaveProperty('step');
+        expect(body).not.toHaveProperty('cycle');
+    });
+
+    it('终检员已登录终检工位时仅显示本人放行入口', async () => {
+        await mountTerminal({ job: { ...jobBase, mode: 'fqc', next: null, can_fqc: true, needs_fqc: true, checks: ['核对铭牌'] } });
+        expect(await button('发起放行签字核验')).toBeTruthy();
+        expect(container.textContent).not.toContain(open.fqc);
+    });
+
+    it('空台次签不携带操作员会话头', async () => {
+        stub(() => Response.json(proof));
+        await stationWrite({ ...session, worker: null }, '/inline/secondary-sign/identify', {
+            kind: 'supervisor', method: 'username', username: 'lead', ...focus,
+        })();
+        expect(calls(base + 'identify')[0][1].headers.has('X-Station-Session')).toBe(false);
+    });
+
+    it('未设置签名 PIN 时在弹窗中显示错误，重新刷卡后仅用 PIN 完成互检', async () => {
+        let attempt = 0;
+        await mountTerminal({ job: { ...jobBase, inspection: sheet({ signs: 'mutual', rows: [measurement('20', 'ok')] }) } },
+            (path) => {
+                if (path.endsWith('/sign/challenge')) return ++attempt === 1
+                    ? Response.json({ message: '互检人尚未设置车间签名 PIN。' }, { status: 422 }) : data(proof);
+                if (path.endsWith('/inspection/sign')) return data({ signatures: [] });
+            });
+        await click('互检签认');
+        await write('dialog input', '无核验方式');
+        await click('核验工牌');
+        expect(container.querySelector('dialog').textContent).toContain('互检人尚未设置车间签名 PIN。');
+        await write('dialog input', 'badge-19');
+        await click('核验工牌');
+        expect(container.querySelector('dialog').textContent).toContain('车间签名 PIN（4–8 位数字）');
+        expect(container.querySelector('dialog select')).toBeNull();
+        await write('dialog input', '1234');
+        await click('核验并签认');
+        expect(JSON.parse(calls('/station-terminal/inline/inspection/sign')[0][1].body)).toMatchObject({
+            role: 'mutual', quality_method: 'pin', quality_credential: '1234', badge_code: 'badge-19',
+        });
+    });
+});
+
+describe('固定终端作业边界', () => {
+    it('重复扫码提示忙碌且只发出一次扫码请求', async () => {
+        let finish;
+        await mountTerminal({ job: null }, (path) => path.endsWith('/badge') ? Response.json({ status: 'not_badge' })
+            : new Promise((resolve) => { finish = () => resolve(Response.json({ status: 'started', job: jobBase })); }));
+        await scan(jobBase.serial);
+        await scan(jobBase.serial);
+        expect(container.textContent).toContain('正在处理上一次扫码，请稍候');
+        expect(calls('/station-terminal/scan')).toHaveLength(1);
+        await act(async () => finish());
+    });
+
+    it('在岗包装从开托开箱到封装回扫与库位入库', async () => {
+        const path = '/station-terminal/inline/packaging';
+        const state = { job: { ...jobBase, next: { kind: 'wait', name: '等待本台完成包装封装' },
+            actions: [{ kind: 'pack_to_stock', state: 'ready' }] } };
+        const packing = { unit: { serial_no: jobBase.serial }, package: { state: 'unassigned' }, pallets: [], cartons: [] };
+        await mountTerminal(state, (url) => {
+            if (url.endsWith('/badge')) return Response.json({ status: 'not_badge' });
+            if (url === path) return data(packing);
+            if (url.endsWith('/pallets')) {
+                packing.pallets.push({ id: 4, pallet_no: '托盘四' });
+                return data({ container: { type: 'pallet', id: 4 } });
+            }
+            if (url.endsWith('/cartons')) {
+                packing.cartons.push({ id: 8, carton_no: '箱八' });
+                return data({ container: { type: 'carton', id: 8 } });
+            }
+            if (url.endsWith('/scan-unit')) packing.package = { state: 'open', pallet_id: 4, carton_id: 8, carton_open: true };
+            if (url.endsWith('/cartons/8/close')) packing.package.carton_open = false;
+            if (url.endsWith('/pallets/4/close')) {
+                packing.package.state = 'sealed';
+                packing.pallets = [];
+                state.job.next = { kind: 'finish' };
+            }
+            if (url.endsWith('/scan')) {
+                state.job.next = { kind: 'store' };
+                state.job.finish_requested = true;
+                return Response.json({ status: 'pending', job: state.job });
+            }
+            if (url.endsWith('/bins')) return data({ finished_goods: [{ code: 'FG-22' }] });
+            if (url.endsWith('/put-away')) state.job = null;
+            return data({ print_jobs: [] });
+        });
+        await click('开新托');
+        await click('开新箱');
+        expect(JSON.parse(calls(path + '/cartons')[0][1].body).pallet_id).toBe(4);
+        await scan(jobBase.serial);
+        expect(JSON.parse(calls(path + '/scan-unit')[0][1].body)).toMatchObject({ carton_id: 8, pallet_id: 4 });
+        await click('封箱并排入标签');
+        await click('封托并排入标签');
+        await scan(jobBase.serial);
+        await until(() => container.textContent.includes('FG-22'));
+        await scan('FG-22');
+        expect(JSON.parse(calls(path + '/put-away')[0][1].body)).toMatchObject({ unit_id: 7, bin: 'FG-22' });
+        expect(container.querySelector('.st-empty--scan')).toBeTruthy();
     });
 });

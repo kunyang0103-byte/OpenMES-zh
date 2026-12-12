@@ -12,6 +12,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Spatie\Permission\Models\Permission;
@@ -77,12 +78,14 @@ class WorkerProvisioning
             throw ValidationException::withMessages(['can_operate_station' => '请选择工位作业或物料签收。']);
         }
 
+        $pin = ($data['clear_pin'] ?? false) ? null : ($data['pin'] ?? $data['default_pin'] ?? null);
         $worker = new Worker(['code' => $data['employee_code'], 'name' => $data['name'], 'is_active' => true]);
         try {
             $worker->forceFill(['tenant_id' => $actor->tenant_id])->save();
             $user = User::create([
                 'tenant_id' => $actor->tenant_id, 'worker_id' => $worker->id, 'account_type' => 'user',
                 'name' => $data['name'], 'username' => $data['employee_code'], 'email' => null,
+                'pin' => $pin === null ? null : Hash::make($pin),
                 'password' => Str::password(40), 'workbench_login_enabled' => false, 'force_password_change' => false,
             ]);
         } catch (UniqueConstraintViolationException) {
@@ -104,6 +107,14 @@ class WorkerProvisioning
     {
         return DB::transaction(function () use ($actor, $id, $data) {
             $user = $this->lockTargets($actor, [$id])->first();
+            if ($user->canLoginWorkbench() && filled($data['pin'] ?? null)) {
+                throw ValidationException::withMessages(['pin' => '已开通工作台登录的账号请由本人前往「账号安全」设置签名 PIN。']);
+            }
+            if ($data['clear_pin'] ?? false) {
+                $user->update(['pin' => null]);
+            } elseif (isset($data['pin'])) {
+                $user->update(['pin' => Hash::make($data['pin'])]);
+            }
             if (isset($data['name'])) {
                 $user->update(['name' => $data['name']]);
                 $worker = $user->worker()->where('tenant_id', $actor->tenant_id)->lockForUpdate()->first();

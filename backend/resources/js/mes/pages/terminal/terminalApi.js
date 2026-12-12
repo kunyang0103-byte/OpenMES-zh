@@ -40,9 +40,10 @@ export function stationWrite(session, path, body, method = 'POST') {
     const operation = newOperationId();
     const inline = path.startsWith('/inline/');
     const badge = path === '/badge';
-    const headers = badge ? {} : stationHeaders(session);
+    const secondary = path.startsWith('/inline/secondary-sign/');
+    const headers = badge || (secondary && !session.worker?.session_id) ? {} : stationHeaders(session);
     if (inline) headers['Idempotency-Key'] = operation;
-    const requestBody = inline || badge ? body : { ...body, operation };
+    const requestBody = path === '/inline/secondary-sign/execute' || (!inline && !badge) ? { ...body, operation } : body;
     return () => api(stationRoot + path, { method, stationSession: session, headers, body: requestBody });
 }
 
@@ -85,7 +86,7 @@ export async function fetchDocument(path, workerSession, signal, type) {
     const response = await fetch(url.pathname + url.search, {
         headers: { 'X-Station-Session': workerSession }, credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
     });
-    if (!response.ok) throw new Error('文件无法打开，请确认工位会话。');
+    if (!response.ok) throw new ApiError('文件无法打开，请确认工位会话。', { status: response.status });
     if (type === 'pdf' && response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/pdf') {
         throw new Error('无法预览此 PDF。');
     }

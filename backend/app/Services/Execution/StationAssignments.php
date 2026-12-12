@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\SerialUnit;
+use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -203,8 +204,58 @@ class StationAssignments
         return $lock ? $claims->lockForUpdate()->get(['a.id'])->count() : $claims->count();
     }
 
+    /** The caller already holds the order and unit locks, including on the first insert. */
+    public function claimTerminal(SerialUnit $unit, object $card, array $step, int $station, User $actor, string $session): bool
+    {
+        $key = ['workstation_id' => $station, ...$this->key($card, $step)];
+        $state = DB::table('station_terminal_step_state')->where($key);
+        $previous = (clone $state)->lockForUpdate()->first();
+        if ($previous?->owner_session === $session && (int) $previous->owner_user_id === $actor->id) {
+            return false;
+        }
+        if ($previous?->owner_session !== null) {
+            $binding = StationTerminal::where('tenant_id', $actor->tenant_id)->where('workstation_id', $station)
+                ->where('active_user_id', $previous->owner_user_id)->whereNotNull('token_hash')->whereNotNull('session_id')
+                ->where('bound_at', '>', now()->subDays(StationBadgeAccess::BINDING_DAYS))->first();
+            $badges = app(StationBadgeAccess::class);
+            Execution::require(! $binding || ! hash_equals($previous->owner_session, hash('sha256', $binding->session_id))
+                || ! $badges->station($binding) || ! $badges->currentUser($binding, persist: false),
+                '该设备工序正在另一终端作业，请原操作人先离岗后再扫码接手。');
+            DB::table('station_terminal_presentations')->where($key)->where('session_hash', $previous->owner_session)->delete();
+        }
+        $version = (int) ($previous->ownership_version ?? 0) + 1;
+        $values = ['owner_user_id' => $actor->id, 'owner_session' => $session, 'ownership_version' => $version,
+            'finish_requested_by' => null, 'finish_session' => null, 'scanned_at' => now()->format('Y-m-d H:i:s.u')];
+        if ($previous) {
+            $state->update($values);
+        } else {
+            DB::table('station_terminal_step_state')->insert([...$key, ...$values]);
+        }
+        if ($version > 1) {
+            Execution::event($unit, $actor, 'terminal_ownership_transferred', [
+                'step' => $step['number'], 'cycle' => $key['cycle'], 'previous_user_id' => $previous->owner_user_id,
+                'owner_user_id' => $actor->id, 'ownership_version' => $version,
+            ], $station);
+        }
+
+        return $version > 1;
+    }
+
+    public static function releaseTerminalWork(array $cards, ?array $numbers = null, ?int $cycle = null): void
+    {
+        $rows = fn (string $table) => DB::table($table)->whereIn('card_id', $cards)
+            ->when($numbers !== null, fn ($query) => $query->whereIn('step_no', $numbers))
+            ->when($cycle !== null, fn ($query) => $query->where('cycle', $cycle));
+        $rows('station_terminal_step_state')->update([
+            'owner_user_id' => null, 'owner_session' => null, 'finish_requested_by' => null, 'finish_session' => null,
+            'presented_by' => null, 'presented_session' => null,
+        ]);
+        $rows('station_terminal_presentations')->delete();
+    }
+
     public function finish(object $card, array $step, \DateTimeInterface $at): void
     {
+        self::releaseTerminalWork([$card->id], [$step['number']], Execution::stepCycle($card, $step['number']));
         if (isset($step['stations'])) {
             DB::table('execution_station_claims')->where($this->key($card, $step))->whereNull('released_at')
                 ->update(['finished_at' => $at, 'released_at' => $at]);
@@ -213,6 +264,7 @@ class StationAssignments
 
     public function interrupt(object $card, ?array $numbers = null): void
     {
+        self::releaseTerminalWork([$card->id], $numbers);
         DB::table('execution_station_claims')->where('card_id', $card->id)->whereNull('released_at')
             ->when($numbers !== null, fn ($query) => $query->whereIn('step_no', $numbers))
             ->update(['released_at' => now()]);
@@ -227,7 +279,7 @@ class StationAssignments
             return '已有测试、巡检、签认或完工结果，请提交质量处置或返工。';
         }
         $record = app(StationActionSequence::class)->record($card, $step);
-        if (! empty($record['action_records']) || ! empty($record['stock_feeders'])) {
+        if (collect($record['action_records'] ?? [])->contains(fn ($entry) => ! ($entry['auto_displayed'] ?? false)) || ! empty($record['stock_feeders'])) {
             return '已有工序记录或预装安装，请提交质量处置或返工。';
         }
         $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
@@ -249,6 +301,7 @@ class StationAssignments
         $blocker = $this->returnBlocker($unit, $card, $step, $a);
         Execution::require($blocker === null, $blocker ?? '');
         app(TestReportService::class)->cancelUnused($unit, $card, $step, $actor);
+        self::releaseTerminalWork([$card->id], [$step['number']], $a->cycle);
         DB::table('execution_station_claims')->where('id', $a->id)->delete();
         Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $a->cycle,
             'claimed_by' => $a->claimed_by, 'reason' => trim($reason)], $station);

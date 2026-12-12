@@ -93,7 +93,8 @@ class UnitQualityService
         $plan = Execution::plan($card->release_id);
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $step = Execution::unitStep($plan, $number);
-        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, $shiftSupport, requireCraft: false);
+        $station = app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, $shiftSupport,
+            requireCraft: false, requireCertifications: false);
         Execution::require(! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '终态整机不能登记新的现场巡检。');
         $completed = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $number])
             ->whereNull('invalidated_at')->whereNotNull('finished_at')->value('cycle');
@@ -137,6 +138,7 @@ class UnitQualityService
     {
         $cards = DB::table('execution_cards')->where('batch_id', $card->batch_id)->when(! $batchScope, fn ($q) => $q->where('id', $card->id));
         app(ProductionTimeService::class)->interruptCards(clone $cards, $actor);
+        StationAssignments::releaseTerminalWork((clone $cards)->pluck('id')->all());
         (clone $cards)->update(['fqc_at' => null, 'fqc_by' => null, 'fqc_results' => null, 'updated_at' => now()]);
         SerialUnit::whereIn('id', (clone $cards)->select('serial_unit_id'))->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)
             ->update(['status' => SerialUnit::STATUS_BLOCKED]);
@@ -689,6 +691,26 @@ class UnitQualityService
         });
     }
 
+    public function signFqc(SerialUnit $unit, array $checks, User $actor, int $station, string $signatureId): void
+    {
+        Execution::authorize($actor, Execution::FINAL);
+        abort_unless($actor->isUserAccount() && ! $actor->force_password_change && $actor->tenant_id === $unit->tenant_id, 403);
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $last = RouteRequirements::inspectionStep($plan);
+        Execution::require($last && ! $card->fqc_at && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
+            && (! empty($plan['fqc']) || ($plan['end_mode'] ?? null) !== 'semi_finished'), '本台当前不可进行成品签放行。');
+        app(UnitLabelService::class)->assertConfirmed($card, $plan);
+        app(StationAssignments::class)->at($unit, $card, $last, $actor, $station,
+            shiftSupport: true, requireCraft: false, requireCertifications: false);
+        abort_unless(DB::table('execution_signatures')->where([
+            'id' => $signatureId, 'action' => 'fqc', 'user_id' => $actor->id, 'serial_unit_id' => $unit->id,
+            'card_id' => $card->id, 'cycle' => $card->cycle,
+        ])->exists(), 403);
+        $this->signFinal($unit, $card, $plan, RouteRequirements::inspectionSteps($plan), RouteRequirements::packStep($plan),
+            $checks, $actor, $signatureId, $station);
+    }
+
     private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, ?array $packing, array $checks, User $actor, string $signatureId, ?int $station): void
     {
         Execution::eligible($unit, $card);
@@ -707,6 +729,9 @@ class UnitQualityService
         }
         Execution::require(! array_diff($plan['fqc'], $checks) && ! array_diff($checks, $plan['fqc']), '须逐项确认本版本成品检验要求。');
         DB::table('execution_cards')->where('id', $card->id)->update(['fqc_at' => now(), 'fqc_by' => $actor->id, 'fqc_results' => Execution::json($checks), 'updated_at' => now()]);
+        if ($last = RouteRequirements::inspectionStep($plan)) {
+            StationAssignments::releaseTerminalWork([$card->id], [$last['number']], Execution::stepCycle($card, $last['number']));
+        }
         Execution::event($unit, $actor, 'fqc_signed', ['checks' => $checks, 'cycle' => $card->cycle, 'signature_id' => $signatureId], $station);
         $freshUnit = $unit->fresh(['pallet', 'carton.pallet']);
         $freshUnit?->pallet?->recomputeQualityStatus();

@@ -82,7 +82,7 @@ class ShiftReportController extends Controller
                     'staffing_version' => $shiftStaffing ? WallboardController::version($shiftStaffing) : null,
                     ...Arr::only($shift, ['completed_steps', 'completed_units', 'pending', 'workers', 'equipment']),
                     'segments' => collect($shift['segments'])->map(fn ($row) => [
-                        ...Arr::only($row, ['id', 'user_id', 'order_no', 'serial_no', 'psn', 'cycle', 'source', 'end_reason', 'state']),
+                        ...Arr::only($row, ['id', 'pass_id', 'user_id', 'order_no', 'serial_no', 'psn', 'cycle', 'source', 'end_reason', 'state']),
                         'station_id' => $row['workstation_id'], 'step' => $row['step_no'],
                         'started_at' => $this->iso($row['started_at']), 'ended_at' => $this->iso($row['ended_at']),
                     ])->values(),

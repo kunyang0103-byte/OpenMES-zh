@@ -597,8 +597,10 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->postJson('/station-terminal/scan', $scan, $headers)->assertForbidden()->assertJsonMissingPath('unit');
         $operator->lines()->detach($otherLine);
         $this->travel(2)->seconds();
-        $job = $this->postJson('/station-terminal/scan', ['code' => $this->unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
-            ->assertOk()->assertJsonPath('status', 'pending')->assertJsonPath('job.finish_requested', true)->json('job');
+        $early = $this->postJson('/station-terminal/scan', ['code' => $this->unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'not_ready')->assertJsonPath('job.finish_requested', false);
+        $this->assertNotEmpty($early->json('blockers'));
+        $job = $early->json('job');
         $common = ['unit' => $this->unit->id, 'step' => 2, 'cycle' => $job['cycle'], 'release' => $job['release'], 'action_id' => self::ACTION];
         $send = fn ($kind, $data = []) => $this->postJson('/station-terminal/action', [...$common, ...$data, 'kind' => $kind,
             'operation' => (string) Str::uuid()], $headers);
@@ -637,11 +639,15 @@ class ProcessInspectionWorkflowTest extends TestCase
             ->assertOk()->json('data.challenge');
         $sign = [...$common, ...$credentials, 'quality_credential' => ProcessInspectionFixture::PASSWORD,
             'kind' => 'inspection_sign', 'operation' => (string) Str::uuid()];
-        $this->postJson('/station-terminal/action', $sign, $headers)->assertOk()->assertJsonPath('status', 'completed');
+        $this->postJson('/station-terminal/action', $sign, $headers)->assertOk()->assertJsonPath('status', 'recorded')
+            ->assertJsonPath('job.next.kind', 'finish')->assertJsonPath('job.finish_requested', false);
         $this->postJson('/station-terminal/action', $sign, $headers)->assertOk()->assertJsonPath('replayed', true);
         app(StationBadgeAccess::class)->revoke($admin, $checker->id);
         $this->postJson('/station-terminal/action', $sign, $headers)->assertUnprocessable()->assertJsonValidationErrors('badge_code');
         $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, ['role_type' => 'mutual', 'method' => 'password', 'signer_id' => $credentials['signer_id']]);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => Execution::card($this->unit)->id, 'step_no' => 2, 'finished_at' => null]);
+        $this->postJson('/station-terminal/scan', ['code' => $this->unit->serial_no, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'completed');
         $this->assertDatabaseHas('execution_passes', ['step_no' => 2, 'finished_by' => $operator->id]);
     }
 

@@ -8,45 +8,62 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Services\Warehouse\StockDocumentService;
 use App\Support\InspectionPermissions;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class FinishedGoodsService
 {
+    public function lockPackage(SerialUnit $unit, User $actor): Collection
+    {
+        Execution::order($unit->work_order_id, $actor, lock: true);
+        $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)->findOrFail($unit->id);
+        $pallet = $unit->pallet_id ?? $unit->carton?->pallet_id;
+
+        return SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)
+            ->where(function ($members) use ($unit, $pallet) {
+                $members->whereKey($unit->id);
+                if ($unit->carton_id !== null) {
+                    $members->orWhere('carton_id', $unit->carton_id);
+                }
+                if ($pallet !== null) {
+                    $members->orWhere('pallet_id', $pallet)->orWhereHas('carton', fn ($cartons) => $cartons->where('pallet_id', $pallet));
+                }
+            })->orderBy('id')->lockForUpdate()->get();
+    }
+
     public function storePackage(SerialUnit $unit, string $binCode, User $actor, array $checks = [], array $records = [], array $feeders = [], ?int $station = null): StockDocument
     {
         return DB::transaction(function () use ($unit, $binCode, $actor, $checks, $records, $feeders, $station) {
-            $doc = $this->store($unit, $binCode, $actor, $checks, $records, $feeders, $station);
-            $siblings = collect();
-            if ($unit->carton_id !== null) {
-                $siblings = SerialUnit::where('tenant_id', $unit->tenant_id)
-                    ->where('work_order_id', $unit->work_order_id)
-                    ->where('carton_id', $unit->carton_id)
-                    ->where('id', '!=', $unit->id)
-                    ->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get();
-            } elseif ($unit->pallet_id !== null) {
-                $siblings = SerialUnit::where('tenant_id', $unit->tenant_id)
-                    ->where('work_order_id', $unit->work_order_id)
-                    ->where('pallet_id', $unit->pallet_id)
-                    ->where('id', '!=', $unit->id)
-                    ->where('status', '!=', SerialUnit::STATUS_SCRAPPED)
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get();
-            }
-            foreach ($siblings as $sibling) {
-                $card = Execution::card($sibling);
-                if (DB::table('execution_stock_units')->where('card_id', $card->id)->exists()) {
-                    continue;
+            $members = $this->lockPackage($unit, $actor);
+            $blocked = [];
+            $pending = [];
+            foreach ($members as $member) {
+                try {
+                    $card = Execution::card($member);
+                    if (DB::table('execution_stock_units')->where('card_id', $card->id)->exists()) {
+                        continue;
+                    }
+                    Execution::require($card->work_order_id === $unit->work_order_id && $card->fqc_at && empty($member->extra_data['hold']),
+                        '尚未放行或存在冻结。');
+                    $packing = $this->assertPackable($member);
+                    $this->requireSealedPackage($member);
+                    $this->authorizeStorage($member, $card, $packing, $actor, $station);
+                    $pending[] = $member;
+                } catch (ValidationException $exception) {
+                    $blocked[] = ($member->serial_no ?? $member->psn).'（'.collect($exception->errors())->flatten()->first().'）';
                 }
-                if ($card->fqc_at && ! $card->completed_at) {
-                    $this->store($sibling, $binCode, $actor, $checks, $records, $feeders, $station);
+            }
+            Execution::require($blocked === [], '同箱或同托设备尚未就绪，无法入库。阻断 SN：'.implode('、', $blocked));
+            $document = null;
+            foreach ($pending as $member) {
+                $posted = $this->store($member, $binCode, $actor, $checks, $records, $feeders, $station);
+                if ($member->id === $unit->id) {
+                    $document = $posted;
                 }
             }
 
-            return $doc;
+            return $document ?? $this->store($members->find($unit->id), $binCode, $actor, $checks, $records, $feeders, $station);
         }, 3);
     }
 

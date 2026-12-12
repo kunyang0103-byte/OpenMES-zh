@@ -373,9 +373,16 @@ class UnitProductionService
         Execution::require($blocker === null, $blocker ?? '');
     }
 
-    public function startTerminal(SerialUnit $unit, int $number, int $station, User $actor, bool $shiftSupport = false): void
+    public function startTerminal(SerialUnit $unit, int $number, int $station, User $actor, bool $shiftSupport = false, ?string $session = null): bool
     {
-        $this->start($unit, $number, $station, $actor, 'scan', $shiftSupport, terminal: true);
+        return DB::transaction(function () use ($unit, $number, $station, $actor, $shiftSupport, $session) {
+            $this->start($unit, $number, $station, $actor, 'scan', $shiftSupport, terminal: true);
+            $card = Execution::card($unit);
+            $step = Execution::unitStep(Execution::plan($card->release_id), $number);
+
+            return $session !== null && ! StationTerminalWork::usesLaborClock($step)
+                && app(StationAssignments::class)->claimTerminal($unit, $card, $step, $station, $actor, $session);
+        }, 3);
     }
 
     public function start(SerialUnit $unit, int $number, int $station, User $actor, string $mode = 'manual', bool $shiftSupport = false, bool $terminal = false): void
@@ -396,7 +403,11 @@ class UnitProductionService
             $actions = StationActionSequence::actions($step);
             $blocker = null;
             if ($actions !== []) {
-                $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation');
+                $record = $sequence->record($card, $step);
+                if (! $priorStart) {
+                    $record = $sequence->displayInstructions($unit, $card, $step, $actor, $record);
+                }
+                $blocker = $sequence->blocker($unit, $card, $step, 'timed_operation', $record);
             }
             if (! $terminal && $actions !== []) {
                 if ($mapped && ! $step['timed']) {
@@ -418,13 +429,15 @@ class UnitProductionService
             }
             $assignments->claim($unit, $card, $step, $station, $actor, shiftSupport: $shiftSupport);
             $pass = $this->passRecord($card, $number, $actor);
-            if (($step['timed'] ?? false) || ! ($step['traveler']['pack_to_stock'] ?? false)) {
+            if (StationTerminalWork::usesLaborClock($step)) {
                 app(ProductionTimeService::class)->start($unit, $card, $pass, $station, $actor, $mode);
             }
-            if ($step['timed'] && $actions !== []) {
-                $record = $sequence->record($card, $step);
-                if (($terminal && ! $priorStart) || (array_key_exists('timed_action_at', $record) && $record['timed_action_at'] === null && $blocker === null)) {
+            if ($actions !== []) {
+                if ($step['timed'] && (! $priorStart || (array_key_exists('timed_action_at', $record)
+                    && $record['timed_action_at'] === null && $blocker === null))) {
                     $record['timed_action_at'] = $blocker === null ? now()->toIso8601String() : null;
+                }
+                if ($record !== []) {
                     $sequence->write($card, $step, $record);
                 }
             }
@@ -434,6 +447,7 @@ class UnitProductionService
     public function recordStationActions(SerialUnit $unit, int $number, int $station, array $checks, array $values, User $actor, bool $shiftSupport = false): void
     {
         [$card, , $step] = $this->station($unit, $number, $station, $actor, shiftSupport: $shiftSupport);
+        app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
         Execution::require(StationActionSequence::actions($step) !== [] && ($checks !== [] || $values !== []), '请提交本工序当前待办的检查或记录。');
         app(StationActionSequence::class)->saveManual($unit, $card, $step, $station, $checks, $values, $actor);
     }
@@ -516,6 +530,7 @@ class UnitProductionService
             return;
         }
         [$card,$plan,$step] = $this->station($unit, $number, $station, $actor, true, shiftSupport: $shiftSupport);
+        app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
         Execution::require(! ($step['traveler']['pack_to_stock'] ?? false) || ($puttingAway && $unit->packed_at && $card->fqc_at), '请先完成成品质检和包装，再扫描库位完成包装入库。');
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
@@ -602,12 +617,10 @@ class UnitProductionService
         if ($step['timed'] && ! DB::table('execution_passes')->where($key)->whereNull('invalidated_at')->whereNotNull('started_at')->exists()) {
             $blockers[] = '等待登记本工位开工。';
         }
-        $minOperators = $step['min_operators'] ?? 1;
-        if ($minOperators > 1) {
-            $count = app(StepCrew::class)->countOperators($unit, $card, $step, $actor, $shiftSupport);
-            if ($count < $minOperators) {
-                $blockers[] = '本工序须至少 '.$minOperators.' 名人员协同/监护作业，当前已到位 '.$count.' 人。';
-            }
+        try {
+            app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
+        } catch (ValidationException $exception) {
+            $blockers[] = $exception->errors()['execution'][0];
         }
         foreach ($this->materialProgress($unit, $plan, $step['number'], $inventory) as $material) {
             if ($material['invalid']) {

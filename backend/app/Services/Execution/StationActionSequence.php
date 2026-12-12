@@ -193,6 +193,29 @@ class StationActionSequence
         return $group;
     }
 
+    public function displayInstructions(SerialUnit $unit, object $card, array $step, User $actor, array $record): array
+    {
+        if (($step['class'] ?? $step['traveler']['class'] ?? null) === 'special') {
+            return $record;
+        }
+        foreach ($this->progress($unit, $card, $step, record: $record) as $row) {
+            if ($row['state'] === 'done') {
+                continue;
+            }
+            if ($row['kind'] !== 'instruction' || ($row['parameters']['require_ack'] ?? false) || $row['recorded']) {
+                break;
+            }
+            $record['action_records'][$row['id']] = [
+                'value' => true, 'auto_displayed' => true, 'performed_by' => $actor->id, 'performed_at' => now()->toIso8601String(),
+            ];
+            if ($row['pending_signers'] !== []) {
+                break;
+            }
+        }
+
+        return $record;
+    }
+
     public function saveManual(SerialUnit $unit, object $card, array $step, int $station, array $checks, array $values, User $actor): array
     {
         $record = $this->record($card, $step);
@@ -229,6 +252,11 @@ class StationActionSequence
                 'step' => $step['number'], 'cycle' => Execution::stepCycle($card, $step['number']), 'action' => $key,
                 'name' => $action['name'], 'value' => $requested[$key],
             ], $station);
+        }
+        if (($step['timed'] ?? false) && array_key_exists('timed_action_at', $record) && $record['timed_action_at'] === null
+            && collect($group)->contains('kind', 'instruction')
+            && $this->blocker($unit, $card, $step, 'timed_operation', $record) === null) {
+            $record['timed_action_at'] = now()->toIso8601String();
         }
         $this->write($card, $step, $record);
 

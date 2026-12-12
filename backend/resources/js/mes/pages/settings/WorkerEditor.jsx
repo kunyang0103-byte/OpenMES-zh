@@ -7,7 +7,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { validationMessage } from './CapabilitiesSettings.jsx';
-import { defaultAccess, WorkerAccessFields, WorkerChoices } from './WorkerFields.jsx';
+import { defaultAccess, WorkerAccessFields, WorkerChoices, WorkerPinField } from './WorkerFields.jsx';
 
 const endpoint = `${MES_API}/settings`;
 const badgeActions = {
@@ -111,6 +111,7 @@ function EnableWorkbench({ worker, busy, setBusy, onSaved }) {
 
 export default function WorkerEditor({ worker, canManage, lines, crafts, onClose, onSaved, onChanged }) {
     const creating = !worker;
+    const canSetPin = creating || worker.workbench_login_enabled === false;
     const assignedLines = new Map(worker?.lines?.map((line) => [line.id, line]));
     const assignedLineIds = [...new Set([...(worker?.line_ids ?? []), ...assignedLines.keys()])];
     const activeIds = new Set(lines.map((line) => line.id));
@@ -123,6 +124,7 @@ export default function WorkerEditor({ worker, canManage, lines, crafts, onClose
         can_operate_station: worker.can_operate_station, can_material_sign: worker.can_material_sign,
     } : defaultAccess);
     const [issueBadge, setIssueBadge] = useState(true);
+    const [clearPin, setClearPin] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
 
@@ -131,6 +133,7 @@ export default function WorkerEditor({ worker, canManage, lines, crafts, onClose
         if (busy) return;
         const fields = new FormData(event.currentTarget);
         if (creating && !access.line_ids.length) { setError('请至少选择一条所属产线。'); return; }
+        const pin = canSetPin ? fields.get('pin') : null;
         if (creating && !access.can_operate_station && !access.can_material_sign) { setError('请至少选择一项工牌用途。'); return; }
         setError('');
         setBusy(true);
@@ -141,10 +144,13 @@ export default function WorkerEditor({ worker, canManage, lines, crafts, onClose
                 const badgeCode = fields.get('badge_code')?.trim();
                 await api(`${endpoint}/workers`, { method: 'POST', body: {
                     ...access, name: fields.get('name').trim(), employee_code: fields.get('employee_code').trim(),
+                    ...(pin ? { pin } : {}),
                     issue_badge: issueBadge, ...(issueBadge && badgeCode ? { badge_code: badgeCode } : {}),
                 } });
             } else {
                 const body = {};
+                if (clearPin) body.clear_pin = true;
+                else if (pin) body.pin = pin;
                 const name = fields.get('name').trim();
                 if (name !== worker.name) body.name = name;
                 for (const field of ['line_ids', 'craft_ids']) {
@@ -179,6 +185,17 @@ export default function WorkerEditor({ worker, canManage, lines, crafts, onClose
                                 {issueBadge && <Input name="badge_code" label="自定义工牌码（可选，留空默认直接使用工号扫码）" maxLength={128} autoComplete="off" />}
                             </fieldset>}
                         </WorkerAccessFields>
+                        <div className="grid gap-2">
+                            {!creating && <div className="flex flex-wrap items-center gap-2">
+                                <Badge tone={worker.has_pin ? 'ok' : 'neutral'}>{worker.has_pin ? '已设签名 PIN' : '未设签名 PIN'}</Badge>
+                                {worker.has_pin && <label><input type="checkbox" name="clear_pin" checked={clearPin}
+                                    onChange={(event) => setClearPin(event.target.checked)} /> 清除签名 PIN</label>}
+                            </div>}
+                            {canSetPin ? <>
+                                <WorkerPinField disabled={clearPin} />
+                                {!clearPin && <p className="mes-muted">{worker?.has_pin ? '输入新 PIN 可修改，留空保持不变。' : '可选，留空暂不设置。'}</p>}
+                            </> : <p className="mes-muted">已开通工作台登录的账号请由本人前往「账号安全」设置签名 PIN</p>}
+                        </div>
                     </> : <>
                         <p>所属产线：{worker.lines?.map(({ name }) => name).join('、') || '未分配'} · 工牌状态：{worker.badge_assigned ? '已生效' : '未发牌'}</p>
                         <WorkerChoices title="特殊技能" items={crafts} selected={access.craft_ids} onChange={(craft_ids) => setAccess({ ...access, craft_ids })} />

@@ -429,13 +429,43 @@ class MesPersonnelCapabilitiesTest extends TestCase
         }
     }
 
-    #[TestWith(['Engineer', Execution::ENGINEER])]
-    #[TestWith(['Quality', Execution::QUALITY])]
-    public function test_engineering_and_quality_roles_can_read_the_craft_catalog_only(string $roleName, string $permission): void
+    public function test_engineer_manages_only_own_tenant_crafts_and_presets_without_roster_access(): void
+    {
+        $catalog = self::SETTINGS.'/crafts';
+        $roster = self::SETTINGS.'/user-crafts';
+        $this->actingAs(User::factory()->admin()->for(Tenant::factory())->create());
+        $foreign = $this->createCraft('工艺检查');
+
+        $engineer = $this->catalogUser('Engineer', Execution::ENGINEER);
+        $this->actingAs($engineer)->getJson($catalog)->assertOk()->assertJsonCount(0, 'data.items');
+        $craft = $this->createCraft('工艺检查');
+        $this->postJson($catalog, ['name' => '工艺检查'])->assertUnprocessable();
+        $this->putJson("$catalog/$craft", ['name' => '电气检查'])->assertOk()->assertJsonPath('data.name', '电气检查');
+        $this->postJson("$catalog/presets")->assertOk()->assertJsonCount(4, 'data.created');
+        $this->postJson("$catalog/presets")->assertOk()->assertJsonCount(0, 'data.created')->assertJsonCount(4, 'data.skipped');
+        $this->getJson($catalog)->assertOk()->assertJsonCount(5, 'data.items')->assertJsonMissing(['id' => $foreign]);
+        $this->putJson("$catalog/$foreign", ['name' => '越权修改'])->assertNotFound();
+        $this->deleteJson("$catalog/$foreign")->assertNotFound();
+        $this->getJson($roster)->assertForbidden();
+        $this->putJson("$roster/$engineer->id", ['craft_ids' => [$craft]])->assertForbidden();
+        $this->postJson("$roster/batch", ['mode' => 'add', 'user_ids' => [$engineer->id], 'craft_ids' => [$craft]])->assertForbidden();
+        $this->getJson(self::SETTINGS.'/capability-packs')->assertForbidden();
+        $this->deleteJson("$catalog/$craft")->assertOk();
+        $this->assertDatabaseMissing('execution_crafts', ['id' => $craft]);
+        $this->assertDatabaseHas('execution_crafts', ['id' => $foreign, 'name' => '工艺检查']);
+    }
+
+    private function catalogUser(string $roleName, string $permission): User
     {
         $role = Role::findOrCreate($roleName, 'web');
         $role->givePermissionTo(Permission::findOrCreate($permission, 'web'));
-        $reader = User::factory()->create(['tenant_id' => $this->admin->tenant_id, 'account_type' => 'user'])->assignRole($role);
+
+        return User::factory()->create(['tenant_id' => $this->admin->tenant_id, 'account_type' => 'user'])->assignRole($role);
+    }
+
+    public function test_quality_can_read_the_craft_catalog_only(): void
+    {
+        $reader = $this->catalogUser('Quality', Execution::QUALITY);
         $this->actingAs($this->admin);
         $craft = $this->createCraft('工艺检查');
         $catalog = self::SETTINGS.'/crafts';
@@ -443,6 +473,7 @@ class MesPersonnelCapabilitiesTest extends TestCase
 
         $this->actingAs($reader)->getJson($catalog)->assertOk()->assertJsonPath('data.items.0.id', $craft);
         $this->postJson($catalog, ['name' => '仅可读取'])->assertForbidden();
+        $this->postJson("$catalog/presets")->assertForbidden();
         $this->putJson("$catalog/$craft", ['name' => '仅可读取'])->assertForbidden();
         $this->patchJson("$catalog/$craft", ['name' => '仅可读取'])->assertForbidden();
         $this->deleteJson("$catalog/$craft")->assertForbidden();

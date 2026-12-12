@@ -216,6 +216,8 @@ FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty+,step:Id}
 
 Drafts permit incomplete fields. Validation returns `valid:false` for a well-formed draft that fails compilation, and 422 for an invalid request shape. At most 60 steps, 24 actions per step, 500 BOM assignments, 30 FQC checks, 240 edges, 12 graph options, 1 parallel preassembly task and 2 dual-sign tasks per action. Graph dependencies must be acyclic, option references must resolve, and active graph variants must satisfy station and quality rules. ERP BOM rows assign snapshot keys to steps. Trial BOMs use an independent product revision with no published ERP BOM and explicit material/quantity rows. Base BOM spreadsheets have headers `material_code,component_product_code,step_number,quantity_per_unit,per,scrap_percentage,consumed_at,sort_order,notes`. Require exactly one component code and the quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. Changes since the preview give `STALE_PREVIEW`. Revision codes match `^[A-Za-z0-9.-]+$` and a linked template has the same parent product. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php) · [Route input rules](../backend/app/Services/Execution/RouteDesignInput.php)
 
+The route designer queues distinct snapshots for `PUT /api/mes/v1/engineering/routes/{revision}/draft`. This alias also returns `inspection:RouteInspection`. It waits for a matching `request_id` and `previous_token` before sending the next snapshot with `save.token`. A failed save stops the queue. Only the acknowledged snapshot becomes the saved baseline, so later edits stay dirty.
+
 There is one version-0 draft per revision. Compare the ULID under lock before comparing the design. An identical save with the current ULID retains it. A changed save rotates it. Persist the `save` receipt in that transaction, scoped to tenant, revision and actor, and return the exact committed pair even if a later edit commits before the response arrives. A save using an old token gives `STALE_DRAFT` even if the submitted body now matches. Use a fresh `request_id` for every distinct edit submitted. After an uncertain save, recover the receipt through the read endpoint and reload the current draft before retrying. Use the existing compiler's SHA-256 of normalized compiled quality conditions for inspection, approval and publish. Include the new inspection policy and serial binding rules when they affect the approved operation. Layout-only positions are excluded. Approval is bound to the reviewed fingerprint and the semantic editor must differ from the reviewer. Reuse a prior approval only when the compiler and service deem it valid for the same conditions. Publish freezes the next version and leaves released orders on their existing snapshot. [Draft state and approval](../backend/app/Services/Execution/RouteDesignService.php) · [Route compiler](../backend/app/Services/Execution/RouteCompiler.php) · [Standard action versions](../backend/app/Services/Execution/StandardActions.php)
 
 For newly structured action parameters, canonicalize nested objects by sorting keys recursively and keep arrays ordered. Use validated JSON numbers, booleans and strings, with absent optional keys omitted. Include field IDs, types, validation limits, pass values, photo and signature policy, and SN restrictions in the fingerprint's quality conditions where the action gates a quality-controlled result. Recompute during approval and publish within the draft lock. A changed hash with the current token yields `STALE_FINGERPRINT`. An approval granted by the publisher for that same draft cannot authorize publishing.
@@ -440,10 +442,11 @@ Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and
 | GET | `/session` | — | `TerminalSession` |
 | POST | `/badge` | `{code:ScanCode,intent:"auto"\|"enter"\|"leave",revision:Count}` | `TerminalSession` |
 | GET | `/work` | `{unit?:Id,step?:Id,cycle?:Id,release?:Id}` · all four when focusing a step | `TerminalDesk` |
-| POST | `/scan` | `ScanInput` · existing work-scan code limit 100 | `TerminalReceipt` |
+| POST | `/scan` | `ScanInput` · code limit 128 | `TerminalReceipt` |
 | POST | `/smart-scan` | `ScanInput & {intent?:ScanIntent,badge_revision?:Count}` · code limit 128 | `ScanResult` |
 | POST | `/action` | `TerminalAction` | `TerminalReceipt` for work, `Challenge` for `fqc_prepare` |
 | GET | `/label/{unit}` | — | `application/pdf` |
+| GET | `/sop-media/{media}` | `{order:Id,step:Id,unit?:Id\|null,thumb?:boolean}` | Authorized SOP image. Append `thumb=1` to the supplied URL for a thumbnail. |
 
 ```text
 TerminalSession = {station:{id:Id,code:string,name:string,line_id:Id,line_name:string|null}|null,
@@ -459,14 +462,18 @@ TerminalDesk = {job:TerminalJob|null,waiting:string|null,queue:[]}
 TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,product:string|null,sop:string|null,
                unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
                finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
-                 "confirm_label"|"start"|"work"|"fqc"|"choose",preparation?:S(48),text?:string,
-               checks:string[],actions:ActionProgress[],next:NextAction|null,choices:StepChoice[]}
+                 "preparation_required"|"confirm_label"|"start"|"work"|"fqc"|"choose",
+               preparation?:S(48)|PendingPreparation,text?:string,
+               can_fqc?:boolean,needs_fqc?:boolean,fqc_status?:"waiting"|"pending"|"released",checks?:string[],
+               sop_media?:{id:Id,caption:string|null,url:URL}[],actions:ActionProgress[],next:NextAction|null,choices:StepChoice[]}
 ActionProgress = {id:KeyId,kind:ActionKind,name:string,state:"waiting"|"ready"|"done"|"held",
                   parameters:ActionParameters,recorded:boolean,pending_signers:string[]}
 NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
                    "legacy_manual"|"store"|"finish"|"sign"|"inspection_sheet"|"bind_final_sn"|"pack",
               name:string,action_id:KeyId|null,parameters:ActionParameters|null,blockers:string[],
               fields?:{key:string,label:string}[],checks?:string[],
+              can_mutual?:boolean,can_ipqc?:boolean,can_supervisor_sign?:boolean,
+              needs_ipqc?:boolean,needs_supervisor_sign?:boolean,
               materials?:{material:CodeRef,revision:string|null,required:Qty,installed:Qty,invalid:boolean}[],
               feeders?:{key:S(48),label:string,quantity:Count}[],
               test?:{task:UUID|null,started:boolean,can_test:boolean,can_review:boolean,satisfied:boolean,
@@ -474,21 +481,32 @@ NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wa
               sheet?:SheetRecord|null,signer?:{key:string,role:string}}
 StepChoice = {step:Id,cycle:Id,step_name:string}
 WorkOutcome = "duplicate"|"choose"|"quality"|"signer"|"started"|"pending"|"finish_cancelled"|"quality_signed"|
-              "recorded"|"issued"|"material_saved"|"completed"|"serial_bound"|"inspection_held"|"packed"
-TerminalReceipt = TerminalDesk & {operation:UUID,status:WorkOutcome,unit:Id|null,focus:Focus|null,replayed:boolean,
-                                  choices:StepChoice[],release:Id|null,print_jobs:PrintJob[]}
+              "recorded"|"issued"|"material_saved"|"completed"|"serial_bound"|"inspection_held"|"packed"|
+              "preparation_required"|"not_ready"
+PendingPreparation = {id:S(48),name:string,text:string,step_no:Id,step_name:string,station_allowed:boolean,
+                      required_station_names:string[]}
+TerminalReceipt = TerminalDesk & {status:WorkOutcome,message:string,unit:Id|null,replayed:boolean,
+                                  focus?:{step:Id,cycle:Id,release:Id},choices?:StepChoice[],release?:Id,
+                                  order_id?:Id,preparation?:PendingPreparation,continuation_token?:S(4096),
+                                  blockers?:string[],operation?:UUID,print_jobs?:PrintJob[]}
 ```
 
 `GET /work` returns `queue: []`. Without an explicit unit focus it restores the operator's own active unit at this station or returns `job: null`. A completed step returns `job: null`, `waiting: null`, and `queue: []`. Scan the next device or rescan the same device to start its next eligible step. A label scan at an eligible first station can confirm the label and start the step together. An unavailable device scan returns 422 with the relevant route step, station, or blocker when the operator can see the device.
 
+For `GET /station-terminal/sop-media/{media}`, send the current `X-Station-Session` and preserve the order, step and unit query fields from `job.sop_media[].url`. The server verifies access to the released step and the file digest. With `thumb=1`, eligible JPEG, PNG and WebP images larger than 320 pixels on the longest side are scaled proportionally to a 320-pixel PNG. Small images and images that cannot be resized retain their original bytes and media type. Both variants use `private, no-store`. [SOP media](../backend/app/Services/Execution/RouteSopMedia.php)
+
+A physical SN scan can return `status:"preparation_required"` with `job:null`, `order_id`, `release`, `preparation` and a 180-second `continuation_token`. If `preparation.station_allowed` is false, show `preparation.required_station_names`. Otherwise post `kind:"preparation"` to `/action` with the returned order, release, `preparation.id` as `preparation`, and the token. The token binds the terminal, station, worker session, unit, SN, order, release and current preparation. Use the new token for each remaining item. The last confirmation can confirm the label and start work (`started`) or return `recorded` with rescan instructions. Expired or stale continuations require a fresh physical scan.
+
+An early finish scan returns HTTP 200 with `status:"not_ready"` and `blockers:string[]`. It leaves the job active without requesting completion. Show the missing steps and rescan the SN once they are complete. On first start, ordinary instructions without required acknowledgement can be recorded as displayed. Special operations and required acknowledgements retain their manual checks.
+
 `/smart-scan` uses current station and job state to resolve the code. `badge_revision` is required on the badge branch. Active worker branches require `X-Station-Session`. If a code can resolve to different available commands, require an explicit intent or step choice and preserve job focus. A value too long for the selected underlying barcode type yields 422. An `operation` is scoped to the badge revision for session transitions, or to the worker session for work. The server replays committed receipts for identical input. An expired or switched worker token cannot execute an earlier worker's request. Scan ambiguity in parallel operations uses `choices` and `selection`. Focus checks compare all four IDs before any mutation. [Terminal execution](../backend/app/Services/Execution/StationTerminalExecution.php) · [Work selection](../backend/app/Services/Execution/StationTerminalWork.php) · [Existing work receipt](../backend/app/Http/Controllers/Web/Operator/StationTerminalWorkController.php)
 
-`TerminalAction` has `{operation:UUID,kind}` plus exactly the fields shown for that action. `Focus` is sent as `focus:Focus`. When adapting existing `/scan` or `/action` handlers, map focus and selection to their existing flat fields internally. `Checks` is `{checks:S(200)[]}` with at most 100 distinct entries. `Records` is `{records?:Record<string,S(250)>}` with up to 16 entries. `StockFeeders` is `{stock_feeders:Record<string,S(32)[]>}` with up to 16 keys and 20 scans per key.
+`TerminalAction` has `{operation:UUID,kind}` plus exactly the fields shown for that action. For native `/scan` and `/action` calls, flatten `focus:Focus` into `unit`, `step`, `cycle` and `release`. Send a scan selection as `selected_step`, `selected_cycle` and `selected_release`. `Checks` is `{checks:S(200)[]}` with at most 100 distinct entries. `Records` is `{records?:Record<string,S(250)>}` with up to 16 entries. `StockFeeders` is `{stock_feeders:Record<string,S(32)[]>}` with up to 16 keys and 20 scans per key.
 
 | `kind` | Additional fields |
 | --- | --- |
-| `preparation` | `{order_id:Id,release:Id,preparation:S(48)}` |
-| `issue_label`, `launch_process` | `{order_id:Id,release:Id,code?:S(100)\|null}` |
+| `preparation` | `{order_id:Id,release:Id,preparation:S(48),continuation_token?:S(4096)}` |
+| `issue_label`, `launch_process` | `{order_id:Id,release:Id,code?:S(128)\|null}` |
 | `material` | `{focus:Focus,code:S(100),quantity:Qty+}` |
 | `store` | `{focus:Focus,code:S(100)}` |
 | `manual`, `legacy_manual` | `{focus:Focus} & Checks & Records` |
@@ -500,6 +518,33 @@ TerminalReceipt = TerminalDesk & {operation:UUID,status:WorkOutcome,unit:Id|null
 | `fqc_prepare` | `{focus:Focus} & Checks` |
 | `fqc` | `{focus:Focus} & Checks & Credential` |
 | `timed`, `sign`, `test_open`, `test_start`, `continue`, `cancel_finish` | `{focus:Focus}` |
+
+### Secondary signatures on a bound terminal
+
+These endpoints return plain JSON. They leave the primary operator and session expiry unchanged. Send the binding cookie and CSRF token, plus `X-Station-Session` if an operator is present. A bound, unoccupied terminal can omit the session header. The signer must be a different person with line access and the permission for the pending task.
+
+| Method | Path | Request | Response |
+| --- | --- | --- | --- |
+| POST | `/station-terminal/inline/secondary-sign/identify` | `SecondaryFocus & {kind:SecondaryKind} & SignerIdentity` | `{challenge:Token,methods:SignMethod[],signer_id:Id,signer_name:string,expires_at:Time,checks?:string[]}` |
+| POST | `/station-terminal/inline/secondary-sign/execute` | `SecondaryFocus & {challenge:S(4096),operation?:UUID,quality_method:SignMethod,quality_credential:S(512),items?:ReviewItem[],checks?:S(200)[]}` | `{status:"signed",kind:SecondaryKind,unit_id:Id,signer_id:Id,message:string}` |
+
+```text
+SecondaryFocus = {unit_id:Id,step?:Id,cycle?:Id,release?:Id,action_id?:S(48)}
+SecondaryKind = "ipqc"|"supervisor"|"fqc"
+SignerIdentity = {method:"badge",badge_code:ScanCode} | {method:"username",username:S(255)}
+SignMethod = "pin"|"password"
+ReviewItem = {item_id:KeyId,value:string|integer|boolean,note?:S(2000)|null}
+```
+
+- `ipqc` requires `execution.quality` and 1–100 measured items with distinct IDs. Send fractions as decimal strings.
+- `supervisor` requires `execution.supervise` and signs the current inspection sheet.
+- `fqc` requires `execution.fqc`. The terminal job shows the release checklist while FQC is pending. On both occupied and idle terminals, `identify` returns the required labels in `checks` for FQC and an empty list for other roles. Submit every confirmed label in `execute` (up to 100 distinct labels).
+
+Use one of the returned methods within 120 seconds. Execution rechecks the signer, terminal revision, primary session, badge version when identified by badge, unit focus and inspection digest. A stale or consumed challenge returns 409. For a retry within the valid context, the same `operation` and payload replay the signed receipt. Reusing the UUID with changed input returns 409. [Terminal signatures](../backend/app/Http/Controllers/Api/Mes/Execution/TerminalInlineController.php) · [Signature validation](../backend/app/Services/Execution/UnitQualitySignature.php)
+
+Mutual checking uses `POST /station-terminal/inline/inspection/sign/challenge` followed by `POST /station-terminal/inline/inspection/sign` with `role:"mutual"`, `badge_code`, `quality_challenge`, `quality_method` and `quality_credential`. Both calls include `unit_id`, `step`, `cycle`, `release`, `action_id`, `role` and `badge_code`. A badge-only worker with a configured signing PIN can choose `pin`. Password verification requires workbench login. Reissuing the badge invalidates the challenge.
+
+For steps with `min_operators >= 2`, the qualified crew must be present before manual work records, self-inspection entries and completion. Critical steps, special steps and inspections requiring supervisor sign-off also require a qualified second person checked in as `guardian`. [Crew checks](../backend/app/Services/Execution/StepCrew.php)
 
 ### Structured inspection, mobile capture and serial conversion
 
@@ -534,6 +579,8 @@ Mobile grants authorize only metadata for one intended photo and its upload. Rea
 `bind_final_sn` changes the current physical identifier for the same unit mid-route. Resolve the active PSN against the focused unit, require the frozen action to be ready, normalize the scanned final SN through `UnitSerialisation` and lock the unit and identity allocation before applying uniqueness checks. Keep the PSN as a read-only trace alias and retain the same card, genealogy, inspection records and pass history. After binding, station scans that need physical confirmation must use the final SN. Repeat with the same SN returns the existing binding for the same unit. A different or already-owned SN yields 409. Neither initial label issuance nor this action can obtain a new unit by silently replacing focus. [Serial binding and aliases](../backend/app/Services/Traceability/SerialTraceService.php) · [Unit labels](../backend/app/Services/Execution/UnitLabelService.php)
 
 ### Inline testing, packing and print queue
+
+For untimed packaging, `/station-terminal/inline/packaging` and its work commands require the operator and terminal session that claimed the step. Another terminal scanning the unit cannot take over an active claim. After closing the required containers, the owner rescans the physical SN to request completion before `POST /station-terminal/inline/packaging/put-away`. Ending the session releases ownership and the finish request. A putaway retry checks the original receipt and posted stock document.
 
 | Method | Path relative to `/station-terminal` | Request | Response data |
 | --- | --- | --- | --- |
@@ -757,6 +804,8 @@ Internal trace uses existing order visibility and serial or lot policies. After-
 | POST | `/wallboard/staffing/import` | `Key`, `{token:Token}` | `{inserted:Count,updated:Count,unchanged:Count,rows:Staffing[]}` |
 | GET | `/wallboard/staffing/export-template` | `{locale?:"zh-CN"\|"en"}` · defaults to `en` | downloadable `application/json` containing `StaffingImport` in the selected key language |
 | GET | `/reports/shift-time` | `{line_id:Id,business_date:Date,shift_id?:Id}` | `ShiftTimeReport` |
+| POST | `/reports/shift-time/corrections` | `TimeCorrectionInput` | `TimeCorrection` · 201 |
+| POST | `/reports/shift-time/corrections/{id}/approve` | `{note?:S(1000)}` | `TimeCorrection` |
 
 ```text
 ShiftRef = {id:Id,name:string,start:Time,end:Time,business_date:Date}
@@ -766,15 +815,24 @@ StaffingPreview = {row:Id,entry:StaffingRow|null,line_id:Id|null,shift_id:Id|nul
 Wallboard = {as_of:Time,business_date:Date,lines:WallboardLine[]}
 WallboardLine = {line:CodeRef,shift:ShiftRef|null,planned_qty:Count,completed_qty:Count,open_holds:Count,
                  state:string,staffing:Staffing|null,crew_multiplier:number,stations:{id:Id,code:string,state:string}[]}
-ShiftTimeReport = {line:CodeRef,business_date:Date,shifts:ShiftTime[],issues:TimeAlert[],holds:TimeAlert[]}
+ShiftTimeReport = {line:CodeRef,business_date:Date,shifts:ShiftTime[],issues:TimeAlert[],holds:TimeAlert[],
+                   recorded_man_hours:number,crew_adjusted_man_hours:number,pending_corrections:TimeCorrection[]}
 ShiftTime = {shift:ShiftRef,crew_multiplier:number,staffing_id:Id|null,staffing_version:Count|null,
              completed_steps:Count,completed_units:Count,pending:Count,workers:TimeTotal[],equipment:TimeTotal[],
-             segments:TimeSegment[],labor_seconds:Count,crew_adjusted_labor_seconds:Count}
+             segments:TimeSegment[],labor_seconds:Count,crew_adjusted_labor_seconds:Count,
+             recorded_man_hours:number,crew_adjusted_man_hours:number}
 TimeTotal = {id:Id,label:string|null,seconds:Count}
-TimeSegment = {id:Id,user_id:Id|null,station_id:Id,order_no:string,serial_no:string|null,psn:string|null,step:Id,cycle:Id,
+TimeSegment = {id:Id,pass_id:Id,user_id:Id|null,station_id:Id,order_no:string,serial_no:string|null,psn:string|null,step:Id,cycle:Id,
                started_at:Time,ended_at:Time|null,source:string,end_reason:string|null,state:"active"|"missing_end"|"closed"}
+TimeCorrectionInput = ({serial:S(128)} | {serial_unit_id:Id}) & {pass_id:Id,segment_id?:Id|null,
+                       kind:"person"|"equipment",user_id?:Id|null,started_at:Time,ended_at:Time,reason:S(1000)}
+TimeCorrection = {id:Id,pass_id:Id,workstation_id:Id,user_id:Id|null,segment_id:Id|null,requested_by:Id,
+                  state:string,reason:string,started_at:Time,ended_at:Time,reviewed_by:Id|null,
+                  reviewed_at:Time|null,review_note:string|null}
 TimeAlert = {id:Id,order:string|null,reason:string,state:string,started_at:Time,ended_at:Time|null}
 ```
+
+To correct a reported segment, copy `shifts[].segments[].pass_id` into `pass_id` and the segment's `id` into `segment_id`. Use `serial_no` or the fallback `psn` for `serial`. Omit `user_id` for equipment time. A supervisor other than the requester and the affected worker must approve the correction. [Shift-time controller](../backend/app/Http/Controllers/Api/Mes/Core/ShiftReportController.php)
 
 Require existing line visibility for the display and `execution.supervise` for staffing writes. Resolve the shift occurrence in the plant time zone. The `business_date` is the start date even for a shift that ends after midnight. Version staffing by tenant, business date, line and shift. Preview verifies line and shift codes, resolves only available occurrences, rejects duplicate keys and binds the normalized rows and current revisions to actor, tenant and expiry for 30 minutes. Confirm applies all rows atomically or returns `STALE_PREVIEW` if any row changed. The report uses the staffing value for the reported occurrence with default `crew_multiplier=1` when absent. Include the staffing version in the report. `labor_seconds` sums closed, de-overlapped intervals per worker. `crew_adjusted_labor_seconds` is `labor_seconds × crew_multiplier` rounded half up to whole seconds. Leave raw person totals, equipment time, timestamps and production counts intact. Existing time corrections and exclusions for superseded segments still apply. [Plant overview](../backend/app/Services/Dashboard/PlantOverviewService.php) · [Shift board](../backend/app/Http/Controllers/Web/Production/ShiftBoardController.php) · [Shift report](../backend/app/Services/Execution/ProductionShiftReport.php) · [Production time windows](../backend/app/Services/Execution/ProductionTimeService.php)
 
@@ -863,7 +921,8 @@ BatchUserInput = BatchUserDefaults & {default_password?:string|null,users:BatchU
 ManagedUser = {id:Id,name:string,username:string,email:string|null,account_type:AccountType,workstation_id:Id|null,
                worker_id:Id|null,line_ids:Id[],lines:CodeRef[],force_password_change:boolean,roles:Role[],
                workbench_login_enabled:boolean,badge_assigned:boolean,workbench_permissions:WorkbenchPermission[],
-               execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[],last_login_at:Time|null}
+               effective_permissions:WorkbenchPermission[],execution_grants:ExecutionGrant[],
+               craft_ids:Id[],crafts:CraftRef[],last_login_at:Time|null}
 Role = {id:Id,name:string,permissions:string[]}
 RoleRef = {id:Id,name:string}
 PersonRef = ActorRef & {username:string}
@@ -929,19 +988,23 @@ Paths below are relative to `/api/mes/v1/settings`. The worker roster and worker
 
 | Method | Path | Request and effect |
 | --- | --- | --- |
-| GET | `/workers` | Filter by `q`, `line_id`, `craft_id`, `badge_status=assigned\|unassigned` and paginate with `page`, `per_page`. Data includes `items`, `lines`, `crafts`, `can_manage_workers`. Rows identify the user and employee code, lines, skills, current certificates, badge status, permitted badge uses and workbench access. |
-| POST | `/workers` | Supply `employee_code`, `name`, and at least one active `line_ids` entry. Optional `badge_code` defaults to the employee code. Defaults are `issue_badge=true`, `can_operate_station=true`, `can_material_sign=false`. Optional `craft_ids` grants special skills. Returns HTTP 201 with the created roster entry. |
-| POST | `/workers/batch` | Create 1–200 workers atomically. Supply common lines and optional common badge, use and skill settings. Rows may override lines, uses and skills. Validation errors identify the zero-based row, for example `workers.1.badge_code`. Returns HTTP 201 with `created_count` and `items` on success. |
-| PATCH | `/workers/{user}` | Edit name, lines, special skills and permitted badge uses. Retain at least one eligible badge use. |
+| GET | `/workers` | Filter by `q`, `line_id`, `craft_id`, `badge_status=assigned\|unassigned` and paginate with `page`, `per_page`. Data includes `items`, `lines`, `crafts`, `can_manage_workers`. Rows include `has_pin:boolean`, identity, lines, skills, certificates, badge uses and workbench access. Each active line in `lines` includes `material_signer_count:Count`. |
+| POST | `/workers` | Supply `employee_code`, `name`, and at least one active `line_ids` entry. Optional `badge_code` defaults to the employee code. Defaults are `issue_badge=true`, `can_operate_station=true`, `can_material_sign=false`. Optional `craft_ids` grants special skills. Accepts `pin` and `clear_pin`. Returns HTTP 201 with the created roster entry. |
+| POST | `/workers/batch` | Create 1–200 workers atomically. Supply common lines and optional common badge, use and skill settings. Use `default_pin` for a shared signing PIN. Rows may override lines, uses, skills, `pin` and `clear_pin`. Validation errors identify the zero-based row, for example `workers.1.badge_code`. Returns HTTP 201 with `created_count` and `items` on success. |
+| PATCH | `/workers/{user}` | Edit name, lines, special skills and permitted badge uses. Set `pin` or send `clear_pin:true` to remove it. Retain at least one eligible badge use. |
 | POST | `/workers/batch-update` | Apply line and/or skill changes to 1–200 `user_ids` using `line_mode` with `line_ids` or `craft_mode` with `craft_ids`. Modes are `add`, `remove`, `replace`. Supervisors use the existing personnel craft endpoints for skill-only changes. |
 | POST | `/workers/{user}/enable-workbench` | Supply a new `password`. Optional `force_password_change` defaults to true. May also set `email`, `role_ids` and `workbench_permissions`. Promotion clears the previous PIN, remember token and personal access tokens. |
 | POST | `/crafts/presets` | Load four common special skills. Existing names are skipped. Returns `created`, `skipped` and `items`. |
 
-New shop-floor workers have a linked Worker and a personal user with password and PIN workbench access disabled. Disabling the flag invalidates an existing personal session on its next MES request and prevents password or PIN inspection signing. Badge-based station sessions and badge signatures use their own authorization checks. Badge issue, rebind and revocation use the existing badge endpoints. Ordinary stations use line membership, while operations with special requirements check skills and valid certificates.
+Worker creation links a Worker to a personal account with workbench login disabled. `pin` and `default_pin` accept a string of 4–8 ASCII digits or null. On creation a non-null `pin` takes precedence over the batch default and `clear_pin:true` clears either value. On PATCH, an omitted or null PIN preserves the existing value unless explicitly cleared. For workbench-enabled accounts, supplying a PIN returns 422. The account holder sets it in 账号安全. Administrators may still revoke it with `clear_pin:true`. The server stores a hash and returns only `has_pin`. Configuring a signing PIN allows inspection signing without enabling workbench access. [Worker provisioning](../backend/app/Services/Execution/WorkerProvisioning.php)
 
-The users list accepts `access_mode=workbench|badge_only|workstation|all` and retains the all-account default when omitted. User data adds `workbench_login_enabled`, `badge_assigned` and directly held `workbench_permissions`. Personal account writes and batch defaults/rows may select module permissions using `workbench_permissions` as an alternative to the legacy grant fields. PATCH accepts a replacement password and a workbench login flag. Disabling access clears the PIN and revokes personal access tokens. Workstation accounts require password login and cannot receive personal skills or grants. Converting a badge-only person to a workstation requires an initial password. After Sales requires an exclusive role and excludes internal grants.
+`GET /api/mes/v1/settings/workers` computes `lines[].material_signer_count` independently of roster filters and pagination. It counts distinct eligible line members with an active worker record, a matching assigned badge and direct or role-based `execution.material_sign`. A count of zero triggers a staffing warning. [Worker roster](../backend/app/Services/Execution/WorkerRoster.php)
 
-Crafts, personnel assignments and capability packs are scoped to the caller's tenant or standalone installation. Personal Admin accounts and holders of `execution.supervise` can manage crafts and assignments and list packs. Holders of `execution.engineer` or `execution.quality` can also list crafts. Only Admin may create, update or delete packs. Names are unique per tenant within each catalog. A craft deletion returns 422 while it is referenced by a personal assignment, a pack, a legacy qualification craft, a route version or a standard action version. Pack deletion removes its craft links. Personal grants already applied to accounts persist. Packs may specify either `role_ids` or `role_names`, with up to 100 distinct entries. Admin is excluded from packs, and a pack containing After Sales must use it as its sole role. [Personnel requests](../backend/app/Http/Requests/Api/Mes/Core/PersonnelCapabilityRequest.php) · [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
+Disabling workbench login invalidates an existing personal session on its next MES request. Badge-based station sessions and badge signatures use their own authorization checks. Badge issue, rebind and revocation use the existing badge endpoints. Ordinary stations use line membership, while operations with special requirements check skills and valid certificates.
+
+The users list accepts `access_mode=workbench|badge_only|workstation|all` and retains the all-account default when omitted. `GET /api/mes/v1/settings/users` returns `workbench_login_enabled`, `badge_assigned`, directly held `workbench_permissions` and read-only `effective_permissions`. The effective list combines direct and role-based permissions, filters to the workbench catalog, removes duplicates and sorts by name. Personal account writes and batch defaults/rows may select module permissions using `workbench_permissions` as an alternative to the legacy grant fields. PATCH accepts a replacement password and a workbench login flag. Disabling access clears the PIN and revokes personal access tokens. Workstation accounts require password login and cannot receive personal skills or grants. Converting a badge-only person to a workstation requires an initial password. After Sales requires an exclusive role and excludes internal grants.
+
+Crafts, personnel assignments and capability packs are scoped to the caller's tenant or standalone installation. Personal Admin and Supervisor accounts and holders of `execution.supervise` can manage crafts and personnel assignments. `execution.engineer` also allows listing, creating, editing and deleting `/crafts` and loading `/crafts/presets`. Personnel assignments require separate authorization. `execution.quality` grants read access to the catalog. The server audits catalog changes. Admin and holders of `execution.supervise` can list packs. Only Admin may create, update or delete packs. Names are unique per tenant within each catalog. A craft deletion returns 422 while it is referenced by a personal assignment, a pack, a legacy qualification craft, a route version, a standard action version, an operation template or a released order snapshot. Pack deletion removes its craft links. Personal grants already applied to accounts persist. Packs may specify either `role_ids` or `role_names`, with up to 100 distinct entries. Admin is excluded from packs, and a pack containing After Sales must use it as its sole role. [Personnel requests](../backend/app/Http/Requests/Api/Mes/Core/PersonnelCapabilityRequest.php) · [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
 
 The personal craft PUT replaces the account's complete list. The batch endpoint accepts 1–200 distinct personal user IDs and up to 200 distinct craft IDs and 50 distinct active pack IDs. It combines explicit crafts with the selected packs' crafts. `add` grants the selected crafts, `remove` revokes them and `replace` sets the complete list. An empty selection clears assignments in replace mode and returns 422 in add or remove mode. Pack roles and execution grants are applied through user provisioning. A failed batch leaves all assignments intact. Foreign or missing user or catalog targets return 404. Invalid craft or pack selections and workstation account targets return 422. [Personnel capability service](../backend/app/Services/Execution/PersonnelCapabilities.php)
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect } from 'react';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -13,7 +13,7 @@ export function isPackagingJob(job) {
 }
 
 export function usePackaging(job, session, addLabels) {
-    const enabled = isPackagingJob(job);
+    const enabled = isPackagingJob(job) && Boolean(job.mine);
     const focus = inlineFocus(job);
     const stationId = session?.worker?.session_id;
     const resource = usePolledResource(async ({ signal }) => payload(await api(inlineRoot + '/packaging?' + new URLSearchParams(focus), {
@@ -28,8 +28,9 @@ export function usePackaging(job, session, addLabels) {
 }
 
 export function packagingScanMode(job, packing) {
-    if (!packing?.resource.data || !job?.mine) return null;
-    if (job.next?.kind === 'store') return job.finish_requested ? 'bin' : null;
+    if (!job?.mine || !packing?.enabled) return null;
+    if (job.next?.kind === 'store') return 'bin';
+    if (!packing.resource.data || job.next?.kind === 'finish' || job.needs_fqc) return null;
     if (job.next?.name !== '等待本台 FQC 放行' && packing.resource.data.package.state === 'unassigned'
         && packing.resource.data.unit.serial_no) return 'unit';
     return null;
@@ -48,7 +49,7 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
     const selectedCarton = data.cartons.find((row) => String(row.id) === String(selection.carton));
     const selectedPallet = data.pallets.find((row) => String(row.id) === String(selection.pallet));
     const palletOpen = data.pallets.some((row) => row.id === state.pallet_id);
-    const canPack = job.mine && Boolean(data.unit.serial_no) && job.next?.name !== '等待本台 FQC 放行';
+    const canPack = job.mine && !job.needs_fqc && Boolean(data.unit.serial_no) && job.next?.name !== '等待本台 FQC 放行';
     const scanMode = packagingScanMode(job, packing);
     const create = (kind) => async (event) => {
         event.preventDefault();
@@ -69,7 +70,7 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
         </div>
         {resource.error && <InlineAlert tone="warning">{resource.error.message}</InlineAlert>}
         {(state.carton || state.pallet) && <p className="mes-numeric">箱号 {state.carton ?? '—'} · 托号 {state.pallet ?? '—'}</p>}
-        {!canPack && <p className="mes-muted">{job.next?.name === '等待本台 FQC 放行' ? '等待本台 FQC 放行。' : '回扫整机 SN 开工后办理包装。'}</p>}
+        {!canPack && <p className="mes-muted">{job.needs_fqc || job.next?.name === '等待本台 FQC 放行' ? '等待本台 FQC 放行。' : '回扫整机 SN 开工后办理包装。'}</p>}
         {canPack && state.state !== 'sealed' && <div className="st-fields">
             <div className="st-subpanel st-stack">
                 <label className="st-field">选择在用箱
@@ -103,7 +104,6 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
             {palletOpen && !state.carton_open && <Button disabled={busy} onClick={() => pack('pallets/' + state.pallet_id + '/close')}>封托并排入标签</Button>}
             {scanMode && <Button disabled={busy} onClick={focusScanner}>{scanMode === 'bin' ? '扫描成品库位码' : '回扫整机 SN 装箱 / 装托'}</Button>}
             {scanMode === 'bin' && action && <Button variant="secondary" disabled={busy} onClick={() => action('cancel_finish')}>退出库位扫码</Button>}
-            {job.next?.kind === 'store' && !job.finish_requested && <Button disabled={busy} onClick={focusScanner}>回扫整机 SN 确认封装</Button>}
         </div>}
         {scanMode === 'bin' && <p className="mes-muted">
             {bins.error ? bins.error.message : bins.data ? '成品库位 · ' + (bins.data.finished_goods.map((bin) => bin.code).join('、') || '尚未配置可用库位')

@@ -18,8 +18,10 @@ class WorkerSettingsRequest extends CoreRequest
             return false;
         }
 
-        return $actor->hasRole('Admin') || ($this->routeIs('mes.core.settings.workers', 'mes.core.settings.crafts.presets')
-            && ($actor->hasRole('Supervisor') || Execution::can($actor, Execution::SUPERVISE)));
+        return $actor->hasRole('Admin')
+            || ($this->routeIs('mes.core.settings.crafts.presets') && Execution::can($actor, Execution::ENGINEER))
+            || ($this->routeIs('mes.core.settings.workers', 'mes.core.settings.crafts.presets')
+                && ($actor->hasRole('Supervisor') || Execution::can($actor, Execution::SUPERVISE)));
     }
 
     protected function prepareForValidation(): void
@@ -97,6 +99,8 @@ class WorkerSettingsRequest extends CoreRequest
             $prefix.'line_ids.*' => 'integer|min:1|distinct',
             $prefix.'craft_ids' => 'sometimes|array|list|max:200',
             $prefix.'craft_ids.*' => 'integer|min:1|distinct',
+            $prefix.'pin' => ['sometimes', 'nullable', 'string', 'regex:/\A[0-9]{4,8}\z/'],
+            $prefix.'clear_pin' => 'sometimes|boolean',
             $prefix.'can_operate_station' => 'sometimes|boolean',
             $prefix.'can_material_sign' => 'sometimes|boolean',
         ];
@@ -106,6 +110,7 @@ class WorkerSettingsRequest extends CoreRequest
     {
         $rules = [
             ...$this->assignmentRules(), 'issue_badge' => 'sometimes|boolean',
+            'default_pin' => ['sometimes', 'nullable', 'string', 'regex:/\A[0-9]{4,8}\z/'],
             'workers' => 'required|array|list|min:1|max:200',
         ];
         $rows = $this->input('workers');
@@ -116,7 +121,7 @@ class WorkerSettingsRequest extends CoreRequest
         foreach (array_keys($rows) as $index) {
             $prefix = "workers.$index.";
             $rules += [
-                "workers.$index" => 'required|array:employee_code,name,badge_code,craft_ids,line_ids,can_operate_station,can_material_sign',
+                "workers.$index" => 'required|array:employee_code,name,badge_code,craft_ids,line_ids,can_operate_station,can_material_sign,pin,clear_pin',
                 ...$this->identityRules($prefix),
                 ...$this->assignmentRules($prefix, 'sometimes|required|min:1'),
             ];
@@ -162,6 +167,7 @@ class WorkerSettingsRequest extends CoreRequest
     public function attributes(): array
     {
         $attributes = [
+            'pin' => '车间签名 PIN', 'clear_pin' => '清除签名 PIN', 'default_pin' => '默认签名 PIN',
             'name' => '姓名', 'employee_code' => '工号', 'badge_code' => '工牌码',
             'line_ids' => '所属产线', 'line_ids.*' => '产线编号', 'craft_ids' => '特殊技能', 'craft_ids.*' => '特殊技能编号',
             'can_operate_station' => '工位作业', 'can_material_sign' => '物料签收',

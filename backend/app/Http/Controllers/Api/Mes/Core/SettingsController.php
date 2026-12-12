@@ -785,6 +785,8 @@ class SettingsController extends Controller
             'roles' => $user->roles->sortBy('name')->values()->map($this->roleData(...)),
             'execution_grants' => $directPermissions->intersect(Execution::GRANTS)->values(),
             'workbench_permissions' => $directPermissions->intersect(WorkbenchPermissions::ALL)->values(),
+            'effective_permissions' => $user->getAllPermissions()->pluck('name')
+                ->intersect(WorkbenchPermissions::ALL)->unique()->sort()->values(),
             'last_login_at' => $user->last_login_at?->toIso8601String(),
         ];
     }

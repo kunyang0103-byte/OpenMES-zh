@@ -103,6 +103,7 @@ GET|HEAD /api/mes/v1/settings/user-badges App\Http\Controllers\Api\Mes\Core\Sett
 GET|HEAD /api/mes/v1/settings/user-crafts App\Http\Controllers\Api\Mes\Core\SettingsController@userCrafts
 GET|HEAD /api/mes/v1/settings/users App\Http\Controllers\Api\Mes\Core\SettingsController@users
 GET|HEAD /api/mes/v1/settings/users/{user} App\Http\Controllers\Api\Mes\Core\SettingsController@showUser
+GET|HEAD /api/mes/v1/settings/workers App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@workers
 GET|HEAD /api/mes/v1/shipping/dispatch-scan App\Http\Controllers\Api\Mes\Execution\ShippingController@dispatch
 GET|HEAD /api/mes/v1/shipping/shipments App\Http\Controllers\Api\Mes\Execution\ShippingController@index
 GET|HEAD /api/mes/v1/shipping/shipments/{shipment} App\Http\Controllers\Api\Mes\Execution\ShippingController@show
@@ -138,6 +139,7 @@ GET|HEAD /station-terminal/session App\Http\Controllers\Web\Operator\StationBadg
 GET|HEAD /station-terminal/sop-media/{media} App\Http\Controllers\Web\Operator\StationTerminalWorkController@sopMedia
 GET|HEAD /station-terminal/work App\Http\Controllers\Web\Operator\StationTerminalWorkController@work
 PATCH /api/mes/v1/quality/iqc/{inspection}/results/{result} App\Http\Controllers\Api\Mes\Execution\QualityController@inspect
+PATCH /api/mes/v1/settings/workers/{user} App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@updateWorker
 POST /api/mes/v1/auth/2fa App\Http\Controllers\Api\Mes\Core\AuthController@twoFactor
 POST /api/mes/v1/auth/change-password App\Http\Controllers\Api\Mes\Core\AuthController@changePassword
 POST /api/mes/v1/auth/login App\Http\Controllers\Api\Mes\Core\AuthController@login
@@ -265,6 +267,7 @@ POST /api/mes/v1/settings/badges/{user} App\Http\Controllers\Api\Mes\Core\Settin
 POST /api/mes/v1/settings/capability-packs App\Http\Controllers\Api\Mes\Core\SettingsController@saveCapabilityPack
 POST /api/mes/v1/settings/certifications App\Http\Controllers\Api\Mes\Core\SettingsController@saveCertification
 POST /api/mes/v1/settings/crafts App\Http\Controllers\Api\Mes\Core\SettingsController@saveCraft
+POST /api/mes/v1/settings/crafts/presets App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@seedCraftPresets
 POST /api/mes/v1/settings/lot-sequences App\Http\Controllers\Api\Mes\Core\LotSequenceController@store
 POST /api/mes/v1/settings/lot-sequences/preview App\Http\Controllers\Api\Mes\Core\LotSequenceController@preview
 POST /api/mes/v1/settings/qualifications App\Http\Controllers\Api\Mes\Core\SettingsController@saveQualification
@@ -275,6 +278,10 @@ POST /api/mes/v1/settings/user-badges/{user} App\Http\Controllers\Api\Mes\Core\S
 POST /api/mes/v1/settings/user-crafts/batch App\Http\Controllers\Api\Mes\Core\SettingsController@batchUserCrafts
 POST /api/mes/v1/settings/users App\Http\Controllers\Api\Mes\Core\SettingsController@saveUser
 POST /api/mes/v1/settings/users/batch App\Http\Controllers\Api\Mes\Core\SettingsController@batchCreateUsers
+POST /api/mes/v1/settings/workers App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@createWorker
+POST /api/mes/v1/settings/workers/batch App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@batchCreateWorkers
+POST /api/mes/v1/settings/workers/batch-update App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@batchUpdateWorkers
+POST /api/mes/v1/settings/workers/{user}/enable-workbench App\Http\Controllers\Api\Mes\Core\WorkerSettingsController@enableWorkbenchLogin
 POST /api/mes/v1/shipping/shipments App\Http\Controllers\Api\Mes\Execution\ShippingController@create
 POST /api/mes/v1/shipping/shipments/{shipment}/cancel App\Http\Controllers\Api\Mes\Execution\ShippingController@change
 POST /api/mes/v1/shipping/shipments/{shipment}/confirm App\Http\Controllers\Api\Mes\Execution\ShippingController@change
@@ -326,6 +333,8 @@ POST /station-terminal/inline/packaging/pallets App\Http\Controllers\Api\Mes\Exe
 POST /station-terminal/inline/packaging/pallets/{pallet}/close App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@pack
 POST /station-terminal/inline/packaging/put-away App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@pack
 POST /station-terminal/inline/packaging/scan-unit App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@pack
+POST /station-terminal/inline/secondary-sign/execute App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@executeSecondary
+POST /station-terminal/inline/secondary-sign/identify App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@identifySecondary
 POST /station-terminal/inline/test/interrupt App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test
 POST /station-terminal/inline/test/manual App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test
 POST /station-terminal/inline/test/upload App\Http\Controllers\Api\Mes\Execution\TerminalInlineController@test

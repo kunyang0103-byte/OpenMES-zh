@@ -19,6 +19,7 @@ use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -61,15 +62,22 @@ class ExecutionGraphRuntimeTest extends TestCase
     public function test_siblings_are_independent_and_only_both_completed_can_unlock_the_join_and_sign_release(): void
     {
         $this->travelTo(now()->startOfSecond());
+        $other = $this->fixture['users']['tester'];
+        $supervisor = $this->fixture['users']['supervisor'];
+        $craftId = DB::table('execution_crafts')->insertGetId([
+            'tenant_key' => $other->tenant_id ?? 0, 'name' => '右侧装配', 'created_by' => $supervisor->id, 'created_at' => now(),
+        ]);
+        DB::table('execution_user_crafts')->insert([
+            'tenant_key' => $other->tenant_id ?? 0, 'user_id' => $other->id, 'craft_id' => $craftId, 'assigned_by' => $supervisor->id,
+        ]);
         $unit = $this->unit('GRAPH-AND', [
             $this->step('left', 80, $this->left),
-            $this->step('right', 40, $this->right),
+            $this->step('right', 40, $this->right, extra: ['craft_id' => $craftId]),
             $this->step('join', 10, $this->join, ['left', 'right'], ['stations' => null]),
             $this->step('pack', 7, $this->pack, ['join'], ['traveler' => ['pack_to_stock' => true]]),
         ]);
         $production = app(UnitProductionService::class);
         $operator = $this->fixture['users']['operator'];
-        $other = $this->fixture['users']['tester'];
         $plan = Execution::plan(Execution::card($unit)->release_id);
         $this->assertSame([80, 40], $this->ready($unit));
         $this->assertSame([], app(StationAssignments::class)->eligibleSteps($unit, Execution::card($unit), $plan, $operator, $this->right->id));
@@ -156,10 +164,13 @@ class ExecutionGraphRuntimeTest extends TestCase
         $this->assertSame([], $this->ready($selected));
     }
 
-    public function test_scan_starts_labor_but_does_not_acknowledge_a_timed_action_before_its_instruction(): void
+    #[TestWith(['general', false])]
+    #[TestWith(['general', true])]
+    #[TestWith(['special', false])]
+    public function test_scan_displays_ordinary_instructions_but_preserves_required_acknowledgement(string $class, bool $requireAck): void
     {
-        $unit = $this->unit('GRAPH-LABOR', [$this->step('timed', 9, $this->left, extra: ['timed' => true, 'actions' => [
-            ['id' => 'read', 'kind' => 'instruction', 'name' => '检查接头', 'parameters' => []],
+        $unit = $this->unit('GRAPH-LABOR', [$this->step('timed', 9, $this->left, extra: ['timed' => true, 'class' => $class, 'actions' => [
+            ['id' => 'read', 'kind' => 'instruction', 'name' => '检查接头', 'parameters' => ['require_ack' => $requireAck]],
             ['id' => 'time', 'kind' => 'timed_operation', 'name' => '操作计时', 'parameters' => []],
             ['id' => 'finish', 'kind' => 'finish_step', 'name' => '完工', 'parameters' => []],
         ]])]);
@@ -169,10 +180,16 @@ class ExecutionGraphRuntimeTest extends TestCase
         $card = Execution::card($unit);
         $step = Execution::readyStep($card, Execution::plan($card->release_id), 9);
         $this->assertSame('active', app(ProductionTimeService::class)->status($card, 9, $actor)['state']);
-        $this->assertNull(app(StationActionSequence::class)->record($card, $step)['timed_action_at']);
-        $production->recordStationActions($unit, 9, $this->left->id, ['read'], [], $actor);
-        $this->rejected(fn () => $production->finish($unit, 9, $this->left->id, [], $actor), '操作计时');
-        $production->start($unit, 9, $this->left->id, $actor, 'scan');
+        $record = app(StationActionSequence::class)->record($card, $step);
+        if ($class === 'special' || $requireAck) {
+            $this->assertNull($record['timed_action_at']);
+            $this->assertArrayNotHasKey('read', $record['action_records'] ?? []);
+            $this->rejected(fn () => $production->finish($unit, 9, $this->left->id, [], $actor), '检查接头');
+            $production->recordStationActions($unit, 9, $this->left->id, ['read'], [], $actor);
+        } else {
+            $this->assertTrue($record['action_records']['read']['auto_displayed']);
+            $this->assertSame($actor->id, $record['action_records']['read']['performed_by']);
+        }
         $this->assertNotNull(app(StationActionSequence::class)->record($card, $step)['timed_action_at']);
         $this->finish($unit, 9, $this->left, $actor);
         $this->assertDatabaseCount('execution_time_runs', 1);

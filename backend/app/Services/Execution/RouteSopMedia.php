@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Services\Media\ImageSanitizer;
 use Closure;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
@@ -52,15 +53,42 @@ class RouteSopMedia
         ])->values()->all();
     }
 
-    public static function stream(object $media): StreamedResponse
+    public static function stream(object $media, bool $thumb = false): StreamedResponse
     {
         $bytes = Storage::disk($media->disk)->get($media->path);
         abort_unless(is_string($bytes) && strlen($bytes) === (int) $media->size_bytes
             && hash_equals($media->sha256, hash('sha256', $bytes)), 404);
 
+        $mime = $media->mime_type;
+        if ($thumb && in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)
+            && function_exists('imagecreatefromstring') && function_exists('imagepng')) {
+            $dimensions = @getimagesizefromstring($bytes);
+            if ($dimensions && $dimensions[0] > 0 && $dimensions[1] > 0
+                && max($dimensions[0], $dimensions[1]) > 320 && max($dimensions[0], $dimensions[1]) <= ImageSanitizer::MAX_DIMENSION
+                && $dimensions[0] * $dimensions[1] <= ImageSanitizer::MAX_PIXELS) {
+                $scale = 320 / max($dimensions[0], $dimensions[1]);
+                $width = max(1, (int) round($dimensions[0] * $scale));
+                $height = max(1, (int) round($dimensions[1] * $scale));
+                if (($source = @imagecreatefromstring($bytes)) !== false && ($image = @imagecreatetruecolor($width, $height)) !== false) {
+                    imagealphablending($image, false);
+                    imagesavealpha($image, true);
+                    imagecopyresampled($image, $source, 0, 0, 0, 0, $width, $height, $dimensions[0], $dimensions[1]);
+                    ob_start();
+                    try {
+                        if (imagepng($image) && ob_get_length() > 0) {
+                            $bytes = ob_get_contents();
+                            $mime = 'image/png';
+                        }
+                    } finally {
+                        ob_end_clean();
+                    }
+                }
+            }
+        }
+
         return response()->stream(fn () => print ($bytes), 200, [
-            'Content-Type' => $media->mime_type,
-            'Content-Length' => (string) $media->size_bytes,
+            'Content-Type' => $mime,
+            'Content-Length' => (string) strlen($bytes),
             'X-Content-Type-Options' => 'nosniff',
             'Cache-Control' => 'private, no-store',
         ]);

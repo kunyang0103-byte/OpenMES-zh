@@ -470,6 +470,8 @@ class MesExecutionBffTest extends TestCase
         $packing = self::INLINE.'/packaging';
         $focus['step'] = 3;
         $focus = ['focus' => $focus];
+        $this->postJson('/station-terminal/scan', ['code' => $serial, 'operation' => (string) Str::uuid()], $badge)
+            ->assertOk()->assertJsonPath('status', 'started');
         $this->get("$packing?unit=$id", $badge)->assertOk()->assertJsonPath('data.package.state', 'unassigned');
         $pallet = $this->postJson("$packing/pallets", $focus, $badge)->assertCreated()->json('data.container.id');
         $carton = $this->postJson("$packing/cartons", $focus, $badge)->assertCreated()->json('data.container.id');
@@ -492,6 +494,9 @@ class MesExecutionBffTest extends TestCase
         $this->get("$packing/labels/carton/$carton/zpl", $badge)->assertOk()->assertHeader('Content-Type', 'application/zpl');
         $this->get("/station-terminal/label/packing/carton/$carton", $badge)->assertOk()->assertHeader('Content-Type', 'application/pdf');
         $this->postJson("$packing/labels/carton/$carton/result", ['status' => 'printed'], $badge)->assertOk()->assertJsonPath('data.status', 'printed');
+        $this->travel(2)->seconds();
+        $this->postJson('/station-terminal/scan', ['code' => $serial, 'operation' => (string) Str::uuid()], $badge)
+            ->assertOk()->assertJsonPath('status', 'pending');
         $this->postJson("$packing/put-away", [...$focus, 'bin' => $bin->code, 'pallet_id' => $pallet], $badge)->assertOk()
             ->assertJsonPath('data.stock_document.status', 'posted');
         $this->assertDatabaseCount('execution_stock_units', 1);

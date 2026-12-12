@@ -278,6 +278,131 @@ async function change(element, value) {
     });
 }
 
+describe('工作台班报与人员设置', () => {
+    it('按工时段填入本地时间和工序执行记录，支持改为设备时段及重置', async () => {
+        const started_at = new Date(2026, 11, 6, 8, 7, 12).toISOString();
+        const ended_at = new Date(2026, 11, 6, 10, 59, 59).toISOString();
+        const segment = { id: 301, pass_id: 702, serial_no: 'SN-1', psn: 'PSN-1', user_id: 11, started_at, ended_at };
+        const scroll = vi.fn();
+        setProperty(HTMLElement.prototype, 'scrollIntoView', { value: scroll });
+        await mount(<ShiftTimeReportTab />, (url) => url.endsWith('/wallboard') ? ok(board) : ok({
+            line, shifts: [{ shift, segments: [segment, { ...segment, id: 302, serial_no: null, user_id: null }] }],
+        }));
+        const table = container.querySelector('table[aria-label="扫码工时段"]');
+        expect(table.textContent).toContain('工序执行记录 ID');
+        expect(table.textContent).toContain('702');
+        await click('发起补正', table.rows[1]);
+        const form = field('补正原因').form;
+        expect(Object.fromEntries(new FormData(form))).toEqual({
+            serial: 'SN-1', pass_id: '702', segment_id: '301', user_id: '11', kind: 'person',
+            started_at: '2026-12-06T08:07', ended_at: '2026-12-06T10:59', reason: '',
+        });
+        expect(document.activeElement).toBe(field('补正原因'));
+        expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+        await change(field('补正原因'), '现场复核');
+        await click('发起补正', table.rows[2]);
+        expect(Object.fromEntries(new FormData(form))).toMatchObject({ serial: 'PSN-1', segment_id: '302', kind: 'equipment', reason: '' });
+        expect(form.elements.user_id).toBeUndefined();
+        await change(field('整机序列号'), 'SN-2');
+        expect(form.elements.serial.value).toBe('SN-2');
+        await click('重置表单');
+        expect(form.elements.serial.value).toBe('');
+        expect(form.elements.kind.value).toBe('person');
+    });
+
+    it('仅警告缺签收人的活跃产线，并分别提交签名 PIN 和清除请求', async () => {
+        const writes = [];
+        await mountWorkers((url, options) => {
+            if (isRosterRead(url, options)) return ok({
+                ...roster([{ ...worker, has_pin: writes.length === 1 }]),
+                lines: [{ ...line, material_signer_count: 0 }, { id: 8, name: '已配置', material_signer_count: 1 },
+                    { id: 9, name: '停用线', material_signer_count: 0, is_active: false }],
+            });
+            if (url === workersPath + '/12' && options.method === 'PATCH') writes.push(JSON.parse(options.body));
+            return ok({});
+        });
+        const warning = container.querySelector('.mes-alert--warning');
+        expect(warning.textContent).toContain('整机装配');
+        expect(warning.textContent).toContain('产线物料签收');
+        expect(warning.textContent).not.toMatch(/已配置|停用线/);
+        expect(container.querySelector('tbody').textContent).toContain('未设 PIN');
+        await click('权限与工牌');
+        let editor = settingsDialog('权限与工牌 · 终检员工');
+        expect(editor.textContent).toContain('未设签名 PIN');
+        const pin = editor.querySelector('[name="pin"]');
+        await change(pin, '12a4');
+        expect(pin.checkValidity()).toBe(false);
+        await change(pin, '0123');
+        await click('保存工人资料', editor);
+        expect(container.querySelector('tbody').textContent).toContain('已设签名 PIN');
+        await click('权限与工牌');
+        editor = settingsDialog('权限与工牌 · 终检员工');
+        await change(editor.querySelector('[name="pin"]'), '5678');
+        await toggle('清除签名 PIN', editor);
+        expect(editor.querySelector('[name="pin"]').disabled).toBe(true);
+        await click('保存工人资料', editor);
+        expect(writes).toEqual([{ pin: '0123' }, { clear_pin: true }]);
+    });
+
+    it.each([false, true])('保留签名 PIN 的前导零，批量模式为 %s', async (batch) => {
+        const writes = [];
+        await mountWorkers((url, options) => {
+            if (isRosterRead(url, options)) return ok(roster([]));
+            writes.push([url, JSON.parse(options.body)]);
+            return ok({ created_count: 1 });
+        });
+        const title = batch ? '批量录入工人' : '录入工人';
+        await click(title);
+        const editor = settingsDialog(title);
+        await toggle('L07 · 整机装配', editor);
+        const prefix = batch ? '第 1 行 ' : '';
+        await change(field(prefix + '工号', editor), 'G0101');
+        await change(field(prefix + '姓名', editor), '赵师傅');
+        const key = batch ? 'default_pin' : 'pin';
+        await change(editor.querySelector(`[name="${key}"]`), '01234567');
+        await click(batch ? '确认批量录入' : '保存工人', editor);
+        expect(writes).toEqual([[workersPath + (batch ? '/batch' : ''), expect.objectContaining({ [key]: '01234567' })]]);
+    });
+
+    it('工艺工程师可独立维护特殊技能库，不开放工人名册', async () => {
+        const requests = await mount(<SettingsPage />, () => ok({ items: [wiring] }), {
+            path: '/settings?tab=crafts', roles: ['Operator'], permissions: ['execution.engineer'],
+        });
+        expect(button('特殊技能库').getAttribute('aria-selected')).toBe('true');
+        expect(container.textContent).toContain('电气接线');
+        expect(container.textContent).not.toContain('车间工人与工牌');
+        expect(requests.mock.calls.map(([url]) => url)).toEqual([apiRoot + '/me', craftsPath]);
+    });
+
+    it('列表及编辑框显示已生效的角色权限，未分配产线时提醒业务账号', async () => {
+        const profile = { id: 12, name: '张师傅', username: 'zhang', account_type: 'user', roles: [roles[3]], line_ids: [],
+            workbench_permissions: ['warehouse.issue'], effective_permissions: ['warehouse.issue', 'view work orders'] };
+        await mountAdminSettings((url) => {
+            if (url === rolesPath) return ok(roles);
+            if (url === terminalPath) return ok(terminalRoster());
+            return ok(url === workbenchListPath ? [profile] : profile);
+        }, '/settings?tab=users');
+        const table = container.querySelector('table[aria-label="租户用户"]');
+        expect(table.textContent).toContain('最终有效权限（含角色继承）');
+        expect(table.textContent).toContain('查看工单');
+        await click('编辑', table);
+        const editor = settingsDialog('编辑用户');
+        const effective = editor.querySelector('[aria-label="最终有效权限（含角色继承）"]');
+        expect(effective.textContent).toContain('查看工单');
+        expect(effective.textContent).toContain('物料发放');
+        expect(field('查看工单', editor).checked).toBe(false);
+        const warning = '未分配产线将导致工单、流转卡或大屏列表为空';
+        expect(editor.textContent).toContain(warning);
+        await toggle('L07 · 整机装配', editor);
+        expect(editor.textContent).not.toContain(warning);
+        await toggle('L07 · 整机装配', editor);
+        await click('系统管理员', editor);
+        expect(editor.textContent).not.toContain(warning);
+        await click('售后追溯', editor);
+        expect(editor.textContent).not.toContain(warning);
+    });
+});
+
 describe('生产电视大屏与出勤', () => {
     it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
@@ -650,7 +775,8 @@ describe('系统设置与总览', () => {
         await click('录入工人');
         const editor = settingsDialog('录入工人');
         expect(editor.querySelector('.mes-overlay__panel--lg')).toBeTruthy();
-        expect(editor.querySelector('[type="password"],[type="email"]')).toBeNull();
+        expect(editor.querySelector('[name="password"],[type="email"]')).toBeNull();
+        expect(editor.querySelector('[name="pin"][type="password"]').required).toBe(false);
         expect(editor.textContent).not.toContain('角色');
         expect(field('录入后立即启用工牌', editor).checked).toBe(true);
         expect(field('工位作业（含互检签核）', editor).checked).toBe(true);
@@ -1361,6 +1487,9 @@ describe('系统设置与总览', () => {
         await click('特种资质证书');
         expect(container.textContent).toContain('electrician');
         await change(field('员工'), '12');
+        await click('填入：电工证（electrician）');
+        expect(field('资质代码').value).toBe('electrician');
+        expect(field('资质名称').value).toBe('电工证');
         await change(field('资质代码'), 'welder');
         await change(field('资质名称'), '焊工证');
         await change(field('有效期至'), '2029-01-01');
