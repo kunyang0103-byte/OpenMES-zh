@@ -9,6 +9,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 计划员可为工单关联 ERP 项目和多个任务号。仓库可按整单或任务预览、打印和导出备料清单。ERP 已出库批次回传后可在线边扫码签收，避免重复扣库。详见[操作指南](docs/erp-warehouse-handoff-guide.md)和 [API 契约](docs/mes-v2-api-contract.md#erp-preparation-and-warehouse-handoff)。
+- Work orders support ERP projects and multiple jobs. Warehouse staff can preview, print and export preparation lists. Imported ERP issues enter the line-side receipt queue without a second inventory deduction.
 - 工位终端常驻显示 SOP 分栏，操作员可边作业边查看指导图。点开缩略图后，可在灯箱中缩放、拖动和切换原图。
 - 扫描实物 SN 时，终端会列出贴码前尚未完成的工单准备项。本站可办理时，逐项确认后可继续贴码开工。需换站时，终端会提示可办理的工位。
 - 质检员、主管和终检员可在原终端分别完成 IPQC 复核、主管签核和 FQC 放行。现场次签保留主操作人的在岗会话和作业权。
@@ -38,6 +40,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- 计划员可从生产计划打开发料单，粘贴用顿号分隔的 ERP 任务号。备料清单导出按钮按权限显示，打印长清单时可跨页。发料单会标明 ERP 自动发料。
 - 库存单据自动编号按租户、前缀和年份取最大纯数字流水号，忽略带后缀的单号，补录较小单号不会导致回退，遇到冲突时递增重试。
 - 非计时包装工序的作业权随在岗操作人和终端会话锁定，避免其他终端扫码抢占。封箱或封托后须由原操作人在本机回扫实物 SN，再扫库位入库。
 - 工艺路线设计器按点击顺序保存草稿，收到上一笔的新版本令牌后再提交下一笔，避免连续保存引发版本冲突。

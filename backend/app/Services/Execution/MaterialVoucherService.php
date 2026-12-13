@@ -436,7 +436,7 @@ class MaterialVoucherService
         return compact('issued', 'netIssued', 'received', 'returned', 'shortage', 'hasSigned', 'settled', 'hasWriteOff');
     }
 
-    private function refreshStatus(Voucher $voucher): array
+    public function refreshStatus(Voucher $voucher): array
     {
         $lines = $voucher->lines()->withTrashed()->where('tenant_id', $voucher->tenant_id)->get();
         $transfers = $this->transfers($voucher)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])->groupBy('voucher_line_id');

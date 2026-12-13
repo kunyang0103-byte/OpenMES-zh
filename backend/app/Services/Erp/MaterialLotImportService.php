@@ -125,6 +125,11 @@ class MaterialLotImportService
                 'warehouse_id' => $warehouse?->id,
             ];
 
+            if (array_key_exists('revision', $row)) {
+                $rev = trim((string) $row['revision']);
+                $attributes['extra_data'] = [...($existing?->extra_data ?? []), 'revision' => $rev === '' ? null : $rev];
+            }
+
             $isStopped = $existing !== null && MaterialLotStopService::isStopped($existing->id);
             $isProtected = $existing !== null && (
                 in_array($existing->status, [MaterialLot::STATUS_QUARANTINE, MaterialLot::STATUS_REJECTED, MaterialLot::STATUS_EXPIRED], true)
@@ -261,6 +266,6 @@ class MaterialLotImportService
 
     private function resolveWarehouse(string $code): ?Warehouse
     {
-        return Warehouse::where('code', $code)->orWhere('erp_code', $code)->first();
+        return Warehouse::where(fn ($q) => $q->where('code', $code)->orWhere('erp_code', $code))->first();
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\AuditLog;
 use App\Models\Batch;
 use App\Models\Line;
 use App\Models\ProductRevision;
@@ -9,6 +10,7 @@ use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderErpJob;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
@@ -77,16 +79,28 @@ class WorkOrderPlanService
     {
         abort_unless(self::canPlan($actor), 403);
 
-        $splits = collect($input['splits'] ?? [['line_id' => $input['line_id'], 'quantity' => $input['quantity']]])
-            ->map(fn ($row) => ['line_id' => (int) $row['line_id'], 'quantity' => (int) $row['quantity']])
+        $projectNo = $this->normalizeProject($input['erp_project_no'] ?? null);
+        $splits = collect($input['splits'] ?? [$input])
+            ->map(fn ($row) => [
+                'line_id' => (int) $row['line_id'], 'quantity' => (int) $row['quantity'],
+                'erp_job_nos' => $this->normalizeErpJobNos($row['erp_job_nos'] ?? null),
+            ])
             ->sortBy('line_id')->values();
         $reference = trim($input['order_no']);
         $salesId = isset($input['sales_line_id']) ? (int) $input['sales_line_id'] : null;
         $legacySalesOrder = $input['sales_order'] ?? null;
         $key = ['tenant_key' => $actor->tenant_id ?? 0, 'reference' => $reference];
-        $fingerprint = hash('sha256', Execution::json([$revision->id, $salesId, $legacySalesOrder, $splits->all()]));
+        // Preserve existing plan fingerprints when no ERP binding was supplied.
+        $payload = [$revision->id, $salesId, $legacySalesOrder, $splits->map(fn ($row) => [
+            'line_id' => $row['line_id'], 'quantity' => $row['quantity'],
+        ])->all()];
+        $jobs = $splits->pluck('erp_job_nos');
+        if ($projectNo !== null || $jobs->flatten()->isNotEmpty()) {
+            $payload[] = [$projectNo, $jobs->all()];
+        }
+        $fingerprint = hash('sha256', Execution::json($payload));
 
-        return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $key, $fingerprint) {
+        return DB::transaction(function () use ($actor, $splits, $reference, $revision, $salesId, $legacySalesOrder, $key, $fingerprint, $projectNo, $jobs) {
             $lineIds = $this->availableLines($actor)->whereIn('id', $splits->pluck('line_id'))->pluck('id');
             Execution::require($lineIds->count() === $splits->count(), '请选择不同的、已启用且有权限的生产线。');
 
@@ -99,6 +113,10 @@ class WorkOrderPlanService
 
                 return ['order' => $order, 'warning' => $group->warning];
             }
+
+            $allJobs = $jobs->flatten()->all();
+            Execution::require(count($allJobs) === count(array_unique($allJobs)), '同一 ERP 任务号不可绑定到多个拆分工单。');
+            $this->assertUniqueErpJobs($allJobs, $key['tenant_key']);
 
             $sales = null;
             $warning = null;
@@ -132,13 +150,82 @@ class WorkOrderPlanService
                 } catch (UniqueConstraintViolationException) {
                     throw \Illuminate\Validation\ValidationException::withMessages(['order_no' => '工单号已存在。']);
                 }
-                $order->forceFill(['execution_order_group_id' => $group->id, 'execution_sales_line_id' => $sales?->id])->save();
+                $order->forceFill(['execution_order_group_id' => $group->id, 'execution_sales_line_id' => $sales?->id,
+                    'erp_project_no' => $projectNo])->save();
+                $this->storeJobs($order, $split['erp_job_nos']);
                 $result = WorkOrderService::applyTransition($order, 'accept');
                 Execution::require($result['ok'] && $order->refresh()->execution_release_id, '接单失败，请检查版本及权限。');
                 $firstOrder ??= $order;
             }
 
             return ['order' => $firstOrder, 'warning' => $warning];
+        });
+    }
+
+    private function normalizeProject(?string $projectNo): ?string
+    {
+        $value = trim((string) $projectNo);
+
+        return $value === '' ? null : $value;
+    }
+
+    private function normalizeErpJobNos(?array $jobs): array
+    {
+        return array_values(array_unique(array_filter(array_map('trim', $jobs ?? []), fn ($job) => $job !== '')));
+    }
+
+    public function assertUniqueErpJobs(array $jobNos, int $tenantKey, ?int $ignoreOrderId = null): void
+    {
+        if ($jobNos === []) {
+            return;
+        }
+        // A row lock alone cannot protect an as-yet unbound job. SQLite serializes writes.
+        if (DB::getDriverName() === 'pgsql') {
+            DB::select('SELECT pg_advisory_xact_lock(hashtext(?))', ['work-order-erp-jobs:'.$tenantKey]);
+        }
+        $conflict = WorkOrderErpJob::where('work_order_erp_jobs.tenant_key', $tenantKey)->whereIn('erp_job_no', $jobNos)
+            ->when($ignoreOrderId, fn ($q) => $q->where('work_order_id', '!=', $ignoreOrderId))
+            ->join('work_orders as wo', 'wo.id', '=', 'work_order_erp_jobs.work_order_id')
+            ->where('wo.tenant_id', $tenantKey ?: null)->whereNull('wo.deleted_at')->where('wo.status', '!=', WorkOrder::STATUS_CANCELLED)
+            ->first(['erp_job_no', 'wo.order_no']);
+        if ($conflict) {
+            Execution::require(false, "ERP 任务号 {$conflict->erp_job_no} 已被工单 {$conflict->order_no} 绑定。");
+        }
+    }
+
+    private function storeJobs(WorkOrder $order, array $jobs): void
+    {
+        if ($jobs === []) {
+            return;
+        }
+        $now = now();
+        WorkOrderErpJob::insert(array_map(fn ($job, $index) => [
+            'tenant_id' => $order->tenant_id, 'tenant_key' => $order->tenant_id ?? 0,
+            'work_order_id' => $order->id, 'erp_job_no' => $job, 'sort_order' => $index,
+            'created_at' => $now, 'updated_at' => $now,
+        ], $jobs, array_keys($jobs)));
+    }
+
+    public function updateErpBinding(WorkOrder $order, ?string $projectNo, array $jobNos, User $actor): WorkOrder
+    {
+        Execution::authorize($actor, 'edit work orders');
+
+        return DB::transaction(function () use ($order, $projectNo, $jobNos, $actor) {
+            $order = Execution::order($order->id, $actor);
+            Execution::require($order->status !== WorkOrder::STATUS_CANCELLED, '已取消的工单不可修改 ERP 绑定。');
+            $jobs = $this->normalizeErpJobNos($jobNos);
+            $this->assertUniqueErpJobs($jobs, $actor->tenant_id ?? 0, $order->id);
+            $before = ['erp_project_no' => $order->erp_project_no, 'erp_job_nos' => $order->erpJobs()->pluck('erp_job_no')->all()];
+            $order->update(['erp_project_no' => $this->normalizeProject($projectNo)]);
+            $order->erpJobs()->delete();
+            $this->storeJobs($order, $jobs);
+            AuditLog::create([
+                'tenant_id' => $actor->tenant_id, 'user_id' => $actor->id, 'entity_type' => WorkOrder::class,
+                'entity_id' => $order->id, 'action' => 'work_order.erp_binding_updated', 'before_state' => $before,
+                'after_state' => ['erp_project_no' => $order->erp_project_no, 'erp_job_nos' => $jobs],
+            ]);
+
+            return $order->load('erpJobs');
         });
     }
 

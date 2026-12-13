@@ -24,6 +24,7 @@ Route::prefix('api/mes/v1')
             Route::get('sales-lines', 'salesLines');
             Route::get('orders', 'orders');
             Route::post('orders', 'store');
+            Route::patch('orders/{workOrder}/erp-binding', 'updateErpBinding');
             Route::post('orders/{workOrder}/reduce-quantity', 'reduce');
             Route::post('orders/{workOrder}/cancel', 'cancel');
         });
@@ -52,6 +53,8 @@ Route::prefix('api/mes/v1')
                 Route::get('vouchers', 'index');
                 Route::post('vouchers', 'store');
                 Route::get('vouchers/{voucher}', 'show');
+                Route::get('vouchers/{voucher}/prep-list', 'prepList');
+                Route::get('vouchers/{voucher}/prep-list/export', 'exportPrepList');
                 Route::post('vouchers/{voucher}/lines/{line}/issue', 'issue');
                 Route::post('vouchers/{voucher}/lines/{line}/receive', 'receive');
                 Route::post('vouchers/{voucher}/erp-voucher', 'stampErp');

@@ -36,7 +36,7 @@ class TerminalMaterialSignService
             ->whereIn('l.status', [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED])
             ->whereNotIn('l.id', MaterialLotStopService::stoppedLots());
         if (Execution::can($activeUser, Execution::MATERIAL_SIGN)) {
-            $query->where('t.issued_by', '!=', $activeUser->id);
+            $query->where(fn ($q) => $q->whereNull('t.issued_by')->orWhere('t.issued_by', '!=', $activeUser->id));
         }
 
         return (int) $query->count();
@@ -124,6 +124,10 @@ class TerminalMaterialSignService
                 't.quantity',
                 't.reference',
                 't.issued_by',
+                't.issued_source',
+                't.erp_job_no',
+                't.erp_transaction_id',
+                't.erp_project_no',
                 't.created_at as issued_at',
                 't.substitute_approval_id',
                 't.actual_revision',
@@ -303,6 +307,10 @@ class TerminalMaterialSignService
                 't.quantity',
                 't.reference',
                 't.issued_by',
+                't.issued_source',
+                't.erp_job_no',
+                't.erp_transaction_id',
+                't.erp_project_no',
                 't.created_at as issued_at',
                 't.substitute_approval_id',
                 't.actual_revision',
@@ -415,6 +423,10 @@ class TerminalMaterialSignService
                 't.quantity',
                 't.reference',
                 't.issued_by',
+                't.issued_source',
+                't.erp_job_no',
+                't.erp_transaction_id',
+                't.erp_project_no',
                 't.created_at as issued_at',
                 't.substitute_approval_id',
                 't.actual_revision',
@@ -597,7 +609,7 @@ class TerminalMaterialSignService
 
     private function presentTransfer(object $row, User $signer, array $stoppedLotIds): array
     {
-        $sameIssuer = (int) $row->issued_by === (int) $signer->id;
+        $sameIssuer = $row->issued_by !== null && (int) $row->issued_by === (int) $signer->id;
         $lotBlocked = ! in_array($row->lot_status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true)
             || in_array((int) $row->lot_id, $stoppedLotIds, true);
         $blockedReason = match (true) {
@@ -629,8 +641,12 @@ class TerminalMaterialSignService
             'lot_number' => $row->lot_number,
             'quantity' => (float) $row->quantity,
             'reference' => $row->reference,
-            'issued_by' => (int) $row->issued_by,
-            'issued_by_name' => $row->issued_by_name,
+            'issued_by' => $row->issued_by === null ? null : (int) $row->issued_by,
+            'issued_source' => $row->issued_source,
+            'erp_job_no' => $row->erp_job_no,
+            'erp_transaction_id' => $row->erp_transaction_id,
+            'erp_project_no' => $row->erp_project_no,
+            'issued_by_name' => $row->issued_by_name ?? ($row->issued_source === 'erp' ? 'ERP 自动发料' : null),
             'issued_at' => $this->iso($row->issued_at),
             'substitute_approval_id' => $row->substitute_approval_id === null ? null : (int) $row->substitute_approval_id,
             'actual_revision' => $row->actual_revision,

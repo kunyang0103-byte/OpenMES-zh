@@ -15,6 +15,15 @@ function formatQty(value) {
     return String(Number(num.toFixed(3)));
 }
 
+function Issuer({ item }) {
+    const automatic = item.issued_source === 'erp';
+    return <span className="mes-button-row">
+        <span>发料人 {item.issued_by_name || (automatic ? 'ERP 自动发料' : '仓库')}</span>
+        {automatic && <Badge tone="info">ERP 自动同步</Badge>}
+        {item.erp_job_no && <Badge>ERP 任务 {item.erp_job_no}</Badge>}
+    </span>;
+}
+
 function errorMessageOf(error) {
     const validation = error?.details?.errors && Object.values(error.details.errors).flat()[0];
     return validation || error?.message || '操作失败，请重试。';
@@ -452,7 +461,7 @@ export default function MaterialSignDesk({
                             >
                                 <span className="mes-numeric">
                                     工单 {candidate.order_no} · 发料单 {candidate.voucher_no} · 仓发 {formatQty(candidate.quantity)} {candidate.uom}
-                                    {candidate.issued_by_name ? ` · 发料人 ${candidate.issued_by_name}` : ''}
+                                    <Issuer item={candidate} />
                                 </span>
                             </Button>
                         ))}
@@ -475,6 +484,7 @@ export default function MaterialSignDesk({
                     <p className="mes-numeric">
                         发料单 {pendingVerify.transfer.voucher_no} · 工单 {pendingVerify.transfer.order_no} · 仓库实发 {formatQty(pendingVerify.transfer.quantity)} {pendingVerify.transfer.uom}
                     </p>
+                    <Issuer item={pendingVerify.transfer} />
                     <Input
                         label="实点签收数量"
                         type="number"
@@ -545,7 +555,7 @@ export default function MaterialSignDesk({
                                 </small>
                                 <small className="mes-numeric">
                                     发料单 {item.voucher_no} · 工单 {item.order_no} · 仓发 {formatQty(item.quantity)} {item.uom}
-                                    {item.issued_by_name ? ` · 发料人 ${item.issued_by_name}` : ''}
+                                    <Issuer item={item} />
                                 </small>
                                 {!item.can_sign && (
                                     <small className="st-sign-blocked">
@@ -577,7 +587,7 @@ export default function MaterialSignDesk({
                 </ul> : <div className="st-empty">
                     <ScanBarcode size={34} />
                     <h2>{lockedVoucher ? '该发料单暂无待签批次' : '暂无待签物料'}</h2>
-                    <p>{lockedVoucher ? '该单发料可能已全部签完，或请先清除发料单筛选。' : '仓库扫码发料后，本产线待签批次会实时显示在这里。'}</p>
+                    <p>{lockedVoucher ? '该单发料可能已全部签完，或请先清除发料单筛选。' : '仓库扫码发料或 ERP 自动同步后，点「刷新队列」查看本产线待签批次。'}</p>
                 </div>}
             </Card>
         </div>

@@ -201,13 +201,19 @@ class WorkOrderTravelerController extends Controller
         $handoff = app(MaterialHandoffService::class);
         $materials = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
             ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
-            ->join('materials as m', 'm.id', '=', 'l.material_id')->join('users as w', 'w.id', '=', 't.issued_by')->leftJoin('users as p', 'p.id', '=', 't.signed_by')
+            ->join('materials as m', 'm.id', '=', 'l.material_id')->leftJoin('users as w', 'w.id', '=', 't.issued_by')->leftJoin('users as p', 'p.id', '=', 't.signed_by')
             ->leftJoin('purchase_receipts as r', 'r.inspection_id', '=', 'l.inspection_id')->leftJoin('purchase_order_lines as po', 'po.id', '=', 'r.purchase_order_line_id')
             ->leftJoin('inspections as i', 'i.id', '=', 'r.inspection_id')->where('t.work_order_id', $order->id)->orderBy('t.id')
             ->get(['t.reference', 't.quantity', 't.received_qty', 't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 't.created_at', 't.signed_at',
-                'd.status as document_state', 'l.lot_number', 'm.code', 'm.name', 'w.name as warehouse',
+                'd.status as document_state', 'l.lot_number', 'm.code', 'm.name', 'w.name as warehouse', 't.issued_source',
                 'p.name as receiver', 'po.order_no', 'r.delivery_no', 'i.id as inspection_id', 'i.status as inspection_status'])
-            ->map(fn ($row) => [...(array) $this->dates($row, ['created_at', 'signed_at']), ...$handoff->transferQuantities($row)]);
+            ->map(function ($row) use ($handoff) {
+                if ($row->warehouse === null && ($row->issued_source ?? 'mes') === 'erp') {
+                    $row->warehouse = 'ERP 自动发料';
+                }
+
+                return [...(array) $this->dates($row, ['created_at', 'signed_at']), ...$handoff->transferQuantities($row)];
+            });
         $release = DB::table('execution_releases')->where('id', $card?->release_id ?? $order->execution_release_id)->first();
         $shell = $request->routeIs('admin.*') ? 'admin' : 'operator';
         $base = $shell === 'admin' ? '/admin/work-orders/'.$order->id.'/traveler' : '/operator/work-order/'.$order->id.'/traveler';

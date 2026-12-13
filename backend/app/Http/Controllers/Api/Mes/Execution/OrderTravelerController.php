@@ -58,7 +58,7 @@ class OrderTravelerController
         $line = $data['line_id'] ?? $data['line'] ?? null;
         $search = $data['search'] ?? $data['q'] ?? null;
         $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)
-            ->with('productType:id,code,name', 'line:id,code,name')
+            ->with('productType:id,code,name', 'line:id,code,name', 'erpJobs')
             ->when($line, fn ($q) => $q->where('line_id', $line))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
             ->when($search !== null, fn ($q) => $q->where(fn ($q) => $q->whereLike('order_no', "%$search%")
@@ -67,8 +67,12 @@ class OrderTravelerController
                 ->orWhereHas('serialUnits', fn ($u) => $u->whereLike('serial_no', "%$search%")->orWhereLike('psn', "%$search%"))));
 
         return ExecutionJson::page($orders->latest('id')->paginate($request->perPage(), [
-            'id', 'tenant_id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
-        ]));
+            'id', 'tenant_id', 'order_no', 'line_id', 'product_type_id', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id', 'erp_project_no',
+        ])->through(function (WorkOrder $order) {
+            $order->erp_job_nos = $order->erpJobs->pluck('erp_job_no')->all();
+
+            return $order->unsetRelation('erpJobs');
+        }));
     }
 
     public function traveler(ExecutionRequest $request, int $workOrder)
@@ -182,9 +186,12 @@ class OrderTravelerController
         }
 
         return ExecutionJson::success([
-            'order' => $order->load('productType:id,code,name', 'line:id,code,name')->only([
-                'id', 'order_no', 'line', 'productType', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id',
-            ]),
+            'order' => [
+                ...$order->load('productType:id,code,name', 'line:id,code,name', 'erpJobs')->only([
+                    'id', 'order_no', 'line', 'productType', 'status', 'planned_qty', 'produced_qty', 'customer_order_no', 'execution_release_id', 'erp_project_no',
+                ]),
+                'erp_job_nos' => $order->erpJobs->pluck('erp_job_no')->all(),
+            ],
             'unit' => $unit ? $presentUnit($unit) : null, 'units' => $units->map($presentUnit),
             'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
             'requires_label' => UnitLabelService::required($plan),

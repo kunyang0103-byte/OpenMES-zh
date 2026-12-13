@@ -20,6 +20,7 @@ import Input from '../../components/ui/Input.jsx';
 import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
+import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import TravelerDagStrip from './TravelerDagStrip.jsx';
 
 const orders = `${MES_API}/orders`;
@@ -494,6 +495,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     <div className="flex flex-wrap items-start justify-between gap-3">
                         <div className="grid gap-1">
                             <h2 className="text-xl font-bold">{order.order_no}</h2>
+                            <ErpOrderBadges order={order} />
                             <p>{product?.name ?? product?.code ?? '—'} · {order.line?.name ?? order.line?.code ?? '未分配产线'}</p>
                         </div>
                         <div className="mes-button-row">

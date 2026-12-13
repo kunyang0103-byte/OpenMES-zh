@@ -16,6 +16,7 @@ use App\Http\Controllers\Api\V1\CostSourceController;
 use App\Http\Controllers\Api\V1\CsvImportController;
 use App\Http\Controllers\Api\V1\CustomFieldDefinitionController;
 use App\Http\Controllers\Api\V1\Erp\ChangeRequestExportController as ErpChangeRequestExportController;
+use App\Http\Controllers\Api\V1\Erp\ErpMaterialDispatchController;
 use App\Http\Controllers\Api\V1\Erp\KeyIntrospectionController as ErpKeyIntrospectionController;
 use App\Http\Controllers\Api\V1\Erp\MasterDataExportController;
 use App\Http\Controllers\Api\V1\Erp\MasterDataImportController;
@@ -225,6 +226,8 @@ Route::prefix('v1/erp')->middleware(['module:erp', 'auth.apikey'])->group(functi
         ->middleware(['module:packaging', 'scope:erp:shipments:read', 'throttle:erp-read']);
 
     // Warehouse balances (#212): ERP snapshot in, OpenMES view out.
+    Route::post('/material-dispatches/import', [ErpMaterialDispatchController::class, 'store'])
+        ->middleware(['scope:erp:stock:write', 'throttle:erp-import']);
     Route::post('/stock/import', [StockSyncController::class, 'import'])
         ->middleware(['scope:erp:stock:write', 'throttle:erp-import']);
     Route::get('/stock', [StockSyncController::class, 'index'])

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\Mes\Warehouse;
 
+use App\Exports\ErpMaterialPrepListExport;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\VoucherRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
@@ -15,6 +16,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
+use App\Services\Execution\MaterialPrepListService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\SubstituteApprovals;
@@ -25,6 +27,8 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Maatwebsite\Excel\Facades\Excel;
+use Symfony\Component\HttpFoundation\Response;
 
 class MaterialVoucherController extends Controller
 {
@@ -44,7 +48,8 @@ class MaterialVoucherController extends Controller
         $query->when($filters['q'] ?? null, function ($q, $term) {
             $term = '%'.$term.'%';
             $q->where(fn ($s) => $s->whereLike('voucher_no', $term)->orWhereLike('erp_voucher_no', $term)
-                ->orWhereHas('workOrder', fn ($o) => $o->whereLike('order_no', $term))
+                ->orWhereHas('workOrder', fn ($o) => $o->whereLike('order_no', $term)->orWhereLike('erp_project_no', $term)
+                    ->orWhereHas('erpJobs', fn ($j) => $j->whereLike('erp_job_no', $term)))
                 ->orWhereHas('lines', fn ($l) => $l->whereLike('material_code', $term)->orWhereLike('material_name', $term)));
         });
 
@@ -57,7 +62,7 @@ class MaterialVoucherController extends Controller
             fn ($q) => $q->where('status', '!=', Voucher::CANCELLED))
             ->when($filters['priority'] ?? null, fn ($q, $priority) => $q->where('priority', $priority))
             ->with([
-                'workOrder:id,order_no,line_id',
+                'workOrder:id,order_no,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs',
                 'workOrder.line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
                 'line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
             ])->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
@@ -71,6 +76,34 @@ class MaterialVoucherController extends Controller
     public function show(VoucherRequest $request, string $voucher): JsonResponse
     {
         return Json::success($this->detail($this->query($request->user())->findOrFail($voucher), $request->user()));
+    }
+
+    public function prepList(VoucherRequest $request, string $voucher, MaterialPrepListService $service): JsonResponse
+    {
+        $actor = $request->user();
+
+        return Json::success($service->build($this->query($actor)->findOrFail($voucher), $actor, $request->validated('mode', 'summary')));
+    }
+
+    public function exportPrepList(VoucherRequest $request, string $voucher, MaterialPrepListService $service): Response
+    {
+        $actor = $request->user();
+        $list = $service->build($this->query($actor)->findOrFail($voucher), $actor, $request->validated('mode', 'summary'));
+        $export = new ErpMaterialPrepListExport($list);
+        $filename = 'erp-prep-list-'.((int) $list['voucher']['id']);
+        if ($request->validated('format', 'xlsx') === 'csv') {
+            return response()->streamDownload(function () use ($export) {
+                $stream = fopen('php://output', 'wb');
+                fwrite($stream, "\xEF\xBB\xBF");
+                fputcsv($stream, $export->headings(), ',', '"', '');
+                foreach ($export->array() as $row) {
+                    fputcsv($stream, $row, ',', '"', '');
+                }
+                fclose($stream);
+            }, $filename.'.csv', ['Content-Type' => 'text/csv; charset=UTF-8', 'Cache-Control' => 'private, no-store']);
+        }
+
+        return Excel::download($export, $filename.'.xlsx', null, ['Cache-Control' => 'private, no-store']);
     }
 
     public function store(VoucherRequest $request): JsonResponse
@@ -357,14 +390,19 @@ class MaterialVoucherController extends Controller
 
     private function header(Voucher $voucher): array
     {
-        $voucher->loadMissing('workOrder:id,order_no,line_id');
+        $voucher->loadMissing('workOrder:id,order_no,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs');
 
         return [
             ...$voucher->only('id', 'voucher_no', 'voucher_type', 'status', 'priority', 'work_order_id', 'line_id',
                 'warehouse_id', 'execution_release_id', 'bad_part_case_id', 'serial_unit_id', 'notes', 'requested_by',
                 'requested_at', 'issued_by', 'issued_at', 'received_by', 'received_at', 'erp_voucher_no', 'erp_sync_status',
                 'erp_synced_at', 'erp_notes', 'cancelled_reason', 'exception_reason', 'created_at', 'updated_at', 'lines_count'),
-            'work_order' => $voucher->workOrder?->only('id', 'order_no'), 'release_id' => $voucher->execution_release_id,
+            'work_order' => $voucher->workOrder ? [
+                ...$voucher->workOrder->only('id', 'order_no', 'erp_project_no'),
+                'planned_qty' => (int) $voucher->workOrder->planned_qty,
+                'erp_job_nos' => $voucher->workOrder->erpJobs->pluck('erp_job_no')->all(),
+            ] : null,
+            'release_id' => $voucher->execution_release_id,
             'line' => $this->voucherLine($voucher)?->only('id', 'code', 'name'),
         ];
     }

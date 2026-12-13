@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
@@ -12,6 +12,8 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import { useToast } from '../../components/ui/ToastProvider.jsx';
+import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 
 const planning = `${MES_API}/planning`;
 const labelPrintLimit = 200;
@@ -30,6 +32,64 @@ function VoucherLinks({ vouchers = [] }) {
     ))}</div>;
 }
 
+const parseJobs = (text = '') => [...new Set(text.split(/[\s,，;；、]+/).filter(Boolean))];
+
+function optionalJobs(text) {
+    const jobs = parseJobs(text);
+    return jobs.length ? { erp_job_nos: jobs } : {};
+}
+
+function ErpJobField({ value, onChange, quantity }) {
+    const id = useId();
+    const count = parseJobs(value).length;
+    return <div className="mes-field">
+        <label htmlFor={id}>ERP 任务号（可填多个）</label>
+        <textarea id={id} className="mes-input" rows={3} value={value} aria-describedby={`${id}-hint`}
+            onChange={(event) => onChange(event.target.value)} />
+        <span className="mes-muted" id={`${id}-hint`}>支持换行、逗号、顿号、分号或空格分隔。多台工单建议每行填 1 个 ERP 任务号</span>
+        <span className="mes-muted" aria-live="polite">已识别 {count} 个 ERP 任务号
+            {count > 0 && quantity > 0 && count !== Number(quantity) && `，与计划 ${quantity} 台不一致，请核对后继续。`}
+        </span>
+    </div>;
+}
+
+function ErpBindingModal({ order, onClose, onSaved }) {
+    const { toast } = useToast();
+    const [project, setProject] = useState(order.erp_project_no ?? '');
+    const [jobs, setJobs] = useState((order.erp_job_nos ?? []).join('\n'));
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+
+    async function save(event) {
+        event.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            await api(`${planning}/orders/${order.id}/erp-binding`, { method: 'PATCH', body: {
+                erp_project_no: project.trim() || null, erp_job_nos: parseJobs(jobs),
+            } });
+            toast('工单 ERP 关联已更新', { tone: 'ok' });
+            onSaved();
+        } catch (failure) {
+            setError(errorText(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <AnimatedModal open title={`${order.order_no} · ERP 关联`} onClose={() => { if (!busy) onClose(); }}>
+        <form className="mes-form" onSubmit={save}>
+            <fieldset className="mes-form" disabled={busy}>
+                <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project} onChange={(event) => setProject(event.target.value)} />
+                <ErpJobField value={jobs} quantity={order.planned_qty} onChange={setJobs} />
+            </fieldset>
+            {error && <InlineAlert tone="danger" title="ERP 关联保存失败">{error}</InlineAlert>}
+            <Button type="submit" disabled={busy}>{busy ? '正在保存…' : '保存关联'}</Button>
+        </form>
+    </AnimatedModal>;
+}
+
 function ReleaseForm({ options, onReleased }) {
     const [reference, setReference] = useState('');
     const [revisionId, setRevisionId] = useState('');
@@ -37,6 +97,9 @@ function ReleaseForm({ options, onReleased }) {
     const [quantity, setQuantity] = useState('');
     const [split, setSplit] = useState(false);
     const [allocations, setAllocations] = useState({});
+    const [project, setProject] = useState('');
+    const [jobs, setJobs] = useState('');
+    const [lineJobs, setLineJobs] = useState({});
     const [start, setStart] = useState('');
     const [salesOrder, setSalesOrder] = useState('');
     const [lookup, setLookup] = useState(null);
@@ -47,8 +110,9 @@ function ReleaseForm({ options, onReleased }) {
     const revisions = (options.data?.data?.revisions ?? []).filter((item) => item.bom_status === 'published' && item.line_ids?.length);
     const revision = revisions.find((item) => String(item.id) === revisionId);
     const compatible = (options.data?.data?.lines ?? []).filter((line) => revision?.line_ids.includes(line.id));
-    const splits = compatible.filter((line) => allocations[line.id] !== '' && allocations[line.id] != null)
-        .map((line) => ({ line_id: line.id, quantity: Number(allocations[line.id]) }));
+    const splits = compatible.map((line) => ({
+        line_id: line.id, quantity: Number(allocations[line.id] || 0), ...optionalJobs(lineJobs[line.id]),
+    })).filter((entry) => allocations[entry.line_id] || entry.erp_job_nos);
     const total = split ? splits.reduce((sum, entry) => sum + entry.quantity, 0) : Number(quantity);
     const salesLines = lookup?.order === salesOrder.trim() && lookup?.revisionId === revisionId ? lookup.rows : null;
     const selectedSale = salesLines?.find((entry) => String(entry.id) === salesId);
@@ -59,6 +123,7 @@ function ReleaseForm({ options, onReleased }) {
         setRevisionId(value);
         setLineId(ids.length === 1 ? String(ids[0]) : '');
         setAllocations({});
+        setLineJobs({});
         setSplit(false);
         setLookup(null);
         setSalesId('');
@@ -91,7 +156,8 @@ function ReleaseForm({ options, onReleased }) {
             const { data } = await api(`${planning}/orders`, { method: 'POST', body: {
                 plan_ref: reference.trim(),
                 revision_id: Number(revisionId),
-                ...(split ? { splits } : { line_id: Number(lineId), quantity: total }),
+                ...(project.trim() && { erp_project_no: project.trim() }),
+                ...(split ? { splits } : { line_id: Number(lineId), quantity: total, ...optionalJobs(jobs) }),
                 ...(selectedSale && { sales_line_id: selectedSale.id, sales_order: selectedSale.order_no }),
                 ...(start && { planned_start_at: new Date(start).toISOString() }),
             } });
@@ -119,9 +185,15 @@ function ReleaseForm({ options, onReleased }) {
                 <input type="checkbox" checked={split} onChange={(event) => setSplit(event.target.checked)} /> 跨线拆分多单
             </label>}
             {split ? <div className="mes-form">
-                {compatible.map((line) => <Input key={line.id} label={`${line.code} · ${line.name} 计划数量`} type="number"
-                    min="1" max="999999" step="1" value={allocations[line.id] ?? ''}
-                    onChange={(event) => setAllocations({ ...allocations, [line.id]: event.target.value })} />)}
+                {compatible.map((line) => <Card key={line.id} className="mes-form" role="group" aria-label={line.name}>
+                    <Input label={`${line.code} · ${line.name} 计划数量`} type="number"
+                        min="1" max="999999" step="1" value={allocations[line.id] ?? ''}
+                        onChange={(event) => setAllocations({ ...allocations, [line.id]: event.target.value })} />
+                    <ErpJobField value={lineJobs[line.id] ?? ''} quantity={allocations[line.id]}
+                        onChange={(value) => setLineJobs({ ...lineJobs, [line.id]: value })} />
+                </Card>)}
+                {splits.some((entry) => entry.erp_job_nos && !entry.quantity) &&
+                    <InlineAlert tone="warning" title="请为已填写 ERP 任务号的产线补充计划数量。" />}
                 <p className="mes-numeric">合计 {total} 台</p>
             </div> : <>
                 <Select label="生产线" value={lineId} required onChange={(event) => setLineId(event.target.value)}>
@@ -132,6 +204,11 @@ function ReleaseForm({ options, onReleased }) {
                     onChange={(event) => setQuantity(event.target.value)} />
             </>}
             <Input label="计划开始时间（选填）" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} />
+            <Card title="ERP 协同关联（可选）" className="mes-form">
+                <Input label="ERP 项目号" placeholder="如：PRJ-2026-001" maxLength={100} value={project} onChange={(event) => setProject(event.target.value)} />
+                {split ? <p className="mes-muted">请在各产线的计划数量下填写对应的 ERP 任务号。</p>
+                    : <ErpJobField value={jobs} quantity={total} onChange={setJobs} />}
+            </Card>
             <div className="mes-button-row" style={{ alignItems: 'end' }}>
                 <Input label="ERP 销售单号（选填）" value={salesOrder} maxLength={80} onChange={(event) => {
                     setSalesOrder(event.target.value);
@@ -288,6 +365,7 @@ export default function PlanningPage() {
     const [page, setPage] = useState(1);
     const [drawer, setDrawer] = useState(false);
     const [adjustment, setAdjustment] = useState(null);
+    const [binding, setBinding] = useState(null);
     const [labelModal, setLabelModal] = useState(null);
     const [result, setResult] = useState(null);
     const [notice, setNotice] = useState('');
@@ -311,6 +389,7 @@ export default function PlanningPage() {
 
     const columns = [
         { key: 'order_no', label: '工单号', render: (row) => <strong>{row.order_no}</strong> },
+        { key: 'erp', label: 'ERP 关联', sortable: false, render: (row) => <ErpOrderBadges order={row} compact /> },
         { key: 'product', label: '产品 / 锁定版本', sortable: false, render: (row) => <>{row.product?.code} {row.product?.name}<br /><Badge>{row.revision?.revision_code ?? '—'}</Badge></> },
         { key: 'line', label: '产线', value: (row) => row.line?.code, render: (row) => row.line ? `${row.line.code} · ${row.line.name}` : '—' },
         { key: 'status', label: '状态', render: (row) => <div className="mes-button-row">
@@ -327,6 +406,8 @@ export default function PlanningPage() {
         { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{dateTime(row.planned_start_at)}</time> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
+            {can('edit work orders') && row.status !== 'CANCELLED' &&
+                <Button variant="secondary" onClick={() => setBinding(row)}>ERP 关联</Button>}
             {active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
                 <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
             {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
@@ -363,7 +444,7 @@ export default function PlanningPage() {
                 setSearch(term);
                 setPage(1);
             }}>
-                <Input label="搜索工单" type="search" placeholder="工单号、销售单号或产品" maxLength={120} value={query} onChange={(event) => setQuery(event.target.value)} />
+                <Input label="搜索工单" type="search" placeholder="搜索工单号、产品、ERP 项目号或任务号" maxLength={120} value={query} onChange={(event) => setQuery(event.target.value)} />
                 <Select label="工单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
                     <option value="">全部状态</option>
                     {Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -400,6 +481,10 @@ export default function PlanningPage() {
                 orders.refresh();
             }} />}
         </AnimatedModal>
+        {binding && <ErpBindingModal order={binding} onClose={() => setBinding(null)} onSaved={() => {
+            setBinding(null);
+            orders.refresh();
+        }} />}
         {labelModal && <OrderLabelModal key={labelModal.id} order={labelModal} onClose={() => setLabelModal(null)} refresh={orders.refresh} />}
     </PageTransition>;
 }

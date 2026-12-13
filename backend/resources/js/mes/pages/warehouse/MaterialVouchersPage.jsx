@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Plus, Printer, ScanLine } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
@@ -13,6 +14,7 @@ import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 
 const warehouse = `${MES_API}/warehouse`;
 const vouchers = `${warehouse}/vouchers`;
@@ -28,6 +30,10 @@ const detailTabs = [
 ];
 const substituteStatuses = { active: '生效', pending_quality: '待质量确认', inactive: '待生效', expired: '过期', revoked: '已撤销' };
 const stepStages = { offline: '离线预装', online: '在线' };
+const syncLabels = {
+    pending: ['warning', '待 ERP 同步'], posted: ['ok', 'ERP 已入账'],
+    discrepancy: ['danger', 'ERP 有差异'], not_required: ['neutral', '无需同步'],
+};
 const commands = {
     erp: '登记 ERP 凭证号', close: '关闭发料单', cancel: '取消发料单', supplement: '差异补签', 'write-off': '差异核销',
     return: '产线退料', extra: '发起超领申请', approve: '审批超领申请', substitute: '登记替代料',
@@ -39,6 +45,8 @@ const normalizeLot = (value) => String(value ?? '').replace(/\s+/g, '').toUpperC
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
 const orderLink = (id) => `/orders/${id}`;
+const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_by) !== String(user?.id);
+const canSign = (row, user) => !row.signed_at && isOtherIssuer(row, user);
 const transferShortage = (row) => row.signed_at ? round(Number(row.quantity) - Number(row.received_qty ?? row.quantity)
     - Number(row.supplemented_qty ?? 0) - Number(row.written_off_qty ?? 0)) : 0;
 const transferRemaining = (row) => row.signed_at ? round(Number(row.received_qty ?? row.quantity) + Number(row.supplemented_qty ?? 0)
@@ -213,7 +221,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const approvals = selectedLot?.substitute_approval_ids ?? [];
     const primary = selectedLot && selectedLot.material_id === line.material_id && (selectedLot.revision ?? null) === (line.material_revision ?? null);
     const allLineTransfers = line.execution_transfers ?? [];
-    const transfers = allLineTransfers.filter((row) => !row.signed_at && String(row.issued_by) !== String(user?.id));
+    const transfers = allLineTransfers.filter((row) => canSign(row, user));
     const normalizedInput = normalizeLot(lot);
     const matching = normalizedInput ? transfers.filter((row) => normalizeLot(row.lot) === normalizedInput) : [];
     const transfer = matching.length === 1 ? matching[0] : matching.find((row) => String(row.id) === transferId);
@@ -222,7 +230,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             ? '请只保留批次号本体（· 符号前面的部分），不要把后面的数量一起复制或带入空格。'
             : allLineTransfers.some((row) => normalizeLot(row.lot) === normalizedInput && row.signed_at)
                 ? '该批次在本行已完成签收，如需补签差异请到下方「差异补签/核销」页签操作。'
-                : allLineTransfers.some((row) => normalizeLot(row.lot) === normalizedInput && !row.signed_at && String(row.issued_by) === String(user?.id))
+                : allLineTransfers.some((row) => normalizeLot(row.lot) === normalizedInput && !row.signed_at && !isOtherIssuer(row, user))
                     ? '该批次由当前登录账号发料，系统要求由另一位产线签收人员扫码签收。'
                     : '未在本行待签收发料记录中匹配到此批次号，请核对是否属于其他物料行或发料单。'
     ) : '';
@@ -445,8 +453,94 @@ function VoucherAction({ voucher, task, onSaved }) {
     </form>;
 }
 
+const supplyLabels = { factory_bind: '主材扫码绑定', factory_consumable: '工厂领料辅料', supplier_provided: '供应商随件' };
+const prepModes = { summary: '整单汇总（推荐）', by_job: '按 ERP 任务号展开' };
+
+function PrepList({ data }) {
+    const { items, summary, work_order: order, split_applied: split } = data;
+    const columns = [
+        { key: 'erp_project_no', label: 'ERP 项目号', render: () => order.erp_project_no || '—' },
+        { key: 'erp_job_no', label: 'ERP 任务号', render: (row) => row.erp_job_no || order.erp_job_nos?.join('、') || '整单汇总' },
+        { key: 'material_code', label: '物料编码' },
+        { key: 'material_name', label: '物料名称' },
+        { key: 'material_revision', label: '版本' },
+        { key: 'supply_mode', label: '供料属性', render: (row) => supplyLabels[row.supply_mode] ?? '—' },
+        { key: 'uom', label: '单位' },
+        { key: 'qty_requested', label: split ? '每任务应备数' : '应备总数', numeric: true, render: (row) => row.per_job_qty ?? row.qty_requested },
+        { key: 'qty_issued', label: split ? '整单已发数量' : '已发数量', numeric: true },
+        { key: 'qty_pending_issue', label: split ? '整单待备数量' : '待备数量', numeric: true },
+        { key: 'warehouse_available_qty', label: 'ERP 参考可用量', numeric: true },
+        { key: 'suggested_lots', label: '推荐批次/库位', render: (row) => row.suggested_lots?.length
+            ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
+                {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {lot.quantity_available}
+            </div>) : '—' },
+        { key: 'step_nos', label: '涉及工序', render: (row) => row.step_nos?.join('、') || '—' },
+    ];
+
+    return <div className="mes-form mes-prep-list">
+        <p>工单 {order.order_no} · 发料单 {data.voucher.voucher_no} · {split ? '按 ERP 任务号展开' : '整单汇总'}</p>
+        <div className="mes-button-row mes-numeric">
+            <Badge>物料项数 {summary.total_items}</Badge>
+            <Badge>应备总数 {summary.total_requested}</Badge>
+            <Badge tone="teal">已发数量 {summary.total_issued}</Badge>
+            <Badge tone="info">待备数量 {summary.total_pending_issue}</Badge>
+        </div>
+        {data.split_notice && <InlineAlert tone="info">{data.split_notice}</InlineAlert>}
+        {split && <InlineAlert tone="info">每任务应备数按任务均分。已发、待备和参考可用量按物料显示，请勿跨任务重复相加。</InlineAlert>}
+        <DataTable label="ERP 备料明细" searchable={false} columns={columns.map((column) => ({ ...column, sortable: false }))}
+            rows={items} rowKey={(row) => JSON.stringify([row.erp_job_no, row.material_id, row.material_code, row.material_name,
+                row.material_revision, row.uom, row.supply_mode, row.is_consumable])} />
+    </div>;
+}
+
+function ErpPrepListModal({ voucher, onClose }) {
+    const [mode, setMode] = useState('summary');
+    const [printing, setPrinting] = useState(false);
+    const preview = usePolledResource(({ signal }) => api(`${vouchers}/${voucher.id}/prep-list?mode=${mode}`, { signal }),
+        { deps: [voucher.id, mode], intervalMs: 0 });
+    const data = !preview.error && preview.data?.data;
+
+    // 打印样式会隐藏所有弹窗，打印时把同一份清单放到普通文档流，允许跨页。
+    useEffect(() => {
+        const before = () => flushSync(() => setPrinting(true));
+        const after = () => setPrinting(false);
+        window.addEventListener('beforeprint', before);
+        window.addEventListener('afterprint', after);
+        return () => {
+            window.removeEventListener('beforeprint', before);
+            window.removeEventListener('afterprint', after);
+        };
+    }, []);
+
+    return <>
+        <AnimatedModal open size="xl" title="导出 ERP 备料清单" onClose={onClose}>
+            <div className="mes-form">
+                <div className="mes-button-row" role="group" aria-label="备料清单模式">
+                    {Object.entries(prepModes).map(([key, label]) => <Button key={key} aria-pressed={mode === key}
+                        variant={mode === key ? 'primary' : 'secondary'} onClick={() => setMode(key)}>{label}</Button>)}
+                </div>
+                {preview.loading && <p role="status">正在读取备料清单…</p>}
+                {preview.error && <InlineAlert tone="danger" title="无法读取备料清单"
+                    actions={<Button variant="secondary" onClick={preview.refresh}>重试</Button>}>
+                    {preview.error.status === 403 ? '当前账号没有查看备料清单的权限。' : errorText(preview.error)}
+                </InlineAlert>}
+                {data && <>
+                    <PrepList data={data} />
+                    <div className="mes-button-row">
+                        <a className="mes-button mes-button--primary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=xlsx&mode=${mode}`} download>下载 Excel (.xlsx)</a>
+                        <a className="mes-button mes-button--secondary" href={`/api/mes/v1/warehouse/vouchers/${voucher.id}/prep-list/export?format=csv&mode=${mode}`} download>下载 CSV</a>
+                        <Button variant="secondary" onClick={() => window.print()}>打印备料单</Button>
+                    </div>
+                </>}
+            </div>
+        </AnimatedModal>
+        {printing && data && <section className="mes-prep-paper"><h2>ERP 备料清单</h2><PrepList data={data} /></section>}
+    </>;
+}
+
 function VoucherDetail({ voucher, refresh, onUpdated }) {
-    const { can, user } = useAuth();
+    const { can, hasAny, user } = useAuth();
+    const canExportPrep = hasAny(['tab:warehouse', 'warehouse.issue', 'receiving.receive', 'create work orders', 'edit work orders', 'execution.material_sign']);
     const receive = can('receiving.receive');
     const operate = can('execution.operate');
     const materialSign = can('execution.material_sign');
@@ -455,10 +549,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const [tab, setTab] = useState('differences');
     const [scan, setScan] = useState(null);
     const [task, setTask] = useState(null);
+    const [showPrep, setShowPrep] = useState(false);
+    const sync = syncLabels[voucher.erp_sync_status];
     const [notice, setNotice] = useState('');
     const [extraPage, setExtraPage] = useState(1);
     const [subPage, setSubPage] = useState(1);
-    const closed = ['closed', 'cancelled'].includes(voucher.status);
+    const cancelled = voucher.status === 'cancelled';
+    const closed = cancelled || voucher.status === 'closed';
     const lines = voucher.lines ?? [];
     const transfers = voucher.execution_transfers ?? lines.flatMap((line) => line.execution_transfers ?? []);
     const anyIssued = transfers.length > 0 || lines.some((line) => Number(line.qty_issued) > 0);
@@ -494,12 +591,21 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             <AnimatedProgressBar label="签收进度" value={Number(line.qty_received)} max={Number(line.qty_requested)} />
             {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">{line.discrepancy_reason}</div>}
         </div> },
-        { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => <div className="mes-numeric" key={row.id}>{row.lot} · {qty(row.quantity)}</div>) },
+        { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => (
+            <div className="mes-numeric" key={row.id}>
+                {row.lot} · {qty(row.quantity)}
+                {row.issued_source === 'erp' && <div className="mes-button-row">
+                    <Badge tone="info">ERP 自动同步</Badge>
+                    {row.erp_job_no && <span>ERP 任务 {row.erp_job_no}</span>}
+                    {row.erp_transaction_id && <span>ERP 流水号 {row.erp_transaction_id}</span>}
+                </div>}
+            </div>
+        )) },
         { key: 'actions', label: '扫码', sortable: false, nowrap: true, render: (line) => <div className="mes-button-row">
             {receive && !closed && Number(line.qty_requested) > Number(line.qty_issued)
                 - (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
-            {materialSign && !closed && (line.execution_transfers ?? []).some((row) => !row.signed_at && String(row.issued_by) !== String(user?.id)) &&
+            {materialSign && !closed && (line.execution_transfers ?? []).some((row) => canSign(row, user)) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
         </div> },
     ];
@@ -510,7 +616,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true, nowrap: true,
             render: (row) => qty(tab === 'differences' ? transferShortage(row) : transferRemaining(row)) },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            {tab === 'differences' && materialSign && !closed && String(row.issued_by) !== String(user?.id) &&
+            {tab === 'differences' && materialSign && !closed && isOtherIssuer(row, user) &&
                 <Button variant="secondary" onClick={() => action('supplement', { transfer: row })}>补签</Button>}
             {tab === 'differences' && receive && !closed && <Button className="whitespace-nowrap" variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
             {tab === 'returns' && receive && <Button variant="secondary" onClick={() => action('return', { transfer: row })}>登记退料</Button>}
@@ -540,7 +646,17 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const page = tab === 'extra' ? extraPage : subPage;
     const setPage = tab === 'extra' ? setExtraPage : setSubPage;
 
-    return <Card className="mes-voucher-document mes-print-voucher">
+    function phaseActor(phase) {
+        const id = voucher[`${phase}_by`];
+        if (phase === 'issued' && voucher.issued_by_name) return voucher.issued_by_name;
+        if (id) return `#${id}`;
+        if (phase === 'issued' && (voucher.issued_at || transfers.some((t) => t.issued_source === 'erp'))) return 'ERP 自动发料';
+        return '—';
+    }
+
+    const onOpenPrep = () => setShowPrep(true);
+    const prepOpen = showPrep && !cancelled && canExportPrep;
+    return <Card className={`mes-voucher-document ${prepOpen ? 'mes-print-prep' : 'mes-print-voucher'}`}>
         <div className="mes-form">
             <header className="mes-page-heading mes-page-heading--row">
                 <div>
@@ -553,8 +669,9 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 </div>
                 <div className="mes-button-row mes-voucher-screen">
                     <Button variant="secondary" onClick={() => window.print()}><Printer size={16} aria-hidden="true" />打印发料单</Button>
+                    {!cancelled && canExportPrep && <Button variant="secondary" onClick={onOpenPrep}>导出 ERP 备料清单</Button>}
                     {receive && <>
-                        <Button variant="secondary" disabled={voucher.status === 'cancelled'} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
+                        <Button variant="secondary" disabled={cancelled} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
                         <Button variant="secondary" disabled={closed || !anyIssued} onClick={() => action('close')}>关闭</Button>
                     </>}
                     <Button variant="secondary" disabled={!receive || anyIssued || closed}
@@ -565,11 +682,14 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 <Link to={orderLink(voucher.work_order_id)}>工单 {voucher.work_order?.order_no ?? `#${voucher.work_order_id}`}</Link>
                 {voucher.line?.name && <Badge>产线 {voucher.line.name}</Badge>}
                 {(voucher.bad_part_case || voucher.bad_part_case_id) && <Badge tone="warning">坏件单 {voucher.bad_part_case?.case_no ?? `#${voucher.bad_part_case_id}`}</Badge>}
+                <ErpOrderBadges order={voucher.work_order} />
+                {sync && <Badge tone={sync[0]}>{sync[1]}</Badge>}
                 {voucher.erp_voucher_no && <Badge>ERP 凭证 {voucher.erp_voucher_no}</Badge>}
             </div>
+            {voucher.erp_notes && <p>ERP 备注：{voucher.erp_notes}</p>}
             <div className="mes-button-row mes-numeric">
                 {['requested', 'issued', 'received'].map((phase, index) => <Badge key={phase}>
-                    {['请领', '发料', '签收'][index]} {voucher[`${phase}_by`] ? `#${voucher[`${phase}_by`]}` : '—'} · {dateTime(voucher[`${phase}_at`])}
+                    {['请领', '发料', '签收'][index]} {phaseActor(phase)} · {dateTime(voucher[`${phase}_at`])}
                 </Badge>)}
             </div>
             {voucher.notes && <p>{voucher.notes}</p>}
@@ -602,6 +722,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 </div>
             </div>
         </div>
+        {prepOpen && <ErpPrepListModal voucher={voucher} onClose={() => setShowPrep(false)} />}
         <AnimatedDrawer open={Boolean(scan)} onClose={() => setScan(null)} title={scan?.action === 'issue' ? '仓库扫码发料' : '产线扫码核量签收'}>
             {scan && <ScanForm entry={scan} voucher={voucher} onSaved={saved} approvalNames={approvalNames} />}
         </AnimatedDrawer>
@@ -619,6 +740,10 @@ const queueStyles = `
 .mes-voucher-queue .mes-button { height: auto; padding: .65rem; display: grid; justify-items: start; text-align: left; overflow-wrap: anywhere; }
 .mes-voucher-document { min-width: 0; overflow-wrap: anywhere; }
 .mes-voucher-detail { min-height: 35rem; min-width: 0; }
+.mes-prep-paper { display: none; }
+.mes-prep-list { min-width: 0; }
+.mes-prep-list th, .mes-prep-list td { white-space: nowrap; padding-inline: .6rem; }
+.mes-prep-list td:nth-child(2) { white-space: normal; min-width: 10rem; max-width: 18rem; }
 @media (max-width: 920px) {
     .mes-voucher-layout { grid-template-columns: minmax(0, 1fr); }
     .mes-voucher-queue { max-height: 17rem; }
@@ -629,6 +754,14 @@ const queueStyles = `
     .mes-voucher-detail { min-height: 0; }
     .mes-vouchers .mes-voucher-document { border: 0; padding: 0; }
     .mes-print-voucher tr { break-inside: avoid; }
+    html:has(.mes-overlay[open]):has(.mes-print-prep), html:has(.mes-print-prep) { overflow: visible !important; height: auto !important; }
+    .mes-print-prep { break-inside: auto; }
+    .mes-print-prep > .mes-form { display: none; }
+    .mes-prep-paper, .mes-prep-list { display: block; }
+    .mes-prep-list table { table-layout: fixed; }
+    .mes-prep-list tr { break-inside: avoid; }
+    .mes-prep-list th, .mes-prep-list td { white-space: normal; padding: 2pt; font-size: 8pt; height: auto; }
+    .mes-prep-list td:nth-child(2) { min-width: 0; }
 }
 `;
 
@@ -700,7 +833,7 @@ export default function MaterialVouchersPage() {
                 aria-labelledby={`voucher-queue-status-tab-${filter}`}>
                 <div className="mes-form">
                     <form className="mes-button-row" onSubmit={(event) => { event.preventDefault(); setQuery(input.trim()); setPage(1); }}>
-                        <Input aria-label="搜索发料单" placeholder="单号、工单或物料" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
+                        <Input aria-label="搜索发料单" placeholder="单号、工单、物料或 ERP 项目/任务号" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
                         <Button type="submit" variant="secondary">查询</Button>
                     </form>
                     {workOrderId && <div className="mes-button-row">

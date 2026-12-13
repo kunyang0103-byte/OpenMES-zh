@@ -4,6 +4,7 @@ namespace App\Http\Requests\Api\Mes\Warehouse;
 
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialPrepListService;
 use App\Support\InspectionPermissions as Permissions;
 
 class VoucherRequest extends WarehouseRequest
@@ -14,7 +15,8 @@ class VoucherRequest extends WarehouseRequest
     public function authorize(): bool
     {
         $permissions = match ($this->route()->getActionMethod()) {
-            'index', 'show' => [Permissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY],
+            'prepList', 'exportPrepList' => MaterialPrepListService::VIEW_PERMISSIONS,
+            'index', 'show' => [...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
             'receive', 'supplement' => [Execution::MATERIAL_SIGN],
             'store', 'createExtra' => [Execution::OPERATE, Execution::MATERIAL_SIGN],
             'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],
@@ -42,6 +44,8 @@ class VoucherRequest extends WarehouseRequest
                 'work_order_id' => 'nullable|'.self::ID, 'warehouse_id' => 'nullable|'.self::ID,
             ],
             'show' => [],
+            'prepList' => ['mode' => 'sometimes|required|in:summary,by_job'],
+            'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job', 'format' => 'sometimes|required|in:xlsx,csv'],
             'store' => [
                 'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID,
                 'warehouse_id' => 'nullable|'.self::ID, 'source' => 'sometimes|in:production_request',

@@ -85,6 +85,8 @@ class PlanningController extends Controller
         $query->when($filters['q'] ?? null, function ($query, $term) {
             $term = '%'.$term.'%';
             $query->where(fn ($q) => $q->whereLike('order_no', $term)->orWhereLike('customer_order_no', $term)
+                ->orWhereLike('erp_project_no', $term)
+                ->orWhereHas('erpJobs', fn ($j) => $j->whereLike('erp_job_no', $term))
                 ->orWhereHas('productType', fn ($p) => $p->whereLike('code', $term)->orWhereLike('name', $term)));
         });
 
@@ -155,6 +157,25 @@ class PlanningController extends Controller
         });
     }
 
+    public function updateErpBinding(PlanningRequest $request, string $workOrder): JsonResponse
+    {
+        $actor = $request->user();
+        $input = $request->validated();
+
+        return DB::transaction(function () use ($workOrder, $input, $actor) {
+            $order = Execution::order((int) $workOrder, $actor);
+            $updated = $this->planning->updateErpBinding(
+                $order,
+                array_key_exists('erp_project_no', $input) ? $input['erp_project_no'] : $order->erp_project_no,
+                array_key_exists('erp_job_nos', $input) ? ($input['erp_job_nos'] ?? []) : $order->erpJobs()->pluck('erp_job_no')->all(),
+                $actor,
+            );
+            $vouchers = $this->releaseVouchers($actor, [$order->id])->get($order->id, collect());
+
+            return Json::success($this->present($updated, $actor, $vouchers));
+        });
+    }
+
     public function reduce(PlanningRequest $request, string $workOrder): JsonResponse
     {
         return $this->adjust($request, $workOrder, false);
@@ -205,7 +226,7 @@ class PlanningController extends Controller
     private function visibleOrders(User $actor): Builder
     {
         return WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor)->whereNotNull('execution_release_id')
-            ->with('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
+            ->with('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code', 'erpJobs');
     }
 
     private function releaseVouchers(User $actor, array $orderIds)
@@ -229,7 +250,7 @@ class PlanningController extends Controller
 
     private function present(WorkOrder $order, User $actor, $vouchers, ?string $salesLineNo = null): array
     {
-        $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code');
+        $order->loadMissing('line:id,code,name', 'productType:id,code,name', 'productRevision:id,revision_code', 'erpJobs');
         $salesLineNo ??= $order->execution_sales_line_id
             ? DB::table('execution_sales_lines')->where('id', $order->execution_sales_line_id)->value('line_no')
             : null;
@@ -245,6 +266,8 @@ class PlanningController extends Controller
         return [
             ...$order->only('id', 'order_no', 'status', 'line_id', 'due_date'),
             'planned_qty' => (int) $order->planned_qty,
+            'erp_project_no' => $order->erp_project_no,
+            'erp_job_nos' => $order->erpJobs->pluck('erp_job_no')->values()->all(),
             'product' => $order->productType, 'revision' => $order->productRevision,
             'revision_id' => $order->product_revision_id, 'line' => $order->line,
             'release_id' => $order->execution_release_id, 'group_id' => $order->execution_order_group_id,

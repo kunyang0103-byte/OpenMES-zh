@@ -130,8 +130,13 @@ class MaterialHandoffService
                 'A fractional top-up must complete an installable quantity in the original written-off lot.');
         }
         if ($voucherLine?->is_consumable) {
-            Execution::require($approval === null && collect(Execution::directBom($plan))->contains(fn (array $line) => ($line['supply_mode'] ?? null) === 'factory_consumable' && $line['id'] === $lot->material_id
-                && $line['revision'] === $revision && $line['step'] === $voucherLine->step_no), '领料单与锁定 BOM 的工厂耗材不符。');
+            $item = collect(Execution::directBom($plan))->first(fn (array $line) => ($line['supply_mode'] ?? null) === 'factory_consumable' && $line['id'] === $lot->material_id
+                && $line['revision'] === $revision && $line['step'] === $voucherLine->step_no);
+            Execution::require($approval === null && $item !== null, '领料单与锁定 BOM 的工厂耗材不符。');
+            // Zero-quantity consumables are requested on demand, without a BOM allowance.
+            if ($item['qty'] > 0) {
+                $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, null, consumable: true);
+            }
         } else {
             $this->verifyIssueCapacity($order, $releaseId, $plan, $lot->material_id, $revision, $qty, $approval, $replacementCase !== null, $fractionalRedelivery);
         }
@@ -304,51 +309,64 @@ class MaterialHandoffService
         return $case->id;
     }
 
-    private function verifyIssueCapacity(WorkOrder $order, int $releaseId, array $plan, int $actualId, ?string $actualRevision, float $quantity, ?object $approval, bool $replacement = false, bool $fractionalRedelivery = false): void
+    public function verifyIssueCapacity(WorkOrder $order, int $releaseId, array $plan, int $actualId, ?string $actualRevision, float|string $quantity, ?object $approval, bool $replacement = false, bool $fractionalRedelivery = false, bool $consumable = false, ?string $combinedQuantity = null): void
     {
         $primary = (int) ($approval->primary_material_id ?? $actualId);
         $revision = $approval ? $approval->primary_revision : $actualRevision;
         $matches = fn (array $plan) => collect(Execution::directBom($plan))->where('id', $primary)
-            ->filter(fn ($line) => $line['revision'] === $revision && Execution::requiresMaterialBinding($line));
+            ->filter(fn ($line) => $line['revision'] === $revision && (Execution::requiresMaterialBinding($line)
+                || ($line['supply_mode'] ?? null) === 'factory_consumable'));
+        $inBucket = fn ($line) => (($line['supply_mode'] ?? null) === 'factory_consumable') === $consumable;
         $counts = DB::table('execution_cards')->where('work_order_id', $order->id)->groupBy('release_id')
             ->selectRaw('release_id, count(*) as qty')->pluck('qty', 'release_id');
         $currentReleaseId = (int) $order->execution_release_id;
         $counts[$currentReleaseId] = ($counts[$currentReleaseId] ?? 0) + app(WorkOrderPlanService::class)->launchCapacity($order);
         $bomQuantity = fn (Collection $lines) => $lines->sum(fn ($line) => self::decimilliunits($line['qty']));
-        $capacity = $counts->reduce(fn (BigRational $sum, $count, $id) => $sum->plus(
-            BigRational::of($count)->multipliedBy($bomQuantity($matches($id === $releaseId ? $plan : Execution::plan($id))))
-        ), BigRational::zero());
+        $capacity = $combinedCapacity = BigRational::zero();
+        foreach ($counts as $id => $count) {
+            $lines = $matches($id === $releaseId ? $plan : Execution::plan($id));
+            $capacity = $capacity->plus(BigRational::of($count)->multipliedBy($bomQuantity($lines->filter($inBucket))));
+            $combinedCapacity = $combinedCapacity->plus(BigRational::of($count)->multipliedBy($bomQuantity($lines)));
+        }
         Execution::require($capacity->isPositive(), '料号或版本未列入锁定 BOM。请注明差异并交工艺按原渠道取得替代批准。');
         // Trace-backed replacements have their own per-removal cap and never
         // consume capacity reserved for the original BOM quantities.
         $budgeted = $this->postedTransfers($order->id)->whereNull('t.replacement_case_id')
-            ->whereNotIn('t.id', DB::table('execution_transfers as issued')->join('execution_material_voucher_lines as vl', 'vl.id', '=', 'issued.voucher_line_id')
-                ->where('issued.work_order_id', $order->id)->where('vl.is_consumable', true)->select('issued.id'));
+            ->leftJoin('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id');
+        $sameBucket = fn ($row) => (bool) $row->is_consumable === $consumable;
         $normal = (clone $budgeted)->join('material_lots as l', 't.material_lot_id', '=', 'l.id')
-            ->where('t.work_order_id', $order->id)->where('l.material_id', $primary)->whereNull('t.substitute_approval_id')
-            ->groupBy('l.id')->selectRaw('l.id, sum(t.quantity - t.returned_qty - t.written_off_qty) as net')->get();
-        $issued = $normal->sum(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision ? self::decimilliunits($row->net) : 0);
+            ->where('l.material_id', $primary)->whereNull('t.substitute_approval_id')
+            ->groupBy('l.id', 'vl.is_consumable')->selectRaw('l.id, vl.is_consumable, sum(t.quantity - t.returned_qty - t.written_off_qty) as net')->get()
+            ->filter(fn ($row) => $this->revision(MaterialLot::withTrashed()->findOrFail($row->id)) === $revision);
+        $issued = fn ($row) => self::decimilliunits($row->net);
         $alternates = $budgeted->join('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
-            ->where('t.work_order_id', $order->id)->where('a.primary_material_id', $primary)->where('a.primary_revision', $revision)
-            ->get(['a.step_no', 'a.primary_quantity', 'a.actual_quantity', 't.release_id', 't.quantity', 't.returned_qty', 't.written_off_qty']);
+            ->where('a.primary_material_id', $primary)->where('a.primary_revision', $revision)
+            ->get(['vl.is_consumable', 'a.step_no', 'a.primary_quantity', 'a.actual_quantity', 't.release_id', 't.quantity', 't.returned_qty', 't.written_off_qty']);
+        $bucketAlternates = $alternates->filter($sameBucket);
         $net = fn (BigRational $sum, $row) => $sum->plus($this->substitutes->projectDecimilliunits($row,
             self::decimilliunits($row->quantity) - self::decimilliunits($row->returned_qty) - self::decimilliunits($row->written_off_qty)))->simplified();
-        $extra = 0;
+        $extra = self::decimilliunits(DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
+            ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity'));
         if ($approval && ! $fractionalRedelivery) {
             $this->substitutes->equivalent($approval, $quantity);
         }
         $quantity = $replacement ? BigRational::zero() : $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity));
         if ($approval) {
-            $stepLimit = BigRational::of($counts[$releaseId])->multipliedBy($bomQuantity($matches($plan)->where('step', $approval->step_no)));
-            $stepIssued = $alternates->where('release_id', $releaseId)->where('step_no', $approval->step_no)->reduce($net, BigRational::zero());
+            $stepLimit = BigRational::of($counts[$releaseId])->multipliedBy($bomQuantity($matches($plan)->filter($inBucket)->where('step', $approval->step_no)));
+            $stepIssued = $bucketAlternates->where('release_id', $releaseId)->where('step_no', $approval->step_no)->reduce($net, BigRational::zero());
             Execution::require($stepIssued->plus($quantity)->isLessThanOrEqualTo($stepLimit), '替代用量超过该锁版工序的主料应领量。');
-        } else {
-            $extra = self::decimilliunits(DB::table('execution_extra_requests')->where('work_order_id', $order->id)->where('material_id', $primary)
-                ->where('material_revision', $revision)->whereNotNull('quality_by')->whereNotNull('engineering_by')->sum('quantity'));
         }
-        $used = $alternates->reduce($net, $quantity->plus($issued));
-        Execution::require($used->isLessThanOrEqualTo($capacity->plus($extra)),
+        $used = $bucketAlternates->reduce($net, $quantity->plus($normal->filter($sameBucket)->sum($issued)));
+        Execution::require($used->isLessThanOrEqualTo($capacity->plus($approval ? 0 : $extra)),
             '原料和替代料合计超过该 BOM 应领量。请核对已发料或先退回未用料。');
+
+        // The same extra approval is shared by both supply modes, including all slices of one ERP row.
+        if ($extra > 0 || $combinedCapacity->isGreaterThan($capacity)) {
+            $incoming = $combinedQuantity === null ? $quantity : BigRational::max($quantity, self::decimilliunits($combinedQuantity));
+            $combined = $alternates->reduce($net, $incoming->plus($normal->sum($issued)));
+            Execution::require($combined->isLessThanOrEqualTo($combinedCapacity->plus($extra)),
+                '主材和辅料合计超过该版本的 BOM 应领量与已批准超领数量。');
+        }
     }
 
     public function netSigned(int $orderId, int $lotId, ?int $approvalId = null, ?int $releaseId = null): float

@@ -20,7 +20,7 @@ use Illuminate\Support\Facades\DB;
 class WorkOrder extends Model
 {
     use Auditable, HasCustomFields, HasFactory, HasTenant;
-    use SoftDeletesWithAudit;
+    use SoftDeletesWithAudit { restore as private restoreWithAudit; }
 
     private bool $adjustingExecutionPlan = false;
 
@@ -45,6 +45,25 @@ class WorkOrder extends Model
         } finally {
             $this->adjustingExecutionPlan = false;
         }
+    }
+
+    public function restore()
+    {
+        return DB::transaction(function () {
+            $order = static::withTrashed()->where('tenant_id', $this->tenant_id)->lockForUpdate()->findOrFail($this->id);
+            if ($order->status !== self::STATUS_CANCELLED) {
+                app(WorkOrderPlanService::class)->assertUniqueErpJobs(
+                    $order->erpJobs()->pluck('erp_job_no')->all(), $order->tenant_id ?? 0, $order->id,
+                );
+            }
+
+            return $this->restoreWithAudit();
+        }, 3);
+    }
+
+    public function erpJobs(): HasMany
+    {
+        return $this->hasMany(WorkOrderErpJob::class)->orderBy('sort_order')->orderBy('id');
     }
 
     /**
@@ -242,6 +261,7 @@ class WorkOrder extends Model
     ];
 
     protected $fillable = [
+        'erp_project_no',
         'order_no',
         'customer_order_no',
         // Where an ERP-imported order came from (#T3) — read only in the UI.

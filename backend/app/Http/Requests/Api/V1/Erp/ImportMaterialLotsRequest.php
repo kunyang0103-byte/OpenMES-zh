@@ -32,6 +32,7 @@ class ImportMaterialLotsRequest extends FormRequest
             'warehouse_code' => ['nullable', 'string', 'max:100'],
 
             'lots' => ['required', 'array', 'min:1', 'max:'.self::MAX_ROWS],
+            'lots.*.revision' => ['sometimes', 'nullable', 'string', 'max:80'],
             'lots.*.material_code' => ['required', 'string', 'max:50'],
             'lots.*.lot_number' => ['required', 'string', 'max:100'],
             'lots.*.quantity_available' => ['required', 'numeric', 'min:0', 'max:99999999'],

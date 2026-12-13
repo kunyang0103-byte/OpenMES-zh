@@ -12,7 +12,7 @@ This contract defines the React 19 SPA and its Laravel browser-facing API. The r
 | 2 | Engineering resources | `/mes/engineering/resources` · lines, workstations, capabilities and action libraries |
 | 3 | Work orders | `/mes/planning` · order list, release and unlaunched-quantity changes |
 | 4 | Receiving | `/mes/warehouse/receiving` · delivery intake and opening stock |
-| 5 | Material vouchers | `/mes/warehouse/vouchers` · requests, issue, receipt, returns and substitutes |
+| 5 | Material vouchers | `/mes/warehouse/issues` · requests, ERP preparation lists, issue, receipt, returns and substitutes |
 | 6 | Inventory | `/mes/warehouse/inventory` · raw, finished goods, bins and ERP reconciliation |
 | 7 | Traveler | `/mes/orders/{id}/traveler` · order and per-unit route execution context |
 | 8 | Preassembly | `/mes/preassembly` · subassembly work orders, handoff, inventory and allocation |
@@ -228,6 +228,8 @@ For newly structured action parameters, canonicalize nested objects by sorting k
 | --- | --- | --- | --- |
 | GET | `/work-orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
 | GET | `/orders` | `List & {status?:OrderStatus,line_id?:Id,revision_id?:Id,sales_line_id?:Id}` | `Page<Order>` |
+| POST | `/orders` | `PlanInput` | `{group_id:Id,orders:Order[],warning:string\|null,voucher_ids:Id[],vouchers:Voucher[]}` · 201 on creation, 200 on replay |
+| PATCH | `/orders/{workOrder}/erp-binding` | `ErpBinding` | `Order` |
 | GET | `/work-orders/{id}` | — | `OrderDetail` |
 | GET | `/release-options` | — | `{lines:Line[],revisions:{id:Id,line_ids:Id[],label:string}[]}` |
 | POST | `/work-orders/release` | `ReleaseInput` | `{group_id:Id,orders:Order[],warning:string\|null,voucher_ids:Id[]}` · 201 on creation, 200 on replay |
@@ -237,6 +239,7 @@ For newly structured action parameters, canonicalize nested objects by sorting k
 ```text
 OrderStatus = "PENDING"|"ACCEPTED"|"IN_PROGRESS"|"BLOCKED"|"PAUSED"|"CHANGE_HOLD"|"DONE"|"REJECTED"|"CANCELLED"
 Order = {id:Id,order_no:string,status:OrderStatus,revision_id:Id|null,product:CodeRef,line_id:Id|null,
+         erp_project_no:string|null,erp_job_nos:string[],
          release_id:Id|null,route_version:Id|null,group_id:Id|null,sales_line_id:Id|null,sales_order:string|null,
          planned_qty:Count,launched_qty:Count,unlaunched_qty:Count,completed_qty:Count,due_date:Date|null,
          launch_capacity:Count,can_batch_launch:boolean,can_print_labels:boolean}
@@ -244,7 +247,15 @@ OrderDetail = Order & {batches:{id:Id,lot_number:string,target_qty:Count,status:
                        voucher_ids:Id[],allowed_actions:("adjust_unlaunched"|"view_traveler")[]}
 ReleaseInput = {order_no:S(100),revision_id:Id,sales_order?:S(80)|null,sales_line_id?:Id|null} &
                ({line_id:Id,quantity:Id} | {splits:{line_id:Id,quantity:Id}[]})
+ErpBinding = {erp_project_no?:S(100)|null,erp_job_nos?:S(100)[]|null}
+PlanInput = {plan_ref:S(100),revision_id:Id,sales_order?:S(80)|null,sales_line_id?:Id|null,
+             planned_start_at?:Time|null,erp_project_no?:S(100)|null} &
+            ({line_id:Id,quantity:Id,erp_job_nos?:S(100)[]} | {splits:{line_id:Id,quantity:Id,erp_job_nos?:S(100)[]}[]})
 ```
+
+`POST /api/mes/v1/planning/orders` accepts `order_no` as an alias for `plan_ref`. If both are present they must match. The optional ERP project covers all splits. Top-level `erp_job_nos` and `splits` are mutually exclusive. Sending a non-empty job list at the top level with `splits` returns 422. For split plans, send each line's jobs in `splits.*.erp_job_nos`. Supply at most 200 jobs per order. Trim and deduplicate jobs in first-seen order. Within one tenant, a job cannot belong to multiple non-cancelled orders. Job count may differ from planned quantity. Include the original binding when replaying the plan.
+
+`PATCH /api/mes/v1/planning/orders/{workOrder}/erp-binding` requires `edit work orders` and access to the order. Cancelled orders reject edits. Omitted fields retain their values. Pass `null` to clear the project or `[]` to clear the jobs. A supplied array replaces the whole list. Planning and voucher list searches accept ERP project and job numbers in `q`. The traveler returns the binding in `order`, and the voucher detail returns it in `work_order`.
 
 Use `launch_capacity` to determine how many units can be generated. It includes authorized replacements for scrapped units. The two capability flags reflect the caller's batch label permission, and `can_batch_launch` also requires an accepted or in-progress order.
 
@@ -301,6 +312,8 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | GET | `/vouchers` | `List & {work_order_id?:Id,warehouse_id?:Id,source?:VoucherSource,status?:VoucherStatus}` | `Page<Voucher>` |
 | POST | `/vouchers` | `Key`, `VoucherInput` | `Voucher` · 201 |
 | GET | `/vouchers/{id}` | — | `Voucher` |
+| GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"}` | `PrepList` |
+| GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
 | POST | `/vouchers/{id}/issue` | `Key`, `{reference:S(100),rows:{line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id}[]}` | `Voucher` |
 | POST | `/vouchers/{id}/receive` | `Key`, `{rows:{transfer_id:Id,lot:S(100),quantity:Qty}[]}` | `Voucher` |
 | POST | `/vouchers/{id}/cancel` | `Key`, `{reason:S(1500)}` | `Voucher` |
@@ -324,7 +337,7 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 
 ```text
 VoucherSource = "auto_on_release"|"production_request"|"emergency_reissue"
-VoucherStatus = "requested"|"partially_issued"|"issued"|"partially_received"|"received"|"cancelled"
+VoucherStatus = "requested"|"picking"|"issued"|"partial_received"|"received"|"discrepancy"|"closed"|"cancelled"
 VoucherInput = {work_order_id:Id,release_id:Id,warehouse_id:Id,source:"production_request",reason:S(1500),
                 lines:{material_id:Id,revision?:S(80)|null,quantity:Qty+,step?:Id}[]}
 Voucher = AuditRef & {id:Id,voucher_no:string,work_order_id:Id,release_id:Id,warehouse_id:Id,source:VoucherSource,
@@ -368,7 +381,36 @@ Reconciliation = {document:StockDoc,state:"matched"|"pending"|"mismatch",checked
 
 A formal voucher groups material demands and their warehouse handoffs against a released order snapshot. The create endpoint takes `production_request`. Release creates `auto_on_release` vouchers and the quality case creates `emergency_reissue` vouchers. Use separate records for voucher, transfer and posted stock document. Issue checks the requested remainder, eligible lot/bin, approved substitute and availability, then posts the stock document and records the transfer atomically. Receipt records scanned quantities against issued lines and uses an authorized production signer. Warehouse and production receipts are distinct custody events. Material becomes consumable only after confirmed receipt and required quality clearance. Keep shortages visible. A receipt with a lower count records a discrepancy against its transfer. Allow cancellation only before posting stock. Return eligible unused signed quantity through a compensating receipt. Extra requests need separate engineering and quality approval before their demand extends issue capacity. ERP references and timestamps come from the integration acknowledgment. Reconciliation queues a retry/check of the original source document and preserves the ledger and original document number. [Handoff and returns](../backend/app/Services/Execution/MaterialHandoffService.php) · [Substitutes](../backend/app/Services/Execution/SubstituteApprovals.php) · [Stock documents](../backend/app/Services/Warehouse/StockDocumentService.php) · [ERP acknowledgments](../backend/app/Http/Controllers/Api/V1/Erp/StockDocumentExportController.php) · [ERP snapshot health](../backend/app/Services/Execution/ErpSnapshotStatus.php)
 
-Issue and cancellation require `receiving.receive` within the voucher warehouse, and receipt requires `execution.operate` within the order's line and a signer distinct from the issuer. Assess voucher status from the complete set of lines and posted transfers. Use `partially_issued` for issued quantity below demand with no signed transfer, `issued` when demand is fully issued with none signed, `partially_received` when a signed transfer exists and demand is still open or an issued transfer is unsigned, and `received` when demand is fully issued and all issued transfers have been signed. A signed quantity discrepancy remains visible even when custody handoff is complete.
+Manual issue and cancellation require `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
+
+### ERP preparation and warehouse handoff
+
+`GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list` and `GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list/export` share the same tenant and order scope. They accept any of `tab:warehouse`, `warehouse.issue`, `receiving.receive`, `create work orders`, `edit work orders`, `execution.material_sign`. Cancelled vouchers return 409. Both default to `mode=summary`. Export defaults to `format=xlsx` and returns a file directly. Neither endpoint posts stock.
+
+```text
+PrepList = {voucher:{id:Id,voucher_no:string,status:VoucherStatus,priority:string,requested_at:Time|null},
+            work_order:{id:Id,order_no:string,planned_qty:Count,erp_project_no:string|null,erp_job_nos:string[]},
+            mode:"summary"|"by_job",split_applied:boolean,split_notice:string|null,
+            summary:{total_items:Count,total_requested:Qty,total_issued:Qty,total_pending_issue:Qty},items:PrepItem[]}
+PrepItem = {material_id:Id,material_code:string,material_name:string,material_revision:string|null,uom:string|null,
+            supply_mode:string,is_consumable:boolean,step_nos:Id[],qty_requested:Qty,qty_issued:Qty,qty_received:Qty,
+            qty_pending_issue:Qty,warehouse_available_qty:Qty,erp_job_no?:string,per_job_qty?:Qty,
+            suggested_lots:{lot_number:string,warehouse_code:string,bin_code:string|null,quantity_available:Qty}[]}
+```
+
+Aggregate across steps by material identity, revision, unit, supply mode and consumable flag. Pending quantity is `max(0, requested − issued)`. Inventory and suggested lots are advisory. In `by_job` mode, each item gains `erp_job_no` and `per_job_qty` only if the positive job count equals planned units and every requested quantity divides exactly at three decimal places. Otherwise return summary rows with `split_applied=false` and a `split_notice`. Totals always count the original groups. Only the requested amount is apportioned in the export. Never sum repeated issued, pending or available quantities across jobs.
+
+For XLSX and CSV exports with `mode=by_job` and `split_applied=true`, the quantity headers are `每任务应备数`, `整单已发数量` and `整单待备数量`. Summary and fallback rows use `应备总数`, `已发数量` and `待备数量`, with job numbers joined by `、` in `ERP任务号`. In both modes, `供料属性` displays `主材扫码绑定` for `factory_bind`, `工厂领料辅料` for `factory_consumable`, `供应商随件` for `supplier_provided` and `—` for unknown values.
+
+#### ERP dispatch import
+
+`POST /api/v1/erp/material-dispatches/import` is a tenant-scoped integration endpoint with `erp:stock:write`. Send 1–200 rows in `dispatches`. Each row requires `external_reference`, `material_code`, `lot_number`, positive `quantity` with at most three decimal places, and at least one of `work_order_no` or `erp_job_no`. Send consistent identifiers when supplying both. Optional fields include `erp_project_no`, `erp_transaction_id`, `erp_voucher_no`, `material_revision`, `supplier_lot_no`, `warehouse_code`, `unit_of_measure`, `issued_at` and `notes`. Specify the revision when several match. See the [operator guide and sample request](erp-warehouse-handoff-guide.md).
+
+Request validation failures return 422. Valid requests process rows in separate transactions and return `{data:{imported,skipped,errors,results}}` with HTTP 200 or 207 when any row fails. Inspect each result by one-based `row` and `external_reference`. Reuse the same external reference for retries on the same order. Matching material, lot and quantity replay as `skipped` with the existing transfer IDs. Conflicting values produce a row error.
+
+When the service cannot match a unique work order, both `data.errors` and `data.results` include `{"error_code":"UNMATCHED_WORK_ORDER","work_order_id":null}` alongside `row`, `external_reference` and `message`. The corresponding result also has `"status":"error"`. Check the order number and ERP job binding before retrying that row.
+
+For accepted issues the service checks frozen BOM capacity and lot eligibility, allocates across matching voucher lines and posts stock document lines with `booked_at_source = true`. ERP has already booked the movement, so MES records custody without a second inventory deduction. The transaction sets `erp_synced_at` before commit to exclude the documents from pending ERP export. Transfers carry `issued_source = 'erp'`, `issued_by = null`, `erp_job_no`, `erp_project_no` and `erp_transaction_id`. Unsigned batches enter the fixed station's `GET /station-terminal/material-sign/queue`. The signer uses `POST /station-terminal/material-sign/scan` with `quick` or `verify` mode. Resolve ambiguous lots by transfer ID. A short receipt requires a discrepancy reason.
 
 ## Execution and fixed terminal
 
