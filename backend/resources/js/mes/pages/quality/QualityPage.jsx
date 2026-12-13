@@ -72,7 +72,7 @@ export default function QualityPage() {
     const summary = useQualityQuery(canSummary ? `${QUALITY_API}/summary` : null, revision);
     const available = tabs.filter(({ value }) => ({
         ipqc: can('execution.quality'),
-        'bad-parts': hasAny(['execution.quality', 'execution.operate', 'receiving.receive']),
+        'bad-parts': hasAny(['execution.quality', 'execution.operate', 'execution.supervise', 'receiving.receive']),
         fqc: can('execution.fqc'),
         holds: can('execution.quality'),
         iqc: hasAny(['execution.quality', 'inspections.perform', 'inspections.disposition']),

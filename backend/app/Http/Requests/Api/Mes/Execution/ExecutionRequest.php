@@ -84,7 +84,7 @@ class ExecutionRequest extends FormRequest
         $text = 'required|string|max:100';
         $identifier = 'string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH;
         $reason = 'required|string|max:1500';
-        $decimal = 'required|numeric|decimal:0,3|min:0.001|max:999999999';
+        $decimal = 'required|numeric|decimal:0,4|min:0.0001|max:999999999';
         $serial = ['serial' => 'required_without:unit_id|'.$identifier, 'unit_id' => $optionalId];
         $page = ['page' => 'sometimes|integer|min:1', 'per_page' => 'sometimes|integer|between:1,100', 'q' => 'sometimes|nullable|string|max:120'];
         $focus = ['step' => $requiredId, 'cycle' => $requiredId, 'release' => $requiredId];
@@ -152,7 +152,7 @@ class ExecutionRequest extends FormRequest
             'start' => [...$work, 'serial' => 'required_if:time_mode,scan|required_without:unit_id|'.$identifier,
                 'unit_id' => 'required_if:time_mode,scan|'.$id, 'time_mode' => 'sometimes|in:manual,scan'],
             'bind' => [...$work, 'step' => $optionalId, 'lot' => 'required|'.$identifier, 'quantity' => $decimal, 'substitute_approval_id' => $optionalId],
-            'remove' => [...$work, 'step' => $optionalId, 'component_id' => $requiredId, 'reason' => $reason],
+            'remove' => [...$work, 'step' => $optionalId, 'component_id' => $requiredId, 'reason' => $reason, 'restore_quota' => 'sometimes|boolean'],
             'route-task' => [...$work, 'kind' => 'required|in:feeder,signer', 'key' => 'required|string|max:48', 'reference' => 'nullable|string|max:100',
                 'notes' => 'nullable|string|max:500'],
             'finish' => [...$work, ...$checks, ...$entries],
@@ -188,12 +188,15 @@ class ExecutionRequest extends FormRequest
             'inline-manual' => [...$inlineTest, ...$manual],
             'inline-interrupt' => [...$inlineTest, ...$interrupt],
             'inline-upload' => [...$inlineTest, ...$file],
+            'unit-packaging-unpack' => ['station_id' => $optionalId, 'reason' => $reason],
+            'unit-packaging-carton-discard' => ['station_id' => $optionalId],
             'packaging' => $packing,
             'cartons', 'pallets' => [...$packing, 'code' => ['nullable', 'string', 'max:30', 'regex:/\A[A-Za-z0-9][A-Za-z0-9_.\/-]*\z/'],
                 'pallet_id' => $optionalId],
             'scan-unit' => [...$packing, 'serial' => 'required|'.$identifier, 'carton_id' => $optionalId, 'pallet_id' => $optionalId],
             'carton-pallet' => [...$packing, 'pallet_id' => $requiredId],
-            'carton-close', 'pallet-close' => $packing,
+            'unpack' => [...$packing, 'reason' => $reason],
+            'carton-close', 'carton-discard', 'pallet-close' => $packing,
             'put-away' => [...$packing, 'bin' => $text, 'carton_id' => $optionalId, 'pallet_id' => $optionalId,
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200', ...$entries],
             'print-result' => ['status' => 'required|in:printed,failed', 'message' => 'nullable|string|max:500'],
@@ -210,7 +213,8 @@ class ExecutionRequest extends FormRequest
                 'replacement_binding_ids' => 'sometimes|array|list|min:1|max:50', 'replacement_binding_ids.*' => $requiredId.'|distinct',
                 'replacements' => 'sometimes|array|list|min:1|max:50', 'replacements.*' => 'required|array:replacement_binding_id,replacement_identifier,quantity,substitute_approval_id',
                 ...collect($reinstall)->mapWithKeys(fn ($rule, $field) => ["replacements.*.$field" => $rule])->all()],
-            'bad-part-close' => ['retest_id' => $optionalId, 'reinspection_id' => $optionalId, 'structured_reinspection_hold_id' => $optionalId],
+            'bad-part-close' => ['retest_id' => $optionalId, 'reinspection_id' => $optionalId, 'structured_reinspection_hold_id' => $optionalId, 'verified_pass_id' => $optionalId],
+            'bad-part-cancel' => ['reason' => $reason],
             'preassembly', 'batches', 'catalog' => [...$page, 'batch' => $optionalId, 'target_order' => $optionalId, 'work_order' => $optionalId,
                 'status' => 'sometimes|string|max:32', 'revision_id' => $optionalId],
             'batch-create' => [...$target, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
@@ -232,6 +236,8 @@ class ExecutionRequest extends FormRequest
             'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|'.$identifier],
             'ipqc-queue' => [...$page, 'line_id' => $optionalId, 'status' => 'sometimes|in:actionable,ready,ng,waiting_self,held,all'],
             'ipqc-lookup' => ['q' => 'required|'.$identifier],
+            'ipqc-record' => ['unit_id' => $requiredId, 'step' => $requiredId, 'passed' => 'required|boolean', 'notes' => $reason,
+                'batch_scope' => 'sometimes|boolean', 'station_id' => $optionalId],
             'ipqc-unit' => ['step' => $optionalId, 'cycle' => $optionalId],
             'iqc', 'plans' => [...$page, 'material_id' => $optionalId, 'status' => 'sometimes|string|max:32',
                 'lot_number' => 'sometimes|string|max:100', 'date_from' => 'sometimes|date_format:Y-m-d', 'date_to' => 'sometimes|date_format:Y-m-d'],
@@ -248,10 +254,10 @@ class ExecutionRequest extends FormRequest
                 'criteria.*.name' => 'required|string|max:150', 'criteria.*.type' => 'required|in:visual,measurement,functional,pass_fail',
                 'criteria.*.required' => 'sometimes|boolean', 'criteria.*.unit' => 'nullable|string|max:30',
                 'criteria.*.spec_min' => 'nullable|numeric', 'criteria.*.spec_max' => 'nullable|numeric|gte:criteria.*.spec_min'],
-            'resolution' => ['receipt_id' => $requiredId, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
+            'resolution' => ['receipt_id' => $requiredId, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,4|min:0.0001|max:999999999999.999',
                 'deviation' => 'required|boolean', 'reason' => $reason, 'batches' => 'sometimes|array|list|max:100',
                 'batches.*' => 'array:reference,accepted_qty', 'batches.*.reference' => 'required|string|max:100|distinct:strict',
-                'batches.*.accepted_qty' => 'required|numeric|decimal:0,3|min:0|max:999999999999.999'],
+                'batches.*.accepted_qty' => 'required|numeric|decimal:0,4|min:0|max:999999999999.999'],
             'approve-resolution' => ['receipt_id' => $requiredId, 'side' => 'required|in:engineering,purchasing'],
             'allow-return' => ['receipt_id' => $requiredId],
             'supplier-return' => ['receipt_id' => $requiredId, 'reference' => $text, 'quantity' => $decimal, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
@@ -276,6 +282,7 @@ class ExecutionRequest extends FormRequest
                 'location' => (str_starts_with($this->command(), 'salvage-release') ? 'required' : 'nullable').'|string|max:100',
                 'reason' => 'required|string|max:1000', ...(str_ends_with($this->command(), '-prepare') ? [] : $credentials)],
             'fqc-queue' => $page,
+            'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId],
             'fqc-prepare', 'fqc' => [...$qualityUnit, ...$checks, ...($this->command() === 'fqc' ? $credentials : [])],
             default => [],
         };
@@ -320,8 +327,8 @@ class ExecutionRequest extends FormRequest
                         }
                     }
                 }
-                if ($this->command() === 'bad-part-close' && count(array_filter($this->only(['retest_id', 'reinspection_id', 'structured_reinspection_hold_id']))) !== 1) {
-                    $validator->errors()->add('retest_id', 'Select exactly one passing quality record.');
+                if ($this->command() === 'bad-part-close' && count(array_filter($this->only(['retest_id', 'reinspection_id', 'structured_reinspection_hold_id', 'verified_pass_id']))) !== 1) {
+                    $validator->errors()->add('retest_id', '请选择且仅选择一条合格的复验、复测或完工记录。');
                 }
                 if ($this->command() === 'iqc-result' && count(array_filter($this->only(['value_numeric', 'value_boolean', 'value_text']), fn ($value) => $value !== null)) !== 1) {
                     $validator->errors()->add('value_numeric', 'Enter exactly one inspection result.');

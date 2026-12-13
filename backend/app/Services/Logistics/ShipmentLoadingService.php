@@ -11,6 +11,7 @@ use App\Models\ShipmentItem;
 use App\Models\ShipmentScan;
 use App\Models\UnitCarton;
 use App\Models\User;
+use App\Models\WorkOrder;
 use App\Services\Packaging\UnitPackingService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -27,10 +28,9 @@ use Illuminate\Validation\ValidationException;
  * the shipment's scan log. Confirming the shipment ships what was loaded, and a
  * short load needs a supervisor and a reason.
  *
- * Every write locks the shipment row first, then the pallet / carton rows it
- * touches (pallets before cartons, each in id order), so two scanners at the
- * same truck are serialised, and so are two docks loading the same unit onto
- * two trucks: the second one sees the first one's load.
+ * Every write locks the shipment row first. Confirmation then locks work
+ * orders, cartons, pallets and serial units in that order, sorting each by id.
+ * This serialises scanners at one truck and docks competing for the same unit.
  */
 class ShipmentLoadingService
 {
@@ -384,6 +384,7 @@ class ShipmentLoadingService
             // rules a scan applies: the pallet may have been reopened, lost its
             // quality release or gained a held unit since it was scanned.
             // All or nothing: one unit that may not leave stops the whole load.
+            $this->lockWorkOrders($shipment, $loaded);
             $this->lockLoadedUnits($loaded);
             $refusals = $loaded
                 ->map(fn (ShipmentItem $i) => ($i->pallet || $i->carton) ? $this->blocker($shipment, $i->unit_type === ShipmentItem::TYPE_PALLET ? $i->pallet : null, $i->unit_type === ShipmentItem::TYPE_CARTON ? $i->carton : null) : null)
@@ -453,7 +454,7 @@ class ShipmentLoadingService
 
     /**
      * Lock the pallet / carton rows a scanned code names, in the service's lock
-     * order (after the shipment: pallets, then cartons). A carton's own pallet
+     * order (after the shipment: cartons, then pallets). A carton's own pallet
      * is locked too, so a dock loading the pallet and one loading its carton are
      * serialised as well.
      *
@@ -465,10 +466,8 @@ class ShipmentLoadingService
             return [null, null];
         }
         $palletId = Pallet::where('pallet_no', $code)->value('id');
-        $cartonRef = UnitCarton::where('carton_no', $code)->first(['id', 'pallet_id']);
-
-        $pallets = $this->lockPallets([$palletId, $cartonRef?->pallet_id]);
-        $carton = $cartonRef ? UnitCarton::whereKey($cartonRef->id)->lockForUpdate()->first() : null;
+        $carton = UnitCarton::where('carton_no', $code)->lockForUpdate()->first();
+        $pallets = $this->lockPallets([$palletId, $carton?->pallet_id]);
         if ($carton && $carton->pallet_id && $pallets->has($carton->pallet_id)) {
             $carton->setRelation('pallet', $pallets->get($carton->pallet_id));
         }
@@ -476,22 +475,40 @@ class ShipmentLoadingService
         return [$palletId ? $pallets->get($palletId) : null, $carton];
     }
 
+    /** Lock orders from both the physical load and the sales manifest before any containers. */
+    private function lockWorkOrders(Shipment $shipment, Collection $loaded): void
+    {
+        $palletIds = $loaded->where('unit_type', ShipmentItem::TYPE_PALLET)->pluck('pallet_id')->filter()->unique();
+        $cartonIds = $loaded->where('unit_type', ShipmentItem::TYPE_CARTON)->pluck('carton_id')->filter()->unique();
+        $cartonOrders = UnitCarton::where(fn ($q) => $q->whereIn('id', $cartonIds)->orWhereIn('pallet_id', $palletIds))
+            ->pluck('work_order_id', 'id');
+        $orderIds = Pallet::whereIn('id', $palletIds)->pluck('work_order_id')
+            ->concat($cartonOrders)
+            ->concat(SerialUnit::where(fn ($q) => $q->whereIn('carton_id', $cartonOrders->keys())->orWhereIn('pallet_id', $palletIds))
+                ->distinct()->pluck('work_order_id'))
+            ->concat(DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+                ->where('d.shipment_id', $shipment->id)->distinct()->pluck('c.work_order_id'))
+            ->map(fn ($id) => (int) $id)->filter(fn ($id) => $id > 0)->unique()->sort()->values();
+
+        WorkOrder::whereIn('id', $orderIds)->orderBy('id')->lockForUpdate()->get();
+    }
+
     /**
-     * Lock (and re-read) every unit a confirm is about to ship, pallets first,
+     * Lock (and re-read) every unit a confirm is about to ship, cartons first,
      * and hang the fresh rows on the items.
      *
      * @param  Collection<int, ShipmentItem>  $loaded
      */
     private function lockLoadedUnits(Collection $loaded): void
     {
-        $cartonRefs = UnitCarton::whereKey($loaded->where('unit_type', ShipmentItem::TYPE_CARTON)->pluck('carton_id')->filter()->all())
-            ->get(['id', 'pallet_id']);
-        $pallets = $this->lockPallets([
-            ...$loaded->where('unit_type', ShipmentItem::TYPE_PALLET)->pluck('pallet_id')->all(),
-            ...$cartonRefs->pluck('pallet_id')->all(),
-        ]);
-        $cartons = $cartonRefs->isEmpty() ? collect() : UnitCarton::whereKey($cartonRefs->pluck('id')->all())
+        $palletIds = $loaded->where('unit_type', ShipmentItem::TYPE_PALLET)->pluck('pallet_id')->filter();
+        $cartonIds = $loaded->where('unit_type', ShipmentItem::TYPE_CARTON)->pluck('carton_id')->filter();
+        // shipPallet also stamps every carton on the pallet.
+        $cartons = UnitCarton::where(fn ($q) => $q->whereIn('id', $cartonIds)->orWhereIn('pallet_id', $palletIds))
             ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $pallets = $this->lockPallets([...$palletIds, ...$cartons->pluck('pallet_id')]);
+        SerialUnit::where(fn ($q) => $q->whereIn('carton_id', $cartons->keys())->orWhereIn('pallet_id', $palletIds))
+            ->orderBy('id')->lockForUpdate()->get(['id']);
 
         foreach ($loaded as $item) {
             $item->setRelation('pallet', $item->unit_type === ShipmentItem::TYPE_PALLET ? $pallets->get($item->pallet_id) : null);
@@ -636,6 +653,9 @@ class ShipmentLoadingService
             }
             $other = $this->loadedElsewhere($shipment, palletId: $pallet->id, cartonsOfPallet: $pallet->id);
         } else {
+            if ($carton->status === UnitCarton::STATUS_CANCELLED) {
+                return "包装箱 {$carton->carton_no} 已作废，禁止装车发运。";
+            }
             if ($carton->isOpen()) {
                 return __('Carton :code is still open. Close it before loading.', ['code' => $carton->carton_no]);
             }

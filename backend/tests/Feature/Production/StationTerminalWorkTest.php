@@ -496,7 +496,7 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_cards', ['id' => $card->id, 'completed_at' => null]);
     }
 
-    public function test_station_terminal_rejects_a_second_identical_lot_scan_with_an_explicit_message(): void
+    public function test_station_terminal_accepts_same_lot_until_full_and_rejects_the_third_scan(): void
     {
         $worker = $this->worker('70000023');
         $unit = $this->unit('DUPLICATE-LOT-UNIT', material: true);
@@ -518,9 +518,12 @@ class StationTerminalWorkTest extends TestCase
         $first = [...$scan, 'operation' => (string) Str::uuid()];
         $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('status', 'material_saved');
         $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('replayed', true);
-        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
-            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '该批次/条码已绑定到当前工序，请勿重复扫描。');
         $this->assertSame('1.0000', $unit->components()->installed()->sole()->quantity);
+        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'material_saved');
+        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
+            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '该物料在本工序已绑齐或将超出 BOM 需求量，请勿重复扫描。');
+        $this->assertSame(2.0, (float) $unit->components()->installed()->sum('quantity'));
     }
 
     public function test_work_codes_do_not_spend_or_depend_on_the_badge_guess_quota(): void

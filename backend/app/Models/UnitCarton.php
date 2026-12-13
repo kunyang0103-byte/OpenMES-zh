@@ -22,6 +22,8 @@ class UnitCarton extends Model
 
     public const STATUS_CLOSED = 'closed';
 
+    public const STATUS_CANCELLED = 'cancelled';
+
     protected $fillable = [
         'carton_no',
         'work_order_id',

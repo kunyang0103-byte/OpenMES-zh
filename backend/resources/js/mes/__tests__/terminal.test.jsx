@@ -181,22 +181,82 @@ describe('fixed station terminal', () => {
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body).items[0].value).toBe('19.5');
     });
 
-    it('reports the selected installed component binding from the quick bad-part dialog', async () => {
+    it('按批绑定预填唯一缺料量，提交四位小数和所选代料审批，完工前仍可撤销误绑', async () => {
+        const material = { id: 11, code: 'M-11', revision: 'A', installed: 1.1, required: 1.2345 };
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [material],
+            substitute_approvals: [{ id: 18, label: '替代批次批准单' }] } };
+        await mountTerminal(state, (path, options) => {
+            if (path.endsWith('/action')) {
+                const { kind } = JSON.parse(options.body);
+                state.job = { ...state.job, next: { kind: 'finish' }, materials: [{ ...material, installed: material.required }],
+                    installed_components: kind === 'material' ? [
+                        { id: 33, identifier: 'LOT-33', quantity: '0.1345', can_undo_mistake: true },
+                        { id: 34, identifier: 'PART-34', quantity: '1', can_undo_mistake: false },
+                    ] : [] };
+                return Response.json({ status: 'material_saved', job: state.job });
+            }
+        });
+        await click('按批录入数量');
+        const quantity = container.querySelector('input[name="quantity"]');
+        expect(quantity.value).toBe('0.1345');
+        expect(quantity.checkValidity()).toBe(true);
+        await write('input[name="quantity"]', '0.13456');
+        expect(quantity.checkValidity()).toBe(false);
+        await write('input[name="quantity"]', '0.1345');
+        await write('[aria-label="物料绑定"] input[name="code"]', 'LOT-33');
+        const approval = container.querySelector('select[name="substitute_approval_id"]');
+        expect(approval.options[0].textContent).toBe('默认主料 / 自动匹配代料');
+        approval.value = '18';
+        await click('绑定批次');
+        const path = '/station-terminal/action';
+        expect(JSON.parse(calls(path)[0][1].body)).toMatchObject({ kind: 'material', code: 'LOT-33', quantity: '0.1345', substitute_approval_id: 18 });
+        expect(container.querySelectorAll('[aria-label="已装组件"] button')).toHaveLength(1);
+        await click('撤销误绑');
+        expect(JSON.parse(calls(path)[1][1].body)).toMatchObject({ kind: 'unbind_mistake', component_id: 33, reason: '现场误扫撤销' });
+    });
+
+    it('未装坏件必须选择锁定 BOM 物料并附带版本', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11', revision: 'A' }] } }, (path) => {
+            if (path.endsWith('/bad-part')) return data({ id: 31 });
+        });
+        await click('快速报坏件');
+        const material = await until(() => container.querySelector('dialog[open] select[name="material"]'));
+        expect(material.required).toBe(true);
+        expect([...material.options].every((option) => option.value !== '')).toBe(true);
+        expect(container.textContent).toContain('误扫未坏请使用物料清单中的“撤销误绑”');
+        await write('dialog[open] input[name="quantity"]', '0.0001');
+        await write('dialog[open] textarea[name="reason"]', '外观破损');
+        await click('登记坏件');
+        expect(JSON.parse(calls('/station-terminal/inline/bad-part')[0][1].body)).toMatchObject({
+            material_id: 11, material_revision: 'A', quantity: '0.0001', defect_reason: '外观破损',
+        });
+    });
+
+    it('快速报坏件自动选中唯一在装件', async () => {
         await mountTerminal({ job: { ...jobBase, installed_components: [{ id: 94, identifier: 'P2-A-M02', quantity: '2.0000' }] } }, (path) => {
             if (path.endsWith('/bad-part')) return data({ id: 31, removed_component_id: 94 });
         });
         await click('快速报坏件');
         const select = await until(() => container.querySelector('dialog[open] select'));
-        await act(async () => {
-            select.value = '94';
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-        });
+        expect(select.value).toBe('94');
+        expect(container.querySelector('dialog[open] [name="material"]')).toBeNull();
         await write('dialog[open] textarea[name="reason"]', '螺纹破损');
         await click('登记坏件');
         const [call] = calls('/station-terminal/inline/bad-part');
         expect(JSON.parse(call[1].body)).toEqual({
             unit_id: 7, step: 4, cycle: 2, release: 41, component_binding_id: 94, defect_reason: '螺纹破损', defect_category: null,
         });
+    });
+
+    it('非主操的 IPQC 复核人可提交已保存的 NG 冻结', async () => {
+        const inspection = sheet({ rows: [measurement('21', 'ok')], gate: { ng_ipqc_items: [reference] } });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = true;
+        inspection.ipqc_items = [measurement('24', 'ng')];
+        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } }, (path) => {
+            if (path.endsWith('/inspection/ng-hold')) return data({ hold_id: 9 });
+        });
+        await click('提交 NG 冻结并登记异常');
+        expect(calls('/station-terminal/inline/inspection/ng-hold')).toHaveLength(1);
     });
 
     it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
@@ -1067,6 +1127,19 @@ describe('固定终端作业边界', () => {
         expect(container.textContent).toContain('正在处理上一次扫码，请稍候');
         expect(calls('/station-terminal/scan')).toHaveLength(1);
         await act(async () => finish());
+    });
+
+    it('旧版包装路线封箱后仍可移出整机，仅可作废空箱', async () => {
+        const path = '/station-terminal/inline/packaging';
+        const job = { ...jobBase, next: { kind: 'finish', name: '请回扫本台实物 SN 确认包装完工。' } };
+        const packing = { unit: { serial_no: jobBase.serial }, package: { state: 'sealed', carton_id: 3 },
+            pallets: [], cartons: [{ id: 4, carton_no: '空箱四', qty: '0' }, { id: 5, carton_no: '箱五', qty: 1 }] };
+        await mountTerminal({ job }, (url) => url === path ? data(packing) : data({}));
+        await click('作废空箱');
+        expect(JSON.parse(calls(path + '/cartons/4/discard')[0][1].body)).toEqual({ unit_id: 7, step: 4, cycle: 2, release: 41 });
+        await write('[aria-label="包装入库"] input[name="reason"]', '整机装错箱');
+        await click('移出容器');
+        expect(JSON.parse(calls(path + '/unpack')[0][1].body)).toMatchObject({ unit_id: 7, reason: '整机装错箱' });
     });
 
     it('在岗包装从开托开箱到封装回扫与库位入库', async () => {

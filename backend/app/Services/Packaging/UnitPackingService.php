@@ -3,6 +3,7 @@
 namespace App\Services\Packaging;
 
 use App\Enums\PalletStatus;
+use App\Enums\ShipmentStatus;
 use App\Models\Batch;
 use App\Models\BatchStep;
 use App\Models\BomItem;
@@ -10,17 +11,20 @@ use App\Models\Material;
 use App\Models\MaterialAllocation;
 use App\Models\Pallet;
 use App\Models\SerialUnit;
+use App\Models\ShipmentItem;
 use App\Models\TemplateStep;
 use App\Models\UnitCarton;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\RouteRequirements;
 use App\Services\Material\LotPickingService;
 use App\Services\Material\MaterialAllocationService;
 use App\Services\Traceability\BindingException;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\BatchService;
 use App\Support\UnitSerialisation;
+use App\Sync\CollectionBroadcaster;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -338,20 +342,21 @@ class UnitPackingService
             // Read again under lock: two benches, or a scan racing the box's close,
             // must not both see room in the same carton or an open pallet.
             if ($unit->workOrder?->execution_release_id) {
-                Execution::order($unit->work_order_id, $operator);
+                Execution::order($unit->work_order_id, $operator, shiftSupport: true);
             }
-            $unit = SerialUnit::whereKey($unit->id)->lockForUpdate()->firstOrFail();
             $carton = $carton ? UnitCarton::whereKey($carton->id)->lockForUpdate()->firstOrFail() : null;
-            $pallet = $pallet ? Pallet::whereKey($pallet->id)->lockForUpdate()->firstOrFail() : null;
+            $palletId = $pallet?->id ?? $carton?->pallet_id;
+            $pallet = $palletId ? Pallet::whereKey($palletId)->lockForUpdate()->firstOrFail() : null;
+            $unit = SerialUnit::whereKey($unit->id)->lockForUpdate()->firstOrFail();
 
             $this->assertPackable($unit);
             $packStep = null;
             if ($unit->workOrder?->execution_release_id) {
                 $card = \App\Services\Execution\Execution::card($unit);
-                $packStep = \App\Services\Execution\RouteRequirements::packStep(\App\Services\Execution\Execution::plan($card->release_id));
+                $packStep = RouteRequirements::packStep(Execution::plan($card->release_id));
                 if ($packStep) {
                     \App\Services\Execution\Execution::authorize($operator, \App\Services\Execution\Execution::OPERATE);
-                    $workstationId = app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $packStep, $operator, $workstationId);
+                    $workstationId = app(\App\Services\Execution\StationAssignments::class)->at($unit, $card, $packStep, $operator, $workstationId, shiftSupport: true);
                     if (! $carton && ! $pallet && ! $unit->carton_id && ! $unit->pallet_id) {
                         $pallet = $this->palletForScan($unit, $operator, $workstationId);
                     }
@@ -380,7 +385,6 @@ class UnitPackingService
                 $unit->refresh();
             }
 
-            $pallet ??= $carton?->pallet;
             // A closed or shipped pallet takes nothing more, not even through a box still on it.
             if ($pallet && $packStep && $pallet->batch_id && $unit->batch_id && $pallet->batch_id !== $unit->batch_id) {
                 throw new BindingException('该托盘已关联其他生产批次，请使用本批次托盘。');
@@ -448,6 +452,89 @@ class UnitPackingService
         return $unit;
     }
 
+    /** Lock in the same order as loading. Recheck membership after waiting for the locks. */
+    public function lockForRecovery(SerialUnit $unit): array
+    {
+        $units = SerialUnit::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id);
+        $snapshot = (clone $units)->findOrFail($unit->id);
+        $carton = $snapshot->carton_id ? UnitCarton::where('tenant_id', $unit->tenant_id)
+            ->lockForUpdate()->findOrFail($snapshot->carton_id) : null;
+        $palletId = $snapshot->pallet_id ?? $carton?->pallet_id;
+        $pallet = $palletId ? Pallet::where('tenant_id', $unit->tenant_id)->lockForUpdate()->findOrFail($palletId) : null;
+        $locked = $units->lockForUpdate()->findOrFail($unit->id);
+        Execution::require($locked->carton_id === $snapshot->carton_id && $locked->pallet_id === $snapshot->pallet_id
+            && (! $carton?->pallet_id || $carton->pallet_id === $palletId), '包装容器已变更，请刷新后重试。');
+
+        return [$locked, $carton, $pallet];
+    }
+
+    public function isLoaded(?UnitCarton $carton, ?Pallet $pallet): bool
+    {
+        if (! $carton && ! $pallet) {
+            return false;
+        }
+        $tenantId = $carton?->tenant_id ?? $pallet?->tenant_id;
+
+        return ShipmentItem::where('tenant_id', $tenantId)->whereNotNull('loaded_at')
+            ->whereHas('shipment', fn ($q) => $q->where('tenant_id', $tenantId)->where('status', '!=', ShipmentStatus::Cancelled))
+            ->where(function ($q) use ($carton, $pallet) {
+                if ($carton) {
+                    $q->orWhere('carton_id', $carton->id);
+                }
+                if ($pallet) {
+                    $q->orWhere('pallet_id', $pallet->id);
+                }
+            })->exists();
+    }
+
+    public function unpackUnit(SerialUnit $unit, User $operator, string $reason, ?int $workstationId = null): SerialUnit
+    {
+        return DB::transaction(function () use ($unit, $operator, $reason, $workstationId) {
+            $reason = trim($reason);
+            Execution::require($reason !== '', '移出容器必须填写原因。');
+            abort_unless($unit->tenant_id === $operator->tenant_id && $unit->work_order_id, 404);
+            Execution::order($unit->work_order_id, $operator, lock: true, shiftSupport: true);
+            [$unit, $carton, $pallet] = $this->lockForRecovery($unit);
+            Execution::require($unit->status !== SerialUnit::STATUS_SHIPPED && ! $unit->shipped_at
+                && ! $carton?->isShipped() && $pallet?->status !== PalletStatus::Shipped, '已发运的整机不能移出包装容器。');
+            Execution::require($unit->packed_at || $carton || $pallet, '该整机尚未包装。');
+            foreach ([$carton, $pallet] as $container) {
+                abort_if($workstationId !== null && $container?->active_workstation_id !== null
+                    && (int) $container->active_workstation_id !== $workstationId, 409, '请选择当前工位的包装箱或托盘。');
+            }
+            $card = DB::table('execution_cards')->where('serial_unit_id', $unit->id)->first();
+            Execution::require(! $card || ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists(),
+                '请先撤销成品入库，再移出包装容器。');
+            Execution::require(! $this->isLoaded($carton, $pallet), '请先从发运装车单卸下后再移出容器。');
+
+            // A finish scan for the old package cannot confirm its replacement.
+            if ($card && ($pack = RouteRequirements::packStep(Execution::plan($card->release_id)))) {
+                DB::table('station_terminal_step_state')->where('card_id', $card->id)->where('step_no', $pack['number'])
+                    ->where('cycle', Execution::stepCycle($card, $pack['number']))->whereNotNull('finish_requested_by')
+                    ->update(['finish_requested_by' => null, 'finish_session' => null]);
+            }
+
+            // Keep seals intact: closing a container already booked its packaging.
+            // Scrap already reduced the counts, retaining links only for traceability.
+            if ($unit->status !== SerialUnit::STATUS_SCRAPPED) {
+                $carton?->update(['qty' => max(0, $carton->qty - 1)]);
+                $pallet?->update(['qty' => max(0, $pallet->qty - 1)]);
+            }
+            $unit->update(['carton_id' => null, 'pallet_id' => null, 'packed_at' => null]);
+            if ($pallet) {
+                $pallet->recomputeQualityStatus();
+                CollectionBroadcaster::flush($pallet);
+            }
+            $this->serials->recordStep($unit, $operator, null, [
+                'workstation_id' => $workstationId ?? $operator->workstation_id,
+                'parameters' => ['event' => 'unpacked', 'carton_no' => $carton?->carton_no, 'pallet_no' => $pallet?->pallet_no, 'reason' => $reason],
+                'notes' => $reason,
+            ]);
+
+            return $unit->fresh();
+        });
+    }
+
     private function palletForScan(SerialUnit $unit, User $operator, int $station): Pallet
     {
         $candidate = Pallet::where('work_order_id', $unit->work_order_id)->where('status', PalletStatus::Open)
@@ -478,6 +565,10 @@ class UnitPackingService
     private function countOnPackingStep(SerialUnit $unit, User $operator): void
     {
         $step = $this->packingStepFor($unit->work_order_id, $unit->batch_id);
+        // Moving an already counted unit to new packaging does not produce another piece.
+        if ($step && $unit->history()->where('parameters->event', 'unpacked')->exists()) {
+            return;
+        }
         if (! $step) {
             $notReached = $unit->work_order_id ? BatchStep::query()
                 ->where('kind', TemplateStep::KIND_PACKING)
@@ -564,9 +655,11 @@ class UnitPackingService
         if ($pallet && $workOrder && $pallet->work_order_id && $pallet->work_order_id !== $workOrder->id) {
             throw new BindingException(__('Pallet :no belongs to another work order.', ['no' => $pallet->pallet_no]));
         }
-        UnitCarton::where('active_by_id', $operator->id)->update(['active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+        UnitCarton::where('tenant_id', $operator->tenant_id)->where('active_by_id', $operator->id)
+            ->update(['active_by_id' => null, 'activated_at' => null]);
 
         return UnitCarton::create([
+            'tenant_id' => $operator->tenant_id,
             'work_order_id' => $workOrder?->id ?? $pallet?->work_order_id,
             'pallet_id' => $pallet?->id,
             'status' => UnitCarton::STATUS_OPEN,
@@ -577,6 +670,31 @@ class UnitPackingService
         ]);
     }
 
+    public function discardEmptyCarton(UnitCarton $carton, User $operator): void
+    {
+        DB::transaction(function () use ($carton, $operator) {
+            $carton = UnitCarton::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($carton->id);
+            Execution::require($carton->isOpen() && ! $carton->isShipped() && ! $carton->units()->exists(), '仅可作废未封箱的空箱。');
+            $carton->update(['status' => UnitCarton::STATUS_CANCELLED, 'pallet_id' => null,
+                'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+        });
+    }
+
+    /** Called inside the close transaction. Lock open cartons before their pallet. */
+    public function lockPalletForClose(Pallet $pallet): Pallet
+    {
+        $open = $pallet->cartons()->where('tenant_id', $pallet->tenant_id)->where('status', UnitCarton::STATUS_OPEN);
+        $ids = $open->orderBy('id')->lockForUpdate()->pluck('id');
+        $pallet = Pallet::where('tenant_id', $pallet->tenant_id)->where('work_order_id', $pallet->work_order_id)
+            ->where('batch_id', $pallet->batch_id)->lockForUpdate()->findOrFail($pallet->id);
+        if ($pallet->isOpen() && $ids->isNotEmpty()) {
+            $pallet->cartons()->whereKey($ids)->where('status', UnitCarton::STATUS_OPEN)->whereDoesntHave('units')
+                ->update(['pallet_id' => null, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
+        }
+
+        return $pallet;
+    }
+
     /** @throws BindingException on an empty carton - a box with nothing in it has no label to print */
     public function closeCarton(UnitCarton $carton, User $operator): UnitCarton
     {
@@ -584,6 +702,9 @@ class UnitPackingService
             // Under lock: the station's auto-close and a click on "Close" may land
             // together, and the box's packaging is booked once.
             $carton = UnitCarton::whereKey($carton->id)->lockForUpdate()->firstOrFail();
+            if ($carton->status === UnitCarton::STATUS_CANCELLED) {
+                throw new BindingException('已作废的包装箱不能封箱。');
+            }
             if (! $carton->isOpen()) {
                 return $carton;
             }
@@ -605,8 +726,16 @@ class UnitPackingService
     public function assignCartonToPallet(UnitCarton $carton, Pallet $pallet, User $operator, ?int $workstationId = null): UnitCarton
     {
         return DB::transaction(function () use ($carton, $pallet, $operator, $workstationId) {
+            $carton = UnitCarton::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($carton->id);
+            $pallet = Pallet::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($pallet->id);
+            if ($carton->status === UnitCarton::STATUS_CANCELLED || $carton->isShipped()) {
+                throw new BindingException('已作废或已发运的包装箱不能装托。');
+            }
             if (! $pallet->isOpen()) {
                 throw new BindingException(__('Pallet :no is not open.', ['no' => $pallet->pallet_no]));
+            }
+            if ($pallet->batch_id && $carton->units()->whereNotNull('batch_id')->where('batch_id', '!=', $pallet->batch_id)->exists()) {
+                throw new BindingException('同一托盘仅限混装同一批次的成品。');
             }
             if ($carton->pallet_id === $pallet->id) {
                 return $carton;
@@ -628,8 +757,9 @@ class UnitPackingService
             // Only the units not yet on this pallet count and get a history row:
             // one may have been scanned straight onto it before the box was placed.
             $arriving = $carton->units()->where(fn ($q) => $q->whereNull('pallet_id')->orWhere('pallet_id', '!=', $pallet->id))->get();
-            if ($arriving->isNotEmpty()) {
-                $pallet->increment('qty', $arriving->count());
+            $pieces = $arriving->where('status', '!=', SerialUnit::STATUS_SCRAPPED)->count();
+            if ($pieces > 0) {
+                $pallet->increment('qty', $pieces);
                 \App\Sync\CollectionBroadcaster::flush($pallet);
             }
 
@@ -686,6 +816,7 @@ class UnitPackingService
      */
     public function markCartonShipped(UnitCarton $carton, ?User $actor = null, ?\DateTimeInterface $at = null): int
     {
+        Execution::require($carton->status !== UnitCarton::STATUS_CANCELLED, '已作废的包装箱不能发运。');
         app(\App\Services\Execution\SalesDispatchService::class)->assertShippingDocument(null, $carton);
         if ($carton->shipped_at === null) {
             $carton->update(['shipped_at' => $at ?? now()]);

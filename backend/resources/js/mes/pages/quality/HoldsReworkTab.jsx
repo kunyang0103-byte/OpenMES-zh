@@ -59,7 +59,7 @@ const scrapActions = [
     { title: '回收件质量拒收', path: (body) => `/salvage/${body.binding_id}/reject`, signed: true, fields: [bindingField, reason] },
 ];
 
-const holdLabels = { process_inspection: '检验 NG', ipqc: '巡检冻结', test: '测试 NG', bad_part: '坏件冻结', rework: '返工冻结' };
+const holdLabels = { process_inspection: '检验 NG', ipqc: '巡检冻结', test: '测试 NG', fqc: '终检冻结', bad_part: '坏件冻结', rework: '返工冻结' };
 const unitStatuses = { shipped: '已发运', scrapped: '已报废', blocked: '已冻结', ready: '待生产', in_progress: '生产中', packed: '已包装', active: '生产中' };
 const reworkStatuses = { open: '待认领', claimed: '修复中', awaiting_retest: '待复测', closed: '已关闭' };
 
@@ -101,9 +101,7 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
         { key: 'action', label: '操作', sortable: false, render: (row) => (
             ['ipqc', 'process_inspection'].includes(row.kind) ? <Button variant="secondary" onClick={() => setAction({
                 title: '解冻', subject: `冻结 #${row.id} · ${row.reason}`, path: '/holds/clear', signed: true,
-                fields: row.kind === 'process_inspection'
-                    ? [serialField, clearDispositionField, concessionRefField, { ...reason, label: '解冻原因' }]
-                    : [serialField, { ...reason, label: '解冻原因' }],
+                fields: [serialField, clearDispositionField, concessionRefField, { ...reason, label: '解冻原因' }],
                 fixed: { hold_id: row.id },
             })}>解冻</Button> : <span className="mes-muted">按原处置流程解除</span>
         ) },

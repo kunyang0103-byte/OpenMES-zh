@@ -9,6 +9,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 工位和流转卡支持四位小数用料、代料审批和误绑撤销。仓库可查看每笔签收的可退数量，核销或退料后可按剩余需求补发。
+- 流转卡支持恢复作业、分步回扫最终 SN、封箱后上托、移出整机和作废空箱。内部追溯可展开实际用料树。
+- 坏件单可作废、关联已装新件并选择复检依据关闭。质检员可登记 IPQC 复检、按审批让步解冻，或在 FQC 终检时打回返工。
 - 计划员可为工单关联 ERP 项目和多个任务号。仓库可按整单或任务预览、打印和导出备料清单。ERP 已出库批次回传后可在线边扫码签收，避免重复扣库。详见[操作指南](docs/erp-warehouse-handoff-guide.md)和 [API 契约](docs/mes-v2-api-contract.md#erp-preparation-and-warehouse-handoff)。
 - Work orders support ERP projects and multiple jobs. Warehouse staff can preview, print and export preparation lists. Imported ERP issues enter the line-side receipt queue without a second inventory deduction.
 - 工位终端常驻显示 SOP 分栏，操作员可边作业边查看指导图。点开缩略图后，可在灯箱中缩放、拖动和切换原图。

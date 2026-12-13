@@ -294,6 +294,7 @@ class ExecutionController extends Controller
             ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
             ->where('t.work_order_id', $order->id)->latest('t.id')
             ->get(['t.id', 't.release_id', 't.substitute_approval_id', 't.actual_revision', 't.material_lot_id', 't.issued_by', 't.reference', 'l.lot_number', 'l.status as lot_state', 'd.status as document_state',
+                't.voucher_line_id', 't.replacement_case_id',
                 't.quantity', 't.received_qty', 't.supplemented_qty', 't.written_off_qty', 't.returned_qty', 't.signed_at']);
         $adjustments = DB::table('execution_transfer_adjustments as a')->join('users as u', 'u.id', '=', 'a.recorded_by')
             ->whereIn('transfer_id', $rows->pluck('id'))->orderBy('a.id')->get(['a.transfer_id', 'a.kind', 'a.quantity', 'a.reference', 'a.reason', 'a.created_at', 'u.name as person'])

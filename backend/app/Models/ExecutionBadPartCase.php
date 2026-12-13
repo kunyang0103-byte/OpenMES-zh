@@ -32,6 +32,7 @@ class ExecutionBadPartCase extends Model
         return [
             'quantity' => 'decimal:4',
             'replacement_binding_ids' => 'array',
+            'verified_pass_id' => 'integer',
             'quarantine_scanned_at' => 'datetime',
             'reported_at' => 'datetime',
             'reinstalled_at' => 'datetime',

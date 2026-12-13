@@ -13,6 +13,7 @@ class StationWorkScanRequest extends FormRequest
             'code' => ['required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
             'operation' => 'required|uuid',
             'unit' => 'sometimes|integer|min:1',
+            'substitute_approval_id' => 'sometimes|nullable|integer|min:1',
             'step' => 'required_with:unit|integer|min:1',
             'cycle' => 'required_with:unit|integer|min:1',
             'release' => 'required_with:unit|integer|min:1',

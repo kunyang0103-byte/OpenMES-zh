@@ -39,11 +39,17 @@ const commands = {
     return: '产线退料', extra: '发起超领申请', approve: '审批超领申请', substitute: '登记替代料',
     quality: '质量确认替代料', revoke: '撤销替代料批准',
 };
-const qty = (value) => Number(value ?? 0).toFixed(3);
-const round = (value) => Math.round(value * 1000) / 1000;
+const qty = (value) => Number(value ?? 0).toFixed(4).replace(/0$/, '');
+const round = (value) => Math.round(value * 10000) / 10000;
+const netIssued = (line) => round(Number(line.qty_issued ?? 0) - Number(line.qty_written_off ?? 0) - Number(line.qty_returned ?? 0));
+const pendingIssue = (line) => round(Number(line.qty_requested) - netIssued(line));
+const returnBlocked = (row) => row.returnable_qty !== undefined && Number(row.returnable_qty) <= 0;
 const normalizeLot = (value) => String(value ?? '').replace(/\s+/g, '').toUpperCase();
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
-const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+const errorText = (error) => {
+    const message = Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+    return /\p{Script=Han}/u.test(message) ? message : '操作未完成，请核对发料单状态和物料数量后重试。';
+};
 const orderLink = (id) => `/orders/${id}`;
 const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_by) !== String(user?.id);
 const canSign = (row, user) => !row.signed_at && isOtherIssuer(row, user);
@@ -54,7 +60,7 @@ const transferRemaining = (row) => row.signed_at ? round(Number(row.received_qty
 
 function Status({ value }) {
     const tone = ['discrepancy', 'cancelled'].includes(value) ? 'danger' : ['closed', 'received'].includes(value) ? 'ok' : 'info';
-    return <Badge tone={tone}>{statusLabels[value] ?? value}</Badge>;
+    return <Badge tone={tone}>{statusLabels[value] ?? '状态未知'}</Badge>;
 }
 
 function crossLine(station, voucherLineId) {
@@ -123,7 +129,7 @@ function ProductionRequest({ onCreated }) {
         intervalMs: 0, enabled: Boolean(selected), deps: [selected?.id],
     });
     const plan = route.data?.data?.route;
-    const bom = plan?.direct_bom ?? plan?.bom ?? [];
+    const bom = (plan?.direct_bom ?? plan?.bom ?? []).filter((row) => row.supply_mode !== 'supplier_provided');
     const voucherLine = route.data?.data?.order?.line;
     const stationsById = new Map((route.data?.data?.workstations ?? []).map((station) => [String(station.id), station]));
     const destinations = new Map((plan?.steps ?? []).map((step) => [String(step.number), {
@@ -187,8 +193,8 @@ function ProductionRequest({ onCreated }) {
                         <tbody>{bom.map((item, index) => <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
                             <td><StepDestination line={destinations.get(String(item.step)) ?? { step_no: item.step }} voucherLine={voucherLine} /></td>
                             <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}</td>
-                            <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min=".001" max="999999999999.999"
-                                step=".001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
+                            <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min="0.0001" max="999999999999.9999"
+                                step="0.0001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
                         </tr>)}</tbody>
                     </table>
                 </div></div>
@@ -236,8 +242,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     ) : '';
     const short = transfer && amount !== '' && Number(amount) < Number(transfer.quantity);
     const maximumIssue = selectedLot ? primary && !approval
-        ? Math.min(Number(selectedLot.quantity_available), round(Number(line.qty_requested) - Number(line.qty_issued)
-            + (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0))) : selectedLot.quantity_available : undefined;
+        ? Math.min(Number(selectedLot.quantity_available), pendingIssue(line)) : selectedLot.quantity_available : undefined;
 
     function changeLot(value, pickedTransfer = null) {
         setLot(value);
@@ -317,7 +322,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                 {matching.map((row) => <option key={row.id} value={row.id}>{row.reference ?? `#${row.id}`} · 发 {qty(row.quantity)}</option>)}
             </Select>}
             {!issuing && transfer && <p className="mes-numeric">仓库实发 {qty(transfer.quantity)} {line.uom}</p>}
-            <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '.001' : '0'} step=".001"
+            <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '0.0001' : '0'} step="0.0001"
                 max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => setAmount(event.target.value)} />
             {short && <InlineAlert tone="warning" title="实收短缺">
                 <span className="mes-numeric">发 {qty(transfer.quantity)} / 实收 {qty(amount)} / 差异 {qty(Number(transfer.quantity) - Number(amount))}</span>
@@ -334,6 +339,7 @@ function VoucherAction({ voucher, task, onSaved }) {
     const [busy, setBusy] = useState(false);
     const [values, setValues] = useState(() => ({
         reference: task.transfer ? newOperationId() : '',
+        quantity: task.kind === 'return' ? task.transfer.returnable_qty ?? '' : '',
         erp_voucher_no: voucher.erp_voucher_no ?? '', erp_sync_status: 'posted', erp_notes: voucher.erp_notes ?? '',
         scope: 'order', requires_quality: true, lineId: String(voucher.lines[0]?.id ?? ''),
     }));
@@ -413,7 +419,8 @@ function VoucherAction({ voucher, task, onSaved }) {
                 <p className="mes-numeric">原发料批次 {transfer.lot} · 发料 {qty(transfer.quantity)}</p>
                 {field('lot', '扫描原发料批次', { required: true, scanner: true, maxLength: 100 })}
                 {field('quantity', kind === 'return' ? '退料数量' : '处理数量', {
-                    required: true, type: 'number', min: '.001', step: '.001', max: kind === 'return' ? transferRemaining(transfer) : transferShortage(transfer),
+                    required: true, type: 'number', min: '0.0001', step: '0.0001',
+                    max: kind === 'return' ? transfer.returnable_qty ?? transferRemaining(transfer) : transferShortage(transfer),
                 })}
                 {field('reference', '处理凭据编号', { required: true, maxLength: 100 })}
             </>}
@@ -430,15 +437,15 @@ function VoucherAction({ voucher, task, onSaved }) {
                 {field('reason', '例外关闭原因（选填）', { maxLength: 1500 })}
             </>}
             {kind === 'cancel' && <InlineAlert tone="warning" title={`取消未发料的单据 ${voucher.voucher_no}`} />}
-            {kind === 'extra' && <>{materialChoice}{field('quantity', '超领数量', { required: true, type: 'number', min: '.001', step: '.001' })}</>}
+            {kind === 'extra' && <>{materialChoice}{field('quantity', '超领数量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}</>}
             {kind === 'approve' && <p>以{side === 'engineering' ? '工艺' : '质量'}身份审批 #{extra.id}，数量 {qty(extra.quantity)}。申请原因：{extra.reason}</p>}
             {kind === 'substitute' && <>
                 {materialChoice}
                 <Select label="批准范围" {...useValue('scope')}><option value="order">仅本工单</option><option value="long">同版本长期有效</option></Select>
                 {field('actual_material_code', '替代物料编码', { required: true, maxLength: 100 })}
                 {field('actual_revision', '替代物料版本', { maxLength: 80 })}
-                {field('primary_quantity', '原料折算量', { required: true, type: 'number', min: '.001', step: '.001' })}
-                {field('actual_quantity', '替代料用量', { required: true, type: 'number', min: '.001', step: '.001' })}
+                {field('primary_quantity', '原料折算量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}
+                {field('actual_quantity', '替代料用量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}
                 {field('valid_from', '生效日期', { required: true, type: 'date' })}
                 {field('valid_until', '失效日期', { required: values.scope === 'order', type: 'date', min: values.valid_from })}
                 {field('engineering_reference', '工艺批准依据', { required: true, maxLength: 150 })}
@@ -544,6 +551,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const receive = can('receiving.receive');
     const operate = can('execution.operate');
     const materialSign = can('execution.material_sign');
+    const canCancel = receive || ((operate || materialSign) && voucher.voucher_type !== 'auto_on_release');
     const engineer = can('execution.engineer');
     const quality = can('execution.quality');
     const [tab, setTab] = useState('differences');
@@ -587,9 +595,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>
             <span>{qty(line.qty_requested)} / {qty(line.qty_issued)} / {qty(line.qty_received)} / </span>
             <span className="whitespace-nowrap"><strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}</span>
-            <AnimatedProgressBar label="发料进度" value={Number(line.qty_issued)} max={Number(line.qty_requested)} />
+            {(Number(line.qty_written_off) > 0 || Number(line.qty_returned) > 0) &&
+                <div>已核销 {qty(line.qty_written_off)} · 已退 {qty(line.qty_returned)} · 待发 {qty(Math.max(0, pendingIssue(line)))}</div>}
+            <AnimatedProgressBar label="发料进度" value={netIssued(line)} max={Number(line.qty_requested)} />
             <AnimatedProgressBar label="签收进度" value={Number(line.qty_received)} max={Number(line.qty_requested)} />
-            {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">{line.discrepancy_reason}</div>}
+            {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">
+                {line.discrepancy_reason === 'Received quantity is below the issued quantity.' ? '实收数量少于发料数量。' : line.discrepancy_reason}
+            </div>}
         </div> },
         { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => (
             <div className="mes-numeric" key={row.id}>
@@ -602,8 +614,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             </div>
         )) },
         { key: 'actions', label: '扫码', sortable: false, nowrap: true, render: (line) => <div className="mes-button-row">
-            {receive && !closed && Number(line.qty_requested) > Number(line.qty_issued)
-                - (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0) &&
+            {receive && !closed && pendingIssue(line) > 0 &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
             {materialSign && !closed && (line.execution_transfers ?? []).some((row) => canSign(row, user)) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
@@ -615,11 +626,16 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'quantity', label: '原发数量', numeric: true, nowrap: true, render: (row) => qty(row.quantity) },
         { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true, nowrap: true,
             render: (row) => qty(tab === 'differences' ? transferShortage(row) : transferRemaining(row)) },
+        ...(tab === 'returns' ? [{ key: 'returnable_qty', label: '可退数量', numeric: true, nowrap: true,
+            render: (row) => row.returnable_qty === undefined ? '—' : qty(row.returnable_qty) }] : []),
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {tab === 'differences' && materialSign && !closed && isOtherIssuer(row, user) &&
                 <Button variant="secondary" onClick={() => action('supplement', { transfer: row })}>补签</Button>}
             {tab === 'differences' && receive && !closed && <Button className="whitespace-nowrap" variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
-            {tab === 'returns' && receive && <Button variant="secondary" onClick={() => action('return', { transfer: row })}>登记退料</Button>}
+            {tab === 'returns' && receive && <>
+                <Button variant="secondary" disabled={returnBlocked(row)} onClick={() => action('return', { transfer: row })}>登记退料</Button>
+                {returnBlocked(row) && <small className="mes-muted">已被在制整机投用或占用，请先撤销误绑或完结在制</small>}
+            </>}
         </div> },
     ];
     const extraColumns = [
@@ -636,7 +652,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const substituteColumns = [
         { key: 'label', label: '批准范围和折算' },
         { key: 'valid_until', label: '有效期', render: (row) => `${row.valid_from} 至 ${row.valid_until ?? '长期'}` },
-        { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'active' ? 'ok' : 'warning'}>{substituteStatuses[row.status] ?? row.status}</Badge> },
+        { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'active' ? 'ok' : 'warning'}>{substituteStatuses[row.status] ?? '状态未知'}</Badge> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {quality && row.status === 'pending_quality' && <Button variant="secondary" onClick={() => action('quality', { approval: row })}>质量确认</Button>}
             {(engineer || quality) && !row.revoked_at && <Button variant="secondary" onClick={() => action('revoke', { approval: row })}>撤销</Button>}
@@ -662,7 +678,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 <div>
                     <h2 style={{ fontSize: '1.35rem', fontWeight: 720 }}>发料单 <span className="mes-numeric">{voucher.voucher_no}</span></h2>
                     <div className="mes-button-row" style={{ marginTop: '.5rem' }}>
-                        <Badge tone="teal">{types[voucher.voucher_type] ?? voucher.voucher_type}</Badge>
+                        <Badge tone="teal">{types[voucher.voucher_type] ?? '其他发料单'}</Badge>
                         <Badge tone={voucher.priority === 'urgent' ? 'danger' : 'neutral'}>{voucher.priority === 'urgent' ? '紧急' : '普通'}</Badge>
                         <Status value={voucher.status} />
                     </div>
@@ -674,7 +690,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                         <Button variant="secondary" disabled={cancelled} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
                         <Button variant="secondary" disabled={closed || !anyIssued} onClick={() => action('close')}>关闭</Button>
                     </>}
-                    <Button variant="secondary" disabled={!receive || anyIssued || closed}
+                    <Button variant="secondary" disabled={!canCancel || anyIssued || closed}
                         title={anyIssued ? '已有发料记录，不能取消' : undefined} onClick={() => action('cancel')}>取消</Button>
                 </div>
             </header>

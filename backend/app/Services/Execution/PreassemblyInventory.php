@@ -288,6 +288,19 @@ class PreassemblyInventory
         app(UnitProductionService::class)->station($unit, $row->step_no, $station, $actor, true);
         DB::table(self::BINDINGS)->where('id', $row->id)->update(['rework_id' => $rework->id,
             'detached_by' => $actor->id, 'detached_at' => now(), 'detach_reason' => $reason]);
+        $step = Execution::unitStep(Execution::plan($card->release_id), $row->step_no);
+        $sequence = app(StationActionSequence::class);
+        $record = $sequence->record($card, $step);
+        $codes = $record['stock_feeders'][$row->feeder_key] ?? [];
+        if (in_array($row->code, $codes, true)) {
+            $remaining = array_values(array_diff($codes, [$row->code]));
+            if ($remaining === []) {
+                unset($record['stock_feeders'][$row->feeder_key]);
+            } else {
+                $record['stock_feeders'][$row->feeder_key] = $remaining;
+            }
+            $sequence->write($card, $step, $record);
+        }
         app(ComponentRecoveryService::class)->recordStockRemoval($row->id, $actor);
         Execution::event($unit, $actor, 'stock_preassembly_removed', ['reference' => $row->code, 'step' => $row->step_no,
             'feeder' => $row->feeder_key, 'ticket' => $rework->id, 'reason' => $reason], $station);

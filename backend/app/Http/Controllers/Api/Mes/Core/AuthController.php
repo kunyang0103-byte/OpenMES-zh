@@ -233,6 +233,8 @@ class AuthController extends Controller
             'default_ui' => config('execution.default_ui'),
             'locale' => app()->getLocale(),
             'station_binding' => $binding,
+            'badge_assigned' => DB::table('station_badges')->where('tenant_id', $user->tenant_id)
+                ->where('user_id', $user->id)->whereNotNull('fingerprint')->exists(),
         ];
 
         return [...$data, 'user' => $data];

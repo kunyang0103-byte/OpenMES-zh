@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { MotionConfig } from 'motion/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BadPartClosedLoopTab from '../pages/quality/BadPartClosedLoopTab.jsx';
+import FqcQueueTab from '../pages/quality/FqcQueueTab.jsx';
 import HoldsReworkTab from '../pages/quality/HoldsReworkTab.jsx';
 import IqcTab from '../pages/quality/IqcTab.jsx';
 import QualityPage from '../pages/quality/QualityPage.jsx';
@@ -111,6 +112,18 @@ describe('质量工作台', () => {
         expect(container.textContent).not.toContain('访问受限');
     });
 
+    it('仅有车间主管权限时可进入坏件闭环作废单据', async () => {
+        mockApi(({ path }) => {
+            if (path === `${base}/me`) return { id: 6, permissions: ['execution.supervise'], roles: [] };
+            if (path === `${quality}/bad-parts`) return [{ id: 9, case_no: 'BP-009', status: 'registered' }];
+            throw new Error(`意外请求 ${path}`);
+        });
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, '/quality?tab=bad-parts');
+        await waitFor(() => button('作废坏件单'));
+        expect(button('+ 登记坏件')).toBeUndefined();
+        expect(button('复检关闭')).toBeUndefined();
+    });
+
     it('质量账号登记原装件并确认隔离，工位可由案件的工序自动确定', async () => {
         const path = `${quality}/bad-parts`;
         let row;
@@ -137,6 +150,102 @@ describe('质量工作台', () => {
         await change(await waitFor(() => field('待处理隔离库位')), 'QUAR-01');
         await submit(field('待处理隔离库位'));
         expect(container.querySelector('ol [aria-current="step"]').textContent).toContain('发起紧急补发单');
+    });
+
+    it.each(['registered', 'quarantined', 'reissue_requested'])('坏件处于 %s 时允许填写原因作废', async (status) => {
+        const path = `${quality}/bad-parts`;
+        let row = { id: 9, case_no: 'BP-009', status };
+        mockApi(({ path: requested }) => {
+            if (requested === path) return [row];
+            if (requested === `${path}/9/cancel`) return row = { ...row, status: 'cancelled' };
+        });
+        await mount(<BadPartClosedLoopTab />);
+        await click(button('作废坏件单'));
+        expect(field('作废原因').required).toBe(true);
+        await change(field('作废原因'), '  重复登记  ');
+        await click(button('确认作废'));
+        expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
+            { path: `${path}/9/cancel`, body: { reason: '重复登记' } },
+        ]);
+        expect(button('作废坏件单')).toBeUndefined();
+    });
+
+    it('复装后无可用巡检工序时，保留凭据录入并隐藏 IPQC 复检表单', async () => {
+        mockApi(() => [{ id: 8, case_no: 'BP-008', status: 'reinstalled', serial_unit_id: 11, step_no: 3,
+            close_ipqc_step_no: null, eligible_close_evidences: [] }]);
+        await mount(<BadPartClosedLoopTab />);
+        await waitFor(() => field('记录 ID'));
+        expect(field('IPQC 复检说明')).toBeFalsy();
+        expect(button('登记 IPQC 复检合格')).toBeUndefined();
+    });
+
+    it('复用已装批次，按返工复检工序登记 IPQC，再选择合格依据关闭', async () => {
+        const path = `${quality}/bad-parts`;
+        let row = { id: 8, case_no: 'BP-008', status: 'reissued', serial_unit_id: 11, step_no: 3,
+            candidate_replacement_bindings: [{ id: 51, identifier: 'LOT-51', quantity: '0.0012' }] };
+        mockApi(({ path: requested }) => {
+            if (requested === path) return [row];
+            if (requested === `${path}/8/reinstall`) return row = { ...row, status: 'reinstalled', close_ipqc_step_no: 5, eligible_close_evidences: [] };
+            if (requested === `${quality}/ipqc`) {
+                row = { ...row, eligible_close_evidences: [
+                    { type: 'reinspection_id', id: 6, label: '本轮巡检合格' },
+                    { type: 'verified_pass_id', id: 18, label: '工序完工合格' },
+                ] };
+                return { id: 6 };
+            }
+            if (requested === `${path}/8/close`) return row = { ...row, status: 'closed' };
+        });
+        await mount(<BadPartClosedLoopTab />);
+        expect(button('作废坏件单')).toBeUndefined();
+        const binding = container.querySelector('input[name="replacement_binding_ids"]');
+        expect(field('本批数量').step).toBe('0.0001');
+        await click(binding);
+        expect(field('新件条码 / 批号')).toBeFalsy();
+        await change(field('复装说明'), '已回扫');
+        await click(button('复装绑定新件'));
+        expect(field('记录 ID')).toBeTruthy();
+        await change(field('IPQC 复检说明'), '密封性合格');
+        await click(button('登记 IPQC 复检合格'));
+        const select = await waitFor(() => container.querySelector('select[name="evidence"]'));
+        expect(select.value).toBe('reinspection_id:6');
+        expect(field('记录 ID')).toBeFalsy();
+        await change(select, 'verified_pass_id:18');
+        await click(button('复检关闭'));
+        expect(requests.filter(({ method }) => method === 'POST').map(({ path, body }) => [path, body])).toEqual([
+            [`${path}/8/reinstall`, { replacement_binding_ids: [51], repair_notes: '已回扫' }],
+            [`${quality}/ipqc`, { unit_id: 11, step: 5, passed: true, notes: '密封性合格' }],
+            [`${path}/8/close`, { verified_pass_id: 18 }],
+        ]);
+        expect(button('复检关闭')).toBeUndefined();
+    });
+
+    it('终检打回只列出已完成的非包装工序，提交后关闭抽屉并刷新队列', async () => {
+        const onChange = vi.fn();
+        let rejected = false;
+        mockApi(({ path }) => {
+            if (path === `${quality}/fqc-queue`) return rejected ? [] : [{ card_id: 3, unit_id: 12, sn: 'SN-12', work_order_id: 7 }];
+            if (path === `${base}/orders/7/traveler`) return {
+                route: { fqc: ['核对铭牌'], steps: [{ number: 1, name: '装配' }, { number: 2 }, { number: 3, traveler: { pack_to_stock: true } }] },
+                steps: [{ number: 1, state: 'completed' }, { number: 2, state: 'waiting' }, { number: 3, state: 'completed' }],
+            };
+            if (path === `${quality}/fqc/reject`) {
+                rejected = true;
+                return { rework_id: 5 };
+            }
+        });
+        await mount(<FqcQueueTab onChange={onChange} />);
+        await click(await waitFor(() => !button('签署 FQC 放行')?.disabled && button('签署 FQC 放行')));
+        await click(container.querySelector('dialog[open] details summary'));
+        expect([...field('返工工序').options].map((option) => option.value)).toEqual(['1']);
+        expect(button('确认清单并进入签署').disabled).toBe(true);
+        await change(field('打回原因'), '铭牌不符');
+        await click(button('确认打回返工'));
+        expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
+            { path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '铭牌不符' } },
+        ]);
+        expect(onChange).toHaveBeenCalledTimes(1);
+        await waitFor(() => !container.querySelector('dialog[open]'));
+        expect(container.textContent).toContain('暂无待放行整机');
     });
 
     it('提交两个补发批次和安装工位后显示复检关闭操作', async () => {
@@ -330,8 +439,8 @@ describe('质量工作台', () => {
         expect(requests.some(({ path }) => path === `${quality}/iqc/4/disposition`)).toBe(true);
     });
 
-    it('supports concession disposition with required concession_ref when clearing process_inspection holds, while omitting both on standard clear', async () => {
-        const holds = [{ id: 19, card_id: 7, kind: 'process_inspection', step_no: 10, reason: '压降临界值' }];
+    it.each(['process_inspection', 'ipqc'])('%s 标准解冻省略让步参数，受控让步须提交审批单号', async (kind) => {
+        const holds = [{ id: 19, card_id: 7, kind, step_no: 10, reason: '压降临界值' }];
         let sentPayload = null;
         mockApi(({ path, body }) => {
             if (path === `${quality}/holds`) return holds;

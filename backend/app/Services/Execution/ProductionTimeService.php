@@ -23,9 +23,10 @@ class ProductionTimeService
             Execution::require((int) $run->workstation_id === $station, '计时属于当前认领的实际工位。');
             $newShift = ! $this->sameShift($run, $window);
             if ($newShift || $run->state === 'handoff') {
-                Execution::require($newShift && $mode === 'scan', '请由下一班在本工位扫码接续。');
-                $this->close($run, $now, 'shift_end');
-                app(StepCrew::class)->close($this->crewForPass($pass), $actor, 'shift_end', $now);
+                Execution::require($mode === 'scan', $newShift ? '请由下一班在本工位扫码接续。' : '请在本工位扫码恢复交接中的作业。');
+                $reason = $newShift ? 'shift_end' : 'handoff_takeover';
+                $this->close($run, $now, $reason);
+                app(StepCrew::class)->close($this->crewForPass($pass), $actor, $reason, $now);
                 $action = 'takeover';
             } elseif ($run->state === 'active') {
                 if ($this->open($run->id)->where('user_id', $actor->id)->exists()) {

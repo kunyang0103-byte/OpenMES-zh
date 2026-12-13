@@ -81,12 +81,18 @@ class StationTerminalExecution
             Execution::require(isset($data['unit'], $data['step'], $data['cycle']), $notFound);
             $unit = $this->lockUnit($data['unit'], $station, $actor, $data['step']);
             $job = $this->requireStep($unit, $station, $actor, $data, $session);
+            if (($job['next']['kind'] ?? null) !== 'material' && $job['mine']) {
+                $compact = strtoupper(str_replace(' ', '', $scan));
+                Execution::require(! collect($job['installed_components'] ?? [])->contains(fn ($component) => $component['lot_number'] !== null
+                    && strtoupper(str_replace(' ', '', $component['lot_number'])) === $compact),
+                    '该物料在本工序已绑齐或将超出 BOM 需求量，请勿重复扫描。');
+            }
             Execution::require(in_array($job['next']['kind'] ?? null, ['material', 'store'], true), $notFound);
             if ($job['next']['kind'] === 'store') {
                 return $this->store($unit, $job, $station, $actor, $scan);
             }
 
-            return $this->material($unit, $job, $station, $actor, $scan, 1, $session);
+            return $this->material($unit, $job, $station, $actor, $scan, 1, $session, $data['substitute_approval_id'] ?? null);
         }
         $desk = $this->work->desk($station, $actor, session: $session);
         if (($desk['job']['mine'] ?? false) && $desk['job']['unit'] !== $found->id) {
@@ -108,7 +114,7 @@ class StationTerminalExecution
                 $target = $this->lockUnit($desk['job']['unit'], $station, $actor);
                 $job = $this->requireStep($target, $station, $actor, $desk['job'], $session);
 
-                return $this->material($target, $job, $station, $actor, $scan, 1, $session);
+                return $this->material($target, $job, $station, $actor, $scan, 1, $session, $data['substitute_approval_id'] ?? null);
             }
         }
         if ((int) $found->workOrder?->line_id !== (int) $station->line_id
@@ -272,6 +278,15 @@ class StationTerminalExecution
             return $this->inspectionAction($unit, $job, $station, $actor, $data, $session, $request->attributes->get('stationTerminal'),
                 $request->attributes->get('inspectionPhotoUpload'));
         }
+        if ($data['kind'] === 'unbind_mistake') {
+            Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
+            $component = $unit->components()->where('tenant_id', $actor->tenant_id)
+                ->whereRelation('batchStep', 'step_number', $job['step'])->findOrFail($data['component_id']);
+            $this->trace->unbindComponent($component, $actor, trim((string) ($data['reason'] ?? '')) ?: '现场误扫撤销',
+                $station->id, shiftSupport: true, restoreQuota: true);
+
+            return $this->result('material_saved', '已撤销误绑批次并恢复领料余量。', $unit, $job);
+        }
         if ($data['kind'] === 'cancel_finish') {
             Execution::require($job['finish_requested'], '当前工序没有本人的待完工请求。');
             StationTerminalWork::stepState($station, $card, $step)
@@ -307,7 +322,7 @@ class StationTerminalExecution
         }
         switch ($data['kind']) {
             case 'material':
-                return $this->material($unit, $job, $station, $actor, $data['code'], (float) $data['quantity'], $session);
+                return $this->material($unit, $job, $station, $actor, $data['code'], (float) $data['quantity'], $session, $data['substitute_approval_id'] ?? null);
             case 'store':
                 return $this->store($unit, $job, $station, $actor, $data['code']);
             case 'manual':
@@ -387,7 +402,8 @@ class StationTerminalExecution
     private function inspectionAction(SerialUnit $unit, array $job, Workstation $station, User $actor, array $data, string $session, StationTerminal $terminal, ?InspectionPhotoUpload $photo): array
     {
         $checker = ($data['kind'] === 'inspection_sign' && in_array($data['role'], ['mutual', 'supervisor'], true))
-            || ($data['kind'] === 'inspection_record' && ($data['inspector_role'] ?? 'self') === 'ipqc');
+            || ($data['kind'] === 'inspection_record' && ($data['inspector_role'] ?? 'self') === 'ipqc')
+            || ($data['kind'] === 'inspection_ng_hold' && $this->canHoldIpqc($job));
         $heldPhoto = $job['mode'] === 'inspection_hold' && in_array($data['kind'],
             ['inspection_photo', 'inspection_invalidate_photo', 'inspection_issue_token', 'inspection_ng_hold'], true);
         Execution::require($this->mayChangeInspection($job, $checker, $heldPhoto), __('Scan the unit before changing or signing its inspection.'));
@@ -434,8 +450,14 @@ class StationTerminalExecution
         $job = $this->work->forUnit($unit, $station, $actor, (int) $focus['step'], $session);
         abort_unless($job && $job['step'] === (int) $focus['step'] && $job['cycle'] === (int) $focus['cycle']
             && $job['release'] === (int) $focus['release'], 409, __('The unit or operation focus has changed.'));
+        $checker = $checker || (request()->routeIs('mes-inline.ng-hold') && $this->canHoldIpqc($job));
         abort_unless($this->mayChangeInspection($job, $checker, $heldPhoto && $job['mode'] === 'inspection_hold'),
             403, __('Scan the unit before changing or signing its inspection.'));
+    }
+
+    private function canHoldIpqc(array $job): bool
+    {
+        return ($job['next']['can_ipqc'] ?? false) && ! empty($job['inspection']['gate']['ng_ipqc_items']);
     }
 
     private function mayChangeInspection(array $job, bool $checker, bool $heldPhoto): bool
@@ -472,7 +494,7 @@ class StationTerminalExecution
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
             ->lockForUpdate()->find($token['unit_id']);
         Execution::require($unit && $order->line_id === $station->line_id && $unit->serial_no === $token['serial']
-            && $order->execution_release_id === $token['release_id'] && $token['expires_at'] > now()->timestamp, $rescan);
+            && $token['expires_at'] > now()->timestamp, $rescan);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         $label = $this->labels->record($card);
@@ -494,7 +516,9 @@ class StationTerminalExecution
             ->whereNull('ended_at')->whereNull('superseded_at')->where('shift_ends_at', '>', now())->exists()) {
             return $this->result('recorded', '工单准备已确认，请先完成在制设备作业，再重新扫描实物 SN。');
         }
-        Execution::require($job['waiting'] === null, $job['waiting'] ?? '');
+        if ($job['waiting'] !== null) {
+            return $this->result('recorded', '工单准备已确认，'.$job['waiting']);
+        }
         $this->labels->confirm($unit, $station->id, $unit->serial_no, $actor, shiftSupport: true);
 
         return $this->startJob($unit, $card, $step, $job, $station, $actor, $session);
@@ -526,11 +550,28 @@ class StationTerminalExecution
         return $this->result('issued', $issue ? 'SN 已登记。打印并粘贴标签后回扫实物。' : '过程码已登记。扫码开始本工序。', $unit);
     }
 
-    private function material(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity, string $session): array
+    private function material(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity, string $session, ?int $substituteApprovalId = null): array
     {
         Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
+        if ($substituteApprovalId === null && $job['substitute_approvals']->isNotEmpty()) {
+            $lot = MaterialLot::where('tenant_id', $actor->tenant_id)
+                ->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', $code))])->first();
+            if ($lot) {
+                $revision = app(MaterialHandoffService::class)->revision($lot);
+                $direct = collect(Execution::directBom(Execution::plan($job['release'])))->contains(fn ($line) => $line['step'] === $job['step']
+                    && (int) $line['id'] === $lot->material_id
+                    && $line['revision'] === $revision && Execution::requiresMaterialBinding($line));
+                if (! $direct) {
+                    $matches = $job['substitute_approvals']->where('actual_material_id', $lot->material_id)
+                        ->whereStrict('actual_revision', $revision);
+                    Execution::require($matches->count() <= 1, '该批次匹配多条替代批准，请在「按批录入数量」中选择替代批准编号。');
+                    $substituteApprovalId = $matches->first()['id'] ?? null;
+                }
+            }
+        }
         try {
             $this->trace->bindComponent($unit, $code, $actor, [
+                'substitute_approval_id' => $substituteApprovalId,
                 'workstation_id' => $station->id, 'step_number' => $job['step'], 'quantity' => $quantity, 'reject_duplicate' => true,
             ], shiftSupport: true);
         } catch (BindingException $exception) {

@@ -4,6 +4,8 @@ namespace App\Services\Execution;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionMaterialVoucher;
 use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
@@ -288,6 +290,8 @@ class WorkOrderPlanService
             });
             if ($target === 0) {
                 app(MaterialVoucherService::class)->cancelUnissuedReleaseVouchers($order, $input['reason']);
+            } else {
+                app(MaterialVoucherService::class)->adjustUnissuedReleaseVouchers($order, $target, $input['reason']);
             }
         });
     }
@@ -296,13 +300,13 @@ class WorkOrderPlanService
     {
         Execution::authorize($actor, Execution::QUALITY);
         Execution::require($unit->work_order_id === $order->id, '整机与所选工单不匹配。');
-        $card = Execution::card($unit);
         $data = ['approval_reference' => $input['approval_reference'], 'approved_by_name' => $input['approved_by_name'],
             'approved_on' => $input['approved_on'], 'reason' => $input['reason']];
 
-        DB::transaction(function () use ($order, $unit, $card, $data, $actor) {
+        DB::transaction(function () use ($order, $unit, $data, $actor) {
             $order = Execution::order($order->id, $actor);
-            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
+            $card = Execution::card($unit);
             $existing = DB::table('execution_scrap_decisions')->where('original_card_id', $card->id)->first();
             if ($existing) {
                 Execution::require(array_intersect_key((array) $existing, $data) == $data, '该整机已登记另一份批准依据。');
@@ -317,6 +321,28 @@ class WorkOrderPlanService
                 && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '整机已有包装、入库或发运记录，须先按企业流程完成撤回。');
             DB::table('execution_scrap_decisions')->insert(['original_card_id' => $card->id, ...$data,
                 'recorded_by' => $actor->id, 'created_at' => now()]);
+            // Interrupting the card also checks out all open StepCrew members.
+            app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
+            app(StationAssignments::class)->interrupt($card);
+            DB::table('execution_identifiers')->where('tenant_key', $unit->tenant_id ?? 0)->where('serial_unit_id', $unit->id)
+                ->whereNotNull('reserved_step_no')->delete();
+            DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')
+                ->update(['status' => 'cancelled', 'closed_at' => now(), 'updated_at' => now()]);
+            $cases = ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                ->where('serial_unit_id', $unit->id)->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
+                ->orderBy('id')->lockForUpdate()->get();
+            foreach ($cases as $case) {
+                $reason = '整机报废：'.$data['reason'];
+                $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                    ->where('bad_part_case_id', $case->id)->whereNotIn('status', [ExecutionMaterialVoucher::CANCELLED, ExecutionMaterialVoucher::CLOSED])
+                    ->lockForUpdate()->first();
+                // Already issued stock must remain available to warehouse reconciliation.
+                if ($voucher && ! app(MaterialVoucherService::class)->hasIssuedMaterial($voucher)) {
+                    $voucher->update(['status' => ExecutionMaterialVoucher::CANCELLED, 'cancelled_reason' => $reason]);
+                }
+                $case->update(['status' => ExecutionBadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+                Execution::event($unit, $actor, 'bad_part_cancelled', ['case_id' => $case->id, 'reason' => $reason]);
+            }
             app(SerialTraceService::class)->scrapUnit($unit, $actor, $data['reason']);
             Execution::event($unit, $actor, 'enterprise_scrap_decision_recorded', ['reference' => $data['approval_reference']]);
 

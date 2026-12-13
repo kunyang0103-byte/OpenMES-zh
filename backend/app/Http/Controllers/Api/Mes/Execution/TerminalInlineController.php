@@ -262,14 +262,20 @@ class TerminalInlineController
         $data = $request->validated();
         $unit = $this->packTarget($request, $station, lock: true);
         $command = $request->command();
-        if ($command !== 'put-away') {
+        if (! in_array($command, ['put-away', 'unpack', 'carton-discard'], true)) {
             $this->goods->assertPackable($unit);
         }
         [$carton, $pallet] = $this->packingContainers($request, $unit, $station, $container);
+        if ($command === 'carton-discard') {
+            $this->packing->discardEmptyCarton($carton, $actor);
+
+            return ExecutionJson::success(['discarded_carton_id' => $carton->id, 'print_jobs' => []]);
+        }
         $result = match ($command) {
             'cartons' => $this->openCarton($request, $unit, $pallet, $station),
             'pallets' => $this->openPallet($unit, $station, $request, $data['code'] ?? null),
             'scan-unit' => $this->scanUnit($unit, $data['serial'], $carton, $pallet, $station, $request),
+            'unpack' => $this->packing->unpackUnit($unit, $actor, $data['reason'], $station->id),
             'carton-pallet' => $this->packing->assignCartonToPallet($carton, $pallet, $actor, $station->id),
             'carton-close' => $this->packing->closeCarton($carton, $actor),
             'pallet-close' => $this->closePallet($pallet),
@@ -294,12 +300,13 @@ class TerminalInlineController
         return ExecutionJson::success([...$body, 'print_jobs' => $jobs], in_array($command, ['cartons', 'pallets'], true) ? 201 : 200);
     }
 
-    private function packingContainers(ExecutionRequest $request, SerialUnit $unit, Workstation $station, ?int $target): array
+    private function packingContainers(ExecutionRequest $request, SerialUnit $unit, Workstation $station, ?int $target, bool $replay = false): array
     {
         $data = $request->validated();
         $command = $request->command();
         $cartonId = match ($command) {
-            'carton-pallet', 'carton-close' => $target,
+            'carton-pallet', 'carton-close', 'carton-discard' => $target,
+            'unpack' => $unit->carton_id,
             'put-away', 'scan-unit' => $data['carton_id'] ?? $unit->carton_id,
             default => null,
         };
@@ -312,13 +319,18 @@ class TerminalInlineController
         }
         $palletId = match ($command) {
             'pallet-close' => $target,
+            'unpack' => $unit->pallet_id ?? $carton?->pallet_id,
             'put-away', 'scan-unit' => $data['pallet_id'] ?? $carton?->pallet_id ?? $unit->pallet_id,
             default => $data['pallet_id'] ?? null,
         };
         $pallets = Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
             ->where('batch_id', $unit->batch_id);
-        $pallet = $palletId ? (clone $pallets)->lockForUpdate()->findOrFail($palletId) : null;
+        $closing = $command === 'pallet-close' && ! $replay;
+        $pallet = $palletId ? (clone $pallets)->when(! $closing, fn ($q) => $q->lockForUpdate())->findOrFail($palletId) : null;
         if ($pallet) {
+            if ($closing) {
+                $pallet = $this->packing->lockPalletForClose($pallet);
+            }
             $this->assertPackingBench($request, $unit, $station, $pallet);
             abort_if(in_array($command, ['pallet-close', 'put-away'], true)
                 && (int) ($unit->pallet_id ?? $carton?->pallet_id) !== $pallet->id, 409, 'The pallet does not contain the focused unit.');
@@ -376,17 +388,17 @@ class TerminalInlineController
             return;
         }
         if ($command === 'bad-part-inline') {
-            $unit = OrderTravelerController::unit($request->user(), (int) $data['unit_id']);
+            $unit = OrderTravelerController::unit($request->user(), (int) $data['unit_id'], shiftSupport: true);
             $card = Execution::card($unit);
             $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
-            app(StationAssignments::class)->at($unit, $card, $step, $request->user(), $station->id);
+            app(StationAssignments::class)->at($unit, $card, $step, $request->user(), $station->id, shiftSupport: true);
 
             return;
         }
         if ($command === 'put-away') {
             // The receipt is scoped to the original session. A posted package has already released ownership.
             Execution::authorize($request->user(), Execution::OPERATE);
-            $unit = OrderTravelerController::unit($request->user(), $data['unit_id'], lock: true);
+            $unit = OrderTravelerController::unit($request->user(), $data['unit_id'], lock: true, shiftSupport: true);
             $this->qualifyPacking($unit, $station, $request);
             $card = Execution::card($unit);
             OrderTravelerController::checkFocus($card, $data);
@@ -395,7 +407,15 @@ class TerminalInlineController
         } else {
             $unit = $this->packTarget($request, $station, lock: true);
         }
-        $this->packingContainers($request, $unit, $station, $request->route('carton') ?? $request->route('pallet'));
+        if ($command === 'carton-discard') {
+            // The original session's receipt identifies the carton after its bench was cleared.
+            abort_unless((int) $request->route('carton') === ($saved['discarded_carton_id'] ?? null), 409);
+            UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+                ->where('status', UnitCarton::STATUS_CANCELLED)->findOrFail($saved['discarded_carton_id']);
+
+            return;
+        }
+        $this->packingContainers($request, $unit, $station, $request->route('carton') ?? $request->route('pallet'), replay: true);
         if (in_array($command, ['cartons', 'pallets'], true)) {
             $model = $command === 'cartons' ? UnitCarton::class : Pallet::class;
             $container = $model::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
@@ -421,7 +441,12 @@ class TerminalInlineController
         $actor = $request->user();
         Execution::authorize($actor, Execution::OPERATE);
         $putAway = $request->command() === 'put-away';
-        $unit = OrderTravelerController::unit($actor, $request->validated('unit_id'), $lock && ! $putAway);
+        $unpack = $request->command() === 'unpack';
+        $unit = OrderTravelerController::unit($actor, $request->validated('unit_id'), $lock && ! $putAway && ! $unpack, shiftSupport: true);
+        if ($lock && $unpack) {
+            Execution::order($unit->work_order_id, $actor, lock: true, shiftSupport: true);
+            [$unit] = $this->packing->lockForRecovery($unit);
+        }
         if ($lock && $putAway) {
             $unit = $this->goods->lockPackage($unit, $actor)->find($unit->id);
             abort_unless($unit, 404);
@@ -432,7 +457,7 @@ class TerminalInlineController
         OrderTravelerController::checkFocus($card, $data);
         $pack = RouteRequirements::packStep(Execution::plan($card->release_id));
         abort_unless($pack && (! isset($data['step']) || (int) $data['step'] === $pack['number']), 409);
-        app(StationAssignments::class)->at($unit, $card, $pack, $actor, $station->id);
+        app(StationAssignments::class)->at($unit, $card, $pack, $actor, $station->id, shiftSupport: true);
         $requiresOwner = ! StationTerminalWork::usesLaborClock($pack);
         if ($requiresOwner || $putAway) {
             $session = hash('sha256', $request->header('X-Station-Session'));
@@ -473,7 +498,7 @@ class TerminalInlineController
     {
         if ($pallet->status !== PalletStatus::Closed) {
             abort_unless($pallet->isOpen() && ($pallet->units()->exists() || $pallet->cartons()->where('qty', '>', 0)->exists())
-                && ! $pallet->cartons()->where('status', UnitCarton::STATUS_OPEN)->exists(), 409, 'Pack units and close all cartons before closing the pallet.');
+                && ! $pallet->cartons()->where('status', UnitCarton::STATUS_OPEN)->exists(), 409, '请先装入整机并关闭所有包装箱后再封托。');
             Pallet::whereKey($pallet->id)->update(['status' => PalletStatus::Closed, 'active_by_id' => null, 'active_workstation_id' => null, 'activated_at' => null]);
             $pallet->refresh();
             $this->packing->palletClosed($pallet);
@@ -558,7 +583,7 @@ class TerminalInlineController
         $queue = $this->printQueue($request)->where('operation_id', $this->printJobId($type, $container));
         $row = (clone $queue)->lockForUpdate()->firstOrFail();
         $job = json_decode($row->result, true, flags: JSON_THROW_ON_ERROR);
-        $unit = OrderTravelerController::unit($request->user(), $job['unit_id']);
+        $unit = OrderTravelerController::unit($request->user(), $job['unit_id'], shiftSupport: true);
         $this->qualifyPacking($unit, $station, $request);
 
         return [$queue, $job];
@@ -570,7 +595,7 @@ class TerminalInlineController
         $card = Execution::card($unit);
         $pack = RouteRequirements::packStep(Execution::plan($card->release_id));
         abort_unless($pack, 404);
-        app(StationAssignments::class)->at($unit, $card, $pack, $request->user(), $station->id);
+        app(StationAssignments::class)->at($unit, $card, $pack, $request->user(), $station->id, shiftSupport: true);
     }
 
     public function printLabel(Request $request, string $type, int $container, string $format)
@@ -581,10 +606,10 @@ class TerminalInlineController
         abort_unless(in_array($type, ['carton', 'pallet'], true) && in_array($format, ['pdf', 'zpl'], true), 404);
         $record = $this->printQueue($request)->where('operation_id', $this->printJobId($type, $container))->firstOrFail();
         $job = json_decode($record->result, true, flags: JSON_THROW_ON_ERROR);
-        $this->qualifyPacking(OrderTravelerController::unit($actor, $job['unit_id']), $station, $request);
+        $this->qualifyPacking(OrderTravelerController::unit($actor, $job['unit_id'], shiftSupport: true), $station, $request);
         $model = $type === 'pallet' ? Pallet::class : UnitCarton::class;
         $row = $model::where('tenant_id', $actor->tenant_id)->findOrFail($container);
-        $order = Execution::order($row->work_order_id, $actor, lock: false);
+        $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: true);
         abort_unless((int) $order->line_id === (int) $station->line_id && $this->container($row)['status'] === 'closed', 404);
         $request->query->remove('template');
         $labels = app(LabelPrintController::class);

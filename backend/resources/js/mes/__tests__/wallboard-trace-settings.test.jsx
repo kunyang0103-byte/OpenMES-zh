@@ -619,6 +619,20 @@ describe('整机追溯', () => {
         expect(container.textContent.match(/BP-LINKED/g) ?? []).toHaveLength(hasRework ? 1 : 0);
     });
 
+    it('内部序列号查询默认展开嵌套用料视图并保留平铺清单', async () => {
+        const child = { id: 21, identifier: 'LOT-21', name: '密封件', quantity: '0.1234' };
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=SN-21&type=serial`);
+            return ok({ type: 'serial', unit: { id: 7, sn: 'SN-21' }, materials: [child],
+                material_tree: [{ id: 20, name: '装配模组', identifier: 'PART-20', children: [child] }] });
+        }, { path: '/trace?q=SN-21&type=serial', permissions: ['view work orders'] });
+        expect(container.textContent).not.toContain('密封件');
+        await click('装配模组');
+        expect(container.textContent).toContain('密封件');
+        await click('平铺清单');
+        expect(container.querySelector('table[aria-label="用料清单"]').textContent).toContain('LOT-21');
+    });
+
     it('searches with internal query parameters and links the result to its order', async () => {
         await mount(<TracePage />, (url) => {
             expect(url).toBe(`${apiRoot}/trace/search?q=WO-12&type=work_order`);

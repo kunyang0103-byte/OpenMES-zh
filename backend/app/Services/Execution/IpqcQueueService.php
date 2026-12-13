@@ -344,7 +344,8 @@ class IpqcQueueService
     private function hasUnrelatedHold(Collection $holds, object $work): bool
     {
         foreach ($holds as $hold) {
-            if ($hold->kind === 'test' || $hold->id === $work->inspection_hold_id) {
+            if ($hold->kind === 'test' || $hold->id === $work->inspection_hold_id
+                || ($hold->kind === 'fqc' && $hold->card_id === $work->card_id && $hold->step_no === $work->test_step)) {
                 continue;
             }
             if ($work->inspection_hold_id && $hold->card_id === $work->card_id
@@ -370,15 +371,19 @@ class IpqcQueueService
             'needs_mutual_sign' => false, 'relevant' => false, 'recorder' => $self->first()?->recorded_by,
             'updated_at' => max($results->max('updated_at'), $results->max('recorded_at'), $photos->max('uploaded_at'), $signatures->max('signed_at')),
         ];
+        $hold = $data['concessions']->get($key)?->first();
         $checks = $digests = $gates = [];
         foreach ($sheets as $action) {
             $id = $action['id'];
             $sheet = $action['parameters'];
             $values = $results->where('action_id', $id);
             $evidence = $photos->where('action_id', $id);
-            $digests[$id] = $this->inspections->digestFromRows($values, $evidence);
+            $digest = $this->inspections->digestFromRows($values, $evidence);
+            if ($hold) {
+                $digests[$id] = $this->inspections->digestFromRows($values, $evidence, selfOnly: true);
+            }
             $gates[$id] = $this->inspections->sheetChecks($action, $values, $evidence->pluck('item_id')->flip()->all(),
-                $signatures->where('action_id', $id), $digests[$id]);
+                $signatures->where('action_id', $id), $digest);
             $checks[$id] = ['actionable_ipqc' => 0, 'relevant' => in_array('mutual', InspectionDefinition::roles($sheet), true)];
             $recorded = $self->where('action_id', $id)->keyBy('item_id');
             $verified = $values->where('inspector_role', 'ipqc')->where('verdict', '!=', 'pending')->keyBy('item_id');
@@ -397,7 +402,6 @@ class IpqcQueueService
         }
 
         $conceded = [];
-        $hold = $data['concessions']->get($key)?->first();
         if ($hold) {
             $digest = $this->inspections->concessionDigest($hold, (int) $hold->inspection_cycle, $digests);
             if ($data['approvals']->get($hold->id, collect())->contains(fn ($signature) => $signature->card_id === $hold->card_id

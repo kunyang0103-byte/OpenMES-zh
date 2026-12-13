@@ -17,6 +17,7 @@ class VoucherRequest extends WarehouseRequest
         $permissions = match ($this->route()->getActionMethod()) {
             'prepList', 'exportPrepList' => MaterialPrepListService::VIEW_PERMISSIONS,
             'index', 'show' => [...MaterialPrepListService::VIEW_PERMISSIONS, Execution::OPERATE, Execution::ENGINEER, Execution::QUALITY],
+            'cancel' => [Permissions::RECEIVE, Execution::OPERATE, Execution::MATERIAL_SIGN],
             'receive', 'supplement' => [Execution::MATERIAL_SIGN],
             'store', 'createExtra' => [Execution::OPERATE, Execution::MATERIAL_SIGN],
             'extraRequests', 'substitutes' => [Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::ENGINEER, Execution::QUALITY, Permissions::RECEIVE],

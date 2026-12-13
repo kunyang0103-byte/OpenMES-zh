@@ -19,6 +19,7 @@ use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialPrepListService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Quality\MaterialLotStopService;
 use Illuminate\Database\Eloquent\Builder;
@@ -437,6 +438,18 @@ class MaterialVoucherController extends Controller
         $locations = $this->stepLocations($voucher, $lines, $actor);
         $unknownLocation = ['step_name' => null, 'step_stage' => null, 'step_responsible' => null, 'workstations' => [], 'step_location' => null];
         $lots = $this->availableLots($voucher, $lines, $approvals, $actor);
+        $writtenOff = $this->vouchers->writtenOffQuantities($voucher);
+        $posted = $documents->where('status', StockDocument::STATUS_POSTED)->keyBy('id');
+        $signedLots = MaterialLot::where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $transfers->whereNotNull('signed_at')->pluck('material_lot_id'))->get()->keyBy('id');
+        $inventory = $signedLots->isEmpty() ? null : app(StepMaterials::class)->forOrder($voucher->workOrder);
+        $consumables = $lines->pluck('is_consumable', 'id');
+        foreach ($transfers as $row) {
+            $lot = $signedLots->get($row->material_lot_id);
+            $row->is_consumable = $consumables->get($row->voucher_line_id);
+            $row->returnable_qty = $row->signed_at && $lot && $posted->has($row->stock_document_id)
+                ? $this->handoff->returnable($voucher->workOrder, $lot, $row, $inventory) : 0;
+        }
         $byLine = $transfers->groupBy('voucher_line_id');
 
         return [
@@ -446,6 +459,7 @@ class MaterialVoucherController extends Controller
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
                     'supply_mode', 'is_consumable'),
                 ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
+                'qty_written_off' => $writtenOff->get($line->id, '0.0000'),
                 'available_lots' => $lots->get($line->id, []),
                 'execution_transfers' => $byLine->get($line->id, collect()),
             ]),
@@ -534,13 +548,15 @@ class MaterialVoucherController extends Controller
     private function availableLots(Voucher $voucher, Collection $lines, Collection $approvals, User $actor): Collection
     {
         $candidates = MaterialLot::where('tenant_id', $actor->tenant_id)->where('status', MaterialLot::STATUS_RELEASED)
+            ->where(fn ($q) => $q->whereNull('expiry_date')->orWhereDate('expiry_date', '>=', today()))
             ->where('quantity_available', '>', 0)->whereNotIn('id', MaterialLotStopService::stoppedLots())
             ->whereHas('material', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
-            ->whereHas('warehouseStocks', fn ($q) => $q->where('warehouse_stocks.tenant_id', $actor->tenant_id)
-                ->whereColumn('warehouse_stocks.warehouse_id', 'material_lots.warehouse_id')->where('quantity', '>', 0))
+            ->withSum(['warehouseStocks as warehouse_balance' => fn ($q) => $q->where('warehouse_stocks.tenant_id', $actor->tenant_id)
+                ->whereColumn('warehouse_stocks.material_id', 'material_lots.material_id')
+                ->whereColumn('warehouse_stocks.warehouse_id', 'material_lots.warehouse_id')], 'quantity')
             ->when($voucher->warehouse_id, fn ($q, $warehouse) => $q->where('warehouse_id', $warehouse))
             ->whereIn('material_id', $lines->pluck('material_id')->merge($approvals->pluck('actual_material_id')))
-            ->orderBy('received_at')->orderBy('id')->get()->groupBy('material_id');
+            ->orderBy('received_at')->orderBy('id')->get()->where('warehouse_balance', '>', 0)->groupBy('material_id');
         $receipts = \App\Models\PurchaseReceipt::where('tenant_id', $actor->tenant_id)
             ->whereIn('inspection_id', $candidates->collapse()->pluck('inspection_id')->filter())
             ->pluck('material_revision', 'inspection_id');
@@ -560,7 +576,8 @@ class MaterialVoucherController extends Controller
                 }
 
                 return [
-                    ...$lot->only('id', 'lot_number', 'material_id', 'warehouse_id', 'quantity_available', 'supplier_lot_no'),
+                    ...$lot->only('id', 'lot_number', 'material_id', 'warehouse_id', 'supplier_lot_no'),
+                    'quantity_available' => min((float) $lot->quantity_available, (float) $lot->warehouse_balance),
                     'revision' => $revision, 'substitute_approval_ids' => $substitutes,
                 ];
             })->filter()->values();

@@ -254,7 +254,9 @@ class SalesDispatchService
         }
         Execution::require($actual->unique()->sort()->values()->all() === $rows->pluck('serial_unit_id')->sort()->values()->all()
             && $rows->every(fn ($r) => (bool) $r->active), '实际装车 SN 必须与有效销售发运清单完全一致。');
-        foreach ($rows->groupBy(fn ($r) => $r->work_order_id.':'.$r->warehouse_id) as $group) {
+        $groups = $rows->groupBy(fn ($r) => $r->work_order_id.':'.$r->warehouse_id)
+            ->sortBy(fn ($group) => [(int) $group->first()->work_order_id, (int) $group->first()->warehouse_id]);
+        foreach ($groups as $group) {
             $first = $group->first();
             $order = $this->shippingOrder($first->work_order_id, $actor, true);
             $stock = app(StockDocumentService::class);

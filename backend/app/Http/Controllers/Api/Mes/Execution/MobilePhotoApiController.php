@@ -69,14 +69,14 @@ class MobilePhotoApiController
 
         $unit = SerialUnit::where('tenant_id', $token->tenant_id)->findOrFail($token->serial_unit_id);
         $actor = User::where('tenant_id', $token->tenant_id)->findOrFail($token->created_by);
-        abort_unless(Execution::can($actor, Execution::OPERATE) && ! $actor->force_password_change, 401);
+        abort_unless((Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)) && ! $actor->force_password_change, 401);
         $card = Execution::card($unit);
         abort_unless((int) $card->id === (int) $token->card_id && Execution::stepCycle($card, $token->step_no) === (int) $token->cycle, 409);
         $step = Execution::unitStep(Execution::plan($card->release_id), $token->step_no);
         $sheet = collect(ProcessInspectionService::sheets(StationActionSequence::actions($step)))->firstWhere('id', $token->action_id);
         abort_unless($sheet && $token->station_id, 409);
         $this->inspection->context($unit, $token->step_no, $token->cycle, $token->action_id, $token->station_id, $actor,
-            shiftSupport: true, photoItem: $token->item_id);
+            shiftSupport: true, photoItem: $token->item_id, allowQuality: true);
 
         return [$token, $unit, $step, $this->inspection->item($sheet['parameters'], $token->item_id, photo: true)];
     }

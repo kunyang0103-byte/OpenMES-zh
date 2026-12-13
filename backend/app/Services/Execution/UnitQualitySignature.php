@@ -90,31 +90,32 @@ class UnitQualitySignature
 
     public function verifyBadge(User $actor, string $code): User
     {
-        $key = 'inspection-badge:'.$actor->id;
-        $this->limitAttempts($key);
-        $signer = app(StationBadgeAccess::class)->signingUser($actor->tenant_id, $code);
-        if (! $signer) {
-            throw ValidationException::withMessages(['badge_code' => 'Badge verification failed.']);
-        }
-        RateLimiter::clear($key);
+        return $this->limited('inspection-badge:'.$actor->id, function () use ($actor, $code) {
+            $signer = app(StationBadgeAccess::class)->signingUser($actor->tenant_id, $code);
+            if (! $signer) {
+                throw ValidationException::withMessages(['badge_code' => '工牌核验未通过。']);
+            }
 
-        return $signer;
+            return $signer;
+        });
     }
 
     public function verifyInspectionCredential(User $actor, int $signerId, string $method, string $credential): User
     {
-        $delegated = $signerId !== $actor->id;
-        $key = 'inspection-credential:'.$actor->id;
-        if ($delegated) {
-            $this->limitAttempts($key);
-        }
+        $verify = fn () => $this->inspectionSigner($actor, $signerId, $method, $credential);
+
+        return $signerId === $actor->id ? $verify() : $this->limited('inspection-credential:'.$actor->id, $verify);
+    }
+
+    private function inspectionSigner(User $actor, int $signerId, string $method, string $credential): User
+    {
         $signer = User::where('tenant_id', $actor->tenant_id)->find($signerId);
         if (! $signer || ! $signer->isUserAccount() || $signer->force_password_change
             || ! in_array($method, $this->inspectionMethods($signer), true)) {
             throw ValidationException::withMessages(['quality_credential' => '签名凭据核验未通过。']);
         }
         // signInspection resolves a new verifier for the supervisor. Reuse only this request's exact verification.
-        $secondary = ! $delegated && request()->routeIs('station-terminal.secondary-sign.execute');
+        $secondary = $signerId === $actor->id && request()->routeIs('station-terminal.secondary-sign.execute');
         if ($secondary && request()->attributes->has(self::SECONDARY_VERIFICATION)) {
             $this->assertSecondaryCredential($signer, $method, $credential);
 
@@ -123,9 +124,6 @@ class UnitQualitySignature
         $this->verifyCredential($signer, $method, $credential);
         if ($secondary) {
             request()->attributes->set(self::SECONDARY_VERIFICATION, $this->secondaryCredentialStamp($signer, $method, $credential));
-        }
-        if ($delegated) {
-            RateLimiter::clear($key);
         }
 
         return $signer;
@@ -247,7 +245,7 @@ class UnitQualitySignature
     {
         abort_unless($terminal->session_id && (int) $terminal->active_user_id === $operator->id
             && $terminal->tenant_id === $operator->tenant_id && $signer->tenant_id === $operator->tenant_id
-            && $signer->id !== $operator->id, 403);
+            && ($signer->id !== $operator->id || ($subject['role'] ?? null) === 'mutual'), 403);
 
         return ['terminal' => $terminal->id, 'session' => hash('sha256', $terminal->session_id),
             ...self::badgeStamp($signer), 'operator' => $operator->id, 'signer' => $signer->id, 'tenant' => $operator->tenant_id, 'subject' => $subject];
@@ -255,19 +253,42 @@ class UnitQualitySignature
 
     private function verifyCredential(User $actor, string $method, string $credential): void
     {
-        $key = 'quality-signature:'.$actor->id;
-        $this->limitAttempts($key);
-        $stored = $method === 'pin' ? $actor->pin : $actor->getAuthPassword();
-        if (! $stored || ! password_verify($credential, $stored)) {
-            throw ValidationException::withMessages(['quality_credential' => '个人凭据核验未通过。']);
-        }
-        RateLimiter::clear($key);
+        $this->limited('quality-signature:'.$actor->id, function () use ($actor, $method, $credential) {
+            $stored = $method === 'pin' ? $actor->pin : $actor->getAuthPassword();
+            if (! $stored || ! password_verify($credential, $stored)) {
+                throw ValidationException::withMessages(['quality_credential' => '个人凭据核验未通过。']);
+            }
+        });
     }
 
-    private function limitAttempts(string $key): void
+    private function limited(string $key, callable $verify): mixed
     {
-        if (RateLimiter::hit($key, self::LIMIT_SECONDS) > self::ATTEMPTS) {
-            throw ValidationException::withMessages(['quality_credential' => '核验尝试次数过多，请稍后重试。'])->status(429);
+        try {
+            if (RateLimiter::hit($key, self::LIMIT_SECONDS) > self::ATTEMPTS) {
+                throw ValidationException::withMessages(['quality_credential' => '核验尝试次数过多，请稍后重试。'])->status(429);
+            }
+            $result = $verify();
+        } catch (ValidationException $error) {
+            $store = config('cache.limiter') ?: config('cache.default');
+            if (config("cache.stores.$store.driver") === 'database'
+                && DB::connection(config("cache.stores.$store.connection")) === DB::connection()) {
+                $this->retainAttemptOnRollback($key);
+            }
+            throw $error;
+        }
+        RateLimiter::clear($key);
+
+        return $result;
+    }
+
+    private function retainAttemptOnRollback(string $key): void
+    {
+        // A rejected signature can roll back both a service savepoint and the outer command receipt.
+        if (DB::transactionLevel() > 0) {
+            DB::afterRollBack(function () use ($key) {
+                RateLimiter::hit($key, self::LIMIT_SECONDS);
+                $this->retainAttemptOnRollback($key);
+            });
         }
     }
 

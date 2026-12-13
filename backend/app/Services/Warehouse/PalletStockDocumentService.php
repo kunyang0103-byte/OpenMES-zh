@@ -100,6 +100,10 @@ class PalletStockDocumentService
                 }
 
                 $workOrder = $lockedPallet->workOrder;
+                // Controlled receipts and issues are posted against individual execution cards.
+                if ($workOrder?->execution_release_id !== null) {
+                    return null;
+                }
                 $quantity = $this->quantity($lockedPallet);
                 if (! $workOrder?->product_type_id || $quantity <= 0 || ! Warehouse::resolveDefault(Warehouse::KIND_FINISHED_GOODS)) {
                     return null;

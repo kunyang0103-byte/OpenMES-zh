@@ -41,7 +41,7 @@ class BadPartWorkflowService
 
         return DB::transaction(function () use ($payload, $actor, $reason, $category, $identifier) {
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($payload['serial_unit_id'] ?? 0);
-            $order = Execution::order($unit->work_order_id, $actor);
+            $order = Execution::order($unit->work_order_id, $actor, shiftSupport: true);
             $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($unit->id);
             $card = Execution::card($unit);
             Execution::require(! $unit->packed_at && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), 'Select an unpacked unit still in production.');
@@ -50,6 +50,7 @@ class BadPartWorkflowService
             $componentId = $payload['removed_component_id'] ?? $payload['component_id'] ?? null;
             $component = $componentId === null ? null : $unit->components()->where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($componentId);
             if ($component) {
+                Execution::require(! $component->restores_lot_quota, '已撤销的误扫记录不能登记为坏件。');
                 Execution::require(! BadPartCase::withTrashed()->where('tenant_id', $actor->tenant_id)->where('removed_component_id', $component->id)->exists(),
                     'This removed component already has a bad-part case.');
             }
@@ -87,7 +88,7 @@ class BadPartWorkflowService
             if ($component && ! $component->unbound_at) {
                 $station = $this->installationStation($card, $step, $payload);
                 $this->trace->unbindComponent($component, $actor, $reason, $station,
-                    qualityRegistration: Execution::can($actor, Execution::QUALITY));
+                    shiftSupport: true, qualityRegistration: Execution::can($actor, Execution::QUALITY));
             }
             $rework = Execution::openRework($card);
             if ($payload['raise_hold'] ?? false) {
@@ -122,6 +123,45 @@ class BadPartWorkflowService
                 'reported_at' => now(),
             ]);
             Execution::event($unit, $actor, 'bad_part_registered', ['case_id' => $case->id, 'removed_component_id' => $component?->id]);
+
+            return $case;
+        });
+    }
+
+    public static function canCancel(User $actor): bool
+    {
+        return Execution::can($actor, Execution::QUALITY) || Execution::can($actor, Execution::OPERATE)
+            || Execution::can($actor, Execution::SUPERVISE);
+    }
+
+    public function cancel(BadPartCase $case, string $reason, User $actor): BadPartCase
+    {
+        abort_unless(self::canCancel($actor), 403);
+        $reason = trim($reason);
+        Execution::require($reason !== '', '请填写坏件单作废原因。');
+
+        return DB::transaction(function () use ($case, $reason, $actor) {
+            $case = $this->lockCase($case, $actor);
+            if ($case->status === BadPartCase::CANCELLED) {
+                return $case;
+            }
+            Execution::require(in_array($case->status, [BadPartCase::REGISTERED, BadPartCase::QUARANTINED, BadPartCase::REISSUE_REQUESTED], true),
+                '仅未复装关闭的待处置坏件单可作废。');
+            if ($case->emergency_voucher_id) {
+                $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $case->work_order_id)
+                    ->where('bad_part_case_id', $case->id)->lockForUpdate()->firstOrFail();
+                if (! in_array($voucher->status, [Voucher::CANCELLED, Voucher::CLOSED], true)) {
+                    if ($this->vouchers->hasIssuedMaterial($voucher)) {
+                        Execution::require(! $this->vouchers->hasNetIssuedMaterial($voucher), '补发单已有在途实发物料，请先完成退料或核销再作废坏件单。');
+                        $voucher->update(['status' => Voucher::CLOSED, 'exception_reason' => $reason]);
+                    } else {
+                        $voucher->update(['status' => Voucher::CANCELLED, 'cancelled_reason' => $reason]);
+                    }
+                }
+            }
+            $case->update(['status' => BadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+            $unit = $case->serialUnit()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $case->work_order_id)->firstOrFail();
+            Execution::event($unit, $actor, 'bad_part_cancelled', ['case_id' => $case->id, 'reason' => $reason]);
 
             return $case;
         });
@@ -188,9 +228,12 @@ class BadPartWorkflowService
         return DB::transaction(function () use ($case, $payload, $actor) {
             $case = $this->lockCase($case, $actor);
             $entries = $payload['replacements'] ?? [$payload];
-            if (isset($payload['replacement_binding_ids'])) {
-                Execution::require(is_array($payload['replacement_binding_ids']), 'Select the installed replacement bindings.');
-                $entries = array_map(fn ($id) => ['replacement_binding_id' => $id], $payload['replacement_binding_ids']);
+            $ids = $payload['replacement_binding_ids'] ?? null;
+            if ($ids !== null) {
+                Execution::require(is_array($ids) && array_is_list($ids) && $ids !== [] && ! isset($payload['replacements'])
+                    && collect($ids)->every(fn ($id) => filter_var($id, FILTER_VALIDATE_INT) !== false && (int) $id > 0),
+                    '请选择已安装的新件绑定记录。');
+                $entries = array_map(fn ($id) => ['replacement_binding_id' => (int) $id], $ids);
             }
             Execution::require(is_array($entries) && array_is_list($entries) && $entries !== []
                 && collect($entries)->every(fn ($entry) => is_array($entry)), 'Select or scan the installed replacements.');
@@ -198,40 +241,52 @@ class BadPartWorkflowService
             if (in_array($case->status, [BadPartCase::REINSTALLED, BadPartCase::CLOSED], true)) {
                 $recorded = $case->installedReplacementIds();
                 $previous = $unit->components()->where('tenant_id', $actor->tenant_id)->whereKey($recorded)->get();
-                $requested = array_map(function (array $entry) use ($previous) {
+                $matchedIds = [];
+                foreach ($entries as $entry) {
+                    $available = $previous->whereNotIn('id', $matchedIds);
                     if (isset($entry['replacement_binding_id'])) {
-                        return (int) $entry['replacement_binding_id'];
+                        $match = $available->firstWhere('id', (int) $entry['replacement_binding_id']);
+                    } else {
+                        $identifier = app(UnitSerialisation::class)->normalize((string) ($entry['replacement_identifier'] ?? ''));
+                        $match = $available->first(fn ($row) => $row->identifier === $identifier
+                            && (! isset($entry['quantity']) || (float) $entry['quantity'] === (float) $row->quantity)
+                            && (! isset($entry['substitute_approval_id']) || (int) $entry['substitute_approval_id'] === $row->substitute_approval_id));
                     }
-                    $identifier = app(UnitSerialisation::class)->normalize((string) ($entry['replacement_identifier'] ?? ''));
-
-                    return $previous->firstWhere('identifier', $identifier)?->id;
-                }, $entries);
-                sort($requested);
+                    Execution::require($match !== null, '该坏件单已登记其他复装记录。');
+                    $matchedIds[] = $match->id;
+                }
+                sort($matchedIds);
                 sort($recorded);
-                Execution::require($requested === $recorded, 'The case already records different replacement bindings.');
+                Execution::require($matchedIds === $recorded, '该坏件单已登记其他复装记录。');
 
                 return $case;
             }
             Execution::require($case->status === BadPartCase::REISSUED, 'Receive the emergency material before recording reinstallation.');
-            $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('bad_part_case_id', $case->id)->firstOrFail();
-            $line = $voucher->lines()->where('tenant_id', $actor->tenant_id)->sole();
+            $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('bad_part_case_id', $case->id)->lockForUpdate()->firstOrFail();
+            $line = $voucher->lines()->where('tenant_id', $actor->tenant_id)->lockForUpdate()->sole();
             $card = Execution::card($unit);
             $station = $this->installationStation($card, $case->step_no, $payload);
             $defaultQuantity = count($entries) === 1 ? $line->qty_requested : 1;
-            $bindings = collect($entries)->map(function (array $entry) use ($unit, $case, $actor, $station, $defaultQuantity) {
-                if (isset($entry['replacement_binding_id'])) {
-                    return $unit->components()->where('tenant_id', $actor->tenant_id)->installed()->findOrFail($entry['replacement_binding_id']);
-                }
-                $identifier = trim((string) ($entry['replacement_identifier'] ?? ''));
-                Execution::require($identifier !== '' && $station !== null, '请在本台本工序实际认领的安装工位扫描新件。');
+            if ($ids !== null) {
+                $bindings = $unit->components()->where('tenant_id', $actor->tenant_id)->installed()
+                    ->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
+                Execution::require($bindings->count() === count($ids), '请选择本台仍在装且不重复的复装记录。');
+            } else {
+                $bindings = collect($entries)->map(function (array $entry) use ($unit, $case, $actor, $station, $defaultQuantity) {
+                    if (isset($entry['replacement_binding_id'])) {
+                        return $unit->components()->where('tenant_id', $actor->tenant_id)->installed()->lockForUpdate()->findOrFail($entry['replacement_binding_id']);
+                    }
+                    $identifier = trim((string) ($entry['replacement_identifier'] ?? ''));
+                    Execution::require($identifier !== '' && $station !== null, '请在本台本工序实际认领的安装工位扫描新件。');
 
-                return $this->trace->bindComponent($unit, $identifier, $actor, [
-                    'step_number' => $case->step_no,
-                    'workstation_id' => $station,
-                    'quantity' => $entry['quantity'] ?? $defaultQuantity,
-                    'substitute_approval_id' => $entry['substitute_approval_id'] ?? null,
-                ]);
-            })->sortBy('id')->values();
+                    return $this->trace->bindComponent($unit, $identifier, $actor, [
+                        'step_number' => $case->step_no,
+                        'workstation_id' => $station,
+                        'quantity' => $entry['quantity'] ?? $defaultQuantity,
+                        'substitute_approval_id' => $entry['substitute_approval_id'] ?? null,
+                    ], shiftSupport: true);
+                })->sortBy('id')->values();
+            }
             $this->verifyReplacementSources($case, $line, $unit, $bindings);
             $single = $bindings->count() === 1 ? $bindings->sole() : null;
 
@@ -296,14 +351,16 @@ class BadPartWorkflowService
         $testId = isset($payload['retest_id']) ? (int) $payload['retest_id'] : null;
         $inspectionId = isset($payload['reinspection_id']) ? (int) $payload['reinspection_id'] : null;
         $structuredHoldId = isset($payload['structured_reinspection_hold_id']) ? (int) $payload['structured_reinspection_hold_id'] : null;
-        $evidenceIds = array_values(array_filter([$testId, $inspectionId, $structuredHoldId], fn ($id) => $id !== null));
-        Execution::require(count($evidenceIds) === 1 && $evidenceIds[0] > 0, 'Select one passing retest or re-inspection record.');
+        $verifiedPassId = isset($payload['verified_pass_id']) ? (int) $payload['verified_pass_id'] : null;
+        $evidenceIds = array_values(array_filter([$testId, $inspectionId, $structuredHoldId, $verifiedPassId], fn ($id) => $id !== null));
+        Execution::require(count($evidenceIds) === 1 && $evidenceIds[0] > 0, '请选择一条通过的复测、复检或工序完工记录。');
 
-        return DB::transaction(function () use ($case, $testId, $inspectionId, $structuredHoldId, $actor) {
+        return DB::transaction(function () use ($case, $testId, $inspectionId, $structuredHoldId, $verifiedPassId, $actor) {
             $case = $this->lockCase($case, $actor);
             if ($case->status === BadPartCase::CLOSED) {
                 Execution::require($case->retest_id === $testId && $case->reinspection_id === $inspectionId
-                    && $case->structured_reinspection_hold_id === $structuredHoldId, 'The case was closed with different quality evidence.');
+                    && $case->structured_reinspection_hold_id === $structuredHoldId && $case->verified_pass_id === $verifiedPassId,
+                    '该坏件单已使用其他质量凭据关闭。');
 
                 return $case;
             }
@@ -312,17 +369,19 @@ class BadPartWorkflowService
             Execution::require($case->status === BadPartCase::REINSTALLED && $case->reinstalled_at && $bindingIds !== []
                 && $unit->components()->where('tenant_id', $actor->tenant_id)->installed()->whereKey($bindingIds)->count() === count($bindingIds),
                 'Keep every emergency replacement installed before closing the case.');
-            $this->quality->verifyBadPartRetest($unit, $case, $testId, $inspectionId, $structuredHoldId);
+            $this->quality->verifyBadPartRetest($unit, $case, $testId, $inspectionId, $structuredHoldId, $verifiedPassId);
             $case->update([
                 'retest_id' => $testId,
                 'reinspection_id' => $inspectionId,
                 'structured_reinspection_hold_id' => $structuredHoldId,
+                'verified_pass_id' => $verifiedPassId,
                 'status' => BadPartCase::CLOSED,
                 'closed_by' => $actor->id,
                 'closed_at' => now(),
             ]);
             Execution::event($unit, $actor, 'bad_part_closed', [
                 'case_id' => $case->id, 'retest_id' => $testId, 'reinspection_id' => $inspectionId, 'structured_reinspection_hold_id' => $structuredHoldId,
+                'verified_pass_id' => $verifiedPassId,
             ]);
 
             return $case;
@@ -331,7 +390,7 @@ class BadPartWorkflowService
 
     private function lockCase(BadPartCase $case, User $actor): BadPartCase
     {
-        $order = Execution::order($case->work_order_id, $actor);
+        $order = Execution::order($case->work_order_id, $actor, shiftSupport: true);
 
         return BadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($case->id);
     }

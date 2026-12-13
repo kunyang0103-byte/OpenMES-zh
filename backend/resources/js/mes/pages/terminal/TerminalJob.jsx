@@ -210,7 +210,7 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
     };
     const allNg = [...model.ng_items, ...(model.ng_ipqc_items ?? [])];
     const ready = !gaps.length && !allNg.length && job.mine && job.next?.kind === 'finish';
-    const canHold = job.mine && !model.unrecorded.length && !model.ipqc_unrecorded.length;
+    const canHold = (job.mine || job.next?.can_ipqc) && !model.unrecorded.length && !model.ipqc_unrecorded.length;
     const packingMode = packagingScanMode(job, packing);
     const progress = [...Object.values(model.items), ...Object.values(model.ipqcItems)];
     const done = progress.filter(({ verdict }) => verdict === 'ok').length;
@@ -347,7 +347,12 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 </div>}
                 {job.mode === 'work' && !job.mine && <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>}
                 <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
-                {next?.kind === 'material' && job.mine && <MaterialBindChecklist {...{ materials, scans, busy, batchScan, focusScanner }} />}
+                {job.mine && (next?.kind === 'material' || job.installed_components?.length > 0) &&
+                    <MaterialBindChecklist {...{ materials, scans, busy, focusScanner }} canBind={next?.kind === 'material'}
+                        installedComponents={job.installed_components ?? []} substituteApprovals={job.substitute_approvals ?? []}
+                        batchScan={(code, quantity, approval) => approval
+                            ? action('material', { code, quantity, substitute_approval_id: approval }) : batchScan(code, quantity)}
+                        onUndoMistake={(comp) => action('unbind_mistake', { component_id: comp.id, reason: '现场误扫撤销' })} />}
                 {completedSheets.length > 0 && <div className="mes-button-row">
                     {completedSheets.filter((sheet) => sheet.id !== inspectionAction).map((sheet) => <Button key={sheet.id}
                         variant="secondary" aria-pressed={reviewAction === sheet.id}

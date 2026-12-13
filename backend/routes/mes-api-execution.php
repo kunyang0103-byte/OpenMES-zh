@@ -73,6 +73,8 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('orders/units/{serialUnit}/packaging/cartons', 'openCarton')->name('unit-packaging-cartons');
             Route::post('orders/units/{serialUnit}/packaging/pallets', 'openPallet')->name('unit-packaging-pallets');
             Route::post('orders/units/{serialUnit}/packaging/pack', 'pack')->name('unit-packaging-pack');
+            Route::post('orders/units/{serialUnit}/packaging/unpack', 'unpack')->name('unit-packaging-unpack');
+            Route::post('orders/units/{serialUnit}/packaging/cartons/{carton}/discard', 'discardCarton')->name('unit-packaging-carton-discard');
             Route::post('orders/units/{serialUnit}/packaging/cartons/{carton}/pallet', 'assignCartonPallet')->name('unit-packaging-carton-pallet');
             Route::post('orders/units/{serialUnit}/packaging/cartons/{carton}/close', 'closeCarton')->name('unit-packaging-carton-close');
             Route::post('orders/units/{serialUnit}/packaging/pallets/{pallet}/close', 'closePallet')->name('unit-packaging-pallet-close');
@@ -94,6 +96,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
         Route::controller(QualityController::class)->group(function () {
             Route::get('quality/summary', 'summary')->name('summary');
             Route::get('quality/ipqc-queue', 'ipqcQueue')->name('ipqc-queue');
+            Route::post('quality/ipqc', 'recordIpqc')->name('ipqc-record');
             Route::get('quality/ipqc-lookup', 'ipqcLookup')->name('ipqc-lookup');
             Route::get('quality/ipqc-units/{serialUnit}', 'ipqcUnit')->name('ipqc-unit');
             Route::get('quality/iqc', 'iqc')->name('iqc');
@@ -129,6 +132,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('quality/salvage/{binding}/release', 'salvage')->name('salvage-release');
             Route::post('quality/salvage/{binding}/reject', 'salvage')->name('salvage-reject');
             Route::get('quality/fqc-queue', 'fqcQueue')->name('fqc-queue');
+            Route::post('quality/fqc/reject', 'rejectFqc')->name('fqc-reject');
             Route::post('quality/fqc/signature', 'signature')->name('fqc-prepare');
             Route::post('quality/fqc', 'signature')->name('fqc');
         });
@@ -141,6 +145,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('quality/bad-parts/{case}/emergency-reissue', 'update')->name('emergency-reissue');
             Route::post('quality/bad-parts/{case}/reinstall', 'update')->name('reinstall');
             Route::post('quality/bad-parts/{case}/close', 'update')->name('bad-part-close');
+            Route::post('quality/bad-parts/{case}/cancel', 'update')->name('bad-part-cancel');
         });
 
         Route::controller(ShippingController::class)->group(function () {
@@ -188,6 +193,8 @@ Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddlewar
             Route::post('packaging/cartons', 'pack')->name('cartons');
             Route::post('packaging/pallets', 'pack')->name('pallets');
             Route::post('packaging/scan-unit', 'pack')->name('scan-unit');
+            Route::post('packaging/unpack', 'pack')->name('unpack');
+            Route::post('packaging/cartons/{carton}/discard', 'pack')->name('carton-discard');
             Route::post('packaging/cartons/{carton}/pallet', 'pack')->name('carton-pallet');
             Route::post('packaging/cartons/{carton}/close', 'pack')->name('carton-close');
             Route::post('packaging/pallets/{pallet}/close', 'pack')->name('pallet-close');

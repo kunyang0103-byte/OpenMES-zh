@@ -9,7 +9,9 @@ import { inlineFocus, inlineRoot, payload, stationHeaders } from './terminalApi.
 export function isPackagingJob(job) {
     const readyPacking = job?.actions?.some((row) => row.kind === 'pack_to_stock' && row.state !== 'waiting');
     const legacyPacking = !job?.actions?.length && ['等待本台完成包装封装', '等待本台 FQC 放行'].includes(job?.next?.name);
-    return Boolean(job?.unit && job.mode === 'work' && (readyPacking || legacyPacking || job.next?.kind === 'store'));
+    const finishingPack = job?.next?.kind === 'finish' && (job.step_meta?.pack_to_stock || job.pack_to_stock
+        || job.next.name === '请回扫本台实物 SN 确认包装完工。');
+    return Boolean(job?.unit && job.mode === 'work' && (readyPacking || legacyPacking || finishingPack || job.next?.kind === 'store'));
 }
 
 export function usePackaging(job, session, addLabels) {
@@ -71,8 +73,8 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
         {resource.error && <InlineAlert tone="warning">{resource.error.message}</InlineAlert>}
         {(state.carton || state.pallet) && <p className="mes-numeric">箱号 {state.carton ?? '—'} · 托号 {state.pallet ?? '—'}</p>}
         {!canPack && <p className="mes-muted">{job.needs_fqc || job.next?.name === '等待本台 FQC 放行' ? '等待本台 FQC 放行。' : '回扫整机 SN 开工后办理包装。'}</p>}
-        {canPack && state.state !== 'sealed' && <div className="st-fields">
-            <div className="st-subpanel st-stack">
+        {canPack && (state.state === 'unassigned' || state.state === 'open' || (state.state === 'sealed' && state.carton_id && !state.pallet_id)) && <div className="st-fields">
+            {state.state !== 'sealed' && <div className="st-subpanel st-stack">
                 <label className="st-field">选择在用箱
                     <select value={selectedCarton?.id ?? ''} onChange={(event) => select({ ...selection, carton: event.target.value })}>
                         <option value="">选择包装箱</option>
@@ -83,7 +85,7 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
                     <label className="st-field">新箱号（选填）<input name="code" maxLength={30} /></label>
                     <Button variant="secondary" type="submit" disabled={busy}>开新箱</Button>
                 </form>
-            </div>
+            </div>}
             <div className="st-subpanel st-stack">
                 <label className="st-field">选择在用托盘
                     <select value={selectedPallet?.id ?? ''} onChange={(event) => select({ ...selection, pallet: event.target.value })}>
@@ -97,6 +99,20 @@ export default function InlinePackagingPanel({ job, packing, selection, select, 
                 </form>
             </div>
         </div>}
+        {job.mine && data.cartons.filter((row) => Number(row.qty) === 0).map((row) =>
+            <div key={row.id} className="mes-button-row">
+                <span>空箱 {row.carton_no}</span>
+                <Button variant="ghost" disabled={busy} onClick={() => pack(`cartons/${row.id}/discard`, {})}>作废空箱</Button>
+            </div>)}
+        {job.mine && state.state !== 'unassigned' && state.state !== 'shipped' &&
+            <form className="st-inline-form" onSubmit={(event) => {
+                event.preventDefault();
+                const reason = new FormData(event.currentTarget).get('reason').trim();
+                if (reason && !busy) pack('unpack', { reason });
+            }}>
+                <label className="st-field">移出原因<input name="reason" required pattern=".*\S.*" maxLength={1500} /></label>
+                <Button type="submit" variant="secondary" disabled={busy}>移出容器</Button>
+            </form>}
         {canPack && <div className="mes-button-row">
             {state.carton_id && selectedPallet && !state.pallet_id && <Button variant="secondary" disabled={busy}
                 onClick={() => pack('cartons/' + state.carton_id + '/pallet', { pallet_id: selectedPallet.id })}>本箱上托</Button>}

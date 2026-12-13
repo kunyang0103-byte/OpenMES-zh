@@ -17,7 +17,7 @@ use Illuminate\Support\Facades\DB;
 
 class UnitQualityService
 {
-    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId, ?int $structuredHoldId = null): void
+    public function verifyBadPartRetest(SerialUnit $unit, ExecutionBadPartCase $case, ?int $testId, ?int $inspectionId, ?int $structuredHoldId = null, ?int $verifiedPassId = null): void
     {
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
@@ -25,6 +25,22 @@ class UnitQualityService
         Execution::require($card->id === $case->card_id && (! $rework || ($rework->status === 'closed' && $rework->closed_at
             && Carbon::parse($rework->closed_at)->gte($case->reinstalled_at))),
             'Close the linked rework after reinstallation before closing this case.');
+
+        $allowedStep = fn (int $number) => $rework ? $rework->test_step === $number
+            : ($case->step_no === null || $case->step_no === $number || in_array($number, Execution::downstreamNumbers($plan, $case->step_no), true));
+        if ($verifiedPassId !== null) {
+            $pass = DB::table('execution_passes')->where(['id' => $verifiedPassId, 'card_id' => $card->id])
+                ->whereNull('invalidated_at')->whereNotNull('finished_at')->firstOrFail();
+            Execution::require($case->reinstalled_at && Carbon::parse($pass->finished_at)->gte($case->reinstalled_at)
+                && $allowedStep($pass->step_no), '请选择复装后本工序或后续复验工序的有效完工记录。');
+            $actions = StationActionSequence::actions(Execution::unitStep($plan, $pass->step_no));
+            if (ProcessInspectionService::sheets($actions) !== []) {
+                $gate = app(ProcessInspectionService::class)->evaluateGate($card, $pass->step_no, $pass->cycle, $actions);
+                Execution::require($gate['ready'], $gate['summary']);
+            }
+
+            return;
+        }
 
         if ($structuredHoldId !== null) {
             // Structured inspection release signs off the entire sheet, including its photos and signatures.
@@ -44,11 +60,9 @@ class UnitQualityService
             $tests = DB::table('execution_tests')->where('card_id', $card->id);
             $test = (clone $tests)->where('id', $testId)->firstOrFail();
             $step = Execution::unitStep($plan, $test->step_no);
-            $allowed = $rework ? $rework->test_step === $test->step_no
-                : ($case->step_no === $test->step_no || in_array($test->step_no, Execution::downstreamNumbers($plan, $case->step_no), true));
             $latest = $tests->where('step_no', $test->step_no)->where('cycle', Execution::stepCycle($card, $test->step_no))
                 ->orderByDesc('tested_at')->orderByDesc('id')->value('id');
-            Execution::require($step['test'] && $allowed && $latest === $test->id && $test->id > $case->retest_after_id
+            Execution::require($step['test'] && $allowedStep($test->step_no) && $latest === $test->id && $test->id > $case->retest_after_id
                 && Carbon::parse($test->tested_at, 'UTC')->gte($case->reinstalled_at) && TestReportService::requirementsMet($card, $step),
                 'Select the latest passing test for the affected operation and cycle, run after reinstallation.');
 
@@ -56,6 +70,7 @@ class UnitQualityService
         }
 
         $number = $rework?->test_step ?? $case->step_no;
+        Execution::require($number !== null, '请选择有对应工序的复验记录。');
         Execution::require(! $rework || (empty($rework->inspection_hold_id) && ! Execution::unitStep($plan, $number)['test']),
             'Select the device retest or signed structured inspection release required by this rework.');
         $inspections = DB::table('execution_ipqc')->where('card_id', $card->id)->where('step_no', $number)
@@ -120,19 +135,27 @@ class UnitQualityService
     public function holdProcessInspection(SerialUnit $unit, object $card, int $step, int $cycle, array $failures, int $station, User $actor, ?string $reason = null): int
     {
         $text = ($reason !== null && trim($reason) !== '') ? trim($reason) : __('Process inspection failed.');
+        $this->supersedeRetest($card, $actor);
         $id = DB::table('execution_holds')->insertGetId([
             'batch_id' => $card->batch_id, 'card_id' => $card->id, 'kind' => ProcessInspectionService::HOLD_KIND, 'step_no' => $step,
             'inspection_cycle' => $cycle, 'inspection_failures' => Execution::json($failures),
             'reason' => $text, 'raised_by' => $actor->id, 'created_at' => now(),
         ]);
-        DB::table('execution_reworks')->where(['card_id' => $card->id, 'test_step' => $step, 'status' => 'awaiting_retest'])
-            ->whereNotNull('inspection_hold_id')->whereNull('closed_at')
-            ->update(['status' => 'retest_failed', 'closed_at' => now(), 'updated_at' => now()]);
         $this->applyHold($card, false, $actor);
         Execution::event($unit, $actor, 'process_inspection_hold', ['hold_id' => $id, 'step' => $step, 'cycle' => $cycle,
             'failed_items' => $failures, 'reason' => $text], $station);
 
         return $id;
+    }
+
+    private function supersedeRetest(object $card, User $actor): void
+    {
+        $updated = DB::table('execution_reworks')->where(['card_id' => $card->id, 'status' => 'awaiting_retest'])
+            ->whereNull('closed_at')->update(['status' => 'superseded', 'closed_at' => now(), 'updated_at' => now()]);
+        if ($updated) {
+            Execution::holds($card)->where(['card_id' => $card->id, 'kind' => 'fqc'])
+                ->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => '复检出现新的不合格项，转入新冻结处置。']);
+        }
     }
 
     private function applyHold(object $card, bool $batchScope, User $actor): void
@@ -155,9 +178,9 @@ class UnitQualityService
         $hold = null;
         if ($action === 'fqc') {
             $plan = Execution::plan($card->release_id);
+            $this->assertFinalRoute($card, $plan);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
             $inspectionSteps = RouteRequirements::inspectionSteps($plan);
-            $packing = RouteRequirements::packStep($plan);
             Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $shiftSupport);
             $station = isset($data['station_id']) ? (int) $data['station_id'] : null;
             if ($station !== null) {
@@ -222,7 +245,7 @@ class UnitQualityService
             }
         } else {
             Execution::require(! $card->fqc_at, '本台已完成 FQC 放行。');
-            $this->signFinal($unit, $card, $plan, $inspectionSteps, $packing, $data['checks'], $actor, $signatureId, $station);
+            $this->signFinal($unit, $card, $plan, $inspectionSteps, $data['checks'], $actor, $signatureId, $station);
         }
 
         return null;
@@ -252,9 +275,10 @@ class UnitQualityService
             $inspection = app(ProcessInspectionService::class);
             $actions = StationActionSequence::actions($step);
             $gate = $inspection->evaluateGate($card, $hold->step_no, $payload['inspection_cycle'], $actions);
+            Execution::require($gate['missing_items'] === [], '请先填写全部必填自检值，再办理让步接收。');
             Execution::require($gate['ng_ipqc_items'] === [], 'IPQC 验证不合格，须复检合格后方可放行。');
             Execution::require($gate['missing_photos'] === [] && $gate['invalid_evidence'] === [], '请先补齐并核验过程检验照片。');
-            $payload['inspection_digests'] = $inspection->sheetDigests($card, $hold->step_no, $payload['inspection_cycle'], $actions);
+            $payload['inspection_digests'] = $inspection->sheetDigests($card, $hold->step_no, $payload['inspection_cycle'], $actions, selfOnly: true);
         }
 
         return $payload;
@@ -427,6 +451,79 @@ class UnitQualityService
         $unit->update(['status' => $unit->packed_at ? SerialUnit::STATUS_COMPLETED : SerialUnit::STATUS_IN_PRODUCTION]);
     }
 
+    private function assertFinalRoute(object $card, array $plan): void
+    {
+        Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id)
+            && ($plan['route_type'] ?? 'main') !== 'semi_finished' && ($plan['end_mode'] ?? null) !== 'semi_finished',
+            '预装支线或半成品工单不走成品 FQC 放行。');
+    }
+
+    public static function awaitingFqc(object $card, array $plan): bool
+    {
+        if ($card->fqc_at || ($plan['route_type'] ?? 'main') === 'semi_finished' || ($plan['end_mode'] ?? null) === 'semi_finished') {
+            return false;
+        }
+        $pending = array_column(Execution::pendingSteps($card, $plan), 'number');
+        $pack = RouteRequirements::packStep($plan);
+
+        return ($card->completed_at && $pending === []) || ($pack && $pending === [$pack['number']]
+            && Execution::readyStep($card, $plan, $pack['number']) !== null);
+    }
+
+    public function rejectFqc(SerialUnit $unit, int $targetStep, string $reason, User $actor, ?int $retestStep = null): array
+    {
+        abort_unless(Execution::can($actor, Execution::FINAL) || Execution::can($actor, Execution::QUALITY), 403);
+
+        return DB::transaction(function () use ($unit, $targetStep, $reason, $actor, $retestStep) {
+            $order = Execution::order($unit->work_order_id, $actor);
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
+            $unit->setRelation('workOrder', $order);
+            $card = DB::table('execution_cards')->where(['work_order_id' => $order->id, 'serial_unit_id' => $unit->id])->lockForUpdate()->firstOrFail();
+            $plan = Execution::plan($card->release_id);
+            $this->assertFinalRoute($card, $plan);
+            Execution::eligible($unit, $card);
+            BadPartWorkflowService::assertNoOpenCases($unit);
+            app(UnitLabelService::class)->assertConfirmed($card, $plan);
+            Execution::require(! in_array($order->status, WorkOrder::HELD_STATUSES, true)
+                && $unit->serial_no && ! $unit->packed_at && ! $unit->carton_id && ! $unit->pallet_id
+                && ! DB::table('execution_stock_units')->where('card_id', $card->id)->exists()
+                && self::awaitingFqc($card, $plan), '仅待成品检验且未包装入库的设备可退回返工。');
+            Execution::require(trim($reason) !== '', '请填写成品检验退回原因。');
+            $retestStep ??= $targetStep;
+            $steps = array_column(RouteRequirements::inspectionSteps($plan), 'number');
+            Execution::require(in_array($targetStep, $steps, true) && in_array($retestStep, $steps, true)
+                && $retestStep >= $targetStep && in_array($retestStep, Execution::downstreamNumbers($plan, $targetStep), true)
+                && DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $targetStep])
+                    ->whereNull('invalidated_at')->whereNotNull('finished_at')->exists(),
+                '请选择已完工的非包装工序返工，复验工序须为该工序或其后续非包装工序。');
+            $id = DB::table('execution_reworks')->insertGetId([
+                'card_id' => $card->id, 'target_step' => $targetStep, 'test_step' => $retestStep,
+                'status' => 'open', 'reason' => $reason, 'opened_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->invalidateRework($unit, $card, $plan, $targetStep, $actor);
+            $this->hold($card, $retestStep, false, 'fqc', $reason, $actor, $card->cycle + 1);
+            if ($order->status === WorkOrder::STATUS_DONE) {
+                $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
+            }
+            app(UnitProductionService::class)->refreshProgress($order, $unit->batch);
+            Execution::event($unit, $actor, 'fqc_rejected', ['ticket' => $id, 'target' => $targetStep, 'retest' => $retestStep, 'reason' => $reason]);
+
+            return (array) DB::table('execution_reworks')->find($id);
+        }, 3);
+    }
+
+    /** A non-test operation has no device verdict. Its completed pass is the retest evidence. */
+    public function completeFqcRework(object $card, object $work, User $actor): void
+    {
+        $cleared = Execution::holds($card)->where(['card_id' => $card->id, 'kind' => 'fqc', 'step_no' => $work->test_step])
+            ->update(['cleared_by' => $actor->id, 'cleared_at' => now(), 'clear_reason' => '成品退回返工已完成复验过站，待重新终检。']);
+        if ($cleared) {
+            DB::table('execution_reworks')->where('id', $work->id)->whereNull('closed_at')
+                ->update(['status' => 'closed', 'closed_at' => now(), 'updated_at' => now()]);
+            $this->syncStatus($card);
+        }
+    }
+
     public function openRework(SerialUnit $unit, int $target, int $retest, string $reason, User $actor, ?array $disposition = null): void
     {
         Execution::authorize($actor, Execution::QUALITY);
@@ -437,7 +534,6 @@ class UnitQualityService
             $unit->setRelation('workOrder', $order);
             $blocker = Execution::orderBlocker($order);
             Execution::require($blocker === null, $blocker ?? '');
-            Execution::require(! in_array($order->status, [...WorkOrder::HELD_STATUSES, ...WorkOrder::TERMINAL_STATUSES], true), '工单已暂停、冻结或终态，不能开启返工。');
             $card = Execution::card($unit);
             $plan = Execution::plan($card->release_id);
             app(UnitLabelService::class)->assertConfirmed($card, $plan);
@@ -452,6 +548,12 @@ class UnitQualityService
                 'card_id' => $card->id, 'step_no' => $retest, 'kind' => 'ipqc',
             ])->value('id') : null;
             $inspectionHold = $structuredHold ?? $ipqcHold;
+            if (! $inspectionHold && $disposition === null && self::awaitingFqc($card, $plan) && ! Execution::holds($card)->exists()) {
+                $this->rejectFqc($unit, $target, $reason, $actor, $retest);
+
+                return;
+            }
+            Execution::require(! in_array($order->status, [...WorkOrder::HELD_STATUSES, ...WorkOrder::TERMINAL_STATUSES], true), '工单已暂停、冻结或终态，不能开启返工。');
             if ($failureRouting && $disposition === null && $failureRouting['mode'] !== QualityDispositionRule::REVIEW) {
                 Execution::require($target === $failureRouting['target_step']
                     && ($inspectionHold || Execution::holds($card)->where(['card_id' => $card->id, 'step_no' => $retest, 'kind' => 'test'])->exists()),
@@ -671,6 +773,11 @@ class UnitQualityService
                 return;
             }
             if ($verdict !== 'pass') {
+                if ($rw && ($rw->test_step !== $step['number'] || $rw->inspection_hold_id
+                    || Execution::holds($card)->where(['card_id' => $card->id, 'kind' => 'fqc'])->exists())) {
+                    $this->supersedeRetest($card, $actor);
+                    $rw = null;
+                }
                 $this->hold($card, $step['number'], false, 'test', '测试未通过：'.$entry->parameters['run_id'], $actor);
                 if (! empty($step['quality_disposition']) && isset($report['id']) && ! ($report['reviewed'] ?? false)) {
                     QualityDispositionService::linkFailure($card, $step, (int) $report['id']);
@@ -683,7 +790,8 @@ class UnitQualityService
             } elseif ($rw && \App\Services\Execution\Testing\TestReportService::requirementsMet($card, $step)) {
                 Execution::holds($card)->where('card_id', $card->id)->where('kind', 'test')->where('step_no', $step['number'])
                     ->update(['cleared_at' => now(), 'cleared_by' => $actor->id, 'clear_reason' => '返工复测 '.$entry->parameters['run_id']]);
-                if (! $rw->inspection_hold_id && $rw->test_step === $step['number']) {
+                if (! $rw->inspection_hold_id && $rw->test_step === $step['number']
+                    && ! Execution::holds($card)->where(['card_id' => $card->id, 'kind' => 'fqc'])->exists()) {
                     DB::table('execution_reworks')->where('id', $rw->id)->update(['closed_at' => now(), 'status' => 'closed', 'updated_at' => now()]);
                     $this->syncStatus($card);
                 }
@@ -698,9 +806,9 @@ class UnitQualityService
         abort_unless($actor->isUserAccount() && ! $actor->force_password_change && $actor->tenant_id === $unit->tenant_id, 403);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
+        $this->assertFinalRoute($card, $plan);
         $last = RouteRequirements::inspectionStep($plan);
-        Execution::require($last && ! $card->fqc_at && ! PreassemblyInventory::isBranchOrder($unit->work_order_id)
-            && (! empty($plan['fqc']) || ($plan['end_mode'] ?? null) !== 'semi_finished'), '本台当前不可进行成品签放行。');
+        Execution::require($last && ! $card->fqc_at, '本台当前不可进行成品签放行。');
         app(UnitLabelService::class)->assertConfirmed($card, $plan);
         $pack = RouteRequirements::packStep($plan);
         $assignments = app(StationAssignments::class);
@@ -720,18 +828,16 @@ class UnitQualityService
             'id' => $signatureId, 'action' => 'fqc', 'user_id' => $actor->id, 'serial_unit_id' => $unit->id,
             'card_id' => $card->id, 'cycle' => $card->cycle,
         ])->exists(), 403);
-        $this->signFinal($unit, $card, $plan, RouteRequirements::inspectionSteps($plan), $pack,
+        $this->signFinal($unit, $card, $plan, RouteRequirements::inspectionSteps($plan),
             $checks, $actor, $signatureId, $station);
     }
 
-    private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, ?array $packing, array $checks, User $actor, string $signatureId, ?int $station): void
+    private function signFinal(SerialUnit $unit, object $card, array $plan, array $inspectionSteps, array $checks, User $actor, string $signatureId, ?int $station): void
     {
+        $this->assertFinalRoute($card, $plan);
         Execution::eligible($unit, $card);
         BadPartWorkflowService::assertNoOpenCases($unit);
-        $pending = Execution::pendingSteps($card, $plan);
-        $ready = ($card->completed_at && $pending === []) || ($packing && array_column($pending, 'number') === [$packing['number']]
-            && Execution::readyStep($card, $plan, $packing['number']) !== null);
-        Execution::require($unit->serial_no && $ready, '请先绑定成品 SN 并完成放行前的全部工序。');
+        Execution::require($unit->serial_no && self::awaitingFqc($card, $plan), '请先绑定成品 SN 并完成放行前的全部工序。');
         app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
         foreach ($inspectionSteps as $step) {
             $pass = DB::table('execution_passes')->where(['card_id' => $card->id, 'step_no' => $step['number']])->whereNull('invalidated_at')->whereNotNull('finished_at')->first();

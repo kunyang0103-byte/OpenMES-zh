@@ -149,6 +149,9 @@ class BadPartClosedLoopTest extends TestCase
 
         $this->completeAssemblyAndTest($unit, 'AFTER-REPLACEMENT', 'pass');
         $test = DB::table('execution_tests')->where('run_key', 'AFTER-REPLACEMENT')->firstOrFail();
+        $this->useFixtureRole('quality')->getJson("/api/mes/v1/quality/bad-parts/$case->id")->assertOk()
+            ->assertJsonStructure(['data' => ['close_ipqc_step_no']])->assertJsonPath('data.close_ipqc_step_no', null)
+            ->assertJsonPath('data.eligible_close_evidences.0.type', 'retest_id');
         $case = $workflow->recordRetestAndClose($case, ['retest_id' => $test->id], $quality);
         $this->assertSame('closed', $case->status);
         $this->assertSame($test->id, $case->retest_id);
@@ -233,8 +236,42 @@ class BadPartClosedLoopTest extends TestCase
         $this->assertDatabaseCount('execution_bad_part_cases', 0);
 
         $station->restore();
-        $this->postJson($url, $input)->assertCreated()->assertJsonPath('data.removed_component_id', $binding->id);
+        $this->postJson($url, $input)->assertCreated()->assertJsonPath('data.removed_component_id', $binding->id)
+            ->assertJsonStructure(['data' => ['close_ipqc_step_no']])->assertJsonPath('data.close_ipqc_step_no', null);
+        $this->useFixtureRole('supervisor')->getJson($url)->assertOk()
+            ->assertJsonStructure(['data' => [['close_ipqc_step_no']]])->assertJsonPath('data.0.close_ipqc_step_no', null);
         $this->assertNotNull($binding->fresh()->unbound_at);
+    }
+
+    public function test_inline_ipqc_uses_the_closed_non_device_rework_step_only_after_repair(): void
+    {
+        [$case, $voucher, $unit] = $this->emergencyForRemovedPart();
+        $url = '/api/mes/v1/quality/bad-parts';
+        $movement = ['lot' => $this->stockLot('IPQC-REPLACEMENT')->lot_number, 'quantity' => 1];
+        $materials = app(MaterialVoucherService::class);
+        $line = $materials->issueLine($voucher, $voucher->lines()->sole(), $movement, $this->fixture['users']['receiving']);
+        $materials->receiveLine($voucher, $line, $movement, $this->fixture['users']['operator']);
+        $this->useFixtureRole('operator')->postJson("$url/$case->id/reinstall", [
+            'station_id' => $this->fixture['stations'][0]->id, 'replacement_identifier' => $movement['lot'],
+        ])->assertOk()->assertJsonPath('data.close_ipqc_step_no', 1);
+
+        $card = Execution::card($unit);
+        $plan = Execution::plan($card->release_id);
+        $plan['steps'][] = [...Execution::unitStep($plan, 1), 'id' => 'visual', 'number' => 3, 'name' => '外观复检'];
+        DB::table('execution_releases')->where('id', $card->release_id)->update(['plan' => Execution::json($plan)]);
+        $rework = DB::table('execution_reworks')->insertGetId([
+            'card_id' => $card->id, 'target_step' => $case->step_no, 'test_step' => 3, 'reason' => '更换后复检外观',
+            'status' => 'open', 'opened_by' => $this->fixture['users']['quality']->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $case->refresh()->update(['rework_id' => $rework]);
+        $this->useFixtureRole('quality')->getJson("$url/$case->id")->assertOk()
+            ->assertJsonStructure(['data' => ['close_ipqc_step_no']])->assertJsonPath('data.close_ipqc_step_no', null);
+
+        DB::table('execution_reworks')->where('id', $rework)->update(['status' => 'closed', 'repaired_at' => now(), 'closed_at' => now()]);
+        $this->getJson("$url?status=reinstalled")->assertOk()->assertJsonPath('data.0.id', $case->id)
+            ->assertJsonPath('data.0.step_no', 1)->assertJsonPath('data.0.close_ipqc_step_no', 3)
+            ->assertJsonCount(0, 'data.0.eligible_close_evidences');
+        $this->getJson("$url/$case->id")->assertOk()->assertJsonPath('data.close_ipqc_step_no', 3);
     }
 
     public function test_emergency_reinstall_validates_all_bindings_against_each_received_lot(): void
@@ -436,6 +473,9 @@ class BadPartClosedLoopTest extends TestCase
 
         DB::table('execution_holds')->where('id', $hold)->update(['cleared_by' => $quality->id, 'cleared_at' => now(), 'clear_reason' => 'Signed passing inspection']);
         DB::table('execution_reworks')->where('id', $rework)->update(['status' => 'closed', 'closed_at' => now()]);
+        $this->useFixtureRole('quality')->getJson("/api/mes/v1/quality/bad-parts/$case->id")->assertOk()
+            ->assertJsonStructure(['data' => ['close_ipqc_step_no']])->assertJsonPath('data.close_ipqc_step_no', null)
+            ->assertJsonPath('data.eligible_close_evidences.0.type', 'structured_reinspection_hold_id');
         $closed = $workflow->recordRetestAndClose($case, ['structured_reinspection_hold_id' => $hold], $quality);
         $this->assertSame('closed', $closed->status);
         $this->assertSame($hold, $closed->structured_reinspection_hold_id);

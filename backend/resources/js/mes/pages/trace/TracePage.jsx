@@ -54,7 +54,9 @@ const historyEvents = {
     process_inspection_hold: '过程检验 NG 冻结', inspection_evidence_added: '上传检验照片',
     inspection_evidence_invalidated: '作废检验照片', ipqc: 'IPQC 巡检', rework_opened: '创建返工',
     rework_claim: '认领返工', rework_repair: '登记返工处理', rework_closed: '关闭返工', hold_cleared: '解除冻结',
-    fqc_signed: 'FQC 终检放行', packed: '装箱完成', palletised: '装托完成',
+    fqc_signed: 'FQC 终检放行', fqc_rejected: '终检打回返工', packed: '装箱完成', palletised: '装托完成', unpacked: '移出容器',
+    component_bound: '绑定组件', component_unbound: '拆除组件', bad_part_cancelled: '作废坏件单', bad_part_reinstalled: '复装新件',
+    final_sn_preparation_cancelled: '取消预绑序列号',
     finished_stock_received: '成品入库', shipped: '发运出库', crew_checked_in: '协作签到',
     crew_checked_out: '协作签退', final_sn_bound: '绑定最终序列号', final_sn_prepared: '预绑最终序列号',
     final_sn_cancelled: '取消预绑序列号', test: '台架测试', bad_part_registered: '坏件登记', bad_part_closed: '坏件闭环',
@@ -103,7 +105,8 @@ function InternalResult({ result }) {
     ];
     const historyColumns = [
         { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
-        { key: 'step', label: '工序 / 事件', value: (row) => row.batch_step?.name ?? historyEventLabel(row.parameters?.event) },
+        { key: 'step', label: '工序 / 事件', value: (row) => row.parameters?.event === 'component_unbound' && row.parameters.restore_quota
+            ? '撤销误绑' : row.batch_step?.name ?? historyEventLabel(row.parameters?.event) },
         { key: 'workstation', label: '工位', value: (row) => row.workstation?.name },
         { key: 'operator', label: '操作人', value: (row) => row.operator?.name },
         { key: 'result', label: '结果', render: (row) => <Verdict value={row.result} /> },
@@ -133,7 +136,7 @@ function InternalResult({ result }) {
         {(['lot', 'work_order', 'pallet'].includes(type)) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns} rows={units} rowKey={(row) => row.binding?.binding_id ?? row.id} /></Card>}
         {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
         {unit && <>
-            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} />
+            <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
             {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
             <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
         </>}

@@ -17,9 +17,9 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\IpqcQueueService;
+use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\QualityDispositionService;
 use App\Services\Execution\ReceivingResolutionService;
-use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Execution\UnitQualitySignature;
 use App\Services\Execution\WorkOrderPlanService;
@@ -71,6 +71,11 @@ class QualityController
             SerialUnit::where('tenant_id', $actor->tenant_id)->whereNotNull('serial_no')
                 ->whereNotIn('status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
                 ->whereNotIn('id', MaterialLotStopService::heldUnits())->select('id'))
+            ->whereNotExists(fn ($q) => $q->from('work_orders as w')->whereColumn('w.id', 'execution_cards.work_order_id')
+                ->whereIn('w.status', [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_REJECTED, ...WorkOrder::HELD_STATUSES]))
+            ->whereNotExists(fn ($q) => $q->from(PreassemblyInventory::BATCHES.' as b')->whereColumn('b.work_order_id', 'execution_cards.work_order_id'))
+            ->whereNotExists(fn ($q) => $q->from('execution_bad_part_cases as d')->whereColumn('d.serial_unit_id', 'execution_cards.serial_unit_id')
+                ->whereNull('d.deleted_at')->whereNotIn('d.status', ['closed', 'cancelled']))
             ->whereNotExists(fn ($q) => $q->from('execution_reworks as r')->whereColumn('r.card_id', 'execution_cards.id')->whereNull('r.closed_at'))
             ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'execution_cards.batch_id')
                 ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'execution_cards.id'))->whereNull('h.cleared_at'))
@@ -79,11 +84,8 @@ class QualityController
         $plans = [];
         $ready = (clone $query)->lazyById()->filter(function ($card) use (&$plans) {
             $plan = $plans[$card->release_id] ??= Execution::plan($card->release_id);
-            $pending = array_column(Execution::pendingSteps($card, $plan), 'number');
-            $pack = RouteRequirements::packStep($plan);
 
-            return ($card->completed_at && $pending === [])
-                || ($pack !== null && $pending === [$pack['number']]);
+            return UnitQualityService::awaitingFqc($card, $plan);
         })->pluck('id')->all();
 
         return $query->whereIn('execution_cards.id', $ready);
@@ -107,6 +109,34 @@ class QualityController
             'pending_fqc' => $this->pendingFqc($actor)->count(),
             'rework_queue' => DB::table('execution_reworks')->whereIn('card_id', $cards)->whereNull('closed_at')->count(),
         ]);
+    }
+
+    public function recordIpqc(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        Execution::authorize($actor, Execution::QUALITY);
+        $data = $request->validated();
+
+        return DB::transaction(function () use ($actor, $data) {
+            $unit = OrderTravelerController::resolveUnit($actor, $data);
+            $this->quality->ipqc($unit, $data['step'], $data['passed'], $data['batch_scope'] ?? false,
+                $data['notes'], $actor, $data['station_id'] ?? null);
+            $record = DB::table('execution_ipqc')->where(['card_id' => Execution::card($unit)->id, 'step_no' => $data['step']])
+                ->latest('id')->firstOrFail();
+
+            return ExecutionJson::success($record, 201);
+        }, 3);
+    }
+
+    public function rejectFqc(ExecutionRequest $request)
+    {
+        $actor = $request->user();
+        abort_unless(Execution::can($actor, Execution::FINAL) || Execution::can($actor, Execution::QUALITY), 403);
+        $data = $request->validated();
+        $unit = OrderTravelerController::unit($actor, $data['unit_id']);
+
+        return ExecutionJson::success($this->quality->rejectFqc($unit, $data['target_step'], $data['reason'], $actor,
+            $data['retest_step'] ?? null), 201);
     }
 
     public function ipqcQueue(ExecutionRequest $request)

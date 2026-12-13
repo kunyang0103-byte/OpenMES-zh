@@ -23,6 +23,13 @@ const nextStage = { registered: 1, quarantined: 2, reissue_requested: 3, reissue
 const filters = [['', '全部'], ...Object.entries(statuses).filter(([value]) => value !== 'cancelled')];
 const unrestricted = () => true;
 
+async function badPartError(failure) {
+    const message = qualityError(failure);
+    if (/\p{Script=Han}/u.test(message)) return message;
+    const catalog = await import('../../../../../lang/zh-CN.json').catch(() => null);
+    return Object.hasOwn(catalog?.default ?? {}, message) ? catalog.default[message] : '坏件操作未完成，请核对物料、工序和单据状态后重试。';
+}
+
 function Pipeline({ status }) {
     const current = nextStage[status] ?? -1;
     const reduced = useReducedMotion();
@@ -115,7 +122,7 @@ function RegisterBadPart({ onSaved }) {
             const { data } = await api(endpoint, { method: 'POST', body });
             onSaved(data);
         } catch (failure) {
-            setError(qualityError(failure));
+            setError(await badPartError(failure));
         } finally {
             setBusy(false);
         }
@@ -130,7 +137,7 @@ function RegisterBadPart({ onSaved }) {
             <Input name="step" label="工序号" type="number" min="1" />
             <Input name="station_id" label="安装工位 ID（留空使用本台工序认领工位）" type="number" min="1" />
             <Input name="retest_step_no" label="复检工序号" type="number" min="1" />
-            <Input name="quantity" label="坏件数量" type="number" min="0.001" step="0.001" />
+            <Input name="quantity" label="坏件数量" type="number" min="0.0001" step="0.0001" />
             <Input name="defective_identifier" label="坏件条码" maxLength={128} scanner />
             <Input name="defect_category" label="缺陷类别" maxLength={64} />
             <Input name="defect_reason" label="缺陷描述" maxLength={1500} required />
@@ -149,6 +156,10 @@ function BadPartCase({ row, onChange, can }) {
     const canOperate = can('execution.operate');
     const canQuarantine = canOperate || can('receiving.receive') || can('execution.quality');
     const canClose = can('execution.quality');
+    const canCancel = canOperate || canClose || can('execution.supervise');
+    const evidences = row.eligible_close_evidences ?? [];
+    const [cancelling, setCancelling] = useState(false);
+    const [inspectionSaved, setInspectionSaved] = useState(false);
 
     async function advance(action, body) {
         if (busy) return;
@@ -159,7 +170,26 @@ function BadPartCase({ row, onChange, can }) {
             if (data.voucher) setVoucher(data.voucher);
             onChange(data.case ?? data);
         } catch (failure) {
-            setError(qualityError(failure));
+            setError(await badPartError(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function saveIpqc(event) {
+        event.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            const notes = new FormData(event.currentTarget).get('notes').trim();
+            await api(`${QUALITY_API}/ipqc`, { method: 'POST', body: {
+                unit_id: row.serial_unit_id, step: row.close_ipqc_step_no, passed: true, notes,
+            } });
+            setInspectionSaved(true);
+            onChange();
+        } catch (failure) {
+            setError(await badPartError(failure));
         } finally {
             setBusy(false);
         }
@@ -173,7 +203,7 @@ function BadPartCase({ row, onChange, can }) {
     }
 
     return (
-        <Card as="article" title={row.case_no} actions={<Badge tone={row.status === 'closed' ? 'ok' : 'info'}>{statuses[row.status] ?? row.status}</Badge>}>
+        <Card as="article" title={row.case_no} actions={<Badge tone={row.status === 'closed' ? 'ok' : 'info'}>{statuses[row.status] ?? '待核对'}</Badge>}>
             <div className="grid gap-4">
                 <div className="text-sm">
                     <p>{row.defect_reason}</p>
@@ -198,18 +228,39 @@ function BadPartCase({ row, onChange, can }) {
                     </Link>
                     {row.status === 'reissue_requested' && <span className="text-sm mes-muted">等待仓库发料及产线签收</span>}
                 </div>}
-                {row.status === 'reissued' && canOperate && <ReinstallForm busy={busy} onSubmit={(body) => advance('reinstall', body)} />}
-                {row.status === 'reinstalled' && canClose && (
-                    <form className="flex flex-wrap items-end gap-2" onSubmit={submit('close', (form) => ({ [form.get('evidence_type')]: Number(form.get('evidence_id')) }))}>
-                        <Select name="evidence_type" label="合格依据" options={[
-                            { value: 'retest_id', label: '复测记录' },
-                            { value: 'reinspection_id', label: '巡检复检' },
-                            { value: 'structured_reinspection_hold_id', label: '检验解冻记录' },
-                        ]} />
-                        <Input name="evidence_id" label="记录 ID" type="number" min="1" required />
+                {['registered', 'quarantined', 'reissue_requested'].includes(row.status) && canCancel &&
+                    (cancelling ? <form className="flex flex-wrap items-end gap-2" onSubmit={submit('cancel', (form) => ({ reason: form.get('reason').trim() }))}>
+                        <Input name="reason" label="作废原因" required pattern=".*\S.*" maxLength={1500} />
+                        <Button type="submit" variant="danger" disabled={busy}>确认作废</Button>
+                        <Button variant="ghost" disabled={busy} onClick={() => setCancelling(false)}>取消</Button>
+                    </form> : <Button className="justify-self-start" variant="ghost" disabled={busy}
+                        onClick={() => setCancelling(true)}>作废坏件单</Button>)}
+                {row.status === 'reissued' && canOperate && <ReinstallForm busy={busy} candidates={row.candidate_replacement_bindings ?? []}
+                    onSubmit={(body) => advance('reinstall', body)} />}
+                {row.status === 'reinstalled' && canClose && <>
+                    {inspectionSaved && <InlineAlert tone="ok">已登记 IPQC 复检合格，请核对合格依据后关闭坏件单。</InlineAlert>}
+                    <form className="flex flex-wrap items-end gap-2" onSubmit={submit('close', (form) => {
+                        const [type, id] = form.get('evidence')?.split(':') ?? [form.get('evidence_type'), form.get('evidence_id')];
+                        return { [type]: Number(id) };
+                    })}>
+                        {evidences.length ? <Select name="evidence" label="合格依据" required
+                            options={evidences.map((ev) => ({ value: `${ev.type}:${ev.id}`, label: ev.label }))} /> : <>
+                            <Select name="evidence_type" label="合格依据" options={[
+                                { value: 'retest_id', label: '复测记录' },
+                                { value: 'reinspection_id', label: '巡检复检' },
+                                { value: 'structured_reinspection_hold_id', label: '检验解冻记录' },
+                                { value: 'verified_pass_id', label: '已验证的工序完工记录' },
+                            ]} />
+                            <Input name="evidence_id" label="记录 ID" type="number" min="1" required />
+                        </>}
                         <Button type="submit" disabled={busy}>复检关闭</Button>
                     </form>
-                )}
+                    {!inspectionSaved && row.eligible_close_evidences?.length === 0 && row.serial_unit_id && row.close_ipqc_step_no &&
+                        <form className="flex flex-wrap items-end gap-2" onSubmit={saveIpqc}>
+                            <Input name="notes" label="IPQC 复检说明" required pattern=".*\S.*" maxLength={1500} />
+                            <Button type="submit" variant="secondary" disabled={busy}>登记 IPQC 复检合格</Button>
+                        </form>}
+                </>}
                 {row.replacement_binding_ids?.length > 0 && <p className="text-sm mes-numeric">新件绑定 {row.replacement_binding_ids.join('、')}</p>}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             </div>
@@ -217,36 +268,51 @@ function BadPartCase({ row, onChange, can }) {
     );
 }
 
-function ReinstallForm({ onSubmit, busy }) {
+function ReinstallForm({ onSubmit, busy, candidates }) {
     const [rows, setRows] = useState([0]);
     const [nextRow, setNextRow] = useState(1);
+    const [selected, setSelected] = useState([]);
+    const existing = candidates.filter((row) => selected.includes(row.id));
 
     function submit(event) {
         event.preventDefault();
         const form = new FormData(event.currentTarget);
+        const notes = form.get('repair_notes').trim();
+        const station = form.get('station_id');
+        const fields = { ...(station && { station_id: Number(station) }), ...(notes && { repair_notes: notes }) };
+        if (existing.length) {
+            onSubmit({ ...fields, replacement_binding_ids: existing.map((row) => row.id) });
+            return;
+        }
         const replacements = rows.map((id) => ({
             replacement_identifier: form.get(`part-${id}`).trim(),
             ...(form.get(`qty-${id}`) && { quantity: form.get(`qty-${id}`) }),
             ...(form.get(`substitute-${id}`) && { substitute_approval_id: Number(form.get(`substitute-${id}`)) }),
         }));
-        const notes = form.get('repair_notes').trim();
-        const station = form.get('station_id');
-        onSubmit({ replacements, ...(station && { station_id: Number(station) }), ...(notes && { repair_notes: notes }) });
+        onSubmit({ ...fields, replacements });
     }
 
     return (
         <form className="grid gap-3 rounded-lg border border-mes-border p-3" onSubmit={submit}>
             <Input name="station_id" label="安装工位 ID（留空使用本台工序认领工位）" type="number" min="1" />
-            {rows.map((id) => <div className="flex flex-wrap items-end gap-2" key={id}>
+            {candidates.length > 0 && <fieldset className="grid gap-2" disabled={busy}>
+                <legend>勾选已装新件，或在下方手动录入批次</legend>
+                {candidates.map((row) => <label className="flex items-center gap-2" key={row.id}>
+                    <input type="checkbox" name="replacement_binding_ids" value={row.id} checked={selected.includes(row.id)}
+                        onChange={(event) => setSelected(event.target.checked ? [...selected, row.id] : selected.filter((id) => id !== row.id))} />
+                    {row.identifier} · 数量 {row.quantity} · 绑定 #{row.id}
+                </label>)}
+            </fieldset>}
+            {existing.length === 0 && rows.map((id) => <div className="flex flex-wrap items-end gap-2" key={id}>
                 <Input label="新件条码 / 批号" name={`part-${id}`} maxLength={128} scanner required />
-                <Input label="本批数量" name={`qty-${id}`} type="number" min="0.001" step="0.001" required={rows.length > 1} />
+                <Input label="本批数量" name={`qty-${id}`} type="number" min="0.0001" step="0.0001" required={rows.length > 1} />
                 <Input label="代料批准 ID（如有）" name={`substitute-${id}`} type="number" min="1" />
                 {rows.length > 1 && <Button variant="ghost" onClick={() => setRows(rows.filter((value) => value !== id))}>移除</Button>}
             </div>)}
             <Input label="复装说明" name="repair_notes" maxLength={1500} />
             <div className="mes-button-row">
-                <Button variant="secondary" disabled={busy || rows.length >= 50}
-                    onClick={() => { setRows([...rows, nextRow]); setNextRow(nextRow + 1); }}>添加批次</Button>
+                {existing.length === 0 && <Button variant="secondary" disabled={busy || rows.length >= 50}
+                    onClick={() => { setRows([...rows, nextRow]); setNextRow(nextRow + 1); }}>添加批次</Button>}
                 <Button type="submit" disabled={busy}>复装绑定新件</Button>
             </div>
         </form>

@@ -6,8 +6,9 @@ import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
-import { MES_API } from '../../lib/api.js';
+import { api, MES_API } from '../../lib/api.js';
 import { formatDateTime } from '../../lib/format.js';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import SecondaryAuthModal from './SecondaryAuthModal.jsx';
@@ -31,6 +32,7 @@ export default function FqcQueueTab({ onChange = () => {} }) {
 
     return (
         <div className="grid gap-4">
+            {receipt?.rejected && <InlineAlert tone="ok">整机 {receipt.sn} 已打回返工。</InlineAlert>}
             {receipt?.receipt?.verified && <Card title="FQC 放行签名回执" actions={<Badge tone="ok">签名已验证</Badge>}>
                 <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm mes-numeric">
                     <dt>成品 SN</dt><dd>{receipt.sn}</dd>
@@ -86,10 +88,36 @@ function FqcChecklist({ row, onVerified }) {
     const checks = row.detail.route?.fqc ?? [];
     const workstations = row.detail.workstations ?? [];
     const stationMap = new Map(workstations.map((stationRow) => [stationRow.id, stationRow]));
-    const packingSteps = new Set(row.detail.route?.steps?.filter((step) => step.traveler?.pack_to_stock).map((step) => step.number));
-    const finalStep = row.detail.steps?.filter((step) => !packingSteps.has(step.number)).at(-1);
+    const routeSteps = new Map((row.detail.route?.steps ?? []).map((step) => [Number(step.number), step]));
+    const workSteps = (row.detail.steps ?? []).filter((step) => !routeSteps.get(Number(step.number))?.traveler?.pack_to_stock
+        && !step.traveler?.pack_to_stock && !step.actions?.some((action) => action.kind === 'pack_to_stock'));
+    const finalStep = workSteps.at(-1);
+    const targets = workSteps.filter((step) => step.state === 'completed').map((step) => ({
+        value: step.number, label: `工序 ${step.number} · ${routeSteps.get(Number(step.number))?.name ?? step.name ?? '已完工'}`,
+    }));
     const stations = finalStep?.station_choices ?? [];
     const [station, setStation] = useState('');
+    const [rejecting, setRejecting] = useState(false);
+    const [error, setError] = useState('');
+
+    async function reject(event) {
+        event.preventDefault();
+        if (rejecting || signing) return;
+        const form = new FormData(event.currentTarget);
+        setRejecting(true);
+        setError('');
+        try {
+            await api(`${QUALITY_API}/fqc/reject`, { method: 'POST', body: {
+                unit_id: row.unit_id, target_step: Number(form.get('target_step')), reason: form.get('reason').trim(),
+            } });
+            onVerified({ rejected: true });
+        } catch (failure) {
+            const message = qualityError(failure);
+            setError(/\p{Script=Han}/u.test(message) ? message : '打回失败，请核对工序和终检状态后重试。');
+        } finally {
+            setRejecting(false);
+        }
+    }
 
     const stationLabel = (id) => {
         const info = stationMap.get(Number(id));
@@ -114,10 +142,19 @@ function FqcChecklist({ row, onVerified }) {
             </fieldset>
             {stations.length > 0 && <Select id={selectId} label="终检工位（可选）" value={station} onChange={(event) => setStation(event.target.value)}
                 options={[{ value: '', label: '无需指定工位（独立 FQC 放行）' }, ...stations.map((id) => ({ value: id, label: stationLabel(id) }))]} />}
-            <Button disabled={checked.length !== checks.length}
+            <Button disabled={rejecting || checked.length !== checks.length}
                 onClick={() => setSigning({ unit_id: row.unit_id, checks: checked, ...(station ? { station_id: Number(station) } : {}) })}>
                 确认清单并进入签署
             </Button>
+            <details className="rounded-lg border border-mes-border p-3">
+                <summary className="cursor-pointer font-semibold">FQC 不合格 / 打回返工</summary>
+                {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
+                    <Select name="target_step" label="返工工序" options={targets} required />
+                    <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
+                    {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+                    <Button type="submit" variant="danger" disabled={rejecting || Boolean(signing)}>确认打回返工</Button>
+                </form> : <p className="mes-muted">暂无可返工的已完成工序。</p>}
+            </details>
             <SecondaryAuthModal open={Boolean(signing)} title="签署 FQC 放行" endpoint={`${QUALITY_API}/fqc`} payload={signing}
                 summary={<div><p className="mes-numeric">成品 SN <strong>{row.sn}</strong></p><p>已确认 {checked.length} 项终检要求</p></div>}
                 onClose={() => setSigning(null)} onVerified={onVerified} />

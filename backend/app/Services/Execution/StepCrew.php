@@ -112,7 +112,7 @@ class StepCrew
         $primary = $actor?->id ?? $coordinator ?? $pass?->started_by ?? $this->assignments->record($card, $step)?->claimed_by;
         $station = $this->assignments->actual($card, $step);
         $crew = $this->active($card->id, $step['number'], Execution::stepCycle($card, $step['number']))->where('workstation_id', $station);
-        if (($step['timed'] ?? false) && $pass) {
+        if (($step['timed'] ?? false) && $pass?->started_at) {
             $crew = $crew->whereIn('user_id', $this->time->activeCrew($pass));
         }
         $members = User::where('tenant_id', $unit->tenant_id)->whereIn('id', $crew->pluck('user_id'))

@@ -114,6 +114,8 @@ class OrderTravelerController
         $selected = $number !== null ? collect($steps)->firstWhere('number', $number) : null;
         abort_if($number !== null && ! $selected, 404);
         $passes = $card ? DB::table('execution_passes')->where('card_id', $card->id)->orderBy('id')->get() : collect();
+        $runs = DB::table('execution_time_runs')->whereIn('pass_id', $passes->pluck('id'))
+            ->orderBy('id')->get(['pass_id', 'state'])->keyBy('pass_id');
         $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
         $openRework = $card ? Execution::openRework($card) : null;
@@ -142,14 +144,15 @@ class OrderTravelerController
             $pass = $passes->where('step_no', $stepNumber)->where('cycle', $cycle)->whereNull('invalidated_at')->last();
             $claimedStation = $card ? $assignments->actual($card, $step) : null;
             $timed = (bool) ($step['timed'] ?? true);
-            $reinspection = (bool) ($openRework && $openRework->inspection_hold_id && $openRework->status === 'awaiting_retest'
-                && Execution::allowsRetestStep($plan, $openRework, $stepNumber));
+            $latestRun = $pass ? $runs->get($pass->id) : null;
+            $reinspection = $openRework && UnitProductionService::allowsReworkStep($plan, $openRework, $stepNumber, $actor);
             $held = $holds->whereNull('cleared_at')->contains(function ($hold) use ($stepNumber, $cycle, $openRework, $reinspection) {
                 $applies = $hold->step_no === null || (int) $hold->step_no === $stepNumber;
                 if (! $applies) {
                     return false;
                 }
-                if ($reinspection && ((int) $hold->id === (int) $openRework->inspection_hold_id
+                if ($reinspection && (in_array($hold->kind, ['test', 'fqc'], true)
+                    || (int) $hold->id === (int) $openRework->inspection_hold_id
                     || ($hold->kind === 'process_inspection' && (int) ($hold->inspection_cycle ?? 0) < $cycle))) {
                     return false;
                 }
@@ -159,6 +162,8 @@ class OrderTravelerController
             $progress[] = [
                 'number' => $stepNumber, 'cycle' => $cycle, 'release' => $card?->release_id ?? $order->execution_release_id,
                 'reinspection' => $reinspection,
+                'time_run_state' => $latestRun?->state,
+                'needs_resume' => in_array($latestRun?->state, ['paused', 'handoff', 'interrupted'], true),
                 'timed' => $timed,
                 'claimed' => $claimedStation !== null,
                 'state' => match (true) {
@@ -516,7 +521,7 @@ class OrderTravelerController
                 'station-actions' => $this->production->recordStationActions($unit, $number, $station, $data['checks'],
                     $data['records'] ?? [], $actor, shiftSupport: true),
                 'return-station' => $this->production->returnStation($unit, $number, $station, $actor, $data['reason']),
-                'store-product' => app(FinishedGoodsService::class)->store($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
+                'store-product' => app(FinishedGoodsService::class)->storePackage($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
                 'bind' => $trace->bindComponent($unit, $data['lot'], $actor, ['workstation_id' => (int) $station, 'step_number' => $number,
                     'quantity' => (float) $data['quantity'], 'substitute_approval_id' => $data['substitute_approval_id'] ?? null]),
                 'remove' => $this->remove($unit, $data, $actor, $trace),
@@ -544,7 +549,8 @@ class OrderTravelerController
         $component = $unit->components()->where('tenant_id', $actor->tenant_id)->findOrFail($data['component_id']);
         abort_if(isset($data['step']) && (int) BatchStep::whereKey($component->batch_step_id)->value('step_number') !== (int) $data['step'], 404);
 
-        return $trace->unbindComponent($component, $actor, $data['reason'], (int) $data['station_id']);
+        return $trace->unbindComponent($component, $actor, $data['reason'], (int) $data['station_id'],
+            restoreQuota: (bool) ($data['restore_quota'] ?? false));
     }
 
     public function inspection(ExecutionRequest $request, int $serialUnit)

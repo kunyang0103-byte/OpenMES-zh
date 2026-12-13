@@ -72,12 +72,12 @@ class TraceController
             return null;
         }
         $history = $this->serials->getHistory($unit);
-        $material = $this->trace->materials($unit);
+        [$material, $tree] = $this->trace->materialsAndTree($unit);
         $aliases = DB::table('execution_identifiers')->where(['tenant_key' => $unit->tenant_id ?? 0, 'serial_unit_id' => $unit->id])
             ->whereNull('reserved_step_no')->orderBy('identifier')->pluck('identifier');
 
         return ['unit' => OrderTravelerController::unitData($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
-            'materials' => $material, 'history' => $history->history,
+            'materials' => $material, 'material_tree' => $tree, 'history' => $history->history,
             'process_inspections' => $this->trace->inspectionsForInternal($unit),
             'packing' => [
                 'carton_id' => $unit->carton_id, 'pallet_id' => $unit->pallet_id, 'packed_at' => $unit->packed_at,

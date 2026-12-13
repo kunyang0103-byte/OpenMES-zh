@@ -32,6 +32,7 @@ class SerialUnitComponent extends Model
         'unbound_at',
         'unbound_by_id',
         'unbind_reason',
+        'restores_lot_quota',
         'tenant_id',
     ];
 
@@ -41,6 +42,7 @@ class SerialUnitComponent extends Model
             'quantity' => 'decimal:4',
             'bound_at' => 'datetime',
             'unbound_at' => 'datetime',
+            'restores_lot_quota' => 'boolean',
         ];
     }
 

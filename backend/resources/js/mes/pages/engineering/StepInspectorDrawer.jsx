@@ -300,7 +300,7 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                 {(step.station_id ? 'station' : step.capability_id ? 'capability' : binding) === 'capability'
                     ? <ReferenceSelect label="工位设备能力（匹配产线工位）" rows={data.capabilities} value={step.capability_id}
                         onChange={(capability_id) => patch({ capability_id })} />
-                    : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id} onChange={(station_id) => patch({ station_id })} />}
+                    : <ReferenceSelect label="指定工位" rows={stations} value={step.station_id} onChange={(station_id) => patch({ station_id, capability_id: null })} />}
                 <div className="rd-grid">
                     <Select label="生产阶段" value={step.stage ?? 'online'}
                         options={choices({ online: '在线组装', offline: '离线预装' })}

@@ -86,7 +86,7 @@ class MaterialVoucherService
         Execution::authorize($actor, Execution::OPERATE);
 
         return DB::transaction(function () use ($case, $actor, $qty, $notes) {
-            $order = Execution::order($case->work_order_id, $actor);
+            $order = Execution::order($case->work_order_id, $actor, shiftSupport: true);
             $case = BadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($case->id);
             if ($case->emergency_voucher_id) {
                 $voucher = Voucher::where('tenant_id', $actor->tenant_id)->where('bad_part_case_id', $case->id)->findOrFail($case->emergency_voucher_id);
@@ -152,7 +152,7 @@ class MaterialVoucherService
             $totals = $this->lineTotals($this->transfers($voucher)->where('t.voucher_line_id', $line->id)
                 ->get(['t.*', 'a.primary_quantity', 'a.actual_quantity']));
             $equivalent = $this->substitutes->projectDecimilliunits($approval, MaterialHandoffService::decimilliunits($quantity));
-            $issued = $voucher->voucher_type === Voucher::EMERGENCY_REISSUE ? $totals['netIssued'] : $totals['issued'];
+            $issued = $totals['netIssued'];
             Execution::require($issued->plus($equivalent)->isLessThanOrEqualTo($this->requestedDecimilliunits($line)),
                 'The issue quantity exceeds the outstanding voucher line quantity.');
 
@@ -259,15 +259,18 @@ class MaterialVoucherService
                 Execution::require($voucher->status !== Voucher::CANCELLED, 'A cancelled voucher cannot be closed.');
                 $balance = $this->refreshStatus($voucher);
                 $emergency = $voucher->voucher_type === Voucher::EMERGENCY_REISSUE;
-                $exception = $emergency && $balance['settled'] && $balance['hasWriteOff']
-                    && $voucher->status === Voucher::DISCREPANCY && filled($exceptionReason);
+                $exception = $emergency && $balance['settled'] && ($balance['hasWriteOff'] || $balance['hasReturn'])
+                    && in_array($voucher->status, [Voucher::DISCREPANCY, Voucher::RECEIVED, Voucher::ISSUED], true) && filled($exceptionReason);
                 Execution::require($voucher->status === Voucher::RECEIVED
                     || (! $emergency && $balance['allIssued'] && $balance['settled']) || $exception,
-                    'Complete the receipt, or settle the emergency write-off and give a reason for abandoning the replacement.');
-                if ($exception) {
+                    '请先完成签收，或结清补发单退料、核销并填写放弃补发的原因。');
+                if ($exception && $voucher->status !== Voucher::RECEIVED) {
                     $case = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
-                        ->where('status', BadPartCase::REISSUE_REQUESTED)->lockForUpdate()->firstOrFail();
-                    $case->update(['status' => BadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+                        ->whereIn('status', [BadPartCase::REISSUE_REQUESTED, BadPartCase::CANCELLED])->lockForUpdate()->firstOrFail();
+                    if ($case->status !== BadPartCase::CANCELLED) {
+                        Execution::require(! $this->hasNetIssuedMaterial($voucher), '该紧急补发单仍有净发料余量，请先办结退料后再关闭并作废坏件单。');
+                        $case->update(['status' => BadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+                    }
                     $voucher->exception_reason = trim($exceptionReason);
                 }
                 $voucher->update(['status' => Voucher::CLOSED]);
@@ -286,6 +289,9 @@ class MaterialVoucherService
 
         return DB::transaction(function () use ($voucher, $actor, $reason) {
             [, $voucher] = $this->lockVoucher($voucher, $actor);
+            if ($voucher->voucher_type === Voucher::AUTO_ON_RELEASE) {
+                Execution::authorize($actor, InspectionPermissions::RECEIVE);
+            }
             if ($voucher->status !== Voucher::CANCELLED) {
                 Execution::require(! $this->hasIssuedMaterial($voucher),
                     'Material has already been issued for this voucher.');
@@ -315,7 +321,53 @@ class MaterialVoucherService
         }
     }
 
-    private function hasIssuedMaterial(Voucher $voucher): bool
+    /** Called under the plan adjustment's order lock. Keep the original issue history intact. */
+    public function adjustUnissuedReleaseVouchers(WorkOrder $order, int $newTarget, string $reason): void
+    {
+        $vouchers = Voucher::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->where('voucher_type', Voucher::AUTO_ON_RELEASE)
+            ->whereIn('status', [Voucher::REQUESTED, Voucher::PICKING, Voucher::PARTIAL_RECEIVED, Voucher::ISSUED, Voucher::DISCREPANCY])
+            ->orderBy('id')->lockForUpdate()->get();
+        foreach ($vouchers as $voucher) {
+            $bom = collect(Execution::directBom(Execution::plan($voucher->execution_release_id ?? $order->execution_release_id)));
+            $transfers = $this->transfers($voucher)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])->groupBy('voucher_line_id');
+            $lines = $voucher->lines()->where('tenant_id', $order->tenant_id)->lockForUpdate()->get();
+            foreach ($lines as $line) {
+                $matches = $bom->where('id', $line->material_id)->whereStrict('revision', $line->material_revision)
+                    ->when($line->step_no !== null, fn ($rows) => $rows->where('step', $line->step_no))
+                    ->filter(fn ($item) => $line->is_consumable ? ($item['supply_mode'] ?? null) === 'factory_consumable'
+                        : Execution::requiresMaterialBinding($item));
+                if ($matches->isEmpty()) {
+                    continue;
+                }
+                $perUnit = $matches->sum(fn ($item) => MaterialHandoffService::decimilliunits($item['qty']));
+                $totals = $this->lineTotals($transfers->get($line->id, collect()));
+                $desired = BigRational::of($perUnit)->multipliedBy($newTarget);
+                // Round up so a fractional substitute issue never exceeds the reduced request.
+                $target = BigRational::max($totals['netIssued'], $desired)->toScale(0, RoundingMode::Ceiling);
+                if ($target->isLessThan($this->requestedDecimilliunits($line))) {
+                    $line->update(['qty_requested' => (string) $target->withPointMovedLeft(4)]);
+                }
+            }
+            $this->refreshStatus($voucher);
+        }
+    }
+
+    public function hasNetIssuedMaterial(Voucher $voucher): bool
+    {
+        $rows = $this->transfers($voucher)->get(['t.*']);
+        if ($rows->isEmpty()) {
+            return $this->hasIssuedMaterial($voucher);
+        }
+
+        return $rows->contains(function ($row) {
+            $amounts = $this->handoff->transferDecimilliunits($row);
+
+            return $amounts['issued'] !== $amounts['written_off'] + $amounts['returned'];
+        });
+    }
+
+    public function hasIssuedMaterial(Voucher $voucher): bool
     {
         return $this->transfers($voucher)->exists() || $voucher->lines()->withTrashed()->where('qty_issued', '>', 0)->exists();
     }
@@ -406,6 +458,20 @@ class MaterialVoucherService
             ->where('t.work_order_id', $voucher->work_order_id)->where('l.tenant_id', $voucher->tenant_id)->where('l.voucher_id', $voucher->id);
     }
 
+    /** Present write-offs in the primary BOM units used by the voucher line. */
+    public function writtenOffQuantities(Voucher $voucher): Collection
+    {
+        return $this->transfers($voucher)->where('t.written_off_qty', '>', 0)
+            ->get(['t.voucher_line_id', 't.written_off_qty', 't.substitute_approval_id', 'a.primary_quantity', 'a.actual_quantity'])
+            ->groupBy('voucher_line_id')->map(function ($rows) {
+                $total = $rows->reduce(fn (BigRational $sum, $row) => $sum->plus($this->substitutes->projectDecimilliunits(
+                    $row->substitute_approval_id ? $row : null, MaterialHandoffService::decimilliunits($row->written_off_qty)
+                ))->simplified(), BigRational::zero());
+
+                return (string) $total->dividedBy(10000)->toScale(4, RoundingMode::HalfUp);
+            });
+    }
+
     private function requestedDecimilliunits(VoucherLine $line): BigDecimal
     {
         return BigDecimal::of($line->qty_requested)->withPointMovedRight(4);
@@ -414,7 +480,7 @@ class MaterialVoucherService
     private function lineTotals(Collection $transfers): array
     {
         $issued = $netIssued = $received = $returned = $shortage = BigRational::zero();
-        $hasSigned = $hasWriteOff = false;
+        $hasSigned = $hasWriteOff = $hasReturn = false;
         $settled = true;
         foreach ($transfers as $transfer) {
             $amounts = $this->handoff->transferDecimilliunits($transfer);
@@ -431,9 +497,10 @@ class MaterialVoucherService
             $hasSigned = $hasSigned || $signed;
             $settled = $settled && $signed && $amounts['pending'] === 0;
             $hasWriteOff = $hasWriteOff || $amounts['written_off'] > 0;
+            $hasReturn = $hasReturn || $amounts['returned'] > 0;
         }
 
-        return compact('issued', 'netIssued', 'received', 'returned', 'shortage', 'hasSigned', 'settled', 'hasWriteOff');
+        return compact('issued', 'netIssued', 'received', 'returned', 'shortage', 'hasSigned', 'settled', 'hasWriteOff', 'hasReturn');
     }
 
     public function refreshStatus(Voucher $voucher): array
@@ -442,12 +509,16 @@ class MaterialVoucherService
         $transfers = $this->transfers($voucher)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])->groupBy('voucher_line_id');
         $emergency = $voucher->voucher_type === Voucher::EMERGENCY_REISSUE;
         $allIssued = $lines->isNotEmpty();
-        $hasSigned = $hasShortage = $hasWriteOff = false;
+        $hasSigned = $hasShortage = $hasWriteOff = $hasReturn = false;
         $settled = $fullyReceived = true;
         foreach ($lines as $line) {
             $totals = $this->lineTotals($transfers->get($line->id, collect()));
             $requested = $this->requestedDecimilliunits($line);
             $shortage = $totals['shortage'];
+            if (! $emergency && $totals['hasWriteOff']) {
+                $shortage = BigRational::max(0, BigRational::min($shortage,
+                    BigRational::of($requested)->minus($totals['received'])->plus($totals['returned'])));
+            }
             if ($emergency) {
                 $remaining = BigRational::of($requested)->minus($totals['received'])->plus($totals['returned']);
                 $fullyReceived = $fullyReceived && $remaining->isZero();
@@ -469,9 +540,10 @@ class MaterialVoucherService
             $settled = $settled && $totals['settled'];
             $hasSigned = $hasSigned || $totals['hasSigned'];
             $hasWriteOff = $hasWriteOff || $totals['hasWriteOff'];
+            $hasReturn = $hasReturn || $totals['hasReturn'];
         }
 
-        $balance = compact('allIssued', 'settled', 'hasWriteOff');
+        $balance = compact('allIssued', 'settled', 'hasWriteOff', 'hasReturn');
         if (in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true)) {
             return $balance;
         }

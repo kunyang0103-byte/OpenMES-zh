@@ -48,7 +48,7 @@ class ShippedUnitTrace
             ->where('work_order_id', $card->work_order_id)->value('plan') : null;
         $plan = $releasePlan === null ? [] : json_decode($releasePlan, true, 512, JSON_THROW_ON_ERROR);
         $revision = $plan['revision'] ?? null;
-        [$materials, $tree] = $this->materialGraph($unit);
+        [$materials, $tree] = $this->materialsAndTree($unit);
 
         return [
             'serial' => $unit->serial_no,
@@ -103,6 +103,7 @@ class ShippedUnitTrace
         $palletDocuments = $unit->pallet ? (clone $documents)->where('pallet_id', $unit->pallet->id)
             ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
         $customer = $unit->workOrder?->customer()->withTrashed()->value('name');
+        $hasPackingList = $unit->pallet !== null || $unit->carton !== null;
 
         return [
             ...$manifest,
@@ -118,8 +119,8 @@ class ShippedUnitTrace
             'fg_bin_code' => $stock?->code,
             'pallet_code' => $unit->pallet?->pallet_no,
             'carton_code' => $unit->carton?->carton_no,
-            'packing_list_available' => $unit->pallet !== null,
-            'packing_list_url' => $unit->pallet ? route('after-sales.packing-list', ['serial' => $unit->serial_no], false) : null,
+            'packing_list_available' => $hasPackingList,
+            'packing_list_url' => $hasPackingList ? route('after-sales.packing-list', ['serial' => $unit->serial_no], false) : null,
         ];
     }
 
@@ -374,11 +375,11 @@ class ShippedUnitTrace
 
     public function materials(SerialUnit $unit): array
     {
-        return $this->materialGraph($unit)[0];
+        return $this->materialsAndTree($unit)[0];
     }
 
     /** Keep the legacy breadth-first list and build the nested tree from the same bindings. */
-    private function materialGraph(SerialUnit $unit): array
+    public function materialsAndTree(SerialUnit $unit): array
     {
         $seen = [$unit->id => true];
         $frontier = [$unit->id];

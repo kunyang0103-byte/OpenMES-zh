@@ -300,6 +300,89 @@ describe('生产计划与仓库', () => {
         expect(button('取消').disabled).toBe(true);
     });
 
+    it.each(['execution.operate', 'execution.material_sign'])('%s 不能取消未发料的工单下达自动发料单', async (permission) => {
+        const voucher = { id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', work_order_id: 21, status: 'requested', lines: [] };
+        await mount(MaterialVouchersPage, [permission], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+        }, { path: '/warehouse/issues?voucher=31' });
+        expect(button('取消').disabled).toBe(true);
+    });
+
+    it.each([
+        ['receiving.receive', 'auto_on_release'],
+        ['receiving.receive', 'production_request'],
+        ['receiving.receive', 'emergency_reissue'],
+        ['execution.operate', 'production_request'],
+        ['execution.operate', 'emergency_reissue'],
+        ['execution.material_sign', 'production_request'],
+        ['execution.material_sign', 'emergency_reissue'],
+    ])('%s 可填写原因取消未发料的 %s 单据，取消后禁用入口', async (permission, voucher_type) => {
+        let voucher = { id: 31, voucher_no: 'ISS-31', voucher_type, work_order_id: 21, status: 'requested', lines: [] };
+        let submitted;
+        await mount(MaterialVouchersPage, [permission], (url, options) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/vouchers/31/cancel') && options.method === 'POST') {
+                submitted = JSON.parse(options.body);
+                voucher = { ...voucher, status: 'cancelled' };
+                return json(voucher);
+            }
+        }, { path: '/warehouse/issues?voucher=31' });
+        expect(button('取消').disabled).toBe(false);
+        await click('取消');
+        const modal = container.querySelector('dialog[open]');
+        await change('原因', '重复领料', modal);
+        await click('确认', modal);
+        expect(submitted).toEqual({ reason: '重复领料' });
+        expect(button('取消').disabled).toBe(true);
+    });
+
+    it.each(['auto_on_release', 'emergency_reissue'])('%s 核销和退料后恢复发料入口与四位小数额度', async (voucher_type) => {
+        const voucher = { id: 31, voucher_no: 'ISS-31', voucher_type, work_order_id: 21, status: 'picking', lines: [{
+            id: 51, material_code: 'PUMP', material_id: 3, qty_requested: '10', qty_issued: '10',
+            qty_written_off: '1.0001', qty_returned: '0.25',
+            available_lots: [{ id: 11, lot_number: 'LOT-9', material_id: 3, quantity_available: 12 }],
+        }] };
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
+        }, { path: '/warehouse/issues?voucher=31' });
+        expect(button('取消').disabled).toBe(true);
+        await click('仓库扫码发料');
+        await click('LOT-9 · 12.000');
+        const amount = field('本次发料数量');
+        expect(amount.max).toBe('1.2501');
+        expect(amount.step).toBe('0.0001');
+    });
+
+    it('按可退数量限制退料并兼容未提供可退数量的批次', async () => {
+        const transfer = { lot: 'LOT-A', quantity: 3, signed_at: '2026-12-04T00:18:00Z' };
+        const voucher = { id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', work_order_id: 21, status: 'received',
+            lines: [{ id: 51, material_code: 'PUMP', qty_requested: 9, qty_issued: 9 }], execution_transfers: [
+                { ...transfer, id: 1, returnable_qty: '0.0000' },
+                { ...transfer, id: 2, lot: 'LOT-B', returnable_qty: '1.2567' },
+                { ...transfer, id: 3, lot: 'LOT-C' },
+            ] };
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+        }, { path: '/warehouse/issues?voucher=31' });
+        await click('产线退料');
+        const table = container.querySelector('table[aria-label="可登记退料批次"]');
+        expect(table.textContent).toContain('可退数量');
+        expect(table.textContent).toContain('已被在制整机投用或占用，请先撤销误绑或完结在制');
+        const row = (lot) => [...table.querySelectorAll('tbody tr')].find((node) => node.textContent.includes(lot));
+        expect(button('登记退料', row('LOT-A')).disabled).toBe(true);
+        expect(button('登记退料', row('LOT-C')).disabled).toBe(false);
+        await click('登记退料', row('LOT-B'));
+        const quantity = field('退料数量', container.querySelector('dialog[open]'));
+        expect(quantity.value).toBe('1.2567');
+        expect(quantity.max).toBe('1.2567');
+        expect(quantity.step).toBe('0.0001');
+    });
+
     it('在发料明细、扫码和审批表单显示锁版工序与工位', async () => {
         const line = { id: 4, name: 'CDU 装配线' };
         const voucher = {
@@ -378,13 +461,14 @@ describe('生产计划与仓库', () => {
                 route: {
                     bom: [{ id: 99, code: 'PREASSEMBLY', step: 1 }],
                     steps: [{ number: 30, name: '换热补水预装', stage: 'offline', stations: ['6'] }],
-                    direct_bom: [{ id: 18, code: 'PUMP', revision: 'B', step: 2 }, { id: 19, code: 'TUBE', step: 30 }],
+                    direct_bom: [{ id: 17, code: 'SUPPLIED', step: 2, supply_mode: 'supplier_provided' },
+                        { id: 18, code: 'PUMP', revision: 'B', step: 2 }, { id: 19, code: 'TUBE', step: 30 }],
                 },
             });
             if (url.pathname.endsWith('/vouchers') && options.method === 'POST') {
                 expect(JSON.parse(options.body)).toEqual({
                     source: 'production_request', work_order_id: 22, release_id: 38, priority: 'urgent', notes: '试产补料',
-                    lines: [{ material_id: 18, material_revision: 'B', step_no: 2, quantity: '3.125' }],
+                    lines: [{ material_id: 18, material_revision: 'B', step_no: 2, quantity: '3.1256' }],
                 });
                 return json(created);
             }
@@ -397,6 +481,7 @@ describe('生产计划与仓库', () => {
         await change('领料工单', '22', modal);
         expect(modal.textContent).toContain('PUMP');
         expect(modal.textContent).not.toContain('PREASSEMBLY');
+        expect(modal.textContent).not.toContain('SUPPLIED');
         const bom = modal.querySelector('table[aria-label="锁定 BOM"]');
         expect(bom.querySelector('th').textContent).toBe('发料工序 / 工位');
         expect(bom.querySelector('[title="工序编号 2"]').textContent).toBe('工序 2');
@@ -404,12 +489,12 @@ describe('生产计划与仓库', () => {
         expect(destination.textContent).toContain('换热补水预装');
         expect(destination.textContent).toContain('工位：预装产线 / 换热补水预装工位');
         expect(field('TUBE 工序 30 请领数量', modal)).toBeTruthy();
-        await change('PUMP 工序 2 请领数量', '3.125', modal);
+        await change('PUMP 工序 2 请领数量', '3.1256', modal);
         await change('领料优先级', 'urgent', modal);
         await change('领料备注（选填）', '试产补料', modal);
         await click('确认发起领料', modal);
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('ISS-202612-PROD');
-        expect(button('取消').disabled).toBe(true);
+        expect(button('取消').disabled).toBe(false);
     });
 
     it('仅拥有 execution.operate 的普通装配工看不到产线签收与补签按钮，且签收抽屉提示不匹配原因并支持快捷待签批次', async () => {
