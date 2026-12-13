@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, Download, Printer, ScanLine } from 'lucide-react';
@@ -164,7 +164,7 @@ function OrderTraveler({ orderId }) {
         setParams(next, { replace: true });
     }
 
-    const reload = () => setRefresh((value) => value + 1);
+    const reload = useCallback(() => setRefresh((value) => value + 1), []);
     return (
         <PageTransition className="mes-stack mes-numeric">
             <header className="mes-page-heading">
@@ -431,6 +431,8 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     const stationField = <StationField choices={progress?.station_choices} station={station} />;
     const operate = auth.can('execution.operate');
     const scope = `${unit?.id}:${current?.number}:${progress?.cycle}`;
+    useEffect(() => { setPreview(null); }, [scope]);
+    const receipt = usePhotoReceipt(preview, data.inspections?.find((row) => same(row.step, current?.number)), reload);
     const setAction = (config) => setActionState(config ? { ...config, scope } : null);
     const wsMap = new Map((data.workstations ?? []).map((ws) => [String(ws.id), ws]));
 
@@ -601,19 +603,59 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                 {printLabels && <BatchLabelPicker orderId={orderId} units={data.units ?? []} hasTemplate={data.has_label_template} />}
             </AnimatedModal>
             <AnimatedModal open={Boolean(preview)} title={preview?.title} onClose={() => {
-                if (preview?.token) reload();
+                if (preview?.token && !receipt.received) receipt.refresh();
                 setPreview(null);
             }}>
                 {preview?.url && <img className="max-h-[65vh] w-full object-contain" src={preview.url} alt={preview.title} />}
-                {preview?.token && <div className="grid justify-items-center gap-3">
-                    <QrCodeSvg value={preview.token} />
-                    <p>用手机扫码上传本检验项照片。返回后关闭窗口刷新照片。</p>
-                    {preview.expires && <p className="mes-muted">有效至 {new Date(preview.expires).toLocaleString('zh-CN')}</p>}
-                </div>}
+                {preview?.token && <MobilePhotoPreview preview={preview} received={receipt.received} expired={receipt.expired} />}
                 {preview?.links?.map(([name, url]) => url && <a className="mes-button mes-button--secondary mr-2" key={name} href={url} target="_blank" rel="noreferrer"><Printer size={16} />{name}</a>)}
             </AnimatedModal>
         </WorkstationMapContext.Provider>
     );
+}
+
+function usePhotoReceipt(preview, inspection, reload) {
+    const inFlight = useRef(false);
+    const expires = preview?.expires ? Date.parse(preview.expires) : Infinity;
+    const [expiredAt, setExpiredAt] = useState(null);
+    const expired = expiredAt === expires || Date.now() >= expires;
+    const received = preview?.token && inspection?.evidences?.some((photo) => !photo.invalidated_at
+        && photo.action_id === preview.actionId && photo.item_id === preview.itemId
+        && !preview.existingIds.includes(photo.id));
+
+    // reload schedules a traveler fetch. Its response replaces the inspection snapshot.
+    useEffect(() => { inFlight.current = false; }, [inspection, preview]);
+    const refresh = useCallback(() => {
+        if (inFlight.current) return;
+        inFlight.current = true;
+        reload();
+    }, [reload]);
+    useEffect(() => {
+        if (!preview?.token || received || expired) return;
+        const delay = expires - Date.now();
+        const timeout = delay <= 2_147_483_647 ? setTimeout(() => setExpiredAt(expires), delay) : null;
+        const timer = setInterval(() => {
+            if (Date.now() >= expires) setExpiredAt(expires);
+            else refresh();
+        }, 2500);
+        return () => {
+            clearInterval(timer);
+            clearTimeout(timeout);
+        };
+    }, [preview, received, expired, expires, refresh]);
+    return { received, expired, refresh };
+}
+
+function MobilePhotoPreview({ preview, received, expired }) {
+    if (received) return <InlineAlert tone="ok" title="照片已收到">可关闭窗口，返回检验表。</InlineAlert>;
+    if (expired) return <InlineAlert tone="warning">二维码已过期，请关闭后重新生成。</InlineAlert>;
+    return <div className="grid justify-items-center gap-3">
+        {['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname) &&
+            <InlineAlert tone="warning" title="当前通过本机地址访问">手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。</InlineAlert>}
+        <QrCodeSvg value={preview.token} />
+        <p>用手机扫码上传本检验项照片，上传后将自动刷新。</p>
+        {preview.expires && <p className="mes-muted">有效至 {new Date(preview.expires).toLocaleString('zh-CN')}</p>}
+    </div>;
 }
 
 function CheckList({ checks, name = 'checks' }) {
@@ -693,6 +735,21 @@ function PersonalSignFields({ supervisor, reauth = false }) {
         </Select>
         {['password', 'pin'].includes(method) && <Input name="quality_credential"
             label={`${signer}${method === 'pin' ? '个人 PIN' : '个人密码'}`} type="password" autoComplete="off" required maxLength={512} />}
+    </>;
+}
+
+function MutualSignFields({ reauth }) {
+    const [method, setMethod] = useState(reauth ? 'password' : 'session');
+    const badge = { value: 'badge', label: '互检人员工牌' };
+    const credentials = [{ value: 'password', label: '个人密码' }, { value: 'pin', label: '个人 PIN' }];
+    const options = reauth ? [...credentials, badge] : [{ value: 'session', label: '当前登录会话' }, badge, ...credentials];
+    return <>
+        <Select name="quality_method" label="互检人员签署核验方式" options={options} value={method} onChange={(event) => setMethod(event.target.value)} />
+        {method === 'badge' && <Input name="badge_code" label="互检人员工牌" scanner required maxLength={100} />}
+        {['password', 'pin'].includes(method) && <>
+            <Input name="badge_code" label="互检人员工牌（选填，留空则核验当前登录人）" scanner maxLength={100} />
+            <Input key={method} name="quality_credential" label={method === 'pin' ? '个人 PIN' : '个人密码'} type="password" autoComplete="off" required maxLength={512} />
+        </>}
     </>;
 }
 
@@ -960,7 +1017,7 @@ function InspectionHistory({ state, setPreview }) {
 
 function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, canSupervise, stationField, actionConfig, setAction, setPreview }) {
     const auth = useAuth();
-    const personalMutual = ['admin', 'supervisor'].includes(auth.role) && !auth.user?.badge_assigned;
+    const personalMutual = !auth.user?.badge_assigned;
     const [draft, setDraft] = useState({});
     const [ipqcDraft, setIpqcDraft] = useState({});
     const params = sheet.parameters;
@@ -997,7 +1054,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
         ));
     }
 
-    function mobile(item) {
+    function mobile(item, photos) {
         setAction(actionConfig('mobile-token', '生成手机拍照二维码', <>{stationField}<p>{item.label}</p></>,
             (values) => ({ ...values, action_id: sheet.id, item_id: item.id }), {
                 notify: false, refresh: false,
@@ -1005,7 +1062,8 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                     const grant = new URL(result.upload_url ?? result.url, globalThis.location.origin);
                     const capture = new URL('/mes/mobile-upload', globalThis.location.origin);
                     capture.hash = grant.hash;
-                    setPreview({ title: `${item.label} · 手机拍照`, token: capture.href, expires: result.expires_at });
+                    setPreview({ title: `${item.label} · 手机拍照`, token: capture.href, expires: result.expires_at,
+                        actionId: sheet.id, itemId: item.id, existingIds: photos.map((photo) => photo.id) });
                 },
             }));
     }
@@ -1087,7 +1145,7 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                                             return form;
                                         },
                                     ))}>上传照片</Button>
-                                    <Button variant="ghost" onClick={() => mobile(item)}>手机拍照二维码</Button>
+                                    <Button variant="ghost" onClick={() => mobile(item, photos)}>手机拍照二维码</Button>
                                 </div>
                             )}
                         </div>
@@ -1105,18 +1163,13 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
                             <Button key={role} variant="secondary" onClick={() => setAction(actionConfig(
                                 'sign', roleLabel(role), <>
                                     {stationField}
-                                    {role === 'mutual' && !personalMutual && <Input name="badge_code" label="互检人员工牌" scanner required maxLength={100} />}
-                                    {role === 'mutual' && !personalMutual && params.mutual_reauth && <>
-                                        <Select name="quality_method" label="本人核验方式" options={[{ value: 'password', label: '个人密码' }, { value: 'pin', label: '个人 PIN' }]} />
-                                        <Input name="quality_credential" label="互检人员的个人密码 / PIN" type="password" autoComplete="off" required maxLength={512} />
-                                    </>}
                                     {role === 'mutual' && personalMutual && <PersonalSignFields reauth={params.mutual_reauth} />}
+                                    {role === 'mutual' && !personalMutual && <MutualSignFields reauth={Boolean(params.mutual_reauth)} />}
                                     {role === 'supervisor' && <PersonalSignFields supervisor />}
-                                </>, (values) => ({
-                                    quality_method: role === 'mutual' && !personalMutual ? 'badge' : 'session',
-                                    ...values,
-                                    action_id: sheet.id,
-                                    role,
+                                </>, ({ badge_code, quality_credential, ...values }) => ({
+                                    quality_method: 'session', ...values, action_id: sheet.id, role,
+                                    ...(badge_code?.trim() ? { badge_code } : {}),
+                                    ...(quality_credential ? { quality_credential } : {}),
                                 }),
                             ))}>{roleLabel(role)}</Button>
                         );

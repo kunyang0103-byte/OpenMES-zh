@@ -56,6 +56,8 @@ function MobileQrModal({ grant, photos, refresh, label, close }) {
             {received ? <InlineAlert tone="ok" title="照片已收到">可关闭窗口，返回检验表。</InlineAlert>
                 : remaining === 0 ? <InlineAlert tone="warning">二维码已过期，请关闭后重新生成。</InlineAlert>
                     : <>
+                        {['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname) &&
+                            <InlineAlert tone="warning" title="当前通过本机地址访问">手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。</InlineAlert>}
                         <QrCodeSvg value={url.href} size={216} />
                         <a className="mes-button mes-button--secondary" href={url.href} target="_blank" rel="noreferrer">打开拍照页</a>
                         <p role="status">等待手机上传 · {countdownText(remaining)}</p>
@@ -77,6 +79,11 @@ export function InspectionSheetPanel({ inspection, actionId, model, drafts, onDr
     const canMutual = permissions?.can_mutual ?? permissions?.mutual_available;
     const activeSheets = model.sheets.filter((sheet) => sheet.id === actionId);
     const sessionId = worker?.session_id;
+
+    useEffect(() => {
+        setMutual(null);
+        setSecondary(null);
+    }, [actionId]);
 
     async function invalidate(event) {
         event.preventDefault();

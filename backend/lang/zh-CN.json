@@ -8520,6 +8520,8 @@
   "Complete the inspection values and verify the photos before signing.": "请先录入全部必填检验值并完成照片上传，再执行签核。",
   "The inspector who recorded the sheet must sign the self-check.": "自检签核必须由录入本表的人员本人签署。",
   "The supervisor must differ from every self-inspection recorder.": "主管签核人员不能与自检录入人员相同。",
+  "The supervisor must differ from the mutual checker.": "主管签核人员不能与互检人员相同。",
+  "The mutual checker must differ from the supervisor.": "互检人员不能与主管签核人员相同。",
   "Select a supported signature method.": "请选择受支持的签核验证方式。",
   "The mutual checker must be a different person from every recorder.": "互检人员不能与自检录入人员相同。",
   "This inspection does not require a mutual signature.": "当前过程检验表无需互检签核。",

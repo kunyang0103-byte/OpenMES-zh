@@ -303,19 +303,13 @@ class ProcessInspectionService
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
                 mutual: $role === 'mutual', independentRole: $role === 'supervisor' ? $role : null);
             Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), __('This inspection does not require that signature.'));
-            $gate = $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
-            Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
-                && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
-                __('Complete the inspection values and verify the photos before signing.'));
-            $selfRecorders = $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
-                ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
+            $selfRecorders = $this->requireCompleteSheet($card, $sheet, $key);
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
             $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             if ($role === 'self') {
-                Execution::require($method === 'session' && $selfRecorders === [$actor->id], __('The inspector who recorded the sheet must sign the self-check.'));
+                Execution::require($method === 'session' && $selfRecorders !== [] && in_array($actor->id, $selfRecorders, true), __('The inspector who recorded the sheet must sign the self-check.'));
             } elseif ($role === 'supervisor') {
-                abort_if(in_array($actor->id, $selfRecorders, true), 403, __('The supervisor must differ from every self-inspection recorder.'));
                 abort_if(isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $actor->id, 403);
                 $verifier = app(UnitQualitySignature::class);
                 $signer = match ($method) {
@@ -325,6 +319,8 @@ class ProcessInspectionService
                     default => throw ValidationException::withMessages(['quality_method' => __('Select a supported signature method.')]),
                 };
                 abort_unless($signer->id === $actor->id, 403);
+                abort_if(in_array($signer->id, $selfRecorders, true), 403, __('The supervisor must differ from every self-inspection recorder.'));
+                abort_if(in_array($signer->id, $this->activeSignerIds($key, 'mutual'), true), 403, __('The supervisor must differ from the mutual checker.'));
             } elseif ($terminal) {
                 $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
                 app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
@@ -333,7 +329,7 @@ class ProcessInspectionService
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
             }
             if ($role === 'mutual') {
-                Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
+                $this->requireIndependentMutualSigner($signer, $key, $selfRecorders);
             }
             $badge = $role === 'mutual' ? UnitQualitySignature::badgeStamp($signer) : [];
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
@@ -354,12 +350,39 @@ class ProcessInspectionService
 
     public function prepareTerminalMutualSignature(SerialUnit $unit, int $step, int $cycle, string $action, StationTerminal $terminal, User $actor, array $credentials): array
     {
-        [$card, $sheet] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
+        [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
         Execution::require(in_array('mutual', InspectionDefinition::roles($sheet), true), __('This inspection does not require a mutual signature.'));
+        $selfRecorders = $this->requireCompleteSheet($card, $sheet, $key);
         $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
+        $this->requireIndependentMutualSigner($signer, $key, $selfRecorders);
         $subject = $this->mutualSubject($card, $step, $cycle, $action, $this->computeDigest($card, $step, $cycle, $action));
 
         return app(UnitQualitySignature::class)->prepareTerminalInspection($terminal, $actor, $signer, $subject);
+    }
+
+    private function requireCompleteSheet(object $card, array $sheet, array $key): array
+    {
+        $gate = $this->evaluateGate($card, $key['step_no'], $key['cycle'], [
+            ['kind' => InspectionDefinition::KIND, 'id' => $key['action_id'], 'parameters' => $sheet],
+        ]);
+        Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
+            && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
+            __('Complete the inspection values and verify the photos before signing.'));
+
+        return $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
+            ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
+    }
+
+    private function activeSignerIds(array $key, string $roleType): array
+    {
+        return $this->active(self::SIGNATURES, [...$key, 'role_type' => $roleType])
+            ->pluck('signer_id')->map(fn ($id) => (int) $id)->all();
+    }
+
+    private function requireIndependentMutualSigner(User $signer, array $key, array $selfRecorders): void
+    {
+        Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
+        abort_if(in_array($signer->id, $this->activeSignerIds($key, 'supervisor'), true), 403, __('The mutual checker must differ from the supervisor.'));
     }
 
     public function authorizeTerminalMutualReplay(SerialUnit $unit, int $step, string $action, StationTerminal $terminal, User $actor, array $credentials): void

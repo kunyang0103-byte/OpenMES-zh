@@ -249,6 +249,8 @@ describe('fixed station terminal', () => {
         const url = new URL(modal.querySelector('a').href);
         expect(url.pathname + url.hash).toBe('/mes/mobile-upload#token=' + photoToken);
         expect(url.search).toBe('');
+        expect(modal.textContent).toContain('当前通过本机地址访问');
+        expect(modal.textContent).toContain('手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。');
         expect(modal.querySelector('svg[role="img"]')).toBeTruthy();
         expect(JSON.parse(calls('/station-terminal/inline/inspection/mobile-token')[0][1].body)).toMatchObject({ item_id: 'torque' });
     });
@@ -398,6 +400,46 @@ describe('fixed station terminal', () => {
 });
 
 describe('mobile photo grant', () => {
+    async function selectCameraFile(file) {
+        window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
+        stub((path) => {
+            if (path.endsWith('/info')) return data({ remaining_uploads: 4, expires_at: expiry });
+            if (path.endsWith('/upload')) return data({ evidence: { id: 3, filename: 'camera.jpg' } });
+        });
+        await act(async () => root.render(<MobileUploadPage />));
+        const camera = await until(() => container.querySelector('input[type="file"]'));
+        Object.defineProperty(camera, 'files', { value: [file] });
+        await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
+    }
+
+    it('rejects undecodable HEIC even with a JPEG MIME type and explains the camera setting', async () => {
+        vi.stubGlobal('createImageBitmap', vi.fn().mockRejectedValue(new Error('decode failed')));
+        await selectCameraFile(new File(['heic'], 'camera.HEIC', { type: 'image/jpeg' }));
+        expect(container.querySelector('[role="alert"]').textContent).toContain(
+            '仅支持 JPG、PNG、WebP 照片；若为 iPhone 拍摄的 HEIC 原图，请在“设置 → 相机 → 格式”切换为“兼容性最佳”后重拍。');
+        expect(container.querySelector('button[type="submit"]').disabled).toBe(true);
+        expect(calls('/api/mes/v1/mobile-upload/upload')).toHaveLength(0);
+    });
+
+    it('scales a decoded HEIF to 12 MP, releases the canvas and uploads a JPEG', async () => {
+        const bitmap = { width: 8000, height: 6000, close: vi.fn() };
+        vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+        const drawImage = vi.fn();
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage });
+        const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => {
+            done(new Blob(['jpeg'], { type }));
+        });
+        await selectCameraFile(new File(['heif'], 'camera.heif', { type: 'image/heif' }));
+        expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 4000, 3000);
+        expect(encode.mock.calls[0][1]).toBe('image/jpeg');
+        expect(encode.mock.contexts[0]).toMatchObject({ width: 0, height: 0 });
+        expect(bitmap.close).toHaveBeenCalledOnce();
+        await click('上传照片');
+        const photo = calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo');
+        expect(photo.name).toBe('camera.jpg');
+        expect(photo.type).toBe('image/jpeg');
+    });
+
     it('removes the fragment credential and sends it only in the inspection header', async () => {
         window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
         stub((path) => {
@@ -410,7 +452,7 @@ describe('mobile photo grant', () => {
         </MemoryRouter>));
         expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
         const camera = await until(() => container.querySelector('input[type="file"]'));
-        expect(camera.getAttribute('accept')).toBe('image/*');
+        expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
         expect(camera.getAttribute('capture')).toBe('environment');
         expect(container.textContent).toContain('••••1234');
         const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });

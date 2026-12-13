@@ -79,11 +79,11 @@ function traveler(url, inspection) {
     });
 }
 
-async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator') {
+async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator', badgeAssigned = false) {
     window.history.replaceState(null, '', path);
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
-        if (url.pathname === `${base}/me`) return json({ user: { id: 7 }, tenant_id: 1, roles: [role], permissions });
+        if (url.pathname === `${base}/me`) return json({ user: { id: 7, badge_assigned: badgeAssigned }, tenant_id: 1, roles: [role], permissions });
         return handle(url, options);
     }));
     await act(async () => {
@@ -307,6 +307,140 @@ describe('电子流转卡', () => {
         expect(table.textContent).toContain('123456789012.000003');
         expect(table.textContent).toContain('123456789012.000001');
         expect(table.querySelector('input')).toBeNull();
+    });
+
+    it.each([
+        [false, false, ['session', 'password', 'pin']],
+        [false, true, ['password', 'pin']],
+        [true, false, ['session', 'badge', 'password', 'pin']],
+        [true, true, ['password', 'pin', 'badge']],
+    ])('offers the correct Quality mutual signing methods with badge=%s and reauthentication=%s', async (badged, reauth, methods) => {
+        const mutual = { ...sheet, parameters: { ...sheet.parameters, sign_policy: 'mutual', mutual_reauth: reauth } };
+        const inspection = { step: 20, cycle: 2, sheets: [mutual], items: [], signatures: [] };
+        let signed;
+        await mount('/mes/orders/18?unit=101&step=20', (url, options) => {
+            if (url.pathname.endsWith('/inspection/sign')) {
+                signed = JSON.parse(options.body);
+                return json(inspection);
+            }
+            return traveler(url, inspection);
+        }, ['execution.quality'], 'Quality', badged);
+        await click('互检签名');
+        const form = (await find(dialog)).querySelector('form');
+        const method = form.elements.namedItem('quality_method');
+        expect([...method.options].map((option) => option.value)).toEqual(methods);
+        expect(method.value).toBe(methods[0]);
+        if (!badged || !reauth) expect(form.elements.namedItem('badge_code')).toBeNull();
+        if (!reauth) expect(form.elements.namedItem('quality_credential')).toBeNull();
+        if (badged) {
+            await select(method, 'badge');
+            expect(form.elements.namedItem('badge_code').required).toBe(true);
+            expect(form.elements.namedItem('quality_credential')).toBeNull();
+            await select(method, 'pin');
+            expect(form.elements.namedItem('badge_code').required).toBe(false);
+            expect(form.elements.namedItem('quality_credential').required).toBe(true);
+            await select(method, methods[0]);
+            if (reauth) expect(form.elements.namedItem('badge_code').required).toBe(false);
+        }
+        const credentials = reauth ? { quality_credential: 'test-password' } : {};
+        await submit(credentials);
+        expect(signed).toEqual({
+            step: 20, cycle: 2, release: 92, station_id: '8', action_id: sheet.id,
+            role: 'mutual', quality_method: methods[0], ...credentials,
+        });
+    });
+
+    async function openPhotoPreview(setIntervalSpy, lifetime = 60_000) {
+        const camera = { ...sheet, parameters: { ...sheet.parameters, items: [{ ...sheet.parameters.items[0], photo_policy: 'required' }] } };
+        const photo = { action_id: sheet.id, item_id: 'width', id: 1, filename: 'width.jpg', url: '/width.jpg' };
+        const inspection = { step: 20, cycle: 2, sheets: [camera], items: [], signatures: [], evidences: [photo] };
+        const read = vi.fn((url) => traveler(url, inspection));
+        await mount('/mes/orders/18?unit=101&step=20', (url) => {
+            if (url.pathname.endsWith('/inspection/mobile-token')) return json({
+                upload_url: '/mes/mobile-upload#token=photo', expires_at: new Date(Date.now() + lifetime).toISOString(),
+            });
+            return read(url);
+        });
+        await click('手机拍照二维码');
+        await find(dialog);
+        read.mockClear();
+        await submit();
+        expect(dialog().textContent).toContain('当前通过本机地址访问');
+        expect(dialog().textContent).toContain('手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。');
+        expect(dialog().querySelector('svg[aria-label="手机上传二维码"]')).toBeTruthy();
+        const index = setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 2500);
+        expect(index).toBeGreaterThanOrEqual(0);
+        const [poll] = setIntervalSpy.mock.calls[index];
+        const timer = setIntervalSpy.mock.results[index].value;
+        return { inspection, photo, read, poll, timer };
+    }
+
+    it('polls every 2500 ms without overlap until a new active photo arrives for this item', async () => {
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { inspection, photo, read, poll, timer } = await openPhotoPreview(setIntervalSpy);
+            inspection.evidences.push({ ...photo, id: 2, invalidated_at: '2026-01-01' },
+                { ...photo, id: 3, item_id: 'length' }, { ...photo, id: 4, action_id: 'other' });
+            let complete;
+            read.mockImplementationOnce((url) => new Promise((resolve) => { complete = () => resolve(traveler(url, inspection)); }));
+            expect(read).not.toHaveBeenCalled();
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            await act(async () => complete());
+            expect(dialog().textContent).not.toContain('照片已收到');
+            expect(clearIntervalSpy).not.toHaveBeenCalledWith(timer);
+            inspection.evidences.push({ ...photo, id: 5 });
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(2);
+            expect(dialog().textContent).toContain('照片已收到');
+            expect(dialog().querySelector('svg[aria-label="手机上传二维码"]')).toBeNull();
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+        }
+    });
+
+    it('stops polling when the mobile grant expires', async () => {
+        const baseNow = Date.now();
+        const now = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+        const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { read, poll, timer } = await openPhotoPreview(setIntervalSpy, 3000);
+            const [expire] = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 3000);
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(clearIntervalSpy).not.toHaveBeenCalledWith(timer);
+            now.mockReturnValue(baseNow + 3500);
+            await act(async () => expire());
+            expect(dialog().textContent).toContain('二维码已过期');
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+            expect(read).toHaveBeenCalledTimes(1);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+            setTimeoutSpy.mockRestore();
+            now.mockRestore();
+        }
+    });
+
+    it('clears the poll timer on close while retaining the immediate manual refresh', async () => {
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { read, timer } = await openPhotoPreview(setIntervalSpy);
+            await act(async () => dialog().querySelector('button[aria-label="关闭"]').click());
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+        }
     });
 
     it('requires a personal FQC challenge before sending the selected PIN and signed checks', async () => {
