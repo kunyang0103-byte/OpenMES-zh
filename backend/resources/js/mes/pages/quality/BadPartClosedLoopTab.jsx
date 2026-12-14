@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { motion, useReducedMotion } from 'motion/react';
 import { Check } from 'lucide-react';
@@ -63,6 +63,7 @@ export default function BadPartClosedLoopTab({ onChange = () => {}, can = unrest
     const query = new URLSearchParams({ page, per_page: 20 });
     if (filter) query.set('status', filter);
     const cases = useQualityQuery(`${endpoint}?${query}`, revision);
+    const quarantineBins = cases.meta?.quarantine_bins ?? [];
     const rows = (cases.data ?? []).map((row) => cases.loading && row.id === updated?.id ? updated : row)
         .filter((row) => !filter || row.status === filter);
 
@@ -91,7 +92,9 @@ export default function BadPartClosedLoopTab({ onChange = () => {}, can = unrest
             {cases.error && <InlineAlert tone="danger">{qualityError(cases.error)}</InlineAlert>}
             {!cases.loading && !cases.error && !rows.length && <EmptyState title="此状态暂无坏件记录" />}
             <StaggerList className="grid gap-4">
-                {rows.map((row) => <StaggerItem key={row.id}><BadPartCase row={row} onChange={refresh} can={can} /></StaggerItem>)}
+                {rows.map((row) => <StaggerItem key={row.id}>
+                    <BadPartCase row={row} onChange={refresh} can={can} quarantineBins={quarantineBins} />
+                </StaggerItem>)}
             </StaggerList>
             <QualityPager meta={cases.meta} onPage={setPage} />
             <AnimatedModal open={registration} title="登记坏件" onClose={() => setRegistration(false)}>
@@ -148,10 +151,13 @@ function RegisterBadPart({ onSaved }) {
     );
 }
 
-function BadPartCase({ row, onChange, can }) {
+function BadPartCase({ row, onChange, can, quarantineBins = [] }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [voucher, setVoucher] = useState(null);
+    const [binCode, setBinCode] = useState(quarantineBins.length === 1 ? quarantineBins[0].code : '');
+    const autoFilled = useRef(quarantineBins.length === 1);
+    const trimmedBin = binCode.trim();
     const voucherId = row.emergency_voucher_id ?? voucher?.id;
     const canOperate = can('execution.operate');
     const canQuarantine = canOperate || can('receiving.receive') || can('execution.quality');
@@ -160,6 +166,18 @@ function BadPartCase({ row, onChange, can }) {
     const evidences = row.eligible_close_evidences ?? [];
     const [cancelling, setCancelling] = useState(false);
     const [inspectionSaved, setInspectionSaved] = useState(false);
+
+    useEffect(() => {
+        if (!autoFilled.current && binCode === '' && quarantineBins.length === 1) {
+            autoFilled.current = true;
+            setBinCode(quarantineBins[0].code);
+        }
+    }, [binCode, quarantineBins]);
+
+    function updateBinCode(value) {
+        autoFilled.current = true;
+        setBinCode(value);
+    }
 
     async function advance(action, body) {
         if (busy) return;
@@ -214,9 +232,25 @@ function BadPartCase({ row, onChange, can }) {
                 </div>
                 <Pipeline status={row.status} />
                 {row.status === 'registered' && canQuarantine && (
-                    <form className="flex flex-wrap items-end gap-2" onSubmit={submit('quarantine-scan', (form) => ({ bin_code: form.get('bin_code').trim() }))}>
-                        <Input name="bin_code" label="待处理隔离库位" placeholder="扫描隔离库位码" maxLength={128} scanner required />
+                    <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
+                        event.preventDefault();
+                        advance('quarantine-scan', { bin_code: trimmedBin });
+                    }}>
+                        {quarantineBins.length > 0 && (
+                            <Select label="选择隔离库位" value={quarantineBins.some((b) => b.code === trimmedBin) ? trimmedBin : ''}
+                                onChange={(event) => updateBinCode(event.target.value)} options={[
+                                    { value: '', label: '请选择隔离库位' },
+                                    ...quarantineBins.map((b) => ({
+                                        value: b.code, label: [b.code, b.name, b.warehouse_name].filter(Boolean).join(' · '),
+                                    })),
+                                ]} />
+                        )}
+                        <Input name="bin_code" label="待处理隔离库位" placeholder="扫描或输入隔离库位码" maxLength={128} scanner required
+                            pattern=".*\S.*" value={binCode} onChange={(event) => updateBinCode(event.target.value)} />
                         <Button type="submit" disabled={busy}>确认隔离入库</Button>
+                        {quarantineBins.length === 0 && (
+                            <p className="text-xs mes-muted">当前组织尚未启用物料隔离库位，请先在仓储库位中配置。</p>
+                        )}
                     </form>
                 )}
                 {row.status === 'quarantined' && canOperate && (

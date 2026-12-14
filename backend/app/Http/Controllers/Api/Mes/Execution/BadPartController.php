@@ -5,8 +5,10 @@ namespace App\Http\Controllers\Api\Mes\Execution;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\ExecutionBadPartCase;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnitComponent;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\BadPartWorkflowService;
@@ -55,10 +57,28 @@ class BadPartController
         $page = $query->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
             ->latest('id')->paginate($request->perPage());
         $this->enrich($page->getCollection(), $actor);
+        $quarantineBins = ReceivingLocation::where('tenant_id', $actor->tenant_id)
+            ->where('is_active', true)
+            ->where('is_quarantine', true)
+            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
+                ->where('is_active', true)
+                ->whereIn('kind', [Warehouse::KIND_RAW_MATERIAL, Warehouse::KIND_MIXED]))
+            ->with('warehouse:id,code,name')
+            ->orderBy('code')
+            ->get(['id', 'warehouse_id', 'code', 'name'])
+            ->map(fn (ReceivingLocation $bin) => [
+                'id' => $bin->id,
+                'code' => $bin->code,
+                'name' => $bin->name,
+                'warehouse_code' => $bin->warehouse?->code,
+                'warehouse_name' => $bin->warehouse?->name,
+            ])
+            ->values();
 
         return ExecutionJson::success($page->items(), meta: [
             'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
             'last_page' => $page->lastPage(), 'counts' => (object) $counts->all(),
+            'quarantine_bins' => $quarantineBins,
         ]);
     }
 

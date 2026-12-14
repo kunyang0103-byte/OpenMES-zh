@@ -787,7 +787,7 @@ The approval queue submits the same engineering route approval mutation with the
 
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/bad-parts` | `List & {status?:BadPartState,work_order_id?:Id,unit_id?:Id}` | `Page<BadPartCase>` |
+| GET | `/bad-parts` | `List & {status?:BadPartState,work_order_id?:Id,unit_id?:Id}` | `Page<BadPartCase>` with `meta.quarantine_bins: QuarantineBin[]` |
 | POST | `/bad-parts` | `{unit_id:Id,step?:Id,station_id?:Id,component_id?:Id,material_id?:Id,material_revision?:S(80)\|null,quantity?:Qty+,defective_identifier?:S(128),defect_reason:S(1500),raise_hold?:boolean,retest_step_no?:Id}` | `BadPartCase` · 201 |
 | GET | `/bad-parts/{case}` | — | `BadPartCase` |
 | POST | `/bad-parts/{case}/quarantine-scan` | `{bin_code:S(128),code?:S(128)}` | `BadPartCase` |
@@ -811,6 +811,7 @@ The approval queue submits the same engineering route approval mutation with the
 
 ```text
 BindingRef = {kind:"component"|"preassembly",id:Id}
+QuarantineBin = {id:Id,code:S(128),name:string,warehouse_code:string|null,warehouse_name:string|null}
 BadPartState = "registered"|"quarantined"|"reissue_requested"|"reissued"|"reinstalled"|"closed"|"cancelled"
 BadPartCase = {id:Id,case_no:string,status:BadPartState,work_order_id:Id,serial_unit_id:Id,step_no:Id|null,
                defect_reason:string,quantity:Qty+,removed_component_id:Id|null,emergency_voucher_id:Id|null,
@@ -833,7 +834,9 @@ Recovery = {binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"r
             recovered_lot_id:Id|null,decided_at:Time|null}
 ```
 
-Registration captures an installed binding or a defective material and revision from the locked BOM. Scan the quarantine bin before requesting emergency reissue. The warehouse issues and the line signs for the replacement quantities. Only `registered`, `quarantined` and `reissue_requested` cases can be cancelled. Settle outstanding emergency material before cancellation.
+`GET /api/mes/v1/quality/bad-parts` returns `meta.quarantine_bins` on every page, ordered by bin code. Both the active quarantine bin and its active raw-material or mixed warehouse must belong to the current tenant. The array is empty when no bins qualify.
+
+Registration captures an installed binding or a defective material and revision from the locked BOM. Select, scan or enter the bin code and submit it as `bin_code` to `quarantine-scan` before requesting emergency reissue. The warehouse issues and the line signs for the replacement quantities. Only `registered`, `quarantined` and `reissue_requested` cases can be cancelled. Settle outstanding emergency material before cancellation.
 
 For a `reissued` case, select distinct IDs from `candidate_replacement_bindings` or submit newly scanned lots, up to 50 entries in one group. The candidates are installed on the same unit and step after `replacement_binding_after_id`. The service checks signed quantities and prior use. Linking existing bindings avoids duplicate consumption.
 

@@ -161,6 +161,40 @@ class BadPartClosedLoopTest extends TestCase
         $this->assertFalse(Execution::holds(Execution::card($unit))->exists());
     }
 
+    public function test_bad_part_list_only_offers_active_material_quarantine_bins_in_the_current_tenant(): void
+    {
+        $url = '/api/mes/v1/quality/bad-parts';
+        $rawBin = ReceivingLocation::with('warehouse')->where('code', 'QUAR-01')->sole();
+        ReceivingLocation::where('code', str_repeat('Q', 128))->sole()->update(['is_active' => false]);
+        ReceivingLocation::where('code', 'CDU-F01')->sole()->update(['is_quarantine' => true]);
+        $mixed = Warehouse::factory()->create(['kind' => Warehouse::KIND_MIXED, 'code' => 'MIX', 'name' => '混合仓']);
+        $mixedBin = ReceivingLocation::create([
+            'warehouse_id' => $mixed->id, 'code' => 'MIX-01', 'name' => '混合仓隔离区', 'is_quarantine' => true,
+        ]);
+        $foreign = Warehouse::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        ReceivingLocation::create([
+            'tenant_id' => $foreign->tenant_id, 'warehouse_id' => $foreign->id,
+            'code' => 'FOREIGN-01', 'name' => '其他组织隔离区', 'is_quarantine' => true,
+        ]);
+
+        $this->useFixtureRole('tester')->getJson($url)->assertForbidden()->assertJsonMissingPath('meta.quarantine_bins');
+        $this->useFixtureRole('receiving')->getJson("$url?per_page=0")->assertUnprocessable();
+        $this->getJson("$url?per_page=1")->assertOk()->assertJsonPath('meta.quarantine_bins', [
+            [
+                'id' => $mixedBin->id, 'code' => $mixedBin->code, 'name' => $mixedBin->name,
+                'warehouse_code' => $mixed->code, 'warehouse_name' => $mixed->name,
+            ],
+            [
+                'id' => $rawBin->id, 'code' => $rawBin->code, 'name' => $rawBin->name,
+                'warehouse_code' => $rawBin->warehouse->code, 'warehouse_name' => $rawBin->warehouse->name,
+            ],
+        ]);
+
+        $mixed->update(['is_active' => false]);
+        $rawBin->update(['is_active' => false]);
+        $this->getJson($url)->assertOk()->assertJsonPath('meta.quarantine_bins', []);
+    }
+
     public function test_bad_part_and_quarantine_locations_are_tenant_scoped(): void
     {
         $order = $this->releaseOrder(1);

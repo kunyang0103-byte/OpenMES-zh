@@ -273,6 +273,54 @@ describe('质量工作台', () => {
         expect(button('复检关闭')).toBeTruthy();
     });
 
+    it('自动填入唯一隔离库位，刷新后可扫码或改选其他库位并提交', async () => {
+        const path = `${quality}/bad-parts`;
+        let row = { id: 7, case_no: 'BP-007', status: 'registered' };
+        const bins = [{ id: 1, code: 'Q-01', name: '待处理区', warehouse_code: 'RAW', warehouse_name: '原料仓' }];
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === path && method === 'GET') {
+                return Response.json({ ok: true, data: [row], meta: { last_page: 1, quarantine_bins: bins } });
+            }
+            if (requested === `${path}/7/quarantine-scan` && method === 'POST') {
+                return row = { ...row, status: 'quarantined', quarantine_bin_code: body.bin_code };
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<BadPartClosedLoopTab />);
+        const picker = field('选择隔离库位');
+        const scanner = field('待处理隔离库位');
+        expect(picker.value).toBe('Q-01');
+        expect(scanner.value).toBe('Q-01');
+        await change(scanner, '');
+        expect(scanner.value).toBe('');
+        expect(picker.value).toBe('');
+        await change(scanner, '  Q-01  ');
+        expect(picker.value).toBe('Q-01');
+        await change(picker, '');
+        expect(scanner.value).toBe('');
+        expect(picker.value).toBe('');
+        await change(scanner, '   ');
+        expect(scanner.checkValidity()).toBe(false);
+
+        bins.push({ id: 2, code: 'Q-02', name: '待检区', warehouse_code: 'MIX', warehouse_name: '混合仓' });
+        await click(button('刷新'));
+        expect([...picker.options].map((option) => option.textContent)).toEqual([
+            '请选择隔离库位', 'Q-01 · 待处理区 · 原料仓', 'Q-02 · 待检区 · 混合仓',
+        ]);
+        await change(scanner, 'Q-03');
+        expect(scanner.value).toBe('Q-03');
+        expect(picker.value).toBe('');
+        await change(scanner, 'Q-01');
+        expect(picker.value).toBe('Q-01');
+        await change(picker, 'Q-02');
+        expect(scanner.value).toBe('Q-02');
+        await click(button('确认隔离入库'));
+        expect(requests.filter(({ method }) => method === 'POST').map(({ path, body }) => [path, body])).toEqual([
+            [`${path}/7/quarantine-scan`, { bin_code: 'Q-02' }],
+        ]);
+        expect(field('选择隔离库位')).toBeUndefined();
+    });
+
     it('显示六步流程，隔离扫码成功后发起紧急补发', async () => {
         const path = `${quality}/bad-parts`;
         let row = { id: 7, case_no: 'BP-007', status: 'registered', serial_unit_id: 15, quantity: '2', defect_reason: '接口破损' };
@@ -297,7 +345,9 @@ describe('质量工作台', () => {
         ]);
         expect(pipeline.querySelector('[aria-current="step"]').textContent).toContain('扫待处理隔离库位');
 
-        await change(field('待处理隔离库位'), 'Q-02');
+        expect(field('选择隔离库位')).toBeUndefined();
+        expect(container.textContent).toContain('当前组织尚未启用物料隔离库位，请先在仓储库位中配置。');
+        await change(field('待处理隔离库位'), '  Q-02  ');
         await submit(field('待处理隔离库位'));
         expect(pipeline.querySelector('[aria-current="step"]').textContent).toContain('发起紧急补发单');
         await click(button('发起紧急补发单'));
