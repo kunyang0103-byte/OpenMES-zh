@@ -40,9 +40,13 @@ const commands = {
     quality: '质量确认替代料', revoke: '撤销替代料批准',
 };
 const qty = (value) => Number(value ?? 0).toFixed(4).replace(/0$/, '');
+const fillQty = (value) => qty(value).replace(/\.000$/, '');
 const round = (value) => Math.round(value * 10000) / 10000;
 const netIssued = (line) => round(Number(line.qty_issued ?? 0) - Number(line.qty_written_off ?? 0) - Number(line.qty_returned ?? 0));
 const pendingIssue = (line) => round(Number(line.qty_requested) - netIssued(line));
+const overIssued = (line) => line.over_issued_qty !== undefined
+    ? Number(line.over_issued_qty)
+    : Math.max(0, round(netIssued(line) - Number(line.qty_requested)));
 const returnBlocked = (row) => row.returnable_qty !== undefined && Number(row.returnable_qty) <= 0;
 const normalizeLot = (value) => String(value ?? '').replace(/\s+/g, '').toUpperCase();
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
@@ -241,8 +245,13 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                     : '未在本行待签收发料记录中匹配到此批次号，请核对是否属于其他物料行或发料单。'
     ) : '';
     const short = transfer && amount !== '' && Number(amount) < Number(transfer.quantity);
+    const remaining = Math.max(0, pendingIssue(line));
+    const perUnit = Number(line.per_unit_qty ?? 0);
     const maximumIssue = selectedLot ? primary && !approval
-        ? Math.min(Number(selectedLot.quantity_available), pendingIssue(line)) : selectedLot.quantity_available : undefined;
+        ? Math.min(Number(selectedLot.quantity_available), remaining) : selectedLot.quantity_available : undefined;
+    const showQuickFill = issuing && perUnit > 0 && remaining > perUnit && voucher.voucher_type !== 'emergency_reissue' && (!selectedLot || (primary && !approval));
+    const singleUnitFill = selectedLot && maximumIssue !== undefined ? Math.min(perUnit, maximumIssue) : perUnit;
+    const fullFill = selectedLot && maximumIssue !== undefined ? maximumIssue : remaining;
 
     function changeLot(value, pickedTransfer = null) {
         setLot(value);
@@ -322,6 +331,10 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                 {matching.map((row) => <option key={row.id} value={row.id}>{row.reference ?? `#${row.id}`} · 发 {qty(row.quantity)}</option>)}
             </Select>}
             {!issuing && transfer && <p className="mes-numeric">仓库实发 {qty(transfer.quantity)} {line.uom}</p>}
+            {showQuickFill && <div className="mes-button-row" aria-label="快捷填入发料数量">
+                <Button variant="secondary" onClick={() => setAmount(String(singleUnitFill))}>按 1 台发料（{fillQty(singleUnitFill)}）</Button>
+                <Button variant="secondary" onClick={() => setAmount(String(fullFill))}>按剩余全发（{fillQty(fullFill)}）</Button>
+            </div>}
             <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '0.0001' : '0'} step="0.0001"
                 max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => setAmount(event.target.value)} />
             {short && <InlineAlert tone="warning" title="实收短缺">
@@ -595,8 +608,11 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>
             <span>{qty(line.qty_requested)} / {qty(line.qty_issued)} / {qty(line.qty_received)} / </span>
             <span className="whitespace-nowrap"><strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}</span>
+            {Number(line.per_unit_qty) > 0 && Number(voucher.work_order?.planned_qty) > 1 && voucher.voucher_type !== 'emergency_reissue' &&
+                <div className="mes-muted">单台 {qty(line.per_unit_qty)} {line.uom}</div>}
             {(Number(line.qty_written_off) > 0 || Number(line.qty_returned) > 0) &&
                 <div>已核销 {qty(line.qty_written_off)} · 已退 {qty(line.qty_returned)} · 待发 {qty(Math.max(0, pendingIssue(line)))}</div>}
+            {overIssued(line) > 0 && <div><Badge tone="warning">减量超发 {qty(overIssued(line))} {line.uom}（请退料）</Badge></div>}
             <AnimatedProgressBar label="发料进度" value={netIssued(line)} max={Number(line.qty_requested)} />
             <AnimatedProgressBar label="签收进度" value={Number(line.qty_received)} max={Number(line.qty_requested)} />
             {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">

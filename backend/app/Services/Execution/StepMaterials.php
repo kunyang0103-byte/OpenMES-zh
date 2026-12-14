@@ -19,7 +19,7 @@ class StepMaterials
     public function forOrder(WorkOrder $order): array
     {
         $cards = DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
-            ->where('c.work_order_id', $order->id)->orderBy('c.id')->get(['c.id', 'c.release_id', 'c.cycle', 'c.operation_cycles', 'u.id as unit_id', 'u.status'])
+            ->where('c.work_order_id', $order->id)->orderBy('c.id')->get(['c.id', 'c.release_id', 'c.cycle', 'c.operation_cycles', 'c.pre_launched', 'u.id as unit_id', 'u.status'])
             ->keyBy('id');
         // Physical removals stay in the consumption ledger. Only undoing a
         // mistaken scan restores signed stock, for direct and substitute lots.
@@ -83,8 +83,14 @@ class StepMaterials
         $inventory['emergency_reservations'] = [];
         $plans = DB::table('execution_releases')->whereIn('id', $cards->pluck('release_id')->unique())->pluck('plan', 'id')
             ->map(fn ($plan) => json_decode($plan, true, 512, JSON_THROW_ON_ERROR));
-        $passes = DB::table('execution_passes')->whereIn('card_id', $cards->pluck('id'))->whereNull('invalidated_at')
+        $cardIds = $cards->keys();
+        $passes = DB::table('execution_passes')->whereIn('card_id', $cardIds)->whereNull('invalidated_at')
             ->get(['card_id', 'step_no', 'cycle', 'started_at', 'finished_at'])->groupBy('card_id');
+        $confirmedLabels = DB::table('execution_unit_labels')->whereIn('card_id', $cardIds)
+            ->whereNotNull('confirmed_at')->pluck('card_id')->flip();
+        $activeClaims = DB::table('execution_station_claims')->whereIn('card_id', $cardIds)
+            ->whereNull('released_at')->whereNull('finished_at')->get(['card_id', 'step_no', 'cycle'])
+            ->keyBy(fn ($row) => $row->card_id.':'.$row->step_no.':'.$row->cycle);
         $openCases = ExecutionBadPartCase::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
             ->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
             ->orderBy('id')->get(['id', 'status', 'card_id', 'step_no', 'material_id', 'material_revision']);
@@ -106,15 +112,21 @@ class StepMaterials
         }
         foreach ($cards->whereNotIn('status', [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED]) as $card) {
             $plan = $plans[$card->release_id];
+            if (UnitLabelService::required($plan) && ! $confirmedLabels->has($card->id)) {
+                continue;
+            }
             $records = $passes->get($card->id, collect());
             $done = $records->whereNotNull('finished_at')->pluck('step_no')->all();
             $first = array_column(Execution::readyAfter($plan, []), 'number');
             foreach (Execution::readyAfter($plan, $done) as $step) {
                 $number = $step['number'];
                 $progress = $this->progress($plan, $number, $card->unit_id, $inventory);
-                $started = in_array($number, $first, true)
-                    || $records->where('cycle', Execution::stepCycle($card, $number))->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
+                $cycle = Execution::stepCycle($card, $number);
+                $hasStepActivity = $records->where('cycle', $cycle)->where('step_no', $number)->whereNotNull('started_at')->isNotEmpty()
+                    || $activeClaims->has($card->id.':'.$number.':'.$cycle)
                     || collect($progress)->contains(fn ($item) => $item['installed'] > 0);
+                $entryActive = in_array($number, $first, true) && ! (bool) $card->pre_launched;
+                $started = $entryActive || $hasStepActivity;
                 if (! $started) {
                     continue;
                 }

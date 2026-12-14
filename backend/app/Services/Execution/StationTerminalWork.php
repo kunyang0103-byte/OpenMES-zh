@@ -798,7 +798,14 @@ class StationTerminalWork
 
     private function shortageMessage(WorkOrder $order, array $shortages): string
     {
-        return '工单 '.$order->order_no.' 缺少已签收物料 '.implode('、', array_column($shortages, 'code')).'。';
+        $items = array_map(function (array $row): string {
+            $short = rtrim(rtrim(number_format((float) $row['short'], 4, '.', ''), '0'), '.');
+            $rev = ($row['revision'] ?? null) === null ? '' : '（版本 '.$row['revision'].'）';
+
+            return $row['code'].$rev.' 缺 '.$short;
+        }, $shortages);
+
+        return '工单 '.$order->order_no.' 当前工序缺少已签收物料：'.implode('、', $items).'（只需签收本工序当前台所需数量即可开工）。';
     }
 
     private function job(WorkOrder $order, array $step, ?SerialUnit $unit = null, ?object $card = null): array

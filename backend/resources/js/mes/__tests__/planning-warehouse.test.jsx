@@ -338,10 +338,77 @@ describe('生产计划与仓库', () => {
         expect(button('取消').disabled).toBe(true);
     });
 
+    it('多台工单可按单台或剩余数量填入发料数量，且不超过所选批次库存', async () => {
+        const line = {
+            id: 51, material_code: 'PUMP', material_id: 3, uom: '件',
+            qty_requested: '6.0000', qty_issued: '0.0000', per_unit_qty: '2.0000',
+            available_lots: [
+                { id: 11, lot_number: 'LOT-9', material_id: 3, quantity_available: 12 },
+                { id: 12, lot_number: 'LOT-10', material_id: 3, quantity_available: 1 },
+                { id: 13, lot_number: 'LOT-SUB', material_id: 4, quantity_available: 8, substitute_approval_ids: [7] },
+            ],
+        };
+        let voucher = {
+            id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', status: 'requested',
+            work_order_id: 21, work_order: { id: 21, planned_qty: 3 }, lines: [line],
+        };
+        let issued;
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url, options) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+            if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
+            if (url.pathname.endsWith('/vouchers/31/lines/51/issue') && options.method === 'POST') {
+                issued = JSON.parse(options.body);
+                voucher = { ...voucher, status: 'picking', lines: [{ ...line, qty_issued: '2.0000' }] };
+                return json(voucher);
+            }
+        }, { path: '/warehouse/issues?voucher=31' });
+
+        expect(container.querySelector('table[aria-label="发料单明细"]').textContent).toContain('单台 2.000 件');
+        await click('仓库扫码发料');
+        const issue = container.querySelector('dialog[open]');
+        const amount = field('本次发料数量', issue);
+        expect(button('按 1 台发料（2）', issue)).toBeTruthy();
+        await click('按剩余全发（6）', issue);
+        expect(amount.value).toBe('6');
+        await click('LOT-10 · 1.000', issue);
+        await click('按 1 台发料（1）', issue);
+        expect(amount.value).toBe('1');
+        expect(button('按剩余全发（1）', issue)).toBeTruthy();
+        await click('LOT-SUB · 8.000', issue);
+        expect(issue.textContent).toContain('替代料批准');
+        expect(issue.textContent).not.toContain('按 1 台发料');
+        expect(issue.textContent).not.toContain('按剩余全发');
+        await click('LOT-9 · 12.000', issue);
+        expect(button('按剩余全发（6）', issue)).toBeTruthy();
+        await click('按 1 台发料（2）', issue);
+        expect(amount.value).toBe('2');
+        await click('确认仓库发料', issue);
+        expect(issued).toEqual({ lot: 'LOT-9', quantity: '2', reference: expect.any(String) });
+    });
+
+    it.each([
+        [{ over_issued_qty: '7.0000' }, '7.000'],
+        [{ qty_written_off: '0.2500', qty_returned: '0.7499' }, '6.0001'],
+    ])('工单减量后已签收物料提示超发 %j 并隐藏发料入口', async (quantities, excess) => {
+        const voucher = {
+            id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', work_order_id: 21, status: 'received',
+            lines: [{ id: 51, material_code: 'PUMP', uom: '件', qty_requested: '3.0000', qty_issued: '10.0000',
+                qty_received: '10.0000', ...quantities }],
+        };
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+        }, { path: '/warehouse/issues?voucher=31' });
+        const details = container.querySelector('table[aria-label="发料单明细"]');
+        expect(details.querySelector('.mes-badge--warning').textContent).toBe(`减量超发 ${excess} 件（请退料）`);
+        expect(details.textContent).not.toContain('仓库扫码发料');
+    });
+
     it.each(['auto_on_release', 'emergency_reissue'])('%s 核销和退料后恢复发料入口与四位小数额度', async (voucher_type) => {
-        const voucher = { id: 31, voucher_no: 'ISS-31', voucher_type, work_order_id: 21, status: 'picking', lines: [{
+        const voucher = { id: 31, voucher_no: 'ISS-31', voucher_type, work_order_id: 21, work_order: { planned_qty: 10 }, status: 'picking', lines: [{
             id: 51, material_code: 'PUMP', material_id: 3, qty_requested: '10', qty_issued: '10',
-            qty_written_off: '1.0001', qty_returned: '0.25',
+            qty_written_off: '1.0001', qty_returned: '0.25', per_unit_qty: '1.0000', uom: '件',
             available_lots: [{ id: 11, lot_number: 'LOT-9', material_id: 3, quantity_available: 12 }],
         }] };
         await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
@@ -350,11 +417,13 @@ describe('生产计划与仓库', () => {
             if (url.pathname.endsWith('/substitutes')) return json([], listMeta(0));
         }, { path: '/warehouse/issues?voucher=31' });
         expect(button('取消').disabled).toBe(true);
+        expect(container.textContent.includes('单台 1.000 件')).toBe(voucher_type !== 'emergency_reissue');
         await click('仓库扫码发料');
         await click('LOT-9 · 12.000');
         const amount = field('本次发料数量');
         expect(amount.max).toBe('1.2501');
         expect(amount.step).toBe('0.0001');
+        expect(container.textContent.includes('按剩余全发（1.2501）')).toBe(voucher_type !== 'emergency_reissue');
     });
 
     it('按可退数量限制退料并兼容未提供可退数量的批次', async () => {

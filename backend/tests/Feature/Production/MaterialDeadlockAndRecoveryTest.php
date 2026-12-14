@@ -2,15 +2,21 @@
 
 namespace Tests\Feature\Production;
 
+use App\Enums\ChangeRequestStatus;
+use App\Enums\ChangeRequestType;
+use App\Models\Batch;
 use App\Models\ExecutionBadPartCase as BadPartCase;
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\ExecutionMaterialVoucherLine as VoucherLine;
 use App\Models\Material;
+use App\Models\MaterialAllocation;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\Shift;
 use App\Models\WorkOrder;
+use App\Models\WorkOrderChangeRequest;
+use App\Models\WorkOrderStop;
 use App\Services\Execution\BadPartWorkflowService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
@@ -22,6 +28,7 @@ use App\Services\Execution\SubstituteApprovals;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Traceability\SerialTraceService;
+use App\Services\WorkOrder\ChangeRequestService;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -479,23 +486,229 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame($scrap ? $quality->id : $warehouse->id, $case->fresh()->closed_by);
     }
 
-    public function test_plan_reductions_keep_the_net_issue_floor_and_refresh_status(): void
+    public function test_plan_reductions_scale_requests_below_net_issues_and_allow_returning_the_excess(): void
     {
         [$order, $voucher] = $this->release(5, 2);
         $line = $voucher->lines()->sole();
         $this->assertSame('10.0000', $line->qty_requested);
-        $this->supply($voucher, $this->stockLot('REDUCE'), 3);
+        $lot = $this->stockLot('REDUCE');
+        $transfer = $this->supply($voucher, $lot, 3);
+        $path = self::WAREHOUSE.'/vouchers/'.$voucher->id;
         $planner = app(WorkOrderPlanService::class);
         $adjust = fn ($target) => $planner->adjust($order, [
             'new_target' => $target, 'request_key' => 'PLAN-'.$target, 'reason' => '计划减量',
         ], $this->fixture['users']['pmc']);
         $adjust(3);
         $adjust(3);
-        $this->assertSame('6.0000', $line->fresh()->qty_requested);
-        $this->assertSame(Voucher::PARTIAL_RECEIVED, $voucher->fresh()->status);
+        $this->useFixtureRole('receiving')->getJson($path)->assertOk()
+            ->assertJsonPath('data.status', Voucher::PARTIAL_RECEIVED)
+            ->assertJsonPath('data.lines.0.per_unit_qty', '2.0000')
+            ->assertJsonPath('data.lines.0.qty_requested', '6.0000')
+            ->assertJsonPath('data.lines.0.over_issued_qty', '0.0000');
         $adjust(1);
-        $this->assertSame('3.0000', $line->fresh()->qty_requested);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.status', Voucher::RECEIVED)
+            ->assertJsonPath('data.lines.0.qty_requested', '2.0000')
+            ->assertJsonPath('data.lines.0.qty_issued', '3.0000')
+            ->assertJsonPath('data.lines.0.over_issued_qty', '1.0000');
+        $issue = fn () => $this->postJson($path.'/lines/'.$line->id.'/issue', ['lot' => $lot->lot_number, 'quantity' => 1]);
+        $issue()->assertUnprocessable()->assertJsonValidationErrors('execution');
+
+        $this->postJson(self::WAREHOUSE.'/returns', [
+            'transfer_id' => $transfer, 'lot' => $lot->lot_number, 'quantity' => 1, 'reference' => 'RETURN-EXCESS', 'reason' => '计划减量退回',
+        ])->assertCreated();
+        $this->getJson($path)->assertOk()->assertJsonPath('data.status', Voucher::RECEIVED)
+            ->assertJsonPath('data.lines.0.qty_requested', '2.0000')
+            ->assertJsonPath('data.lines.0.qty_issued', '3.0000')
+            ->assertJsonPath('data.lines.0.qty_returned', '1.0000')
+            ->assertJsonPath('data.lines.0.over_issued_qty', '0.0000');
+        $issue()->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->assertDatabaseCount('execution_transfers', 1);
+    }
+
+    public function test_fully_received_release_voucher_still_tracks_plan_reductions(): void
+    {
+        [$order, $voucher] = $this->release(10);
+        $this->supply($voucher, $this->stockLot('FULL'), 10);
         $this->assertSame(Voucher::RECEIVED, $voucher->fresh()->status);
+        app(WorkOrderPlanService::class)->adjust($order, [
+            'new_target' => 3, 'request_key' => 'REDUCE-FULL', 'reason' => '签收后减量',
+        ], $this->fixture['users']['pmc']);
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers/'.$voucher->id)->assertOk()
+            ->assertJsonPath('data.status', Voucher::RECEIVED)
+            ->assertJsonPath('data.lines.0.per_unit_qty', '1.0000')
+            ->assertJsonPath('data.lines.0.qty_requested', '3.0000')
+            ->assertJsonPath('data.lines.0.qty_received', '10.0000')
+            ->assertJsonPath('data.lines.0.over_issued_qty', '7.0000');
+    }
+
+    public function test_voucher_detail_only_reports_matching_locked_bom_quantities_and_preserves_manual_demand(): void
+    {
+        [$order] = $this->release(5, 2);
+        $manual = $this->vouchers->createProductionRequest($order, [
+            ['material_id' => $this->fixture['material']->id, 'quantity' => 7],
+        ], $this->fixture['users']['operator']);
+        $line = $manual->lines()->sole();
+        $manual->lines()->save($line->replicate()->fill(['line_no' => 2, 'material_revision' => null]));
+        $manual->lines()->save($line->replicate()->fill(['line_no' => 3, 'step_no' => 2]));
+        $manual->lines()->save($line->replicate()->fill(['line_no' => 4, 'is_consumable' => true, 'supply_mode' => 'factory_consumable']));
+        app(WorkOrderPlanService::class)->adjust($order, [
+            'new_target' => 1, 'request_key' => 'KEEP-MANUAL', 'reason' => '仅调整自动领料',
+        ], $this->fixture['users']['pmc']);
+        $path = self::WAREHOUSE.'/vouchers/'.$manual->id;
+        $this->useFixtureRole('tester')->getJson($path)->assertForbidden();
+        $lines = $this->useFixtureRole('receiving')->getJson($path)->assertOk()->json('data.lines');
+        $this->assertSame(['2.0000', null, null, null], array_column($lines, 'per_unit_qty'));
+        $this->assertSame(array_fill(0, 4, '7.0000'), array_column($lines, 'qty_requested'));
+        $this->assertSame(array_fill(0, 4, '0.0000'), array_column($lines, 'over_issued_qty'));
+    }
+
+    public function test_cancellation_zeroes_issued_and_unissued_lines_and_preserves_in_transit_stock(): void
+    {
+        [$order, $voucher] = $this->release(4);
+        $plan = Execution::plan($order->execution_release_id);
+        $plan['direct_bom'] = array_values(Execution::directBom($plan));
+        $plan['direct_bom'][] = [...$plan['direct_bom'][0], 'supply_mode' => 'factory_consumable', 'step' => 2, 'qty' => 0.125];
+        DB::table('execution_releases')->where('id', $order->execution_release_id)->update(['plan' => Execution::json($plan)]);
+        $line = $voucher->lines()->sole();
+        $unissued = $voucher->lines()->save($line->replicate()->fill([
+            'line_no' => 2, 'step_no' => 2, 'supply_mode' => 'factory_consumable', 'is_consumable' => true, 'qty_requested' => '0.5000',
+        ]));
+        $lot = $this->stockLot('CANCEL-PARTIAL');
+        $payload = ['lot' => $lot->lot_number, 'quantity' => 1];
+        $warehouse = $this->fixture['users']['receiving'];
+        $this->vouchers->issueLine($voucher, $line, $payload, $warehouse);
+        $this->assertSame(Voucher::PICKING, $voucher->fresh()->status);
+        app(WorkOrderPlanService::class)->adjust($order, [
+            'cancel_remaining' => true, 'request_key' => 'CANCEL-PARTIAL', 'reason' => '取消未上线计划',
+        ], $this->fixture['users']['pmc']);
+        $this->assertSame(WorkOrder::STATUS_CANCELLED, $order->fresh()->status);
+        $this->assertSame(Voucher::PICKING, $voucher->fresh()->status);
+        $this->assertSame('0.0000', $line->fresh()->qty_requested);
+        $this->assertSame('0.0000', $unissued->fresh()->qty_requested);
+        $this->invalid(fn () => $this->vouchers->issueLine($voucher, $unissued, [...$payload, 'quantity' => 0.1], $warehouse),
+            'exceeds the outstanding voucher line quantity');
+
+        $this->vouchers->receiveLine($voucher, $line, $payload, $this->fixture['users']['operator']);
+        $path = self::WAREHOUSE.'/vouchers/'.$voucher->id;
+        $this->useFixtureRole('receiving')->getJson($path)->assertOk()->assertJsonPath('data.status', Voucher::RECEIVED)
+            ->assertJsonPath('data.lines.0.per_unit_qty', '1.0000')->assertJsonPath('data.lines.0.over_issued_qty', '1.0000')
+            ->assertJsonPath('data.lines.1.per_unit_qty', '0.1250')->assertJsonPath('data.lines.1.over_issued_qty', '0.0000');
+        $this->handoff->returnMaterial($order, $line->fresh()->linked_transfer_ids[0], $lot->lot_number, 1, 'RET-CANCEL', '取消退回', $warehouse);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.status', Voucher::RECEIVED)
+            ->assertJsonPath('data.lines.0.over_issued_qty', '0.0000');
+    }
+
+    public function test_cancellation_change_request_limits_release_material_to_launched_units(): void
+    {
+        [$order, $voucher] = $this->release(5, 2);
+        $this->supply($voucher, $this->stockLot('CANCEL-REST'), 3);
+        $this->launch($order);
+        $request = WorkOrderChangeRequest::factory()->approved()->create([
+            'work_order_id' => $order->id, 'type' => ChangeRequestType::Cancellation, 'proposed' => [],
+            'requested_by_id' => $this->fixture['users']['operator']->id, 'approved_by_id' => $this->fixture['users']['pmc']->id,
+        ]);
+        $applied = app(ChangeRequestService::class)->apply($request, $this->fixture['users']['pmc']);
+        $this->assertSame(ChangeRequestStatus::Applied, $applied->status);
+        $this->assertSame(1, (int) $order->fresh()->planned_qty);
+        $this->assertSame('2.0000', $voucher->lines()->sole()->qty_requested);
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers/'.$voucher->id)->assertOk()
+            ->assertJsonPath('data.lines.0.over_issued_qty', '1.0000')
+            ->assertJsonPath('data.execution_transfers.0.returnable_qty', 1);
+    }
+
+    private function approvedReductionOnHold(WorkOrder $order, int $target): array
+    {
+        $order->update(['status' => WorkOrder::STATUS_CHANGE_HOLD]);
+        $stop = WorkOrderStop::factory()->requiringChange()->create([
+            'work_order_id' => $order->id, 'stopped_by_id' => $this->fixture['users']['operator']->id,
+        ]);
+        $approver = $this->fixture['users']['quality'];
+        $approver->givePermissionTo('approve work order changes');
+        $this->useFixtureRole('quality');
+        $request = WorkOrderChangeRequest::factory()->approved()->create([
+            'work_order_id' => $order->id, 'type' => ChangeRequestType::Change, 'proposed' => ['planned_qty' => $target],
+            'requested_by_id' => $this->fixture['users']['operator']->id, 'approved_by_id' => $approver->id,
+        ]);
+        $this->assertTrue($approver->can('apply', $request));
+        $this->assertFalse($approver->can('create work orders'));
+
+        return [$request, $approver, $stop];
+    }
+
+    #[TestWith([2, '4.0000', '0.0000'])]
+    #[TestWith([0, '0.0000', '3.0000'])]
+    public function test_approved_quantity_change_rescales_release_material(int $target, string $requested, string $excess): void
+    {
+        [$order, $voucher] = $this->release(5, 2);
+        $this->assertSame(Voucher::AUTO_ON_RELEASE, $voucher->voucher_type);
+        $this->supply($voucher, $this->stockLot('CHANGE-QTY'), 3);
+        $batch = Batch::factory()->create(['work_order_id' => $order->id, 'target_qty' => 5]);
+        $allocation = MaterialAllocation::factory()->create([
+            'work_order_id' => $order->id, 'batch_id' => $batch->id, 'allocated_qty' => 1,
+            'material_id' => Material::factory()->create(['reserved_quantity' => 1])->id,
+        ]);
+        [$request, $approver, $stop] = $this->approvedReductionOnHold($order, $target);
+
+        $applied = app(ChangeRequestService::class)->apply($request, $approver);
+        $this->assertSame(ChangeRequestStatus::Applied, $applied->status);
+        $this->assertSame(5, (int) $applied->previous_values['planned_qty']);
+        $this->assertSame($target, (int) $order->refresh()->planned_qty);
+        $this->assertSame($target, (int) $batch->refresh()->target_qty);
+        if ($target === 0) {
+            $this->assertSame(WorkOrder::STATUS_CANCELLED, $order->status);
+            $this->assertSame(Batch::STATUS_CANCELLED, $batch->status);
+            $this->assertSame(MaterialAllocation::STATUS_RETURNED, $allocation->fresh()->status);
+            $this->assertNotNull($stop->refresh()->resumed_at);
+            $this->assertSame(WorkOrder::STATUS_CANCELLED, $stop->resulting_status);
+            $this->assertSame($request->id, $stop->applied_change_request_id);
+            $this->assertSame($approver->id, $stop->resumed_by_id);
+        } else {
+            $this->assertSame(WorkOrder::STATUS_CHANGE_HOLD, $order->status);
+            $this->assertSame(MaterialAllocation::STATUS_ALLOCATED, $allocation->fresh()->status);
+            $this->assertNull($stop->fresh()->resumed_at);
+        }
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers/'.$voucher->id)->assertOk()
+            ->assertJsonPath('data.lines.0.qty_requested', $requested)
+            ->assertJsonPath('data.lines.0.over_issued_qty', $excess);
+    }
+
+    public function test_approved_quantity_change_cannot_reduce_below_launched_slots(): void
+    {
+        [$order, $voucher] = $this->release(5, 2);
+        $this->supply($voucher, $this->stockLot('CHANGE-LAUNCHED'), 3);
+        $this->launch($order);
+        [$request, $approver, $stop] = $this->approvedReductionOnHold($order, 0);
+
+        try {
+            app(ChangeRequestService::class)->apply($request, $approver);
+            $this->fail('减量不能取消已上线的设备。');
+        } catch (\DomainException $exception) {
+            $this->assertInstanceOf(ValidationException::class, $exception->getPrevious());
+            $this->assertStringContainsString('已有 1 台上线', $exception->getMessage());
+        }
+        $this->assertSame(ChangeRequestStatus::Approved, $request->fresh()->status);
+        $this->assertSame(5, (int) $order->refresh()->planned_qty);
+        $this->assertSame(WorkOrder::STATUS_CHANGE_HOLD, $order->status);
+        $this->assertNull($stop->fresh()->resumed_at);
+        $this->assertSame('10.0000', $voucher->lines()->sole()->qty_requested);
+        $this->assertDatabaseMissing('execution_plan_adjustments', ['work_order_id' => $order->id]);
+    }
+
+    public function test_approved_reduction_to_completed_quantity_closes_the_change_hold(): void
+    {
+        [$order, $voucher] = $this->release(5, 2);
+        $this->supply($voucher, $this->stockLot('CHANGE-DONE'), 3);
+        $unit = $this->launch($order);
+        DB::table('execution_cards')->where('serial_unit_id', $unit->id)->update(['completed_at' => now()]);
+        [$request, $approver, $stop] = $this->approvedReductionOnHold($order, 1);
+
+        app(ChangeRequestService::class)->apply($request, $approver);
+        $this->assertSame(WorkOrder::STATUS_DONE, $order->refresh()->status);
+        $this->assertNotNull($order->completed_at);
+        $this->assertNotNull($stop->refresh()->resumed_at);
+        $this->assertSame(WorkOrder::STATUS_DONE, $stop->resulting_status);
+        $this->assertSame($request->id, $stop->applied_change_request_id);
+        $this->assertSame('2.0000', $voucher->lines()->sole()->qty_requested);
     }
 
     public function test_expired_lots_are_hidden_and_stock_is_limited_by_the_selected_warehouse(): void
@@ -560,7 +773,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->useFixtureRole('operator')->getJson(self::WAREHOUSE.'/vouchers/'.$voucher->id)->assertOk()
             ->assertJsonPath('data.status', Voucher::RECEIVED)
             ->assertJsonPath('data.lines.0.qty_issued', '2.0001')->assertJsonPath('data.lines.0.qty_written_off', '1.0000')
-            ->assertJsonPath('data.lines.0.qty_returned', '0.0001')
+            ->assertJsonPath('data.lines.0.qty_returned', '0.0001')->assertJsonPath('data.lines.0.over_issued_qty', '0.0000')
             ->assertJsonStructure(['data' => ['execution_transfers' => [['written_off_qty', 'returned_qty', 'returnable_qty']]]]);
         $this->invalid(fn () => $this->supply($voucher, $lot, 0.0001));
     }

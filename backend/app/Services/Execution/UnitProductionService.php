@@ -254,7 +254,7 @@ class UnitProductionService
                         '过程码为空或过长，请核对发号规则。');
                     Execution::require(! Execution::lookup($psn, $actor), "编号 {$psn} 已被其他设备占用。");
                 }
-                [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, ++$count, $plan);
+                [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, ++$count, $plan, preLaunched: true);
                 $batchCounts[$batch->id]++;
                 if ($labelStep) {
                     $unitKey = Uuid::uuid5($namespace, 'batch-unit:'.$i)->toString();
@@ -278,7 +278,7 @@ class UnitProductionService
         }, 3);
     }
 
-    private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan): array
+    private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan, bool $preLaunched = false): array
     {
         try {
             $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
@@ -289,7 +289,7 @@ class UnitProductionService
         }
         Execution::claim($unit, $psn);
         $cardId = DB::table('execution_cards')->insertGetId(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
-            'serial_unit_id' => $unit->id, 'ordinal' => $ordinal, 'created_at' => now(), 'updated_at' => now()]);
+            'serial_unit_id' => $unit->id, 'ordinal' => $ordinal, 'pre_launched' => $preLaunched, 'created_at' => now(), 'updated_at' => now()]);
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
         if ($sn !== null) {

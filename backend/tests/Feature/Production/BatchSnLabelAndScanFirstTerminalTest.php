@@ -13,6 +13,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\UnitLabelService;
@@ -26,14 +27,13 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Support\MaterialVoucherFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
 class BatchSnLabelAndScanFirstTerminalTest extends TestCase
 {
-    use RefreshDatabase;
-
-    private array $fixture;
+    use MaterialVoucherFixture, RefreshDatabase;
 
     private User $operator;
 
@@ -123,13 +123,75 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
 
     public function test_material_shortage_allows_backend_launch_but_blocks_the_label_confirmation(): void
     {
-        $order = $this->order(label: true, material: true);
+        $order = $this->order(label: true, materialQty: 1);
         $this->personal($this->fixture['users']['pmc']);
         $this->postJson($this->path($order).'/units/batch-launch', ['quantity' => 1, 'serials' => ['SHORT-SN']])->assertCreated();
         $headers = $this->terminal($this->stationB);
         $this->failedScan('SHORT-SN', $headers, '缺少');
         $this->assertDatabaseHas('execution_unit_labels', ['serial_no' => 'SHORT-SN', 'workstation_id' => null, 'confirmed_at' => null]);
         $this->assertDatabaseCount('execution_time_runs', 0);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_only_the_scanned_batch_unit_reserves_signed_entry_material(bool $label): void
+    {
+        $order = $this->order(quantity: 3, label: $label, materialQty: 2);
+        $units = app(UnitProductionService::class)->batchLaunch($order, 3, $this->operator, serials: ['SN-1', 'SN-2', 'SN-3']);
+        $third = $units->last();
+        $this->assertSame('SN-3', $third->psn);
+        $this->assertSame(3, DB::table('execution_cards')->where('work_order_id', $order->id)->where('pre_launched', true)->count());
+        [$lot, $path] = $this->signEntryMaterial($order, 2);
+        $this->personal($this->fixture['users']['receiving']);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.lines.0.qty_requested', '6.0000')
+            ->assertJsonPath('data.execution_transfers.0.returnable_qty', 2);
+
+        $headers = $this->terminal($this->stationA);
+        $cookie = $this->defaultCookies[StationBadgeAccess::COOKIE];
+        $this->scan('SN-3', $headers)->assertOk()->assertJsonPath('status', 'started')
+            ->assertJsonPath('job.unit', $third->id)->assertJsonPath('job.next.kind', 'material');
+        $card = Execution::card($third);
+        $this->assertNotNull(DB::table('execution_passes')->where('card_id', $card->id)->value('started_at'));
+        if ($label) {
+            $this->assertNotNull(DB::table('execution_unit_labels')->where('card_id', $card->id)->value('confirmed_at'));
+        }
+
+        // A different operator at the other eligible bench can scan without interrupting SN-3.
+        $other = $this->fixture['users']['tester'];
+        $other->givePermissionTo(Execution::OPERATE);
+        app(StationBadgeAccess::class)->assign($this->admin, $other->id, '70000102');
+        $otherHeaders = $this->terminal($this->stationB, $other, '70000102');
+        $this->assertSame('工单 '.$order->order_no.' 当前工序缺少已签收物料：'.$this->fixture['material']->code
+            .'（版本 A） 缺 2（只需签收本工序当前台所需数量即可开工）。', $this->failedScan('SN-1', $otherHeaders, '缺 2'));
+        $this->assertDatabaseMissing('execution_passes', ['card_id' => Execution::card($units->first())->id]);
+
+        $this->withCookie(StationBadgeAccess::COOKIE, $cookie)->postJson('/station-terminal/action', [
+            'operation' => (string) Str::uuid(), 'unit' => $third->id, 'step' => 1, 'cycle' => 1, 'release' => $card->release_id,
+            'kind' => 'material', 'code' => $lot->lot_number, 'quantity' => 2,
+        ], $headers)->assertOk()->assertJsonPath('status', 'material_saved')->assertJsonPath('job.materials.0.installed', 2);
+        $this->assertSame('2.0000', $third->components()->installed()->sole()->quantity);
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function test_immediate_launch_or_label_claim_reserves_entry_material_before_the_first_pass(bool $label, bool $batch): void
+    {
+        $order = $this->order(label: $label, materialQty: 1);
+        [, $path] = $this->signEntryMaterial($order, 1);
+        $unit = $batch ? $this->launch($order, 'SINGLE-1')
+            : app(UnitProductionService::class)->launch($order, $label ? '' : 'SINGLE-1', $this->operator,
+                $this->stationA->id, $label ? 'SINGLE-1' : null, (string) Str::uuid());
+        $card = Execution::card($unit);
+        $this->assertSame($batch, (bool) $card->pre_launched);
+        $this->personal($this->fixture['users']['receiving']);
+        if ($label) {
+            $this->getJson($path)->assertOk()->assertJsonPath('data.execution_transfers.0.returnable_qty', 1);
+            app(UnitLabelService::class)->confirm($unit, $this->stationA->id, 'SINGLE-1', $this->operator);
+            $this->assertDatabaseHas('execution_station_claims', ['card_id' => $card->id, 'released_at' => null, 'finished_at' => null]);
+        }
+        $this->assertDatabaseMissing('execution_passes', ['card_id' => $card->id]);
+        $this->getJson($path)->assertOk()->assertJsonPath('data.execution_transfers.0.returnable_qty', 0);
     }
 
     public function test_floating_labels_preserve_the_station_foreign_key_and_request_uniqueness(): void
@@ -381,7 +443,19 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
             ->assertJsonPath('errors.execution.0', '请配置包含条码或二维码的整机标签模板。');
     }
 
-    private function order(int $quantity = 1, bool $label = false, bool $preparation = false, bool $material = false, ?Workstation $first = null, ?Line $line = null): WorkOrder
+    private function signEntryMaterial(WorkOrder $order, int $quantity): array
+    {
+        $vouchers = app(MaterialVoucherService::class);
+        $voucher = $vouchers->ensureReleaseVoucher($order, $this->fixture['users']['pmc']);
+        $lot = $this->stockLot('ENTRY-LOT');
+        $payload = ['lot' => $lot->lot_number, 'quantity' => $quantity];
+        $line = $vouchers->issueLine($voucher, $voucher->lines()->sole(), $payload, $this->fixture['users']['receiving']);
+        $vouchers->receiveLine($voucher, $line, $payload, $this->operator);
+
+        return [$lot, '/api/mes/v1/warehouse/vouchers/'.$voucher->id];
+    }
+
+    private function order(int $quantity = 1, bool $label = false, bool $preparation = false, int $materialQty = 0, ?Workstation $first = null, ?Line $line = null): WorkOrder
     {
         $firstStations = $first === null ? [$this->stationA->id, $this->stationB->id] : [$first->id];
         $nextStation = $first ?? $this->stationC;
@@ -395,13 +469,14 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
         $actions = $label ? [
             ['id' => 'label', 'kind' => UnitLabelService::KIND, 'name' => '实物回扫', 'parameters' => []],
             ['id' => 'timed', 'kind' => 'timed_operation', 'name' => '登记计时', 'parameters' => []],
+            ...($materialQty > 0 ? [['id' => 'material', 'kind' => 'material_bind', 'name' => '绑定物料', 'parameters' => []]] : []),
             ['id' => 'finish', 'kind' => 'finish_step', 'name' => '完工', 'parameters' => []],
         ] : [];
         $steps[] = $this->step($firstNumber, 'first', '首道装配', $firstStations, $preparation ? ['preparation'] : [], $actions);
         $steps[] = $this->step($firstNumber + 1, 'next', '后道检查', [$nextStation->id], ['first']);
-        $bom = $material ? [[
+        $bom = $materialQty > 0 ? [[
             'id' => $this->fixture['material']->id, 'code' => $this->fixture['material']->code,
-            'revision' => 'A', 'qty' => 1, 'step' => $firstNumber,
+            'revision' => 'A', 'qty' => $materialQty, 'step' => $firstNumber,
         ]] : [];
         $revision = $this->fixture['revisions']['A'];
         $order = WorkOrder::factory()->create([
@@ -446,18 +521,18 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
         $this->actingAs($actor, 'web');
     }
 
-    private function terminal(Workstation $station): array
+    private function terminal(Workstation $station, ?User $operator = null, string $badge = '70000101'): array
     {
         $this->app['session']->flush();
         $this->app['auth']->forgetGuards();
         DB::table('execution_qualifications')->insertOrIgnore([
-            'user_id' => $this->operator->id, 'workstation_id' => $station->id,
+            'user_id' => ($operator ?? $this->operator)->id, 'workstation_id' => $station->id,
             'assigned_by' => $this->admin->id, 'approved_by' => $this->admin->id, 'valid_until' => today()->addDay(),
         ]);
         $token = bin2hex(random_bytes(32));
         StationTerminal::create(['workstation_id' => $station->id, 'token_hash' => hash('sha256', $token), 'bound_at' => now()]);
         $this->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $token);
-        $session = $this->postJson('/station-terminal/badge', ['revision' => 0, 'intent' => 'auto', 'code' => '70000101'])
+        $session = $this->postJson('/station-terminal/badge', ['revision' => 0, 'intent' => 'auto', 'code' => $badge])
             ->assertOk()->assertJsonPath('status', 'entered')->json('worker.session_id');
 
         return ['X-Station-Session' => $session];

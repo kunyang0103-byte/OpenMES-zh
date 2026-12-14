@@ -13,8 +13,11 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
 use App\Services\Execution\EngineeringChangeService;
+use App\Services\Execution\MaterialVoucherService;
+use App\Services\Execution\WorkOrderPlanService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 /**
  * The controlled change workflow (#182).
@@ -459,7 +462,34 @@ class ChangeRequestService
 
             $snapshot = $this->buildSnapshot($workOrder, $changes);
 
-            $this->applyToWorkOrder($workOrder, $changes);
+            $reducesPlan = $workOrder->execution_release_id !== null && isset($changes['planned_qty'])
+                && (int) $changes['planned_qty'] < (int) ($previous['planned_qty'] ?? $workOrder->planned_qty);
+            $this->applyToWorkOrder($workOrder, $reducesPlan ? array_diff_key($changes, ['planned_qty' => true]) : $changes);
+            if ($reducesPlan) {
+                // Released orders reject direct quantity edits. The planner checks launched slots,
+                // adjusts the batches and cancels or rescales the release vouchers under this lock.
+                $reducedTarget = (int) $changes['planned_qty'];
+                if (! is_numeric($changes['planned_qty']) || (float) $changes['planned_qty'] !== (float) $reducedTarget) {
+                    throw new \DomainException('逐台工单的计划台数必须为整数。');
+                }
+                try {
+                    app(WorkOrderPlanService::class)->applyTargetReductionLocked(
+                        $workOrder,
+                        [
+                            'new_target' => $reducedTarget,
+                            'request_key' => 'change-request-'.$changeRequest->id,
+                            'reason' => $changeRequest->reason ?: 'Quantity change request',
+                        ],
+                        $user,
+                        allowChangeHold: true,
+                        returnCancelledAllocations: true,
+                        changeRequestId: $changeRequest->id,
+                    );
+                } catch (ValidationException $exception) {
+                    throw new \DomainException($exception->getMessage(), previous: $exception);
+                }
+                $workOrder->refresh();
+            }
 
             $version = $this->snapshots->createVersion(
                 $workOrder,
@@ -545,7 +575,7 @@ class ChangeRequestService
             'planned_qty' => (float) $workOrder->planned_qty,
         ];
 
-        $planService = app(\App\Services\Execution\WorkOrderPlanService::class);
+        $planService = app(WorkOrderPlanService::class);
         $allocations = app(\App\Services\Material\MaterialAllocationService::class);
         $launched = $planService->launchedSlots($workOrder);
 
@@ -567,7 +597,7 @@ class ChangeRequestService
                 '工单已取消',
             );
 
-            app(\App\Services\Execution\MaterialVoucherService::class)->cancelUnissuedReleaseVouchers(
+            app(MaterialVoucherService::class)->cancelUnissuedReleaseVouchers(
                 $workOrder,
                 $changeRequest->reason ?: 'Cancellation change request',
             );
@@ -602,7 +632,7 @@ class ChangeRequestService
                 $remaining -= $cut;
             }
 
-            $completed = \App\Services\Execution\WorkOrderPlanService::completedCards($workOrder)->count();
+            $completed = WorkOrderPlanService::completedCards($workOrder)->count();
             $hasPendingEngineeringChange = app(EngineeringChangeService::class)->hasPending($workOrder);
 
             $nextStatus = match (true) {
@@ -622,6 +652,13 @@ class ChangeRequestService
             }
 
             $workOrder->applyExecutionPlanTarget($target, $nextStatus);
+            if ($target < $priorTarget) {
+                app(MaterialVoucherService::class)->adjustUnissuedReleaseVouchers(
+                    $workOrder,
+                    $target,
+                    $changeRequest->reason ?: 'Cancellation change request',
+                );
+            }
             if ($nextStatus === WorkOrder::STATUS_DONE && $workOrder->completed_at === null) {
                 $workOrder->update(['completed_at' => now()]);
             }

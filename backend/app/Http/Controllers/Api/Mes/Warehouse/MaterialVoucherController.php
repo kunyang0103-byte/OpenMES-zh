@@ -22,6 +22,8 @@ use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\SubstituteApprovals;
 use App\Services\Quality\MaterialLotStopService;
+use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -433,9 +435,14 @@ class MaterialVoucherController extends Controller
         $badPart = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $voucher->work_order_id)
             ->first(['id', 'case_no', 'status']);
         $releaseId = $voucher->execution_release_id ?? $voucher->workOrder?->execution_release_id;
+        $raw = $releaseId === null ? null : DB::table('execution_releases')->where('id', $releaseId)
+            ->where('work_order_id', $voucher->work_order_id)->value('plan');
+        $plan = is_string($raw) ? json_decode($raw, true, 512, JSON_THROW_ON_ERROR) : [];
+        $perUnit = $this->vouchers->perUnitDecimilliunits($plan, $lines)
+            ->map(fn ($qty) => $qty === null ? null : (string) BigDecimal::of($qty)->withPointMovedLeft(4));
         $approvals = $releaseId === null ? collect() : $this->approvals->list($voucher->workOrder, $releaseId);
         $header = $this->header($voucher);
-        $locations = $this->stepLocations($voucher, $lines, $actor);
+        $locations = $this->stepLocations($voucher, $lines, $actor, $plan);
         $unknownLocation = ['step_name' => null, 'step_stage' => null, 'step_responsible' => null, 'workstations' => [], 'step_location' => null];
         $lots = $this->availableLots($voucher, $lines, $approvals, $actor);
         $writtenOff = $this->vouchers->writtenOffQuantities($voucher);
@@ -459,7 +466,13 @@ class MaterialVoucherController extends Controller
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
                     'supply_mode', 'is_consumable'),
                 ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
+                'per_unit_qty' => $perUnit->get($line->id),
                 'qty_written_off' => $writtenOff->get($line->id, '0.0000'),
+                'over_issued_qty' => (string) BigDecimal::max(0, BigDecimal::of($line->qty_issued ?? '0')
+                    ->minus($writtenOff->get($line->id, '0.0000'))
+                    ->minus($line->qty_returned ?? '0')
+                    ->minus($line->qty_requested ?? '0'))
+                    ->toScale(4, RoundingMode::HalfUp),
                 'available_lots' => $lots->get($line->id, []),
                 'execution_transfers' => $byLine->get($line->id, collect()),
             ]),
@@ -467,19 +480,12 @@ class MaterialVoucherController extends Controller
         ];
     }
 
-    private function stepLocations(Voucher $voucher, Collection $lines, User $actor): array
+    private function stepLocations(Voucher $voucher, Collection $lines, User $actor, array $plan): array
     {
-        $releaseId = $voucher->execution_release_id ?? $voucher->workOrder?->execution_release_id;
-        if ($releaseId === null) {
+        if ($plan === []) {
             return [];
         }
 
-        $raw = DB::table('execution_releases')->where('id', $releaseId)->where('work_order_id', $voucher->work_order_id)->value('plan');
-        if (! is_string($raw)) {
-            return [];
-        }
-
-        $plan = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
         $steps = collect($plan['steps'] ?? [])->keyBy(fn (array $step) => (int) $step['number']);
         $card = $voucher->serial_unit_id === null ? null : DB::table('execution_cards')
             ->where('serial_unit_id', $voucher->serial_unit_id)->where('work_order_id', $voucher->work_order_id)->first();
