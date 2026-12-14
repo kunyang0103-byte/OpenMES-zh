@@ -10,6 +10,7 @@ use App\Http\Requests\Api\Mes\Core\PersonnelCapabilityRequest;
 use App\Http\Requests\Api\Mes\Core\QualificationRequest;
 use App\Http\Requests\Api\Mes\Core\SettingsRequest;
 use App\Models\AuditLog;
+use App\Models\ExecutionErpSyncRun;
 use App\Models\LabelTemplate;
 use App\Models\Line;
 use App\Models\StationBadge;
@@ -17,7 +18,7 @@ use App\Models\StationTerminal;
 use App\Models\User;
 use App\Models\Worker;
 use App\Models\Workstation;
-use App\Services\Execution\ErpSnapshotStatus;
+use App\Services\Erp\ErpReadSyncService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PersonnelCapabilities;
 use App\Services\Execution\StationBadgeAccess;
@@ -27,6 +28,7 @@ use App\Support\AccountRights;
 use App\Support\LoginPin;
 use App\Support\WorkbenchPermissions;
 use Carbon\Carbon;
+use DomainException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -696,27 +698,33 @@ class SettingsController extends Controller
             ]);
     }
 
-    public function erpSync(SettingsRequest $request, ErpSnapshotStatus $status): JsonResponse
+    public function erpSync(SettingsRequest $request, ErpReadSyncService $sync): JsonResponse
     {
-        $tenant = $request->user()->tenant_id;
-        $sync = DB::table('execution_erp_sync_states')->where('tenant_key', $tenant ?? 0)
-            ->first(['purchase_at', 'bom_at', 'sales_at', 'last_success_at', 'failed_at']);
-        $sources = collect(['purchase', 'bom', 'sales'])->mapWithKeys(function ($kind) use ($status, $tenant, $sync) {
-            $warning = $status->warning($tenant, $kind);
-            $column = $kind.'_at';
+        return $this->ok($sync->overview($request->user()->tenant_id));
+    }
 
-            return [$kind => [
-                'condition' => $warning['condition'] ?? 'fresh',
-                'snapshot_at' => $warning['snapshotAt'] ?? $this->iso($sync?->$column),
-            ]];
-        });
+    public function triggerErpSync(SettingsRequest $request, ErpReadSyncService $sync): JsonResponse
+    {
+        $actor = $request->user();
+        try {
+            $run = $sync->sync(tenant: $actor->tenant_id, scope: $request->validated('source', 'all'),
+                trigger: 'manual', triggeredBy: $actor->id);
+        } catch (DomainException $e) {
+            if ($e->getCode() !== 409) {
+                throw $e;
+            }
 
-        return $this->ok([
-            'sources' => $sources, 'last_success_at' => $this->iso($sync?->last_success_at), 'failed_at' => $this->iso($sync?->failed_at),
-            'configured' => filled(config('execution.erp_snapshot_url')) && filled(config('execution.erp_read_token')),
-            'max_age_hours' => max(1, (int) config('execution.erp_snapshot_max_age_hours', 24)),
-            'latest_job' => null,
-        ]);
+            return $this->fail('STATE_CONFLICT', $e->getMessage(), 409);
+        }
+
+        return $this->ok($sync->presentRun($run, includeSamples: true));
+    }
+
+    public function erpSyncJob(SettingsRequest $request, string $run, ErpReadSyncService $sync): JsonResponse
+    {
+        $row = ExecutionErpSyncRun::where('tenant_key', $request->user()->tenant_id ?? 0)->findOrFail((int) $run);
+
+        return $this->ok($sync->presentRun($row, includeSamples: true));
     }
 
     public function auditLogs(SettingsRequest $request): JsonResponse
@@ -915,10 +923,5 @@ class SettingsController extends Controller
         $needle = '%'.$search.'%';
 
         return $query->where(fn ($users) => $users->whereLike('name', $needle)->orWhereLike('username', $needle)->orWhereLike('email', $needle));
-    }
-
-    private function iso(?string $at): ?string
-    {
-        return $at ? Carbon::parse($at, 'UTC')->toIso8601String() : null;
     }
 }

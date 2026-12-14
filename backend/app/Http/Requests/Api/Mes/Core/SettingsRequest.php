@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Api\Mes\Core;
 
 use App\Http\Requests\Concerns\NormalizesOptionalEmail;
+use App\Models\ExecutionErpSyncRun;
 use App\Models\LabelTemplate;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StationBadgeAccess;
@@ -116,6 +117,8 @@ class SettingsRequest extends CoreRequest
                 'start_date' => 'sometimes|date_format:Y-m-d',
                 'end_date' => 'sometimes|date_format:Y-m-d|after_or_equal:start_date',
             ],
+            'mes.core.settings.erp-trigger' => ['source' => ['sometimes', 'string', Rule::in(ExecutionErpSyncRun::SCOPES)]],
+            'mes.core.settings.erp-job' => [],
             'mes.core.settings.roles' => $this->pageRules(),
             default => [],
         };

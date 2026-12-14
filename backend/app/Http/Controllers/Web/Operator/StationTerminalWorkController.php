@@ -14,6 +14,7 @@ use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\StepCrew;
@@ -42,7 +43,7 @@ class StationTerminalWorkController
     public function work(StationTerminalWorkRequest $request): JsonResponse
     {
         if (! Execution::can($request->user(), Execution::OPERATE)) {
-            return $this->json(['job' => null, 'waiting' => '当前工牌仅具产线物料签收权限，请在物料签收台操作。', 'queue' => []]);
+            return $this->json(['job' => null, 'waiting' => '当前工牌仅具产线物料签收权限，请在物料签收台操作。', 'queue' => [], 'station_exceptions' => []]);
         }
         $focus = $request->validated();
 
@@ -62,6 +63,23 @@ class StationTerminalWorkController
 
         return $this->mutate($request, $data, fn () => $this->execution->scan(
             $this->station($request), $request->user(), $data, $this->session($request), $request->attributes->get('stationTerminal')));
+    }
+
+    public function openException(StationTerminalWorkRequest $request, StationExceptionService $exceptions): JsonResponse
+    {
+        Execution::authorize($request->user(), Execution::OPERATE);
+        $data = $request->validated();
+
+        return $this->mutate($request, $data, fn () => $exceptions->open($this->station($request), $request->user(), $data));
+    }
+
+    public function resolveException(StationTerminalWorkRequest $request, int $exception, StationExceptionService $exceptions): JsonResponse
+    {
+        Execution::authorize($request->user(), Execution::OPERATE);
+        $data = $request->validated();
+
+        return $this->mutate($request, $data, fn () => $exceptions->resolve(
+            $this->station($request), $exception, $request->user(), $data, $this->session($request)));
     }
 
     public function action(StationTerminalWorkRequest $request): JsonResponse
@@ -220,7 +238,7 @@ class StationTerminalWorkController
         }
         $focus = $result['focus'] ?? null;
         // Choosing an operation or issuing a label does not claim a step.
-        if (! $unit || in_array($status, ['choose', 'issued'], true)) {
+        if (! $unit || in_array($status, ['choose', 'issued', 'exception_opened', 'exception_resolved'], true)) {
             return;
         }
         $card = Execution::card($unit);
@@ -332,7 +350,7 @@ class StationTerminalWorkController
     private function receiptClaim(Request $request, array $result): ?array
     {
         $focus = $result['focus'] ?? null;
-        if (! $focus || ! ($unitId = $result['unit'] ?? null)) {
+        if (! $focus || ! ($unitId = $result['unit'] ?? null) || in_array($result['status'] ?? null, ['exception_opened', 'exception_resolved'], true)) {
             return null;
         }
         $unit = SerialUnit::where('tenant_id', $request->user()->tenant_id)->findOrFail($unitId);
@@ -351,7 +369,10 @@ class StationTerminalWorkController
     private function deskResult(Request $request, array $result): JsonResponse
     {
         if (in_array($result['status'] ?? null, ['completed', 'preparation_required'], true)) {
-            return $this->json($result + ['job' => null, 'waiting' => null, 'queue' => []]);
+            return $this->json($result + [
+                'job' => null, 'waiting' => null, 'queue' => [],
+                'station_exceptions' => app(StationExceptionService::class)->openForStation($this->station($request), $request->user()->tenant_id),
+            ]);
         }
 
         return $this->json($result + $this->work->desk(

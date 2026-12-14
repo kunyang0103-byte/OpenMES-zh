@@ -19,6 +19,7 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class MaterialVoucherService
 {
@@ -101,8 +102,12 @@ class MaterialVoucherService
 
             $card = DB::table('execution_cards')->where(['id' => $case->card_id, 'work_order_id' => $order->id, 'serial_unit_id' => $case->serial_unit_id])->firstOrFail();
             $material = Material::withTrashed()->where('tenant_id', $order->tenant_id)->findOrFail($case->material_id);
+            $matched = collect(Execution::directBom(Execution::plan($card->release_id)))
+                ->first(fn (array $row) => $row['id'] === $material->id && ($row['revision'] ?? null) === $case->material_revision
+                    && ($row['step'] ?? null) === $case->step_no);
             $voucher = $this->create($order, [$this->lineData($material, [
                 'id' => $material->id, 'code' => $case->material_code, 'revision' => $case->material_revision, 'step' => $case->step_no,
+                'requires_line_sign' => ($matched['requires_line_sign'] ?? true) !== false,
             ], $quantity)], $actor, [
                 'voucher_type' => Voucher::EMERGENCY_REISSUE,
                 'priority' => 'urgent',
@@ -114,6 +119,44 @@ class MaterialVoucherService
             $case->update(['emergency_voucher_id' => $voucher->id, 'status' => BadPartCase::REISSUE_REQUESTED]);
 
             return $voucher;
+        });
+    }
+
+    public function batchIssue(Voucher $voucher, array $items, string $baseReference, User $issuer): Voucher
+    {
+        Execution::authorize($issuer, InspectionPermissions::RECEIVE);
+        Execution::require($items !== [] && count($items) <= 100, '请提供 1 至 100 条待发料明细。');
+        $baseReference = trim($baseReference);
+        Execution::require($baseReference !== '' && mb_strlen($baseReference) <= 48, '请提供有效的批量发料凭据前缀（不超过 48 位）。');
+
+        return DB::transaction(function () use ($voucher, $items, $baseReference, $issuer) {
+            [, $voucher] = $this->lockVoucher($voucher, $issuer);
+            Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), '该发料单已关闭或取消，无法发料。');
+            $lines = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->get()->keyBy('id');
+            foreach (array_values($items) as $index => $item) {
+                $seq = $index + 1;
+                $line = $lines->get((int) ($item['line_id'] ?? 0));
+                Execution::require($line !== null, "第 {$seq} 项指定的发料单行不存在。");
+                try {
+                    $this->issueLine($voucher, $line, [
+                        'lot' => $item['lot'] ?? null, 'quantity' => $item['quantity'] ?? null,
+                        'reference' => $baseReference.'-'.$seq, 'substitute_approval_id' => $item['substitute_approval_id'] ?? null,
+                    ], $issuer);
+                } catch (ValidationException $exception) {
+                    $message = collect($exception->errors())->flatten()->first();
+                    $message = match ($message) {
+                        'The issue quantity exceeds the outstanding voucher line quantity.' => '发料数量超过该行待发数量。',
+                        'Scan a lot from the warehouse assigned to this voucher.' => '请扫描该发料单指定仓库的批次。',
+                        'The scanned material and revision do not match the voucher line.' => '物料或版本与发料单行不符。',
+                        'Enter a valid quantity with up to four decimal places.' => '请输入有效发料数量，最多保留四位小数。',
+                        'The tagged dispatch reference exceeds 100 characters.' => '发料凭据过长，请缩短凭据前缀。',
+                        default => $message,
+                    };
+                    throw ValidationException::withMessages(['execution' => "第 {$line->line_no} 行（{$line->material_code}）：".$message]);
+                }
+            }
+
+            return $voucher->refresh();
         });
     }
 
@@ -163,6 +206,10 @@ class MaterialVoucherService
                 'linked_stock_document_ids' => [...($line->linked_stock_document_ids ?? []), $transfer->stock_document_id],
             ]);
             $voucher->fill(['issued_by' => $issuer->id, 'issued_at' => now()]);
+            if ($line->requires_line_sign === false) {
+                $this->handoff->autoSign($order, $transfer->id, $issuer);
+                $voucher->fill(['received_by' => $issuer->id, 'received_at' => now()]);
+            }
             if ($voucher->erp_sync_status === 'posted') {
                 $voucher->fill(['erp_sync_status' => 'pending', 'erp_synced_at' => null]);
             }
@@ -451,6 +498,7 @@ class MaterialVoucherService
             'qty_requested' => $quantity,
             'supply_mode' => $mode,
             'is_consumable' => $mode === 'factory_consumable',
+            'requires_line_sign' => ($row['requires_line_sign'] ?? true) !== false,
         ];
     }
 

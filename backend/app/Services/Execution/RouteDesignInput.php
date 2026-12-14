@@ -58,7 +58,7 @@ class RouteDesignInput
             'graph.conditions.*.rules.*.equals' => ['required', self::KEY],
             'graph.conditions.*.rules.*.operator' => 'sometimes|in:eq,neq',
             'bom' => 'nullable|array|max:500',
-            'bom.*' => 'array:key,id,revision,qty,step_id,supply_mode,supplier_qty',
+            'bom.*' => 'array:key,id,revision,qty,step_id,supply_mode,supplier_qty,requires_line_sign',
             'bom.*.key' => ['nullable', self::KEY],
             'bom.*.id' => 'nullable|integer|min:1',
             'bom.*.revision' => 'nullable|string|max:80',
@@ -66,7 +66,8 @@ class RouteDesignInput
             'bom.*.step_id' => ['nullable', self::KEY],
             'bom.*.supply_mode' => 'nullable|in:factory_bind,factory_consumable,supplier_provided',
             'bom.*.supplier_qty' => 'nullable|numeric|decimal:0,3|gte:0|max:999999999',
-        ])->validate();
+            'bom.*.requires_line_sign' => 'sometimes|nullable|boolean',
+        ], ['bom.*.requires_line_sign.boolean' => '请指定物料是否需要产线签收。'])->validate();
     }
 
     public static function operation(array $input, ?int $tenantId): array

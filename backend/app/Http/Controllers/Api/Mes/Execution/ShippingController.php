@@ -8,11 +8,13 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\Shipment;
 use App\Models\StockDocument;
+use App\Models\WorkOrder;
 use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\ShippingCommandAccess;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Support\Integration\ShipmentPresenter;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 
@@ -26,11 +28,18 @@ class ShippingController
     {
         Gate::authorize('viewAny', Shipment::class);
         $data = $request->validated();
-        $page = Shipment::where('tenant_id', $request->user()->tenant_id)->with(ShipmentPresenter::RELATIONS)
+        $actor = $request->user();
+        $search = $data['q'] ?? null;
+        $orders = WorkOrder::forUser($actor)->where('tenant_id', $actor->tenant_id)->select('id');
+        $page = Shipment::where('tenant_id', $actor->tenant_id)->with(ShipmentPresenter::RELATIONS)
+            ->whereNotExists(DB::table('execution_dispatch_units as d')->join('execution_cards as c', 'c.id', '=', 'd.card_id')
+                ->whereColumn('d.shipment_id', 'shipments.id')->whereNotIn('c.work_order_id', $orders)->select('d.id'))
             ->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->when($data['transport_mode'] ?? null, fn ($q, $mode) => $q->where('transport_mode', $mode))
             ->when($data['sales_order'] ?? null, fn ($q, $order) => $q->where('erp_reference', $order))
-            ->when($data['q'] ?? null, fn ($q, $search) => $q->where(fn ($q) => $q->whereLike('shipment_no', "%$search%")
-                ->orWhereLike('erp_reference', "%$search%")))
+            ->when($search !== null, fn ($q) => $q->where(fn ($q) => $q->whereLike('shipment_no', "%$search%")
+                ->orWhereLike('erp_reference', "%$search%")->orWhereLike('carrier', "%$search%")->orWhereLike('vehicle_no', "%$search%")
+                ->orWhereLike('driver_name', "%$search%")->orWhereLike('erp_outbound_no', "%$search%")))
             ->latest('id')->paginate($request->perPage())->through(fn (Shipment $s) => $this->shipment($s));
 
         return ExecutionJson::page($page);
@@ -45,15 +54,28 @@ class ShippingController
     {
         $data = $request->validated();
         $shipment = DB::transaction(fn () => $this->dispatch->create($data['shipment_no'] ?? SalesDispatchService::newShipmentNumber(),
-            $data['sales_order'], $data['rows'], $request->user()), 3);
+            $data['sales_order'], $data['rows'], $request->user(), Arr::only($data, Shipment::LOGISTICS_FIELDS)), 3);
 
         return ExecutionJson::success($this->shipment($shipment), 201);
+    }
+
+    public function updateLogistics(ExecutionRequest $request, int $shipment)
+    {
+        $row = ShippingCommandAccess::shipmentForCommand($request, $shipment);
+        $updated = $this->dispatch->updateLogistics($row, $request->validated(), $request->user());
+        $payload = $this->shipment($updated);
+        if (Gate::allows('viewIssueDocuments', $updated)) {
+            $payload['issue_documents'] = $this->issueDocuments($updated);
+        }
+
+        return ExecutionJson::success($payload);
     }
 
     public function show(Request $request, int $shipment)
     {
         $row = $this->find($request, $shipment);
         Gate::authorize('view', $row);
+        $this->dispatch->authorizeShipmentOrders($row, $request->user());
 
         $data = $this->shipment($row) + ['recent_scans' => $row->scans()->with('user:id,name')->reorder()->latest('id')->limit(200)->get()];
         if (Gate::allows('viewIssueDocuments', $row)) {

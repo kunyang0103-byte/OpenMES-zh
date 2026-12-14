@@ -25,6 +25,8 @@ const types = [
     { value: 'work_order', label: '生产工单' }, { value: 'pallet', label: '托盘' }, { value: 'preassembly', label: '预装件' },
 ];
 const dateTime = formatDateTime;
+const transportModeLabels = { dedicated: '专车', ltl: '零担', express: '快递', self_pickup: '自提' };
+const shipmentStatuses = { planned: '待装车', loading: '装车中', confirmed: '已发运', cancelled: '已取消' };
 const fileUrl = (route, serial) => `${MES_API}/after-sales/${route}?${new URLSearchParams({ serial })}`;
 const reworkStatuses = { open: '待认领', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
 const badPartStatuses = {
@@ -90,8 +92,16 @@ function OrderLink({ id, children }) {
     return id ? <Link to={`/orders/${id}`} className="font-semibold text-teal-800 underline">{children ?? `工单 #${id}`}</Link> : <>{children ?? '—'}</>;
 }
 
+function logisticsFacts(shipment) {
+    return [
+        ['ERP 出库单号', shipment.erp_outbound_no], ['运输方式', transportModeLabels[shipment.transport_mode] ?? shipment.transport_mode],
+        ['承运商', shipment.carrier], ['车牌号', shipment.vehicle_no], ['司机姓名', shipment.driver_name],
+        ['司机联系方式', shipment.driver_phone], ['发运备注', shipment.notes],
+    ];
+}
+
 function InternalResult({ result }) {
-    const { type, unit, order, lot, pallet, part } = result;
+    const { type, unit, order, lot, pallet, part, shipment } = result;
     const units = result.units ?? result.where_used?.map((binding) => ({ ...binding.unit, binding })) ?? [];
     const unitColumns = [
         { key: 'sn', label: '序列号', value: (row) => row.sn ?? row.serial_no ?? row.psn },
@@ -136,6 +146,14 @@ function InternalResult({ result }) {
         {(['lot', 'work_order', 'pallet'].includes(type)) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns} rows={units} rowKey={(row) => row.binding?.binding_id ?? row.id} /></Card>}
         {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
         {unit && <>
+            {shipment && <Card title="发运与物流追踪">
+                <Facts fields={[
+                    ['发运单号', shipment.shipment_no], ['发运状态', translateStatus(shipmentStatuses, shipment.status)],
+                    ['ERP 销售单号', shipment.sales_order_ref ?? shipment.erp_reference], ['销售行号', shipment.sales_order_line],
+                    ['客户', shipment.customer_name], ...logisticsFacts(shipment),
+                    ['MES 出库单号', shipment.issue_document_no], ['发运确认时间', dateTime(shipment.confirmed_at)],
+                ]} />
+            </Card>}
             <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
             {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
             <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
@@ -394,6 +412,7 @@ function ShippedDossier({ data }) {
             <Facts fields={[
                 ['发运单号', shipment.shipment_no], ['ERP 参考号', shipment.erp_reference], ['发运确认时间', dateTime(shipment.confirmed_at)],
                 ['客户', shipment.customer_name], ['销售单号', shipment.sales_order_ref], ['销售行号', shipment.sales_order_line],
+                ...logisticsFacts(shipment),
                 ['MES 入库单号', shipment.receipt_document_no], ['MES 出库单号', shipment.issue_document_no], ['成品库位', shipment.fg_bin_code],
                 ['箱码', shipment.carton_code ?? data.packing?.carton], ['托盘码', shipment.pallet_code ?? data.packing?.pallet],
             ]} />

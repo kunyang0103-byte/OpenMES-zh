@@ -23,7 +23,23 @@ const materialStates = {
     consumed: '已用完', expired: '已过期', rejected: '已拒收',
 };
 const warehouseKinds = { raw_material: '原料库位', finished_goods: '成品库位', mixed: '混合库位' };
-const snapshotNames = { purchase: '采购', bom: 'BOM', sales: '销售' };
+export const snapshotNames = {
+    inventory: '原材料库存',
+    receiving: '来料入库',
+    material_dispatch: 'ERP 领发料',
+    finished_outbound: '成品出库',
+    purchase: '采购订单',
+    bom: 'BOM 清单',
+    sales: '销售订单',
+};
+const syncScopes = { all: '全部域（仅只读拉取）', ...snapshotNames };
+const syncTriggers = { schedule: '定时轮询', manual: '手动触发', cli: '命令行' };
+const runStatuses = {
+    running: ['执行中', 'warning'], succeeded: ['同步成功', 'ok'],
+    partial: ['部分成功', 'warning'], failed: ['同步失败', 'danger'],
+};
+const scopeLabel = (scope) => snapshotNames[scope] ?? (scope === 'all' ? '全部域' : scope);
+const runStatus = (status) => runStatuses[status] ?? ['状态未知', 'neutral'];
 const snapshotConditions = { current: '正常', stale: '快照已过期', missing: '未收到快照', unavailable: '同步失败' };
 const documentTypes = { material_issue: '原料出库', material_receipt: '原料入库', product_receipt: '成品入库', product_issue: '成品出库' };
 const qty = (value) => value == null ? '—' : Number(value).toFixed(3);
@@ -194,12 +210,136 @@ function WarehouseBins({ canManage }) {
     </div>;
 }
 
-export function ErpSnapshotStatus({ sync }) {
+// Keep connection details out of the UI even if an upstream error escapes server-side masking.
+function syncMessage(value, fallback = '错误详情已隐藏，请联系系统管理员。') {
+    if (typeof value !== 'string' || !value.trim()) return fallback;
+    const address = /:\/\/|(?:^|[\s([{:：])[\\/][\w.-]+[\\/]|(?:[\w-]+\.)+[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/i;
+    const credential = /authorization|bearer\s|(?:token|secret|password|api[_-]?key)\s*[:=]/i;
+    return address.test(value) || credential.test(value) ? fallback : value.trim();
+}
+
+function RunBadge({ status }) {
+    const [label, tone] = runStatus(status);
+    return <Badge tone={tone}>{label}</Badge>;
+}
+
+const summaryColumns = [
+    { key: 'domain', label: '同步范围', value: (row) => scopeLabel(row.domain) },
+    { key: 'imported', label: '导入', numeric: true }, { key: 'updated', label: '更新', numeric: true },
+    { key: 'skipped', label: '跳过', numeric: true }, { key: 'errors', label: '错误', numeric: true },
+];
+
+function RunDetail({ run }) {
+    const rows = Object.entries(run.summary ?? {}).map(([domain, counts]) => ({ domain, ...counts }));
+    return <div className="mes-form">
+        <div className="mes-button-row">
+            <time>{dateTime(run.started_at)}</time>
+            <span>{scopeLabel(run.source_scope)}</span>
+            <RunBadge status={run.status} />
+        </div>
+        {run.error_message && <InlineAlert tone={run.status === 'failed' ? 'danger' : 'warning'}>{syncMessage(run.error_message)}</InlineAlert>}
+        <DataTable label="各域同步统计" searchable={false} rows={rows} columns={summaryColumns} rowKey={(row) => row.domain} />
+        {Array.isArray(run.error_samples) && run.error_samples.length > 0 && <section className="grid gap-2">
+            <h3>错误示例</h3>
+            <ul className="grid gap-2 break-words">{run.error_samples.map(({ domain, row, ref, message }, index) => <li key={index}>
+                <strong>{scopeLabel(domain)}</strong>{row != null && ` · 第 ${row} 行`}
+                {ref && ` · ${syncMessage(ref, '编号已隐藏')}`} · {syncMessage(message)}
+            </li>)}</ul>
+        </section>}
+    </div>;
+}
+
+export function ErpSyncControls({ sync, trigger, disabled, buttonLabel, buttonVariant, onSynced, loadRun, detailTitle }) {
+    const [source, setSource] = useState('all');
+    const [busy, setBusy] = useState(false);
+    const [notice, setNotice] = useState(null);
+    const [pendingRun, setPendingRun] = useState(null);
+    const [run, setRun] = useState(null);
+    const [detailError, setDetailError] = useState('');
+
+    async function triggerSync() {
+        if (!trigger || busy || disabled) return;
+        setBusy(true);
+        setNotice(null);
+        try {
+            const { data } = await trigger(source);
+            const [label, tone] = runStatus(data.status);
+            setNotice({ tone, title: `${scopeLabel(source)} · ${label}`, message: data.error_message && syncMessage(data.error_message) });
+            onSynced?.();
+        } catch (failure) {
+            setNotice({
+                tone: 'danger', title: failure.status === 409 ? '同步请求冲突，请稍后重试' : '无法启动 ERP 同步',
+                message: syncMessage(errorText(failure)),
+            });
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function openRunDetail(runId) {
+        if (pendingRun != null) return;
+        setPendingRun(runId);
+        setDetailError('');
+        try {
+            const { data } = await loadRun(runId);
+            setRun(data);
+        } catch (failure) {
+            setDetailError(syncMessage(errorText(failure)));
+        } finally {
+            setPendingRun(null);
+        }
+    }
+
+    const columns = [
+        { key: 'started_at', label: '开始时间', render: (row) => dateTime(row.started_at) },
+        { key: 'trigger', label: '触发方式', value: (row) => syncTriggers[row.trigger] ?? '未知' },
+        { key: 'source_scope', label: '同步范围', value: (row) => scopeLabel(row.source_scope) },
+        { key: 'status', label: '状态', render: (row) => <RunBadge status={row.status} /> },
+        { key: 'duration_ms', label: '耗时', numeric: true, render: (row) => row.duration_ms != null ? `${row.duration_ms} ms` : '—' },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" disabled={pendingRun != null}
+            onClick={() => openRunDetail(row.id)}>{pendingRun === row.id ? '读取中…' : '查看明细'}</Button> },
+    ];
+
+    return <>
+        {sync.last_error && <InlineAlert tone="warning" title="最近一次同步错误">{syncMessage(sync.last_error)}</InlineAlert>}
+        {trigger && <div className="mes-button-row" style={{ alignItems: 'end' }}>
+            <Select label="同步范围" value={source} disabled={busy || disabled} onChange={(event) => setSource(event.target.value)}>
+                {Object.entries(syncScopes).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </Select>
+            <Button variant={buttonVariant} disabled={busy || disabled} onClick={triggerSync}>{busy ? '同步中…' : buttonLabel}</Button>
+        </div>}
+        {notice && <InlineAlert tone={notice.tone} title={notice.title}>{notice.message}</InlineAlert>}
+        {detailError && <InlineAlert tone="danger" title="无法读取同步明细">{detailError}</InlineAlert>}
+        {Array.isArray(sync.recent_runs) && sync.recent_runs.length > 0 && <>
+            <h3>最近 ERP 只读同步记录</h3>
+            <DataTable label="最近 ERP 只读同步记录" searchable={false} rows={sync.recent_runs} columns={columns} />
+        </>}
+        <AnimatedModal open={Boolean(run)} size="lg" title={detailTitle} onClose={() => setRun(null)}>
+            {run && <RunDetail run={run} />}
+        </AnimatedModal>
+    </>;
+}
+
+export function ErpSnapshotStatus({ sync, canManage = false, onSynced }) {
     const sources = sync.sources ?? [];
-    const warning = sources.some((source) => source.condition !== 'current');
+    const outdated = sources.some((source) => source.condition !== 'current');
+    const warning = outdated || sync.configured === false || Boolean(sync.last_error || sync.failed_at);
+
+    function triggerSync(source) {
+        return api(`${warehouseApi}/erp/sync`, { method: 'POST', body: { source } });
+    }
+
     return <Card title="ERP 快照时效" actions={<Badge tone={warning ? 'warning' : 'ok'}>{warning ? '需要核对' : '同步正常'}</Badge>}>
         <div className="mes-form">
-            {warning && <InlineAlert tone="warning" title="ERP 快照可能不是最新数据">请核对采购、BOM 或销售快照的时间与状态。</InlineAlert>}
+            {sync.configured !== undefined && <div className="mes-button-row">
+                {sync.configured === false ? <>
+                    <Badge tone="warning">未配置只读接口</Badge>
+                    <span className="mes-muted">请联系系统管理员配置只读拉取地址后再同步。</span>
+                </> : sync.auto_sync_enabled
+                    ? <Badge tone="ok">只读自动轮询 · 每 {sync.interval_minutes ?? 5} 分钟</Badge>
+                    : <Badge tone="neutral">只读同步（自动轮询已停用）</Badge>}
+            </div>}
+            {outdated && <InlineAlert tone="warning" title="ERP 快照可能不是最新数据">请核对各项快照的时间与状态。</InlineAlert>}
             <div className="mes-button-row mes-numeric">
                 <span>上次同步成功 {dateTime(sync.last_success_at)}</span>
                 {sync.failed_at && <Badge tone="danger">同步失败 {dateTime(sync.failed_at)}</Badge>}
@@ -211,6 +351,9 @@ export function ErpSnapshotStatus({ sync }) {
                     <span className="mes-numeric">{dateTime(source.snapshot_at)}</span>
                 </div>)}
             </div>
+            <ErpSyncControls sync={sync} trigger={canManage ? triggerSync : undefined} disabled={sync.configured === false}
+                buttonLabel="立即只读同步" buttonVariant="secondary" onSynced={onSynced} detailTitle="ERP 只读同步明细"
+                loadRun={(runId) => api(`${warehouseApi}/erp/sync-runs/${runId}`)} />
         </div>
     </Card>;
 }
@@ -249,7 +392,7 @@ function ReconcileForm({ document, onSaved }) {
     </form>;
 }
 
-function ErpReconciliation() {
+function ErpReconciliation({ canManage = false }) {
     const [unsynced, setUnsynced] = useState(false);
     const [selected, setSelected] = useState(null);
     const [saved, setSaved] = useState(null);
@@ -278,7 +421,7 @@ function ErpReconciliation() {
     ];
 
     return <div className="mes-form">
-        {data?.erp_sync && <ErpSnapshotStatus sync={data.erp_sync} />}
+        {data?.erp_sync && <ErpSnapshotStatus sync={data.erp_sync} canManage={canManage} onSynced={resource.refresh} />}
         <FilterForm resource={resource} label="搜索库存凭证" placeholder="库存单号或 ERP 凭证号">
             <label style={{ alignSelf: 'center' }}><input type="checkbox" checked={unsynced} onChange={(event) => {
                 setUnsynced(event.target.checked); resource.setPage(1);
@@ -309,7 +452,7 @@ export default function InventoryErpPage() {
             {tab === 'materials' && <MaterialInventory />}
             {tab === 'finished' && <FinishedGoods />}
             {tab === 'bins' && <WarehouseBins canManage={canManage} />}
-            {tab === 'erp' && <ErpReconciliation />}
+            {tab === 'erp' && <ErpReconciliation canManage={canManage} />}
         </div>
     </PageTransition>;
 }

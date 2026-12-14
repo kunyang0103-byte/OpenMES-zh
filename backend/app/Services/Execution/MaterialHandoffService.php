@@ -152,6 +152,21 @@ class MaterialHandoffService
         return DB::table('execution_transfers')->where('id', $id)->firstOrFail();
     }
 
+    /** 发料事务内仅对免产线签收明细调用，单据汇总由调用方统一刷新。 */
+    public function autoSign(WorkOrder $order, int $id, ?User $actor = null): void
+    {
+        $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
+        if ($row->signed_at !== null) {
+            return;
+        }
+        Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists(), '发料库存单据尚未过账，无法自动签收。');
+        Execution::require(ExecutionMaterialVoucherLine::where('tenant_id', $order->tenant_id)->whereKey($row->voucher_line_id)
+            ->where('requires_line_sign', false)->exists(), '该物料须由产线人员签收。');
+        DB::table('execution_transfers')->where('id', $id)->update([
+            'received_qty' => $row->quantity, 'signed_by' => $actor?->id, 'signed_at' => now(), 'auto_signed' => true,
+        ]);
+    }
+
     public function sign(WorkOrder $order, int $id, string $code, float $qty, User $actor): void
     {
         Execution::authorize($actor, Execution::MATERIAL_SIGN);

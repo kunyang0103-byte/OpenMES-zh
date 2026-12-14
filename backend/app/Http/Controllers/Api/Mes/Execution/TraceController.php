@@ -79,6 +79,7 @@ class TraceController
         return ['unit' => OrderTravelerController::unitData($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
             'materials' => $material, 'material_tree' => $tree, 'history' => $history->history,
             'process_inspections' => $this->trace->inspectionsForInternal($unit),
+            'shipment' => $this->trace->shipmentForInternal($unit),
             'packing' => [
                 'carton_id' => $unit->carton_id, 'pallet_id' => $unit->pallet_id, 'packed_at' => $unit->packed_at,
             ]];

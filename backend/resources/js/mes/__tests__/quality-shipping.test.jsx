@@ -229,6 +229,86 @@ describe('质量工作台', () => {
         expect(button('复检关闭')).toBeUndefined();
     });
 
+    it('终检一屏核对过程检验、历史照片、物料测试和异常记录后仍可打回返工', async () => {
+        const timestamp = '2026-12-06T10:05:00Z';
+        const ref = { action_id: 'measure', item_id: 'gap' };
+        const photoUrl = `${base}/orders/units/12/inspection/evidence/5`;
+        const traveler = {
+            route: { fqc: ['核对铭牌'], steps: [{ number: 1, name: '装配' }, { number: 2, name: '调试' }] },
+            steps: [{ number: 1, state: 'completed' }, { number: 2, state: 'completed' }],
+            inspections: [{
+                step: 1, cycle: 2,
+                sheets: [{ id: 'measure', parameters: { title: '装配检验表', items: [
+                    { id: 'gap', label: '间隙', type: 'numeric', min: '1', max: '3', precision: 2, unit: '毫米' },
+                    { id: 'surface', label: '表面', type: 'boolean', standard: '无划痕', method: '目测' },
+                ] } }],
+                items: [
+                    { ...ref, numeric_value: '2.100000', verdict: 'ok', recorded_by_name: '操作员甲', note: '已校准' },
+                    { action_id: 'measure', item_id: 'surface', text_value: 'true', verdict: 'ok' },
+                ],
+                ipqc_items: [{ ...ref, numeric_value: '3.250000', verdict: 'ng', recorded_by_name: '复核员乙', note: '偏宽' }],
+                signatures: [
+                    { id: 1, role_type: 'self', signer_name: '签字人甲', signed_at: timestamp },
+                    { id: 2, role_type: 'mutual', signer_name: '旧签字人', invalidated_at: timestamp },
+                ],
+                evidences: [{ ...ref, id: 5, original_name: '间隙.jpg', url: photoUrl }],
+                previous_cycles: [{ cycle: 1, items: [{ ...ref, numeric_value: '3.550000', verdict: 'ng' }],
+                    evidences: [{ id: 4, filename: '历史.jpg', url: `${base}/orders/units/12/inspection/evidence/4`, invalidated_at: timestamp }] }],
+            }],
+            ipqc_records: [{ id: 6, step_no: 2, cycle: 1, passed: true, inspector_name: '巡检员丙', observations: '空载正常', created_at: timestamp }],
+            materials: [
+                { id: 8, material: { code: 'M-1', name: '定位环' }, identifier: 'LOT-1', quantity: 2, bound_at: timestamp },
+                { id: 9, identifier: 'LOT-2', unbound_at: timestamp },
+            ],
+            tests: [{ id: 3, step_no: 2, cycle: 1, source: 'device', run_key: 'RUN-3', verdict: 'pass', tested_at: timestamp }],
+            holds: [{ id: 7, kind: 'process_inspection', step_no: 1, reason: '间隙偏大', disposition_type: 'concession',
+                concession_ref: 'CON-1', clear_reason: '已批准', cleared_at: timestamp }],
+            reworks: [{ id: 10, target_step: 1, test_step: 2, status: 'closed', reason: '零件磨损', repair_notes: '已更换' }],
+            bad_part_cases: [{ id: 11, case_no: 'BP-11', status: 'quarantined', defect_reason: '划伤', disposition: '送检' }],
+        };
+        let rejected = false;
+        mockApi(({ path }) => {
+            if (path === `${quality}/fqc-queue`) return rejected ? [] : [{ card_id: 3, unit_id: 12, sn: 'SN-12', work_order_id: 7 }];
+            if (path === `${base}/orders/7/traveler`) return traveler;
+            if (path === `${quality}/fqc/reject`) {
+                rejected = true;
+                return { rework_id: 11 };
+            }
+            throw new Error(`意外请求 ${path}`);
+        });
+        await mount(<FqcQueueTab />);
+        await click(await waitFor(() => !button('签署 FQC 放行')?.disabled && button('签署 FQC 放行')));
+        expect(container.querySelector('dialog[open] a[href="/orders/7?unit_id=12"]').textContent).toBe('查看整机流转卡');
+        const overview = container.querySelector('section[aria-label="过程质量一屏总览"]');
+        expect(overview.querySelector('details, summary')).toBeNull();
+        expect(Object.fromEntries([...overview.querySelectorAll('dt')].map((term) => [term.textContent, term.nextElementSibling.textContent])))
+            .toMatchObject({ 已完成工序: '2 / 2', 检验项: '3', NG: '1', 让步放行: '1', 现场抽检: '1', 检验照片: '1', 关键物料: '1', 测试: '1', 异常记录: '3' });
+        for (const text of ['工序 1 · 装配', '间隙', '1.00–3.00 毫米', '2.10 毫米', '合格 / OK', '无划痕 · 目测', '操作员甲', '已校准',
+            'IPQC 复核', '3.25 毫米', '不合格', '复核员乙', '偏宽', '签字人甲', formatDateTime(timestamp), '工序 2 · 调试',
+            '抽检合格', '巡检员丙', '空载正常', '过程检验冻结', '让步放行 CON-1', '已批准', '工序 1 → 复测 2', '已更换', 'BP-11', '已隔离', '划伤', '送检']) {
+            expect(overview.textContent).toContain(text);
+        }
+        expect(overview.textContent).not.toContain('旧签字人');
+        await click(overview.querySelector('img[alt="间隙.jpg"]'));
+        expect(container.querySelector('dialog[open][aria-label="检验照片大图"] img').getAttribute('src')).toBe(photoUrl);
+        await click(button('关闭大图'));
+        expect(overview.textContent).not.toContain('3.55 毫米');
+        await click(button('查看历史轮次（1 轮）'));
+        expect(overview.textContent).toContain('3.55 毫米');
+        expect(overview.querySelector('img[alt="历史.jpg"]').parentElement.textContent).toContain('已失效');
+        expect(overview.textContent).not.toContain('LOT-1');
+        await click([...overview.querySelectorAll('button')].find((node) => node.textContent.includes('关键物料绑定与台架测试')));
+        for (const text of ['定位环', 'LOT-1', '已解绑', 'RUN-3', '合格']) expect(overview.textContent).toContain(text);
+        const reject = container.querySelector('dialog[open] details summary');
+        expect(reject.textContent).toBe('FQC 不合格 / 打回返工');
+        await click(reject);
+        await change(field('打回原因'), '整机铭牌不符');
+        await click(button('确认打回返工'));
+        expect(requests.find(({ method }) => method === 'POST')).toMatchObject({
+            path: `${quality}/fqc/reject`, body: { unit_id: 12, target_step: 1, reason: '整机铭牌不符' },
+        });
+    });
+
     it('终检打回只列出已完成的非包装工序，提交后关闭抽屉并刷新队列', async () => {
         const onChange = vi.fn();
         let rejected = false;
@@ -844,6 +924,130 @@ describe('质量工作台', () => {
 });
 
 describe('同屏装车与发运', () => {
+    it('重试建单时只在物流内容变化后更新单号，未填写的选填项不提交', async () => {
+        const path = `${shipping}/shipments`;
+        mockApi(({ path: requested, method }) => {
+            if (requested === `${shipping}/dispatch-scan`) return {
+                unit_type: 'carton', identifier: 'BOX-7',
+                rows: [{ serial: 'SN-7', choices: [{ order_no: 'SO-7', line_no: '10', remaining_qty: 1 }] }],
+            };
+            if (requested === path && method === 'GET') return [];
+            if (requested === path && method === 'POST') return Response.json({ message: '请稍后重试' }, { status: 503 });
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<ShippingPage />);
+        await fillAndSubmit('清单扫描', 'BOX-7');
+        await click(button('创建装车单'));
+        await change(field('发运备注'), '  ');
+        await click(button('创建装车单'));
+        await change(field('发运备注'), '  交接时清点  ');
+        await click(button('创建装车单'));
+        const payloads = requests.filter(({ method }) => method === 'POST').map(({ body }) => body);
+        expect(payloads[0]).toEqual({ shipment_no: expect.stringMatching(/^MES-/), sales_order: 'SO-7', rows: [{ serial: 'SN-7', line: '10' }] });
+        expect(payloads[1]).toEqual(payloads[0]);
+        expect(payloads[2].shipment_no).not.toBe(payloads[0].shipment_no);
+        expect(payloads[2].notes).toBe('交接时清点');
+    });
+
+    it('切换至已取消装车单会清除编辑中的物流草稿并隐藏编辑入口', async () => {
+        const path = `${shipping}/shipments`;
+        const rows = [
+            { id: 1, shipment_no: 'SHIP-1', status: 'planned', driver_name: '司机甲' },
+            { id: 2, shipment_no: 'SHIP-2', status: 'cancelled', driver_name: '司机乙' },
+        ];
+        mockApi(({ path: requested }) => requested === path ? rows : rows.find(({ id }) => requested === `${path}/${id}`));
+        await mount(<ShippingPage />);
+        const openShipment = (number) => click([...container.querySelectorAll('button')].find((node) => node.textContent.includes(number)));
+        await openShipment('SHIP-1');
+        await click(button('编辑物流信息'));
+        await change(field('司机姓名'), '未提交的司机');
+        await openShipment('SHIP-2');
+        expect(button('编辑物流信息')).toBeUndefined();
+        expect(field('司机姓名')).toBeFalsy();
+        expect(container.querySelector('dd')?.closest('dl').textContent).toContain('司机乙');
+        await openShipment('SHIP-1');
+        await click(button('编辑物流信息'));
+        expect(field('司机姓名').value).toBe('司机甲');
+        await click(button('取消编辑'));
+        expect(requests.every(({ method }) => method === 'GET')).toBe(true);
+    });
+
+    it('建单填写物流，发运确认后仍可编辑、清空字段和按车牌搜索，并保留回扫与出库记录', async () => {
+        const path = `${shipping}/shipments`;
+        const logistics = {
+            transport_mode: 'dedicated', carrier: '示例物流', vehicle_no: '鲁Y 12345', driver_name: '张师傅',
+            driver_phone: '000-1234567', erp_outbound_no: 'ERP-01', notes: '轻放',
+        };
+        const timestamp = '2026-12-06T10:01:01Z';
+        let shipment;
+        let rejectEdit = true;
+        mockApi(({ path: requested, method, body }) => {
+            if (requested === `${shipping}/dispatch-scan`) return {
+                unit_type: 'carton', identifier: 'BOX-8',
+                rows: [{ serial: 'SN-8', choices: [{ order_no: 'SO-8', line_no: '10', remaining_qty: 1 }] }],
+            };
+            if (requested === path && method === 'GET') return shipment ? [shipment] : [];
+            if (requested === path && method === 'POST') {
+                shipment = { ...body, id: 8, status: 'planned', totals: { expected: 1, loaded: 0 },
+                    items: [{ id: 4, identifier: 'BOX-8', unit_type: 'carton', unit_count: 1 }] };
+                return shipment;
+            }
+            if (requested === `${path}/8`) return { ...shipment, recent_scans: [] };
+            if (requested === `${path}/8/scan`) {
+                const item = { ...shipment.items[0], loaded_at: timestamp };
+                shipment = { ...shipment, items: [item], status: 'loading', totals: { expected: 1, loaded: 1 } };
+                return { status: shipment.status, totals: shipment.totals, item,
+                    scan: { id: 5, scanned_code: body.code, scanned_at: timestamp, result: 'loaded' } };
+            }
+            if (requested === `${path}/8/confirm`) {
+                shipment = { ...shipment, status: 'confirmed', confirmed_at: timestamp };
+                return { shipment, issue_documents: [{ document_no: 'PI-8', posted_at: timestamp }] };
+            }
+            if (requested === `${path}/8/logistics` && method === 'PATCH') {
+                if (rejectEdit) return Response.json({ message: '请核对车牌号' }, { status: 422 });
+                shipment = { ...shipment, ...body };
+                return shipment;
+            }
+            throw new Error(`意外请求 ${method} ${requested}`);
+        });
+        await mount(<ShippingPage />);
+        await fillAndSubmit('清单扫描', 'BOX-8');
+        const labels = ['运输方式', '承运商', '车牌号', '司机姓名', '司机联系方式', 'ERP 出库单号', '发运备注'];
+        for (const [index, value] of Object.values(logistics).entries()) {
+            await change(field(labels[index]), index === 0 ? value : ` ${value} `);
+        }
+        await click(button('创建装车单'));
+        expect(requests.find((request) => request.path === path && request.method === 'POST').body).toEqual({
+            shipment_no: expect.stringMatching(/^MES-/), sales_order: 'SO-8', rows: [{ serial: 'SN-8', line: '10' }], ...logistics,
+        });
+        await fillAndSubmit('物理容器回扫', 'BOX-8');
+        await click(button('确认装车并发运过账'));
+        expect(container.textContent).toContain('装车已确认，发运已过账');
+        expect(container.textContent).toContain('专车 · 车牌 鲁Y 12345 · 司机 张师傅 · ERP出库 ERP-01');
+        await click(button('编辑物流信息'));
+        expect(labels.map((label) => field(label).value)).toEqual(Object.values(logistics));
+        await change(field('车牌号'), '  鲁Y 67890  ');
+        await change(field('发运备注'), '  ');
+        await click(button('保存物流信息'));
+        expect(container.textContent).toContain('请核对车牌号');
+        rejectEdit = false;
+        await click(button('保存物流信息'));
+        expect(requests.filter(({ method }) => method === 'PATCH').at(-1)).toMatchObject({
+            path: `${path}/8/logistics`, body: { ...logistics, vehicle_no: '鲁Y 67890', notes: null },
+        });
+        expect(container.textContent).toContain('物流信息已保存。');
+        expect(container.textContent).toContain('成品出库单 PI-8');
+        expect(container.querySelector('table[aria-label="回扫记录"]').textContent).toContain('BOX-8');
+        const search = field('搜索发运单 / 车牌 / 司机 / ERP 出库单');
+        expect(requests.filter((request) => request.path === path).some(({ query }) => query.has('q'))).toBe(false);
+        await change(search, ' 鲁Y 67890 ');
+        expect(requests.at(-1).path).toBe(path);
+        expect(requests.at(-1).query.get('q')).toBe('鲁Y 67890');
+        expect(container.textContent).toContain('专车 · 车牌 鲁Y 67890');
+        await change(search, '');
+        expect(requests.at(-1).query.has('q')).toBe(false);
+    });
+
     it('从创建清单到回扫装车，只在所有容器均回扫后允许发运过账', async () => {
         const path = `${shipping}/shipments`;
         let shipment;

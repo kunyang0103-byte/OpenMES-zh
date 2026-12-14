@@ -74,11 +74,21 @@ class ShippedUnitTrace
             ->where('o.tenant_id', $unit->tenant_id)->where('c.serial_unit_id', $unit->id)->first(['c.*']);
     }
 
-    private function shipment(SerialUnit $unit, ?object $card): ?array
+    public function shipmentForInternal(SerialUnit $unit): ?array
     {
+        return $this->shipment($unit, $this->card($unit), confirmedOnly: false);
+    }
+
+    private function shipment(SerialUnit $unit, ?object $card, bool $confirmedOnly = true): ?array
+    {
+        $operator = $confirmedOnly ? '=' : '!=';
+        $status = $confirmedOnly ? ShipmentStatus::Confirmed->value : ShipmentStatus::Cancelled->value;
         $manifest = $card ? DB::table('execution_dispatch_units as d')->join('shipments as s', 's.id', '=', 'd.shipment_id')
-            ->where('d.card_id', $card->id)->where('s.tenant_id', $unit->tenant_id)->where('s.status', ShipmentStatus::Confirmed->value)
-            ->first(['s.shipment_no', 's.erp_reference', 's.confirmed_at', 'd.sales_line_id', 'd.issue_document_id']) : null;
+            ->where('d.card_id', $card->id)->where('s.tenant_id', $unit->tenant_id)->whereNull('s.deleted_at')
+            ->where('s.status', $operator, $status)
+            ->first(['s.shipment_no', 's.status', 's.erp_reference', 's.erp_outbound_no', 's.transport_mode', 's.carrier',
+                's.vehicle_no', 's.driver_name', 's.driver_phone', 's.destination', 's.notes', 's.confirmed_at',
+                'd.sales_line_id', 'd.issue_document_id']) : null;
         $sales = $manifest ? DB::table('execution_sales_lines')->where('tenant_key', $unit->tenant_id ?? 0)
             ->where('id', $manifest->sales_line_id)->first(['order_no', 'line_no', 'customer_code']) : null;
         $issueId = $manifest?->issue_document_id;
@@ -86,11 +96,17 @@ class ShippedUnitTrace
             $manifest = (array) $manifest;
             unset($manifest['sales_line_id'], $manifest['issue_document_id']);
         } elseif ($unit->pallet || $unit->carton) {
-            $item = ShipmentItem::withTrashed()->where('tenant_id', $unit->tenant_id)->whereNotNull('loaded_at')
+            $item = ShipmentItem::where('tenant_id', $unit->tenant_id)->whereNotNull('loaded_at')
                 ->where(fn ($q) => $q->where('pallet_id', $unit->pallet?->id ?? 0)->orWhere('carton_id', $unit->carton?->id ?? 0))
-                ->whereHas('shipment', fn ($q) => $q->withTrashed()->where('tenant_id', $unit->tenant_id)->where('status', ShipmentStatus::Confirmed->value))
-                ->with(['shipment' => fn ($q) => $q->withTrashed()])->latest('loaded_at')->first();
-            $manifest = $item?->shipment?->only(['shipment_no', 'erp_reference', 'confirmed_at']);
+                ->withWhereHas('shipment', fn ($q) => $q->where('tenant_id', $unit->tenant_id)->where('status', $operator, $status))
+                ->latest('loaded_at')->latest('id')->first();
+            if ($shipment = $item?->shipment) {
+                $manifest = [
+                    ...$shipment->only(['shipment_no', 'erp_reference', 'erp_outbound_no', 'transport_mode', 'carrier',
+                        'vehicle_no', 'driver_name', 'driver_phone', 'destination', 'notes']),
+                    'status' => $shipment->status->value, 'confirmed_at' => $shipment->confirmed_at?->toIso8601String(),
+                ];
+            }
         }
         if (! $manifest) {
             return null;
@@ -102,13 +118,16 @@ class ShippedUnitTrace
         $documents = StockDocument::withTrashed()->where('tenant_id', $unit->tenant_id);
         $palletDocuments = $unit->pallet ? (clone $documents)->where('pallet_id', $unit->pallet->id)
             ->whereNotNull('posted_at')->latest('posted_at')->get(['type', 'document_no']) : collect();
-        $customer = $unit->workOrder?->customer()->withTrashed()->value('name');
+        // The internal history eager-loads only the order number and product.
+        $order = $confirmedOnly ? $unit->workOrder : $unit->workOrder()->where('tenant_id', $unit->tenant_id)
+            ->first(['id', 'customer_id', 'customer_order_no']);
+        $customer = $order?->customer()->withTrashed()->value('name');
         $hasPackingList = $unit->pallet !== null || $unit->carton !== null;
 
         return [
             ...$manifest,
             'customer_name' => $customer ?? $sales?->customer_code,
-            'sales_order_ref' => $sales?->order_no ?? $unit->workOrder?->customer_order_no ?? $manifest['erp_reference'],
+            'sales_order_ref' => $sales?->order_no ?? $order?->customer_order_no ?? $manifest['erp_reference'],
             'sales_order_line' => $sales?->line_no,
             'receipt_document_no' => $stock
                 ? (clone $documents)->whereKey($stock->stock_document_id)->value('document_no')

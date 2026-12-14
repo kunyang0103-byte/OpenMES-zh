@@ -542,6 +542,32 @@ describe('生产电视大屏与出勤', () => {
 });
 
 describe('整机追溯', () => {
+    it.each([
+        ['内部整机序列号', '发运与物流追踪', '/trace?q=SN-88&type=serial', '/trace/search?q=SN-88&type=serial'],
+        ['售后出厂序列号', '发运与随货单据', '/trace?view=after-sales&serial=SN-88', '/after-sales/unit?serial=SN-88'],
+    ])('%s 追溯可查看发运单、车辆、司机和物流信息', async (_, title, path, endpoint) => {
+        const shipment = {
+            shipment_no: 'SHIP-88', status: 'confirmed', sales_order_ref: 'SO-88', sales_order_line: '20',
+            customer_name: '示例客户', confirmed_at: stamp, issue_document_no: 'PI-88', erp_outbound_no: 'ERP-88',
+            transport_mode: 'dedicated', carrier: '示例物流', vehicle_no: '鲁Y 12345', driver_name: '张师傅',
+            driver_phone: '000-1234567', notes: '到货前联系',
+        };
+        const internal = endpoint.startsWith('/trace/');
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(apiRoot + endpoint);
+            return ok(internal ? { type: 'serial', unit: { id: 88, sn: 'SN-88' }, shipment }
+                : { serial: 'SN-88', shipped_at: stamp, shipment });
+        }, { path, roles: internal ? ['Supervisor'] : ['After Sales'], permissions: internal ? ['view work orders'] : ['trace.after-sales'] });
+        const card = [...container.querySelectorAll('h2')].find((node) => node.textContent === title).closest('section');
+        const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((term) => [term.textContent, term.nextElementSibling.textContent]));
+        expect(facts).toMatchObject({
+            发运单号: 'SHIP-88', 'ERP 出库单号': 'ERP-88', 运输方式: '专车', 承运商: '示例物流', 车牌号: '鲁Y 12345',
+            司机姓名: '张师傅', 司机联系方式: '000-1234567', 发运备注: '到货前联系', 'MES 出库单号': 'PI-88',
+            销售行号: '20', 客户: '示例客户',
+        });
+        if (internal) expect(facts).toMatchObject({ 发运状态: '已发运', 'ERP 销售单号': 'SO-88' });
+    });
+
     it('keeps an after-sales user on SN lookup even with an internal URL and permission', async () => {
         const requests = await mount(<TracePage />, () => { throw new Error('unexpected request'); }, {
             path: '/trace?view=internal&q=WO-12&type=work_order', user: { is_after_sales: true },

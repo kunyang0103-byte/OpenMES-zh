@@ -210,6 +210,7 @@ class TerminalMaterialSignService
             ->where('v.tenant_id', $signer->tenant_id)
             ->where('wo.line_id', $station->line_id)
             ->where('t.signed_by', $signer->id)
+            ->where('t.auto_signed', false)
             ->whereDate('t.signed_at', today())
             ->whereNull('v.deleted_at')
             ->whereNull('vl.deleted_at')
@@ -349,9 +350,13 @@ class TerminalMaterialSignService
         if ($allMatches->isEmpty()) {
             $alreadySigned = $this->findSignedLineTransfer($station, $signer, $compactCode, $voucherFilterId);
             if ($alreadySigned) {
+                $isAutoSigned = (bool) ($alreadySigned->auto_signed ?? false);
+
                 return [
                     'status' => 'already_signed',
-                    'message' => "批次 {$alreadySigned->lot_number}（发料单 {$alreadySigned->voucher_no} / 工单 {$alreadySigned->order_no}）已完成签收，无需重复扫码。",
+                    'message' => $isAutoSigned
+                        ? "批次 {$alreadySigned->lot_number} 为免产线签收物料，已于发料时自动签收，可直接投用。"
+                        : "批次 {$alreadySigned->lot_number}（发料单 {$alreadySigned->voucher_no} / 工单 {$alreadySigned->order_no}）已完成签收，无需重复扫码。",
                     'signed' => [
                         'transfer_id' => (int) $alreadySigned->transfer_id,
                         'voucher_no' => $alreadySigned->voucher_no,
@@ -581,6 +586,7 @@ class TerminalMaterialSignService
             ->orderByDesc('t.id')
             ->first([
                 't.id as transfer_id',
+                't.auto_signed',
                 't.quantity',
                 't.received_qty',
                 't.signed_at',

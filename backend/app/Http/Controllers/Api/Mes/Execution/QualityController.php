@@ -146,15 +146,21 @@ class QualityController
         return response()->json(['ok' => true, ...$this->ipqcQueueService->queue($request->user(), $request->validated())]);
     }
 
+    public function ipqcSpotUnits(ExecutionRequest $request)
+    {
+        return response()->json(['ok' => true, ...$this->ipqcQueueService->spotUnits($request->user(), $request->validated())]);
+    }
+
     public function ipqcLookup(ExecutionRequest $request)
     {
-        return ExecutionJson::success($this->ipqcQueueService->lookupBySerial($request->user(), $request->validated('q')));
+        return ExecutionJson::success($this->ipqcQueueService->lookupBySerial($request->user(), $request->validated('q'),
+            $request->boolean('all_steps')));
     }
 
     public function ipqcUnit(ExecutionRequest $request, int $serialUnit)
     {
         return ExecutionJson::success($this->ipqcQueueService->unitDetail($request->user(), $serialUnit,
-            $request->integer('step') ?: null, $request->integer('cycle') ?: null));
+            $request->integer('step') ?: null, $request->integer('cycle') ?: null, $request->boolean('all_steps')));
     }
 
     public function iqc(ExecutionRequest $request)

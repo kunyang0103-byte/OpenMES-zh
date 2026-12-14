@@ -29,17 +29,19 @@ class Shipment extends Model
 
     public const IDENTIFIER_MAX = 64;
 
+    public const TRANSPORT_MODES = ['dedicated', 'ltl', 'express', 'self_pickup'];
+
+    public const LOGISTICS_FIELDS = ['transport_mode', 'carrier', 'vehicle_no', 'driver_name', 'driver_phone', 'erp_outbound_no', 'notes'];
+
     /** Most expected units one shipment may list. */
     public const MAX_ITEMS = 500;
 
     protected $fillable = [
         'shipment_no',
         'erp_reference',
-        'carrier',
-        'vehicle_no',
+        ...self::LOGISTICS_FIELDS,
         'destination',
         'planned_at',
-        'notes',
         'status',
         'started_at',
         'started_by_id',

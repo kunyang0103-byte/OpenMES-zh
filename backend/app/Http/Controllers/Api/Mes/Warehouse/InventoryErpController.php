@@ -6,14 +6,16 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Warehouse\InventoryRequest;
 use App\Http\Requests\Api\Mes\Warehouse\WarehouseRequestMiddleware as Json;
 use App\Models\AuditLog;
+use App\Models\ExecutionErpSyncRun;
 use App\Models\MaterialLot;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
-use App\Services\Execution\ErpSnapshotStatus;
+use App\Services\Erp\ErpReadSyncService;
 use App\Services\Quality\MaterialLotStopService;
+use DomainException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -191,7 +193,7 @@ class InventoryErpController extends Controller
             ->whereNotNull('l.material_lot_id')->whereNotNull('r.receiving_location_id');
     }
 
-    public function reconciliation(InventoryRequest $request, ErpSnapshotStatus $status): JsonResponse
+    public function reconciliation(InventoryRequest $request, ErpReadSyncService $sync): JsonResponse
     {
         $actor = $request->user();
         $filters = $request->validated();
@@ -208,25 +210,37 @@ class InventoryErpController extends Controller
         $vouchers = $this->documentVouchers($actor, $documentIds);
         $reconciliations = $this->manualReconciliations()->whereIn('entity_id', $documentIds)
             ->latest('id')->get()->unique('entity_id')->keyBy('entity_id');
-        $sync = DB::table('execution_erp_sync_states')->where('tenant_key', $actor->tenant_id ?? 0)->first();
 
         return Json::success([
-            'erp_sync' => [
-                'last_success_at' => $sync?->last_success_at ? Carbon::parse($sync->last_success_at, 'UTC')->toIso8601String() : null,
-                'failed_at' => $sync?->failed_at ? Carbon::parse($sync->failed_at, 'UTC')->toIso8601String() : null,
-                'sources' => collect(['purchase', 'bom', 'sales'])->map(function ($kind) use ($actor, $status, $sync) {
-                    $warning = $status->warning($actor->tenant_id, $kind);
-                    $column = $kind.'_at';
-                    $date = $sync?->$column;
-
-                    return ['source' => $kind, 'condition' => $warning['condition'] ?? 'current',
-                        'snapshot_at' => $warning['snapshotAt'] ?? ($date ? Carbon::parse($date, 'UTC')->toIso8601String() : null)];
-                }),
-            ],
+            'erp_sync' => $sync->overview($actor->tenant_id, warehouse: true),
             'stock_documents' => $page->getCollection()->map(fn ($doc) => $this->presentDocument(
                 $doc, $vouchers->get($doc->id), $reconciliations->get($doc->id),
             )),
         ], meta: ['page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(), 'last_page' => $page->lastPage()]);
+    }
+
+    public function triggerSync(InventoryRequest $request, ErpReadSyncService $sync): JsonResponse
+    {
+        $actor = $request->user();
+        try {
+            $run = $sync->sync(tenant: $actor->tenant_id, scope: $request->validated('source', 'all'),
+                trigger: 'manual', triggeredBy: $actor->id);
+        } catch (DomainException $e) {
+            if ($e->getCode() !== 409) {
+                throw $e;
+            }
+
+            return Json::error(409, 'STATE_CONFLICT', $e->getMessage());
+        }
+
+        return Json::success($sync->presentRun($run, includeSamples: true));
+    }
+
+    public function syncRun(InventoryRequest $request, string $run, ErpReadSyncService $sync): JsonResponse
+    {
+        $row = ExecutionErpSyncRun::where('tenant_key', $request->user()->tenant_id ?? 0)->findOrFail((int) $run);
+
+        return Json::success($sync->presentRun($row, includeSamples: true));
     }
 
     public function reconcile(InventoryRequest $request, string $document): JsonResponse

@@ -320,7 +320,7 @@ class RouteBlueprintLibrary
                 $assignment = $prior[$row['key']] ?? [];
                 $step = $assignment['step_id'] ?? $samples[$row['code']]['step_id'] ?? null;
                 $rows[] = ['key' => $row['key'], 'step_id' => in_array($step, $steps, true) ? $step : null,
-                    ...array_intersect_key($assignment, array_flip(['supply_mode', 'supplier_qty', 'qty']))];
+                    ...array_intersect_key($assignment, array_flip(['supply_mode', 'supplier_qty', 'qty', 'requires_line_sign']))];
             }
 
             return ['erp', $rows];

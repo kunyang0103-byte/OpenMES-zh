@@ -4,6 +4,7 @@ namespace App\Services\Erp;
 
 use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\ReceivingLocation;
 use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use App\Services\Erp\Concerns\NormalizesUnits;
@@ -77,6 +78,22 @@ class MaterialLotImportService
                 }
             }
 
+            $locationCode = trim((string) ($row['location_code'] ?? $row['bin_code'] ?? ''));
+            $location = null;
+            if ($locationCode !== '') {
+                $location = ReceivingLocation::where('code', $locationCode)->with('warehouse')->first();
+                if (! $location || $location->is_active === false) {
+                    return $this->error('location_code', "库位 '{$locationCode}' 不存在或未启用。");
+                }
+                if ($warehouse && ($location->warehouse_id !== $warehouse->id || ! $warehouse->acceptsMaterials())) {
+                    return $this->error('location_code', "库位 '{$locationCode}' 不属于仓库 '{$warehouse->code}'。");
+                }
+                $warehouse ??= $location->warehouse;
+                if (! $warehouse?->acceptsMaterials()) {
+                    return $this->error('location_code', "库位 '{$locationCode}' 所属仓库不能存放物料。");
+                }
+            }
+
             $quantity = round((float) ($row['quantity_available'] ?? 0), 4);
 
             if ($quantity < 0) {
@@ -128,6 +145,13 @@ class MaterialLotImportService
             if (array_key_exists('revision', $row)) {
                 $rev = trim((string) $row['revision']);
                 $attributes['extra_data'] = [...($existing?->extra_data ?? []), 'revision' => $rev === '' ? null : $rev];
+            }
+
+            if ($location) {
+                $attributes['extra_data'] = [
+                    ...($attributes['extra_data'] ?? $existing?->extra_data ?? []),
+                    'receiving_location_id' => $location->id,
+                ];
             }
 
             $isStopped = $existing !== null && MaterialLotStopService::isStopped($existing->id);

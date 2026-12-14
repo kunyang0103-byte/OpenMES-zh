@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Enums\ShipmentStatus;
 use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\Shipment;
@@ -11,12 +12,14 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Logistics\ShipmentLoadingService;
 use App\Services\Warehouse\StockDocumentService;
+use App\Support\Integration\ShipmentPresenter;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class SalesDispatchService
 {
-    public function create(string $number, string $salesOrder, array $rows, User $actor): Shipment
+    public function create(string $number, string $salesOrder, array $rows, User $actor, array $logistics = []): Shipment
     {
         Execution::authorize($actor, Execution::SHIP);
         $entries = [];
@@ -34,7 +37,12 @@ class SalesDispatchService
             $sent = array_map(fn ($r) => [$r['line'], $r['serial']], $rows);
             sort($previous);
             sort($sent);
-            Execution::require($existing->erp_reference === $salesOrder && $previous === $sent, '发运单号已被其他清单占用。');
+            $sentLogistics = array_merge(array_fill_keys(Shipment::LOGISTICS_FIELDS, null), self::logisticsFields($logistics));
+            $existingLogistics = Arr::only($existing->attributesToArray(), Shipment::LOGISTICS_FIELDS);
+            ksort($sentLogistics);
+            ksort($existingLogistics);
+            Execution::require($existing->erp_reference === $salesOrder && $previous === $sent && $existingLogistics === $sentLogistics,
+                '发运单号已被其他清单占用。');
 
             return $existing;
         }
@@ -75,12 +83,42 @@ class SalesDispatchService
             $reserved = DB::table('execution_dispatch_units')->where('sales_line_id', $line->id)->count();
             Execution::require($reserved + ($counts[$line->id] ?? 0) <= $line->quantity, '发运数量超过销售行可发数量。');
         }
-        $shipment = app(ShipmentLoadingService::class)->create(['shipment_no' => $number, 'erp_reference' => $salesOrder, 'destination' => $customer], array_values($containers), $actor);
+        $shipment = app(ShipmentLoadingService::class)->create([
+            'shipment_no' => $number, 'erp_reference' => $salesOrder, 'destination' => $customer,
+            ...self::logisticsFields($logistics),
+        ], array_values($containers), $actor);
         foreach ($entries as $entry) {
             DB::table('execution_dispatch_units')->insert(['sales_line_id' => $entry['sales_line_id'], 'card_id' => $entry['card_id'], 'shipment_id' => $shipment->id]);
         }
 
         return $shipment;
+    }
+
+    public static function logisticsFields(array $data): array
+    {
+        $fields = Arr::only($data, Shipment::LOGISTICS_FIELDS);
+        foreach ($fields as $field => $value) {
+            if (is_string($value)) {
+                $trimmed = trim($value);
+                $fields[$field] = $trimmed === '' ? null : $trimmed;
+            }
+        }
+
+        return $fields;
+    }
+
+    public function updateLogistics(Shipment $shipment, array $logistics, User $actor): Shipment
+    {
+        Execution::authorize($actor, Execution::SHIP);
+
+        return DB::transaction(function () use ($shipment, $logistics, $actor) {
+            $locked = Shipment::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($shipment->id);
+            $this->authorizeShipmentOrders($locked, $actor);
+            Execution::require($locked->status !== ShipmentStatus::Cancelled, '已取消的装车单不能修改物流信息。');
+            $locked->update(self::logisticsFields($logistics));
+
+            return $locked->fresh(ShipmentPresenter::RELATIONS);
+        }, 3);
     }
 
     public function authorizeShipmentOrders(Shipment $shipment, User $actor): void

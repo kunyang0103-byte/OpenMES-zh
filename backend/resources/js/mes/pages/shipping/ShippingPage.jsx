@@ -24,6 +24,38 @@ const isOpen = (shipment) => ['planned', 'loading'].includes(shipment?.status);
 const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join(' ') || error.message;
 const resultName = (scan) => resultLabels[scan.result] ?? scan.result;
 const shipmentLabel = (shipment) => statusLabels[shipment.status] ?? shipment.status;
+const transportModeLabels = { dedicated: '专车', ltl: '零担', express: '快递', self_pickup: '自提' };
+const transportModeOptions = [
+    { value: '', label: '未指定' },
+    ...Object.entries(transportModeLabels).map(([value, label]) => ({ value, label })),
+];
+const logisticsFields = [
+    { key: 'transport_mode', label: '运输方式' },
+    { key: 'carrier', label: '承运商', maxLength: 255 },
+    { key: 'vehicle_no', label: '车牌号', maxLength: 64, placeholder: '如：鲁Y 12345' },
+    { key: 'driver_name', label: '司机姓名', maxLength: 100 },
+    { key: 'driver_phone', label: '司机联系方式', maxLength: 64 },
+    { key: 'erp_outbound_no', label: 'ERP 出库单号', maxLength: 128 },
+    { key: 'notes', label: '发运备注', maxLength: 2000 },
+];
+
+function logisticsValues(shipment = {}) {
+    return Object.fromEntries(logisticsFields.map(({ key }) => [key, shipment[key] ?? '']));
+}
+
+function LogisticsFields({ logistics, setLogistics, busy }) {
+    return <fieldset disabled={busy} className="grid gap-2 rounded-lg border border-mes-border p-3">
+        <legend className="px-1 text-sm font-semibold">发运车辆与物流信息（选填）</legend>
+        <div className="grid gap-2 sm:grid-cols-2">
+            {logisticsFields.map(({ key, ...props }) => {
+                const field = { ...props, value: logistics[key], onChange: (event) => setLogistics({ ...logistics, [key]: event.target.value }) };
+                return <div key={key} className={key === 'notes' ? 'sm:col-span-2' : undefined}>
+                    {key === 'transport_mode' ? <Select {...field} options={transportModeOptions} /> : <Input {...field} />}
+                </div>;
+            })}
+        </div>
+    </fieldset>;
+}
 
 export default function ShippingPage() {
     const [selection, setSelection] = useState(null);
@@ -61,12 +93,36 @@ export default function ShippingPage() {
         return () => controller.abort();
     }, [selection, detailVersion]);
 
-    async function mutate(suffix, body) {
-        if (writeLock.current || creating || !active || !isOpen(active)) return null;
-        const current = active;
+    function beginWrite() {
+        if (writeLock.current || creating || !active || active.status === 'cancelled') return null;
         detailRequest.current?.abort();
         writeLock.current = true;
         setWorking(true);
+        return active;
+    }
+
+    function endWrite() {
+        writeLock.current = false;
+        setWorking(false);
+    }
+
+    async function saveLogistics(body) {
+        const current = beginWrite();
+        if (!current) return null;
+        try {
+            const { data } = await api(`${shipments}/${current.id}/logistics`, { method: 'PATCH', body });
+            setActive({ ...current, ...data, recent_scans: current.recent_scans });
+            refreshList();
+            return data;
+        } finally {
+            endWrite();
+        }
+    }
+
+    async function mutate(suffix, body) {
+        if (!isOpen(active)) return null;
+        const current = beginWrite();
+        if (!current) return null;
         try {
             const { data } = await api(`${shipments}/${current.id}/${suffix}`, { method: 'POST', body });
             if (data.scan) {
@@ -88,8 +144,7 @@ export default function ShippingPage() {
             refreshList();
             return data;
         } finally {
-            writeLock.current = false;
-            setWorking(false);
+            endWrite();
         }
     }
 
@@ -115,7 +170,7 @@ export default function ShippingPage() {
                 <div className={`${mobilePanel === 'loading' ? 'block' : 'hidden'} min-w-0 xl:block`}>
                     <motion.div key={selection ?? 'empty'} initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.15 }}>
-                        {active ? <LoadingPanel shipment={active} busy={pending} mutate={mutate}
+                        {active ? <LoadingPanel shipment={active} busy={pending} mutate={mutate} saveLogistics={saveLogistics}
                             focusToken={mobilePanel} activeError={activeError}
                             refresh={() => { setActiveError(''); setDetailVersion((value) => value + 1); }} />
                             : <Card title="扫码装车与发运确认">
@@ -140,6 +195,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
     const [loaded, setLoaded] = useState([]);
     const [chosenOrder, setChosenOrder] = useState('');
     const [lineChoices, setLineChoices] = useState({});
+    const [logistics, setLogistics] = useState(logisticsValues);
     const [feedback, setFeedback] = useState(null);
     const [createError, setCreateError] = useState('');
     const units = loaded.flatMap((container) => container.rows);
@@ -196,12 +252,17 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
         onCreating(true);
         setCreateError('');
         try {
-            const identity = JSON.stringify([order, rows]);
+            const logisticsPayload = Object.fromEntries(Object.entries(logistics)
+                .map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
+            const identity = JSON.stringify([order, rows, logisticsPayload]);
             if (attempt.current?.identity !== identity) attempt.current = { identity, number: `MES-${newOperationId()}` };
-            const { data } = await api(shipments, { method: 'POST', body: { shipment_no: attempt.current.number, sales_order: order, rows } });
+            const { data } = await api(shipments, { method: 'POST', body: {
+                shipment_no: attempt.current.number, sales_order: order, rows, ...logisticsPayload,
+            } });
             setLoaded([]);
             setChosenOrder('');
             setLineChoices({});
+            setLogistics(logisticsValues());
             setFeedback(null);
             attempt.current = null;
             onCreated(data);
@@ -257,6 +318,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
                     ))}
                 </ul>
                 <p className="text-sm mes-muted">{loaded.length} 个容器 · {units.length} 台整机</p>
+                <LogisticsFields {...{ logistics, setLogistics, busy }} />
             </>}
             {(createError || overCapacity) && <InlineAlert tone="danger">{createError || '所选 ERP 销售行余量不足，请调整分配。'}</InlineAlert>}
             <Button disabled={busy || scanning || !order || !rows.length || rows.some((row) => !row.line) || overCapacity} onClick={create}>创建装车单</Button>
@@ -270,28 +332,41 @@ function commonOrders(units) {
         .filter((order) => units.every((row) => row.choices.some((choice) => choice.order_no === order)));
 }
 
+function LogisticsSummary({ row }) {
+    const summary = [
+        transportModeLabels[row.transport_mode], row.vehicle_no && `车牌 ${row.vehicle_no}`,
+        row.driver_name && `司机 ${row.driver_name}`, row.erp_outbound_no && `ERP出库 ${row.erp_outbound_no}`,
+    ].filter(Boolean).join(' · ');
+    return summary ? <span className="block text-xs mes-muted">{summary}</span> : null;
+}
+
 function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
     const [status, setStatus] = useState('');
+    const [search, setSearch] = useState('');
     const [page, setPage] = useState(1);
     const [result, setResult] = useState(null);
-    const key = `${status}:${page}:${revision}`;
+    const params = new URLSearchParams({ page, per_page: 15 });
+    if (status) params.set('status', status);
+    if (search.trim()) params.set('q', search.trim());
+    const query = params.toString();
+    const key = `${query}:${revision}`;
     const current = result?.key === key ? result : null;
-    const data = current ?? (result?.status === status && result?.page === page ? result : null);
+    const data = result?.query === query ? result : null;
 
     useEffect(() => {
         const controller = new AbortController();
-        const query = new URLSearchParams({ page, per_page: 15 });
-        if (status) query.set('status', status);
         api(`${shipments}?${query}`, { signal: controller.signal }).then((response) => {
-            if (!controller.signal.aborted) setResult({ ...response, key, status, page });
+            if (!controller.signal.aborted) setResult({ ...response, key, query });
         }).catch((error) => {
-            if (!controller.signal.aborted) setResult({ error, key, status, page });
+            if (!controller.signal.aborted) setResult({ error, key, query });
         });
         return () => controller.abort();
-    }, [key, status, page]);
+    }, [key, query]);
 
     return (
         <Card title="装车单列表" actions={<Button variant="secondary" disabled={busy || !current} onClick={onRefresh}>刷新</Button>} className="grid gap-2">
+            <Input type="search" label="搜索发运单 / 车牌 / 司机 / ERP 出库单" value={search} maxLength={120}
+                onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
             <Select label="装车单状态" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}
                 options={[{ value: '', label: '全部' }, ...Object.entries(statusLabels).map(([value, label]) => ({ value, label }))]} />
             {current?.error && <InlineAlert tone="danger">{errorText(current.error)}</InlineAlert>}
@@ -306,6 +381,7 @@ function ShipmentList({ revision, selected, busy, onSelect, onRefresh }) {
                             <span className="min-w-0 break-all">
                                 <strong className="block">{row.shipment_no}</strong>
                                 <span className="text-sm mes-muted">{row.sales_order ?? row.erp_reference ?? '—'}</span>
+                                <LogisticsSummary row={row} />
                             </span>
                             <ShipmentBadge shipment={row} />
                         </button>
@@ -326,7 +402,55 @@ function ShipmentBadge({ shipment }) {
     return <Badge tone={tones[shipment.status]}>{shipmentLabel(shipment)}</Badge>;
 }
 
-function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken }) {
+function ShipmentLogistics({ shipment, busy, saveLogistics }) {
+    const [draft, setDraft] = useState(null);
+    const [saved, setSaved] = useState(false);
+    const [error, setError] = useState('');
+    const editable = shipment.status !== 'cancelled';
+    const editingLogistics = editable && draft !== null;
+
+    function toggleEdit() {
+        setSaved(false);
+        setError('');
+        setDraft(editingLogistics ? null : logisticsValues(shipment));
+    }
+
+    async function save(event) {
+        event.preventDefault();
+        if (busy || !editingLogistics) return;
+        setError('');
+        try {
+            const body = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, value.trim() || null]));
+            const updated = await saveLogistics(body);
+            if (!updated) return;
+            setDraft(null);
+            setSaved(true);
+        } catch (failure) {
+            setError(errorText(failure));
+        }
+    }
+
+    return <Card title="物流与车辆追踪" className="grid gap-3" actions={editable && (
+        <Button variant="secondary" aria-expanded={editingLogistics} disabled={busy} onClick={toggleEdit}>编辑物流信息</Button>
+    )}>
+        {editingLogistics ? <form className="grid gap-3" onSubmit={save}>
+            <LogisticsFields logistics={draft} setLogistics={setDraft} busy={busy} />
+            {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+            <div className="mes-button-row">
+                <Button type="submit" disabled={busy}>保存物流信息</Button>
+                <Button variant="secondary" disabled={busy} onClick={toggleEdit}>取消编辑</Button>
+            </div>
+        </form> : <dl className="grid gap-3 text-sm sm:grid-cols-2">
+            {logisticsFields.map(({ key, label }) => <div key={key} className={key === 'notes' ? 'sm:col-span-2' : undefined}>
+                <dt className="mes-muted">{label}</dt>
+                <dd className="break-words font-medium">{(key === 'transport_mode' ? transportModeLabels[shipment[key]] : shipment[key]) ?? '—'}</dd>
+            </div>)}
+        </dl>}
+        {saved && <InlineAlert tone="ok">物流信息已保存。</InlineAlert>}
+    </Card>;
+}
+
+function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeError, focusToken }) {
     const scanner = useRef(null);
     const [code, setCode] = useState('');
     const [feedback, setFeedback] = useState(null);
@@ -425,6 +549,7 @@ function LoadingPanel({ shipment, busy, mutate, refresh, activeError, focusToken
                     {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 </ConfirmDialog>
             </Card>
+            <ShipmentLogistics key={shipment.id} {...{ shipment, busy, saveLogistics }} />
             <Card title="回扫记录">
                 <DataTable label="回扫记录" rows={shipment.recent_scans ?? []} searchable={false} columns={[
                     { key: 'scanned_at', label: '时间', value: (scan) => formatDateTime(scan.scanned_at) }, { key: 'scanned_code', label: '条码' },

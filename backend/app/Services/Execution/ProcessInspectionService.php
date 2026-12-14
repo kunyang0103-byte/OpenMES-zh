@@ -628,7 +628,8 @@ class ProcessInspectionService
     public function streamEvidence(int $id, User $actor, ?Workstation $station = null): Response
     {
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
-            || Execution::can($actor, Execution::SUPERVISE), 403);
+            || Execution::can($actor, Execution::SUPERVISE)
+            || (Execution::can($actor, Execution::FINAL) && $actor->can('view work orders')), 403);
         $evidence = DB::table(self::EVIDENCE)->where('tenant_id', $actor->tenant_id)->where('id', $id)->firstOrFail();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($evidence->serial_unit_id);
         $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $station !== null);
@@ -692,6 +693,24 @@ class ProcessInspectionService
         }
 
         return $file;
+    }
+
+    public function ipqcRecords(object $card, User $actor, bool $newestFirst = false): Collection
+    {
+        $query = DB::table('execution_ipqc')->where('card_id', $card->id);
+        $records = ($newestFirst ? $query->orderByDesc('id') : $query->orderBy('step_no')->orderBy('cycle')->orderBy('id'))
+            ->get(['id', 'step_no', 'cycle', 'passed', 'observations', 'inspector_id', 'created_at']);
+        if ($records->isEmpty()) {
+            return $records;
+        }
+        $names = User::where('tenant_id', $actor->tenant_id)->withTrashed()
+            ->whereIn('id', $records->pluck('inspector_id')->unique())->pluck('name', 'id');
+
+        return $records->map(fn ($row) => [
+            'id' => $row->id, 'step_no' => (int) $row->step_no, 'cycle' => (int) $row->cycle, 'passed' => (bool) $row->passed,
+            'observations' => $row->observations, 'inspector_id' => (int) $row->inspector_id,
+            'inspector_name' => $names->get($row->inspector_id), 'created_at' => $row->created_at,
+        ]);
     }
 
     public function getSheetState(object $card, int $step, int $cycle): array

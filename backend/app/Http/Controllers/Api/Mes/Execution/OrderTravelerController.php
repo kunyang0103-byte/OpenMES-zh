@@ -25,6 +25,7 @@ use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StepCrew;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\TravelerDownloads;
@@ -73,6 +74,13 @@ class OrderTravelerController
 
             return $order->unsetRelation('erpJobs');
         }));
+    }
+
+    public function stationExceptions(ExecutionRequest $request, StationExceptionService $exceptions)
+    {
+        return ExecutionJson::page($exceptions->listForTenant(
+            $request->user(), $request->validated(), $request->perPage(), (int) $request->validated('page', 1),
+        ));
     }
 
     public function traveler(ExecutionRequest $request, int $workOrder)
@@ -128,7 +136,7 @@ class OrderTravelerController
             $actions = StationActionSequence::actions($step);
             $cycle = $card ? Execution::stepCycle($card, $stepNumber) : 1;
             if ($card && ProcessInspectionService::sheets($actions)) {
-                $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle)];
+                $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle, includeRecorders: true)];
             }
             if ($card && ($report = $this->reports->traveler($card, $step, $actor)) !== null) {
                 $report['reports']->each(function ($row) use ($canReadTestDefinitions) {
@@ -210,6 +218,7 @@ class OrderTravelerController
             ]),
             'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
+            'ipqc_records' => $card ? $this->sheets->ipqcRecords($card, $actor)->all() : [],
             'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],
             'remaining_bom' => $materials,
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
@@ -219,6 +228,7 @@ class OrderTravelerController
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
             'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
             'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
+            'station_exceptions' => $unit ? app(StationExceptionService::class)->forUnit($unit) : [],
             'fqc' => $card ? [
                 'passed' => $card->fqc_at !== null,
                 'at' => $card->fqc_at,
@@ -562,7 +572,8 @@ class OrderTravelerController
     {
         $actor = $request->user();
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
-            || Execution::can($actor, Execution::SUPERVISE), 403);
+            || Execution::can($actor, Execution::SUPERVISE)
+            || (Execution::can($actor, Execution::FINAL) && $actor->can('view work orders')), 403);
         $unit = self::unit($actor, $serialUnit);
         $card = Execution::card($unit);
         $step = (int) $request->validated('step');
@@ -572,7 +583,7 @@ class OrderTravelerController
         return ExecutionJson::success($this->sheetState($unit, $card, $step, $cycle, $request->validated('action_id')));
     }
 
-    private function sheetState(SerialUnit $unit, object $card, int $step, int $cycle, ?string $action = null, bool $terminal = false): array
+    private function sheetState(SerialUnit $unit, object $card, int $step, int $cycle, ?string $action = null, bool $terminal = false, bool $includeRecorders = false): array
     {
         $state = $this->sheets->getSheetState($card, $step, $cycle);
         if ($action !== null) {
@@ -581,7 +592,7 @@ class OrderTravelerController
             $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
         }
 
-        return self::presentSheetState($unit, $state, $action, $terminal);
+        return self::presentSheetState($unit, $state, $action, $terminal, $includeRecorders);
     }
 
     public static function presentSheetState(SerialUnit $unit, array $state, ?string $action = null, bool $terminal = false, bool $includeRecorders = false): array

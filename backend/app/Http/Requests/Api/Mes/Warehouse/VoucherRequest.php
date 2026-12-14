@@ -30,6 +30,26 @@ class VoucherRequest extends WarehouseRequest
         return collect($permissions)->contains(fn ($permission) => Execution::can($this->user(), $permission));
     }
 
+    public function messages(): array
+    {
+        return match ($this->route()->getActionMethod()) {
+            'prepList', 'exportPrepList' => [
+                'mode.*' => '请选择有效的备料清单分组方式。',
+                'format.*' => '请选择 XLSX 或 CSV 格式。',
+            ],
+            'batchIssue' => [
+                'reference.*' => '请提供有效的批量发料凭据前缀（不超过 48 位）。',
+                'items.*.line_id.*' => '第 :position 项请选择有效的发料单行。',
+                'items.*.lot.*' => '第 :position 项请填写批次号，最多 100 个字符。',
+                'items.*.quantity.*' => '第 :position 项请输入有效发料数量，最多保留四位小数。',
+                'items.*.substitute_approval_id.*' => '第 :position 项请选择有效的替代料审批单。',
+                'items.*.*' => '第 :position 项发料明细格式不正确。',
+                'items.*' => '请提供 1 至 100 条待发料明细。',
+            ],
+            default => [],
+        };
+    }
+
     public function rules(): array
     {
         $reference = 'required|string|max:100';
@@ -45,8 +65,8 @@ class VoucherRequest extends WarehouseRequest
                 'work_order_id' => 'nullable|'.self::ID, 'warehouse_id' => 'nullable|'.self::ID,
             ],
             'show' => [],
-            'prepList' => ['mode' => 'sometimes|required|in:summary,by_job'],
-            'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job', 'format' => 'sometimes|required|in:xlsx,csv'],
+            'prepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation'],
+            'exportPrepList' => ['mode' => 'sometimes|required|in:summary,by_job,by_workstation', 'format' => 'sometimes|required|in:xlsx,csv'],
             'store' => [
                 'work_order_id' => $order, 'release_id' => 'nullable|'.self::ID,
                 'warehouse_id' => 'nullable|'.self::ID, 'source' => 'sometimes|in:production_request',
@@ -62,6 +82,15 @@ class VoucherRequest extends WarehouseRequest
                 'lines.*.quantity' => 'required_without:lines.*.qty_requested|prohibits:lines.*.qty_requested|'.self::QUANTITY,
                 'lines.*.qty_requested' => 'required_without:lines.*.quantity|'.self::QUANTITY,
                 'lines.*.notes' => 'nullable|string|max:1500',
+            ],
+            'batchIssue' => [
+                'reference' => 'sometimes|required|string|max:48',
+                'items' => 'required|array|list|min:1|max:100',
+                'items.*' => 'required|array:line_id,lot,quantity,substitute_approval_id',
+                'items.*.line_id' => 'required|'.self::ID,
+                'items.*.lot' => 'required|string|max:100',
+                'items.*.quantity' => 'required|'.self::QUANTITY,
+                'items.*.substitute_approval_id' => 'nullable|'.self::ID,
             ],
             'issue' => [
                 'lot' => 'required|string|max:100', 'quantity' => 'required|'.self::QUANTITY,

@@ -5,9 +5,12 @@ namespace App\Http\Requests\Api\Mes\Execution;
 use App\Http\Controllers\Api\Mes\Execution\ShippingController;
 use App\Http\Requests\Execution\CrewCheckinRequest;
 use App\Http\Requests\Execution\InspectionActionRequest;
+use App\Models\ExecutionStationException;
+use App\Models\Shipment;
 use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
+use App\Services\Execution\SalesDispatchService;
 use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
@@ -17,12 +20,16 @@ class ExecutionRequest extends FormRequest
     public function authorize(): bool
     {
         $route = $this->route();
+        if ($this->command() === 'station-exceptions') {
+            return collect(['view work orders', Execution::OPERATE, Execution::QUALITY, Execution::SUPERVISE, Execution::FINAL])
+                ->contains(fn ($permission) => Execution::can($this->user(), $permission));
+        }
         if (in_array($this->command(), ['batch-launch', 'order-labels'], true)) {
             return UnitLabelService::canBatchManageLabels($this->user());
         }
 
         return $route->getControllerClass() !== ShippingController::class
-            || ! in_array($route->getActionMethod(), ['dispatch', 'create', 'change'], true)
+            || ! in_array($route->getActionMethod(), ['dispatch', 'create', 'change', 'updateLogistics'], true)
             || Execution::can($this->user(), Execution::SHIP);
     }
 
@@ -33,7 +40,8 @@ class ExecutionRequest extends FormRequest
 
     protected function prepareForValidation(): void
     {
-        $data = [];
+        $data = in_array($this->command(), ['shipment-create', 'shipment-logistics'], true)
+            ? SalesDispatchService::logisticsFields($this->input()) : [];
         foreach (['focus', 'items', 'values', 'measurements', 'checks', 'container', 'binding'] as $key) {
             if (is_string($value = $this->input($key))) {
                 $data[$key] = json_decode($value, true) ?? $value;
@@ -87,6 +95,16 @@ class ExecutionRequest extends FormRequest
         $decimal = 'required|numeric|decimal:0,4|min:0.0001|max:999999999';
         $serial = ['serial' => 'required_without:unit_id|'.$identifier, 'unit_id' => $optionalId];
         $page = ['page' => 'sometimes|integer|min:1', 'per_page' => 'sometimes|integer|between:1,100', 'q' => 'sometimes|nullable|string|max:120'];
+        $transportMode = 'in:'.implode(',', Shipment::TRANSPORT_MODES);
+        $logistics = [
+            'transport_mode' => 'sometimes|nullable|'.$transportMode,
+            'carrier' => 'sometimes|nullable|string|max:255',
+            'vehicle_no' => ['sometimes', 'nullable', 'string', 'max:64', 'regex:/^[\p{Han}A-Za-z0-9][\p{Han}A-Za-z0-9 ·•\-]*$/u'],
+            'driver_name' => 'sometimes|nullable|string|max:100',
+            'driver_phone' => ['sometimes', 'nullable', 'string', 'max:64', 'regex:/^[0-9+\-() \/,，、]+$/u'],
+            'erp_outbound_no' => ['sometimes', 'nullable', 'string', 'max:128', 'regex:'.Shipment::IDENTIFIER_REGEX],
+            'notes' => 'sometimes|nullable|string|max:2000',
+        ];
         $focus = ['step' => $requiredId, 'cycle' => $requiredId, 'release' => $requiredId];
         $station = ['station_id' => $this->routeIs('mes-inline.*') ? $optionalId : $requiredId];
         $work = [...$serial, ...$station, 'step' => $requiredId, 'cycle' => $optionalId, 'release' => $optionalId];
@@ -124,6 +142,10 @@ class ExecutionRequest extends FormRequest
         $qualityUnit = [...$serial, 'station_id' => $optionalId];
 
         $rules = match ($this->command()) {
+            'station-exceptions' => [
+                ...$page, 'status' => 'nullable|in:open,resolved', 'category' => 'nullable|in:'.implode(',', ExecutionStationException::CATEGORIES),
+                'line_id' => $optionalId, 'workstation_id' => $optionalId, 'work_order_id' => $optionalId, 'serial_unit_id' => $optionalId,
+            ],
             'orders' => [...$page, 'line' => $optionalId, 'line_id' => $optionalId, 'status' => 'sometimes|string|max:32', 'search' => 'sometimes|'.$identifier],
             'traveler' => ['unit_id' => $optionalId, 'step' => 'required_with:cycle|'.$id, 'station_id' => $optionalId,
                 'tab' => 'sometimes|in:steps,materials,inspection,tests,rework,packing'],
@@ -224,21 +246,24 @@ class ExecutionRequest extends FormRequest
             'allocation' => [...$target, 'batch' => $requiredId, 'request_id' => 'required|uuid', 'quantity' => 'required|integer|between:1,9999',
                 'reason' => $reason, 'from' => 'required_without:target_order|nullable|'.$id],
             'detach' => ['serial' => 'required|'.$identifier, 'code' => 'required|string|max:32', 'station' => $requiredId, 'reason' => 'required|string|max:1000'],
-            'shipments' => [...$page, 'status' => 'sometimes|in:planned,loading,confirmed,cancelled', 'sales_order' => 'sometimes|string|max:80'],
+            'shipments' => [...$page, 'status' => 'sometimes|in:planned,loading,confirmed,cancelled', 'sales_order' => 'sometimes|string|max:80',
+                'transport_mode' => 'sometimes|'.$transportMode],
             'dispatch-scan' => ['barcode' => 'required|'.$identifier, 'sales_order' => 'nullable|string|max:80'],
             'shipment-create' => ['shipment_no' => ['nullable', 'string', 'max:64', 'regex:/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/D'],
                 'sales_order' => 'required|string|max:80', 'rows' => 'required|array|list|min:1|max:500', 'rows.*' => 'array:line,serial',
-                'rows.*.line' => $text, 'rows.*.serial' => 'required|'.$identifier.'|distinct:strict'],
+                'rows.*.line' => $text, 'rows.*.serial' => 'required|'.$identifier.'|distinct:strict', ...$logistics],
+            'shipment-logistics' => $logistics,
             'shipment-scan' => ['code' => 'required|'.$identifier, 'workstation_id' => $optionalId],
             'shipment-unload' => ['workstation_id' => $optionalId],
             'shipment-confirm' => ['short_reason' => 'nullable|string|max:1000'],
             'trace-search' => ['q' => 'required|string|max:255', 'type' => 'sometimes|in:serial,unit,lot,wo,order,work_order,pallet,preassembly'],
             'trace-unit', 'trace-test', 'trace-photo', 'packing-list' => ['serial' => 'required|'.$identifier],
             'ipqc-queue' => [...$page, 'line_id' => $optionalId, 'status' => 'sometimes|in:actionable,ready,ng,waiting_self,held,all'],
-            'ipqc-lookup' => ['q' => 'required|'.$identifier],
+            'ipqc-spot-units' => [...$page, 'line_id' => $optionalId],
+            'ipqc-lookup' => ['q' => 'required|'.$identifier, 'all_steps' => 'sometimes|boolean'],
             'ipqc-record' => ['unit_id' => $requiredId, 'step' => $requiredId, 'passed' => 'required|boolean', 'notes' => $reason,
                 'batch_scope' => 'sometimes|boolean', 'station_id' => $optionalId],
-            'ipqc-unit' => ['step' => $optionalId, 'cycle' => $optionalId],
+            'ipqc-unit' => ['step' => $optionalId, 'cycle' => $optionalId, 'all_steps' => 'sometimes|boolean'],
             'iqc', 'plans' => [...$page, 'material_id' => $optionalId, 'status' => 'sometimes|string|max:32',
                 'lot_number' => 'sometimes|string|max:100', 'date_from' => 'sometimes|date_format:Y-m-d', 'date_to' => 'sometimes|date_format:Y-m-d'],
             'iqc-result' => ['value_numeric' => 'nullable|numeric|required_without_all:value_boolean,value_text', 'value_boolean' => 'nullable|boolean',
@@ -297,6 +322,33 @@ class ExecutionRequest extends FormRequest
     public function messages(): array
     {
         return match ($this->command()) {
+            'station-exceptions' => [
+                'status.*' => '请选择有效的异常状态。',
+                'category.*' => '请选择有效的异常停工类型。',
+                'line_id.*' => '请选择有效的产线。',
+                'workstation_id.*' => '请选择有效的工位。',
+                'work_order_id.*' => '请选择有效的工单。',
+                'serial_unit_id.*' => '请选择有效的设备。',
+                'page.*' => '页码须为正整数。',
+                'per_page.*' => '每页条数须为 1 至 100 之间的整数。',
+                'q.*' => '查询内容最多 120 个字符。',
+            ],
+            'shipments', 'shipment-create', 'shipment-logistics' => [
+                'transport_mode.*' => '请选择有效的运输方式。',
+                'carrier.*' => '请填写承运商名称，最多 255 个字符。',
+                'vehicle_no.*' => '请填写有效的车牌号，最多 64 个字符。',
+                'driver_name.*' => '请填写司机姓名，最多 100 个字符。',
+                'driver_phone.*' => '请填写有效的司机电话，最多 64 个字符。',
+                'erp_outbound_no.*' => 'ERP 出库单号须以字母或数字开头，仅可使用字母、数字、短横线、下划线、斜杠和点，最多 128 个字符。',
+                'notes.*' => '请填写发运备注，最多 2000 个字符。',
+            ],
+            'ipqc-lookup', 'ipqc-unit' => ['all_steps.*' => '请指定是否显示全部工序。'],
+            'ipqc-spot-units' => [
+                'line_id.*' => '请选择有效的产线。',
+                'q.*' => '请填写整机编号或工单号，最多 120 个字符。',
+                'page.*' => '页码须为正整数。',
+                'per_page.*' => '每页条数须为 1 至 100 之间的整数。',
+            ],
             'batch-launch' => [
                 'quantity.*' => '请填写 1 到 500 之间的整数台数。',
                 'station_id.*' => '请选择有效的候选工位。',
@@ -323,6 +375,9 @@ class ExecutionRequest extends FormRequest
     {
         return [
             function ($validator) {
+                if ($this->command() === 'shipment-logistics' && ! array_intersect(Shipment::LOGISTICS_FIELDS, array_keys($this->all()))) {
+                    $validator->errors()->add('transport_mode', '请至少填写一项发运物流信息。');
+                }
                 $focus = $this->input('focus');
                 if (is_array($focus)) {
                     foreach (['unit' => 'unit_id', 'step' => 'step', 'cycle' => 'cycle', 'release' => 'release'] as $part => $field) {

@@ -203,7 +203,8 @@ TestPolicy = {mode:"device"|"manual",min_reports?:Id,
 Graph = {version:1,edges:{from:KeyId,to:KeyId}[],positions?:Record<KeyId,{x:number,y:number}>,
          options?:{id:KeyId,label?:string|null,values?:{id:KeyId,label?:string|null}[],selected?:KeyId|null}[],
          conditions?:{step_id:KeyId,option:KeyId,equals:KeyId}[]}
-RouteBom = {key:KeyId,step_id:KeyId} for ERP, {id:Id,revision?:S(80)|null,qty:Qty+,step_id:KeyId} for trial
+RouteBom = ({key:KeyId,step_id:KeyId} for ERP | {id:Id,revision?:S(80)|null,qty:Qty,step_id:KeyId} for trial)
+           & {supply_mode?:"factory_bind"|"factory_consumable"|"supplier_provided",supplier_qty?:Qty,requires_line_sign?:boolean}
 FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,
                steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
 FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|null,capability_id:Id|null,
@@ -211,10 +212,12 @@ FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|nu
               checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition:DispositionRule|null,
               actions:{id:KeyId,action_version_id:Id,kind:ActionKind,name:string,parameters:ActionParameters,
                        depends_on:KeyId[],parallel_preassembly:PreassemblyTask[],dual_sign:RouteTask[]}[]}
-FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty+,step:Id}
+FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,requires_line_sign?:false}
 ```
 
 Drafts permit incomplete fields. Validation returns `valid:false` for a well-formed draft that fails compilation, and 422 for an invalid request shape. At most 60 steps, 24 actions per step, 500 BOM assignments, 30 FQC checks, 240 edges, 12 graph options, 1 parallel preassembly task and 2 dual-sign tasks per action. Graph dependencies must be acyclic, option references must resolve, and active graph variants must satisfy station and quality rules. ERP BOM rows assign snapshot keys to steps. Trial BOMs use an independent product revision with no published ERP BOM and explicit material/quantity rows. Base BOM spreadsheets have headers `material_code,component_product_code,step_number,quantity_per_unit,per,scrap_percentage,consumed_at,sort_order,notes`. Require exactly one component code and the quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. Changes since the preview give `STALE_PREVIEW`. Revision codes match `^[A-Za-z0-9.-]+$` and a linked template has the same parent product. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php) · [Route input rules](../backend/app/Services/Execution/RouteDesignInput.php)
+
+For both ERP and trial designs, `RouteDesignInput` and [RouteVersionController](../backend/app/Http/Controllers/Api/Mes/Engineering/RouteVersionController.php) accept `design.bom[].requires_line_sign`. Omission or `true` requires a separate production signer. Explicit `false` authorizes automatic receipt at issue. The frozen BOM records only the override, preserving existing default fingerprints. Omit the setting for `supply_mode="supplier_provided"`, where it has no effect.
 
 The route designer queues distinct snapshots for `PUT /api/mes/v1/engineering/routes/{revision}/draft`. This alias also returns `inspection:RouteInspection`. It waits for a matching `request_id` and `previous_token` before sending the next snapshot with `save.token`. A failed save stops the queue. Only the acknowledged snapshot becomes the saved baseline, so later edits stay dirty.
 
@@ -312,15 +315,18 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | GET | `/vouchers` | `List & {work_order_id?:Id,warehouse_id?:Id,source?:VoucherSource,status?:VoucherStatus}` | `Page<Voucher>` |
 | POST | `/vouchers` | `Key`, `VoucherInput` | `Voucher` · 201 |
 | GET | `/vouchers/{id}` | — | `Voucher` |
-| GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"}` | `PrepList` |
-| GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
+| GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"\|"by_workstation"}` | `PrepList` |
+| GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job"\|"by_workstation",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
+| POST | `/vouchers/{voucher}/batch-issue` | `{reference:S(48),items:BatchIssueItem[]}` | Updated `Voucher` |
 | POST | `/vouchers/{voucher}/lines/{line}/issue` | `{lot:S(100),quantity:Qty+,reference?:S(100),substitute_approval_id?:Id}` | `Voucher` |
 | POST | `/vouchers/{voucher}/lines/{line}/receive` | `{transfer_id?:Id,lot:S(100),quantity:Qty,discrepancy_reason?:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{id}/cancel` | `{reason:S(1500)}` | `Voucher` |
-| GET | `/vouchers/{id}/erp-voucher` | — | `{voucher_id:Id,erp_status:ErpState,documents:StockDoc[]}` |
-| GET | `/inventory/raw` | `List & {warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
+| POST | `/vouchers/{voucher}/erp-voucher` | `{erp_voucher_no?:S(128)\|null,erp_sync_status?:"pending"\|"posted"\|"discrepancy"\|"not_required",erp_notes?:S(1500)\|null}` | `Voucher` |
+| GET | `/inventory/materials` | `List & {warehouse_id?:Id,bin_id?:Id,material_id?:Id,status?:LotStatus}` | `Page<RawStock>` |
 | GET | `/inventory/finished-goods` | `List & {warehouse_id?:Id,bin_id?:Id,product_id?:Id,serial?:S(100)}` | `Page<FinishedStock>` |
-| GET | `/inventory/bins` | `List & {warehouse_id?:Id,is_active?:boolean,purpose?:BinPurpose}` | `Page<Bin>` |
+| GET | `/bins` | `List & {warehouse_id?:Id,is_active?:boolean,is_quarantine?:boolean}` | `Page<Bin>` with `meta.warehouses` |
+| POST | `/bins` | `BinInput & {warehouse_id:Id}` | `Bin` · 201 |
+| PUT | `/bins/{bin}` | `Patch<BinInput>` | `Bin` |
 | GET | `/returns` | `List & {voucher_id?:Id,work_order_id?:Id}` | `Page<MaterialReturn>` |
 | POST | `/returns` | `Key`, `{voucher_id:Id,transfer_id:Id,lot:S(100),quantity:Qty+,reference:S(100),reason:S(1500)}` | `MaterialReturn` · 201 |
 | GET | `/extra-requests` | `List & {work_order_id?:Id,status?:ExtraRequestStatus}` | `Page<ExtraRequest>` |
@@ -330,10 +336,10 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | POST | `/substitutes` | `Key`, `SubstituteInput` | `Substitute` · 201 |
 | POST | `/substitutes/{id}/quality-confirm` | `Key`, `{quality_reference:S(150)}` | `Substitute` |
 | POST | `/substitutes/{id}/revoke` | `Key`, `{reason:S(1500)}` | `Substitute` |
-| GET | `/erp-sync/status` | — | `ErpSync` |
-| GET | `/stock-documents` | `List & {warehouse_id?:Id,work_order_id?:Id,type?:StockDocType,erp_status?:ErpState}` | `Page<StockDoc>` |
-| GET | `/stock-documents/{id}/reconciliation` | — | `Reconciliation` |
-| POST | `/stock-documents/{id}/reconcile` | `Key`, `{reason:S(1500)}` | `JobStatus` · 202 |
+| GET | `/erp/reconciliation` | `List & {warehouse_id?:Id,work_order_id?:Id,type?:StockDocType,unsynced_only?:boolean}` | `{erp_sync:ErpSync,stock_documents:ReconciliationDoc[]}` with page `meta` for the documents |
+| POST | `/erp/stock-documents/{document}/reconcile` | `{erp_reference:S(128),erp_notes?:S(1500)\|null}` | `ReconciliationDoc` |
+| POST | `/erp/sync` | `{source?:"all"\|"inventory"\|"stock"\|"receiving"\|"material_dispatch"\|"finished_outbound"\|"purchase"\|"bom"\|"sales"}` | `ErpSyncRun` |
+| GET | `/erp/sync-runs/{run}` | — | `ErpSyncRun` including `summary` and `error_samples` |
 
 ```text
 VoucherSource = "auto_on_release"|"production_request"|"emergency_reissue"
@@ -345,13 +351,16 @@ Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse
            cancelled_reason:string|null,erp_sync_status:ErpState,execution_transfers:Transfer[]}
 VoucherLine = {id:Id,material_id:Id,material_code:string,material_revision:string|null,step_no:Id|null,
                qty_requested:Qty,qty_issued:Qty,qty_received:Qty,qty_discrepancy:Qty,qty_written_off:Qty,
-               qty_returned:Qty,per_unit_qty:Qty|null,over_issued_qty:Qty,execution_transfers:Transfer[]}
+               qty_returned:Qty,per_unit_qty:Qty|null,requires_line_sign:boolean,over_issued_qty:Qty,
+               available_lots:IssueLot[],execution_transfers:Transfer[]}
+IssueLot = {id:Id,lot_number:string,material_id:Id,revision:string|null,quantity_available:Qty,substitute_approval_ids:Id[]}
+BatchIssueItem = {line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id|null}
 Transfer = {id:Id,material_lot_id:Id,lot:string,quantity:Qty,received_qty:Qty|null,supplemented_qty:Qty,
             written_off_qty:Qty,returned_qty:Qty,returnable_qty:number,substitute_approval_id:Id|null,
-            stock_document_id:Id,issued_at:Time,signed_at:Time|null}
+            stock_document_id:Id,issued_at:Time,signed_at:Time|null,auto_signed:boolean}
 LotStatus = "received"|"quarantine"|"released"|"consumed"|"expired"|"rejected"
-BinPurpose = "raw"|"finished_goods"|"quarantine"|"preassembly"|"other"
-Bin = {id:Id,warehouse_id:Id,code:string,name:string,purpose:BinPurpose,is_active:boolean}
+BinInput = {code:S(128),name:S(160),is_active?:boolean,is_quarantine?:boolean}
+Bin = {id:Id,warehouse_id:Id,code:string,name:string,is_active:boolean,is_quarantine:boolean}
 RawStock = {id:Id,material:CodeRef,lot_id:Id|null,lot:string|null,warehouse_id:Id,bin_id:Id|null,
             revision:string|null,unit:string,status:LotStatus|null,on_hand_qty:Qty,available_qty:Qty}
 FinishedStock = {id:Id,product:CodeRef,unit_id:Id,serial:string,warehouse_id:Id,bin_id:Id|null,status:string,
@@ -368,23 +377,40 @@ SubstituteInput = {work_order_id:Id,release_id:Id,bom_line:{step:Id,material_id:
 Substitute = SubstituteInput & {id:Id,status:"pending_quality"|"active"|"revoked"|"expired",
                                 quality_reference:string|null,engineering_by:ActorRef,quality_by:ActorRef|null}
 ErpState = "pending"|"acknowledged"|"failed"|"not_applicable"
-ErpSync = {last_success_at:Time|null,failed_at:Time|null,sources:ErpSource[]}
-ErpSource = {source:"purchase"|"bom"|"sales"|"stock",snapshot_at:Time|null,
+ErpDomain = "inventory"|"receiving"|"material_dispatch"|"finished_outbound"|"purchase"|"bom"|"sales"
+ErpSyncScope = "all"|"stock"|ErpDomain
+ErpSyncStatus = {configured:boolean,auto_sync_enabled:boolean,interval_minutes:Count,max_age_hours:Count,
+                 last_success_at:Time|null,failed_at:Time|null,last_error:string|null,
+                 latest_job:ErpRunInfo|null,recent_runs:ErpRunInfo[]}
+ErpSync = ErpSyncStatus & {sources:ErpSource[]}
+ErpSource = {source:ErpDomain,snapshot_at:Time|null,
              condition:"current"|"missing"|"stale"|"unavailable"}
+ErpRunInfo = {id:Id,trigger:"schedule"|"manual"|"cli",triggered_by:Id|null,source_scope:ErpSyncScope,
+              status:"running"|"succeeded"|"partial"|"failed",started_at:Time,finished_at:Time|null,
+              duration_ms:Count|null,snapshot_at:Time|null,sha256:Sha256|null,error_message:string|null,
+              summary:Partial<Record<ErpDomain,ErpDomainCounts>>|[]|null}
+ErpSyncRun = ErpRunInfo & {error_samples:ErpErrorSample[]}
+ErpDomainCounts = {received_rows:Count,imported:Count,updated:Count,skipped:Count,errors:Count}
+ErpErrorSample = {domain:ErpDomain,row:Id,ref:string|null,message:string}
 StockDocType = "material_issue"|"material_receipt"|"product_receipt"|"product_issue"
 StockDoc = {id:Id,document_no:string,type:StockDocType,status:"draft"|"posted"|"cancelled",
             warehouse_id:Id,work_order_id:Id|null,posted_at:Time|null,erp_reference:string|null,
             erp_synced_at:Time|null,erp_status:ErpState,
             lines:{id:Id,material_id:Id|null,product_type_id:Id|null,material_lot_id:Id|null,quantity:Qty+}[]}
-Reconciliation = {document:StockDoc,state:"matched"|"pending"|"mismatch",checked_at:Time|null,
-                  mismatches:{line_id:Id|null,field:string,mes_value:string|null,erp_value:string|null}[]}
+ReconciliationDoc = Omit<StockDoc,"lines"> & {work_order:{id:Id,order_no:string}|null,
+                     voucher:{id:Id,voucher_no:string}|null,manual_reconcile:ManualReconciliation|null}
+ManualReconciliation = {erp_reference:string,erp_notes:string|null,recorded_at:Time,recorded_by:Id}
 ```
 
-A formal voucher groups material demands and their warehouse handoffs against a released order snapshot. The create endpoint takes `production_request`. Release creates `auto_on_release` vouchers and the quality case creates `emergency_reissue` vouchers. Use separate records for voucher, transfer and posted stock document. Issue checks the requested remainder, eligible lot/bin, approved substitute and availability, then posts the stock document and records the transfer atomically. Receipt records scanned quantities against issued lines and uses an authorized production signer. Warehouse and production receipts are distinct custody events. Material becomes consumable only after confirmed receipt and required quality clearance. Keep shortages visible. A receipt with a lower count records a discrepancy against its transfer. Allow cancellation only before posting stock. Return eligible unused signed quantity through a compensating receipt. Extra requests need separate engineering and quality approval before their demand extends issue capacity. ERP references and timestamps come from the integration acknowledgment. Reconciliation queues a retry/check of the original source document and preserves the ledger and original document number. [Handoff and returns](../backend/app/Services/Execution/MaterialHandoffService.php) · [Substitutes](../backend/app/Services/Execution/SubstituteApprovals.php) · [Stock documents](../backend/app/Services/Warehouse/StockDocumentService.php) · [ERP acknowledgments](../backend/app/Http/Controllers/Api/V1/Erp/StockDocumentExportController.php) · [ERP snapshot health](../backend/app/Services/Execution/ErpSnapshotStatus.php)
+A formal voucher groups material demands and their warehouse handoffs against a released order snapshot. The create endpoint takes `production_request`. Release creates `auto_on_release` vouchers and the quality case creates `emergency_reissue` vouchers. Use separate records for voucher, transfer and posted stock document. Issue checks the requested remainder, eligible lot/bin, approved substitute and availability, then posts the stock document and records the transfer atomically. Receipt records scanned quantities against issued lines and uses an authorized production signer. Warehouse and production receipts are distinct custody events. Material becomes consumable only after confirmed receipt and required quality clearance. Keep shortages visible. A receipt with a lower count records a discrepancy against its transfer. Allow cancellation only before posting stock. Return eligible unused signed quantity through a compensating receipt. Extra requests need separate engineering and quality approval before their demand extends issue capacity. Manual reconciliation records evidence against a posted stock document. Its reference is fixed once recorded, and its notes can be edited while the receipt is pending. Only an ERP acknowledgment sets `erp_synced_at` and changes `erp_status` to `acknowledged`. [Handoff and returns](../backend/app/Services/Execution/MaterialHandoffService.php) · [Substitutes](../backend/app/Services/Execution/SubstituteApprovals.php) · [Stock documents](../backend/app/Services/Warehouse/StockDocumentService.php) · [ERP acknowledgments](../backend/app/Http/Controllers/Api/V1/Erp/StockDocumentExportController.php) · [ERP snapshot health](../backend/app/Services/Execution/ErpSnapshotStatus.php)
 
 Production requests exclude `supply_mode:"supplier_provided"` rows. For regular and emergency vouchers, the remaining issue allowance in primary units is `max(0, qty_requested - qty_issued + qty_written_off + qty_returned)`. Use the server-calculated `returnable_qty` for each signed transfer. A zero balance blocks a return, including quantities reserved by work in progress.
 
-`per_unit_qty` gives the material demand for one finished unit when available. For non-emergency vouchers with more than one unit's demand remaining, the warehouse can issue one unit's quantity or the remaining demand, subject to the selected lot's availability.
+`GET /api/mes/v1/warehouse/vouchers/{id}` exposes the frozen policy from `execution_material_voucher_lines.requires_line_sign` on each line (default `true`). If it is `false`, warehouse issue or ERP dispatch records full receipt in the same transaction and sets `execution_transfers.auto_signed=true`. Auto-signed transfers need no further line scan. Check `auto_signed` independently of `issued_source`, since ERP issues may also require manual receipt.
+
+`per_unit_qty` gives the material demand for one finished unit when available. On non-emergency vouchers the warehouse can fill one or more sets. Multiply the set count by the per-unit quantity, round to four decimal places and limit the primary issue to the outstanding quantity and available lot stock.
+
+`POST /api/mes/v1/warehouse/vouchers/{voucher}/batch-issue` requires `receiving.receive`. Send a reference prefix and 1–100 selected items. Use the voucher line ID, lot number, positive quantity (number or decimal string with up to four decimal places) and the approved substitution ID when applicable. The server applies the single-line checks to every item in one transaction and returns the updated detail in `data`. A validation error rolls back the batch. Keep the reference and item order unchanged when retrying the same request because the server appends the one-based item position to the reference.
 
 Work-order plan reductions, including reductions and cancellations applied through change requests, lower each `auto_on_release` line's `qty_requested` to the revised plan demand. This also applies to already-issued vouchers and those in `received` status. Posted movements remain intact. The line exposes excess net-issued stock as `over_issued_qty = max(0, qty_issued - qty_written_off - qty_returned - qty_requested)`. Use the production line return workflow for eligible excess stock.
 
@@ -399,8 +425,13 @@ Manual issue requires `receiving.receive`. Receipt requires `execution.material_
 ```text
 PrepList = {voucher:{id:Id,voucher_no:string,status:VoucherStatus,priority:string,requested_at:Time|null},
             work_order:{id:Id,order_no:string,planned_qty:Count,erp_project_no:string|null,erp_job_nos:string[]},
-            mode:"summary"|"by_job",split_applied:boolean,split_notice:string|null,
-            summary:{total_items:Count,total_requested:Qty,total_issued:Qty,total_pending_issue:Qty},items:PrepItem[]}
+            mode:"summary"|"by_job"|"by_workstation",split_applied:boolean,split_notice:string|null,
+            summary:{total_items:Count,total_requested:Qty,total_issued:Qty,total_pending_issue:Qty},
+            items:PrepItem[],groups?:PrepGroup[]}
+PrepGroup = {step_no:Id|null,step_name:string|null,step_stage:"offline"|"online"|null,
+             workstation_label:string,workstations:CodeRef[],items:WorkstationPrepItem[]}
+WorkstationPrepItem = PrepItem & {line_id:Id,line_no:Id,step_no:Id|null,step_name:string|null,
+                                  workstation_label:string,requires_line_sign:boolean,per_unit_qty:Qty|null}
 PrepItem = {material_id:Id,material_code:string,material_name:string,material_revision:string|null,uom:string|null,
             supply_mode:string,is_consumable:boolean,step_nos:Id[],qty_requested:Qty,qty_issued:Qty,qty_received:Qty,
             qty_pending_issue:Qty,warehouse_available_qty:Qty,erp_job_no?:string,per_job_qty?:Qty,
@@ -410,6 +441,26 @@ PrepItem = {material_id:Id,material_code:string,material_name:string,material_re
 Aggregate across steps by material identity, revision, unit, supply mode and consumable flag. Pending quantity is `max(0, requested − issued)`. Inventory and suggested lots are advisory. In `by_job` mode, each item gains `erp_job_no` and `per_job_qty` only if the positive job count equals planned units and every requested quantity divides exactly at three decimal places. Otherwise return summary rows with `split_applied=false` and a `split_notice`. Totals always count the original groups. Only the requested amount is apportioned in the export. Never sum repeated issued, pending or available quantities across jobs.
 
 For XLSX and CSV exports with `mode=by_job` and `split_applied=true`, the quantity headers are `每任务应备数`, `整单已发数量` and `整单待备数量`. Summary and fallback rows use `应备总数`, `已发数量` and `待备数量`, with job numbers joined by `、` in `ERP任务号`. In both modes, `供料属性` displays `主材扫码绑定` for `factory_bind`, `工厂领料辅料` for `factory_consumable`, `供应商随件` for `supplier_provided` and `—` for unknown values.
+
+`GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list?mode=by_workstation` preserves individual voucher lines in step and workstation groups. Each group shows its destination, stage, single-unit demand, signing policy and suggested lots with locations. The flat `items` array contains the same rows in group order. Count each row once. This mode returns `split_applied=false` and `split_notice=null`. Download the same rows using `GET /api/mes/v1/warehouse/vouchers/{voucher}/prep-list/export?format=xlsx&mode=by_workstation` or substitute `format=csv`. The printed sheet includes a handoff signature area per group.
+
+#### Scheduled read-only ERP sync
+
+MES reads ERP feeds over HTTP `GET` only. A manual `POST` goes to MES to start the same read-only import as the scheduler. The sync writes local MES records and run history only. It never sends changes, acknowledgments or other writes back to ERP. Clients submit a scope and obtain feed configuration status from MES. They never supply a feed URL.
+
+The warehouse reconciliation response includes all seven sources and up to ten runs, newest first. Admin and Warehouse Manager can trigger a run. A user with only `receiving.receive` can view reconciliation but cannot start a run. Omit `source` for `all`. The server normalizes `stock` to `inventory`. An invalid scope returns 422. A trigger during a manual or scheduled run returns `409 STATE_CONFLICT`, but retrying after the run finishes is safe because each domain importer replays records idempotently. Read `status` on the returned run to distinguish `partial` or `failed` from `succeeded`. Load the selected run by ID to inspect counts and up to 50 sanitized error samples with one-based row numbers. Refresh reconciliation after a manual run.
+
+A unified JSON feed can carry multiple sections. Split feeds for the four warehouse domains use the corresponding sections below. MES requests each distinct feed once and prefers the dedicated feed for a single warehouse domain. Each section is an array of records. Include `snapshot_at` for purchase, BOM and sales snapshots. Feeds with warehouse operations alone can omit it and use the time of import. Purchase, BOM and sales snapshots commit together. Warehouse operations report results per row.
+
+| Domain | JSON sections | Meaning |
+| --- | --- | --- |
+| `inventory` | `material_lots`, `stock_balances` | Lots identify `material_code` and `lot_number` with `quantity_available`. Optional `location_code` identifies the bin in the resolved warehouse. Balances give the warehouse quantity for a material or product. |
+| `receiving` | `inbound_receipts` | Each receipt gives `erp_receipt_no`, `material_code`, `lot_number` and positive `quantity`. Optional `warehouse_code` and `location_code` identify the destination. |
+| `material_dispatch` | `material_dispatches` | Match the work order or ERP job and import the issue by `external_reference` with material, lot and quantity. |
+| `finished_outbound` | `finished_outbounds` | Match `erp_outbound_no` to a local shipment or posted issue using `shipment_no`, `stock_document_no`, `sales_order_no` or `serials`. |
+| `purchase` | `lines`, `delivery_lines`, `locations`, `posted_receipts` | Purchase order lines, deliveries, receiving locations and receipt acknowledgments. A split receiving feed can also carry these sections. |
+| `bom` | `boms` | Released bills of materials. |
+| `sales` | `sales` | Sales order lines. |
 
 #### ERP dispatch import
 
@@ -427,7 +478,8 @@ For accepted issues the service checks frozen BOM capacity and lot eligibility, 
 
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/orders/{id}/traveler` | `{unit_id?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit_id` | `Traveler` |
+| GET | `/orders/{workOrder}/traveler` | `{unit_id?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit_id` | `Traveler` |
+| GET | `/execution/station-exceptions` | `List & {status?:"open"\|"resolved",category?:ExceptionCategory,line_id?:Id,workstation_id?:Id,work_order_id?:Id,serial_unit_id?:Id}` | `Page<StationException>` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
 | POST | `/orders/{workOrder}/units/batch-launch` | `{quantity:Count,station_id?:Id\|null,serials?:S(128)[],request_key?:UUID\|null}` · optional `Idempotency-Key` UUID | `BatchLaunch` · 201 |
 | GET | `/orders/{workOrder}/labels/{format}` | `format=pdf\|zpl`, `{unit_ids?:string,scope?:"all"\|"unconfirmed"}` | `application/pdf` inline or `application/zpl` attachment |
@@ -467,8 +519,15 @@ Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
 Traveler = {order:Order,unit:TravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
             units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
-            steps:StepProgress[],workstations:CodeRef[],materials:TravelerMaterial[],inspections:SheetRecord[],
+            steps:StepProgress[],workstations:CodeRef[],materials:TravelerMaterial[],inspections:TravelerInspection[],
+            ipqc_records:SpotCheck[],bad_part_cases:BadPartCase[],station_exceptions:StationException[],
             tests:TestRun[],test_reports:TravelerTestGroup[],reworks:Rework[],packing:PackingList|null,holds:HoldRecord[]}
+TravelerInspection = InspectionCycle & {step:Id,sheets:object[],gate:object,previous_cycles:InspectionCycle[]}
+InspectionCycle = {cycle:Id,items:InspectionResult[],ipqc_items:InspectionResult[],evidences:object[],signatures:object[]}
+InspectionResult = {action_id:KeyId,item_id:KeyId,numeric_value:string|null,text_value:string|null,
+                    verdict:"pending"|"ok"|"ng",recorded_by_name:string|null,note:string|null}
+SpotCheck = {id:Id,step_no:Id,cycle:Id,passed:boolean,observations:string,inspector_id:Id,
+             inspector_name:string|null,created_at:Time}
 TravelerMaterial = {id:Id,identifier:string,material:CodeRef|null,unbound_at:Time|null,
                     removal_station_id:Id|null,recovery:Recovery|null}
 TravelerTestGroup = {step:Id,reports:{id:Id,failure_hold_id:Id|null,reviewed_at:Time|null}[]}
@@ -486,6 +545,12 @@ PreassemblyReservation = PreassemblyTarget & {id:Id,batch_id:Id,quantity:Count}
 ```
 
 An explicit unit outside the selected order returns 404. Use the selected unit's pinned release for route, BOM and cycle. Without a unit the traveler is order-scoped. `tab` defaults to `steps`. A traveler unit's `label_confirmed` is `null` if it has no initial label record.
+
+`GET /api/mes/v1/orders/{workOrder}/traveler` returns `station_exceptions` for the selected unit, including resolved records, newest first. With no selected unit this field is `[]`. The [execution route table](../backend/routes/mes-api-execution.php) registers this path only. It has no alias at `GET /api/mes/v1/execution/work-orders/{workOrder}/traveler`.
+
+`GET /api/mes/v1/execution/station-exceptions` lists station and unit records for the current tenant. It requires one of `view work orders`, `execution.operate`, `execution.quality`, `execution.supervise` or `execution.fqc`. Readers outside the Admin and Supervisor roles see only assigned lines. Open records sort first, then newest start time and highest ID.
+
+For FQC, open `GET /api/mes/v1/orders/{workOrder}/traveler?unit_id={unitId}`. Match self and IPQC results to sheet definitions by `action_id` and `item_id`. Both current and previous cycles include `recorded_by_name` for each result, `signer_name` on signatures and authorized photo URLs. Exclude invalidated photos and signatures from current totals. Group the unit's `ipqc_records` by `step_no`, including spot checks on steps without a sheet.
 
 Each `materials.*.recovery` is the recovery record for that component binding or `null` before recovery starts. On a scrapped unit, only an installed binding with no recovery can start approval. Use `approved_at`, `removed_at` and `decided_at` to distinguish pending removal, pending inspection and a final decision.
 
@@ -510,6 +575,8 @@ Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and
 | GET | `/session` | — | `TerminalSession` |
 | POST | `/badge` | `{code:ScanCode,intent:"auto"\|"enter"\|"leave",revision:Count}` | `TerminalSession` |
 | GET | `/work` | `{unit?:Id,step?:Id,cycle?:Id,release?:Id}` · all four when focusing a step | `TerminalDesk` |
+| POST | `/exceptions` | `OpenException` | `TerminalDesk & {status:"exception_opened",message:string,exception:StationException,clock_paused:boolean}` |
+| POST | `/exceptions/{exception}/resolve` | `{operation:UUID,resolution_note?:S(1500)\|null,resume_clock?:boolean}` | `TerminalDesk & {status:"exception_resolved",message:string,exception:StationException,clock_resumed:boolean}` |
 | POST | `/scan` | `ScanInput` · code limit 128 | `TerminalReceipt` |
 | POST | `/smart-scan` | `ScanInput & {intent?:ScanIntent,badge_revision?:Count}` · code limit 128 | `ScanResult` |
 | POST | `/action` | `TerminalAction` | `TerminalReceipt` for work, `Challenge` for `fqc_prepare` |
@@ -526,8 +593,20 @@ ScanCode = S(128), excluding Unicode category C control/format characters
 ScanInput = {operation:UUID,code:ScanCode,focus?:Focus,selection?:{step:Id,cycle:Id,release:Id}}
 ScanIntent = "auto"|"badge"|"unit"|"material"|"preassembly"|"bin"|"carton"|"pallet"|"final_sn"
 ScanResult = {kind:"badge",session:TerminalSession} | {kind:"work",receipt:TerminalReceipt}
-TerminalDesk = {job:TerminalJob|null,waiting:string|null,queue:[]}
+ExceptionCategory = "barcode_unreadable"|"material_shortage"|"equipment_fault"|"process_quality"|"other_stop"
+OpenException = {operation:UUID,category:ExceptionCategory,description:S(1500),pause_clock?:boolean}
+                & (Focus | {unit_code_input?:S(128)|null})
+StationException = {id:Id,line_id:Id,workstation_id:Id,workstation_code:string|null,workstation_name:string|null,
+                    work_order_id:Id|null,order_no:string|null,serial_unit_id:Id|null,serial_no:string|null,
+                    unit_code_input:string|null,step_no:Id|null,cycle:Id|null,time_run_id:Id|null,paused_clock:boolean,
+                    category:ExceptionCategory,category_label:string,description:string,status:"open"|"resolved",
+                    started_at:Time,reported_by:Id,reported_by_name:string|null,resolved_at:Time|null,
+                    resolved_by:Id|null,resolved_by_name:string|null,resolution_note:string|null,duration_seconds:Count|null}
+StationClock = {id:Id,state:"active"|"paused"|"handoff"|"awaiting_scan",step:Id,station_id:Id,
+                participating:boolean,revision:Count,can_stop:boolean,participant_count:Count,handoff_note:string|null}
+TerminalDesk = {job:TerminalJob|null,waiting:string|null,queue:[],station_exceptions:StationException[]}
 TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,product:string|null,sop:string|null,
+               time_clock:StationClock|null,active_exception:StationException|null,
                unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
                finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
                  "preparation_required"|"confirm_label"|"start"|"work"|"fqc"|"choose",
@@ -561,6 +640,12 @@ TerminalReceipt = TerminalDesk & {status:WorkOutcome,message:string,unit:Id|null
                                   order_id?:Id,preparation?:PendingPreparation,continuation_token?:S(4096),
                                   blockers?:string[],operation?:UUID,print_jobs?:PrintJob[]}
 ```
+
+`GET /station-terminal/work` returns the open records for the station in top-level `station_exceptions`, including when `job` is null. Use this list directly for the terminal banner. `job.time_clock` describes the focused step's clock and `job.active_exception` identifies its open exception. Both may be null. A material-sign-only session gets an empty list.
+
+`POST /station-terminal/exceptions` requires an active operator session and a nonblank description. Send `unit`, `step`, `cycle` and `release` together as top-level fields for a focused unit. With `pause_clock=true` (default), a matching active clock can pause. Before a successful scan, omit all four fields, optionally supply the manually read `unit_code_input` and send `pause_clock=false`. This creates a station-level record. The station rejects a duplicate open exception for the same unit and step, or for the same category without a unit.
+
+`POST /station-terminal/exceptions/{exception}/resolve` records the optional resolution note, resolver, end time and duration. `resume_clock=true` (default) requests resumption of the clock paused by this exception in the same cycle. Resolution can succeed even when the timer cannot resume. Use `clock_paused` and `clock_resumed` in responses for actual outcomes. Both writes use `X-Station-Session` and a fresh `operation` UUID per command. Reuse the original UUID when retrying an uncertain result.
 
 `GET /work` returns `queue: []`. Without an explicit unit focus it restores the operator's own active unit at this station or returns `job: null`. A completed step returns `job: null`, `waiting: null`, and `queue: []`. Scan the next device or rescan the same device to start its next eligible step. A label scan at an eligible first station can confirm the label and start the step together. An unavailable device scan returns 422 with the relevant route step, station, or blocker when the operator can see the device.
 
@@ -699,13 +784,18 @@ The quality workbench and `/mes/ipqc` use the personal session cookie. Queue, lo
 | --- | --- | --- | --- |
 | GET | `/api/mes/v1/quality/summary` | — | `data` includes `pending_ipqc`, the count of actionable unit steps across visible lines. |
 | GET | `/api/mes/v1/quality/ipqc-queue` | `line_id?,status?,q?,page?,per_page?` | Top-level `data` array, `meta` pagination, `lines` and `counts`. Search by SN, PSN or order number. |
-| GET | `/api/mes/v1/quality/ipqc-lookup` | `q` | Exact SN or PSN lookup returns the same detail as the unit endpoint, with the preferred step selected. |
-| GET | `/api/mes/v1/quality/ipqc-units/{serialUnit}` | `step?,cycle?` | `data` includes `unit_id,unit,order,release,step,steps,active_step`. An unknown step gives 404 and a supplied stale cycle gives 409. |
+| GET | `/api/mes/v1/quality/ipqc-spot-units` | `line_id?,q?,page?,per_page?` | Active units visible to the inspector, with top-level `data`, `lines` and `meta`. Search SN, PSN or order number. Each row includes `unit_id,sn,psn,order_no,line_name,product_name,spot_check_count,has_open_hold`. |
+| GET | `/api/mes/v1/quality/ipqc-lookup` | `q,all_steps?:boolean` | Exact SN or PSN lookup returns the same detail as the unit endpoint, with the preferred step selected. |
+| GET | `/api/mes/v1/quality/ipqc-units/{serialUnit}` | `step?,cycle?,all_steps?:boolean` | `data` includes `unit_id,unit,order,release,step,steps,active_step,unit_spot_checks`. An unknown step gives 404 and a supplied stale cycle gives 409. |
 | GET | `/api/mes/v1/orders/{workOrder}/sop-media/{media}` | `unit_id?,thumb?` | Order viewers and scoped users with `execution.quality` may read authorized release media. Keep `unit_id` to pin the unit release. Use `thumb=1` for the thumbnail and omit it for the original. |
 
 The default `status=actionable` combines `ready` and `ng`. Those filters map to `queue_state` and count keys `ready_for_ipqc` and `ipqc_ng` respectively. Other filters are `waiting_self`, `held` and `all`. Counts apply after line and text filtering and before status filtering and pagination. A row identifies the unit, order, line, `step_no`, station, cycle and operator and includes `reinspection`, `completed_ipqc` and `total_ipqc`. Detail may also show completed or unavailable steps. The selected step supplies `sop.media[].{thumb_url,url}`, hold information and `inspection` with sheets, self values, IPQC values, evidence, signatures and the current gate.
 
-Lookup and detail return `steps[].editable` and `active_step.editable` as booleans. Use the selected step's flag to enable recording, mutual signing and NG holds. Finished production steps, unavailable steps and steps awaiting station assignment are read-only. A held step only permits evidence changes for listed failures when a station is assigned. If the flag is absent, treat `held`, `unavailable` and `completed` as read-only for review and signing.
+Lookup and detail default to the review workflow. Send `all_steps=1` to include steps without structured sheets. Each step exposes `has_sheets`, `reached`, `can_spot_check`, a nullable `spot_check_blocker` and `spot_check_count`. The selected step includes `active_step.spot_checks: SpotCheck[]` across cycles. The unit's `unit_spot_checks` contains up to 50 recent records across all steps, newest first, with `step_name`.
+
+When `can_spot_check` is true, submit `POST /api/mes/v1/quality/ipqc` with `{unit_id,step,station_id?,passed,batch_scope?,notes}`. Supply the assigned station when available and a nonempty observation of up to 1,500 characters. A pass records the observation without blocking production or completing a required sheet review. A failure freezes this unit by default or the in-process batch with `batch_scope:true`. The endpoint returns the created record with HTTP 201.
+
+For structured review, use the boolean `steps[].editable` and `active_step.editable` flags to enable recording, mutual signing and NG holds. Finished production steps, unavailable steps and steps awaiting station assignment are read-only for review. A held step only permits evidence changes for listed failures when a station is assigned. If the flag is absent, treat `held`, `unavailable` and `completed` as read-only for review and signing.
 
 All writes below include `{step,cycle,release,station_id}` from the selected unit step. Send the sheet ID as `action_id` and the item definition ID as `item_id`.
 
@@ -715,7 +805,7 @@ All writes below include `{step,cycle,release,station_id}` from the selected uni
 | POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence` | Multipart `action_id,item_id,photo` | `{evidence}` · 201 |
 | POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/mobile-token` | `{action_id,item_id}` | `{id,url,upload_url,expires_at,max_uploads}` · 201. Operators and users with `execution.quality` may issue a mobile photo grant under the same station, cycle and failed-item restrictions as direct uploads. |
 | DELETE | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | `{action_id?,item_id?,reason:S(1500)}` | `{id,invalidated_at}` |
-| GET | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | — | Verified photo bytes for authorized operators, quality staff and supervisors (`execution.supervise`) |
+| GET | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | — | Verified photo bytes for authorized operators, quality staff, supervisors or FQC reviewers with both `execution.fqc` and `view work orders`. Tenant, unit and line visibility still apply. |
 | POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/sign` | `{action_id,role:"mutual",quality_method,quality_credential?}` | Updated sheet state |
 | POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/ng-hold` | `{reason?:S(1500)}` | `{hold_id}` for the active inspection hold |
 
@@ -885,20 +975,26 @@ Rework invalidates affected passes and advances the applicable cycle. Retest mus
 
 | Method | Path relative to `/api/mes/v1/shipping` | Request | Response data |
 | --- | --- | --- | --- |
-| POST | `/dispatch-scan` | `{barcode:S(100),sales_order?:S(80)}` · lookup only | `{unit_type:ContainerType,identifier:string,rows:DispatchRow[]}` |
-| GET | `/shipments` | `List & {status?:ShipmentState,sales_order?:S(80)}` | `Page<Shipment>` |
-| POST | `/shipments` | `Key`, `{shipment_no?:ShipmentCode,sales_order:S(80),rows:{line:S(100),serial:S(100)}[]}` | `Shipment` · 201 |
-| GET | `/shipments/{id}` | — | `Shipment & {recent_scans:LoadEvent[]}` |
-| POST | `/shipments/{id}/load-scan` | `Key`, `{code:ShipmentCode,workstation_id?:Id}` | `LoadReceipt` |
+| GET | `/dispatch-scan` | `{barcode:S(128),sales_order?:S(80)}` · lookup only | `{unit_type:ContainerType,identifier:string,rows:DispatchRow[]}` |
+| GET | `/shipments` | `List & {status?:ShipmentState,sales_order?:S(80),q?:S(120),transport_mode?:TransportMode}` | `Page<Shipment>` |
+| POST | `/shipments` | `{shipment_no?:ShipmentCode,sales_order:S(80),rows:{line:S(100),serial:S(128)}[]} & Partial<Logistics>` | `Shipment` · 201 |
+| GET | `/shipments/{id}` | — | `Shipment & {recent_scans:LoadEvent[],issue_documents?:IssueDocument[]}` |
+| PATCH | `/shipments/{id}/logistics` | `Partial<Logistics>` · at least one field | `Shipment & {issue_documents?:IssueDocument[]}` |
+| POST | `/shipments/{id}/scan` | `{code:S(128),workstation_id?:Id}` | `LoadReceipt` |
 | POST | `/shipments/{id}/items/{item}/unload` | `Key`, `{workstation_id?:Id}` | `LoadReceipt` |
-| POST | `/shipments/{id}/confirm` | `Key`, `{short_reason?:S(1000)}` | `{shipment:Shipment,packing_list:PackingList}` |
+| POST | `/shipments/{id}/confirm` | `{short_reason?:S(1000)}` | `{shipment:Shipment,packing_list:PackingList,issue_documents?:IssueDocument[]}` |
+| POST | `/shipments/{id}/cancel` | — | `Shipment` |
 
 ```text
 ContainerType = "carton"|"pallet"
 ShipmentCode = S(64) matching ^[A-Za-z0-9][A-Za-z0-9_./-]*$
 DispatchRow = {serial:string,choices:{order_no:string,line_no:string,customer_code:string|null,remaining_qty:Count}[]}
 ShipmentState = "planned"|"loading"|"confirmed"|"cancelled"
-Shipment = {id:Id,shipment_no:string,sales_order:string,status:ShipmentState,items:ShipmentItem[],
+TransportMode = "dedicated"|"ltl"|"express"|"self_pickup"
+Logistics = {transport_mode:TransportMode|null,carrier:S(255)|null,vehicle_no:S(64)|null,
+             driver_name:S(100)|null,driver_phone:S(64)|null,erp_outbound_no:S(128)|null,notes:S(2000)|null}
+IssueDocument = {document_no:string,posted_at:Time}
+Shipment = Logistics & {id:Id,shipment_no:string,sales_order:string,status:ShipmentState,items:ShipmentItem[],
             totals:LoadTotals,confirmed_at:Time|null,erp_reference:string|null}
 ShipmentItem = {id:Id,unit_type:ContainerType,identifier:string,unit_count:Count,
                 loaded_at:Time|null,loaded_by:ActorRef|null}
@@ -914,15 +1010,19 @@ PackingList = {shipment_no:string|null,carton:string|null,pallet:string|null,
 
 Shipping is a single page with two explicit steps. Scan sealed stock, resolve sales lines and create a shipment, then scan loading items and confirm within the same page. Only a visible, eligible packed unit with final SN and posted finished-goods receipt can be dispatched. Revalidate all rows, sales-line balance and complete container contents at create, up to 500 serial rows. Default shipment numbers use `MES-` plus a ULID. Loading writes one scan verdict and totals. A recognized scan with `duplicate`, `unexpected`, `unknown` or `blocked` is a recorded 200 outcome without a load change. An impossible transition gives 409. Unload removes a load marker before confirmation. Confirm requires the shipment policy, closed eligible containers and the authorized short-load reason when applicable. It freezes the manifest, stamps shipped units and posts the finished-goods issue once in the same transaction. [Sales dispatch](../backend/app/Services/Execution/SalesDispatchService.php) · [Loading service](../backend/app/Services/Logistics/ShipmentLoadingService.php) · [Scan presenter](../backend/app/Http/Controllers/Concerns/RespondsWithShipmentScans.php)
 
+`GET /api/mes/v1/shipping/shipments` searches shipment number, ERP sales reference, carrier, vehicle number, driver name and ERP outbound number with `q`. The optional `transport_mode` filter selects one mode. `POST /api/mes/v1/shipping/shipments` accepts the seven optional logistics fields at the top level. Omit blank fields on creation. Reuse the shipment number only for an unchanged retry, including logistics.
+
+`PATCH /api/mes/v1/shipping/shipments/{id}/logistics` updates logistics for planned, loading and confirmed shipments. Cancelled shipments reject changes. Omit a field to keep its value or send `null` to clear it. Updating logistics preserves loading history and posted inventory. The response includes issue documents when the caller has permission to view them.
+
 ### Internal genealogy and After-Sales
 
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/trace/search` | `{q:S(128),type:"serial"}` · final SN, PSN or known trace alias | `InternalTrace` |
+| GET | `/trace/search` | `{q:S(255),type:"serial"}` · final SN, PSN or known trace alias | `InternalTrace` |
 | GET | `/trace/lots` | `{lot:S(100)}` · exact lot | `{lot:RawStock,where_used:{unit:Unit,binding:BindingRef,quantity:Qty,bound_at:Time,unbound_at:Time\|null}[],holds:Hold[]}` |
 | GET | `/trace/units/{unit}/evidence/{evidence}` | — | stored media type, original files as attachments |
 | GET | `/trace/inspection-evidence/{evidence}` | — | `application/octet-stream` · original inspection photo bytes |
-| GET | `/after-sales/trace` | `{serial:S(255)}` · shipped final SN | `ShippedTrace` |
+| GET | `/after-sales/unit` | `{serial:S(128)}` · shipped final SN | `ShippedTrace` |
 | GET | `/after-sales/evidence/{id}` | `{serial:S(255)}` · shipped final SN owning the evidence | stored media type, original files as attachments |
 | GET | `/after-sales/packing-list` | `{serial:S(255)}` · shipped final SN | `application/pdf` |
 
@@ -933,12 +1033,17 @@ GenealogyNode = {binding:BindingRef|null,kind:"unit"|"material"|"preassembly",id
                  unbound_at:Time|null,children:GenealogyNode[]}
 TraceInspection = {id:Id,unit_serial:string,step:Id,cycle:Id,result:"ok"|"ng",recorded_at:Time,
                    fields:{id:KeyId,label:string,value:number|boolean|string|null,unit:string|null}[],photos:SheetPhoto[]}
-InternalTrace = {type:"serial",unit:Unit,aliases:string[],materials:GenealogyNode[],material_tree:GenealogyNode[],
+TraceShipment = Logistics & {shipment_no:string,status:ShipmentState,erp_reference:string|null,confirmed_at:Time|null,
+                             sales_order_ref:string|null,sales_order_line:string|null,customer_name:string|null,
+                             receipt_document_no:string|null,issue_document_no:string|null}
+InternalTrace = {type:"serial",unit:Unit,shipment:TraceShipment|null,aliases:string[],materials:GenealogyNode[],material_tree:GenealogyNode[],
                  history:object[],process_inspections:object,packing:{carton_id:Id|null,pallet_id:Id|null,packed_at:Time|null}}
 ShippedTrace = {serial:string,order:string|null,product:string|null,shipped_at:Time,genealogy:GenealogyNode,
                 inspections:TraceInspection[],tests:TestRun[],reworks:Rework[],packing:PackingList|null,
-                shipment:{shipment_no:string,erp_reference:string|null,confirmed_at:Time}|null}
+                shipment:TraceShipment|null}
 ```
+
+`GET /api/mes/v1/trace/search` with `type=serial` returns the unit's non-cancelled shipment, including logistics, under `data.shipment`. `GET /api/mes/v1/after-sales/unit` exposes the same fields for confirmed shipments only. The object is `null` when no matching shipment is available.
 
 Internal trace uses existing order visibility and serial or lot policies. After-Sales requires `trace.after-sales`, accepts the normalized final SN of a shipped unit, and exposes only those units and their related shipped trace. Its packing list is scoped to the shipped unit and its containers and excludes unrelated shipment lines and customer data. Build the BOM as the nested, actual installation tree, recursing through preassembly source units. Preserve detached and replaced edges with their timestamps. Traverse evidence only for the requested unit and authorized related nodes, track seen unit IDs on each ancestry path and terminate cycles without dropping their edge. Include recorded inspection values and signed photos, parsed test measurements and authorized downloads of originals, rework and packing. Legacy records may have empty lists, null original evidence and null fields where evidence was never captured. Evidence URLs use the corresponding scope's endpoint and authorization again on every GET. Verify stored original digests before streaming. [Internal trace](../backend/app/Http/Controllers/Web/Admin/TraceabilityController.php) · [Lot genealogy](../backend/app/Services/Traceability/LotWhereUsedService.php) · [Shipped-unit genealogy](../backend/app/Services/Traceability/ShippedUnitTrace.php) · [Original download](../backend/app/Http/Controllers/Web/AfterSalesTraceController.php)
 
@@ -1033,9 +1138,10 @@ Require existing line visibility for the display and `execution.supervise` for s
 | POST | `/lot-sequences` | `LotSequenceInput` | `LotSequence` · 201 |
 | PUT, PATCH | `/lot-sequences/{lotSequence}` | `Patch<LotSequenceInput>` | `LotSequence` |
 | DELETE | `/lot-sequences/{lotSequence}` | — | `{id:Id,deleted:true}` |
-| GET | `/erp-sync/status` | — | `ErpSync & {latest_job:JobStatus\|null}` |
-| POST | `/erp-sync/trigger` | `Key`, `{source:"purchase"\|"bom"\|"sales"\|"stock"\|"all"}` | `JobStatus` · 202 |
-| GET | `/erp-sync/jobs/{id}` | — | `JobStatus` |
+| GET | `/erp-sync/status` | — | `SettingsErpSync` |
+| GET | `/erp-sync` | — | `SettingsErpSync` (alias) |
+| POST | `/erp-sync/trigger` | `{source?:ErpSyncScope}` | `ErpSyncRun` |
+| GET | `/erp-sync/jobs/{run}` | — | `ErpSyncRun` including `summary` and `error_samples` |
 | GET | `/audit-logs` | `List & {entity_type?:S(100),entity_id?:Id,user_id?:Id,action?:AuditAction,start_date?:Date,end_date?:Date}` | `Page<AuditEntry>` |
 
 ```text
@@ -1113,11 +1219,15 @@ LotSequence = {id:Id,name:string,product_type_id:Id|null,product_type:(LotSequen
                last_reset_key:string|null,next_preview:string,updated_at:Time|null}
 LotSequenceOptions = {products:LotSequenceProduct[],pattern_tokens:{token:string,label:string,example:string}[],
                       purposes:Record<LotPurpose,string>,reset_periods:Record<LotResetPeriod,string>}
+SettingsErpSync = ErpSyncStatus & {sources:Record<ErpDomain,SettingsErpSource>}
+SettingsErpSource = {snapshot_at:Time|null,condition:"fresh"|"stale"|"missing"|"unavailable"}
 AuditAction = "created"|"updated"|"deleted"
 AuditEntry = {id:Id,entity_type:string,entity_id:Id,user:ActorRef|null,action:AuditAction,created_at:Time,
               changes:{field:string,before:AuditValue,after:AuditValue}[]}
 AuditValue = string|number|boolean|null|AuditValue[]|Record<string,AuditValue>
 ```
+
+The ERP settings endpoints require Admin and use the caller's tenant. Both status paths return the seven [read-only ERP domains](#scheduled-read-only-erp-sync) keyed by domain, plus `configured`, `auto_sync_enabled`, `interval_minutes`, `max_age_hours`, `last_success_at`, `failed_at`, sanitized `last_error`, `latest_job` and `recent_runs`. The default interval is five minutes. The trigger and job detail endpoints share the warehouse run format. Refresh status after a manual run.
 
 Lot sequence settings require a personal account with the Admin role, `execution.engineer`, or `tab:production`. After Sales accounts and accounts awaiting a password change are denied. Lists and writes are scoped to the caller's tenant or standalone installation. Lists sort by name and ID. Search matches the rule name, pattern, prefix, product code, or product name.
 

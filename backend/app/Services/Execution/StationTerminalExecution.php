@@ -254,6 +254,7 @@ class StationTerminalExecution
     private function startJob(SerialUnit $unit, object $card, array $step, array $job, Workstation $station, User $actor, string $session): array
     {
         $takeover = $this->production->startTerminal($unit, $step['number'], $station->id, $actor, shiftSupport: true, session: $session);
+        app(StationExceptionService::class)->autoResolveForUnitStep($station, $unit, $step['number'], $actor);
         $this->present($station, $card, $step, $actor, $session);
         $message = $job['mode'] === 'confirm_label' ? '实物 SN 已确认，工序已开工。' : '已登记本台工序开工。';
 

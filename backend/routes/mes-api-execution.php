@@ -29,6 +29,7 @@ $executionWeb = [EnsurePasswordChanged::class, EnsureAfterSalesScope::class, Han
 Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionWeb)
     ->middleware([ExecutionJson::class.':personal', ExecutionCsrf::class, ExecutionReceipt::class])->name('mes-execution.')->group(function () {
         Route::controller(OrderTravelerController::class)->group(function () {
+            Route::get('execution/station-exceptions', 'stationExceptions')->name('station-exceptions');
             Route::get('orders', 'index')->name('orders');
             Route::get('orders/{workOrder}/traveler', 'traveler')->name('traveler');
             Route::get('orders/{workOrder}/traveler/reference', 'reference')->name('reference');
@@ -96,6 +97,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
         Route::controller(QualityController::class)->group(function () {
             Route::get('quality/summary', 'summary')->name('summary');
             Route::get('quality/ipqc-queue', 'ipqcQueue')->name('ipqc-queue');
+            Route::get('quality/ipqc-spot-units', 'ipqcSpotUnits')->name('ipqc-spot-units');
             Route::post('quality/ipqc', 'recordIpqc')->name('ipqc-record');
             Route::get('quality/ipqc-lookup', 'ipqcLookup')->name('ipqc-lookup');
             Route::get('quality/ipqc-units/{serialUnit}', 'ipqcUnit')->name('ipqc-unit');
@@ -153,6 +155,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::get('shipping/dispatch-scan', 'dispatch')->name('dispatch-scan');
             Route::post('shipping/shipments', 'create')->name('shipment-create');
             Route::get('shipping/shipments/{shipment}', 'show')->name('shipment');
+            Route::patch('shipping/shipments/{shipment}/logistics', 'updateLogistics')->name('shipment-logistics');
             Route::post('shipping/shipments/{shipment}/scan', 'change')->name('shipment-scan');
             Route::post('shipping/shipments/{shipment}/items/{item}/unload', 'change')->name('shipment-unload');
             Route::post('shipping/shipments/{shipment}/confirm', 'change')->name('shipment-confirm');

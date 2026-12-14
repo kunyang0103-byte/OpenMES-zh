@@ -18,7 +18,7 @@ class ShippingCommandAccess
             Execution::authorize($actor, Execution::SHIP);
             Gate::forUser($actor)->authorize('viewAny', Shipment::class);
         } elseif ($request->routeIs('mes-execution.shipment-confirm', 'mes-execution.shipment-cancel',
-            'mes-execution.shipment-scan', 'mes-execution.shipment-unload')) {
+            'mes-execution.shipment-scan', 'mes-execution.shipment-unload', 'mes-execution.shipment-logistics')) {
             self::shipmentForCommand($request, (int) $request->route('shipment'));
         }
     }
@@ -28,7 +28,8 @@ class ShippingCommandAccess
         $ability = match (true) {
             $request->routeIs('mes-execution.shipment-confirm') => 'confirm',
             $request->routeIs('mes-execution.shipment-cancel') => 'cancel',
-            default => 'load',
+            $request->routeIs('mes-execution.shipment-scan', 'mes-execution.shipment-unload', 'mes-execution.shipment-logistics') => 'load',
+            default => abort(403),
         };
 
         if (! $request->attributes->has(Shipment::class)) {

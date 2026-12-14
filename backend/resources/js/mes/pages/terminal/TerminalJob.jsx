@@ -250,7 +250,7 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout }) {
+    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout, onResolveException }) {
     const [fqcOpen, setFqcOpen] = useState(false);
     const [ipqcDrafts, setIpqcDrafts] = useState({});
     const [drafts, setDrafts] = useState({});
@@ -345,7 +345,13 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                         <Button className="st-next" type="submit" disabled={busy || !job.mine}>{next.rescan ? '登记最终 SN' : '绑定最终 SN'}</Button>
                     </form>}
                 </div>}
-                {job.mode === 'work' && !job.mine && <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>}
+                {job.mode === 'work' && !job.mine && (job.time_clock?.state === 'paused'
+                    ? <InlineAlert tone="warning" title="当前设备作业计时已暂停"
+                        actions={job.active_exception && onResolveException && <Button disabled={busy}
+                            onClick={() => onResolveException(job.active_exception)}>解除异常并恢复计时</Button>}>
+                        请解除异常或回扫本台实物 SN 恢复作业计时后继续办理。
+                    </InlineAlert>
+                    : <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>)}
                 <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
                 {job.mine && (next?.kind === 'material' || job.installed_components?.length > 0) &&
                     <MaterialBindChecklist {...{ materials, scans, busy, focusScanner }} canBind={next?.kind === 'material'}

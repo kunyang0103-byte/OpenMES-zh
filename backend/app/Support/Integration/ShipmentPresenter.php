@@ -38,6 +38,10 @@ class ShipmentPresenter
             'short_reason' => $shipment->short_reason,
             'created_at' => $shipment->created_at?->toIso8601String(),
             'updated_at' => $shipment->updated_at?->toIso8601String(),
+            'transport_mode' => $shipment->transport_mode,
+            'erp_outbound_no' => $shipment->erp_outbound_no,
+            'driver_name' => $shipment->driver_name,
+            'driver_phone' => $shipment->driver_phone,
         ];
     }
 
@@ -45,8 +49,8 @@ class ShipmentPresenter
     public static function terminal(Shipment $shipment): array
     {
         return self::header($shipment) + [
-            'items' => $shipment->items()->orderBy('id')->get(['id','shipment_id','unit_type','identifier','loaded_at','loaded_by_id']),
-            'scans' => $shipment->scans()->reorder()->latest('id')->limit(200)->get(['id','shipment_id','scanned_code','unit_type','shipment_item_id','result','message','user_id','scanned_at']),
+            'items' => $shipment->items()->orderBy('id')->get(['id', 'shipment_id', 'unit_type', 'identifier', 'loaded_at', 'loaded_by_id']),
+            'scans' => $shipment->scans()->reorder()->latest('id')->limit(200)->get(['id', 'shipment_id', 'scanned_code', 'unit_type', 'shipment_item_id', 'result', 'message', 'user_id', 'scanned_at']),
         ];
     }
 

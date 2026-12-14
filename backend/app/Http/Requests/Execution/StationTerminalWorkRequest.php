@@ -2,15 +2,53 @@
 
 namespace App\Http\Requests\Execution;
 
+use App\Models\ExecutionStationException;
 use App\Services\Execution\StationBadgeAccess;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
 
 class StationTerminalWorkRequest extends FormRequest
 {
+    public function messages(): array
+    {
+        if (! $this->routeIs('station-terminal.exceptions.*')) {
+            return [];
+        }
+
+        return [
+            'operation.*' => '操作编号无效，请刷新工位后重试。',
+            'category.*' => '请选择有效的异常停工类型。',
+            'description.*' => '请填写异常情况说明，最多 1500 个字符。',
+            'pause_clock.*' => '请指定是否暂停工时计时。',
+            'unit_code_input.*' => '请填写设备条码，最多 128 个字符。',
+            'unit.*' => '请选择有效的设备。',
+            'step.*' => '请选择有效的工序。',
+            'cycle.*' => '请提供有效的工序轮次。',
+            'release.*' => '请提供有效的工艺发布版本。',
+            'resolution_note.*' => '解除说明最多 1500 个字符。',
+            'resume_clock.*' => '请指定是否恢复工时计时。',
+        ];
+    }
+
     public function rules(): array
     {
         return match ($this->route()->getName()) {
+            'station-terminal.exceptions.open' => [
+                'operation' => 'required|uuid',
+                'category' => ['required', 'in:'.implode(',', ExecutionStationException::CATEGORIES)],
+                'description' => 'required|string|max:1500',
+                'pause_clock' => 'sometimes|boolean',
+                'unit_code_input' => 'nullable|string|max:128',
+                'unit' => 'required_with:step,cycle,release|nullable|integer|min:1',
+                'step' => 'required_with:unit,cycle,release|integer|min:1',
+                'cycle' => 'required_with:unit,step,release|integer|min:1',
+                'release' => 'required_with:unit,step,cycle|integer|min:1',
+            ],
+            'station-terminal.exceptions.resolve' => [
+                'operation' => 'required|uuid',
+                'resolution_note' => 'nullable|string|max:1500',
+                'resume_clock' => 'sometimes|boolean',
+            ],
             'station-terminal.sop-media' => [
                 'order' => 'required|integer|min:1', 'step' => 'required|integer|min:1',
                 'unit' => 'nullable|integer|min:1', 'thumb' => 'sometimes|boolean',

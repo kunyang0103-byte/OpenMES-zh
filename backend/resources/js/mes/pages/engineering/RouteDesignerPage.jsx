@@ -88,10 +88,21 @@ function RoutesIndex() {
 }
 
 const supplyModeOptions = choices({
-    factory_bind: '主材扫码绑定 (factory_bind)',
-    factory_consumable: '工厂领料辅料 (factory_consumable)',
-    supplier_provided: '供应商随件 (免扫码)',
+    factory_bind: '主材扫码绑定',
+    factory_consumable: '工厂领料辅料',
+    supplier_provided: '供应商随件（免扫码）',
 });
+
+function LineSignOption({ required, onChange }) {
+    return <div>
+        <label className="rd-check">
+            <input type="checkbox" checked={required}
+                onChange={(event) => onChange({ requires_line_sign: event.target.checked ? undefined : false })} />
+            需要产线双人签收
+        </label>
+        {!required && <small className="mes-muted">关闭后仓库发料即自动签收，产线可直接投用（建议仅对普通/低值物料关闭）</small>}
+    </div>;
+}
 
 function BomConfig({ design, data, update }) {
     const { bom, steps, source } = design;
@@ -118,8 +129,13 @@ function BomConfig({ design, data, update }) {
                     <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
                         onChange={(event) => {
                             const nextMode = event.target.value;
-                            updateErpRow(row.key, nextMode === 'factory_bind' ? { supply_mode: undefined } : { supply_mode: nextMode });
+                            updateErpRow(row.key, {
+                                supply_mode: nextMode === 'factory_bind' ? undefined : nextMode,
+                                ...(nextMode === 'supplier_provided' && { requires_line_sign: undefined }),
+                            });
                         }} />
+                    {mode !== 'supplier_provided' && <LineSignOption required={entry?.requires_line_sign !== false}
+                        onChange={(changes) => updateErpRow(row.key, changes)} />}
                 </div>;
             })}
         </div>;
@@ -140,13 +156,13 @@ function BomConfig({ design, data, update }) {
                     onChange={(event) => {
                         const supply_mode = event.target.value;
                         assign(index, supply_mode === 'supplier_provided'
-                            ? { supply_mode, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
+                            ? { supply_mode, requires_line_sign: undefined, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
                             : { supply_mode: supply_mode === 'factory_bind' ? undefined : supply_mode, supplier_qty: undefined });
                     }} />
-                {mode === 'supplier_provided' && (
+                {mode === 'supplier_provided' ? (
                     <Input label="供应商随件用量" inputMode="decimal" value={row.supplier_qty ?? ''}
                         onChange={(event) => assign(index, { supplier_qty: event.target.value })} />
-                )}
+                ) : <LineSignOption required={row.requires_line_sign !== false} onChange={(changes) => assign(index, changes)} />}
                 <Select label="安装工序" value={row.step_id ?? ''} options={stepOptions} onChange={(event) => assign(index, { step_id: event.target.value || null })} />
                 <Button variant="ghost" onClick={() => update({ bom: bom.filter((_, i) => i !== index) })}>删除物料分配</Button>
             </div>;

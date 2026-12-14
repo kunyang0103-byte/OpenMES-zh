@@ -38,7 +38,7 @@ class StationTerminalWork
     public function desk(Workstation $station, User $actor, ?int $focus = null, ?string $session = null, ?array $operation = null): array
     {
         if (! StationQualifications::canAccessStation($actor, $station, shiftSupport: true)) {
-            return ['job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => []];
+            return ['job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => [], 'station_exceptions' => []];
         }
 
         $orders = $this->orders($station, $actor);
@@ -58,15 +58,20 @@ class StationTerminalWork
             return $this->deskJob($focused, $station, $actor);
         }
 
-        $active = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+        $runs = DB::table('execution_time_runs as r')->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
             ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
-            ->where('r.workstation_id', $station->id)->where('r.state', 'active')
+            ->where('r.workstation_id', $station->id)
             ->whereNull('p.finished_at')->whereNull('p.invalidated_at')
             ->whereIn('c.work_order_id', (clone $orders)->select('id'))
+            ->select('c.serial_unit_id', 'p.step_no', 'p.cycle');
+        $active = (clone $runs)->where('r.state', 'active')
             ->whereExists(fn ($q) => $q->from('execution_time_segments as s')
                 ->whereColumn('s.run_id', 'r.id')->where('s.user_id', $actor->id)->whereNull('s.ended_at')
                 ->whereNull('s.superseded_at')->where('s.shift_ends_at', '>', now()))
-            ->orderBy('r.id')->get(['c.serial_unit_id', 'p.step_no', 'p.cycle']);
+            ->orderBy('r.id')->get();
+        $paused = $runs->where('r.state', 'paused')->where('r.coordinator_id', $actor->id)
+            ->where('r.shift_ends_at', '>', now())->orderByDesc('r.id')->get();
+        $active = $active->concat($paused);
         if ($session !== null) {
             $owned = DB::table('station_terminal_step_state as s')
                 ->join('execution_cards as c', 'c.id', '=', 's.card_id')
@@ -79,15 +84,27 @@ class StationTerminalWork
             $active = $active->concat($owned);
         }
         $units = SerialUnit::with('workOrder.productType')->whereKey($active->pluck('serial_unit_id')->unique()->all())->get()->keyBy('id');
+        $pausedJob = null;
         foreach ($active as $run) {
             $unit = $units->get($run->serial_unit_id);
             $job = $unit ? $this->forUnit($unit, $station, $actor, (int) $run->step_no, $session) : null;
-            if (($job['mine'] ?? false) && $job['step'] === (int) $run->step_no && $job['cycle'] === (int) $run->cycle) {
+            if (! $job || $job['step'] !== (int) $run->step_no || $job['cycle'] !== (int) $run->cycle) {
+                continue;
+            }
+            if ($job['mine']) {
                 return $this->deskJob($job, $station, $actor);
+            }
+            if (($job['time_clock']['state'] ?? null) === 'paused' && $job['time_clock']['can_stop']) {
+                $pausedJob ??= $job;
             }
         }
 
-        return $focused !== null ? $this->deskJob($focused, $station, $actor) : ['job' => null, 'waiting' => null, 'queue' => []];
+        $focused ??= $pausedJob;
+
+        return $focused !== null ? $this->deskJob($focused, $station, $actor) : [
+            'job' => null, 'waiting' => null, 'queue' => [],
+            'station_exceptions' => app(StationExceptionService::class)->openForStation($station, $actor->tenant_id),
+        ];
     }
 
     private function deskJob(array $job, Workstation $station, User $actor): array
@@ -108,7 +125,10 @@ class StationTerminalWork
             ], false),
         );
 
-        return ['job' => $job, 'waiting' => null, 'queue' => []];
+        return [
+            'job' => $job, 'waiting' => null, 'queue' => [],
+            'station_exceptions' => app(StationExceptionService::class)->openForStation($station, $actor->tenant_id),
+        ];
     }
 
     public function sopMedia(array $job, Workstation $station, User $actor, ?array $step = null): Collection
@@ -529,7 +549,8 @@ class StationTerminalWork
         $job = $this->job($unit->workOrder, $step, $unit, $card);
         $actual = $this->assignments->actual($card, $step);
         $state = self::stepState($station, $card, $step)->first();
-        if (self::usesLaborClock($step)) {
+        $usesClock = self::usesLaborClock($step);
+        if ($usesClock) {
             $clock = $this->time->status($card, $step['number'], $actor);
             $job['active'] = $clock !== null || ($actual === $station->id && isset($step['stations']));
             $job['mine'] = ($clock['participating'] ?? false) && $clock['state'] === 'active' && (int) $clock['station_id'] === $station->id;
@@ -539,6 +560,9 @@ class StationTerminalWork
             $job['mine'] = $openPass && $actual === $station->id && $session !== null
                 && $state?->owner_session === $session && (int) $state->owner_user_id === $actor->id;
         }
+        $job['time_clock'] = $usesClock ? $clock : null;
+        $job['active_exception'] = collect(app(StationExceptionService::class)->openForStation($station, $unit->tenant_id))
+            ->first(fn ($exc) => (int) ($exc['serial_unit_id'] ?? 0) === $unit->id && (int) ($exc['step_no'] ?? 0) === $step['number']);
         $job['waiting'] = $job['active'] ? null : $this->initialBlocker($unit, $card, $plan, $step, $station);
         $job['needs_fqc'] = ! $card->fqc_at && ($step['traveler']['pack_to_stock'] ?? false);
         $job['checks'] = $job['needs_fqc'] ? ($plan['fqc'] ?? []) : [];
@@ -814,6 +838,7 @@ class StationTerminalWork
             'step' => $step['number'], 'step_name' => $step['name'], 'sop' => $step['instruction'] ?? null,
             'unit' => $unit?->id, 'serial' => $unit?->display_id, 'cycle' => $card ? Execution::stepCycle($card, $step['number']) : null,
             'crew_checkins' => $card ? app(StepCrew::class)->active($card->id, $step['number'], Execution::stepCycle($card, $step['number'])) : [],
-            'waiting' => null, 'active' => false, 'mine' => false, 'finish_requested' => false];
+            'waiting' => null, 'active' => false, 'mine' => false, 'finish_requested' => false,
+            'time_clock' => null, 'active_exception' => null];
     }
 }
