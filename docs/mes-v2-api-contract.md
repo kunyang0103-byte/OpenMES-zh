@@ -427,7 +427,7 @@ For accepted issues the service checks frozen BOM capacity and lot eligibility, 
 
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/orders/{id}/traveler` | `{unit?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit` | `Traveler` |
+| GET | `/orders/{id}/traveler` | `{unit_id?:Id,step?:Id,station_id?:Id,tab?:TravelerTab}` · `step` requires `unit_id` | `Traveler` |
 | GET | `/orders/{id}/traveler/reference` | — | `image/png` |
 | POST | `/orders/{workOrder}/units/batch-launch` | `{quantity:Count,station_id?:Id\|null,serials?:S(128)[],request_key?:UUID\|null}` · optional `Idempotency-Key` UUID | `BatchLaunch` · 201 |
 | GET | `/orders/{workOrder}/labels/{format}` | `format=pdf\|zpl`, `{unit_ids?:string,scope?:"all"\|"unconfirmed"}` | `application/pdf` inline or `application/zpl` attachment |
@@ -467,8 +467,11 @@ Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
 Traveler = {order:Order,unit:TravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
             units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
-            steps:StepProgress[],materials:GenealogyNode[],inspections:SheetRecord[],
-            tests:TestRun[],reworks:Rework[],packing:PackingList|null,holds:Hold[]}
+            steps:StepProgress[],workstations:CodeRef[],materials:TravelerMaterial[],inspections:SheetRecord[],
+            tests:TestRun[],test_reports:TravelerTestGroup[],reworks:Rework[],packing:PackingList|null,holds:HoldRecord[]}
+TravelerMaterial = {id:Id,identifier:string,material:CodeRef|null,unbound_at:Time|null,
+                    removal_station_id:Id|null,recovery:Recovery|null}
+TravelerTestGroup = {step:Id,reports:{id:Id,failure_hold_id:Id|null,reviewed_at:Time|null}[]}
 TravelerFocus = {unit_id:Id,station_id:Id,step:Id,cycle:Id,release:Id}
 StepProgress = {number:Id,cycle:Id,release:Id,station_id:Id|null,station_choices:Id[],
                 timed:boolean,needs_resume:boolean,time_run_state:"paused"|"handoff"|"interrupted"|"active"|null,
@@ -483,6 +486,8 @@ PreassemblyReservation = PreassemblyTarget & {id:Id,batch_id:Id,quantity:Count}
 ```
 
 An explicit unit outside the selected order returns 404. Use the selected unit's pinned release for route, BOM and cycle. Without a unit the traveler is order-scoped. `tab` defaults to `steps`. A traveler unit's `label_confirmed` is `null` if it has no initial label record.
+
+Each `materials.*.recovery` is the recovery record for that component binding or `null` before recovery starts. On a scrapped unit, only an installed binding with no recovery can start approval. Use `approved_at`, `removed_at` and `decided_at` to distinguish pending removal, pending inspection and a final decision.
 
 A step with `needs_resume:true` accepts a fresh physical scan through `start`. Use the same binding receipt key when retrying identical input. For a mistaken non-serial lot scan before step completion, `restore_quota:true` restores signed lot availability. Ordinary component removal retains consumption. A sealed carton without a pallet can still join an open pallet. Only empty open cartons can be discarded.
 
@@ -767,25 +772,45 @@ IqcSample = {inspection_id:Id,sampling_rule_id:Id,sampled_qty:Count,defective_qt
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/route-approvals` | `List & {line_id?:Id,state?:"pending"\|"approved"}` | `Page<{revision:Revision,token:ULID,fingerprint:Sha256,state:"pending"\|"approved",may_approve:boolean}>` |
-| GET | `/holds` | `List & {unit_id?:Id,lot_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` |
-| GET | `/holds/{id}` | — | `Hold` |
+| GET | `/holds` | `List & {unit_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` with `meta.recovery_bins: RecoveryBin[]` |
+| GET | `/holds/impact` | `{lot_id:Id}\|{lot_number:S(128)}\|{q:S(128)}` | `LotImpact` for an exact lookup, `{lots:LotCandidate[]}` for `q` |
+| POST | `/holds/lot-stop` | `{lot_id:Id,reason:S(1000)}` | `LotStop` · 201 |
 | POST | `/holds/clear/signature` | `HoldClear` | `Challenge` |
-| POST | `/holds/clear` | `HoldClear & Credential` | Signed hold result |
-| GET | `/containment/lots/{id}` | — | `{lot:RawStock,affected_units:Unit[],active_stop:LotStop\|null,history:LotStop[]}` |
-| POST | `/containment/lots/{id}/stop` | `Key`, `{reason:S(1000)}` | `LotStop` · 201 |
-| POST | `/containment/stops/{id}/release-challenge` | `{reason:S(1000)}` | `Challenge` |
-| POST | `/containment/stops/{id}/release` | `{reason:S(1000)} & Credential` | `LotStop` |
+| POST | `/holds/clear` | `HoldClear & Credential` | `{unit:Unit,hold:HoldRecord,rework:Rework\|null}` or `LotStop` |
 
 ```text
-Hold = {id:Id,scope:"unit"|"batch"|"lot",unit_id:Id|null,batch_id:Id|null,lot_id:Id|null,step:Id|null,
-        kind:string,reason:string,created_by:ActorRef,created_at:Time,cleared_by:ActorRef|null,cleared_at:Time|null}
-LotStop = {id:Id,lot_id:Id,reason:string,stopped_by:ActorRef,stopped_at:Time,
-           released_by:ActorRef|null,released_at:Time|null,release_reason:string|null}
+QualityUnit = {unit_id:Id}|{serial:S(128)}
+HoldRecord = {id:Id,batch_id:Id,card_id:Id|null,step_no:Id|null,kind:string,reason:string,
+              raised_by:Id|null,created_at:Time,cleared_by:Id|null,cleared_at:Time|null}
+HoldStage = "open_rework"|"claim_rework"|"repair_rework"|"awaiting_reinspection"|"ready_to_clear"|
+            "authorize_retest"|"other"|"cleared"
+HoldStep = {number:Id,name:string,test:boolean,stations:CodeRef[]}
+HoldRework = {id:Id,status:ReworkState,reason:string,target_step:Id,target_step_name:string|null,
+              test_step:Id,test_step_name:string|null,claimed_by:Id|null,claimed_by_name:string|null,
+              claimed_at:Time|null,repaired_at:Time|null}
+FailedReport = {id:Id,step:Id,step_name:string|null,created_at:Time}
+Hold = HoldRecord & {unit_id:Id|null,serial:string|null,order_id:Id,order_no:string,step_name:string|null,
+                     route_steps:HoldStep[],station_choices:CodeRef[],claimed_station_id:Id|null,
+                     rework:HoldRework|null,failed_report:FailedReport|null,allow_concession:boolean,
+                     can_standard_clear:boolean,reinspection_ready:boolean,guidance_stage:HoldStage,guidance_text:string}
+RecoveryBin = CodeRef & {warehouse_code:string|null,warehouse_name:string|null}
+HoldClear = (QualityUnit & {hold_id:Id,reason:S(1500),disposition?:"concession",concession_ref?:S(200)}) |
+            {stop_id:Id,reason:S(1500)}
+LotCandidate = {id:Id,lot_number:string,supplier_lot_no:string|null,status:string,material:CodeRef|null,is_stopped:boolean}
+LotImpact = {lot:{id:Id,lot_number:string,status:string},affected_units:Unit[],active_stop:LotStop|null,history:LotStop[]}
+LotStop = {id:Id,material_lot_id:Id,reason:string,stopped_by:Id,stopped_at:Time,
+           released_by:Id|null,released_at:Time|null,release_reason:string|null}
 ```
+
+`GET /holds` includes the pinned route, open rework and current guidance for each hold. A batch hold has no individual `card_id`, `unit_id` or `serial`. For a unit, `serial` uses the final SN when available and otherwise the PSN. `station_choices` describes the rework target when a ticket is open. Prefer `claimed_station_id`, then the only available station if there is one. Every page includes `meta.recovery_bins` ordered by code, even if the hold list is empty. Bins must be active, outside quarantine and in an active material or mixed warehouse of the same tenant.
+
+Use `guidance_stage` to choose the next action and display `guidance_text` alongside it. Open, claim and repair lead to reinspection on the traveler. Refresh the hold after reinspection and offer standard signed release at `ready_to_clear`. Offer concession only when `allow_concession` is true. `authorize_retest` requires an unreviewed `failed_report` on a test hold. Send its `step` and `id` together as `step` and `report_id`. The server rechecks eligibility on submission.
+
+Send one lookup key to `GET /holds/impact`. An unknown `lot_number` returns 404. Retry with `q` to search lot number, supplier lot number and material code or name. The result contains up to 20 candidates ordered by lot number and ID, with `lots:[]` for no matches. Use the selected candidate's `id` as `lot_id` for the affected units and stop history. Release an active stop through both `/holds/clear` signature steps with `stop_id` and `reason` alone before adding credentials.
 
 For both `process_inspection` and `ipqc`, `HoldClear` contains `hold_id`, `reason`, and either `unit_id` or `serial`. Controlled concession requires both `disposition:"concession"` and `concession_ref:S(200)`. Omit both fields for standard release. Use `gate.ng_items` and `gate.ng_ipqc_items` to identify unresolved failures. A conceded result retains the original measured verdict.
 
-The approval queue submits the same engineering route approval mutation with the selected token and fingerprint. Hold clear and lot release require quality and a payload-bound signature. Existing holds from inspection, tests or stopped lots remain effective until their governing disposition is resolved. A bad-part hold can only close via the case. Scope checks include affected units derived from exact lot bindings. [Containment controller](../backend/app/Http/Controllers/Web/ProductionContainmentController.php) · [Lot stop](../backend/app/Services/Quality/MaterialLotStopService.php) · [Unit quality](../backend/app/Services/Execution/UnitQualityService.php)
+The approval queue submits the same engineering route approval mutation with the selected token and fingerprint. Hold clear and lot release require quality and a payload-bound signature. Existing holds from inspection, tests or stopped lots remain effective until their governing disposition is resolved. A bad-part hold can only close via the case. Scope checks include affected units derived from exact lot bindings. [Quality API](../backend/app/Http/Controllers/Api/Mes/Execution/QualityController.php) · [Lot stop](../backend/app/Services/Quality/MaterialLotStopService.php) · [Unit quality](../backend/app/Services/Execution/UnitQualityService.php)
 
 ### Bad-part cases, rework, scrap and FQC
 
@@ -800,15 +825,18 @@ The approval queue submits the same engineering route approval mutation with the
 | POST | `/bad-parts/{case}/close` | `CloseEvidence` | `BadPartCase` |
 | POST | `/bad-parts/{case}/cancel` | `{reason:S(1500)}` | `BadPartCase` |
 | POST | `/ipqc` | `{unit_id:Id,step:Id,passed:boolean,notes:S(1500),batch_scope?:boolean,station_id?:Id}` | IPQC record · 201 |
-| POST | `/rework` | `{unit_id:Id,step:Id,test_step:Id,reason:S(1500)}` | `Rework` · 201 |
-| POST | `/rework/claim` | `{unit_id:Id,station_id?:Id,scanned_unit:S(128)}` | `Rework` |
-| POST | `/rework/repair` | `{unit_id:Id,station_id?:Id,reason:S(1500)}` | `Rework` |
-| GET | `/scrap` | `List & {unit_id?:Id,work_order_id?:Id}` | `Page<ScrapRecord>` |
-| POST | `/scrap` | `Key`, `{work_order_id:Id,serial:S(100),approval_reference:S(150),approved_by_name:S(100),approved_on:Date,reason:S(1500)}` | `ScrapRecord` · 201 |
-| POST | `/salvage/{binding}/approve` | `Key`, `{reason:S(1000)}` | `Recovery` |
-| POST | `/salvage/{binding}/remove` | `Key`, `{part:S(255),reason:S(1000)}` | `Recovery` |
-| POST | `/salvage/{binding}/challenge` | `RecoveryDecision` | `Challenge` |
-| POST | `/salvage/{binding}/sign` | `RecoveryDecision & Credential` | `Recovery` |
+| POST | `/rework` | `QualityUnit & {step:Id,test_step:Id,reason:S(1500)}` | `Rework` · 201 |
+| POST | `/rework/claim` | `QualityUnit & {station_id?:Id,scanned_unit:S(128)}` | `Rework` |
+| POST | `/rework/repair` | `QualityUnit & {station_id?:Id,reason:S(1500)}` | `Rework` |
+| POST | `/rework/authorize-retest/signature` | `RetestInput` | `Challenge` |
+| POST | `/rework/authorize-retest` | `RetestInput & Credential` | `{unit:Unit,hold:null,rework:Rework\|null}` |
+| POST | `/scrap` | `QualityUnit & {order_id?:Id,approval_reference:S(150),approved_by_name:S(100),approved_on:Date,reason:S(1500)}` | `{unit:Unit,order_id:Id}` · 201 |
+| POST | `/scrap/replacement` | `QualityUnit & {order_id?:Id}` | `{unit:Unit,order_id:Id}` · 201 |
+| POST | `/salvage` | `{binding_id:Id,part?:S(255),reason:S(1000)}` | `Recovery` |
+| POST | `/salvage/{binding}/release/signature` | `RecoveryRelease` | `Challenge` |
+| POST | `/salvage/{binding}/release` | `RecoveryRelease & Credential` | `Recovery` |
+| POST | `/salvage/{binding}/reject/signature` | `{reason:S(1000)}` | `Challenge` |
+| POST | `/salvage/{binding}/reject` | `{reason:S(1000)} & Credential` | `Recovery` |
 | POST | `/fqc/signature` | `{unit_id:Id,checks:S(200)[],station_id?:Id}` | `Challenge` |
 | POST | `/fqc` | `{unit_id:Id,checks:S(200)[],station_id?:Id} & Credential` | Signed FQC result |
 | POST | `/fqc/reject` | `{unit_id:Id,target_step:Id,reason:S(1500),retest_step?:Id}` | `Rework` · 201 |
@@ -828,15 +856,18 @@ ReplacementInput = {replacement_identifier:S(128),quantity?:Qty+,substitute_appr
 ReinstallInput = {station_id?:Id,repair_notes?:S(1500)} & ({replacements:ReplacementInput[]}|{replacement_binding_ids:Id[]})
 EvidenceOption = {type:"retest_id"|"reinspection_id"|"structured_reinspection_hold_id"|"verified_pass_id",id:Id,label:string}
 CloseEvidence = {retest_id:Id}|{reinspection_id:Id}|{structured_reinspection_hold_id:Id}|{verified_pass_id:Id}
-ReworkState = "open"|"claimed"|"awaiting_retest"|"closed"|"retest_failed"
-Rework = {id:Id,unit_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
+ReworkState = "open"|"claimed"|"awaiting_retest"|"closed"|"retest_failed"|"cancelled"
+Rework = {id:Id,card_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
           repair_notes:string|null,created_at:Time,repaired_at:Time|null,closed_at:Time|null}
-ScrapRecord = AuditRef & {id:Id,work_order_id:Id,unit_id:Id,serial:string,approval_reference:string,
-                         approved_by_name:string,approved_on:Date,reason:string}
-RecoveryDecision = {passed:boolean,location?:S(100)|null,reason:S(1000)}
-Recovery = {binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"released"|"rejected"|null,
+RetestInput = QualityUnit & {step:Id,report_id:Id,reason:S(1500)}
+RecoveryRelease = {location:S(100),reason:S(1000)}
+Recovery = {id:Id,binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"released"|"rejected"|null,
             recovered_lot_id:Id|null,decided_at:Time|null}
 ```
+
+Claim requires a physical rescan in `scanned_unit`. For both `POST /scrap` and `POST /scrap/replacement`, the server resolves the work order from `serial` or `unit_id` when `order_id` is omitted. A supplied order must match the unit. Replacement requires an approved scrap decision.
+
+Use the traveler material's `id` as `binding_id` for `POST /salvage`. Omit `part` for approval, then submit the scanned part barcode as `part` to record removal. After removal, request a signature and submit the decision at the matching release or reject path using the same binding ID. Release takes the selected bin `code` as `location` and creates lot `REC-{recovery.id}`. Rejection requires only a reason and credentials.
 
 `GET /api/mes/v1/quality/bad-parts` returns `meta.quarantine_bins` on every page, ordered by bin code. Both the active quarantine bin and its active raw-material or mixed warehouse must belong to the current tenant. The array is empty when no bins qualify.
 

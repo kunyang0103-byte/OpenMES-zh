@@ -236,15 +236,20 @@ class OrderTravelerController
 
     private function travelerMaterials(SerialUnit $unit, object $card, array $plan, User $actor)
     {
-        return $unit->components()->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get()
-            ->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor) {
-                $component->setRelation('unit', $unit);
+        $components = $unit->components()->where('tenant_id', $actor->tenant_id)
+            ->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get();
+        $recoveries = DB::table('execution_component_recoveries')->whereIn('binding_id', $components->modelKeys())
+            ->get()->keyBy('binding_id');
 
-                return $component->attributesToArray() + [
-                    'material' => $component->material,
-                    'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
-                ];
-            });
+        return $components->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor, $recoveries) {
+            $component->setRelation('unit', $unit);
+
+            return $component->attributesToArray() + [
+                'material' => $component->material,
+                'recovery' => $recoveries->get($component->id),
+                'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
+            ];
+        });
     }
 
     private function edges(array $plan): array

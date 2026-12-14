@@ -105,7 +105,8 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertUnprocessable()->assertJsonValidationErrors('concession_ref');
         $payload['concession_ref'] = 'CONCESSION-001';
         $this->fixture['users']['operator']->givePermissionTo(Execution::QUALITY);
-        $this->asRole('operator')->postJson($clear.'/signature', $payload)->assertUnprocessable();
+        $this->asRole('operator')->getJson('/api/mes/v1/quality/holds')->assertOk()->assertJsonPath('data.0.allow_concession', false);
+        $this->postJson($clear.'/signature', $payload)->assertUnprocessable();
         $signature = $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertOk()->json('data.challenge');
         $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
         $credentials = ['quality_challenge' => $signature, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
@@ -149,6 +150,9 @@ class ProcessInspectionWorkflowTest extends TestCase
         $hold = DB::table('execution_holds')->where('kind', 'ipqc')->sole();
         $this->assertFalse(UnitQualityService::ipqcAccepted($card, 2, 1));
         $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $this->asRole('supervisor')->getJson('/api/mes/v1/quality/holds')->assertOk()
+            ->assertJsonPath('data.0.allow_concession', true)->assertJsonPath('data.0.can_standard_clear', false)
+            ->assertJsonPath('data.0.guidance_stage', 'open_rework');
         $disposition = ['unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Approved limit variance',
             'disposition' => 'concession', 'concession_ref' => 'CONCESSION-IPQC'];
         $url = '/api/mes/v1/quality/holds/clear';
@@ -491,9 +495,11 @@ class ProcessInspectionWorkflowTest extends TestCase
             json_decode(DB::table('execution_holds')->find($hold)->inspection_failures, true));
         $this->assertSame(SerialUnit::STATUS_BLOCKED, $this->unit->fresh()->status);
         $release = ['serial' => $this->unit->serial_no, 'hold_id' => $hold, 'reason' => 'Verified reinspection.'];
-        $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertUnprocessable();
+        $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '请先完成返工并在工位重新检验合格后，再解除此冻结。');
         $repair = ['serial' => $this->unit->serial_no, 'number' => 2, 'test_step' => 2, 'reason' => 'Correct screw torque.'];
-        $this->postJson(self::ROOT.'rework', $repair)->assertUnprocessable();
+        $this->postJson(self::ROOT.'rework', $repair)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '开启返工前，请先上传不合格项要求的检验照片。');
         $id = $this->photo('screw_1_torque')->assertOk()->json('evidence.id');
         $original = DB::table(ProcessInspectionService::EVIDENCE)->find($id);
         $bytes = Storage::disk('local')->get($original->path);
@@ -564,7 +570,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->check('self')->assertOk();
         $this->check('mutual', 'quality')->assertOk();
         $this->finish()->assertUnprocessable()->assertJsonPath('errors.execution.0',
-            'The reinspection changed after quality release. Quality must approve it again.');
+            '质量放行后复检记录已被修改，需由质量人员重新复核放行。');
 
         $this->record($this->values('21.0'))->assertOk();
         $this->assertSame('awaiting_retest', (clone $work)->value('status'));

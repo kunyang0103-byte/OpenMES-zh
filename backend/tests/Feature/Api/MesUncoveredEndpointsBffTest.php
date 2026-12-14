@@ -23,6 +23,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\PreassemblyInventory as Inventory;
+use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\UnitProductionService;
 use App\Support\TenantContext;
@@ -378,6 +379,194 @@ class MesUncoveredEndpointsBffTest extends TestCase
         $this->get(self::API.'/preassembly/labels/'.$partCode)->assertNotFound();
     }
 
+    public function test_quality_holds_follow_signed_process_reinspection_and_scope_recovery_bins(): void
+    {
+        $this->withoutVite();
+        Storage::fake('local');
+        $this->seed(RolesAndPermissionsSeeder::class);
+        $tenant = Tenant::factory()->create();
+        app(TenantContext::class)->set($tenant->id);
+        $this->fixture = SerialExecutionFixture::install(ProcessInspectionFixture::PASSWORD);
+        ProcessInspectionFixture::qualify($this->fixture);
+        $warehouse = $this->fixture['line']->warehouse;
+        $bin = ReceivingLocation::create(['warehouse_id' => $warehouse->id, 'code' => 'REC-01', 'name' => '回收库位',
+            'is_active' => true, 'is_quarantine' => false]);
+        ReceivingLocation::create(['warehouse_id' => $warehouse->id, 'code' => 'QUAR-01', 'name' => '隔离区',
+            'is_active' => true, 'is_quarantine' => true]);
+        ReceivingLocation::create(['warehouse_id' => $warehouse->id, 'code' => 'INACTIVE-01', 'name' => '停用库位',
+            'is_active' => false, 'is_quarantine' => false]);
+        $sheet = ['title' => '安装检查', 'sign_policy' => 'self', 'items' => [
+            ['id' => 'seated', 'label' => '安装到位', 'type' => 'boolean', 'required' => true, 'photo_policy' => 'required'],
+        ]];
+        $design = ProcessInspectionFixture::design($this->fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []]]],
+            ['station' => 1, 'actions' => [['visual', 'inspection_sheet', $sheet], ['finish', 'finish_step', []]]],
+        ]);
+        $design['steps'][1]['failure_routing'] = ['mode' => 'quality_review', 'allow_concession' => true];
+        ProcessInspectionFixture::publish($this->fixture, $design);
+        [$order, $lot] = ProcessInspectionFixture::order($this->fixture, 'HOLD-WORKFLOW');
+        [$first, $station] = $this->fixture['stations'];
+        $serial = 'HOLD-SN-01';
+        $holds = self::API.'/quality/holds';
+        $this->getJson($holds)->assertUnauthorized();
+        $unit = $this->useFixtureRole('operator')->postJson(self::API."/orders/$order->id/units/launch", [
+            'station_id' => $first->id, 'sn' => $serial, 'request_key' => (string) Str::uuid(),
+        ])->assertCreated()->json('data.id');
+        $this->postJson(self::API."/orders/units/$unit/label-confirm", ['station_id' => $first->id, 'scan' => $serial])->assertOk();
+        $assembly = ['unit_id' => $unit, 'station_id' => $first->id, 'step' => 1];
+        $this->postJson(self::API.'/orders/execution/bind', [...$assembly, 'lot' => $lot->lot_number, 'quantity' => '1'])->assertOk();
+        $this->postJson(self::API.'/orders/execution/finish', [...$assembly, 'checks' => []])->assertOk();
+
+        $inspection = self::API."/orders/units/$unit/inspection";
+        $focus = ['station_id' => $station->id, 'step' => 2, 'cycle' => 1, 'release' => $order->execution_release_id, 'action_id' => 'visual'];
+        $this->postJson($inspection.'/record', [...$focus, 'values' => ['seated' => false]])->assertOk();
+        $this->post($inspection.'/evidence', [...$focus, 'item_id' => 'seated', 'photo' => UploadedFile::fake()->image('before.png')],
+            ['Accept' => 'application/json'])->assertCreated();
+        $hold = $this->postJson($inspection.'/ng-hold', [...$focus, 'reason' => '安装不到位'])->assertOk()->json('data.hold_id');
+        $this->getJson($holds)->assertForbidden();
+        $this->useFixtureRole('quality')->getJson($holds.'?per_page=0')->assertUnprocessable()->assertJsonValidationErrors('per_page');
+        $active = $holds."?unit_id=$unit&active=1&per_page=5";
+        $this->getJson($active)->assertOk()->assertJsonCount(1, 'data')->assertJson([
+            'data' => [[
+                'id' => $hold, 'kind' => 'process_inspection', 'reason' => '安装不到位', 'inspection_cycle' => 1,
+                'serial' => $serial, 'unit_id' => $unit, 'order_id' => $order->id, 'order_no' => $order->order_no,
+                'step_name' => 'Operation 2', 'station_choices' => [$station->only('id', 'code', 'name')],
+                'claimed_station_id' => $station->id, 'rework' => null, 'failed_report' => null,
+                'allow_concession' => true, 'can_standard_clear' => false, 'reinspection_ready' => false, 'guidance_stage' => 'open_rework',
+            ]],
+            'meta' => ['page' => 1, 'per_page' => 5, 'total' => 1, 'last_page' => 1, 'recovery_bins' => [[
+                'id' => $bin->id, 'code' => $bin->code, 'name' => $bin->name,
+                'warehouse_code' => $warehouse->code, 'warehouse_name' => $warehouse->name,
+            ]]],
+        ])->assertJsonCount(1, 'meta.recovery_bins')->assertJsonCount(2, 'data.0.route_steps')
+            ->assertJsonPath('data.0.route_steps.1', ['number' => 2, 'name' => 'Operation 2', 'test' => false,
+                'stations' => [$station->only('id', 'code', 'name')]]);
+
+        $rework = self::API.'/quality/rework';
+        $ticket = $this->postJson($rework, ['unit_id' => $unit, 'step' => 2, 'test_step' => 2, 'reason' => '重新安装'])
+            ->assertCreated()->json('data.id');
+        $this->getJson($active)->assertOk()->assertJsonPath('data.0.guidance_stage', 'claim_rework')
+            ->assertJsonPath('data.0.allow_concession', false)->assertJsonPath('data.0.rework.id', $ticket)
+            ->assertJsonPath('data.0.rework.target_step_name', 'Operation 2')->assertJsonPath('data.0.rework.test_step_name', 'Operation 2')
+            ->assertJsonPath('data.0.rework.status', 'open')->assertJsonPath('data.0.rework.reason', '重新安装');
+        $bench = ['unit_id' => $unit, 'station_id' => $station->id];
+        $this->useFixtureRole('operator')->postJson($rework.'/claim', [...$bench, 'scanned_unit' => $serial])->assertOk();
+        $this->useFixtureRole('quality')->getJson($active)->assertOk()->assertJsonPath('data.0.guidance_stage', 'repair_rework')
+            ->assertJsonPath('data.0.rework.claimed_by', $this->fixture['users']['operator']->id)
+            ->assertJsonPath('data.0.rework.claimed_by_name', $this->fixture['users']['operator']->name);
+        $this->useFixtureRole('operator')->postJson($rework.'/repair', [...$bench, 'reason' => '已重新安装'])->assertOk();
+        $text = $this->useFixtureRole('quality')->getJson($active)->assertOk()->assertJsonPath('data.0.guidance_stage', 'awaiting_reinspection')
+            ->assertJsonPath('data.0.reinspection_ready', false)->assertJsonPath('data.0.can_standard_clear', false)->json('data.0.guidance_text');
+        $this->assertStringContainsString($station->code, $text);
+        $this->assertStringContainsString($station->name, $text);
+        $this->assertStringContainsString('无需点击授权复测', $text);
+
+        $focus['cycle'] = 2;
+        $this->useFixtureRole('operator')->postJson($inspection.'/record', [...$focus, 'values' => ['seated' => true]])->assertOk();
+        $photo = $this->post($inspection.'/evidence', [...$focus, 'item_id' => 'seated', 'photo' => UploadedFile::fake()->image('after.png')],
+            ['Accept' => 'application/json'])->assertCreated()->json('data.evidence.id');
+        $this->useFixtureRole('quality')->getJson($active)->assertOk()->assertJsonPath('data.0.can_standard_clear', false);
+        $this->useFixtureRole('operator')->postJson($inspection.'/sign', [...$focus, 'role' => 'self'])->assertOk();
+        $path = DB::table(ProcessInspectionService::EVIDENCE)->where('id', $photo)->value('path');
+        $original = Storage::disk('local')->get($path);
+        Storage::disk('local')->put($path, 'damaged');
+        $clear = ['unit_id' => $unit, 'hold_id' => $hold, 'reason' => '复检合格'];
+        $this->useFixtureRole('quality')->getJson($active)->assertOk()->assertJsonPath('data.0.reinspection_ready', false);
+        $this->postJson($holds.'/clear/signature', $clear)->assertUnprocessable();
+        Storage::disk('local')->put($path, $original);
+        $this->getJson($active)->assertOk()->assertJsonPath('data.0.guidance_stage', 'ready_to_clear')
+            ->assertJsonPath('data.0.reinspection_ready', true)->assertJsonPath('data.0.can_standard_clear', true);
+        $challenge = $this->postJson($holds.'/clear/signature', $clear)->assertOk()->json('data.challenge');
+        $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
+        $this->postJson($holds.'/clear', [...$clear, 'quality_method' => 'password', 'quality_challenge' => $challenge,
+            'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk();
+        $this->getJson($active)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson($holds.'?active=0')->assertOk()->assertJsonPath('data.0.guidance_stage', 'cleared')
+            ->assertJsonPath('data.0.can_standard_clear', false)->assertJsonPath('data.0.allow_concession', false)
+            ->assertJsonPath('data.0.reinspection_ready', false)->assertJsonPath('data.0.rework', null);
+
+        $this->withCredentials = false;
+        unset($this->defaultCookies[config('session.cookie')]);
+        $this->app['session']->flush();
+        $this->app['auth']->forgetGuards();
+        $foreignQuality = $this->userInOtherTenant(Execution::QUALITY);
+        $foreignQuality->assignRole('Supervisor');
+        $this->actingAs($foreignQuality, 'web')->getJson($holds)
+            ->assertOk()->assertJsonCount(0, 'data')->assertJsonCount(0, 'meta.recovery_bins');
+        $this->getJson($active)->assertNotFound();
+    }
+
+    public function test_hold_guidance_distinguishes_batch_cycles_unit_rechecks_and_unreviewed_test_reports(): void
+    {
+        $this->prepareVoucherFixture();
+        $order = $this->releaseOrder(2);
+        $batch = $order->batches()->first() ?? Batch::factory()->inProgress()->create(['work_order_id' => $order->id, 'target_qty' => 2]);
+        $quality = $this->fixture['users']['quality'];
+        $station = $this->fixture['stations'][1];
+        $cards = [];
+        foreach ([1, 2] as $ordinal) {
+            $unit = SerialUnit::factory()->create(['tenant_id' => $order->tenant_id, 'work_order_id' => $order->id,
+                'batch_id' => $batch->id, 'status' => SerialUnit::STATUS_BLOCKED]);
+            $cards[] = DB::table('execution_cards')->insertGetId(['batch_id' => $batch->id, 'work_order_id' => $order->id,
+                'serial_unit_id' => $unit->id, 'release_id' => $order->execution_release_id, 'ordinal' => $ordinal,
+                'created_at' => now(), 'updated_at' => now()]);
+        }
+        $base = ['batch_id' => $batch->id, 'step_no' => 1, 'inspection_cycle' => 1, 'kind' => 'ipqc',
+            'reason' => '巡检不合格', 'raised_by' => $quality->id, 'created_at' => now()];
+        DB::table('execution_holds')->insert($base);
+        $ipqc = DB::table('execution_holds')->insertGetId([...$base, 'card_id' => $cards[0]]);
+        $holds = self::API.'/quality/holds?batch_id='.$batch->id;
+        $this->useFixtureRole('quality')->getJson($holds)->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.can_standard_clear', true)->assertJsonPath('data.0.reinspection_ready', false)
+            ->assertJsonPath('data.1.card_id', null)->assertJsonPath('data.1.unit_id', null)
+            ->assertJsonPath('data.1.order_id', $order->id)->assertJsonPath('data.1.can_standard_clear', true);
+
+        DB::table('execution_cards')->where('id', $cards[0])->update(['cycle' => 2]);
+        DB::table('execution_reworks')->insert(['card_id' => $cards[0], 'inspection_hold_id' => $ipqc,
+            'target_step' => 1, 'test_step' => 1, 'reason' => '返工复检', 'status' => 'awaiting_retest',
+            'opened_by' => $quality->id, 'repaired_at' => now(), 'created_at' => now(), 'updated_at' => now()]);
+        $check = ['card_id' => $cards[0], 'step_no' => 1, 'passed' => true, 'inspector_id' => $quality->id,
+            'observations' => '复检', 'created_at' => now()];
+        DB::table('execution_ipqc')->insert([...$check, 'cycle' => 1]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.0.guidance_stage', 'awaiting_reinspection')
+            ->assertJsonPath('data.0.can_standard_clear', false)->assertJsonPath('data.1.can_standard_clear', false)
+            ->assertJsonPath('data.1.guidance_stage', 'other')->assertJsonPath('data.1.rework', null);
+        DB::table('execution_ipqc')->insert([...$check, 'cycle' => 2]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.0.reinspection_ready', true)
+            ->assertJsonPath('data.0.guidance_stage', 'ready_to_clear');
+        DB::table('execution_ipqc')->insert([...$check, 'cycle' => 2, 'passed' => false]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.0.reinspection_ready', false);
+        DB::table('execution_reworks')->where('card_id', $cards[0])->update(['status' => 'closed', 'closed_at' => now()]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.1.can_standard_clear', false);
+
+        $test = DB::table('execution_holds')->insertGetId([...$base, 'card_id' => $cards[1], 'step_no' => 2, 'kind' => 'test']);
+        $task = (string) Str::uuid();
+        DB::table('execution_test_tasks')->insert(['id' => $task, 'card_id' => $cards[1], 'step_no' => 2, 'cycle' => 1,
+            'workstation_id' => $station->id, 'tester_id' => $this->fixture['users']['tester']->id, 'opened_at' => now()]);
+        $report = DB::table('execution_test_reports')->insertGetId(['tenant_key' => $order->tenant_id, 'task_id' => $task,
+            'failure_hold_id' => $test, 'workstation_id' => $station->id, 'source' => 'device', 'intake' => 'upload',
+            'filename' => 'failed.txt', 'sha256' => hash('sha256', 'fail'), 'original_base64' => base64_encode('fail'),
+            'status' => 'recorded', 'received_by' => $quality->id, 'received_at' => now()]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.0.guidance_stage', 'authorize_retest')
+            ->assertJsonPath('data.0.can_standard_clear', false)->assertJsonPath('data.0.failed_report.id', $report)
+            ->assertJsonPath('data.0.failed_report.step', 2)->assertJsonPath('data.0.failed_report.step_name', $station->name)
+            ->assertJsonMissingPath('data.0.failed_report.original_base64');
+        DB::table('execution_test_reports')->where('id', $report)->update(['reviewed_at' => now()]);
+        $this->getJson($holds)->assertOk()->assertJsonPath('data.0.failed_report', null)->assertJsonPath('data.0.guidance_stage', 'open_rework');
+
+        $queries = 0;
+        DB::listen(function ($query) use (&$queries) {
+            if (str_contains($query->sql, 'execution_')) {
+                $queries++;
+            }
+        });
+        $this->getJson($holds.'&per_page=1')->assertOk()->assertJsonCount(1, 'data');
+        $single = $queries;
+        $queries = 0;
+        $this->getJson($holds.'&per_page=3')->assertOk()->assertJsonCount(3, 'data');
+        $this->assertSame($single, $queries);
+    }
+
     public function test_quality_lot_stop_scrap_replacement_and_salvage_disposition_endpoints(): void
     {
         $this->prepareVoucherFixture();
@@ -388,6 +577,7 @@ class MesUncoveredEndpointsBffTest extends TestCase
 
         $order = $this->releaseOrder(2);
         $lotA = $this->stockLot('LOT-STOP-A', stockQuantity: 5);
+        $lotA->update(['supplier_lot_no' => 'Vendor_A%17']);
         $lotB = $this->stockLot('LOT-SALVAGE-B', stockQuantity: 5);
         $vouchers = app(MaterialVoucherService::class);
         $voucher = Voucher::where('work_order_id', $order->id)->sole();
@@ -450,6 +640,10 @@ class MesUncoveredEndpointsBffTest extends TestCase
         // 2. 422 Validation
         $this->useFixtureRole('quality')->postJson(self::API.'/quality/holds/lot-stop', [])->assertUnprocessable()->assertJsonValidationErrors(['lot_id', 'reason']);
         $this->getJson(self::API.'/quality/holds/impact')->assertUnprocessable()->assertJsonValidationErrors('lot_id');
+        $impact = self::API.'/quality/holds/impact';
+        $this->getJson($impact.'?q='.str_repeat('a', 129))->assertUnprocessable()->assertJsonValidationErrors('q');
+        $this->getJson($impact.'?lot_number='.str_repeat('a', 129))->assertUnprocessable()->assertJsonValidationErrors('lot_number');
+        $this->getJson($impact.'?lot_number=UNKNOWN-LOT')->assertNotFound();
         $this->postJson(self::API.'/quality/scrap', ['unit_id' => $unitA, 'order_id' => $order->id, 'approved_on' => today()->addDay()->toDateString()])
             ->assertUnprocessable()->assertJsonValidationErrors(['approval_reference', 'approved_by_name', 'approved_on', 'reason']);
         $this->postJson(self::API.'/quality/salvage', [])->assertUnprocessable()->assertJsonValidationErrors(['binding_id', 'reason']);
@@ -461,9 +655,19 @@ class MesUncoveredEndpointsBffTest extends TestCase
             ->assertCreated()->assertJsonPath('data.material_lot_id', $lotA->id)->json('data');
         $this->assertSame(MaterialLot::STATUS_QUARANTINE, $lotA->fresh()->status);
 
-        $this->getJson(self::API.'/quality/holds/impact?lot_id='.$lotA->id)->assertOk()
+        $byId = $this->getJson($impact.'?lot_id='.$lotA->id)->assertOk()
             ->assertJsonPath('data.affected_units.0.id', $unitA)
-            ->assertJsonPath('data.active_stop.id', $stop['id']);
+            ->assertJsonPath('data.active_stop.id', $stop['id'])->json();
+        $this->getJson($impact.'?lot_number=LOT-STOP-A')->assertOk()->assertExactJson($byId);
+        $this->getJson($impact.'?lot_number=%20lot-stop-a%20')->assertOk()->assertExactJson($byId);
+        $this->getJson($impact.'?q=%20lot-stop%20')->assertOk()->assertJsonCount(1, 'data.lots')->assertJsonPath('data.lots.0', [
+            'id' => $lotA->id, 'lot_number' => $lotA->lot_number, 'supplier_lot_no' => $lotA->supplier_lot_no,
+            'status' => MaterialLot::STATUS_QUARANTINE, 'material' => $this->fixture['material']->only('id', 'code', 'name'), 'is_stopped' => true,
+        ]);
+        $this->getJson($impact.'?q=vendor_a%25')->assertOk()->assertJsonPath('data.lots.0.id', $lotA->id);
+        $this->getJson($impact.'?q=%25')->assertOk()->assertJsonCount(1, 'data.lots');
+        $this->getJson($impact.'?q=cdu-pump')->assertOk()->assertJsonCount(2, 'data.lots');
+        $this->getJson($impact.'?q='.rawurlencode('冷却水泵'))->assertOk()->assertJsonCount(2, 'data.lots');
 
         $stopChallenge = $this->postJson(self::API.'/quality/holds/clear/signature', [
             'stop_id' => $stop['id'],
@@ -487,6 +691,9 @@ class MesUncoveredEndpointsBffTest extends TestCase
             'quality_credential' => 'synthetic-test-password',
         ])->assertOk()->assertJsonPath('data.release_reason', 'Re-screened good');
         $this->assertSame(MaterialLot::STATUS_RELEASED, $lotA->fresh()->status);
+        $this->getJson($impact.'?q=lot-stop')->assertOk()->assertJsonPath('data.lots.0.is_stopped', false);
+        $this->getJson($impact.'?lot_number=lot-stop-a')->assertOk()->assertJsonPath('data.active_stop', null)
+            ->assertJsonPath('data.history.0.id', $stop['id']);
 
         // Domain edge: preparing signature on already released stop returns 409
         $this->postJson(self::API.'/quality/holds/clear/signature', ['stop_id' => $stop['id'], 'reason' => 'Again'])->assertConflict();
@@ -505,7 +712,6 @@ class MesUncoveredEndpointsBffTest extends TestCase
         // Domain edge: scrap approval date before unit launch date fails (422)
         $scrapPayload = [
             'unit_id' => $unitA,
-            'order_id' => $order->id,
             'approval_reference' => 'ECN-SCRAP-01',
             'approved_by_name' => 'Quality Manager',
             'approved_on' => today()->subDay()->toDateString(),
@@ -515,8 +721,11 @@ class MesUncoveredEndpointsBffTest extends TestCase
 
         // Happy path scrap
         $scrapPayload['approved_on'] = today()->toDateString();
+        $otherOrder = WorkOrder::factory()->create(['tenant_id' => $order->tenant_id, 'line_id' => $order->line_id]);
+        $this->postJson(self::API.'/quality/scrap', [...$scrapPayload, 'order_id' => $otherOrder->id])->assertNotFound();
         $this->postJson(self::API.'/quality/scrap', $scrapPayload)->assertCreated()
-            ->assertJsonPath('data.unit.status', SerialUnit::STATUS_SCRAPPED);
+            ->assertJsonPath('data.unit.status', SerialUnit::STATUS_SCRAPPED)->assertJsonPath('data.order_id', $order->id);
+        $this->postJson(self::API.'/quality/scrap', [...$scrapPayload, 'order_id' => $order->id])->assertCreated();
 
         // Conflicting second scrap reference fails (422)
         $this->postJson(self::API.'/quality/scrap', [...$scrapPayload, 'approval_reference' => 'ECN-OTHER'])
@@ -524,14 +733,24 @@ class MesUncoveredEndpointsBffTest extends TestCase
 
         // Replacement requires pmc (quality gets 403)
         $this->postJson(self::API.'/quality/scrap/replacement', ['unit_id' => $unitA, 'order_id' => $order->id])->assertForbidden();
-        $this->useFixtureRole('pmc')->postJson(self::API.'/quality/scrap/replacement', ['unit_id' => $unitA, 'order_id' => $order->id])
+        $this->useFixtureRole('pmc')->postJson(self::API.'/quality/scrap/replacement', ['serial' => 'QUAL-UNIT-A', 'order_id' => $otherOrder->id])
+            ->assertNotFound();
+        $this->postJson(self::API.'/quality/scrap/replacement', ['serial' => 'QUAL-UNIT-A'])
+            ->assertCreated()->assertJsonPath('data.order_id', $order->id);
+        $this->postJson(self::API.'/quality/scrap/replacement', ['unit_id' => $unitA])
             ->assertCreated()->assertJsonPath('data.order_id', $order->id);
 
         // 5. Salvage: approve (quality) -> remove (operator) -> release/reject (quality signature)
-        $this->useFixtureRole('quality')->postJson(self::API.'/quality/salvage', ['binding_id' => $bindingA->id, 'reason' => 'Pump reusable'])
+        $traveler = self::API."/orders/$order->id/traveler?unit_id=$unitA&tab=materials";
+        $this->useFixtureRole('quality')->getJson($traveler)->assertOk()->assertJsonStructure(['data' => ['materials' => ['*' => ['recovery']]]])
+            ->assertJsonPath('data.materials.0.recovery', null)->assertJsonPath('data.materials.1.recovery', null);
+        $this->postJson(self::API.'/quality/salvage', ['binding_id' => $bindingA->id, 'reason' => 'Pump reusable'])
             ->assertOk()->assertJsonPath('data.binding_id', $bindingA->id);
         $this->postJson(self::API.'/quality/salvage', ['binding_id' => $bindingB->id, 'reason' => 'Check pump B'])
             ->assertOk()->assertJsonPath('data.binding_id', $bindingB->id);
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.materials.0.recovery.binding_id', $bindingA->id)
+            ->assertJsonPath('data.materials.0.recovery.approval_reason', 'Pump reusable')->assertJsonPath('data.materials.0.recovery.removed_at', null)
+            ->assertJsonPath('data.materials.1.recovery.binding_id', $bindingB->id);
 
         // Quality cannot physically remove with `part` (403)
         $this->postJson(self::API.'/quality/salvage', [
@@ -556,6 +775,8 @@ class MesUncoveredEndpointsBffTest extends TestCase
             'part' => $lotB->lot_number,
             'reason' => 'Physical removal B',
         ])->assertOk();
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.materials.0.recovery.removed_by', $this->fixture['users']['operator']->id)
+            ->assertJsonPath('data.materials.0.recovery.decision', null)->assertJsonPath('data.materials.1.recovery.decision', null);
 
         // Salvage release signature -> creates recovered lot REC-{id}
         $relPayload = ['location' => 'CDU-R01', 'reason' => 'Passed salvage inspection'];
@@ -582,6 +803,9 @@ class MesUncoveredEndpointsBffTest extends TestCase
             'quality_challenge' => $rejChallenge,
             'quality_credential' => 'synthetic-test-password',
         ])->assertOk()->assertJsonPath('data.decision', 'rejected')->assertJsonPath('data.recovered_lot_id', null);
+        $this->getJson($traveler)->assertOk()->assertJsonPath('data.materials.0.recovery.decision', 'released')
+            ->assertJsonPath('data.materials.0.recovery.recovered_lot_id', $released['recovered_lot_id'])
+            ->assertJsonPath('data.materials.1.recovery.decision', 'rejected')->assertJsonPath('data.materials.1.recovery.recovered_lot_id', null);
 
         // Domain edge: re-deciding an already-decided salvage record fails (422)
         $againChallenge = $this->postJson(self::API."/quality/salvage/{$bindingB->id}/reject/signature", $rejPayload)->assertOk()->json('data.challenge');
@@ -602,7 +826,12 @@ class MesUncoveredEndpointsBffTest extends TestCase
         $this->actingAs($foreignQuality, 'web');
         $this->postJson(self::API.'/quality/holds/lot-stop', ['lot_id' => $lotA->id, 'reason' => 'Foreign'])->assertNotFound();
         $this->getJson(self::API.'/quality/holds/impact?lot_id='.$lotA->id)->assertNotFound();
+        $this->getJson($impact.'?lot_number=lot-stop-a')->assertNotFound();
+        $this->getJson($impact.'?q=lot-stop')->assertOk()->assertJsonCount(0, 'data.lots');
+        $this->getJson($impact.'?q=cdu-pump')->assertOk()->assertJsonCount(0, 'data.lots');
         $this->postJson(self::API.'/quality/scrap', $scrapPayload)->assertNotFound();
+        $this->postJson(self::API.'/quality/scrap/replacement', ['serial' => 'QUAL-UNIT-A'])->assertNotFound();
+        $this->getJson($traveler)->assertNotFound();
         $this->postJson(self::API.'/quality/salvage', ['binding_id' => $bindingA->id, 'reason' => 'Foreign'])->assertNotFound();
         $this->postJson(self::API."/quality/salvage/{$bindingA->id}/release/signature", $relPayload)->assertNotFound();
     }

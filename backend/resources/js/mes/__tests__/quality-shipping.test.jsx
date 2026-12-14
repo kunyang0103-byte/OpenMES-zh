@@ -86,6 +86,16 @@ async function submit(input) {
     await act(async () => input.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
 }
 
+async function fillAndSubmit(label, value) {
+    const input = field(label);
+    await change(input, value);
+    await submit(input);
+}
+
+function signatureChallenge() {
+    return { challenge: 'ch-1', expires_at: new Date(Date.now() + 60_000).toISOString(), methods: ['pin'] };
+}
+
 async function waitFor(find) {
     for (let attempts = 0; attempts < 40; attempts++) {
         const value = find();
@@ -496,7 +506,7 @@ describe('质量工作台', () => {
             if (path === `${quality}/holds`) return holds;
             if (path === `${quality}/holds/clear/signature`) {
                 sentPayload = body;
-                return { challenge: 'ch-1', expires_at: new Date(Date.now() + 60_000).toISOString(), methods: ['pin'] };
+                return signatureChallenge();
             }
             return {};
         });
@@ -510,6 +520,7 @@ describe('质量工作台', () => {
         await change(field('解冻原因'), '复核合格');
         await submit(field('解冻原因'));
         expect(sentPayload).toEqual({ hold_id: 19, serial: 'SN-CDU-19', reason: '复核合格' });
+        await fillAndSubmit('个人PIN', '1234');
 
         await click(button('解冻'));
         const modal2 = container.querySelector('dialog[open]');
@@ -522,6 +533,313 @@ describe('质量工作台', () => {
         expect(sentPayload).toEqual({
             hold_id: 19, serial: 'SN-CDU-19', disposition: 'concession', concession_ref: 'MRB-2026-09', reason: '研发签批让步',
         });
+    });
+
+    it('按冻结指引返工、认领、修复、复检后签字解冻，仅认领时需要回扫整机', async () => {
+        const station = { id: 18, code: 'W18', name: '装配工位' };
+        const hold = {
+            id: 19, kind: 'process_inspection', step_no: 10, step_name: '装配', reason: '压降超差',
+            order_id: 7, order_no: 'WO-07', unit_id: 12, serial: 'SN-12',
+            route_steps: [{ number: 5, name: '准备' }, { number: 10, name: '装配' }],
+            guidance_text: '请先处理压降超差', station_choices: [station],
+        };
+        let stage = 'open_rework';
+        mockApi(({ path }) => {
+            if (path === `${quality}/holds`) return [{ ...hold, guidance_stage: stage }];
+            if (path === `${quality}/rework`) stage = 'claim_rework';
+            if (path === `${quality}/rework/claim`) {
+                stage = 'repair_rework';
+                hold.station_choices = [{ id: 11, code: 'W11', name: '备用工位' }, station];
+                hold.claimed_station_id = station.id;
+            }
+            if (path === `${quality}/rework/repair`) stage = 'awaiting_reinspection';
+            if (path === `${quality}/holds/clear/signature`) return signatureChallenge();
+            if (path === `${quality}/holds/clear`) stage = 'cleared';
+            return {};
+        });
+        await mount(<HoldsReworkTab />);
+        expect(container.querySelector('a[href="/orders/7?unit_id=12"]').textContent).toBe('SN-12');
+        expect(container.textContent).toContain('检验 NG · 工序 10 装配');
+        expect(container.textContent).toContain(hold.guidance_text);
+        expect(button('解冻')).toBeUndefined();
+        expect(button('让步放行')).toBeUndefined();
+        expect(button('授权复测')).toBeUndefined();
+        await click(button('发起返工'));
+        expect(container.querySelector('dialog[open]').textContent).toContain('SN-12 · WO-07');
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        for (const label of ['返工工序', '复测工序']) {
+            expect(field(label).tagName).toBe('SELECT');
+            expect(field(label).value).toBe('10');
+            expect(field(label).selectedOptions[0].textContent).toBe('工序 10 · 装配');
+        }
+        await fillAndSubmit('原因 / 说明', '更换密封件');
+
+        await click(button('认领返工'));
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        expect(field('实际工位 ID')).toBeFalsy();
+        expect(field('实际工位').tagName).toBe('SELECT');
+        expect(field('实际工位').value).toBe('18');
+        expect(field('实际工位').selectedOptions[0].textContent).toBe('W18 · 装配工位');
+        await fillAndSubmit('回扫本台 SN / PSN', 'PSN-12');
+
+        await click(button('登记修复'));
+        expect(field('回扫本台 SN / PSN')).toBeFalsy();
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        expect(field('实际工位').value).toBe('18');
+        await fillAndSubmit('修复与换件说明', '已更换密封圈');
+
+        expect(container.querySelector('a.mes-button').getAttribute('href')).toBe('/orders/7?unit_id=12');
+        expect(container.textContent).toContain('去工位流转卡');
+        expect(button('签字解冻')).toBeUndefined();
+        expect(button('解冻')).toBeUndefined();
+        expect(button('授权复测')).toBeUndefined();
+        stage = 'ready_to_clear';
+        await click(button('刷新状态'));
+        await click(button('签字解冻'));
+        expect(field('处置方式')).toBeFalsy();
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        await fillAndSubmit('解冻原因', '复检通过');
+        await fillAndSubmit('个人PIN', '1234');
+        const clear = { hold_id: 19, serial: 'SN-12', reason: '复检通过' };
+        expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
+            { path: `${quality}/rework`, body: { serial: 'SN-12', step: 10, test_step: 10, reason: '更换密封件' } },
+            { path: `${quality}/rework/claim`, body: { serial: 'SN-12', station_id: 18, scanned_unit: 'PSN-12' } },
+            { path: `${quality}/rework/repair`, body: { serial: 'SN-12', station_id: 18, reason: '已更换密封圈' } },
+            { path: `${quality}/holds/clear/signature`, body: clear },
+            { path: `${quality}/holds/clear`, body: { ...clear, quality_challenge: 'ch-1' } },
+        ]);
+    });
+
+    it('待返工时让步放行锁定处置方式，带入本台条码及审批单号', async () => {
+        mockApi(({ path }) => path === `${quality}/holds` ? [{
+            id: 23, kind: 'ipqc', step_no: 5, serial: 'PSN-12', order_id: 7, unit_id: 12,
+            guidance_stage: 'open_rework', allow_concession: true,
+        }] : signatureChallenge());
+        await mount(<HoldsReworkTab />);
+        expect(button('解冻')).toBeUndefined();
+        await click(button('让步放行'));
+        expect(field('处置方式')).toBeFalsy();
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        expect(field('让步审批单号').required).toBe(true);
+        await change(field('让步审批单号'), 'MRB-23');
+        await fillAndSubmit('解冻原因', '已获批准');
+        expect(requests.at(-1).body).toEqual({
+            hold_id: 23, serial: 'PSN-12', reason: '已获批准', disposition: 'concession', concession_ref: 'MRB-23',
+        });
+    });
+
+    it('仅对有待复核失败报告的测试冻结开放授权复测，并带入报告对应工序', async () => {
+        const hold = { id: 24, kind: 'test', guidance_stage: 'authorize_retest', order_id: 7, unit_id: 12, serial: 'SN-12', step_no: 8 };
+        const report = { id: 41, step: 8 };
+        mockApi(({ path }) => path === `${quality}/holds` ? [
+            { ...hold, id: 21, kind: 'process_inspection', guidance_stage: 'open_rework' },
+            { ...hold, id: 22, failed_report: null },
+            { ...hold, id: 23, failed_report: { ...report, reviewed_at: '2026-12-01' } },
+            { ...hold, failed_report: report },
+        ] : signatureChallenge());
+        await mount(<HoldsReworkTab />);
+        const rows = [...container.querySelectorAll('table[aria-label="活动冻结"] tbody tr')];
+        expect(rows.map((row) => row.textContent.includes('授权复测'))).toEqual([false, false, false, true]);
+        await click(button('授权复测'));
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        expect(field('失败测试工序号')).toBeFalsy();
+        expect(field('失败测试报告 ID')).toBeFalsy();
+        expect(field('失败测试报告').selectedOptions[0].textContent).toBe('工序 8 · 报告 #41');
+        await fillAndSubmit('原因 / 说明', '复核测试条件');
+        expect(requests.at(-1)).toMatchObject({
+            path: `${quality}/rework/authorize-retest/signature`,
+            body: { serial: 'SN-12', step: 8, report_id: 41, reason: '复核测试条件' },
+        });
+    });
+
+    it('按查到的整机状态展示下一步操作，切换失败报告时一起切换工序', async () => {
+        let work = { id: 30, status: 'open', target_step: 1, test_step: 2 };
+        mockApi(({ path }) => {
+            if (path === `${quality}/holds`) return [];
+            if (path === `${base}/trace/search`) return { unit: { id: 12, psn: 'PSN-12', order_id: 7, status: 'blocked' } };
+            if (path === `${base}/orders/7/traveler`) return {
+                order: { order_no: 'WO-07' }, reworks: work ? [work] : [],
+                steps: [{ number: 1, station_choices: [18] }], workstations: [{ id: 18, code: 'W18', name: '装配' }],
+                test_reports: [
+                    { step: 2, reports: [{ id: 32, failure_hold_id: 7 }, { id: 33, failure_hold_id: 8, reviewed_at: '2026-12-01' }] },
+                    { step: 4, reports: [{ id: 65, failure_hold_id: 9 }, { id: 66, failure_hold_id: null }] },
+                ],
+            };
+            if (path === `${quality}/rework/claim`) work = { ...work, status: 'claimed' };
+            if (path.endsWith('/signature')) return signatureChallenge();
+            return {};
+        });
+        await mount(<HoldsReworkTab />);
+        await fillAndSubmit('查询整机 SN / PSN', 'PSN-12');
+        expect(button('发起返工')).toBeUndefined();
+        expect(button('授权复测')).toBeUndefined();
+        await click(button('认领返工'));
+        expect(field('实际工位').selectedOptions[0].textContent).toBe('W18 · 装配');
+        await fillAndSubmit('回扫本台 SN / PSN', 'PSN-12');
+        expect(button('登记修复')).toBeTruthy();
+        expect(button('认领返工')).toBeUndefined();
+        work = null;
+        await change(field('查询整机 SN / PSN'), 'PSN-13');
+        expect(button('登记修复')).toBeUndefined();
+        await change(field('查询整机 SN / PSN'), 'PSN-12');
+        await click(button('查看返工记录'));
+        await click(button('授权复测'));
+        expect([...field('失败测试报告').options].map((option) => option.value)).toEqual(['32', '65']);
+        await change(field('失败测试报告'), '65');
+        await fillAndSubmit('原因 / 说明', '确认复测');
+        expect(requests.at(-1).body).toEqual({ serial: 'PSN-12', step: 4, report_id: 65, reason: '确认复测' });
+    });
+
+    it('从整机报废、补投到部件回收放行，全程使用当前工单、绑定和库位', async () => {
+        let unit = { id: 12, order_id: 7, sn: 'SN-12', status: 'in_production' };
+        let recovery = null;
+        const bins = [{ code: 'A-01', name: '可用区', warehouse_name: '原料仓' }];
+        mockApi(({ path, body }) => {
+            if (path === `${quality}/holds`) return Response.json({ ok: true, data: [], meta: { last_page: 1, recovery_bins: bins } });
+            if (path === `${base}/trace/search`) return { unit };
+            if (path === `${base}/orders/7/traveler`) return {
+                order: { order_no: 'WO-07' }, materials: [
+                    { id: 51, identifier: 'PART-51', material: { code: 'M-1', name: '阀体' }, recovery, unbound_at: recovery?.removed_at },
+                    { id: 52, identifier: 'PART-52', unbound_at: '2026-12-01' },
+                ],
+            };
+            if (path === `${quality}/scrap`) {
+                unit = { ...unit, status: 'scrapped' };
+                return { unit, order_id: unit.order_id };
+            }
+            if (path === `${quality}/salvage`) {
+                recovery = body.part ? { ...recovery, removed_at: '2026-12-02' } : { id: 81, approved_at: '2026-12-01' };
+                return recovery;
+            }
+            if (path.endsWith('/signature')) return signatureChallenge();
+            if (path === `${quality}/salvage/51/release`) {
+                recovery = { ...recovery, decided_at: '2026-12-03', decision: 'released', recovered_lot_id: 3 };
+                return recovery;
+            }
+            return {};
+        });
+        await mount(<HoldsReworkTab />);
+        expect(button('批准拆件回收')).toBeUndefined();
+        expect(button('登记拆件')).toBeUndefined();
+        await fillAndSubmit('查询整机 SN / PSN', 'SN-12');
+        expect(button('PMC 授权补投').disabled).toBe(true);
+        await click(button('登记整机报废'));
+        expect(field('工单 ID')).toBeFalsy();
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        expect(container.querySelector('dialog[open]').textContent).toContain('SN-12 · WO-07');
+        await change(field('企业报废批准编号'), 'SCR-07');
+        await change(field('企业批准人'), '审批员');
+        await change(field('批准日期'), '2026-12-01');
+        await fillAndSubmit('原因 / 说明', '整机损坏');
+        expect(button('登记整机报废').disabled).toBe(true);
+        expect(button('发起返工')).toBeUndefined();
+        await click(button('PMC 授权补投'));
+        expect(field('工单 ID')).toBeFalsy();
+        expect(field('整机 SN / PSN')).toBeFalsy();
+        await click(container.querySelector('dialog[open] button[type="submit"]'));
+
+        const table = container.querySelector('table[aria-label="报废整机部件"]');
+        expect(table.querySelectorAll('tbody button')).toHaveLength(1);
+        await click(button('批准拆件回收'));
+        expect(field('部件绑定 ID')).toBeFalsy();
+        await fillAndSubmit('原因 / 说明', '允许拆件');
+        await click(button('登记拆件'));
+        expect(container.querySelector('dialog[open]').textContent).toContain('M-1 阀体 · PART-51');
+        expect(field('部件绑定 ID')).toBeFalsy();
+        await change(field('回扫拆下件条码'), 'PART-51');
+        await fillAndSubmit('原因 / 说明', '拆件完成');
+        expect(button('质量拒收')).toBeTruthy();
+        await click(button('质量放行'));
+        expect(field('部件绑定 ID')).toBeFalsy();
+        expect(field('可用物料库位').tagName).toBe('SELECT');
+        await change(field('可用物料库位'), 'A-01');
+        expect(field('可用物料库位').selectedOptions[0].textContent).toBe('A-01 · 可用区（原料仓）');
+        await fillAndSubmit('原因 / 说明', '检验合格');
+        await fillAndSubmit('个人PIN', '1234');
+        expect(container.textContent).toContain('已放行 REC-81');
+        expect(button('质量放行')).toBeUndefined();
+        expect(button('质量拒收')).toBeUndefined();
+        expect(requests.filter(({ method }) => method === 'POST')).toMatchObject([
+            { path: `${quality}/scrap`, body: { serial: 'SN-12', order_id: 7, approval_reference: 'SCR-07' } },
+            { path: `${quality}/scrap/replacement`, body: { serial: 'SN-12', order_id: 7 } },
+            { path: `${quality}/salvage`, body: { binding_id: 51, reason: '允许拆件' } },
+            { path: `${quality}/salvage`, body: { binding_id: 51, part: 'PART-51', reason: '拆件完成' } },
+            { path: `${quality}/salvage/51/release/signature`, body: { location: 'A-01', reason: '检验合格' } },
+            { path: `${quality}/salvage/51/release`, body: { location: 'A-01', quality_challenge: 'ch-1' } },
+        ]);
+    });
+
+    it('无候选库位时可扫库位，选择质量拒收后无需库位且不再开放操作', async () => {
+        const recovery = { id: 81, removed_at: '2026-12-02' };
+        mockApi(({ path }) => {
+            if (path === `${quality}/holds`) return [];
+            if (path === `${base}/trace/search`) return { unit: { id: 12, order_id: 7, sn: 'SN-12', status: 'scrapped' } };
+            if (path === `${base}/orders/7/traveler`) return { materials: [{ id: 51, identifier: 'PART-51', unbound_at: recovery.removed_at, recovery }] };
+            if (path === `${quality}/salvage/51/reject/signature`) return signatureChallenge();
+            if (path === `${quality}/salvage/51/reject`) {
+                recovery.decision = 'rejected';
+                recovery.decided_at = '2026-12-03';
+            }
+            return recovery;
+        });
+        await mount(<HoldsReworkTab />);
+        await fillAndSubmit('查询整机 SN / PSN', 'SN-12');
+        await click(button('质量放行'));
+        expect(field('可用物料库位').classList.contains('mes-input--scanner')).toBe(true);
+        await click(container.querySelector('dialog[open] button[aria-label="关闭"]'));
+        await click(button('质量拒收'));
+        expect(field('可用物料库位')).toBeFalsy();
+        await fillAndSubmit('原因 / 说明', '阀体开裂');
+        expect(requests.at(-1).body).toEqual({ reason: '阀体开裂' });
+        await fillAndSubmit('个人PIN', '1234');
+        expect(container.textContent).toContain('已拒收');
+        expect(button('质量放行')).toBeUndefined();
+        expect(button('质量拒收')).toBeUndefined();
+    });
+
+    it('未查询整机时补投只需扫描整机条码，由服务端解析工单', async () => {
+        mockApi(({ path }) => path === `${quality}/holds` ? [] : {});
+        await mount(<HoldsReworkTab />);
+        await click(button('PMC 授权补投'));
+        expect(field('工单 ID')).toBeFalsy();
+        await fillAndSubmit('整机 SN / PSN', 'PSN-012');
+        expect(requests.find(({ method }) => method === 'POST').body).toEqual({ serial: 'PSN-012' });
+    });
+
+    it('追查批次先精确查询，仅在未找到时检索候选物料，按所选批次加载影响范围', async () => {
+        const label = '物料批次号 / 物料关键词';
+        const path = `${quality}/holds/impact`;
+        const lots = [
+            { id: 7, lot_number: 'LOT-7', material: { code: 'M-1', name: '阀体' }, is_stopped: false },
+            { id: 8, lot_number: 'LOT-8', material: { code: 'M-1', name: '阀体' }, is_stopped: true },
+        ];
+        mockApi(({ path: requested, query }) => {
+            if (requested === `${quality}/holds`) return [];
+            if (requested !== path) throw new Error(`意外请求 ${requested}`);
+            if (query.get('lot_number') === 'LOT-7') return { lot: lots[0], affected_units: [] };
+            if (query.get('lot_number') === '阀体 + 1') return Response.json({ message: '未找到批次' }, { status: 404 });
+            if (query.has('q')) return { lots };
+            if (query.get('lot_id') === '8') return { lot: lots[1], active_stop: { id: 3 }, affected_units: [{ id: 12, sn: 'SN-12', status: 'shipped' }] };
+            return Response.json({ message: '无权访问' }, { status: 403 });
+        });
+        await mount(<HoldsReworkTab />);
+        await click(button('批次停用与影响范围追查'));
+        expect(field('物料批次 ID')).toBeFalsy();
+        expect(field(label).type).toBe('text');
+        expect(field(label).placeholder).toBe('扫描批次号 LOT-... 或输入物料编码搜索');
+        await fillAndSubmit(label, 'LOT-7');
+        expect(button('停用批次')).toBeTruthy();
+        await fillAndSubmit(label, '阀体 + 1');
+        expect(button('LOT-7 · M-1 阀体 · 正常')).toBeTruthy();
+        await click(button('LOT-8 · M-1 阀体 · 已停用'));
+        expect(container.textContent).toContain('SN-12');
+        expect(button('解冻批次')).toBeTruthy();
+        await fillAndSubmit(label, 'LOT-9');
+        expect(container.textContent).toContain('无权访问');
+        expect(button('解冻批次')).toBeUndefined();
+        expect(requests.filter((request) => request.path === path).map(({ query }) => Object.fromEntries(query))).toEqual([
+            { lot_number: 'LOT-7' }, { lot_number: '阀体 + 1' }, { q: '阀体 + 1' }, { lot_id: '8' }, { lot_number: 'LOT-9' },
+        ]);
     });
 });
 
