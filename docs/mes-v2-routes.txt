@@ -280,6 +280,7 @@ POST /api/mes/v1/engineering/lines/{line}/toggle-active App\Http\Controllers\Api
 POST /api/mes/v1/engineering/lines/{line}/workstations App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationStore
 POST /api/mes/v1/engineering/material-types App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@storeMaterialType
 POST /api/mes/v1/engineering/materials App\Http\Controllers\Api\Mes\Engineering\BomController@materialStore
+POST /api/mes/v1/engineering/materials/batch-tracking App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@batchTracking
 POST /api/mes/v1/engineering/materials/{material}/toggle-active App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@toggleMaterial
 POST /api/mes/v1/engineering/operation-templates App\Http\Controllers\Api\Mes\Engineering\StandardActionController@operationStore
 POST /api/mes/v1/engineering/products App\Http\Controllers\Api\Mes\Engineering\ProductController@store

@@ -39,6 +39,16 @@ class BomController extends Controller
     public function materials(ListRequest $request): JsonResponse
     {
         $query = Material::where('tenant_id', $request->user()->tenant_id)->orderBy('code')->orderBy('id');
+        $trackingType = $request->query('tracking_type');
+        if (in_array($trackingType, ['none', 'batch', 'serial'], true)) {
+            $query->where('tracking_type', $trackingType);
+        }
+        $typeId = $request->query('material_type_id');
+        if ($typeId === '0' || $typeId === 0) {
+            $query->whereNull('material_type_id');
+        } elseif (is_numeric($typeId) && (int) $typeId > 0) {
+            $query->where('material_type_id', (int) $typeId);
+        }
 
         return Api::page($request->paginate($request->filter($query)), $this->material(...));
     }
@@ -150,6 +160,11 @@ class BomController extends Controller
             }
             if (isset($data['product_type_id'])) {
                 $data['material_id'] = null;
+            }
+            if (array_key_exists('template_step_id', $data)) {
+                $extra = $item->extra_data ?? [];
+                unset($extra['snapshot_steps']);
+                $data['extra_data'] = $extra ?: null;
             }
             $this->bom->updateItem($item, $data);
 
@@ -350,6 +365,7 @@ class BomController extends Controller
         return $template->bomItems()->getQuery()->with([
             'material' => fn ($materials) => $materials->where('tenant_id', $template->tenant_id),
             'productType' => fn ($products) => $products->where('tenant_id', $template->tenant_id),
+            'templateStep' => fn ($steps) => $steps->where('process_template_id', $template->id)->select('id', 'step_number', 'name'),
         ])->orderBy('sort_order')->orderBy('id');
     }
 
@@ -376,6 +392,8 @@ class BomController extends Controller
     private function item(BomItem $item): array
     {
         return $item->only('id', 'process_template_id', 'template_step_id', 'quantity_per_unit', 'per', 'consumed_at', 'supply_mode', 'sort_order', 'notes') + [
+            'template_step' => $item->templateStep?->only('id', 'step_number', 'name'),
+            'snapshot_steps' => $item->extra_data['snapshot_steps'] ?? [],
             'effective_supply_mode' => $item->effectiveSupplyMode(),
             'material_id' => $item->material?->id, 'material' => $item->material?->only('id', 'code', 'name', 'tracking_type'),
             'product_type_id' => $item->productType?->id, 'product_type' => $item->productType?->only('id', 'code', 'name'),

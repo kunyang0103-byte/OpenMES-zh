@@ -26,9 +26,14 @@ const errorFields = {
     supply_mode: '供料与绑定方式',
 };
 
-export function SupplyModeBadge({ mode }) {
-    if (mode === 'factory_bind') return <Badge tone="teal">核心件 · 逐台绑码</Badge>;
-    if (mode === 'factory_consumable') return <Badge tone="neutral">一般件 · 发料免绑码</Badge>;
+export function bindingLabel(trackingType) {
+    return trackingType === 'serial' ? '核心件 · 逐件绑 SN' : '批次件 · 逐台绑批';
+}
+
+export function SupplyModeBadge({ mode, trackingType }) {
+    if (mode === 'factory_bind') return <Badge tone={trackingType === 'serial' ? 'teal' : 'info'}>{bindingLabel(trackingType)}</Badge>;
+    if (mode === 'factory_consumable' || mode === 'issue_exempt') return <Badge tone="neutral">一般件 · 发料免绑码</Badge>;
+    if (mode === 'consume_only') return <Badge tone="neutral">一般件 · 领用耗材</Badge>;
     if (mode === 'supplier_provided') return <Badge tone="info">供应商随件 · 免发料</Badge>;
     return '自动';
 }
@@ -97,10 +102,13 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
                 : item.material_id ? `物料 #${item.material_id}` : `子产品 #${item.product_type_id}`;
         } },
         { key: 'quantity', label: '用量', numeric: true, value: ({ item }) => item?.quantity_per_unit },
-        { key: 'step', label: '工序', sortable: false, render: ({ item }) => (
-            steps.find(({ id }) => id === item?.template_step_id)?.number ?? item?.template_step_id ?? '—'
-        ) },
-        { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => item ? <SupplyModeBadge mode={item.supply_mode} /> : '—' },
+        { key: 'step', label: '工序', sortable: false, render: ({ item }) => {
+            const step = steps.find(({ id }) => id === item?.template_step_id);
+            return step?.step_number ?? step?.number ?? item?.template_step_id ?? '—';
+        } },
+        { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => item ? (
+            <SupplyModeBadge mode={item.supply_mode} trackingType={materials.find(({ id }) => id === item.material_id)?.tracking_type} />
+        ) : '—' },
         { key: 'errors', label: '错误详情', sortable: false, render: ({ errors }) => (
             Object.entries(errors ?? {}).map(([field, messages]) => (
                 <p key={field} className="text-sm text-red-800">{errorFields[field] ?? field} · {messages.join('；')}</p>

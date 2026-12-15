@@ -6,8 +6,10 @@ use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
+use App\Models\TemplateStep;
+use App\Models\Workstation;
 use App\Services\Execution\RouteDesignService;
-use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -49,9 +51,12 @@ class TemplateBomSyncService
                 throw ValidationException::withMessages(['revision_id' => '所选产品版本没有 ERP BOM 快照。']);
             }
             $route = $routes->first();
+            $definition = $route ? RouteDesignService::definition($route) : [];
+            $routeSteps = $route && $route->version > 0 && $route->frozen
+                ? (RouteDesignService::frozen($route)['steps'] ?? $definition['steps'] ?? [])
+                : ($definition['steps'] ?? []);
             // Only the definition retains the ERP key when a route reassigns an installation step.
-            $assignments = $route ? (RouteDesignService::definition($route)['bom'] ?? []) : [];
-            $overrides = collect($assignments)->pluck('supply_mode', 'key');
+            $overrides = collect($definition['bom'] ?? [])->pluck('supply_mode', 'key');
             $rows = array_map(function (array $row) use ($overrides) {
                 $key = 'm'.self::materialId($row).'_s'.($row['step'] ?? '');
 
@@ -64,12 +69,12 @@ class TemplateBomSyncService
             if (! $route) {
                 throw ValidationException::withMessages(['version' => '所选产品版本没有试制路线 BOM。']);
             }
-            $rows = self::trialRows($route);
+            ['steps' => $routeSteps, 'rows' => $rows] = self::trialSnapshot($route);
             $resolvedVersion = (int) $route->version;
             $sourceLabel .= $resolvedVersion === 0 ? '试制路线草稿' : "试制路线 V{$resolvedVersion}";
         }
 
-        return $this->syncRows($template, $rows, $mode, $allowEmpty) + [
+        return $this->syncRows($template, $rows, $mode, $allowEmpty, $routeSteps) + [
             'source' => $source, 'revision_id' => $revision->id, 'version' => $resolvedVersion, 'source_label' => $sourceLabel,
         ];
     }
@@ -89,11 +94,16 @@ class TemplateBomSyncService
     /** Reuse the same step resolution for the snapshot preview and the write. */
     public static function trialRows(object $route): array
     {
+        return self::trialSnapshot($route)['rows'];
+    }
+
+    private static function trialSnapshot(object $route): array
+    {
         $draft = (int) $route->version === 0;
         $snapshot = $draft ? RouteDesignService::definition($route) : RouteDesignService::frozen($route);
         $steps = collect($snapshot['steps'] ?? [])->keyBy($draft ? 'id' : 'number');
 
-        return array_map(function (array $row) use ($draft, $steps) {
+        $rows = array_map(function (array $row) use ($draft, $steps) {
             $key = $row[$draft ? 'step_id' : 'step'] ?? null;
             $step = $key === null ? null : $steps->get($key);
 
@@ -104,6 +114,8 @@ class TemplateBomSyncService
                 'supply_mode' => ($row['supply_mode'] ?? null) ?: BomItem::SUPPLY_FACTORY_BIND,
             ];
         }, $snapshot['bom'] ?? []);
+
+        return ['steps' => $snapshot['steps'] ?? [], 'rows' => $rows];
     }
 
     public static function materialId(array $row): ?int
@@ -116,13 +128,50 @@ class TemplateBomSyncService
         return filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?: null;
     }
 
-    private function aggregate(ProcessTemplate $template, array $rows, Collection $materials): array
+    /** The template lock serializes inserts. Existing steps, including manual edits, always win. */
+    private function syncTemplateSteps(ProcessTemplate $template, array $routeSteps): array
     {
-        $steps = $template->steps()->get(['id', 'step_number', 'name']);
-        $byNumber = $steps->pluck('id', 'step_number');
-        $byName = $steps->groupBy(fn ($step) => self::normalizeName($step->name))
+        $steps = $template->steps()->get(['id', 'step_number', 'name', 'kind', 'workstation_id'])->keyBy('step_number');
+        $missing = [];
+        foreach ($routeSteps as $step) {
+            $number = (int) ($step['number'] ?? $step['step_number'] ?? 0);
+            if ($number < 1 || $steps->has($number) || isset($missing[$number])) {
+                continue;
+            }
+            $station = $step['station'] ?? $step['station_id'] ?? $step['workstation_id'] ?? null;
+            $missing[$number] = [
+                'step_number' => $number,
+                'name' => trim($step['name'] ?? '') ?: "工序 {$number}",
+                'kind' => TemplateStep::KIND_PRODUCTION,
+                'workstation_id' => filter_var($station, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) ?: null,
+            ];
+        }
+        ksort($missing, SORT_NUMERIC);
+        // Also mask inaccessible workstation IDs on legacy steps without writing back to those steps.
+        $stationIds = array_filter([...$steps->pluck('workstation_id')->all(), ...array_column($missing, 'workstation_id')]);
+        $stations = $stationIds ? Workstation::where('tenant_id', $template->tenant_id)
+            ->whereHas('line', fn ($lines) => $lines->where('tenant_id', $template->tenant_id))
+            ->whereIn('id', array_unique($stationIds))->orderBy('id')
+            ->when($missing, fn ($query) => $query->sharedLock())->pluck('id', 'id') : collect();
+        foreach ($missing as $number => $attributes) {
+            $attributes['workstation_id'] = $stations->get($attributes['workstation_id']);
+            // template_steps inherits tenant ownership through process_template_id.
+            $steps->put($number, $template->steps()->create($attributes));
+        }
+
+        $byNumber = $steps->sortKeys()->map(fn (TemplateStep $step) => [
+            ...$step->only('id', 'step_number', 'name', 'kind'),
+            'workstation_id' => $stations->get($step->workstation_id),
+        ]);
+
+        return [$byNumber, count($missing)];
+    }
+
+    private function aggregate(ProcessTemplate $template, array $rows, Collection $materials, Collection $steps): array
+    {
+        $byName = $steps->groupBy(fn ($step) => self::normalizeName($step['name']))
             ->filter(fn ($group, $name) => $name !== '' && $group->count() === 1)
-            ->map(fn ($group) => $group->first()->id);
+            ->map(fn ($group) => $group->first()['step_number']);
 
         $skipped = ['missing_material' => 0, 'cycle' => 0, 'zero_qty' => 0];
         $cycles = [];
@@ -153,13 +202,18 @@ class TemplateBomSyncService
                 continue;
             }
 
-            $stepId = $byNumber->get($row['step'] ?? null) ?? $byName->get(self::normalizeName($row['step_name'] ?? ''));
             $items[$id] ??= [
-                'quantity_per_unit' => 0, 'template_step_id' => $stepId, 'supply_mode' => null, 'sort_order' => count($items),
+                'quantity_per_unit' => 0, 'snapshot_steps' => [], 'supply_mode' => null, 'sort_order' => count($items),
             ];
             $items[$id]['quantity_per_unit'] += $qty;
-            if ($items[$id]['template_step_id'] !== $stepId) {
-                $items[$id]['template_step_id'] = null;
+            $number = (int) ($row['step'] ?? $byName->get(self::normalizeName($row['step_name'] ?? '')));
+            if ($number > 0) {
+                $items[$id]['snapshot_steps'][$number] ??= [
+                    'step_number' => $number,
+                    'step_name' => $row['step_name'] ?? $steps->get($number)['name'] ?? "工序 {$number}",
+                    'qty' => 0,
+                ];
+                $items[$id]['snapshot_steps'][$number]['qty'] += $qty;
             }
             if ((self::PRIORITY[$rowMode] ?? 0) > (self::PRIORITY[$items[$id]['supply_mode']] ?? 0)) {
                 $items[$id]['supply_mode'] = $rowMode;
@@ -176,24 +230,34 @@ class TemplateBomSyncService
         return [$items, $skipped];
     }
 
-    private function syncRows(ProcessTemplate $template, array $rows, string $mode, bool $allowEmpty): array
+    private function syncRows(ProcessTemplate $template, array $rows, string $mode, bool $allowEmpty, array $routeSteps = []): array
     {
+        [$steps, $stepsCreated] = $this->syncTemplateSteps($template, $routeSteps);
         $materialIds = array_unique(array_filter(array_map(self::materialId(...), $rows)));
         $materials = Material::where('tenant_id', $template->tenant_id)->whereIn('id', $materialIds)->get()->keyBy('id');
-        [$items, $skipped] = $this->aggregate($template, $rows, $materials);
-        if (! $items) {
-            if (! $allowEmpty) {
-                throw ValidationException::withMessages(['bom' => '所选快照中没有可同步的有效物料行。']);
-            }
-
-            return ['created' => 0, 'updated' => 0, 'removed' => 0, 'skipped' => $skipped, 'synced_ids' => []];
+        [$items, $skipped] = $this->aggregate($template, $rows, $materials, $steps);
+        if (! $items && ! $allowEmpty) {
+            throw ValidationException::withMessages(['bom' => '所选快照中没有可同步的有效物料行。']);
         }
 
         $created = $updated = $removed = 0;
         $syncedIds = [];
+        $stepMap = $steps->pluck('id', 'step_number');
         $existing = $template->bomItems()->whereNotNull('material_id')->get()->keyBy('material_id');
         foreach ($items as $id => $fields) {
             $item = $existing->get($id);
+            $breakdown = $fields['snapshot_steps'];
+            unset($fields['snapshot_steps']);
+            $extra = $item?->extra_data ?? [];
+            unset($extra['snapshot_steps']);
+            $fields['template_step_id'] = count($breakdown) === 1 ? $stepMap->get(array_key_first($breakdown)) : null;
+            if (count($breakdown) > 1) {
+                ksort($breakdown, SORT_NUMERIC);
+                $extra['snapshot_steps'] = array_map(fn ($step) => [
+                    ...$step, 'qty' => round($step['qty'], 4),
+                ], array_values($breakdown));
+            }
+            $fields['extra_data'] = $extra ?: null;
             if ($item) {
                 $item->update($fields);
                 $updated++;
@@ -206,13 +270,17 @@ class TemplateBomSyncService
             }
             $syncedIds[] = $item->id;
         }
-        if ($mode === 'replace') {
+        if ($items && $mode === 'replace') {
             $stale = $existing->whereNull('product_type_id')->whereNotIn('material_id', array_keys($items));
             $stale->each->delete();
             $removed = $stale->count();
         }
 
-        return compact('created', 'updated', 'removed', 'skipped') + ['synced_ids' => $syncedIds];
+        return compact('created', 'updated', 'removed', 'skipped') + [
+            'synced_ids' => $syncedIds,
+            'steps_created' => $stepsCreated,
+            'steps' => $steps->values()->all(),
+        ];
     }
 
     private static function normalizeName(string $name): string

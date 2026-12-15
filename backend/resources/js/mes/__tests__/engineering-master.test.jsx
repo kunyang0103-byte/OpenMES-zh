@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
+import MaterialsPage from '../pages/engineering/MaterialsPage.jsx';
 import ProductsPage from '../pages/engineering/ProductsPage.jsx';
 import LinesWorkstationsPage from '../pages/engineering/LinesWorkstationsPage.jsx';
 
@@ -69,16 +70,13 @@ async function mount(Page, routes = {}, permissions = ['execution.engineer']) {
         }
         return Response.json({ ok: true, data: handler });
     }));
-    await act(async () => root.render(
-        <MemoryRouter basename="/mes" initialEntries={['/mes/engineering/master']}>
-            <AuthProvider>
-                <Routes>
-                    <Route path="/engineering/master" element={<Page />} />
-                    <Route path="/engineering/routes/42" element={<h1>版本 B.1 工艺路线</h1>} />
-                </Routes>
-            </AuthProvider>
-        </MemoryRouter>,
-    ));
+    const router = createMemoryRouter([
+        { path: '/engineering/master', element: <Page /> },
+        { path: '/engineering/materials', element: <MaterialsPage /> },
+        { path: '/engineering/routes/42', element: <h1>版本 B.1 工艺路线</h1> },
+    ], { basename: '/mes', initialEntries: ['/mes/engineering/master'] });
+    await act(async () => root.render(<AuthProvider><RouterProvider router={router} /></AuthProvider>));
+    return router;
 }
 
 async function find(predicate, description) {
@@ -102,6 +100,15 @@ async function click(label, scope = container) {
     const target = await button(label, scope);
     expect(target.disabled).toBe(false);
     await act(async () => target.click());
+}
+
+async function openMaterials() {
+    const link = await bySelector('a[href="/mes/engineering/materials"]');
+    expect(link.textContent).toBe('物料主数据');
+    await act(async () => link.click());
+    await heading('物料主数据');
+    expect(container.querySelector('dialog[open]')).toBeNull();
+    return bySelector('table[aria-label="物料目录"]');
 }
 
 async function submit(scope, fields) {
@@ -189,11 +196,17 @@ describe('工程主数据', () => {
     });
 
     it('separates editable template BOM rows from formal ERP and trial route snapshots', async () => {
+        const pump = { ...material, code: 'PUMP', name: '循环泵', tracking_type: 'serial' };
         await mount(ProductsPage, {
-            [`GET ${bomPath}`]: [{ id: 1, material_id: 100, material, quantity_per_unit: '2.0000', scrap_percentage: 3, per: 'unit' }],
+            'GET /materials': [pump],
+            [`GET ${bomPath}`]: [{ id: 1, material_id: pump.id, material: pump, supply_mode: 'factory_bind', quantity_per_unit: '2.0000', scrap_percentage: 3, per: 'unit' }],
             [`GET ${bomPath}/snapshots`]: {
-                execution_boms: [{ source: 'erp', revision_id: 42, revision_code: 'B.1', source_ref: 'ERP-92', rows: [{ id: 100, code: 'SCREW', qty: 4, step: 10 }] }],
-                trial_route_boms: [{ source: 'trial', revision_id: 42, revision_code: 'B.1', version: 1, rows: [{ id: 100, code: 'SCREW', qty: 3, step: 10, supply_mode: 'factory_consumable' }] }],
+                execution_boms: [{ source: 'erp', revision_id: 42, revision_code: 'B.1', source_ref: 'ERP-92', rows: [
+                    { id: pump.id, code: pump.code, tracking_type: 'serial', qty: 4, step: 10, supply_mode: 'factory_bind' },
+                ] }],
+                trial_route_boms: [{ source: 'trial', revision_id: 42, revision_code: 'B.1', version: 1, rows: [
+                    { id: pump.id, code: pump.code, qty: 3, step: 10, supply_mode: 'factory_consumable' },
+                ] }],
             },
         });
         await click('管理 BOM');
@@ -202,6 +215,7 @@ describe('工程主数据', () => {
         expect(templateTab.getAttribute('aria-selected')).toBe('true');
         const details = await bySelector('table[aria-label="模板 BOM 明细"]');
         expect(details.textContent).toContain('2.0000');
+        expect(details.textContent).toContain('核心件 · 逐件绑 SN');
         expect((await button('新增 BOM 行', drawer)).disabled).toBe(false);
 
         await click('ERP / 试制路线 BOM 快照', drawer);
@@ -212,103 +226,45 @@ describe('工程主数据', () => {
         await heading('ERP BOM 快照');
         expect(panel.textContent).toContain('只读');
         expect(panel.textContent).toContain('ERP-92');
-        expect(panel.querySelector('table[aria-label="ERP BOM 快照"]').textContent).toContain('核心件 · 逐台绑码');
-        expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('SCREW');
+        expect(panel.querySelector('table[aria-label="ERP BOM 快照"]').textContent).toContain('核心件 · 逐件绑 SN');
+        expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain(pump.code);
         expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('一般件 · 发料免绑码');
         expect(textButton('新增 BOM 行', panel)).toBeUndefined();
     });
 
-    it('keeps all three material tabs read-only for quality readers', async () => {
-        await mount(ProductsPage, {
-            'GET /material-types': [{ id: 8, code: 'FIX', name: '紧固件' }],
-            'GET /unit-aliases': [{ id: 5, alias: '件', unit: 'pcs' }],
-        }, ['execution.quality']);
-        await click('物料主数据');
-        const drawer = await dialog('物料主数据');
-        expect(drawer.querySelector('li').textContent).toContain(material.code);
-        expect(drawer.querySelector('form[aria-label="快速创建物料"]')).toBeNull();
-        expect(drawer.querySelector('li button')).toBeNull();
-        for (const [tab, name] of [['物料分类', '紧固件'], ['计量单位别名', 'pcs']]) {
-            await click(tab, drawer);
-            expect(drawer.querySelector('table').textContent).toContain(name);
-            expect(drawer.querySelector('tbody button')).toBeNull();
-            expect(drawer.querySelector('[role="search"]').textContent).not.toContain('新建');
-        }
+    it('产品页允许质量人员通过链接查看物料，进入页面前不加载物料目录', async () => {
+        await mount(ProductsPage, {}, ['execution.quality']);
+        expect(fetch.mock.calls.some(([path]) => path.startsWith(base + '/materials'))).toBe(false);
+        const catalog = await openMaterials();
+        expect(catalog.textContent).toContain(material.code);
+        expect(catalog.querySelector('tbody button')).toBeNull();
+        expect(textButton('新建物料')).toBeUndefined();
     });
 
-    it.each([true, false])('quick-creates with a selected category or without one when lookup fails (%s)', async (available) => {
+    it('产品写入期间禁用物料入口，完成后恢复链接', async () => {
+        let finish;
+        const pending = new Promise((resolve) => { finish = resolve; });
+        await mount(ProductsPage, { 'POST /products/2/toggle-active': () => pending });
+        await click('停用产品');
+        expect(container.querySelector('a[href="/mes/engineering/materials"]')).toBeNull();
+        expect((await button('物料主数据')).disabled).toBe(true);
+        await act(async () => finish({ ...product, is_active: false }));
+        expect((await bySelector('a[href="/mes/engineering/materials"]')).textContent).toBe('物料主数据');
+    });
+
+    it('分类加载失败时仍可从产品页进入物料目录并新建未分类物料', async () => {
         const create = vi.fn(({ body }) => ({ id: 101, ...JSON.parse(body) }));
         await mount(ProductsPage, {
-            'GET /material-types': () => available ? [{ id: 8, code: 'FIX', name: '紧固件' }]
-                : Response.json({ message: '分类暂不可用' }, { status: 503 }),
+            'GET /material-types': () => Response.json({ message: '分类暂不可用' }, { status: 503 }),
             'POST /materials': create,
         });
-        await click('物料主数据');
-        const drawer = await dialog('物料主数据');
-        if (!available) expect(drawer.textContent).toContain('分类暂不可用');
-        await submit(drawer, { code: 'NUT', name: '螺母', ...(available && { material_type_id: '8' }) });
+        await openMaterials();
+        expect(container.textContent).toContain('分类暂不可用');
+        await click('新建物料');
+        await submit(await dialog('新建物料'), { code: 'NUT', name: '螺母' });
         expect(create).toHaveBeenCalledOnce();
-        const body = JSON.parse(create.mock.calls[0][0].body);
-        if (available) expect(body.material_type_id).toBe(8);
-        else expect(body).not.toHaveProperty('material_type_id');
-        expect(drawer.textContent).toContain('已创建 NUT');
-    });
-
-    it('edits a material and refreshes the category choices after switching drawer tabs', async () => {
-        let row = { ...material, material_type_id: 8, default_scrap_percentage: 2.5 };
-        let type = { id: 8, code: 'FIX', name: '紧固件' };
-        await mount(ProductsPage, {
-            'GET /materials': () => [row],
-            'GET /material-types': () => [type],
-            'GET /unit-aliases': [{ id: 5, alias: '件', unit: 'pcs' }],
-            'PUT /materials/100': ({ body }) => {
-                row = { ...row, ...JSON.parse(body) };
-                return row;
-            },
-        });
-        await click('物料主数据');
-        const drawer = await dialog('物料主数据');
-        expect(drawer.querySelector('li').textContent).toContain('紧固件');
-        await click('编辑', drawer);
-        const form = drawer.querySelector('form[aria-label="编辑物料"]');
-        expect(form.elements.default_scrap_percentage.value).toBe('2.5');
-        expect(form.elements.material_type_id.value).toBe('8');
-        await submit(drawer.querySelector('li'), { name: '新螺钉' });
-        expect(drawer.querySelector('li').textContent).toContain('新螺钉');
-        await click('物料分类', drawer);
-        expect(drawer.querySelector('table').textContent).toContain('紧固件');
-        type = { ...type, name: '标准紧固件' };
-        await click('计量单位别名', drawer);
-        expect(drawer.querySelector('table').textContent).toContain('pcs');
-        await click('物料目录', drawer);
-        expect(drawer.querySelector('select[name="material_type_id"]').textContent).toContain('标准紧固件');
-    });
-
-    it('toggles a material and keeps a rejected deletion visible in the confirmation dialog', async () => {
-        let row = material;
-        const remove = vi.fn(() => Response.json({
-            message: '删除失败', errors: { material: ['该物料仍被 BOM 明细引用，无法删除，请改为停用。'] },
-        }, { status: 422 }));
-        await mount(ProductsPage, {
-            'GET /materials': () => [row],
-            'POST /materials/100/toggle-active': () => {
-                row = { ...row, is_active: !row.is_active };
-                return row;
-            },
-            'DELETE /materials/100': remove,
-        });
-        await click('物料主数据');
-        const drawer = await dialog('物料主数据');
-        await click('停用', drawer);
-        expect(textButton('启用', drawer)).toBeTruthy();
-        await click('删除', drawer);
-        expect(remove).not.toHaveBeenCalled();
-        const confirmation = await dialog('删除物料');
-        await click('确认删除', confirmation);
-        expect(remove).toHaveBeenCalledOnce();
-        expect(confirmation.textContent).toContain('该物料仍被 BOM 明细引用');
-        await click('取消', confirmation);
-        expect(drawer.querySelector('li').textContent).toContain(material.code);
+        expect(JSON.parse(create.mock.calls[0][0].body)).not.toHaveProperty('material_type_id');
+        expect(container.textContent).toContain('已创建 NUT');
     });
 
     it('模板 BOM 显示追溯属性，支持手动指定、修改和恢复自动供料方式', async () => {
@@ -345,7 +301,7 @@ describe('工程主数据', () => {
         await select(drawer, '供料与绑定方式', 'factory_bind');
         await submit(drawer, { quantity_per_unit: '2' });
         expect(writes[0]).toMatchObject({ material_id: screw.id, supply_mode: 'factory_bind' });
-        expect(details.textContent).toContain('核心件 · 逐台绑码');
+        expect(details.textContent).toContain('批次件 · 逐台绑批');
         expect(details.textContent).toContain('手动');
 
         await click('编辑', details);
@@ -376,69 +332,7 @@ describe('工程主数据', () => {
         expect(JSON.parse(create.mock.calls[0][0].body)).toMatchObject({ product_type_id: subProduct.id, supply_mode: null });
     });
 
-    it('按追溯方式标记物料，行内修改后刷新物料目录并保留快速创建表单', async () => {
-        let items = [
-            { ...material, tracking_type: 'batch', description: '按批入库' },
-            { ...material, id: 101, code: 'PUMP', name: '循环泵', tracking_type: 'serial' },
-            { ...material, id: 102, code: 'WASHER', name: '垫圈', tracking_type: 'none' },
-        ];
-        const patch = vi.fn(({ body }) => {
-            items = [{ ...items[0], ...JSON.parse(body) }, ...items.slice(1)];
-            return items[0];
-        });
-        await mount(ProductsPage, { 'GET /materials': () => items, 'PATCH /materials/100': patch });
-        await click('物料主数据');
-        const catalog = await dialog('物料主数据');
-        const quickCreate = catalog.querySelector('form');
-        expect(quickCreate.getAttribute('aria-label')).toBe('快速创建物料');
-        expect(quickCreate.querySelector('option[value="serial"]').textContent).toBe('序列号（核心件，需逐件绑 SN）');
-        const list = await bySelector('section[aria-label="物料目录"] ul');
-        expect(list.querySelector('.mes-badge--teal').textContent).toBe('核心件 · 序列号 (SN)');
-        expect(list.textContent).toContain('一般件 · 批次');
-        expect(list.textContent).toContain('一般件 · 无需追溯');
-
-        const row = list.querySelector('[aria-label="编辑物料 SCREW"]').closest('li');
-        await click('编辑', row);
-        expect(row.querySelector('select[name="tracking_type"]').value).toBe('batch');
-        expect(row.querySelector('[name="description"]').value).toBe('按批入库');
-        await select(row, '启用状态', '0');
-        const changes = { name: '定位螺钉', unit_of_measure: '件', tracking_type: 'serial', description: '逐件绑码' };
-        await submit(row, changes);
-        expect(patch).toHaveBeenCalledTimes(1);
-        expect(JSON.parse(patch.mock.calls[0][0].body)).toEqual({ ...changes, is_active: false });
-        expect(catalog.querySelector('.mes-alert--ok').textContent).toBe('已更新 SCREW · 定位螺钉');
-        expect(row.querySelector('form')).toBeNull();
-        expect(row.textContent).toContain('定位螺钉');
-        expect(row.textContent).toContain('核心件 · 序列号 (SN)');
-        expect(row.textContent).toContain('停用');
-        expect(catalog.querySelector('form')).toBe(quickCreate);
-    });
-
-    it('修改物料校验失败时保留行内输入，取消时清除错误', async () => {
-        await mount(ProductsPage, {
-            'PATCH /materials/100': () => Response.json({ message: '物料追溯方式不可变更' }, { status: 422 }),
-        });
-        await click('物料主数据');
-        const row = await bySelector('section[aria-label="物料目录"] li');
-        await click('编辑', row);
-        await submit(row, { name: '试制螺钉', tracking_type: 'serial' });
-        expect(row.querySelector('[role="alert"]').textContent).toContain('物料追溯方式不可变更');
-        expect(row.querySelector('[name="name"]').value).toBe('试制螺钉');
-        await click('取消', row);
-        expect(row.querySelector('form')).toBeNull();
-        expect((await dialog('物料主数据')).textContent).not.toContain('物料追溯方式不可变更');
-    });
-
-    it('仅有质量读取权限时可查看追溯方式，不能创建或编辑物料', async () => {
-        await mount(ProductsPage, { 'GET /materials': [{ ...material, tracking_type: 'batch' }] }, ['execution.quality']);
-        await click('物料主数据');
-        const row = await bySelector('section[aria-label="物料目录"] li');
-        expect(row.textContent).toContain('一般件 · 批次');
-        expect(textButton('编辑', row)).toBeUndefined();
-        expect((await dialog('物料主数据')).querySelector('form')).toBeNull();
-    });
-
-    it('uses a quick-created material in an inline template BOM row and preserves it when editing quantities', async () => {
+    it('从物料目录新建物料后返回产品页，可在模板 BOM 选用并保留该物料', async () => {
         const washer = { id: 101, code: 'WASHER', name: '防松垫圈', unit_of_measure: 'pcs', is_active: true };
         let materials = [material];
         let rows = [];
@@ -449,7 +343,7 @@ describe('工程主数据', () => {
             rows = [{ ...rows[0], ...fields }];
             return rows[0];
         });
-        await mount(ProductsPage, {
+        const router = await mount(ProductsPage, {
             'GET /materials': () => materials,
             'POST /materials': ({ body }) => {
                 expect(JSON.parse(body)).toMatchObject({ code: washer.code, name: washer.name, unit_of_measure: 'pcs' });
@@ -466,11 +360,12 @@ describe('工程主数据', () => {
             },
             [`PATCH ${bomPath}/1`]: updateBom,
         });
-        await click('物料主数据');
-        const catalog = await dialog('物料主数据');
-        await submit(catalog, { code: washer.code, name: washer.name });
-        expect(catalog.textContent).toContain('已创建 WASHER');
-        await act(async () => catalog.querySelector('button[aria-label="关闭"]').click());
+        const catalog = await openMaterials();
+        await click('新建物料');
+        await submit(await dialog('新建物料'), { code: washer.code, name: washer.name });
+        expect(container.textContent).toContain('已创建 WASHER');
+        expect(catalog.textContent).toContain(washer.code);
+        await act(async () => router.navigate(-1));
         await click('管理 BOM');
         const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
         await click('新增 BOM 行', drawer);
@@ -648,6 +543,7 @@ describe('工程主数据', () => {
         expect((await button('新建产品')).disabled).toBe(false);
         expect((await button('删除产品')).disabled).toBe(false);
         expect((await button('物料主数据')).disabled).toBe(true);
+        expect(container.querySelector('a[href="/mes/engineering/materials"]')).toBeNull();
         expect((await button('新建草稿版本')).title).toBe('需要产品工程配置权限');
         await click('管理 BOM');
         const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');

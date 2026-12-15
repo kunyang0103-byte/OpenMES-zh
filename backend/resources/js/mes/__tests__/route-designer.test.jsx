@@ -388,7 +388,7 @@ describe('BOM 供料与绑定方式', () => {
             { key: 'seal', step_id: 'step_a', supply_mode: 'factory_consumable', requires_line_sign: false },
         ], presetRows);
         expect(container.textContent).toContain('模板 BOM 预设：供应商随件 · 免发料免绑码');
-        expect(container.textContent).toContain('模板 BOM 预设：核心件 · 发料并逐台绑码');
+        expect(container.textContent).toContain('模板 BOM 预设：批次件 · 逐台绑批');
         expect(field('供料与绑定方式').value).toBe('factory_bind');
         await act(async () => button('按物料属性一键归类').click());
         expect(field('供料与绑定方式').value).toBe('supplier_provided');

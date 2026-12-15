@@ -1,0 +1,270 @@
+import React, { useEffect, useId, useState } from 'react';
+import { api } from '../../lib/api.js';
+import { usePolledResource } from '../../lib/realtime.js';
+import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import AccessDenied from '../../components/ui/AccessDenied.jsx';
+import Button from '../../components/ui/Button.jsx';
+import Card from '../../components/ui/Card.jsx';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+import Input from '../../components/ui/Input.jsx';
+import Pagination from '../../components/ui/Pagination.jsx';
+import Select from '../../components/ui/Select.jsx';
+import {
+    ActiveBadge, ENGINEERING_API, EngineeringError, TrackingBadge,
+    useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
+} from './MaterialsDrawer.jsx';
+import { MaterialEditForm, MaterialTypesPanel, UnitAliasesPanel } from './MaterialMasterTabs.jsx';
+
+const endpoint = `${ENGINEERING_API}/materials`;
+const tabs = [
+    { value: 'catalog', label: '物料目录' },
+    { value: 'types', label: '物料分类' },
+    { value: 'aliases', label: '计量单位别名' },
+];
+const trackingLabels = { serial: '序列号 (SN)', batch: '批次', none: '无需追溯' };
+const initialFilters = { q: '', tracking_type: '', material_type_id: '', is_active: '' };
+
+function CatalogFilters({ filters, onChange, types, disabled }) {
+    function change({ target }) {
+        onChange({ ...filters, [target.name]: target.value });
+    }
+
+    return (
+        <fieldset disabled={disabled} role="search" aria-label="筛选物料"
+            className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_1fr_auto]">
+            <Input label="搜索物料" type="search" name="q" maxLength={120} placeholder="输入物料编码或名称"
+                value={filters.q} onChange={change} />
+            <Select label="追溯方式" name="tracking_type" value={filters.tracking_type} onChange={change}>
+                <option value="">全部</option>
+                {Object.entries(trackingLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </Select>
+            <Select label="物料分类" name="material_type_id" value={filters.material_type_id} onChange={change}>
+                <option value="">全部</option>
+                <option value="0">未分类</option>
+                {types.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
+            </Select>
+            <Select label="启用状态" name="is_active" value={filters.is_active} onChange={change}>
+                <option value="">全部</option>
+                <option value="1">启用</option>
+                <option value="0">停用</option>
+            </Select>
+            <Button variant="secondary" onClick={() => onChange(initialFilters)}>清空筛选</Button>
+        </fieldset>
+    );
+}
+
+function MaterialCatalog({ canWrite, mutation }) {
+    const [filters, setFilters] = useState(initialFilters);
+    const [page, setPage] = useState(1);
+    const [selection, setSelection] = useState([]);
+    const [dialog, setDialog] = useState(null);
+    const [notice, setNotice] = useState('');
+    const types = useEngineeringData('/material-types', { list: true });
+    const materialTypes = types.data ?? [];
+    const typeNames = new Map(materialTypes.map((type) => [type.id, type.name]));
+    const params = new URLSearchParams({ page });
+    for (const [key, value] of Object.entries(filters)) {
+        if (value.trim()) params.set(key, value.trim());
+    }
+    const list = usePolledResource(({ signal }) => api(`${endpoint}?${params}`, { signal }), {
+        deps: [params.toString()], intervalMs: 0,
+    });
+    const rows = list.data?.data ?? [];
+    const meta = list.data?.meta;
+    const selected = rows.filter((row) => selection.includes(row.id)).map((row) => row.id);
+    const busy = mutation.busy || list.loading;
+    const record = dialog?.record;
+
+    // An update can move the last row off a filtered page.
+    useEffect(() => {
+        if (meta?.last_page && page > meta.last_page) {
+            setPage(meta.last_page);
+            setSelection([]);
+        }
+    }, [page, meta?.last_page]);
+
+    function select(ids) {
+        setSelection(ids);
+        setNotice('');
+        mutation.clearError();
+    }
+
+    function browse(nextPage, nextFilters = filters) {
+        select([]);
+        setPage(nextPage);
+        setFilters(nextFilters);
+    }
+
+    function open(mode, record) {
+        mutation.clearError();
+        setNotice('');
+        setDialog({ mode, record });
+    }
+
+    function close() {
+        if (mutation.busy) return;
+        mutation.clearError();
+        setDialog(null);
+    }
+
+    function refresh(message) {
+        setNotice(message);
+        setDialog(null);
+        setSelection([]);
+        list.refresh();
+    }
+
+    function write(request, message) {
+        if (!canWrite) return;
+        setNotice('');
+        mutation.run(async () => {
+            const { data } = await request();
+            refresh(message(data));
+        });
+    }
+
+    // MaterialEditForm normally sends PUT/PATCH. Capture only new submissions to use POST with the same fields.
+    function create(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        const body = Object.fromEntries(new FormData(event.target));
+        body.is_active = body.is_active === '1';
+        if (body.material_type_id) body.material_type_id = Number(body.material_type_id);
+        else delete body.material_type_id;
+        if (body.default_scrap_percentage === '') delete body.default_scrap_percentage;
+        write(() => api(endpoint, { method: 'POST', body }), (saved) => `已创建 ${saved.code} · ${saved.name}。`);
+    }
+
+    function quickTracking(row) {
+        const tracking = row.tracking_type === 'serial' ? 'batch' : 'serial';
+        write(() => api(`${endpoint}/${row.id}`, { method: 'PATCH', body: { tracking_type: tracking } }),
+            () => `物料 ${row.code} 已设为${trackingLabels[tracking]}。`);
+    }
+
+    function batchTracking(tracking) {
+        if (!selected.length) return;
+        write(() => api(`${endpoint}/batch-tracking`, {
+            method: 'POST', body: { material_ids: selected, tracking_type: tracking },
+        }), (result) => `已将 ${result.updated_count} 种物料设为${trackingLabels[tracking]}。`);
+    }
+
+    function toggle(row) {
+        write(() => api(`${endpoint}/${row.id}/toggle-active`, { method: 'POST' }),
+            (saved) => `已${saved.is_active ? '启用' : '停用'}物料 ${saved.code}。`);
+    }
+
+    function remove() {
+        write(() => api(`${endpoint}/${record.id}`, { method: 'DELETE' }), () => `已删除物料 ${record.code}。`);
+    }
+
+    const columns = [
+        { key: 'code', label: '物料编码与名称', sortable: false, render: (row) => (
+            <div className="min-w-36 break-words"><strong>{row.code}</strong><div className="mes-muted">{row.name}</div></div>
+        ) },
+        { key: 'material_type_id', label: '物料分类', sortable: false, render: (row) => (
+            row.material_type_id == null ? '未分类' : typeNames.get(row.material_type_id) ?? `分类 #${row.material_type_id}`
+        ) },
+        { key: 'unit_of_measure', label: '计量单位', sortable: false },
+        { key: 'tracking_type', label: '追溯方式', sortable: false, render: (row) => <TrackingBadge type={row.tracking_type ?? 'none'} /> },
+        { key: 'is_active', label: '状态', sortable: false, render: (row) => <ActiveBadge active={row.is_active} /> },
+    ];
+    if (canWrite) {
+        columns.unshift({
+            key: 'select', sortable: false,
+            label: <input type="checkbox" aria-label="全选本页物料" className="size-4 accent-teal-700"
+                ref={(node) => { if (node) node.indeterminate = selected.length > 0 && selected.length < rows.length; }}
+                checked={rows.length > 0 && selected.length === rows.length} disabled={busy || !rows.length}
+                onChange={(event) => select(event.target.checked ? rows.map((row) => row.id) : [])} />,
+            render: (row) => <input type="checkbox" aria-label={`选择物料 ${row.code}`} className="size-4 accent-teal-700"
+                disabled={busy} checked={selected.includes(row.id)}
+                onChange={(event) => select(event.target.checked ? [...selected, row.id] : selected.filter((id) => id !== row.id))} />,
+        });
+        columns.push({
+            key: 'actions', label: '操作', sortable: false, render: (row) => (
+                <div className="mes-button-row min-w-max">
+                    <Button variant="secondary" disabled={busy} onClick={() => quickTracking(row)}>
+                        {row.tracking_type === 'serial' ? '改为批次' : '设为 SN 件'}
+                    </Button>
+                    <Button variant="ghost" aria-label={`编辑物料 ${row.code}`} disabled={busy || types.loading}
+                        onClick={() => open('edit', row)}>编辑</Button>
+                    <Button variant="ghost" disabled={busy} onClick={() => toggle(row)}>{row.is_active ? '停用' : '启用'}</Button>
+                    <Button variant="ghost" className="text-red-700" disabled={busy} onClick={() => open('delete', row)}>删除</Button>
+                </div>
+            ),
+        });
+    }
+
+    return (
+        <div className="mes-form">
+            <CatalogFilters filters={filters} types={materialTypes} disabled={mutation.busy} onChange={(next) => browse(1, next)} />
+            <EngineeringError error={types.error} title="读取物料分类失败" onRetry={types.reload} />
+            <EngineeringError error={list.error} title="读取物料目录失败" onRetry={list.refresh} />
+            {!dialog && <EngineeringError error={mutation.error} title="物料操作失败" />}
+            {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
+            <div className="mes-button-row justify-between">
+                <span className="mes-muted text-sm" role="status">{list.loading ? '正在加载物料…' : `共 ${meta?.total ?? rows.length} 种物料`}</span>
+                <div className="mes-button-row">
+                    <Button variant="secondary" disabled={busy} onClick={() => { select([]); list.refresh(); }}>刷新目录</Button>
+                    {canWrite && <Button disabled={mutation.busy || types.loading} onClick={() => open('create')}>新建物料</Button>}
+                </div>
+            </div>
+            {canWrite && selected.length > 0 && (
+                <div role="group" aria-label="批量修改追溯方式" className="mes-button-row rounded-lg bg-teal-50 p-3">
+                    <strong>已选 {selected.length} 种物料</strong>
+                    <Button disabled={busy} onClick={() => batchTracking('serial')}>批量设为 SN 件</Button>
+                    <Button variant="secondary" disabled={busy} onClick={() => batchTracking('batch')}>批量改为批次</Button>
+                    <Button variant="secondary" disabled={busy} onClick={() => batchTracking('none')}>批量设为无需追溯</Button>
+                    <Button variant="ghost" disabled={busy} onClick={() => select([])}>取消选择</Button>
+                </div>
+            )}
+            <DataTable label="物料目录" rows={rows} columns={columns} loading={list.loading && !list.data} searchable={false} />
+            <Pagination meta={meta} onChange={(next) => { if (!mutation.busy) browse(next); }} />
+            {canWrite && dialog?.mode === 'delete' && (
+                <ConfirmDialog open title="删除物料" confirmLabel="确认删除" destructive busy={mutation.busy} onCancel={close} onConfirm={remove}>
+                    <p>确认删除物料「{record.code} · {record.name}」吗？</p>
+                    <EngineeringError error={mutation.error} title="删除物料失败" />
+                </ConfirmDialog>
+            )}
+            {canWrite && dialog && dialog.mode !== 'delete' && (
+                <AnimatedModal open size="lg" title={record ? '编辑物料' : '新建物料'} onClose={close}>
+                    <div onSubmitCapture={record ? undefined : create}>
+                        <MaterialEditForm material={record ?? { is_active: true }} materialTypes={materialTypes}
+                            mutation={mutation} canWrite={canWrite} onCancel={close}
+                            onSaved={(saved) => refresh(`已更新 ${saved.code} · ${saved.name}。`)} />
+                    </div>
+                </AnimatedModal>
+            )}
+        </div>
+    );
+}
+
+export default function MaterialsPage() {
+    const permissions = useEngineeringPermissions();
+    const mutation = useEngineeringMutation();
+    const id = useId();
+    const [tab, setTab] = useState('catalog');
+
+    function selectTab(next) {
+        if (mutation.busy || next === tab) return;
+        mutation.clearError();
+        setTab(next);
+    }
+
+    return (
+        <PageTransition className="mes-stack mes-numeric">
+            <header className="mes-page-heading"><h1>物料主数据</h1></header>
+            {permissions.materialRead ? (
+                <Card className="mes-stack">
+                    <AnimatedTabs id={id} tabs={tabs} label="物料主数据" value={tab} onChange={selectTab} />
+                    <div role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
+                        {tab === 'catalog' && <MaterialCatalog canWrite={permissions.materialWrite} mutation={mutation} />}
+                        {tab === 'types' && <MaterialTypesPanel canWrite={permissions.materialWrite} />}
+                        {tab === 'aliases' && <UnitAliasesPanel canWrite={permissions.materialWrite} />}
+                    </div>
+                </Card>
+            ) : <AccessDenied title="物料主数据" />}
+        </PageTransition>
+    );
+}

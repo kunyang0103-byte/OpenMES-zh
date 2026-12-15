@@ -109,9 +109,10 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/products/{id}/templates` | `TemplateInput` | `Template` · 201 |
 | GET | `/templates/{id}` | — | `Template` |
 | PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
-| GET | `/materials` | `List & {is_active?:boolean}` | `Page<Material>` |
+| GET | `/materials` | `List & {is_active?:boolean,tracking_type?:TrackingType,material_type_id?:Count}` (`0` = uncategorized) | `Page<Material>` |
 | POST | `/materials` | `MaterialInput` | `Material` · 201 |
 | PUT, PATCH | `/materials/{material}` | `Patch<MaterialInput>` | `Material` |
+| POST | `/materials/batch-tracking` | `{material_ids:Id[],tracking_type:TrackingType}` (1–200 distinct IDs) | `{updated_count:Count,tracking_type:TrackingType,items:Material[]}` |
 | POST | `/materials/{material}/toggle-active` | — | `Material` |
 | DELETE | `/materials/{material}` | — | `{id:Id,deleted:true}` |
 | GET | `/material-types` | `List` | `Page<MaterialType>` |
@@ -188,6 +189,8 @@ SupplyMode = "factory_bind"|"factory_consumable"|"supplier_provided"
 BomInput = BomComponent & {template_step_id?:Id|null,quantity_per_unit:BomQuantity,per?:BomBasis,supply_mode?:SupplyMode|null,
                           scrap_percentage?:number,consumed_at?:"start"|"during"|"end",sort_order?:Count,notes?:string|null}
 BomItem = {id:Id,process_template_id:Id,material_id:Id|null,product_type_id:Id|null,template_step_id:Id|null,
+           template_step:{id:Id,step_number:Id,name:string}|null,
+           snapshot_steps:{step_number:Id,step_name:string,qty:number}[],
            material:(CodeRef & {tracking_type:TrackingType})|null,product_type:CodeRef|null,
            quantity_per_unit:BomQuantity,per:BomBasis,scrap_percentage:number,consumed_at:"start"|"during"|"end",
            supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode,sort_order:Count,notes:string|null}
@@ -199,6 +202,7 @@ TrialSnapshotRow = (RouteBom|FrozenBom) & {code:string|null,name:string|null,ste
 TrialSnapshot = {revision_id:Id,revision_code:string,source:"trial",label:string,version:Count,rows:TrialSnapshotRow[]}
 BomSnapshotSyncInput = {source:"erp"|"trial",revision_id:Id,version?:Count|null,mode?:"merge"|"replace"}
 TemplateBomSyncSummary = {created:Count,updated:Count,removed:Count,skipped:{missing_material:Count,cycle:Count,zero_qty:Count},
+                          steps_created:Count,steps:{id:Id,step_number:Id,name:string,kind:string,workstation_id:Id|null}[],
                           source:"erp"|"trial",revision_id:Id,version:Count|null,source_label:string,synced_ids:Id[]}
 BomSnapshotSyncResult = TemplateBomSyncSummary & {items:BomItem[]}
 LineInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean,planning_efficiency_pct?:number|null}
@@ -261,7 +265,7 @@ Material, category and unit alias reads require `execution.engineer`, `execution
 
 Material codes are unique among live materials in the same tenant. Creation defaults to `pcs` and `none`. Both PUT and PATCH accept partial updates. Omitting the unit leaves it unchanged. A blank or null unit preserves the current unit or falls back to `pcs`. Empty updates, unknown fields, invalid tracking types and duplicate codes return 422. Missing, deleted and foreign materials return 404 on update. A null `material_type_id` clears the category. The default scrap percentage accepts 0–100 with up to two fractional digits. List and create responses return a number, while edit and toggle responses use a two-place decimal string. Each toggle reverses the current state. Deletion returns 422 for a BOM reference or positive available lot quantity. Soft deletion frees the material code for reuse in the same scope.
 
-Category deletion is permanent and returns 422 if any material or inspection plan still references it, including records in the trash. Alias and unit values begin with a letter or digit. Normalized aliases are unique within the tenant. The unit suggestions combine distinct units from aliases, materials and products in that scope. [Material controller](../backend/app/Http/Controllers/Api/Mes/Engineering/MaterialMasterController.php) · [Material validation](../backend/app/Http/Requests/Api/Mes/Engineering/MaterialMasterRequest.php)
+Category deletion is permanent and returns 422 if any material or inspection plan still references it, including records in the trash. Alias and unit values begin with a letter or digit. Normalized aliases are unique within the tenant. The unit suggestions combine distinct units from aliases, materials and products in that scope. `POST /materials/batch-tracking` accepts 1–200 distinct tenant material IDs and sets `tracking_type` atomically in ID order. [Material controller](../backend/app/Http/Controllers/Api/Mes/Engineering/MaterialMasterController.php) · [Material validation](../backend/app/Http/Requests/Api/Mes/Engineering/MaterialMasterRequest.php) · [Batch tracking validation](../backend/app/Http/Requests/Api/Mes/Engineering/MaterialBatchTrackingRequest.php)
 
 Template BOM rows store an optional `supply_mode`. `factory_bind` requires factory issue and per-unit binding, `factory_consumable` requires factory issue and order-level receipt, and `supplier_provided` skips both factory issue and station binding. PATCH preserves an omitted field. Sending `null` or an empty string restores automatic selection. Unknown values return 422. The read-only `effective_supply_mode` uses the explicit choice first. In automatic mode, `batch` and `none` select `factory_consumable`. Serial materials, unknown tracking types and child products default to `factory_bind`. The editor sends `null` for child products.
 
@@ -269,7 +273,7 @@ Base BOM spreadsheets support `material_code,component_product_code,quantity_per
 
 The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. Seeding an ERP draft or switching to ERP copies only explicit non-default presets. An omitted route or snapshot `supply_mode` means `factory_bind` and requires a positive quantity. These reference fields leave the frozen BOM schema and quality fingerprint unchanged.
 
-`GET /templates/{id}/bom/snapshots` resolves `code`, `name`, `step`, `step_name` and `tracking_type` on both ERP and trial route BOM snapshot rows. `POST /templates/{id}/bom/sync-from-snapshot` requires `execution.engineer` or both `tab:product_engineering` and `execution.quality`, locks the template and verifies the target `revision_id` belongs to the template in the same tenant, aggregates duplicate `material_id` occurrences across steps (summing quantity, clearing conflicting `template_step_id` to `null` and keeping the strictest `supply_mode`), and updates `bom_items`. `mode="replace"` soft-deletes stale material rows while preserving sub-product (`product_type_id`) rows. Passing `sync_template_bom:true` on `PUT /routes/{revision}/draft` runs a `merge` sync into the linked template inside the same save transaction, and new ERP BOM snapshot imports seed an empty linked template BOM automatically without overwriting existing rows.
+`GET /templates/{id}/bom/snapshots` resolves `code`, `name`, `step`, `step_name` and `tracking_type` on both ERP and trial route BOM snapshot rows. `POST /templates/{id}/bom/sync-from-snapshot` requires `execution.engineer` or both `tab:product_engineering` and `execution.quality`, locks the template and verifies the target `revision_id` belongs to the template in the same tenant, mirrors missing route steps into `template_steps` without overwriting existing steps, aggregates duplicate `material_id` occurrences across steps (summing quantity, binding single-step items to `template_step_id`, storing sorted per-step quantities in `snapshot_steps` with `template_step_id=null` for multi-step items, and keeping the strictest `supply_mode`), and returns `steps_created` and `steps` alongside the updated `bom_items`. Updating a BOM item's `template_step_id` explicitly clears any stale `snapshot_steps`. `mode="replace"` soft-deletes stale material rows while preserving sub-product (`product_type_id`) rows. Passing `sync_template_bom:true` on `PUT /routes/{revision}/draft` runs a `merge` sync into the linked template inside the same save transaction, and new ERP BOM snapshot imports seed an empty linked template BOM automatically without overwriting existing rows.
 
 Bulk classification and trial material selection prefer an explicit preset over tracking-based suggestions. Engineers can override individual rows. An empty trial BOM can import template materials with their effective modes and match `step_number` to the route step number. Unmatched steps remain unassigned. Imported inactive materials display their original code and name until replaced. Route quantities allow three fractional digits. The editor removes extra trailing zeros when submitting a draft and flags any nonzero fourth digit for review.
 

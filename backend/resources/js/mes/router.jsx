@@ -20,6 +20,7 @@ const NotFoundPage = lazy(() => import('./pages/NotFoundPage.jsx'));
 
 const domainRoutes = [
     [pages.products, lazy(() => import('./pages/engineering/ProductsPage.jsx'))],
+    [pages.materials, lazy(() => import('./pages/engineering/MaterialsPage.jsx'))],
     [pages.routes, lazy(() => import('./pages/engineering/RouteDesignerPage.jsx'))],
     [pages.lines, lazy(() => import('./pages/engineering/LinesWorkstationsPage.jsx'))],
     [pages.maintenance, lazy(() => import('./pages/maintenance/MaintenancePage.jsx'))],

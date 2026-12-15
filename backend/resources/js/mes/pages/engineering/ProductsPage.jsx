@@ -15,7 +15,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import BomManagerDrawer from './BomManagerDrawer.jsx';
-import MaterialsDrawer, {
+import {
     ActiveBadge, CodeNameFields, ENGINEERING_API, EngineeringError, SaveActions,
     useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
@@ -215,7 +215,6 @@ export function ProductsPage() {
     const [confirmation, setConfirmation] = useState(null);
     const [bomTemplate, setBomTemplate] = useState(null);
     const [bomOpen, setBomOpen] = useState(false);
-    const [materialsOpen, setMaterialsOpen] = useState(false);
     const [quickStartOpen, setQuickStartOpen] = useState(false);
 
     const term = query.trim().toLowerCase();
@@ -357,9 +356,9 @@ export function ProductsPage() {
                     {permissions.productEngineering && (
                         <Button disabled={busy} onClick={() => setQuickStartOpen(true)}>新产品一键向导</Button>
                     )}
-                    <Button variant="secondary" disabled={!permissions.materialRead || busy}
-                        title={!permissions.materialRead ? '需要物料读取权限' : undefined}
-                        onClick={() => setMaterialsOpen(true)}>物料主数据</Button>
+                    {permissions.materialRead && !busy
+                        ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">物料主数据</Link>
+                        : <Button variant="secondary" disabled title={!permissions.materialRead ? '需要物料读取权限' : '正在处理，请稍候'}>物料主数据</Button>}
                 </div>
             </header>
             {!permissions.read ? <AccessDenied title="产品主数据" /> : <>
@@ -460,7 +459,6 @@ export function ProductsPage() {
             </ConfirmDialog>
             {bomTemplate && <BomManagerDrawer key={bomTemplate.id} open={bomOpen} template={bomTemplate} products={products.data ?? []}
                 onClose={() => setBomOpen(false)} />}
-            <MaterialsDrawer open={materialsOpen} onClose={() => setMaterialsOpen(false)} />
             <QuickStartModal open={quickStartOpen} products={products.data ?? []} onClose={() => setQuickStartOpen(false)} />
         </PageTransition>
     );

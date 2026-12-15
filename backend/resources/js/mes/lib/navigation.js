@@ -1,5 +1,5 @@
 import {
-    Boxes, ClipboardCheck, ClipboardList, Cpu, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
+    Boxes, ClipboardCheck, ClipboardList, Cpu, Factory, GitBranch, LayoutDashboard, Package, PackageCheck, PackageOpen, ScanBarcode,
     Search, Settings, ShieldCheck, TriangleAlert, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
 import { matchPath } from 'react-router-dom';
@@ -21,12 +21,13 @@ export const tracePermissions = {
     'after-sales': ['trace.after-sales'],
 };
 
-/** @typedef {{path: string, title: string, icon: React.ComponentType, permissions: string[], pattern?: string, roles?: string[]}} MesPage */
+/** @typedef {{path: string, title: string, icon: React.ComponentType, permissions: string[], id?: string, pattern?: string, roles?: string[]}} MesPage */
 
 /** @type {Record<string, MesPage>} */
 export const pages = {
     home: { path: '/', title: '生产总览', icon: LayoutDashboard, permissions: [supervise, 'manage system settings'], roles: ['supervisor'] },
     products: { path: '/engineering/products', title: '产品主数据', icon: Boxes, permissions: [engineer] },
+    materials: { id: 'materials', path: '/engineering/materials', title: '物料主数据', icon: Package, permissions: [engineer, quality, 'tab:materials'] },
     routes: { path: '/engineering/routes', pattern: '/engineering/routes/:revisionId?', title: '工艺路线', icon: GitBranch, permissions: [engineer, quality] },
     lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
     maintenance: { path: '/maintenance', title: '工装与维保', icon: Wrench, permissions: [engineer, supervise, quality, 'manage system settings'], roles: ['admin', 'supervisor'] },
@@ -54,7 +55,7 @@ export const pages = {
 };
 
 export const navigationGroups = [
-    { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines, pages.maintenance] },
+    { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.materials, pages.routes, pages.lines, pages.maintenance] },
     { id: 'planning', title: '计划与物料', icon: Boxes, items: [pages.planning, pages.receiving, pages.issues, pages.inventory] },
     { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.lineside, pages.andon, pages.connectivity] },
     { id: 'delivery', title: '质量与交付', icon: ShieldCheck, items: [pages.quality, pages.shipping, pages.trace] },
@@ -69,7 +70,7 @@ export function currentPage(pathname) {
 }
 
 export function canAccessPage(page, { hasAny, role, user }) {
-    if (page === pages.lineside && user?.account_type === 'workstation') return false;
+    if ((page === pages.lineside || page === pages.materials) && user?.account_type === 'workstation') return false;
     if (page === pages.settings && role !== 'after-sales' && user?.id && user.account_type !== 'workstation') return true;
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AuthProvider } from '../lib/auth.jsx';
+import { SupplyModeBadge } from '../pages/engineering/BomCsvImportModal.jsx';
 import BomManagerDrawer from '../pages/engineering/BomManagerDrawer.jsx';
 import ExcelImportModal from '../pages/engineering/ExcelImportModal.jsx';
 import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
@@ -12,6 +13,23 @@ const base = '/api/mes/v1/engineering';
 const bom = base + '/templates/22/bom';
 const template = { id: 22, product_type_id: 2, name: '装配模板', version: 1 };
 const material = { id: 5, code: 'SCREW', name: '紧固螺钉', tracking_type: 'batch', is_active: true };
+const pump = { id: 6, code: 'PUMP', name: '循环泵', tracking_type: 'serial', is_active: true };
+const tape = { id: 8, code: 'TAPE', name: '胶带', tracking_type: 'none', is_active: true };
+const steps = [
+    { id: 31, step_number: 30, name: '预装' },
+    { id: 42, step_number: 40, name: '复装' },
+    { id: 53, step_number: 50, name: '终检' },
+];
+const bomItems = [
+    { id: 7, material_id: material.id, material, quantity_per_unit: '3.0000', scrap_percentage: 0,
+        supply_mode: 'factory_bind', template_step_id: null, snapshot_steps: [
+            { step_number: 30, step_name: '预装', qty: '1.0000' }, { step_number: 40, step_name: '复装', qty: 2 },
+        ] },
+    { id: 8, material_id: pump.id, material: pump, quantity_per_unit: '1.0000', scrap_percentage: 0,
+        supply_mode: 'factory_bind', template_step_id: steps[0].id, template_step: steps[0], snapshot_steps: [] },
+    { id: 9, material_id: tape.id, material: tape, quantity_per_unit: '4.0000', scrap_percentage: 0,
+        supply_mode: null, effective_supply_mode: 'factory_consumable' },
+];
 const design = { title: '装配路线', source: 'trial', steps: [{ id: 'build', name: '总装', number: 10 }], bom: [] };
 const rows = [{ ...material, qty: 2, step: 10 }];
 const snapshots = {
@@ -71,15 +89,42 @@ function field(text) {
     return label.control;
 }
 
-async function mountDrawer(permissions = session.permissions) {
-    let items = [];
+async function change(label, value) {
+    const control = field(label);
+    await act(async () => {
+        if (control instanceof HTMLSelectElement) {
+            control.value = value;
+            control.dispatchEvent(new Event('change', { bubbles: true }));
+        } else {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(control, value);
+            control.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    });
+}
+
+async function mountDrawer({ permissions = session.permissions, initialItems = [], inRouter = false, failUpgrade = false } = {}) {
+    let items = initialItems;
+    let screw = material;
     const post = vi.fn();
     const reads = vi.fn();
     const snapshotsRead = vi.fn();
+    const upgrade = vi.fn();
+    const edit = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (url, options) => {
         const path = url.split('?')[0];
         if (path === '/api/mes/v1/me') return ok({ ...session, permissions });
-        if (path === base + '/materials') return ok([material]);
+        if (path === base + '/materials') return ok([screw, pump, tape]);
+        if (path === base + '/materials/5' && options.method === 'PATCH') {
+            upgrade(JSON.parse(options.body));
+            if (failUpgrade) return Response.json({ message: '物料已停用' }, { status: 422 });
+            screw = { ...screw, tracking_type: 'serial' };
+            items = items.map((row) => row.material_id === screw.id ? { ...row, material: screw } : row);
+            return ok(screw);
+        }
+        if (path === bom + '/7' && options.method === 'PATCH') {
+            edit(JSON.parse(options.body));
+            return ok(items[0]);
+        }
         if (path === bom) {
             reads();
             return ok(items);
@@ -91,15 +136,22 @@ async function mountDrawer(permissions = session.permissions) {
         if (path === bom + '/sync-from-snapshot' && options.method === 'POST') {
             const body = JSON.parse(options.body);
             post(body);
-            items = [{ id: 7, material_id: material.id, material, quantity_per_unit: '2.0000', scrap_percentage: 0 }];
-            return ok({ created: 1, updated: 0, removed: 0, skipped: { cycle: 1 }, source_label: '产品版本 B · 试制路线 V2' });
+            items = [{ id: 7, material_id: material.id, material, quantity_per_unit: '2.0000', scrap_percentage: 0, template_step_id: 31 }];
+            return ok({ created: 1, updated: 0, removed: 0, skipped: { cycle: 1 }, source_label: '产品版本 B · 试制路线 V2',
+                steps_created: steps.length, steps, items });
         }
         throw new Error('未预期的请求 ' + path);
     }));
-    await act(async () => root.render(
-        <AuthProvider><BomManagerDrawer open template={template} products={[]} onClose={vi.fn()} /></AuthProvider>,
-    ));
-    return { post, reads, snapshotsRead };
+    const drawer = <AuthProvider><BomManagerDrawer open template={template} products={[]} onClose={vi.fn()} /></AuthProvider>;
+    await act(async () => root.render(inRouter ? (
+        <MemoryRouter initialEntries={['/engineering/products']}>
+            <Routes>
+                <Route path="/engineering/products" element={drawer} />
+                <Route path="/engineering/materials" element={<h1>物料目录</h1>} />
+            </Routes>
+        </MemoryRouter>
+    ) : drawer));
+    return { post, reads, snapshotsRead, upgrade, edit };
 }
 
 it('打开模板时延迟加载快照，优先合并最新非空发布版本并刷新明细和结果提示', async () => {
@@ -119,6 +171,11 @@ it('打开模板时延迟加载快照，优先合并最新非空发布版本并�
     expect(table.textContent).toContain('2.0000');
     expect(container.querySelector('form[aria-label="从快照同步到模板 BOM"]')).toBeNull();
     expect(container.querySelector('.mes-alert--ok').textContent).toContain('已从「产品版本 B · 试制路线 V2」同步：新增 1 项，更新 0 项，移除 0 项，跳过 1 行');
+    expect(table.textContent).toContain('30 · 预装');
+    expect(field('筛选工序').textContent).toContain('50 · 终检');
+    await click('编辑', table);
+    expect(field('模板工序').value).toBe('31');
+    expect(field('模板工序').textContent).toContain('50 · 终检');
 });
 
 it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖仅对物料行生效', async () => {
@@ -133,11 +190,7 @@ it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖�
     await click('同步到模板 BOM', draft);
     expect(button('模板 BOM').getAttribute('aria-selected')).toBe('true');
     expect(field('来源快照').selectedOptions[0].textContent).toContain('产品版本 C · 试制路线草稿');
-    const mode = field('同步方式');
-    await act(async () => {
-        mode.value = 'replace';
-        mode.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await change('同步方式', 'replace');
     expect(container.textContent).toContain('将移除本次未同步的模板物料行，保留子产品行');
     await click('确认同步');
     expect(post).toHaveBeenCalledWith({ source: 'trial', revision_id: 44, version: 0, mode: 'replace' });
@@ -145,11 +198,96 @@ it('从快照卡片预选对应的草稿，批次物料按属性展示，覆盖�
 });
 
 it('只读质量人员可以对照快照但无法写入模板', async () => {
-    await mountDrawer(['execution.quality']);
+    await mountDrawer({ permissions: ['execution.quality'], initialItems: bomItems });
     expect(button('从路线 / ERP 快照同步').disabled).toBe(true);
+    expect(container.textContent).not.toContain('设为 SN');
     await click('ERP / 试制路线 BOM 快照');
     expect(container.textContent).toContain('ERP-1');
     expect(container.textContent).not.toContain('同步到模板 BOM');
+});
+
+it('工位绑定默认显示批次，序列号和免绑耗材分别显示', async () => {
+    await act(async () => root.render(<>
+        <SupplyModeBadge mode="factory_bind" />
+        <SupplyModeBadge mode="factory_bind" trackingType="none" />
+        <SupplyModeBadge mode="factory_bind" trackingType="serial" />
+        <SupplyModeBadge mode="issue_exempt" />
+        <SupplyModeBadge mode="consume_only" />
+    </>));
+    const badges = [...container.querySelectorAll('.mes-badge')];
+    expect(badges.map((badge) => badge.textContent)).toEqual([
+        '批次件 · 逐台绑批', '批次件 · 逐台绑批', '核心件 · 逐件绑 SN', '一般件 · 发料免绑码', '一般件 · 领用耗材',
+    ]);
+    expect(badges[0].className).not.toBe(badges[2].className);
+});
+
+it('模板 BOM 按物料编码、名称、追溯、供料与单个工序组合筛选，不重新请求', async () => {
+    const { reads } = await mountDrawer({ initialItems: bomItems });
+    const table = container.querySelector('table[aria-label="模板 BOM 明细"]');
+    const codes = () => [...table.querySelectorAll('tbody tr')].map((row) => row.cells[1].textContent.split(' · ')[0]);
+    expect(table.textContent).toContain('多工序：30 预装(1)、40 复装(2)');
+    expect(table.textContent).toContain('30 · 预装');
+    expect(codes()).toEqual(['SCREW', 'PUMP', 'TAPE']);
+    await change('搜索物料', ' screw ');
+    expect(codes()).toEqual(['SCREW']);
+    await change('搜索物料', '循环');
+    expect(codes()).toEqual(['PUMP']);
+    await change('搜索物料', '');
+    await change('筛选工序', '30');
+    expect(codes()).toEqual(['SCREW', 'PUMP']);
+    await change('筛选工序', '40');
+    expect(codes()).toEqual(['SCREW']);
+    await change('筛选追溯方式', 'serial');
+    expect(table.textContent).toContain('没有符合筛选条件');
+    await change('筛选工序', '30');
+    expect(codes()).toEqual(['PUMP']);
+    await click('清空筛选');
+    await change('筛选供料方式', 'factory_consumable');
+    expect(codes()).toEqual(['TAPE']);
+    await change('筛选供料方式', 'factory_bind');
+    expect(codes()).toEqual(['SCREW', 'PUMP']);
+    expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it('编辑多工序物料时仅显式改选工序才提交模板工序编号', async () => {
+    const { edit } = await mountDrawer({ initialItems: bomItems });
+    await click('编辑');
+    expect(field('模板工序').selectedOptions[0].textContent).toBe('保留快照多工序分配');
+    await change('备注', '保持分配');
+    await click('保存');
+    expect(edit.mock.calls[0][0]).toMatchObject({ notes: '保持分配' });
+    expect(edit.mock.calls[0][0]).not.toHaveProperty('template_step_id');
+    await click('编辑');
+    await change('模板工序', '');
+    await click('保存');
+    expect(edit.mock.calls[1][0]).toHaveProperty('template_step_id', null);
+});
+
+it('独立抽屉使用完整物料链接，批次件可一键升级并刷新 BOM', async () => {
+    const { reads, upgrade } = await mountDrawer({ initialItems: bomItems });
+    const table = container.querySelector('table[aria-label="模板 BOM 明细"]');
+    expect(container.querySelector('a[href="/mes/engineering/materials"]').textContent).toBe('管理物料主数据');
+    expect(table.rows[1].textContent).toContain('批次件 · 逐台绑批');
+    expect(table.rows[2].textContent).toContain('核心件 · 逐件绑 SN');
+    expect(table.rows[2].textContent).not.toContain('设为 SN');
+    expect(table.rows[3].textContent).not.toContain('设为 SN');
+    await click('设为 SN', table.rows[1]);
+    expect(upgrade).toHaveBeenCalledTimes(1);
+    expect(upgrade).toHaveBeenCalledWith({ tracking_type: 'serial' });
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(table.rows[1].textContent).toContain('核心件 · 逐件绑 SN');
+    expect(table.textContent).not.toContain('设为 SN');
+});
+
+it('升级失败保留原追溯方式，路由内可直接前往物料主数据', async () => {
+    const { reads } = await mountDrawer({ initialItems: bomItems, inRouter: true, failUpgrade: true });
+    await click('设为 SN');
+    expect(container.textContent).toContain('物料已停用');
+    expect(container.textContent).toContain('批次件 · 逐台绑批');
+    expect(button('设为 SN').disabled).toBe(false);
+    expect(reads).toHaveBeenCalledTimes(1);
+    await act(async () => container.querySelector('a[href="/engineering/materials"]').click());
+    expect(container.querySelector('h1').textContent).toBe('物料目录');
 });
 
 async function applyPicking() {
@@ -177,6 +315,55 @@ it.each([true, false])('模板为空时默认同步，已有明细时保留原�
     expect(onApply.mock.calls[0][0](design).bom).toEqual([
         { id: material.id, qty: '2', step_id: 'build', supply_mode: 'factory_consumable' },
     ]);
+});
+
+async function renderEditor() {
+    await act(async () => root.render(
+        <MemoryRouter initialEntries={['/engineering/routes/43']}>
+            <AuthProvider><Routes><Route path="/engineering/routes/:revisionId" element={<RouteDesignerPage />} /></Routes></AuthProvider>
+        </MemoryRouter>,
+    ));
+}
+
+it.each(['trial', 'erp'])('%s 路线一键设为序列号件时更新所有工序，不覆盖草稿或写入撤销记录', async (source) => {
+    const upgrade = vi.fn();
+    const part = { ...material, tracking_type: source === 'erp' ? 'none' : 'batch' };
+    const assignments = [{ id: 'build', number: 10, name: '总装' }, { id: 'pack', number: 20, name: '包装' }];
+    const erpRows = assignments.map((step) => ({ ...part, key: 'm5_s' + step.number, qty: 1, step: step.number }));
+    const current = {
+        ...design, source, steps: assignments,
+        bom: assignments.map((step, index) => source === 'erp' ? { key: erpRows[index].key, step_id: step.id }
+            : { id: part.id, qty: '1', step_id: step.id, supply_mode: 'factory_bind' }),
+    };
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+        if (url === '/api/mes/v1/me') return ok(session);
+        if (url === base + '/routes/43') return ok({
+            template, revision: { id: 43, revision_code: 'B' }, selected_version: 0, draft: { token: 'initial', design: current },
+            design: current, materials: [part], erp_rows: erpRows, versions: [],
+        });
+        if (url === base + '/materials/5' && options.method === 'PATCH') {
+            upgrade(JSON.parse(options.body));
+            return ok({ ...part, tracking_type: 'serial' });
+        }
+        throw new Error('未预期的请求 ' + url);
+    }));
+    await renderEditor();
+    await change('路线名称', '未保存路线');
+    await click('BOM 分配');
+    const badges = (text) => [...container.querySelectorAll('.rd-palette .mes-badge')].filter((badge) => badge.textContent === text);
+    expect(badges('批次件 · 逐台绑批')).toHaveLength(2);
+    await click('设为序列号件 (SN)');
+    expect(upgrade).toHaveBeenCalledTimes(1);
+    expect(upgrade).toHaveBeenCalledWith({ tracking_type: 'serial' });
+    expect(badges('核心件 · 逐件绑 SN')).toHaveLength(2);
+    expect(container.textContent).not.toContain('设为序列号件 (SN)');
+    await click('基础信息');
+    expect(field('路线名称').value).toBe('未保存路线');
+    await click('撤销');
+    expect(field('路线名称').value).toBe(design.title);
+    await click('BOM 分配');
+    expect(badges('核心件 · 逐件绑 SN')).toHaveLength(2);
+    expect(button('保存草稿').disabled).toBe(true);
 });
 
 it('路线画布随导入撤销和重做同步选择，只随首次保存提交，保存后可手动同步', async () => {
@@ -210,11 +397,7 @@ it('路线画布随导入撤销和重做同步选择，只随首次保存提交�
         }
         throw new Error('未预期的请求 ' + url);
     }));
-    await act(async () => root.render(
-        <MemoryRouter initialEntries={['/engineering/routes/43']}>
-            <AuthProvider><Routes><Route path="/engineering/routes/:revisionId" element={<RouteDesignerPage />} /></Routes></AuthProvider>
-        </MemoryRouter>,
-    ));
+    await renderEditor();
     await click('导入 Excel');
     await click('领料清单 (.xlsx)');
     await applyPicking();
@@ -233,11 +416,7 @@ it('路线画布随导入撤销和重做同步选择，只随首次保存提交�
     expect(sync).toHaveBeenCalledWith({ source: 'trial', revision_id: 43, version: 0, mode: 'merge' });
     expect(optionsRead).toHaveBeenCalledTimes(2);
     await click('基础信息');
-    await act(async () => {
-        const title = field('路线名称');
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(title, '装配路线修改');
-        title.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await change('路线名称', '装配路线修改');
     await click('保存草稿');
     expect(saves).toHaveLength(2);
     expect(saves[1]).not.toHaveProperty('sync_template_bom');
