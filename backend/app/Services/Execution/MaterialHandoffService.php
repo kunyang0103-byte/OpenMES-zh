@@ -165,6 +165,7 @@ class MaterialHandoffService
         DB::table('execution_transfers')->where('id', $id)->update([
             'received_qty' => $row->quantity, 'signed_by' => $actor?->id, 'signed_at' => now(), 'auto_signed' => true,
         ]);
+        app(LinesideWarehouseService::class)->transfer($order, $id, $row->quantity, $actor);
     }
 
     public function sign(WorkOrder $order, int $id, string $code, float $qty, User $actor): void
@@ -185,6 +186,9 @@ class MaterialHandoffService
         $this->verifyReceiptRevision($lot, $row);
         DB::table('execution_transfers')->where('id', $id)->update(['received_qty' => $qty, 'signed_by' => $actor->id, 'signed_at' => now()]);
         app(MaterialVoucherService::class)->syncTransfer($order, $row, $actor);
+        if ($qty > 0) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor);
+        }
     }
 
     public function adjustDiscrepancy(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor, bool $writeOff): void
@@ -212,6 +216,9 @@ class MaterialHandoffService
             'reference' => $ref, 'reason' => $reason, 'recorded_by' => $actor->id, 'created_at' => now()]);
         DB::table('execution_transfers')->where('id', $id)->increment($writeOff ? 'written_off_qty' : 'supplemented_qty', $qty);
         app(MaterialVoucherService::class)->syncTransfer($order, $row, $writeOff ? null : $actor);
+        if (! $writeOff) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor, 'receive_supplement', $ref, $reason);
+        }
     }
 
     public function transferQuantities(object $row): array
@@ -469,6 +476,7 @@ class MaterialHandoffService
         $this->stock->post($doc, $actor);
         DB::table('execution_transfers')->where('id', $id)->increment('returned_qty', $qty);
         app(MaterialVoucherService::class)->syncTransfer($order, $row);
+        app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor, 'return_to_warehouse', $ref, $reason);
     }
 
     private function isConsumable(WorkOrder $order, object $row): bool

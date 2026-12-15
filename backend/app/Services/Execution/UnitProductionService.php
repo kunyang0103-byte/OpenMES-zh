@@ -588,6 +588,7 @@ class UnitProductionService
             $unit->update(['produced_at' => $finishedAt]);
         }
         $this->refreshProgress($unit->workOrder, $unit->batch);
+        app(LinesideWarehouseService::class)->backflush($unit, $card, $plan, $number, $actor);
     }
 
     public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null, bool $includeIdentifiers = false): array

@@ -129,7 +129,7 @@ class MaterialVoucherService
         $baseReference = trim($baseReference);
         Execution::require($baseReference !== '' && mb_strlen($baseReference) <= 48, '请提供有效的批量发料凭据前缀（不超过 48 位）。');
 
-        return DB::transaction(function () use ($voucher, $items, $baseReference, $issuer) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $items, $baseReference, $issuer) {
             [, $voucher] = $this->lockVoucher($voucher, $issuer);
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), '该发料单已关闭或取消，无法发料。');
             $lines = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->get()->keyBy('id');
@@ -169,7 +169,7 @@ class MaterialVoucherService
         Execution::require($reference !== '', 'Provide a valid dispatch reference.');
         $approvalId = isset($payload['substitute_approval_id']) ? (int) $payload['substitute_approval_id'] : null;
 
-        return DB::transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $issuer) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $issuer) {
             [$order, $voucher] = $this->lockVoucher($voucher, $issuer);
             $line = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->findOrFail($line->id);
             $reference = $voucher->voucher_no.'/'.$line->line_no.'/'.$reference;

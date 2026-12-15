@@ -15,6 +15,7 @@ use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LinesideWarehouseService;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
@@ -684,6 +685,9 @@ class SerialTraceService
                     'kind' => $componentUnit ? 'serial_unit' : ($lot ? 'material_lot' : 'identifier'),
                 ]),
             ]);
+            if ($controlled && $lot !== null) {
+                app(LinesideWarehouseService::class)->component($unit->workOrder, $component, $operator);
+            }
 
             return $component;
         }, 3);
@@ -1060,6 +1064,9 @@ class SerialTraceService
                     'identifier' => $component->identifier, 'restore_quota' => $restoreQuota],
                 'notes' => $reason,
             ]);
+            if ($restoreQuota && $component->material_lot_id !== null && $parent->workOrder?->execution_release_id) {
+                app(LinesideWarehouseService::class)->component($parent->workOrder, $component, $operator, restore: true);
+            }
 
             return $component;
         }, 3);

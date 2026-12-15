@@ -1,0 +1,287 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToastProvider } from '../components/ui/ToastProvider.jsx';
+import LinesideWarehousePage from '../pages/lineside/LinesideWarehousePage.jsx';
+
+const json = (data, meta) => Response.json({ ok: true, data, meta });
+const failure = (status, message) => Response.json({ ok: false, message }, { status });
+const warehouse = { id: 11, line_id: 3, line_name: '总装线', code: 'LS-3', name: '总装仓', high_value_threshold: '500', is_active: true };
+const access = { warehouses: [warehouse], can_record: true, can_manage: true };
+const balance = {
+    id: 41, material_code: 'M-01', material_name: '密封胶', category: 'consumable', uom: '瓶',
+    on_hand_qty: '-1', unit_price: 550, is_high_value: true, is_high_value_override: null,
+};
+const summary = {
+    balances: [balance],
+    preassemblies: [{ batch_code: 'B-7', part_code: 'PA-1', psn: 'SN-9', status: 'released' }],
+    kpis: { balance_count: 1, high_value_count: 1, negative_count: 1, preassembly_count: 1 },
+};
+const line = { ...balance, id: 77, balance_id: balance.id, book_qty: '-1', counted_qty: null, disposition: 'carry_forward' };
+const draft = { id: 62, stocktake_no: 'ST-62', scope: 'selected', status: 'draft', lines: [line] };
+const dialogMethods = Object.getOwnPropertyDescriptors(HTMLDialogElement.prototype);
+let container;
+let root;
+let requests;
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+    HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    requests = [];
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    for (const method of ['showModal', 'close']) {
+        if (dialogMethods[method]) Object.defineProperty(HTMLDialogElement.prototype, method, dialogMethods[method]);
+        else delete HTMLDialogElement.prototype[method];
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+});
+
+async function mount(handler = () => null, permissions = access) {
+    vi.stubGlobal('fetch', async (url, { method = 'GET', body, signal }) => {
+        const { pathname, searchParams } = new URL(url, location.origin);
+        const path = pathname.replace(/^\/api\/mes\/v1\/lineside\//, '');
+        const request = { path, method, signal, body: body && JSON.parse(body), query: Object.fromEntries(searchParams) };
+        requests.push(request);
+        const response = handler(request);
+        if (response) return response;
+        if (method === 'GET') {
+            if (path === 'warehouses') return json(permissions);
+            if (path === 'summary') return json(summary);
+            if (path === 'stocktakes') return json([draft]);
+            if (path === 'stocktakes/62') return json(draft);
+            if (path === 'movements') return json([]);
+        }
+        throw new Error('未预期的请求 ' + path);
+    });
+    await act(async () => root.render(<MotionConfig reducedMotion="never">
+        <ToastProvider><LinesideWarehousePage /></ToastProvider>
+    </MotionConfig>));
+}
+
+const get = (selector) => container.querySelector(selector);
+const button = (label) => [...container.querySelectorAll('button')].find((node) => node.textContent.trim() === label);
+const writes = () => requests.filter(({ method }) => method !== 'GET');
+
+async function click(target) {
+    const node = typeof target === 'string' ? button(target) : target;
+    expect(node?.disabled).toBe(false);
+    await act(async () => node.click());
+}
+
+async function change(selector, value) {
+    const node = get(selector);
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value);
+        node.dispatchEvent(new Event(node instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+    });
+}
+
+describe('线边仓', () => {
+    it('keeps inaccessible data out of the screen and print sheet until a successful retry', async () => {
+        let denied = true;
+        await mount(({ path }) => path === 'summary' && denied && failure(404, '产线不可用'));
+        expect(get('[role="alert"]').textContent).toContain('产线不可用');
+        expect(get('.lineside-print')).toBeNull();
+        expect(button('打印盘点表').disabled).toBe(true);
+        denied = false;
+        await click('重试');
+        expect(get('.lineside-print').textContent).toContain('密封胶');
+        expect(get('[role="alert"]')).toBeNull();
+    });
+
+    it('keeps the summary, downloads and blank count sheet scoped to applied filters', async () => {
+        const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+        await mount();
+        expect([...container.querySelectorAll('.mes-kpi strong')].map((node) => node.textContent)).toEqual(['1', '1', '1', '1']);
+        expect(get('table[aria-label="在库预装半成品明细"]').textContent).toContain('SN-9');
+        await change('[name="q"]', ' 密封 ');
+        await change('[name="category"]', 'consumable');
+        await change('[name="project_ref"]', '甲&乙');
+        await change('[name="high_value"]', '0');
+        await click('筛选');
+        await click('一键余料统计');
+        const filters = { line_id: '3', category: 'consumable', q: '密封', project_ref: '甲&乙', high_value: '0' };
+        expect(requests.filter((row) => row.path === 'summary')).toHaveLength(3);
+        expect(requests.at(-1).query).toEqual(filters);
+        for (const format of ['xlsx', 'csv']) {
+            const url = new URL(get(`a[download][href*="format=${format}"]`).href);
+            expect(url.pathname).toBe('/api/mes/v1/lineside/summary/export');
+            expect(Object.fromEntries(url.searchParams)).toEqual({ ...filters, format });
+        }
+        await click('打印盘点表');
+        expect(print).toHaveBeenCalledOnce();
+        expect(get('.lineside-print').textContent).toContain('甲&乙');
+        expect(get('.lineside-print').textContent).not.toContain('SN-9');
+        expect([...container.querySelectorAll('.lineside-print tbody td')].slice(-3).every((cell) => !cell.textContent)).toBe(true);
+        await click('重置');
+        expect(requests.at(-1).query).toEqual({ line_id: '3' });
+    });
+
+    it('ignores a late summary even if the transport does not honor cancellation', async () => {
+        let finish;
+        const late = new Promise((resolve) => { finish = resolve; });
+        await mount(({ path, query }) => path === 'summary' && query.line_id === '3' && late, {
+            ...access, warehouses: [warehouse, { ...warehouse, id: 12, line_id: 4, line_name: '二线', name: '二仓' }],
+        });
+        const old = requests.at(-1);
+        await change('header select', '4');
+        expect(old.signal.aborted).toBe(true);
+        expect(requests.at(-1).query.line_id).toBe('4');
+        await act(async () => finish(json({ ...summary, balances: [{ ...balance, material_code: '旧料' }] })));
+        expect(container.textContent).not.toContain('旧料');
+        expect(get('.lineside-print').textContent).toContain('二线');
+        expect(get('a[download]').href).toContain('line_id=4');
+    });
+
+    it('keeps read-only views available and hides write actions', async () => {
+        await mount(undefined, { ...access, can_manage: false, can_record: false });
+        expect(button('发起线边盘点')).toBeUndefined();
+        expect(button('手工录入/核销')).toBeUndefined();
+        expect(get('[aria-label="M-01 高值标记"]')).toBeNull();
+        await click('产线线边仓设置');
+        expect(get('fieldset').disabled).toBe(true);
+        expect(button('保存设置')).toBeUndefined();
+        await click('线边盘点单');
+        await click('ST-62');
+        expect(get('dialog').textContent).toContain('密封胶');
+        expect(get('dialog input')).toBeNull();
+        expect(button('取消盘点')).toBeUndefined();
+        expect(button('确认盘点')).toBeUndefined();
+        expect(writes()).toHaveLength(0);
+    });
+
+    it('patches explicit high-value overrides and resets to automatic, then disables new work', async () => {
+        let override = null;
+        await mount(({ path, body }) => {
+            if (path === 'summary') return json({ ...summary, balances: [{ ...balance, is_high_value_override: override }] });
+            if (path === 'balances/41/high-value') {
+                override = body.is_high_value_override;
+                return json(body);
+            }
+            if (path === 'warehouses/11') return json({ ...warehouse, ...body });
+        });
+        for (const value of ['false', 'true', '']) await change('[aria-label="M-01 高值标记"]', value);
+        expect(writes().map(({ method, body }) => [method, body.is_high_value_override]))
+            .toEqual([['PATCH', false], ['PATCH', true], ['PATCH', null]]);
+        await click('产线线边仓设置');
+        await change('[name="high_value_threshold"]', '899.5');
+        await click(get('[name="is_active"]'));
+        await click('保存设置');
+        expect(writes().at(-1)).toMatchObject({ method: 'PATCH', path: 'warehouses/11', body: { is_active: false, high_value_threshold: '899.5' } });
+        expect(button('发起线边盘点').disabled).toBe(true);
+        expect(button('手工录入/核销').disabled).toBe(true);
+        expect(container.textContent).toContain('自动记账');
+    });
+
+    it('preserves manual movement keys across retries, rotates on edits and paginates filtered history', async () => {
+        await mount(({ method, path, query }) => {
+            if (method === 'POST') return writes().length < 3 ? failure(422, '现存量不足') : json({ id: 71 });
+            if (path === 'movements') return json([{ ...balance, movement_type: 'manual_consume', quantity_delta: '-1' }],
+                { page: Number(query.page), last_page: 2, total: 55 });
+        });
+        await click('手工录入/核销');
+        await change('dialog [name="movement_type"]', 'manual_consume');
+        await change('dialog [name="material_code"]', 'M-01');
+        await change('dialog [name="quantity"]', '2.1234');
+        await change('dialog [name="reason"]', '换型');
+        await click('确认记账');
+        expect(get('dialog [role="alert"]').textContent).toContain('现存量不足');
+        await click('确认记账');
+        await change('dialog [name="quantity"]', '1');
+        await click('确认记账');
+        const [a, b, c] = writes();
+        expect(a.body).toEqual({ line_id: 3, material_code: 'M-01', category: 'consumable', movement_type: 'manual_consume',
+            quantity: '2.1234', reason: '换型', idempotency_key: expect.any(String) });
+        expect(b.body).toEqual(a.body);
+        expect(c.body.idempotency_key).not.toBe(a.body.idempotency_key);
+        expect(get('table[aria-label="异动记录"]').textContent).toContain('手工耗用');
+        await change('[name="movement_type"]', 'manual_consume');
+        await change('[name="project_ref"]', '项目甲');
+        await click('查询流水');
+        await click('下一页');
+        expect(requests.at(-1).query).toEqual({ line_id: '3', project_ref: '项目甲', movement_type: 'manual_consume', page: '2' });
+    });
+
+    it('creates selected stocktakes idempotently, saves by line ID and requires a full count before confirmation', async () => {
+        const second = { ...line, id: 78, balance_id: 42, material_code: 'M-02' };
+        const detail = { ...draft, count_version: 0, lines: [line, second] };
+        await mount(({ method, path, body }) => {
+            if (path === 'summary') return json({ ...summary, balances: [balance, { ...balance, id: 42, material_code: 'M-02' }] });
+            if (method !== 'POST') return;
+            if (path === 'stocktakes') return writes().length === 1 ? failure(503, '请重试') : json(detail);
+            if (path.endsWith('/counts')) {
+                detail.count_version++;
+                detail.lines = detail.lines.map((row) => ({ ...row, ...body.lines.find((entry) => entry.id === row.id) }));
+                return json(detail);
+            }
+            if (path.endsWith('/confirm')) return json({ ...detail, status: 'confirmed' });
+        });
+        await click(get('[aria-label="全选当前结果"]'));
+        await click('发起线边盘点');
+        await click('创建盘点单');
+        await click('创建盘点单');
+        expect(writes()[0].body).toEqual({ line_id: 3, scope: 'selected', balance_ids: [41, 42], request_id: expect.any(String) });
+        expect(writes()[1].body).toEqual(writes()[0].body);
+        await change('[aria-label="M-01 实盘量"]', '0');
+        await click('保存实盘量');
+        expect(writes().at(-1)).toMatchObject({ path: 'stocktakes/62/counts', body: { lines: [{ id: 77, counted_qty: '0' }] } });
+        expect(button('确认盘点').disabled).toBe(true);
+        await change('[aria-label="M-02 实盘量"]', '4.125');
+        await change('[aria-label="M-02 处置"]', 'scrap_writeoff');
+        await click('保存实盘量');
+        expect(writes().at(-1).body.lines).toEqual([{ id: 78, counted_qty: '4.125', disposition: 'scrap_writeoff', notes: '' }]);
+        await click('确认盘点');
+        expect(get('dialog').textContent).toContain('全额核销至零');
+        await click('确认调账');
+        expect(writes().at(-1)).toMatchObject({ path: 'stocktakes/62/confirm', body: { count_version: 2 } });
+        expect(get('dialog').textContent).toContain('已确认');
+        expect(button('保存实盘量')).toBeUndefined();
+    });
+
+    it('surfaces stale book conflicts and allows cancelling with a reason', async () => {
+        await mount(({ path, body }) => {
+            if (path === 'stocktakes/62') return json({ ...draft, lines: [{ ...line, counted_qty: 0 }] });
+            if (path.endsWith('/confirm')) return failure(409, '账面已变更');
+            if (path.endsWith('/cancel')) return json({ ...draft, status: 'cancelled', cancel_reason: body.reason });
+        });
+        await click('线边盘点单');
+        await change('[aria-label="盘点状态"]', 'draft');
+        expect(requests.at(-1).query.status).toBe('draft');
+        await click('ST-62');
+        await click('确认盘点');
+        await click('确认调账');
+        expect(get('dialog [role="alert"]').textContent).toContain('账面已变更');
+        await click('返回检查');
+        await click('取消盘点');
+        await click('确认取消盘点');
+        expect(writes()).toHaveLength(1);
+        await change('[name="reason"]', '重新盘点');
+        await click('确认取消盘点');
+        expect(writes().at(-1)).toMatchObject({ path: 'stocktakes/62/cancel', body: { reason: '重新盘点' } });
+        expect(get('dialog').textContent).toContain('已取消');
+        expect(button('取消盘点')).toBeUndefined();
+    });
+
+    it('allows a recorder to continue an existing draft while disabled without confirming it', async () => {
+        await mount(undefined, { ...access, can_manage: false, warehouses: [{ ...warehouse, is_active: false }] });
+        expect(button('发起线边盘点').disabled).toBe(true);
+        await click('线边盘点单');
+        await click('ST-62');
+        expect(button('确认盘点')).toBeUndefined();
+        expect(button('取消盘点')).toBeTruthy();
+        await change('[aria-label="M-01 实盘量"]', '1.00001');
+        await click('保存实盘量');
+        expect(writes()).toHaveLength(0);
+    });
+});

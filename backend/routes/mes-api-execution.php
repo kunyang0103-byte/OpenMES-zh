@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\Mes\Execution\BadPartController;
+use App\Http\Controllers\Api\Mes\Execution\LinesideWarehouseController;
 use App\Http\Controllers\Api\Mes\Execution\MobilePhotoApiController;
 use App\Http\Controllers\Api\Mes\Execution\OrderPackagingController;
 use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
@@ -19,7 +20,7 @@ use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Session\Middleware\AuthenticateSession;
 use Illuminate\Support\Facades\Route;
 
-foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'media', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container'] as $key) {
+foreach (['id', 'workOrder', 'serialUnit', 'evidence', 'media', 'report', 'batch', 'binding', 'case', 'inspection', 'result', 'plan', 'shipment', 'item', 'test', 'carton', 'pallet', 'container', 'warehouse', 'balance', 'stocktake'] as $key) {
     // Parameter constraints are applied to the route groups below.
     $executionIds[$key] = '[1-9][0-9]{0,15}';
 }
@@ -28,6 +29,23 @@ $executionWeb = [EnsurePasswordChanged::class, EnsureAfterSalesScope::class, Han
 
 Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionWeb)
     ->middleware([ExecutionJson::class.':personal', ExecutionCsrf::class, ExecutionReceipt::class])->name('mes-execution.')->group(function () {
+        Route::controller(LinesideWarehouseController::class)->group(function () {
+            Route::get('lineside/warehouses', 'warehouses')->name('lineside-warehouses');
+            Route::patch('lineside/warehouses/{warehouse}', 'configure')->name('lineside-configure');
+            Route::get('lineside/balances', 'balances')->name('lineside-balances');
+            Route::patch('lineside/balances/{balance}/high-value', 'highValue')->name('lineside-high-value');
+            Route::get('lineside/summary', 'summary')->name('lineside-summary');
+            Route::get('lineside/summary/export', 'export')->name('lineside-export');
+            Route::get('lineside/movements', 'movements')->name('lineside-movements');
+            Route::post('lineside/movements', 'manual')->name('lineside-manual');
+            Route::get('lineside/stocktakes', 'stocktakes')->name('lineside-stocktakes');
+            Route::post('lineside/stocktakes', 'create')->name('lineside-create');
+            Route::get('lineside/stocktakes/{stocktake}', 'show')->name('lineside-show');
+            Route::post('lineside/stocktakes/{stocktake}/counts', 'counts')->name('lineside-counts');
+            Route::post('lineside/stocktakes/{stocktake}/confirm', 'confirm')->name('lineside-confirm');
+            Route::post('lineside/stocktakes/{stocktake}/cancel', 'cancel')->name('lineside-cancel');
+        });
+
         Route::controller(OrderTravelerController::class)->group(function () {
             Route::get('execution/station-exceptions', 'stationExceptions')->name('station-exceptions');
             Route::get('orders', 'index')->name('orders');

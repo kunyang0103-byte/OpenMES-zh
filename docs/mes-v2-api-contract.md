@@ -472,6 +472,93 @@ When the service cannot match a unique work order, both `data.errors` and `data.
 
 For accepted issues the service checks frozen BOM capacity and lot eligibility, allocates across matching voucher lines and posts stock document lines with `booked_at_source = true`. ERP has already booked the movement, so MES records custody without a second inventory deduction. The transaction sets `erp_synced_at` before commit to exclude the documents from pending ERP export. Transfers carry `issued_source = 'erp'`, `issued_by = null`, `erp_job_no`, `erp_project_no` and `erp_transaction_id`. Unsigned batches enter the fixed station's `GET /station-terminal/material-sign/queue`. The signer uses `POST /station-terminal/material-sign/scan` with `quick` or `verify` mode. Resolve ambiguous lots by transfer ID. A short receipt requires a discrepancy reason.
 
+### 虚拟线边仓与一键余料统计
+
+每条产线共用一本虚拟台账。线边记账、盘点和核销只改变虚拟余额，不修改实体仓及其库存，也不生成或回写 ERP 凭证。原业务单据仍按各自流程处理。没有关联产线的业务跳过线边记账。
+
+仅个人账号可访问。所有请求都受租户限制，除 `Admin`、`Supervisor` 外，账号只能访问 `actor->lines()` 内的产线，越界返回 404。执行下表中的操作须具备对应行所列权限中的至少一项。
+
+| 操作 | 所需权限 |
+| --- | --- |
+| 查看、查询和导出 | `execution.operate`、`execution.material_sign`、`execution.supervise`、`view work orders`、`create work orders`、`edit work orders`、`manage system settings` |
+| 登记手工流水、创建盘点单、录入实盘数和取消盘点（`can_record`） | `execution.material_sign`、`execution.supervise`、`manage system settings` |
+| 修改仓库配置、设置高值标记和确认盘点（`can_manage`） | `execution.supervise`、`manage system settings` |
+
+下表列出 `ExecutionJson::success` 的 `data` 或直接下载的文件。除两项新建操作返回 201 外，成功均返回 200。分页接口接受 `page` 和 `per_page`，从第 1 页开始，每页默认 50 条、最多 100 条。`Page<T>` 在 `data` 中返回数组，顶层同时返回 `meta: {page,per_page,total,last_page}`。
+
+| 方法 | 路径 | 查询参数或请求体 | 成功响应 |
+| --- | --- | --- | --- |
+| GET | `/api/mes/v1/lineside/warehouses` | — | `{warehouses:LinesideWarehouse[],can_manage,can_record}` |
+| PATCH | `/api/mes/v1/lineside/warehouses/{warehouse}` | `{name?,high_value_threshold?,is_active?,notes?}` | `LinesideWarehouse` |
+| GET | `/api/mes/v1/lineside/balances` | `BalanceFilter` | `Page<LinesideBalance>` |
+| PATCH | `/api/mes/v1/lineside/balances/{balance}/high-value` | `{is_high_value_override:true\|false\|null}` | 更新高值标记 |
+| GET | `/api/mes/v1/lineside/summary` | `BalanceFilter` | `LinesideSummary` |
+| GET | `/api/mes/v1/lineside/summary/export` | `BalanceFilter & {format:"xlsx"\|"csv"}` | XLSX 工作簿或 CSV 汇总文件 |
+| GET | `/api/mes/v1/lineside/movements` | `{line_id,movement_type?,project_ref?}` | `Page<LinesideMovement>` |
+| POST | `/api/mes/v1/lineside/movements` | `ManualMovement` | 201，`LinesideMovement` |
+| GET | `/api/mes/v1/lineside/stocktakes` | `{line_id,status?}` | `Page<StocktakeHeader>` |
+| POST | `/api/mes/v1/lineside/stocktakes` | `{line_id,scope,balance_ids?:Id[],project_ref?,notes?,request_id:S(100)}` | 201，`StocktakeDetail` |
+| GET | `/api/mes/v1/lineside/stocktakes/{stocktake}` | — | `StocktakeDetail` |
+| POST | `/api/mes/v1/lineside/stocktakes/{stocktake}/counts` | `{count_version?,lines:[{id,counted_qty,disposition?,notes?}]}` | `StocktakeDetail` |
+| POST | `/api/mes/v1/lineside/stocktakes/{stocktake}/confirm` | `{count_version?}` | `StocktakeDetail` |
+| POST | `/api/mes/v1/lineside/stocktakes/{stocktake}/cancel` | `{reason}` | `StocktakeDetail` |
+
+新建手工流水和盘点单分别在请求体中提交 `idempotency_key` 和 `request_id`，均为最长 100 个字符的非空字符串，无需另传 `operation`。同一次提交失败后重试须保留原键和参数。同键同参数重放仍返回 201，不重复记账或建单。同键不同参数返回 409。
+
+#### 仓库、余额与导出
+
+```text
+LinesideWarehouse = {id,line_id,line_name,code,name,high_value_threshold,is_active,notes}
+BalanceFilter = {line_id,q?,category?,project_ref?,high_value?}
+LinesideBalance = {id,material_id,material_code,material_name,material_revision,category,uom,on_hand_qty,
+                   total_received_qty,total_consumed_qty,total_returned_qty,total_adjusted_qty,
+                   last_project_ref,last_movement_at,is_high_value,is_high_value_override,unit_price}
+LinesideSummary = {balances:LinesideBalance[],
+                   preassemblies:[{batch_code,part_code,psn,order_no,status,recorded_at}],
+                   kpis:{balance_count,high_value_count,negative_count,preassembly_count}}
+```
+
+- 查询仓库时按需为每条可见的活跃产线初始化线边仓，高值阈值默认为 500。停用后禁止新增手工流水和新建盘点单，自动记账继续执行。
+- 余额、汇总和导出都必传 `line_id`。`q` 搜索物料编码或名称。`category` 可选辅料（`consumable`）、半成品（`semi_finished`）或主料（`main_material`）。`high_value` 传 `1` 筛选高值物料，传 `0` 筛选其余物料。`is_high_value_override` 传 `true` 或 `false` 可手工指定高值与否，传 `null` 恢复按阈值自动判断。
+- `project_ref` 精确匹配曾有该项目流水的余额行。即使最近一笔属于其他项目，该行仍会入选，显示整条产线的共用余额。在库预装件单独列示和计数，不计入物料余额。
+- XLSX 包含“余料统计汇总”“在库预装半成品明细”“项目收尾盘点表”三张工作表。CSV 仅含汇总，采用带 BOM 的 UTF-8 编码。两种格式均防止公式注入，并返回 `Cache-Control: private, no-store`。
+
+#### 手工流水与自动记账
+
+```text
+ManualMovement = {line_id,material_code?,material_id?,category,material_revision?,movement_type,
+                  quantity,reason,project_ref?,idempotency_key:S(100)}
+LinesideMovement = {id,material_code,material_name,category,material_revision,uom,movement_type,
+                    quantity_delta,balance_after,reference,project_ref,reason,occurred_at,
+                    performed_by,work_order_id,serial_unit_id}
+```
+
+手工登记须提供 `material_code` 或 `material_id`，并填写原因 `reason`。`quantity` 为正数，最多四位小数。仅允许期初入账（`opening_balance`）、手工耗用（`manual_consume`）和报废核销（`scrap_writeoff`）。后两项扣减不得超过现存量。流水以 `quantity_delta` 表示带正负号的变动量，以 `balance_after` 表示变动后余额。
+
+| 自动流水类型 | 记账时点和数量变化 |
+| --- | --- |
+| `receive_transfer` | 首次签收按实收量入账。免签发料和 ERP 免签发料直接入账。 |
+| `receive_supplement` | 签收差异仅在补签时增加补签量，核销差异不入账。 |
+| `return_to_warehouse` | 退料时扣减线边余额。 |
+| `consumable_backflush` | 工序首次完工时倒冲辅料，允许出现负余额。返工完工不重复扣减。 |
+| `component_bind` | 绑定受控部件时扣减用量。 |
+| `bind_restore` | 拆卸时仅在恢复绑定额度的情况下加回用量，拆下坏件不加回。 |
+| `stocktake_adjust` | 确认盘点时按差异调平余额。 |
+
+#### 盘点与项目收尾
+
+```text
+StocktakeHeader = {id,stocktake_no,status,scope,project_ref,notes,created_at,cancel_reason,count_version}
+StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,material_name,material_revision,
+                   category,uom,is_high_value,unit_price,book_qty,book_qty_at_confirm,counted_qty,
+                   variance_qty,disposition,notes}]}
+```
+
+1. 建单时用 `scope` 选择全部（`full`）、高值（`high_value`）、辅料（`consumable`）、半成品（`semi_finished`）或指定余额行（`selected`）。指定余额行时必传 `balance_ids`。范围内没有可盘点的余额行时返回 422。列表只含单头，详情和写入响应均含明细。
+2. 仅草稿（`draft`）可录数、确认或取消。可分批提交明细，`lines[].id` 必须使用盘点行 ID，不能用 `balance_id` 代替。`counted_qty` 为非负数，最多四位小数。每行可选结转（`carry_forward`）、建议退料（`suggest_return`）或报废核销（`scrap_writeoff`）。
+3. 页面录入和确认时回传 `count_version`，每次保存递增。若版本过期，返回 409，需重新打开核对处置方式。全部录数后才能确认。若建单后发生新流水，即使余额恢复原值，确认也返回 409，需重新盘点。确认成功后状态为 `confirmed`，先将各行余额调至实盘量，再将报废核销行的实盘量全额扣至零。建议退料仅记录建议，不自动办理退料。
+4. 取消时必填 `reason`，取消后状态为 `cancelled`。对已确认单重复确认，或对已取消单以相同原因再次取消，均可安全重放。
+
 ## Execution and fixed terminal
 
 ### Traveler and preassembly

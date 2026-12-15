@@ -10,6 +10,7 @@ use App\Models\StockDocument;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LinesideWarehouseService;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Quality\MaterialLotStopService;
@@ -45,7 +46,7 @@ class ErpMaterialDispatchService
             $key = ['row' => $index + 1, 'external_reference' => $row['external_reference']];
             $order = null;
             try {
-                $result = DB::transaction(function () use ($row, $units, &$order) {
+                $result = app(LinesideWarehouseService::class)->transaction(function () use ($row, $units, &$order) {
                     $order = null;
                     $order = $this->lockOrder($row);
 
@@ -332,6 +333,9 @@ class ErpMaterialDispatchService
             'linked_transfer_ids' => [...($line->linked_transfer_ids ?? []), $id],
             'linked_stock_document_ids' => [...($line->linked_stock_document_ids ?? []), $document->id],
         ]);
+        if ($autoSign) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $quantity, null);
+        }
 
         return $id;
     }

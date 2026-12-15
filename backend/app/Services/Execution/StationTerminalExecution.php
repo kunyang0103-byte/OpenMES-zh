@@ -553,6 +553,13 @@ class StationTerminalExecution
 
     private function material(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity, string $session, ?int $substituteApprovalId = null): array
     {
+        return app(LinesideWarehouseService::class)->transaction(fn () => $this->bindAndFinish(
+            $unit, $job, $station, $actor, $code, $quantity, $session, $substituteApprovalId
+        ));
+    }
+
+    private function bindAndFinish(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, float $quantity, string $session, ?int $substituteApprovalId): array
+    {
         Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
         if ($substituteApprovalId === null && $job['substitute_approvals']->isNotEmpty()) {
             $lot = MaterialLot::where('tenant_id', $actor->tenant_id)

@@ -38,6 +38,8 @@ export const pages = {
     orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
+    lineside: { path: '/lineside', title: '线边仓', icon: Warehouse,
+        permissions: [operate, materialSign, supervise, 'view work orders', planning, 'edit work orders', 'manage system settings'] },
     quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
     ipqc: { path: '/ipqc', title: '平板过程巡检', icon: ClipboardCheck, permissions: [quality] },
     shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
@@ -50,7 +52,7 @@ export const pages = {
 export const navigationGroups = [
     { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines] },
     { id: 'planning', title: '计划与物料', icon: Boxes, items: [pages.planning, pages.receiving, pages.issues, pages.inventory] },
-    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly] },
+    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.lineside] },
     { id: 'delivery', title: '质量与交付', icon: ShieldCheck, items: [pages.quality, pages.shipping, pages.trace] },
 ];
 
@@ -63,6 +65,7 @@ export function currentPage(pathname) {
 }
 
 export function canAccessPage(page, { hasAny, role, user }) {
+    if (page === pages.lineside && user?.account_type === 'workstation') return false;
     if (page === pages.settings && role !== 'after-sales' && user?.id && user.account_type !== 'workstation') return true;
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }

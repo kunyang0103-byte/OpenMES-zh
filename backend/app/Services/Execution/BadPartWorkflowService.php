@@ -225,7 +225,7 @@ class BadPartWorkflowService
     {
         Execution::authorize($actor, Execution::OPERATE);
 
-        return DB::transaction(function () use ($case, $payload, $actor) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($case, $payload, $actor) {
             $case = $this->lockCase($case, $actor);
             $entries = $payload['replacements'] ?? [$payload];
             $ids = $payload['replacement_binding_ids'] ?? null;

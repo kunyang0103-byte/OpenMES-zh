@@ -28,6 +28,7 @@ const domainRoutes = [
     [pages.orders, lazy(() => import('./pages/orders/OrdersListPage.jsx'))],
     [pages.order, lazy(() => import('./pages/orders/OrderTravelerPage.jsx'))],
     [pages.preassembly, lazy(() => import('./pages/preassembly/PreassemblyPage.jsx'))],
+    [pages.lineside, lazy(() => import('./pages/lineside/LinesideWarehousePage.jsx'))],
     [pages.quality, lazy(() => import('./pages/quality/QualityPage.jsx'))],
     [pages.shipping, lazy(() => import('./pages/shipping/ShippingPage.jsx'))],
     [pages.trace, lazy(() => import('./pages/trace/TracePage.jsx'))],
