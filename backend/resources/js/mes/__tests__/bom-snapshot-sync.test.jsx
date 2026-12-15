@@ -332,7 +332,7 @@ it.each(['trial', 'erp'])('%s 路线一键设为序列号件时更新所有工�
     const erpRows = assignments.map((step) => ({ ...part, key: 'm5_s' + step.number, qty: 1, step: step.number }));
     const current = {
         ...design, source, steps: assignments,
-        bom: assignments.map((step, index) => source === 'erp' ? { key: erpRows[index].key, step_id: step.id }
+        bom: assignments.map((step, index) => source === 'erp' ? { key: erpRows[index].key, step_id: step.id, supply_mode: 'factory_bind' }
             : { id: part.id, qty: '1', step_id: step.id, supply_mode: 'factory_bind' }),
     };
     vi.stubGlobal('fetch', vi.fn(async (url, options) => {

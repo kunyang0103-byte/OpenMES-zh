@@ -66,7 +66,7 @@ export function isUncertain(error) {
         || (error.code === 'unexpected_response' && error.status >= 200 && error.status < 300);
 }
 
-const labelPaths = ['/station-terminal/label/', '/packaging/labels/'];
+const labelPaths = ['/station-terminal/label/', '/station-terminal/inline/sn-escape/label/', '/packaging/labels/'];
 const receivingLabel = /^\/operator\/receiving\/\d+\/label(?:$|\?)/;
 
 export async function fetchDocument(path, workerSession, signal, type) {

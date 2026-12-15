@@ -496,7 +496,7 @@ describe('工程主数据', () => {
         await click('保存适用型号', mapping);
         expect((await bySelector('section.mes-card .mes-badge--teal')).textContent).toContain('MES-02');
 
-        await click('工位能力字典（Capabilities）');
+        await click('工位能力字典');
         await click('新建能力');
         await submit(await dialog('新建能力'), { code: 'LASER', name: '激光标识' });
         await find(() => container.querySelector('table[aria-label="工位能力字典"]')?.textContent.includes('LASER'), 'new capability');

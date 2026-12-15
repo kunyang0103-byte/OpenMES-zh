@@ -66,17 +66,17 @@ class MesRealtimeBroadcastTest extends TestCase
 
     public static function grants(): iterable
     {
-        $supervised = ['wallboard', 'orders', 'quality', 'andon', 'maintenance', 'terminal'];
+        $supervised = ['wallboard', 'orders', 'quality', 'maintenance', 'terminal'];
         yield 'admin' => ['Admin', null, $supervised];
         yield 'supervisor' => ['Supervisor', null, $supervised];
         yield 'operator' => ['Operator', null, ['terminal']];
-        yield 'operator with execution access' => ['Operator', Execution::OPERATE, ['andon', 'terminal']];
-        yield 'operate without a role' => [null, Execution::OPERATE, ['andon', 'terminal']];
+        yield 'operator with execution access' => ['Operator', Execution::OPERATE, ['terminal']];
+        yield 'operate without a role' => [null, Execution::OPERATE, ['terminal']];
         yield 'no grants' => [null, null, []];
         yield 'supervise' => [null, Execution::SUPERVISE, $supervised];
-        yield 'quality' => [null, Execution::QUALITY, ['quality', 'andon', 'maintenance']];
+        yield 'quality' => [null, Execution::QUALITY, ['quality', 'maintenance']];
         yield 'engineer' => [null, Execution::ENGINEER, ['maintenance']];
-        yield 'settings' => [null, 'manage system settings', ['andon', 'maintenance']];
+        yield 'settings' => [null, 'manage system settings', ['maintenance']];
         foreach (['view work orders', 'create work orders', 'edit work orders', 'approve work order changes'] as $permission) {
             yield $permission => [null, $permission, ['orders']];
         }
@@ -186,14 +186,14 @@ class MesRealtimeBroadcastTest extends TestCase
         DB::transaction(function (): void {
             DB::transaction(fn () => MesRealtimeBroadcaster::notify(7, 'orders'));
             DB::beginTransaction();
-            MesRealtimeBroadcaster::notify(7, 'andon', 'discarded');
+            MesRealtimeBroadcaster::notify(7, 'quality', 'discarded');
             DB::rollBack();
-            MesRealtimeBroadcaster::notify(7, ['orders', 'andon'], 'saved');
+            MesRealtimeBroadcaster::notify(7, ['orders', 'quality'], 'saved');
             Event::assertNotDispatched(MesWorkspaceUpdated::class);
         });
         Event::assertDispatchedTimes(MesWorkspaceUpdated::class, 2);
         Event::assertDispatched(MesWorkspaceUpdated::class, fn ($e) => $e->topic === 'orders' && $e->reason === 'updated');
-        Event::assertDispatched(MesWorkspaceUpdated::class, fn ($e) => $e->topic === 'andon' && $e->reason === 'saved');
+        Event::assertDispatched(MesWorkspaceUpdated::class, fn ($e) => $e->topic === 'quality' && $e->reason === 'saved');
     }
 
     public function test_invalid_topic_rejects_the_whole_batch_before_any_dispatch(): void

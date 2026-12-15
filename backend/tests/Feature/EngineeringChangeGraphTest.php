@@ -65,8 +65,8 @@ class EngineeringChangeGraphTest extends TestCase
             $this->put($path.'/draft', ['token' => $draft->value('edit_token'), 'design' => [
                 'title' => '在制件变更演练', 'source' => 'trial', 'trial_ref' => 'GRAPH-WIP-CHANGE',
                 'line_id' => $fixture['line']->id, 'bom' => [
-                    ['id' => $fixture['material']->id, 'qty' => 1, 'step_id' => 'left'],
-                    ['id' => $fixture['material']->id, 'qty' => $revision->is($target) ? 2 : 1, 'step_id' => 'right'],
+                    ['id' => $fixture['material']->id, 'qty' => 1, 'supply_mode' => 'factory_bind', 'step_id' => 'left'],
+                    ['id' => $fixture['material']->id, 'qty' => $revision->is($target) ? 2 : 1, 'supply_mode' => 'factory_bind', 'step_id' => 'right'],
                 ], 'fqc' => [],
                 'steps' => [
                     $operation('label', 70, $left, [['id' => 'label_scan', 'action_version_id' => $label]]),
@@ -83,12 +83,15 @@ class EngineeringChangeGraphTest extends TestCase
                     ]),
                     $operation('join', 10, $left, [['id' => 'join_finish', 'action_version_id' => $finish]]),
                 ],
-                'graph' => ['version' => 1, 'options' => [['id' => 'bracket', 'selected' => $choice,
-                    'values' => [['id' => 'standard'], ['id' => 'reinforced']]]],
-                    'conditions' => [['step_id' => 'right', 'option' => 'bracket', 'equals' => $choice]], 'edges' => [
-                    ['from' => 'label', 'to' => 'left'], ['from' => 'label', 'to' => 'right'],
-                    ['from' => 'left', 'to' => 'join'], ['from' => 'right', 'to' => 'join'],
-                ]],
+                'graph' => [
+                    'version' => 1,
+                    'options' => [['id' => 'bracket', 'selected' => $choice, 'values' => [['id' => 'standard'], ['id' => 'reinforced']]]],
+                    'conditions' => [['step_id' => 'right', 'option' => 'bracket', 'equals' => $choice]],
+                    'edges' => [
+                        ['from' => 'label', 'to' => 'left'], ['from' => 'label', 'to' => 'right'],
+                        ['from' => 'left', 'to' => 'join'], ['from' => 'right', 'to' => 'join'],
+                    ],
+                ],
             ]])->assertRedirect()->assertSessionHasNoErrors();
             $stored = $draft->sole();
             $inspection = app(RouteDesignService::class)->inspection($revision, $stored, $engineer);

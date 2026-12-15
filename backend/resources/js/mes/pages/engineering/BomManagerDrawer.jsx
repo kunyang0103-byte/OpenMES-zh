@@ -11,7 +11,7 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
-import BomCsvImportModal, { bindingLabel, SupplyModeBadge } from './BomCsvImportModal.jsx';
+import BomCsvImportModal, { automaticSupplyHint, bindingLabel, defaultSupplyMode, SupplyModeBadge } from './BomCsvImportModal.jsx';
 import {
     ENGINEERING_API, EngineeringError, SaveActions, TrackingBadge, useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
@@ -27,7 +27,6 @@ const basisOptions = [
 ];
 const header = ['类型', '组件', '用量', '单位', '损耗率', '工序', '供料与绑定', '备注', '操作'];
 const supplyModeOptions = [
-    { value: '', label: '随物料属性自动（核心件绑码 / 一般件免绑码）' },
     { value: 'factory_bind', label: '发料并绑定 SN 或批次' },
     { value: 'factory_consumable', label: '一般件 · 仅发料免绑码' },
     { value: 'supplier_provided', label: '供应商随件 · 免发料免绑码' },
@@ -47,8 +46,7 @@ function prepareBomTable(items, materials, products, steps) {
         const master = material ? materialById.get(row.material_id) : productById.get(row.product_type_id);
         const component = (material ? row.material : row.product_type) ?? master;
         const tracking = material ? component?.tracking_type ?? master?.tracking_type : null;
-        const mode = row.effective_supply_mode || row.supply_mode
-            || (['batch', 'none'].includes(tracking) ? 'factory_consumable' : 'factory_bind');
+        const mode = row.supply_mode || row.effective_supply_mode || defaultSupplyMode(tracking);
         const single = row.template_step ?? stepById.get(row.template_step_id);
         const assigned = row.snapshot_steps?.length > 1 ? row.snapshot_steps : single ? [single] : [];
         for (const step of assigned) {
@@ -77,6 +75,10 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
     const retained = component.type === initialType && component.id === initialId;
     const keepBreakdown = retained && row?.snapshot_steps?.length > 1;
     const tracking = current?.tracking_type ?? (retained ? row?.material?.tracking_type : null);
+    const automaticMode = defaultSupplyMode(tracking);
+    const supplyOptions = supplyModeOptions.map((option) => option.value === 'factory_bind' && tracking
+        ? { ...option, label: bindingLabel(tracking) } : option);
+    const automaticLabel = supplyOptions.find(({ value }) => value === automaticMode)?.label;
     const options = catalog.filter(({ id, is_active }) => is_active || (retained && String(id) === initialId));
     const currentLabel = row?.material?.code ?? row?.product_type?.code;
 
@@ -111,8 +113,10 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                     {material && <TrackingBadge type={tracking} />}
                 </div>
                 {material && <Select label="供料与绑定方式" name="supply_mode" defaultValue={row?.supply_mode ?? ''}
-                    options={supplyModeOptions.map((option) => option.value === 'factory_bind' && tracking
-                        ? { ...option, label: bindingLabel(tracking) } : option)} />}
+                    options={[
+                        { value: '', label: automaticLabel ? `自动 · ${automaticLabel}` : '按物料属性自动归类' },
+                        ...supplyOptions,
+                    ]} />}
                 <Input label="用量" name="quantity_per_unit" type="number" required min="0.0001" max="99999999.9999"
                     step="0.0001" defaultValue={row?.quantity_per_unit} />
                 <Input label="计量单位" value={current?.unit_of_measure ?? ''} placeholder="取自组件主数据" readOnly />
@@ -128,6 +132,7 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                 ]} />
                 <Input label="备注" name="notes" defaultValue={row?.notes} />
             </fieldset>
+            {material && <p className="mes-muted text-sm">{automaticSupplyHint} 可手动指定供料方式。</p>}
             <SaveActions busy={busy} onCancel={onCancel} disabled={!component.id} />
         </form>
     );
@@ -138,8 +143,7 @@ const snapshotColumns = [
     { key: 'qty', label: '用量', numeric: true },
     { key: 'step', label: '工序', value: (row) => row.step ?? row.step_id },
     { key: 'supply_mode', label: '供料与绑定', render: (row) => (
-        <SupplyModeBadge mode={row.supply_mode || (['batch', 'none'].includes(row.tracking_type) ? 'factory_consumable' : 'factory_bind')}
-            trackingType={row.tracking_type} />
+        <SupplyModeBadge mode={row.supply_mode || defaultSupplyMode(row.tracking_type)} trackingType={row.tracking_type} />
     ) },
     { key: 'revision', label: '物料版本' },
 ];
@@ -392,7 +396,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                         { value: 'batch', label: '批次' }, { value: 'none', label: '无需追溯' },
                                     ]} />
                                     <Select label="筛选供料方式" {...filterField('mode')} options={[
-                                        { value: '', label: '全部供料方式' }, ...supplyModeOptions.slice(1),
+                                        { value: '', label: '全部供料方式' }, ...supplyModeOptions,
                                     ]} />
                                     <Select label="筛选工序" {...filterField('step')} options={[
                                         { value: '', label: '全部工序' }, { value: 'unassigned', label: '未指定工序' }, ...stepOptions,

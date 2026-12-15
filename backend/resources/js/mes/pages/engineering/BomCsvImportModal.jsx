@@ -9,7 +9,7 @@ import Input from '../../components/ui/Input.jsx';
 import { ENGINEERING_API, EngineeringError, useEngineeringMutation } from './MaterialsDrawer.jsx';
 
 const sampleHeader = 'material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes';
-const sample = `${sampleHeader}\r\nMAT-001,,2,0,10,unit,factory_consumable,\r\n,SUB-001,1,0,,unit,,\r\n`;
+const sample = `${sampleHeader}\r\nMAT-001,,2,0,10,unit,,\r\n,SUB-001,1,0,,unit,,\r\n`;
 const actions = {
     create: { label: '有效 · 新增', tone: 'ok' },
     update: { label: '有效 · 更新', tone: 'info' },
@@ -28,6 +28,13 @@ const errorFields = {
 
 export function bindingLabel(trackingType) {
     return trackingType === 'serial' ? '核心件 · 逐件绑 SN' : '批次件 · 逐台绑批';
+}
+
+export const automaticSupplyHint = '序列号件默认在工位逐件扫码绑定 SN。批次件和无需追溯的物料默认按工单发料，工序完工时自动倒扣，工位无需扫码。';
+
+export function defaultSupplyMode(trackingType) {
+    if (!trackingType) return null;
+    return trackingType === 'serial' ? 'factory_bind' : 'factory_consumable';
 }
 
 export function SupplyModeBadge({ mode, trackingType }) {
@@ -106,9 +113,15 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
             const step = steps.find(({ id }) => id === item?.template_step_id);
             return step?.step_number ?? step?.number ?? item?.template_step_id ?? '—';
         } },
-        { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => item ? (
-            <SupplyModeBadge mode={item.supply_mode} trackingType={materials.find(({ id }) => id === item.material_id)?.tracking_type} />
-        ) : '—' },
+        { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => {
+            if (!item) return '—';
+            const tracking = materials.find(({ id }) => id === item.material_id)?.tracking_type;
+            const mode = item.supply_mode || defaultSupplyMode(tracking);
+            return <>
+                <SupplyModeBadge mode={mode} trackingType={tracking} />
+                {!item.supply_mode && mode && <small className="mes-muted"> 自动</small>}
+            </>;
+        } },
         { key: 'errors', label: '错误详情', sortable: false, render: ({ errors }) => (
             Object.entries(errors ?? {}).map(([field, messages]) => (
                 <p key={field} className="text-sm text-red-800">{errorFields[field] ?? field} · {messages.join('；')}</p>
@@ -124,7 +137,8 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
                     {receipt ? (
                         <InlineAlert tone="ok" title="导入已完成">新增 {receipt.created} 行，更新 {receipt.updated} 行。</InlineAlert>
                     ) : <>
-                        <p className="mes-muted text-sm">每行填写物料编码或子产品编码之一。工序编号可留空，填写时须对应当前模板的工序。供料与绑定方式留空时，新增行按物料属性自动归类，更新行沿用原设置。</p>
+                        <p className="mes-muted text-sm">每行填写物料编码或子产品编码之一。工序编号可留空，填写时须对应当前模板的工序。</p>
+                        <p className="mes-muted text-sm">供料与绑定方式留空时，新增行按物料属性自动归类，更新行沿用原设置。{automaticSupplyHint}</p>
                         <a className="mes-button mes-button--secondary w-fit"
                             href={`data:text/csv;charset=utf-8,${encodeURIComponent(sample)}`} download="模板BOM示例.csv">
                             下载示例 CSV

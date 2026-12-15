@@ -17,6 +17,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class StationTerminalExecution
 {
@@ -92,6 +93,21 @@ class StationTerminalExecution
                 return $this->store($unit, $job, $station, $actor, $scan);
             }
 
+            if (! $found && $job['mine'] && ! isset($data['substitute_approval_id'])
+                && collect($job['next']['materials'])->contains(fn ($item) => ($item['tracking_type'] ?? null) === 'serial'
+                    && ! $item['invalid'] && $item['installed'] < $item['required'])
+                && ! $this->codeMayBeWork($scan, $actor)) {
+                // The registry resolves the actual signed lot and its live, lot-wide serial deficit.
+                $probe = app(LotSerialRegistry::class)->inspectJitCandidate($unit, $job, $scan);
+                if ($probe !== null && ($eligible = array_filter($probe['candidates'], fn ($lot) => $lot['serial_deficit'] > 0))) {
+                    $candidates = array_map(fn ($lot) => $lot + ['material_revision' => $lot['revision'], 'serial_no' => $probe['serial_no']],
+                        array_values($eligible));
+
+                    return $this->result('sn_jit_candidate', '该核心件 SN 尚未登记，请核对物料和批次后确认补录。', $unit, $job)
+                        + ['serial_no' => $probe['serial_no'], 'candidates' => $candidates, 'candidate' => count($candidates) === 1 ? $candidates[0] : null];
+                }
+            }
+
             return $this->material($unit, $job, $station, $actor, $scan, 1, $session, $data['substitute_approval_id'] ?? null);
         }
         $desk = $this->work->desk($station, $actor, session: $session);
@@ -139,7 +155,8 @@ class StationTerminalExecution
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $focus);
         }
         if ($current === null) {
-            Execution::require(false, $this->work->diagnoseUnitUnavailable($unit, $station, $actor));
+            $message = $this->work->diagnoseUnitUnavailable($unit, $station, $actor, $diagnosis);
+            $this->blockedStart($message, $diagnosis);
         }
         if ($current['mode'] === 'preparation_required') {
             return $this->preparationResult($unit, $current, $terminal, $session);
@@ -164,7 +181,14 @@ class StationTerminalExecution
         if (! $sealed && $this->recentScan($previousScan)) {
             return $this->result('duplicate', '已识别同一扫码，作业状态保持。', $unit, $current);
         }
-        Execution::require($current['waiting'] === null, $current['waiting'] ?? '');
+        if ($current['waiting'] !== null) {
+            $this->blockedStart($current['waiting'], $current['shortage_diagnosis'] ?? null);
+        }
+        if (in_array($current['mode'], ['rework_open', 'rework_claimed', 'rework_handover'], true)) {
+            $this->present($station, $card, $step, $actor, $session);
+
+            return $this->result($current['mode'], $current['next']['name'].'。', $unit, $current);
+        }
         if ($current['mode'] === 'fqc') {
             $this->present($station, $card, $step, $actor, $session);
 
@@ -192,7 +216,7 @@ class StationTerminalExecution
         }
 
         if (($current['next']['kind'] ?? null) !== 'finish') {
-            $blockers = $this->pendingActions($current);
+            $blockers = $this->pendingActions($current, $step);
 
             return $this->result('not_ready', '当前待办：'.implode('、', $blockers).'。请补齐后再回扫本台 SN 完工。', $unit, $current)
                 + ['blockers' => $blockers];
@@ -215,12 +239,24 @@ class StationTerminalExecution
         return $result;
     }
 
-    private function pendingActions(array $job): array
+    private function blockedStart(string $message, ?array $diagnosis): never
+    {
+        $error = ValidationException::withMessages(['execution' => $message]);
+        if ($diagnosis !== null) {
+            $error->response = response()->json([
+                'message' => $message, 'errors' => $error->errors(), 'shortage_diagnosis' => $diagnosis,
+            ], 422);
+        }
+
+        throw $error;
+    }
+
+    private function pendingActions(array $job, array $step): array
     {
         $gate = $job['inspection']['gate'] ?? [];
         $roles = array_column([...($gate['missing_signatures'] ?? []), ...($gate['stale_signatures'] ?? [])], 'role_type');
         $pending = [];
-        if (collect($job['materials'] ?? [])->contains(fn ($row) => $row['invalid'] || $row['installed'] !== $row['required'])) {
+        if (! StationActionSequence::materialQuantitiesComplete($step, $job['materials'] ?? [])) {
             $pending[] = '未绑齐合格物料';
         }
         if (! empty($gate['missing_items']) || in_array('self', $roles, true)) {
@@ -275,9 +311,27 @@ class StationTerminalExecution
         $job = $this->requireStep($unit, $station, $actor, $data, $session);
         $card = Execution::card($unit);
         $step = Execution::step(Execution::plan($card->release_id), $job['step']);
+        if (str_starts_with($job['mode'], 'rework_')) {
+            Execution::require($job['mode'] === 'rework_claimed' && $job['mine'] && in_array($data['kind'], ['material', 'stock_feeders'], true),
+                '请通过当前返工单办理签收、接手或修复。');
+            if ($data['kind'] === 'stock_feeders' && ($job['next']['kind'] ?? null) === 'rework_repair') {
+                // A detached feeder can need replacement even when all ordinary BOM lines are full.
+                $bindings = DB::table(PreassemblyInventory::BINDINGS)->where('card_id', $card->id)->where('step_no', $job['target_step'])
+                    ->get(['feeder_key', 'rework_id', 'detached_at']);
+                $removed = $bindings->where('rework_id', $job['rework_id'])->whereNotNull('detached_at')->pluck('feeder_key');
+                $installed = $bindings->whereNull('detached_at')->countBy('feeder_key');
+                Execution::require($job['target_step'] === $job['step'] && collect($step['traveler']['stock_feeders'] ?? [])->contains(
+                    fn ($feeder) => $removed->containsStrict($feeder['key']) && $installed->get($feeder['key'], 0) < $feeder['quantity']
+                ), '本轮返工没有待更换的预装件。');
+                $job['next']['kind'] = 'stock_feeders';
+            }
+        }
         if (str_starts_with($data['kind'], 'inspection_')) {
             return $this->inspectionAction($unit, $job, $station, $actor, $data, $session, $request->attributes->get('stationTerminal'),
                 $request->attributes->get('inspectionPhotoUpload'));
+        }
+        if ($data['kind'] === 'cancel_misscan') {
+            return $this->cancelMisscan($unit, $card, $step, $job, $station, $actor, $data['reason'] ?? null);
         }
         if ($data['kind'] === 'unbind_mistake') {
             Execution::require($job['mine'], '请先扫描本台实物编号开始或接手作业。');
@@ -389,6 +443,37 @@ class StationTerminalExecution
             ?? $this->result('recorded', $message, $unit, $job);
     }
 
+    private function cancelMisscan(SerialUnit $unit, object $card, array $step, array $job, Workstation $station, User $actor, ?string $reason): array
+    {
+        Execution::require($job['mode'] === 'work' && $job['mine'] && ! $job['finish_requested']
+            && (int) app(StationAssignments::class)->record($card, $step, $job['cycle'])?->claimed_by === $actor->id,
+            '只能撤销本人在当前工位误扫开工且尚未申请完工的设备。');
+        $key = ['card_id' => $card->id, 'step_no' => $job['step'], 'cycle' => $job['cycle']];
+        $record = app(StationActionSequence::class)->record($card, $step);
+        Execution::require(($job['time_clock']['participant_count'] ?? 1) === 1 && $job['crew_checkins']->isEmpty()
+            && ! DB::table(StepCrew::TABLE)->where($key)->exists()
+            && ! DB::table('execution_time_segments as s')->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+                ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')->where('p.card_id', $card->id)
+                ->where('p.step_no', $job['step'])->where('p.cycle', $job['cycle'])->where('s.user_id', '!=', $actor->id)->exists(),
+            '当前工序已有协作人员，请由主管核查，不能撤销误扫。');
+        Execution::require(! app(StationAssignments::class)->hasExceptionOrShortage($unit, $card, $step, includeResolvedExceptions: true),
+            '本轮工序已有工位异常或未撤销的欠料记录，不能撤销误扫。');
+        Execution::require(empty($job['inputs']) && empty($record['pending_final_sn']) && empty($record['bound_final_sn'])
+            && ! collect($job['materials'])->contains(fn ($item) => $item['installed'] > 0 || $item['invalid'] || ! empty($item['open_shortages']))
+            && ! $unit->components()->where('tenant_id', $actor->tenant_id)->whereRelation('batchStep', 'step_number', $job['step'])
+                ->where(fn ($q) => $q->whereNull('unbound_at')->orWhere('restores_lot_quota', false))->exists()
+            && ! DB::table('execution_route_tasks')->where($key)->exists()
+            && ! DB::table('execution_test_tasks')->where($key)->exists()
+            && ! DB::table('execution_bad_part_cases')->where($key)->where('tenant_id', $actor->tenant_id)->whereNull('deleted_at')->exists(),
+            '本工序已有装配、测试或作业记录，不能撤销误扫或转移工位。');
+
+        // returnStation calls StationAssignments::returnUnused for the claim, signatures, inspections and photos,
+        // then resets the pass, clock and crew together under the same order and unit locks.
+        $this->production->returnStation($unit, $job['step'], $station->id, $actor, trim((string) $reason) ?: '工位误扫撤销', shiftSupport: true);
+
+        return $this->result('misscan_cancelled', '已撤销误扫开工，请到正确工位重新扫码。', $unit, $job);
+    }
+
     private function bindFinalSn(SerialUnit $unit, array $job, Workstation $station, User $actor, string $code, ?string $rescan, string $session): array
     {
         $binding = $this->production->bindFinalSn($unit, $job['step'], $station->id, $code, $actor, $rescan, shiftSupport: true);
@@ -411,7 +496,8 @@ class StationTerminalExecution
         $step = $job['step'];
         $cycle = $job['cycle'];
         if ($data['kind'] === 'inspection_ng_hold') {
-            $id = $this->inspection->triggerNgHold($unit, $step, $cycle, $station->id, $actor, shiftSupport: true);
+            $id = $this->inspection->triggerNgHold($unit, $step, $cycle, $station->id, $actor, shiftSupport: true,
+                reason: $data['reason'] ?? null, defectCodeId: $data['defect_code_id'] ?? null);
 
             return $this->result('inspection_held', __('The unit is on hold for process inspection.'), $unit, $job) + ['hold_id' => $id];
         }
@@ -518,7 +604,8 @@ class StationTerminalExecution
             return $this->result('recorded', '工单准备已确认，请先完成在制设备作业，再重新扫描实物 SN。');
         }
         if ($job['waiting'] !== null) {
-            return $this->result('recorded', '工单准备已确认，'.$job['waiting']);
+            return $this->result('recorded', '工单准备已确认，'.$job['waiting'])
+                + array_intersect_key($job, ['shortage_diagnosis' => true]);
         }
         $this->labels->confirm($unit, $station->id, $unit->serial_no, $actor, shiftSupport: true);
 

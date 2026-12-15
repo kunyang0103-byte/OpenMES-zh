@@ -96,7 +96,8 @@ const supplyModeLabels = {
     supplier_provided: '供应商随件 · 免发料免绑码',
 };
 const supplyModeOptions = choices(supplyModeLabels);
-const supplyOverride = (mode) => mode && mode !== 'factory_bind' ? { supply_mode: mode } : {};
+const supplyOverride = (mode) => mode ? { supply_mode: mode } : {};
+const defaultSupplyMode = (trackingType) => trackingType === 'serial' ? 'factory_bind' : 'factory_consumable';
 const erpAssignment = (row) => ({ key: row.key, step_id: null, ...supplyOverride(row.template_supply_mode) });
 
 function LineSignOption({ required, onChange }) {
@@ -146,26 +147,19 @@ function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate, onUp
         const preset = source === 'erp' ? row.template_supply_mode : template?.supply_mode;
         const type = materialsById.get(Number(row.id))?.tracking_type;
         const trackingType = source === 'erp' ? row.tracking_type ?? type : type ?? template?.tracking_type;
-        return { row, entry, trackingType, preset, mode: entry.supply_mode ?? 'factory_bind' };
+        return { row, entry, trackingType, preset, mode: entry.supply_mode ?? row.supply_mode ?? defaultSupplyMode(trackingType) };
     });
     const assign = (index, changes) => update({ bom: rows.map(({ entry }, i) => i === index ? { ...entry, ...changes } : entry) });
 
     function classifyMaterial(entry, trackingType, preset) {
-        if (preset) {
-            return {
-                ...entry, supply_mode: preset === 'factory_bind' ? undefined : preset,
-                supplier_qty: preset === 'supplier_provided' ? entry.supplier_qty : undefined,
-                ...(preset === 'supplier_provided' && { requires_line_sign: undefined }),
-            };
-        }
-        if (entry.supply_mode === 'supplier_provided') return entry;
-        if (trackingType === 'serial') {
-            return { ...entry, supply_mode: undefined, supplier_qty: source === 'erp' ? entry.supplier_qty : undefined };
-        }
-        if (trackingType === 'batch' || trackingType === 'none') {
-            return { ...entry, supply_mode: 'factory_consumable', supplier_qty: undefined };
-        }
-        return entry;
+        if (!preset && (!trackingType || entry.supply_mode === 'supplier_provided')) return entry;
+        const nextMode = preset ?? defaultSupplyMode(trackingType);
+        return {
+            ...entry, supply_mode: nextMode,
+            supplier_qty: nextMode === 'supplier_provided' || (!preset && source === 'erp' && trackingType === 'serial')
+                ? entry.supplier_qty : undefined,
+            ...(nextMode === 'supplier_provided' && { requires_line_sign: undefined }),
+        };
     }
 
     function importTemplate() {
@@ -208,7 +202,7 @@ function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate, onUp
                         onChange={(event) => {
                             const nextMode = event.target.value;
                             assign(index, {
-                                supply_mode: nextMode === 'factory_bind' ? undefined : nextMode,
+                                supply_mode: nextMode,
                                 ...(nextMode === 'supplier_provided' && { requires_line_sign: undefined }),
                             });
                         }} />
@@ -250,10 +244,10 @@ function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate, onUp
                 {/\.\d{3}\d*[1-9]/.test(row.qty) && <small className="text-amber-800">路线用量最多保留三位小数，请核对并调整用量。</small>}
                 <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
                     onChange={(event) => {
-                        const supply_mode = event.target.value;
-                        assign(index, supply_mode === 'supplier_provided'
-                            ? { supply_mode, requires_line_sign: undefined, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
-                            : { supply_mode: supply_mode === 'factory_bind' ? undefined : supply_mode, supplier_qty: undefined });
+                        const nextMode = event.target.value;
+                        assign(index, nextMode === 'supplier_provided'
+                            ? { supply_mode: nextMode, requires_line_sign: undefined, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
+                            : { supply_mode: nextMode, supplier_qty: undefined });
                     }} />
                 <TrackingHint type={trackingType} mode={mode} preset={preset} materialId={row.id} onUpgrade={onUpgrade} />
                 {mode === 'supplier_provided' ? (

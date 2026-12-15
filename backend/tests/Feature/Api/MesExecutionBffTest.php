@@ -694,7 +694,7 @@ class MesExecutionBffTest extends TestCase
         $eng = $this->fixture['users']['engineer'];
         $design = [
             'title' => 'Traveler Packing Route', 'source' => 'trial', 'line_id' => $this->fixture['line']->id,
-            'bom' => [['id' => $this->fixture['material']->id, 'step_id' => 'op1', 'qty' => 1, 'revision' => 'A']],
+            'bom' => [['id' => $this->fixture['material']->id, 'supply_mode' => 'factory_bind', 'step_id' => 'op1', 'qty' => 1, 'revision' => 'A']],
             'fqc' => ['Verify enclosure'],
             'steps' => [
                 ['id' => 'op1', 'number' => 1, 'name' => 'Op 1', 'responsible' => 'Assembly', 'station_id' => $station1->id, 'actions' => [

@@ -27,7 +27,7 @@ Account entry is `/mes/login`, with 2FA and forced password change as states of 
 
 ### Five Zero-Jump Laws
 
-1. Mount one persistent `MesShell` for application pages. `/mes/terminal` and `/mes/wallboard` are the two fullscreen application routes. Login and the mobile capture link are standalone entry flows.
+1. Mount one persistent `MesShell` for application pages. `/mes/terminal`, `/mes/ipqc` and `/mes/wallboard` are fullscreen application routes. Login and the mobile capture link are standalone entry flows.
 2. Group headers only toggle their child links. Toggling a group preserves the selected page, its URL, and its state.
 3. Resolve the requested area and trace view explicitly. An inaccessible area shows a 403 in place and an unknown target shows a 404 in place. Internal trace and After-Sales have independent lookups and permissions. A miss in either view stays there.
 4. Switching units in the traveler changes the unit while preserving `tab`, order, and applicable filters. A tab with no data shows an empty state for the new unit. Browser history restores the selected unit and tab.
@@ -271,7 +271,7 @@ Template BOM rows store an optional `supply_mode`. `factory_bind` requires facto
 
 Base BOM spreadsheets support `material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes` plus `consumed_at` and `sort_order`. Supply exactly one component code and a quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. A blank or omitted `supply_mode` preserves the current setting on update and selects automatic mode on creation. An invalid choice populates `rows[].errors.supply_mode` and sets `can_import:false`. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. A concurrent change to the template, including a change to supply mode alone, invalidates the preview with 409 `STALE_PREVIEW`. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM preview and commit](../backend/app/Http/Controllers/Api/Mes/Engineering/BomController.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php)
 
-The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. Seeding an ERP draft or switching to ERP copies only explicit non-default presets. An omitted route or snapshot `supply_mode` means `factory_bind` and requires a positive quantity. These reference fields leave the frozen BOM schema and quality fingerprint unchanged.
+The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. ERP draft seeding and switching to ERP preserve explicit presets, including `factory_bind` for a batch material. The route compiler uses the explicit assignment or ERP row first. For unspecified ERP and trial rows it applies the same two-tier tracking default as the template. Serial materials use `factory_bind` for per-unit installation. Batch and untracked materials use `factory_consumable` for order-level supply and automatic consumption. An explicit `supplier_provided` excludes the row from factory issue and binding. A frozen row without `supply_mode` retains the historical `factory_bind` meaning. The designer offers `capability_id` before `station_id` and asks for confirmation before deleting an edge.
 
 `GET /templates/{id}/bom/snapshots` resolves `code`, `name`, `step`, `step_name` and `tracking_type` on both ERP and trial route BOM snapshot rows. `POST /templates/{id}/bom/sync-from-snapshot` requires `execution.engineer` or both `tab:product_engineering` and `execution.quality`, locks the template and verifies the target `revision_id` belongs to the template in the same tenant, mirrors missing route steps into `template_steps` without overwriting existing steps, aggregates duplicate `material_id` occurrences across steps (summing quantity, binding single-step items to `template_step_id`, storing sorted per-step quantities in `snapshot_steps` with `template_step_id=null` for multi-step items, and keeping the strictest `supply_mode`), and returns `steps_created` and `steps` alongside the updated `bom_items`. Updating a BOM item's `template_step_id` explicitly clears any stale `snapshot_steps`. `mode="replace"` soft-deletes stale material rows while preserving sub-product (`product_type_id`) rows. Passing `sync_template_bom:true` on `PUT /routes/{revision}/draft` runs a `merge` sync into the linked template inside the same save transaction, and new ERP BOM snapshot imports seed an empty linked template BOM automatically without overwriting existing rows.
 
@@ -427,7 +427,8 @@ Transfer = {id:Id,material_lot_id:Id,lot:string,quantity:Qty,received_qty:Qty|nu
 LotStatus = "received"|"quarantine"|"released"|"consumed"|"expired"|"rejected"
 BinInput = {code:S(128),name:S(160),is_active?:boolean,is_quarantine?:boolean}
 Bin = {id:Id,warehouse_id:Id,code:string,name:string,is_active:boolean,is_quarantine:boolean}
-RawStock = {id:Id,material:CodeRef,lot_id:Id|null,lot:string|null,warehouse_id:Id,bin_id:Id|null,
+RawStock = {id:Id,material:CodeRef & {tracking_type:TrackingType},serial_pool:SerialPool|null,
+            lot_id:Id|null,lot:string|null,warehouse_id:Id,bin_id:Id|null,
             revision:string|null,unit:string,status:LotStatus|null,on_hand_qty:Qty,available_qty:Qty}
 FinishedStock = {id:Id,product:CodeRef,unit_id:Id,serial:string,warehouse_id:Id,bin_id:Id|null,status:string,
                  carton_id:Id|null,pallet_id:Id|null,stock_document_id:Id|null}
@@ -464,7 +465,8 @@ StockDoc = {id:Id,document_no:string,type:StockDocType,status:"draft"|"posted"|"
             erp_synced_at:Time|null,erp_status:ErpState,
             lines:{id:Id,material_id:Id|null,product_type_id:Id|null,material_lot_id:Id|null,quantity:Qty+}[]}
 ReconciliationDoc = Omit<StockDoc,"lines"> & {work_order:{id:Id,order_no:string}|null,
-                     voucher:{id:Id,voucher_no:string}|null,manual_reconcile:ManualReconciliation|null}
+                     voucher:{id:Id,voucher_no:string}|null,manual_reconcile:ManualReconciliation|null,
+                     manual_reconciled:boolean,manual_erp_reference:string|null,manual_reconciled_at:Time|null}
 ManualReconciliation = {erp_reference:string,erp_notes:string|null,recorded_at:Time,recorded_by:Id}
 ```
 
@@ -487,6 +489,29 @@ Work-order plan reductions, including reductions and cancellations applied throu
 Cancellation requires an open voucher with no prior issue. Users with `receiving.receive` can cancel all three voucher types, including `auto_on_release`. Without that permission, users with `execution.operate` or `execution.material_sign` can cancel only `production_request` and `emergency_reissue` vouchers.
 
 Manual issue requires `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
+
+### Material serial registration and reconciliation
+
+| Method | Path | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/api/mes/v1/warehouse/lots/{lot}/serials` | — | `LotSerials` |
+| POST | `/api/mes/v1/warehouse/lots/{lot}/serials` | `SerialSupplement` | `LotSerials & {created_serials:string[]}` |
+| GET | `/api/mes/v1/warehouse/lots/{lot}/serial-labels` | `{serials?:S(100)[]}` | `application/pdf` · 80 × 60 mm labels |
+
+```text
+SerialPool = {available_registered:Count,outstanding_binding:number,free_serials:Count,serial_deficit:Count}
+LotSerials = SerialPool & {lot_id:Id,lot_number:string,status:LotStatus,material_id:Id,material_code:string,
+             material_name:string,quantity_received:Qty,quantity_available:Qty,registered_count:Count,
+             supplementable_count:Count,pool:SerialPool,serials:RegisteredSerial[]}
+RegisteredSerial = {id:Id,serial_no:string,status:string,available:boolean,created_at:Time|null,
+                    registered_at_station:boolean,auto_generated:boolean,external_source:string|null,delivery_note_no:string|null}
+SerialSupplement = ({serials:S(100)[]} | {auto_generate_count:Count}) &
+                   {external_source?:S(100)|null,delivery_note_no?:S(100)|null}
+```
+
+An Admin, Warehouse Manager or user with `receiving.receive` can supplement a serial-tracked lot. Submit 1–500 distinct SNs or one generation count in that range, within `supplementable_count`. Labels accept an optional selection of 1–500 registered SNs from this lot. Registration changes the serial pool without increasing stock. `serial_deficit` is the positive gap between the rounded-up outstanding binding quantity and available registered SNs. Inventory shows this gap separately from free SNs.
+
+In reconciliation, a recorded ERP acknowledgement (`erp_synced_at` or `erp_status:"acknowledged"`) takes priority and displays `ERP 已自动同步`. A manual voucher displays `人工已记凭证` while ERP acknowledgement remains outstanding. Rows with neither display `待 ERP 回执`.
 
 ### ERP preparation and warehouse handoff
 
@@ -668,12 +693,13 @@ StocktakeDetail = StocktakeHeader & {lines:[{id,balance_id,material_code,materia
 TravelerTab = "steps"|"materials"|"inspection"|"tests"|"rework"|"packing"
 UnitStatus = "in_production"|"completed"|"scrapped"|"shipped"|"blocked"
 Unit = {id:Id,order_id:Id,psn:string|null,sn:string|null,status:UnitStatus}
-TravelerUnit = Unit & {label_confirmed:boolean|null}
+TravelerUnit = Unit & {label_confirmed:boolean|null,open_shortages_count:Count,open_shortages:Shortage[]}
 BatchLaunch = {order_id:Id,count:Count,units:Unit[],unit_ids:Id[],launch_capacity:Count,
                label_pdf_url:URL,label_zpl_url:URL}
 Preparation = {id:S(48),name:string,text:string,step:FrozenStep,current:boolean,
                person:string|null,workstation:string|null,performed_at:Time|null}
 Traveler = {order:Order,unit:TravelerUnit|null,tab:TravelerTab,route:FrozenRoute,reference_url:URL|null,
+            open_shortages_units:Count,open_shortages_count:Count,open_shortages:Shortage[],
             units:TravelerUnit[],launch_capacity:Count,requires_label:boolean,preparations:Preparation[],
             can_batch_launch:boolean,can_print_labels:boolean,has_label_template:boolean,
             steps:StepProgress[],workstations:CodeRef[],materials:TravelerMaterial[],inspections:TravelerInspection[],
@@ -723,9 +749,46 @@ Complete preparations in locked route order at the supplied qualified station. U
 
 Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and batch-scoped allocation UUID replay semantics. `from` identifies the existing reservation to reduce or move. Installation requires a matching released part and target release/step/feeder. Detachment preserves the old edge and places the part into disposition. [Preassembly controller](../backend/app/Http/Controllers/Web/PreassemblyController.php) · [Preassembly inventory](../backend/app/Services/Execution/PreassemblyInventory.php)
 
+### Order readiness and unit shortages
+
+| Method | Path | Request | Response data |
+| --- | --- | --- | --- |
+| GET | `/api/mes/v1/orders/{workOrder}/readiness` | — | `Readiness` |
+| GET | `/api/mes/v1/orders/units/{serialUnit}/shortages` | `{status?:"open"\|"all"}` · default `open` | `Shortage[]` |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/shortages` | `ShortageInput` | `Shortage` · 201 |
+| POST | `/api/mes/v1/orders/shortages/{shortage}/resolve` | `ShortageResolution` | `Shortage` |
+| POST | `/api/mes/v1/orders/shortages/{shortage}/cancel` | `ShortageContext & {reason:S(1500)}` | `Shortage` |
+| GET | `/station-terminal/inline/shortages` | `{unit_id:Id,status?:"open"}` | `Shortage[]` |
+| POST | `/station-terminal/inline/shortages/authorize` | `ShortageInput & {unit_id:Id}` with approval when required | `Shortage` · 201 |
+| POST | `/station-terminal/inline/shortages/{shortage}/resolve` | `ShortageResolution` | `Shortage` |
+| POST | `/station-terminal/inline/shortages/{shortage}/cancel` | `ShortageContext & {reason:S(1500)}` with approval when required | `Shortage` |
+
+```text
+Readiness = {has_pending_sign:boolean,pending_sign_count:Count,items:ReadinessItem[]}
+ReadinessItem = {step_no:Id,release_id:Id,material_id:Id,material_code:string,material_name:string|null,
+                 material_revision:string|null,tracking_type:TrackingType|null,required_qty:number,installed_qty:number,
+                 authorized_short_qty:number,signed_available_qty:number,issued_unsigned_qty:number,
+                 warehouse_available_qty:number,shortage_qty:number,warehouse_short_qty:number,
+                 status:"ready"|"awaiting_line_sign"|"awaiting_warehouse_issue"|"warehouse_shortage"}
+ShortageContext = {unit_id?:Id,station_id?:Id,step_no?:Id,cycle?:Id,release?:Id}
+ShortageKind = "missing_material"|"deferred_sn"
+ShortageInput = ShortageContext & {step_no:Id,material_id:Id,material_revision?:S(80)|null,
+                                  qty_short:Qty+,kind:ShortageKind,reason:S(1500)}
+ShortageResolution = ShortageContext & {scanned_identifier:S(128),quantity:Qty+,substitute_approval_id?:Id|null}
+Shortage = {id:Id,work_order_id:Id,serial_unit_id:Id,card_id:Id,step_no:Id,cycle:Id,material_id:Id,
+            material_code:string,material_revision:string|null,kind:ShortageKind,reason:string,
+            status:"open"|"resolved"|"cancelled",qty_short:number,qty_resolved:number,remaining_qty:number,
+            resolution_binding_ids:Id[],authorized_by:Id,authorized_at:Time,resolved_by:Id|null,resolved_at:Time|null,
+            cancelled_by:Id|null,cancelled_at:Time|null,cancel_reason:string|null}
+```
+
+Readiness allocates signed balances, unsigned issues and warehouse stock once across the requirements. The terminal returns `shortage_diagnosis` on the job or with a blocked-start 422. When `has_pending_sign` is true, the operator can open material signing directly. The traveler reports both the number of open records and the number of affected units.
+
+Authorization and cancellation require an administrator, supervisor or quality user. Terminal operators without this authority need a secondary `StationApproval`. Authorization covers the outstanding quantity of a locked step, revision and cycle without issuing stock or recording an installation. `deferred_sn` requires a positive whole number of serial-tracked parts. Resolve `deferred_sn` one registered SN at a time with `quantity:1`. Each resolution records the new binding ID and credits the equivalent BOM quantity for an approved substitute. A remaining balance of at most 0.0001 closes the record as `resolved`. Cancellation records the reason and actor. Open shortages block final quality release, packaging and shipping.
+
 ### Terminal session and scan transport
 
-`/mes/terminal` calls `/station-terminal/*` with the same-origin binding cookie, web CSRF on writes and `X-Station-Session` for worker commands. A new worker/login revision or expired worker session invalidates outstanding work. Pairing binds the device to a station for 90 days. Badge sessions have a 30-minute idle lifetime with the existing activity refresh. The personal web session and the badge worker remain distinct. Use `X-Mes-Contract: 1` on the existing JSON URLs in this table to request the v2 envelope and projection. Existing clients without this header keep their native response format. New JSON URLs use the v2 format by default. The legacy `/station-terminal` page keeps its existing SPA-independent transport. [Station routes](../backend/routes/station-terminal.php) · [Work routes](../backend/routes/station-terminal-work.php) · [Badge guard](../backend/app/Http/Middleware/AuthenticateStationBadge.php) · [Badge service](../backend/app/Services/Execution/StationBadgeAccess.php)
+`/mes/terminal` calls `/station-terminal/*` with the same-origin binding cookie, web CSRF on writes and `X-Station-Session` for worker commands. A new worker/login revision or expired worker session invalidates outstanding work. Pairing binds the device to a station for 90 days. The normal badge idle timeout is 30 minutes. Active job participation extends it to 120 minutes by default (`station_terminal.active_job_idle_minutes`), capped by shift end and access expiry. The personal web session and the badge worker remain distinct. Use `X-Mes-Contract: 1` on the existing JSON URLs in this table to request the v2 envelope and projection. Existing clients without this header keep their native response format. New JSON URLs use the v2 format by default. The legacy `/station-terminal` page keeps its existing SPA-independent transport. [Station routes](../backend/routes/station-terminal.php) · [Work routes](../backend/routes/station-terminal-work.php) · [Badge guard](../backend/app/Http/Middleware/AuthenticateStationBadge.php) · [Badge service](../backend/app/Services/Execution/StationBadgeAccess.php)
 
 | Method | Path relative to `/station-terminal` | Request | Response data |
 | --- | --- | --- | --- |
@@ -743,7 +806,9 @@ Keep preassembly quantity within 1–9999, and preserve tenant-scoped create and
 ```text
 TerminalSession = {station:{id:Id,code:string,name:string,line_id:Id,line_name:string|null}|null,
                    terminal:TerminalDevice|null,
-                   worker:{id:Id,user_id:Id,name:string,session_id:Token,expires_at:Time}|null,
+                   worker:{id:Id,user_id:Id,name:string,session_id:Token,expires_at:Time,
+                           can_operate:boolean,can_material_sign:boolean}|null,
+                   pending_material_sign_count:Count|null,
                    revision:Count|null,personal_login:boolean}
 Focus = {unit:Id,step:Id,cycle:Id,release:Id}
 ScanCode = S(128), excluding Unicode category C control/format characters
@@ -766,7 +831,11 @@ TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,p
                time_clock:StationClock|null,active_exception:StationException|null,
                unit:Id|null,serial:string|null,cycle:Id|null,waiting:string|null,active:boolean,mine:boolean,
                finish_requested:boolean,presented:boolean,mode:"preparation"|"issue_label"|"launch_process"|
-                 "preparation_required"|"confirm_label"|"start"|"work"|"fqc"|"choose",
+                 "preparation_required"|"confirm_label"|"start"|"work"|"fqc"|"choose"|
+                 "rework_open"|"rework_handover"|"rework_claimed",
+               shortage_diagnosis?:Readiness|null,rework_id?:Id,target_step?:Id,target_step_name?:string,
+               test_step?:Id,test_step_name?:string,claimed_by?:Id|null,claimed_by_name?:string|null,
+               claimed_at?:Time|null,reason?:string,defect_code?:DefectCodeRef|null,material_progress?:MaterialProgress[],
                preparation?:S(48)|PendingPreparation,text?:string,
                installed_components?:{id:Id,identifier:string,quantity:Qty+,material_id:Id|null,
                  material_code:string|null,lot_number:string|null,can_undo_mistake:boolean}[],
@@ -775,11 +844,12 @@ TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,p
                materials?:MaterialProgress[],
                sop_media?:{id:Id,caption:string|null,url:URL}[],actions:ActionProgress[],next:NextAction|null,choices:StepChoice[]}
 MaterialProgress = {id:Id,code:string,name:string|null,tracking_type:TrackingType|null,revision:string|null,
-                    required:number,installed:number,invalid:Count,bound_identifiers:string[]}
+                    required:number,installed:number,invalid:Count,bound_identifiers:string[],
+                    authorized_short_qty?:number,open_shortages?:{id:Id,kind:ShortageKind,remaining_qty:number,reason:string}[]}
 ActionProgress = {id:KeyId,kind:ActionKind,name:string,state:"waiting"|"ready"|"done"|"held",
                   parameters:ActionParameters,recorded:boolean,pending_signers:string[]}
 NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
-                   "legacy_manual"|"store"|"finish"|"sign"|"inspection_sheet"|"bind_final_sn"|"pack",
+                   "legacy_manual"|"store"|"finish"|"sign"|"inspection_sheet"|"bind_final_sn"|"pack"|"rework_claim"|"rework_handover"|"rework_repair",
               name:string,action_id:KeyId|null,parameters:ActionParameters|null,blockers:string[],
               fields?:{key:string,label:string}[],checks?:string[],
               can_mutual?:boolean,can_ipqc?:boolean,can_supervisor_sign?:boolean,
@@ -792,12 +862,14 @@ NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wa
 StepChoice = {step:Id,cycle:Id,step_name:string}
 WorkOutcome = "duplicate"|"choose"|"quality"|"signer"|"started"|"pending"|"finish_cancelled"|"quality_signed"|
               "recorded"|"issued"|"material_saved"|"completed"|"serial_bound"|"inspection_held"|"packed"|
-              "preparation_required"|"not_ready"
+              "preparation_required"|"not_ready"|"sn_jit_candidate"|"misscan_cancelled"|
+              "rework_open"|"rework_handover"|"rework_claimed"
 PendingPreparation = {id:S(48),name:string,text:string,step_no:Id,step_name:string,station_allowed:boolean,
                       required_station_names:string[]}
 TerminalReceipt = TerminalDesk & {status:WorkOutcome,message:string,unit:Id|null,replayed:boolean,
                                   focus?:{step:Id,cycle:Id,release:Id},choices?:StepChoice[],release?:Id,
                                   order_id?:Id,preparation?:PendingPreparation,continuation_token?:S(4096),
+                                  serial_no?:string,candidates?:SnCandidate[],candidate?:SnCandidate|null,
                                   blockers?:string[],operation?:UUID,print_jobs?:PrintJob[]}
 ```
 
@@ -828,6 +900,7 @@ An early finish scan returns HTTP 200 with `status:"not_ready"` and `blockers:st
 | `preparation` | `{order_id:Id,release:Id,preparation:S(48),continuation_token?:S(4096)}` |
 | `issue_label`, `launch_process` | `{order_id:Id,release:Id,code?:S(128)\|null}` |
 | `material` | `{focus:Focus,code:S(100),quantity:Qty+,substitute_approval_id?:Id\|null}` |
+| `cancel_misscan` | `{focus:Focus,reason?:S(500)\|null}` · returns `misscan_cancelled` for the operator’s own zero-progress start |
 | `unbind_mistake` | `{focus:Focus,component_id:Id,reason?:S(500)}` · requires `can_undo_mistake:true` |
 | `store` | `{focus:Focus,code:S(100)}` |
 | `manual`, `legacy_manual` | `{focus:Focus} & Checks & Records` |
@@ -840,7 +913,42 @@ An early finish scan returns HTTP 200 with `status:"not_ready"` and `blockers:st
 | `fqc` | `{focus:Focus} & Checks & Credential` |
 | `timed`, `sign`, `test_open`, `test_start`, `continue`, `cancel_finish` | `{focus:Focus}` |
 
-Omitting the approval permits automatic material matching. The active approvals are scoped to the focused step. The operator may undo an eligible mistaken scan before completion. For a damaged part, use `POST /station-terminal/inline/bad-part` with `InlineFocus`, `defect_reason` and either `component_binding_id` or the locked BOM's `material_id`, `material_revision`, `quantity` and optional `defective_identifier`. A signer with `job.next.can_ipqc` can submit saved NG results to `POST /station-terminal/inline/inspection/ng-hold`.
+Omitting the approval permits automatic material matching. The active approvals are scoped to the focused step. Use `unbind_mistake` for an eligible component. For an accidental start, `POST /station-terminal/action` with `kind:"cancel_misscan"` releases the operator’s own station claim before a finish request and before any collaboration, installation, test or work record. The operator then scans the unit at the correct station.
+
+### Terminal SN recovery, defects and rework
+
+| Method | Path | Request | Response data |
+| --- | --- | --- | --- |
+| POST | `/station-terminal/inline/sn-escape/jit-register` | `SnFocus & {serial_no:S(100)}` | `SnRegistration` |
+| POST | `/station-terminal/inline/sn-escape/generate-label` | `SnFocus & {kind?:"supervisor"\|"ipqc"}` with approval when required | `SnRegistration & {label_url:URL}` |
+| GET | `/station-terminal/inline/sn-escape/label/{serialUnit}` | — | `application/pdf` · generated part label |
+| POST | `/station-terminal/inline/label-reprint` | `ReprintInput` | `{receipt_id:Id,unit_id:Id,pdf:URL,document_url:URL}` |
+| GET | `/station-terminal/inline/defect-codes` | active codes only | `DefectCode[]` |
+| GET | `/station-terminal/inline/bad-parts/options` | `BadPartFilter` | `BadPartOptions` |
+| POST | `/station-terminal/inline/bad-part` | `BadPartInput` with terminal context | `BadPartCase` · 201 |
+| POST | `/station-terminal/inline/inspection/ng-hold` | `InlineFocus & {reason?:S(1500)\|null,defect_code_id?:Id\|null}` | `{hold_id:Id}` |
+| POST | `/station-terminal/inline/bad-parts/{case}/evidences` | multipart `photo` | `BadPartEvidence` · 201 |
+| POST | `/station-terminal/inline/rework/claim` | `TerminalRework & {scanned_unit:S(128)}` | `Rework` |
+| POST | `/station-terminal/inline/rework/handover` | `TerminalRework & {reason?:S(1500)}` | `Rework` |
+| POST | `/station-terminal/inline/rework/repair` | `TerminalRework & {reason:S(1500)}` | `Rework` |
+
+```text
+StationApproval = {badge_code:string,quality_method:"pin"|"password",quality_credential:S(512)}
+SnCandidate = {lot_id:Id,lot_number:string,material_id:Id,material_code:string,material_name:string,
+               revision:string|null,material_revision:string|null,serial_deficit:Count,serial_no:string}
+SnFocus = InlineFocus & {station_id?:Id,lot_id?:Id,material_id?:Id}
+SnRegistration = {unit_id:Id,lot_id:Id,material_id:Id,serial_unit_id:Id,serial_no:string,
+                  binding_id:Id|null,bound:boolean,authorized_by_id:Id|null}
+ReprintInput = {unit_id:Id,station_id?:Id,reason:S(500),request_key:UUID} &
+               ({mode:"readable",scan:S(128)} | ({mode:"unreadable",evidence:S(500)} & StationApproval))
+TerminalRework = ({unit_id:Id}|{scanned_unit:S(128)}) & {station_id?:Id,rework_id?:Id,step?:Id,cycle?:Id,release?:Id}
+```
+
+1. An unregistered part scan can return `sn_jit_candidate` with eligible signed lots. `candidate` is set only for a single match. Confirm the part and lot before JIT registration, which binds the part in the same transaction.
+2. For a missing label, omit `serial_no` and request generation with supervisory or IPQC approval. Preview `label_url`, attach the label and scan it to install the part. Generation returns `bound:false`.
+3. When the SN must be supplied later, authorize `deferred_sn` through the shortage endpoint. Keep the outstanding quantity visible until resolution.
+
+Send a fresh `Idempotency-Key` UUID per inline write and reuse it for a retry of the same command. Unit label reprints use the original scan for readable labels and evidence plus a secondary signature for unreadable labels. The `Idempotency-Key` header can supply `request_key`. Send approval fields only in the request body. A signer with `job.next.can_ipqc` can freeze saved NG results with `defect_code_id`. For an installed part, include `InlineFocus` and the binding ID (`component_binding_id` is an alias of `component_id`). Omit the unit focus for unboxing. The current terminal station controls rework claims, handovers and repair records.
 
 ### Secondary signatures on a bound terminal
 
@@ -942,6 +1050,8 @@ Manual test requires the frozen `manual` policy and an authorized actor. Verify 
 
 ### Tablet process inspection (IPQC)
 
+The tablet has three tabs, `过程巡检 IPQC`, `坏件隔离与拍照` and `返工复检与放行`. The NG hold dialog selects an active defect code. Open unit shortages remain visible during inspection.
+
 The quality workbench and `/mes/ipqc` use the personal session cookie. Queue, lookup and detail require `execution.quality` and respect tenant and work-order line visibility. The quality summary also accepts `execution.fqc` and returns zero for `pending_ipqc` without the quality grant.
 
 | Method | Path | Query | Response |
@@ -971,7 +1081,7 @@ All writes below include `{step,cycle,release,station_id}` from the selected uni
 | DELETE | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | `{action_id?,item_id?,reason:S(1500)}` | `{id,invalidated_at}` |
 | GET | `/api/mes/v1/orders/units/{serialUnit}/inspection/evidence/{evidence}` | — | Verified photo bytes for authorized operators, quality staff, supervisors or FQC reviewers with both `execution.fqc` and `view work orders`. Tenant, unit and line visibility still apply. |
 | POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/sign` | `{action_id,role:"mutual",quality_method,quality_credential?}` | Updated sheet state |
-| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/ng-hold` | `{reason?:S(1500)}` | `{hold_id}` for the active inspection hold |
+| POST | `/api/mes/v1/orders/units/{serialUnit}/inspection/ng-hold` | `{reason?:S(1500)\|null,defect_code_id?:Id\|null}` | `{hold_id}` for the active inspection hold |
 
 For each `ipqc_verify` item the inspector reviews the operator's read-only value, verdict, recorder and note, then enters an independent value manually. The self-inspection must be recorded first and its recorder cannot verify that item. Submit booleans as JSON booleans and fractional measurements as decimal strings. Notes allow 2,000 characters. Send only edited items, one sheet per request. Refreshes preserve unsaved entries for the same unit, step and cycle.
 
@@ -1026,7 +1136,7 @@ IqcSample = {inspection_id:Id,sampling_rule_id:Id,sampled_qty:Count,defective_qt
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
 | --- | --- | --- | --- |
 | GET | `/route-approvals` | `List & {line_id?:Id,state?:"pending"\|"approved"}` | `Page<{revision:Revision,token:ULID,fingerprint:Sha256,state:"pending"\|"approved",may_approve:boolean}>` |
-| GET | `/holds` | `List & {unit_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` with `meta.recovery_bins: RecoveryBin[]` |
+| GET | `/holds` | `List & {unit_id?:Id,batch_id?:Id,active?:boolean}` | `Page<Hold>` with `meta.recovery_bins:RecoveryBin[]`, `meta.rework_operators:ReworkOperator[]` and `meta.pending_recoveries:PendingRecovery[]` |
 | GET | `/holds/impact` | `{lot_id:Id}\|{lot_number:S(128)}\|{q:S(128)}` | `LotImpact` for an exact lookup, `{lots:LotCandidate[]}` for `q` |
 | POST | `/holds/lot-stop` | `{lot_id:Id,reason:S(1000)}` | `LotStop` · 201 |
 | POST | `/holds/clear/signature` | `HoldClear` | `Challenge` |
@@ -1034,19 +1144,27 @@ IqcSample = {inspection_id:Id,sampling_rule_id:Id,sampled_qty:Count,defective_qt
 
 ```text
 QualityUnit = {unit_id:Id}|{serial:S(128)}
-HoldRecord = {id:Id,batch_id:Id,card_id:Id|null,step_no:Id|null,kind:string,reason:string,
+HoldRecord = {id:Id,batch_id:Id,card_id:Id|null,step_no:Id|null,kind:string,reason:string,defect_code_id:Id|null,
               raised_by:Id|null,created_at:Time,cleared_by:Id|null,cleared_at:Time|null}
 HoldStage = "open_rework"|"claim_rework"|"repair_rework"|"awaiting_reinspection"|"ready_to_clear"|
             "authorize_retest"|"other"|"cleared"
 HoldStep = {number:Id,name:string,test:boolean,stations:CodeRef[]}
 HoldRework = {id:Id,status:ReworkState,reason:string,target_step:Id,target_step_name:string|null,
               test_step:Id,test_step_name:string|null,claimed_by:Id|null,claimed_by_name:string|null,
-              claimed_at:Time|null,repaired_at:Time|null}
+              claimed_at:Time|null,repaired_at:Time|null,handover_count:Count,last_handover_from:Id|null,
+              last_handover_from_name:string|null,last_handover_at:Time|null,reassigned_by:Id|null,
+              reassigned_by_name:string|null,reassigned_at:Time|null,
+              max_rework_override_by:Id|null,max_rework_override_reason:string|null}
 FailedReport = {id:Id,step:Id,step_name:string|null,created_at:Time}
 Hold = HoldRecord & {unit_id:Id|null,serial:string|null,order_id:Id,order_no:string,step_name:string|null,
+                     defect_code:DefectCodeRef|null,
                      route_steps:HoldStep[],station_choices:CodeRef[],claimed_station_id:Id|null,
                      rework:HoldRework|null,failed_report:FailedReport|null,allow_concession:boolean,
                      can_standard_clear:boolean,reinspection_ready:boolean,guidance_stage:HoldStage,guidance_text:string}
+ReworkOperator = {id:Id,name:string,username:string|null}
+PendingRecovery = {id:Id,unit_id:Id,serial_unit_id:Id,psn:string|null,serial_no:string|null,work_order_id:Id,
+                   order_no:string,binding_id:Id|null,preassembly_binding_id:Id|null,identifier:string|null,
+                   approved_at:Time|null,removed_at:Time|null,decision:null}
 RecoveryBin = CodeRef & {warehouse_code:string|null,warehouse_name:string|null}
 HoldClear = (QualityUnit & {hold_id:Id,reason:S(1500),disposition?:"concession",concession_ref?:S(200)}) |
             {stop_id:Id,reason:S(1500)}
@@ -1070,17 +1188,30 @@ The approval queue submits the same engineering route approval mutation with the
 
 | Method | Path relative to `/api/mes/v1/quality` | Request | Response data |
 | --- | --- | --- | --- |
+| GET | `/defect-codes` | `{q?:S(120),category?:DefectCategory,severity?:DefectSeverity,is_active?:boolean}` | `DefectCode[]` |
+| POST | `/defect-codes` | `DefectCodeInput` | `DefectCode` · 201 |
+| PUT, PATCH | `/defect-codes/{defectCode}` | `Patch<DefectCodeInput>` | `DefectCode` |
+| DELETE | `/defect-codes/{defectCode}` | — | `{id:Id}` |
+| GET | `/bad-parts/options` | `BadPartFilter` | `BadPartOptions` |
 | GET | `/bad-parts` | `List & {status?:BadPartState,work_order_id?:Id,unit_id?:Id}` | `Page<BadPartCase>` with `meta.quarantine_bins: QuarantineBin[]` |
-| POST | `/bad-parts` | `{unit_id:Id,step?:Id,station_id?:Id,component_id?:Id,material_id?:Id,material_revision?:S(80)\|null,quantity?:Qty+,defective_identifier?:S(128),defect_reason:S(1500),raise_hold?:boolean,retest_step_no?:Id}` | `BadPartCase` · 201 |
+| POST | `/bad-parts` | `BadPartInput` | `BadPartCase` · 201 |
 | GET | `/bad-parts/{case}` | — | `BadPartCase` |
+| GET | `/bad-parts/{case}/evidences` | — | `BadPartEvidence[]` |
+| POST | `/bad-parts/{case}/evidences` | multipart `photo` | `BadPartEvidence` · 201 |
+| GET | `/bad-parts/{case}/evidences/{evidence}` | — | inline image |
+| DELETE | `/bad-parts/{case}/evidences/{badPartEvidence?}` | `{evidence_id:Id}` when the path omits the ID | `{id:Id}` |
+| POST | `/bad-parts/{case}/dispose` | `{disposition:QuarantineDisposition,reference?:S(120),notes?:S(1500)}` | `BadPartCase` |
 | POST | `/bad-parts/{case}/quarantine-scan` | `{bin_code:S(128),code?:S(128)}` | `BadPartCase` |
 | POST | `/bad-parts/{case}/emergency-reissue` | `{notes?:S(1500)}` | `{case:BadPartCase,voucher:Voucher}` · 201 |
 | POST | `/bad-parts/{case}/reinstall` | `ReinstallInput` | `BadPartCase` |
 | POST | `/bad-parts/{case}/close` | `CloseEvidence` | `BadPartCase` |
 | POST | `/bad-parts/{case}/cancel` | `{reason:S(1500)}` | `BadPartCase` |
 | POST | `/ipqc` | `{unit_id:Id,step:Id,passed:boolean,notes:S(1500),batch_scope?:boolean,station_id?:Id}` | IPQC record · 201 |
-| POST | `/rework` | `QualityUnit & {step:Id,test_step:Id,reason:S(1500)}` | `Rework` · 201 |
+| POST | `/rework` | `QualityUnit & {step:Id,test_step:Id,reason:S(1500),max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
 | POST | `/rework/claim` | `QualityUnit & {station_id?:Id,scanned_unit:S(128)}` | `Rework` |
+| POST | `/rework/handover` | `ReworkChange & {scanned_unit?:S(128)}` | `Rework` |
+| POST | `/rework/release-claim` | `ReworkChange & {scanned_unit?:S(128)}` | `Rework` |
+| POST | `/rework/reassign` | `ReworkChange & {target_user_id:Id}` | `Rework` |
 | POST | `/rework/repair` | `QualityUnit & {station_id?:Id,reason:S(1500)}` | `Rework` |
 | POST | `/rework/authorize-retest/signature` | `RetestInput` | `Challenge` |
 | POST | `/rework/authorize-retest` | `RetestInput & Credential` | `{unit:Unit,hold:null,rework:Rework\|null}` |
@@ -1093,13 +1224,40 @@ The approval queue submits the same engineering route approval mutation with the
 | POST | `/salvage/{binding}/reject` | `{reason:S(1000)} & Credential` | `Recovery` |
 | POST | `/fqc/signature` | `{unit_id:Id,checks:S(200)[],station_id?:Id}` | `Challenge` |
 | POST | `/fqc` | `{unit_id:Id,checks:S(200)[],station_id?:Id} & Credential` | Signed FQC result |
-| POST | `/fqc/reject` | `{unit_id:Id,target_step:Id,reason:S(1500),retest_step?:Id}` | `Rework` · 201 |
+| POST | `/fqc/reject` | `{unit_id:Id,target_step:Id,reason:S(1500),retest_step?:Id,max_rework_override_reason?:S(1500)}` | `Rework` · 201 |
 
 ```text
 BindingRef = {kind:"component"|"preassembly",id:Id}
 QuarantineBin = {id:Id,code:S(128),name:string,warehouse_code:string|null,warehouse_name:string|null}
+DefectCategory = "assembly"|"electrical"|"piping"|"leak_test"|"appearance"|"incoming"|"other"
+DefectSeverity = "minor"|"major"|"critical"
+DefectCodeInput = {code:S(40),name:S(120),category:DefectCategory,severity?:DefectSeverity,
+                   is_active?:boolean,sort_order?:Count}
+DefectCodeRef = {id:Id,code:string,name:string,category:DefectCategory,severity:DefectSeverity}
+DefectCode = DefectCodeRef & {is_active:boolean,sort_order:Count}
+BadPartFilter = {work_order_id?:Id,unit_id?:Id,step?:Id}
+BadPartOptions = {work_orders:{id:Id,order_no:string,line_id:Id,status:OrderStatus,execution_release_id:Id}[],
+                  units:{id:Id,work_order_id:Id,serial_no:string|null,psn:string|null,status:string}[],
+                  installed_components:{id:Id,serial_unit_id:Id,identifier:string,step_no:Id|null,
+                    material_id:Id|null,material_lot_id:Id|null,material_revision:string|null,quantity:Qty+}[],
+                  signed_lots:SignedLot[],defect_codes:DefectCodeRef[],quarantine_bins:QuarantineBin[]}
+SignedLot = {id:Id,material_lot_id:Id,lot_number:string,material_id:Id,material_code:string,material_name:string,
+             material_revision:string|null,net_received:number,available_quantity:number}
+BadPartInput = {defect_reason:S(1500),defect_code_id?:Id,defective_identifier?:S(128),station_id?:Id,
+                material_revision?:S(80)|null} & (UnitBadPart | UnboxingBadPart)
+UnitBadPart = {unit_id:Id,step?:Id,cycle?:Id,release?:Id,component_id?:Id,material_id?:Id,material_lot_id?:Id,quantity?:Qty+,
+               raise_hold?:boolean,retest_step_no?:Id,max_rework_override_reason?:S(1500)}
+UnboxingBadPart = {work_order_id:Id,material_id:Id,material_lot_id:Id,quantity:Qty+,step?:Id,raise_hold?:false}
+BadPartEvidence = {id:Id,bad_part_case_id:Id,original_name:string,mime_type:string,size_bytes:Count,
+                   sha256:Sha256,uploaded_by:Id,uploaded_at:Time,download_url:URL}
+QuarantineDisposition = "scrapped"|"returned_to_supplier"|"reinspected_ok"
+ReplacementSource = "emergency_voucher"|"lineside_pool"
 BadPartState = "registered"|"quarantined"|"reissue_requested"|"reissued"|"reinstalled"|"closed"|"cancelled"
-BadPartCase = {id:Id,case_no:string,status:BadPartState,work_order_id:Id,serial_unit_id:Id,step_no:Id|null,
+BadPartCase = {id:Id,case_no:string,status:BadPartState,work_order_id:Id,serial_unit_id:Id|null,step_no:Id|null,
+               material_id:Id|null,material_lot_id:Id|null,defect_code_id:Id|null,replacement_source_mode:ReplacementSource|null,
+               quarantine_disposition:QuarantineDisposition|null,quarantine_disposition_notes:string|null,
+               quarantine_disposition_ref:string|null,quarantine_disposed_by:Id|null,quarantine_disposed_at:Time|null,
+               quarantine_stock_document_id:Id|null,
                defect_reason:string,quantity:Qty+,removed_component_id:Id|null,emergency_voucher_id:Id|null,
                replacement_binding_after_id:Count|null,replacement_binding_ids:Id[]|null,
                candidate_replacement_bindings?:ReplacementBinding[],eligible_close_evidences?:EvidenceOption[],
@@ -1107,17 +1265,28 @@ BadPartCase = {id:Id,case_no:string,status:BadPartState,work_order_id:Id,serial_
 ReplacementBinding = {id:Id,identifier:string,quantity:Qty+,material_lot_id:Id|null,
                       substitute_approval_id:Id|null,bound_at:Time}
 ReplacementInput = {replacement_identifier:S(128),quantity?:Qty+,substitute_approval_id?:Id}
-ReinstallInput = {station_id?:Id,repair_notes?:S(1500)} & ({replacements:ReplacementInput[]}|{replacement_binding_ids:Id[]})
+ReinstallInput = {station_id?:Id,repair_notes?:S(1500),replacement_source_mode?:ReplacementSource} &
+                  ({replacements:ReplacementInput[]}|{replacement_binding_ids:Id[]})
 EvidenceOption = {type:"retest_id"|"reinspection_id"|"structured_reinspection_hold_id"|"verified_pass_id",id:Id,label:string}
 CloseEvidence = {retest_id:Id}|{reinspection_id:Id}|{structured_reinspection_hold_id:Id}|{verified_pass_id:Id}
 ReworkState = "open"|"claimed"|"awaiting_retest"|"closed"|"retest_failed"|"cancelled"
+ReworkChange = QualityUnit & {station_id?:Id,rework_id?:Id,step?:Id,cycle?:Id,release?:Id,reason?:S(1500)}
 Rework = {id:Id,card_id:Id,target_step:Id,test_step:Id,status:ReworkState,reason:string,
+          claimed_by:Id|null,claimed_at:Time|null,handover_count:Count,last_handover_from:Id|null,
+          last_handover_at:Time|null,reassigned_by:Id|null,reassigned_at:Time|null,
+          max_rework_override_by:Id|null,max_rework_override_reason:string|null,
           repair_notes:string|null,created_at:Time,repaired_at:Time|null,closed_at:Time|null}
-RetestInput = QualityUnit & {step:Id,report_id:Id,reason:S(1500)}
+RetestInput = QualityUnit & {step:Id,report_id:Id,reason:S(1500),max_rework_override_reason?:S(1500)}
 RecoveryRelease = {location:S(100),reason:S(1000)}
 Recovery = {id:Id,binding_id:Id,approved_at:Time|null,removed_at:Time|null,decision:"released"|"rejected"|null,
             recovered_lot_id:Id|null,decided_at:Time|null}
 ```
+
+Defect code maintenance requires Admin, quality or supervisory access. Codes are unique within the tenant and contain no whitespace. Severity defaults to `major`, activation to `true` and sort order to zero. The workbench list includes inactive rows unless filtered. Terminal and bad-part selectors only offer active codes.
+
+`GET /api/mes/v1/quality/holds` includes undecided component and preassembly recoveries in `meta.pending_recoveries` even before a unit search. A hold or rework can end while a recovery still awaits disposition. Select a reassignment target from `meta.rework_operators`. Handover transfers a claimed job to the receiving operator. Releasing the claim returns it to the open queue. Reassignment selects an eligible operator explicitly. Supply the current rework ID, step, cycle and release to detect stale commands.
+
+The default rework limit is three records per card. Zero disables the limit. When opening another rework would exceed it, the API returns 422 `MAX_REWORK_LIMIT_REACHED` and `max_rework_count`. Ask for `max_rework_override_reason` and resubmit with the reason. The service records the actor and the reason. This also applies to a new rework opened from a bad-part hold, retest authorization or FQC rejection.
 
 Claim requires a physical rescan in `scanned_unit`. For both `POST /scrap` and `POST /scrap/replacement`, the server resolves the work order from `serial` or `unit_id` when `order_id` is omitted. A supplied order must match the unit. Replacement requires an approved scrap decision.
 
@@ -1125,9 +1294,13 @@ Use the traveler material's `id` as `binding_id` for `POST /salvage`. Omit `part
 
 `GET /api/mes/v1/quality/bad-parts` returns `meta.quarantine_bins` on every page, ordered by bin code. Both the active quarantine bin and its active raw-material or mixed warehouse must belong to the current tenant. The array is empty when no bins qualify.
 
-Registration captures an installed binding or a defective material and revision from the locked BOM. Select, scan or enter the bin code and submit it as `bin_code` to `quarantine-scan` before requesting emergency reissue. The warehouse issues and the line signs for the replacement quantities. Only `registered`, `quarantined` and `reissue_requested` cases can be cancelled. Settle outstanding emergency material before cancellation.
+Load `/bad-parts/options` first, select a work order, then supply `work_order_id` and `unit_id` to narrow the installed components. An optional `step` further filters the selection. Register an installed component or the material and revision from the locked BOM. For an unboxing defect, select the signed lot and omit the unit, component and hold request. This creates a cardless record with `serial_unit_id = null`. It has no unit reinstallation or reinspection.
 
-For a `reissued` case, select distinct IDs from `candidate_replacement_bindings` or submit newly scanned lots, up to 50 entries in one group. The candidates are installed on the same unit and step after `replacement_binding_after_id`. The service checks signed quantities and prior use. Linking existing bindings avoids duplicate consumption.
+A case accepts JPEG, PNG and WebP photos up to 10 MB each, with 30 uploads per minute. Follow `download_url` for the protected image. The uploader, an administrator, a supervisor or a quality user can delete evidence for an accessible case.
+
+Scan the quarantine bin before replacement or disposal. An authorized quality user or supervisor can record one disposition for a quarantined, uncancelled part. `reinspected_ok` records the stock return. Disposition closes a cardless case unless replenishment is pending. An associated unit still requires its own repair and verification. Only `registered`, `quarantined` and `reissue_requested` cases without a disposition can be cancelled. Settle outstanding emergency material before cancellation.
+
+The default `replacement_source_mode` is `emergency_voucher` and requires `reissued` after warehouse issue and line receipt. Choose `lineside_pool` to use signed line stock in `quarantined`, `reissue_requested` or `reissued`. A line-stock replacement can receive a follow-up emergency voucher even when `reinstalled` or `closed`. For either source, select distinct IDs from `candidate_replacement_bindings` or submit newly scanned lots, up to 50 entries in one group. The candidates are installed on the same unit and step after `replacement_binding_after_id`. The service checks signed quantities and prior use. Linking existing bindings avoids duplicate consumption.
 
 For a `reinstalled` case, submit exactly one evidence field using the selected option's `type` as the key and its `id` as the value. When `eligible_close_evidences` is empty, Quality can enter an evidence ID. If `close_ipqc_step_no` is an integer, Quality can also record a passing inline IPQC inspection using that number as `step` for the affected unit. It defaults to the case step for an eligible case without rework and uses the closed rework's `test_step` otherwise. It is `null` when inline IPQC cannot close the case, including open rework, rework linked to an inspection hold, or rework requiring a device test. Refresh the case to obtain eligible evidence before closing. FQC rejection sends the unit back to a completed non-packing step with a reason.
 
@@ -1334,7 +1507,7 @@ Require existing line visibility for the display and `execution.supervise` for s
 | POST | `/label-templates/{labelTemplate}/default` | — | `Label` |
 | GET | `/label-templates/{labelTemplate}/preview` | — | `application/pdf` |
 | DELETE | `/label-templates/{labelTemplate}` | — | `{id:Id,deleted:true}` |
-| GET | `/lot-sequences` | `List & {purpose?:LotPurpose,product_type_id?:Id,scope?:"all"\|"global"\|"product"}` | `Page<LotSequence>` |
+| GET | `/lot-sequences` | `List & {purpose?:LotPurpose,product_type_id?:Id,material_id?:Id,scope?:"all"\|"global"\|"product"\|"material"}` | `Page<LotSequence>` |
 | GET | `/lot-sequences/options` | — | `LotSequenceOptions` |
 | POST | `/lot-sequences/preview` | `LotSequenceFormat` | `{preview:string}` |
 | POST | `/lot-sequences` | `LotSequenceInput` | `LotSequence` · 201 |
@@ -1429,17 +1602,19 @@ LabelOptions = {types:Record<LabelType,string>,sizes:Record<string,string>,barco
 TrashItem = {type:string,type_label:string,id:Id,label:string,deleted_at:Time,deleted_by:string|null}
 TrashList = {items:TrashItem[],counts:Record<string,Count>,type_labels:Record<string,string>,selected_type:string|null}
 TwoFactorStatus = {enabled:boolean,confirmed_at:Time|null,recovery_codes_remaining:Count,pending_setup:boolean}
-LotPurpose = "unit_serial"|"process_serial"|"lot"
+LotPurpose = "unit_serial"|"process_serial"|"lot"|"material_serial"
 LotResetPeriod = "none"|"yearly"|"monthly"|"daily"|"hourly"
-LotSequenceFormat = {product_type_id?:Id|null,pattern?:S(100)|null,prefix?:S(20)|null,suffix?:S(20)|null,
+LotSequenceFormat = {purpose?:LotPurpose|null,product_type_id?:Id|null,material_id?:Id|null,pattern?:S(100)|null,prefix?:S(20)|null,suffix?:S(20)|null,
                      year_prefix?:boolean|null,pad_size?:1..10|null,next_number?:1..999999999999|null}
-LotSequenceInput = LotSequenceFormat & {name:S(50),purpose?:LotPurpose|null,reset_period?:LotResetPeriod|null}
+LotSequenceInput = LotSequenceFormat & {name:S(50),reset_period?:LotResetPeriod|null}
 LotSequenceProduct = {id:Id,code:string,name:string}
+LotSequenceMaterial = CodeRef & {tracking_type:TrackingType}
 LotSequence = {id:Id,name:string,product_type_id:Id|null,product_type:(LotSequenceProduct & {is_active:boolean})|null,
+               material_id:Id|null,material:(LotSequenceMaterial & {is_active:boolean})|null,
                purpose:LotPurpose,mode:"pattern"|"simple",pattern:string|null,prefix:string,suffix:string|null,
                year_prefix:boolean,pad_size:integer,next_number:integer,reset_period:LotResetPeriod,
                last_reset_key:string|null,next_preview:string,updated_at:Time|null}
-LotSequenceOptions = {products:LotSequenceProduct[],pattern_tokens:{token:string,label:string,example:string}[],
+LotSequenceOptions = {products:LotSequenceProduct[],materials:LotSequenceMaterial[],pattern_tokens:{token:string,label:string,example:string}[],
                       purposes:Record<LotPurpose,string>,reset_periods:Record<LotResetPeriod,string>}
 SettingsErpSync = ErpSyncStatus & {sources:Record<ErpDomain,SettingsErpSource>}
 SettingsErpSource = {snapshot_at:Time|null,condition:"fresh"|"stale"|"missing"|"unavailable"}
@@ -1451,9 +1626,9 @@ AuditValue = string|number|boolean|null|AuditValue[]|Record<string,AuditValue>
 
 The ERP settings endpoints require Admin and use the caller's tenant. Both status paths return the seven [read-only ERP domains](#scheduled-read-only-erp-sync) keyed by domain, plus `configured`, `auto_sync_enabled`, `interval_minutes`, `max_age_hours`, `last_success_at`, `failed_at`, sanitized `last_error`, `latest_job` and `recent_runs`. The default interval is five minutes. The trigger and job detail endpoints share the warehouse run format. Refresh status after a manual run.
 
-Lot sequence settings require a personal account with the Admin role, `execution.engineer`, or `tab:production`. After Sales accounts and accounts awaiting a password change are denied. Lists and writes are scoped to the caller's tenant or standalone installation. Lists sort by name and ID. Search matches the rule name, pattern, prefix, product code, or product name.
+Lot sequence settings require a personal account with the Admin role, `execution.engineer`, or `tab:production`. After Sales accounts and accounts awaiting a password change are denied. Lists and writes are scoped to the caller's tenant or standalone installation. Lists sort by name and ID. Search matches the rule name, pattern, prefix, or a product or material code or name.
 
-Each purpose has at most one active rule per product and one global fallback. A null product selects the global fallback. A pattern must contain exactly one `[seq]` token. Simple mode requires a prefix. Preview renders the supplied counter without saving or applying period resets. Creation defaults to purpose `lot`, 4 digits, counter 1, and no reset. Updates require at least one field. When supplied in an update, purpose, reset period, pad size, next number, and year prefix must be non-null. Updating a counter or changing its reset period initializes the counter for the current period. Deletion is soft and frees the slot. Duplicate rules return 422 with a `product_type_id` error, or 409 on a database uniqueness conflict. Missing or foreign IDs return 404.
+`material_serial` generates part SNs. Generation checks the material-specific rule, then the tenant-wide rule, then the built-in daily `MSN-{material_code}-{yymmdd}-{NNNN}` sequence. Set `material_id` to an active serial-tracked material from the options or omit it for the global fallback. Other purposes use `product_type_id`. The two scopes are mutually exclusive. Each purpose allows one rule per target and one global fallback with both IDs null. A pattern must contain exactly one `[seq]` token. Simple mode requires a prefix. Preview renders the supplied counter without saving or applying period resets. Creation defaults to purpose `lot`, 4 digits, counter 1, and no reset. Updates require at least one field. When supplied in an update, purpose, reset period, pad size, next number, and year prefix must be non-null. Updating a counter or changing its reset period initializes the counter for the current period. Deletion is soft and frees the slot. Duplicate rules return 422 with a scope error, or 409 on a database uniqueness conflict. Missing or foreign IDs return 404.
 
 Terminal and badge administration require Admin and tenant-scoped targets. Both terminal GETs filter active workstations on active lines by `line_id`, code or name (`q`), and whether at least one binding is active (`bound`). Use `bound=1` or `bound=0` as query values. `/terminals` returns the full filtered roster in `data`. `/station-terminals` returns a paginated `data` array and `meta`, with `lines`, `stations`, `workers`, `this_browser_station` and `this_browser_terminal_id` at the top level. On that alias, `stations` repeats the current page, while `lines` and `workers` cover the tenant roster. The browser IDs come from the active binding cookie and may refer to a workstation outside the filter or page. Each station lists its unexpired bindings in terminal ID order. The summary fields `bound_at`, `expires_at` and `active_worker` use the browser's binding when present and the first active binding otherwise. The station reports additional capability IDs in `capability_ids` and its primary type in `workstation_type_id`. [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
 
@@ -1717,32 +1892,25 @@ Normalize one accepted key per field before validating. English aliases are case
 
 以下路径默认以 `/api/mes/v1` 为前缀，固定工位使用单独列出的绝对路径。完整方法、参数占位符与控制器见[路由清单](mes-v2-routes.txt)。资源维护使用 GET 列表、POST 创建、PUT 或 PATCH 更新、DELETE 删除，状态动作使用 POST。
 
-### 1. 安灯异常与停线管理
-
-- `GET /andon/summary` 返回未解决异常、紧急异常 `urgent_issues`、进行中停线 `active_downtimes`、当日停机分钟数和操作权限。`/andon/issue-types` 与 `/andon/downtime-reasons` 支持字典维护和 `toggle-active`。
-- `GET /andon/issues` 按产线和状态分页。POST 同路径提交 `work_order_id`、`issue_type_id`、`title` 和可选描述。在 `/andon/issues/{issue}` 下依次执行 `acknowledge`、`resolve`、`close`。`GET/POST /andon/issues/{issue}/actions` 查询或新增整改动作，在 `/andon/actions/{action}` 下执行 `start`、`complete`、`verify`。完成者不能自行核验。
-- `GET /andon/downtimes` 查询停线。`POST /andon/downtimes/start` 提交产线和停机原因，每条产线只能有一条进行中记录。关联阻断异常解决后才可调用 `POST /andon/downtimes/{downtime}/stop`。
-- 固定工位以 `/station-terminal/inline/andon` 为前缀，提供 `GET /options`、`POST /issues`、`POST /downtime/start` 和 `POST /downtime/{downtime}/stop`。请求携带当前工牌会话的 `X-Station-Session`，服务端按绑定工位限定产线。
-
-### 2. 质量统计分析与报废原因
+### 1. 质量统计分析与报废原因
 
 `GET /quality/analytics/overview` 接受 `from`、`to` 和可选 `line_id`，默认近 30 天，含首尾最多 366 天。响应包含一次通过率及日趋势 `fpy`、不合格分析 `ncr`、报废分布 `scrap` 和 `can_manage_reasons`。`/quality/scrap-reasons` 支持分页查询、维护和 `/{scrapReason}/toggle-active`。共享字典对租户只读，仅无租户的管理员或系统设置管理者可写。
 
-### 3. 工装、计量仪器与定期维保
+### 2. 工装、计量仪器与定期维保
 
 `GET /maintenance/options` 返回选项与管理权限，`GET /maintenance/calibration-alerts` 返回超期和 7 天内到期的仪器明细与数量。`/maintenance/tools`、`/maintenance/schedules`、`/maintenance/events` 分别维护台账、计划和维保工单。计划支持 `/{schedule}/toggle-active` 和 `POST /maintenance/schedules/generate`，后者跳过已有未结工单或本期已生成的计划，返回 `generated_count`。工单支持 `/{event}/start`、`complete`、`cancel`，完工可登记 `actual_cost`、`resolution_notes`、`next_service_at`。
 
-### 4. 工单停复产、在制变更与班组交接班
+### 3. 工单停复产、在制变更与班组交接班
 
 - `GET /work-orders/{workOrder}/control` 返回停产记录、变更单、选项和编辑、审批权限。同一工单下，`POST /stop` 接收 `type`、`reason` 和可选 `requires_change`，`POST /resume` 可关联已生效的 `change_request_id`，`POST /change-requests` 创建变更草稿。
 - `GET /work-orders/change-requests` 按状态分页。对 `/work-orders/change-requests/{changeRequest}` 使用 GET 查看、PUT 或 PATCH 更新草稿，追加 `submit`、`approve`、`reject`、`cancel` 或 `apply` 执行动作。申请人不能审批自己的变更，驳回须填写原因。
 - `GET /shift-handovers` 查询历史，`GET /shift-handovers/preview` 预览当前班次产量、报废、在制及差异，可按 `line_id` 限定范围。`POST /shift-handovers` 可携带 `window_start` 与 `notes`。服务端重算快照，拒绝过期班次和同范围同班次的重复确认。
 
-### 5. Reverb 私有实时频道
+### 4. Reverb 私有实时频道
 
-`GET /me` 的 `realtime_enabled`（`me.realtime_enabled`）在广播驱动为 `reverb` 或 `pusher` 时为真。私有频道 `mes.tenant.{tenant}.{topic}` 使用租户 ID，无租户时使用 `g`。主题为 `wallboard`、`orders`、`quality`、`andon`、`maintenance`、`terminal`，服务端逐主题鉴权。提交后发送 `mes.updated`，Echo 监听 `.mes.updated`。消息仅含 `topic`、固定原因码 `reason`、可空 `entity_id` 与时间 `at`。客户端按原接口权限重新读取数据，保留原有轮询或手动刷新。
+`GET /me` 的 `realtime_enabled`（`me.realtime_enabled`）在广播驱动为 `reverb` 或 `pusher` 时为真。私有频道 `mes.tenant.{tenant}.{topic}` 使用租户 ID，无租户时使用 `g`。主题为 `wallboard`、`orders`、`quality`、`maintenance`、`terminal`，服务端逐主题鉴权。提交后发送 `mes.updated`，Echo 监听 `.mes.updated`。消息仅含 `topic`、固定原因码 `reason`、可空 `entity_id` 与时间 `at`。客户端按原接口权限重新读取数据，保留原有轮询或手动刷新。
 
-### 6. 开放集成中心
+### 5. 开放集成中心
 
 - `/settings/webhooks` 维护回调。对 `/{webhook}` 可执行 `toggle`、`test`，通过 `GET /settings/webhooks/{webhook}/deliveries` 分页查看投递记录。测试成功表示已入队。自动生成的签名密钥仅在创建响应的 `signing_secret_once` 中返回。仅无租户管理员可通过 `PUT /settings/webhooks/allowlist` 更新内网白名单 `entries`。
 - `/settings/api-keys` 管理密钥的权限范围 `scopes`、来源限制 `ip_allowlist` 与有效期 `expires_at`。仅创建响应包含 `plaintext_key`，后续查询提供前缀。`POST /settings/api-keys/{apiKey}/toggle` 启停密钥，DELETE 吊销密钥并停用关联回调。

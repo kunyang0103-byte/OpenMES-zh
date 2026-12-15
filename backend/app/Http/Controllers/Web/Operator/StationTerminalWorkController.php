@@ -2,11 +2,15 @@
 
 namespace App\Http\Controllers\Web\Operator;
 
+use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
+use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionReplayAuthorization;
+use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Http\Requests\Execution\CrewCheckinRequest;
 use App\Http\Requests\Execution\StationTerminalWorkRequest;
 use App\Http\Requests\Web\Operator\StationWorkScanRequest;
 use App\Models\SerialUnit;
+use App\Models\User;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
@@ -14,11 +18,13 @@ use App\Services\Execution\ProductionTimeService;
 use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StationTerminalExecution;
 use App\Services\Execution\StationTerminalWork;
 use App\Services\Execution\StepCrew;
 use App\Services\Execution\UnitLabelService;
+use App\Services\Execution\UnitQualitySignature;
 use App\Services\Packaging\LabelGenerator;
 use App\Support\DownloadName;
 use Closure;
@@ -157,13 +163,79 @@ class StationTerminalWorkController
         ]);
     }
 
+    public function reprintLabel(StationTerminalWorkRequest $request, UnitLabelService $labels, StationBadgeAccess $badges, UnitQualitySignature $signatures): JsonResponse
+    {
+        $operator = $request->user();
+        Execution::authorize($operator, Execution::OPERATE);
+        abort_if($operator->force_password_change, 403);
+        $terminal = $request->attributes->get('stationTerminal');
+        $station = $this->station($request);
+        $data = $request->validated();
+        abort_if(isset($data['station_id']) && (int) $data['station_id'] !== $station->id, 403);
+
+        $authorizer = $operator;
+        $stamp = [];
+        if ($data['mode'] === 'unreadable') {
+            $signer = $badges->secondarySigner($terminal, [
+                'kind' => 'label_reprint', 'method' => 'badge', 'badge_code' => $data['badge_code'],
+            ]);
+            $authorizer = $signatures->verifyInspectionCredential($operator, $signer->id, $data['quality_method'], $data['quality_credential']);
+            $stamp = UnitQualitySignature::badgeStamp($signer, lookup: false);
+        }
+
+        $unit = OrderTravelerController::unit($operator, $data['unit_id'], lock: true, shiftSupport: true);
+        abort_unless((int) $unit->workOrder->line_id === (int) $station->line_id, 404);
+        if ($authorizer->id !== $operator->id) {
+            Execution::order($unit->work_order_id, $authorizer, lock: false, shiftSupport: true);
+        }
+        $receipt = $labels->authorizeReprint($unit, $station->id, $data['mode'], $data['scan'] ?? null,
+            $data['reason'], $data['evidence'] ?? null, $data['request_key'], $authorizer, shiftSupport: true);
+        // The label service owns the receipt under the authorizer. Bind its use to this operator and badge session.
+        Execution::event($unit, $operator, 'terminal_label_reprint', [
+            'receipt_id' => $receipt, 'terminal_id' => $terminal->id, 'terminal_revision' => $terminal->revision,
+            'signer_id' => $authorizer->id, 'method' => $data['quality_method'] ?? 'session', ...$stamp,
+        ], $station->id);
+        $pdf = route('station-terminal.label', ['unit' => $unit->id, 'receipt' => $receipt], false);
+
+        return ExecutionJson::success(['receipt_id' => $receipt, 'unit_id' => $unit->id, 'pdf' => $pdf, 'document_url' => $pdf]);
+    }
+
+    public function authorizeReprintReplay(ExecutionRequest $request, array $saved): void
+    {
+        abort_unless($request->attributes->has('stationTerminal') && isset($saved['unit_id'], $saved['receipt_id']), 403);
+        $station = $this->station($request);
+        $unit = OrderTravelerController::unit($request->user(), $saved['unit_id'], lock: true, shiftSupport: true);
+        abort_unless((int) $unit->workOrder->line_id === (int) $station->line_id, 404);
+        $authorizer = $this->reprintAuthorizer($request, $unit, $saved['receipt_id']);
+        abort_unless(app(UnitLabelService::class)->authorizePrint($unit, $authorizer, $saved['receipt_id'], $station->id, shiftSupport: true), 403);
+    }
+
+    private function reprintAuthorizer(Request $request, SerialUnit $unit, int $receipt): User
+    {
+        $operator = $request->user();
+        Execution::authorize($operator, Execution::OPERATE);
+        $terminal = $request->attributes->get('stationTerminal');
+        abort_unless(! $operator->force_password_change && $terminal->active_user_id === $operator->id
+            && filled($terminal->session_id) && $request->header('X-Station-Session') === $terminal->session_id, 403);
+        $approval = $unit->history()->where('workstation_id', $terminal->workstation_id)->where('operator_id', $operator->id)
+            ->where('parameters->event', 'terminal_label_reprint')->where('parameters->receipt_id', $receipt)
+            ->latest('id')->firstOrFail()->parameters;
+        abort_unless($approval['terminal_id'] === $terminal->id && $approval['terminal_revision'] === $terminal->revision, 403);
+
+        return $approval['signer_id'] === $operator->id
+            ? $operator
+            : app(StationBadgeAccess::class)->secondarySigner($terminal, ['kind' => 'label_reprint', ...$approval]);
+    }
+
     public function label(Request $request, int $unit, UnitLabelService $labels, LabelGenerator $generator)
     {
         $station = $this->station($request);
         $actor = $request->user();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', $this->work->orders($station, $actor)->select('id'))
             ->findOrFail($unit);
-        abort_unless($labels->authorizePrint($unit, $actor, null, $station->id, shiftSupport: true), 403);
+        $receipt = $request->has('receipt') ? $request->integer('receipt') : null;
+        $authorizer = $receipt === null ? $actor : $this->reprintAuthorizer($request, $unit, $receipt);
+        abort_unless($labels->authorizePrint($unit, $authorizer, $receipt, $station->id, shiftSupport: true), 403);
         $template = $labels->printTemplate($actor->tenant_id);
         abort_unless($template, 422, '请配置包含条码或二维码的整机标签模板。');
 
@@ -368,7 +440,7 @@ class StationTerminalWorkController
 
     private function deskResult(Request $request, array $result): JsonResponse
     {
-        if (in_array($result['status'] ?? null, ['completed', 'preparation_required'], true)) {
+        if (in_array($result['status'] ?? null, ['completed', 'preparation_required', 'misscan_cancelled'], true)) {
             return $this->json($result + [
                 'job' => null, 'waiting' => null, 'queue' => [],
                 'station_exceptions' => app(StationExceptionService::class)->openForStation($this->station($request), $request->user()->tenant_id),

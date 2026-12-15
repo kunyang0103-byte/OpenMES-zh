@@ -3,9 +3,45 @@ import { AnimatedDrawer, AnimatedModal } from '../../components/MotionPrimitives
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
-import { useObjectUrl, useStationDocument } from './TerminalUI.jsx';
+import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
+import { ApprovalFields, StationModal, takeApproval, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
 
-const typeNames = { unit: '整机', carton: '箱', pallet: '托盘' };
+const typeNames = { unit: '整机', component: '核心件', carton: '箱', pallet: '托盘' };
+
+export function LabelReprintModal({ job, request, busy, close, previewReprint }) {
+    const [mode, setMode] = useState('readable');
+    const readable = mode === 'readable';
+    function submit(event) {
+        event.preventDefault();
+        if (busy) return;
+        const form = event.currentTarget;
+        const fields = form.elements;
+        request('/label-reprint', {
+            unit_id: job.unit, mode, reason: fields.reason.value.trim(),
+            ...(readable ? { scan: fields.scan.value.trim() } : { evidence: fields.evidence.value.trim(), ...takeApproval(form) }),
+        }, 'POST', { unfocused: true, message: '已核准补打整机标签。', accept: previewReprint });
+    }
+    return <StationModal open title="补打整机标签" onClose={close}>
+        <strong>{job.serial} · {job.step_name}</strong>
+        <div className="mes-button-row">
+            <Button disabled={busy} aria-pressed={readable} variant={readable ? 'primary' : 'secondary'}
+                onClick={() => setMode('readable')}>原标可读</Button>
+            <Button disabled={busy} aria-pressed={!readable} variant={readable ? 'secondary' : 'primary'}
+                onClick={() => setMode('unreadable')}>原标损毁</Button>
+        </div>
+        <form className="mes-form" onSubmit={submit}>
+            {readable ? <label className="st-field">原标可读：请回扫损坏标签上的原 SN
+                <input name="scan" autoFocus required autoComplete="off" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} />
+            </label> : <>
+                <InlineAlert tone="warning">原标损毁：需主管或质量员二次刷牌核验</InlineAlert>
+                <label className="st-field">核实依据<textarea name="evidence" required maxLength={500} /></label>
+            </>}
+            <label className="st-field">补打原因<textarea name="reason" required maxLength={500} /></label>
+            {!readable && <ApprovalFields forceSecondary />}
+            <Button type="submit" disabled={busy}>确认补打并预览</Button>
+        </form>
+    </StationModal>;
+}
 
 export function useLabelQueue(stationId) {
     const storageKey = 'mes:station-labels:' + stationId;
@@ -32,8 +68,9 @@ export function useLabelQueue(stationId) {
 }
 
 export default function LabelPrintQueueDrawer({ open, close, queue, preview, show, sessionId, mark, busy }) {
-    const [zpl, setZpl] = useState(false);
+    const [preferZpl, setZpl] = useState(false);
     const current = preview && (queue.jobs.find((job) => job.id === preview.id) ?? preview);
+    const zpl = preferZpl && Boolean(current?.zpl_url);
     const path = current && (zpl ? current.zpl_url : current.document_url);
     const document = useStationDocument(path, sessionId, zpl ? 'zpl' : 'pdf');
     const pdf = useObjectUrl(document?.type === 'pdf' ? document.data : null);
@@ -57,6 +94,9 @@ export default function LabelPrintQueueDrawer({ open, close, queue, preview, sho
         </AnimatedDrawer>
         <AnimatedModal open={Boolean(preview)} title="打印标签" onClose={closePreview}>
             {current && <div className="st-stack">
+                {current.type === 'component' && <InlineAlert tone="warning" title={'补录 SN · ' + current.code}>
+                    按 80×60 毫米打印，将标签贴到核心件实物上，再回扫标签绑定。
+                </InlineAlert>}
                 {document?.error && <InlineAlert tone="danger">{document.error.message}</InlineAlert>}
                 {current.zpl_url && <div className="mes-button-row">
                     <Button variant={!zpl ? 'primary' : 'secondary'} onClick={() => setZpl(false)}>PDF</Button>

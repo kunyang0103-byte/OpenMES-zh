@@ -200,7 +200,7 @@ class MesBatch3ScheduledErpReadSyncTest extends TestCase
         $this->assertSame($report['results'][0]['stock_document_id'], $report['results'][1]['stock_document_id']);
         $this->assertSame(0.0, (float) MaterialLot::where('lot_number', 'TRACE')->sole()->quantity_available);
         $lot = MaterialLot::where('lot_number', 'RECEIVED')->sole();
-        $this->assertSame(4.125, (float) $lot->quantity_received);
+        $this->assertSame(7.25, (float) $lot->quantity_received);
         $this->assertSame(4.125, (float) $lot->quantity_available);
         $this->assertSame('S', $lot->supplier_lot_no);
         $bad = $service->import([

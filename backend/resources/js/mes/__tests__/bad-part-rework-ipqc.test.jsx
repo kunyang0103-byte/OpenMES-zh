@@ -1,0 +1,420 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import BadPartClosedLoopTab from '../pages/quality/BadPartClosedLoopTab.jsx';
+import DefectCodesTab from '../pages/quality/DefectCodesTab.jsx';
+import FqcQueueTab from '../pages/quality/FqcQueueTab.jsx';
+import HoldsReworkTab from '../pages/quality/HoldsReworkTab.jsx';
+import IpqcBadPartPanel from '../pages/quality/IpqcBadPartPanel.jsx';
+import IpqcTabletPage from '../pages/quality/IpqcTabletPage.jsx';
+import QualityPage from '../pages/quality/QualityPage.jsx';
+import LotSerialSupplementModal from '../pages/warehouse/LotSerialSupplementModal.jsx';
+
+const defect = { id: 4, code: 'D04', name: '接头划伤', category: 'appearance', severity: 'minor', is_active: true };
+const part = { id: 7, case_no: 'BP-007', serial_unit_id: 15, status: 'quarantined', quarantine_scanned_at: '2026-01-03T08:00:00Z' };
+const hold = { id: 8, unit_id: 15, serial: 'SN-15', step_no: 1, order_id: 3, order_no: 'WO-3', kind: 'ipqc', reason: '接头划伤' };
+const dialog = HTMLDialogElement.prototype;
+const originalDialog = Object.getOwnPropertyDescriptors(dialog);
+const ok = (data, meta) => Response.json({ ok: true, data, meta });
+let root;
+let container;
+let requests;
+let unexpected;
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    dialog.showModal = function () { this.setAttribute('open', ''); };
+    dialog.close = function () { this.removeAttribute('open'); };
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    requests = [];
+    unexpected = [];
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    for (const method of ['showModal', 'close']) {
+        if (originalDialog[method]) Object.defineProperty(dialog, method, originalDialog[method]);
+        else delete dialog[method];
+    }
+    vi.unstubAllGlobals();
+    expect(unexpected).toEqual([]);
+});
+
+async function mount(element, routes, path = '/') {
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        const { pathname, searchParams } = new URL(url, location.origin);
+        const key = (init.method ?? 'GET') + ' ' + pathname.replace(/^\/api\/mes\/v1/, '');
+        const request = { key, query: Object.fromEntries(searchParams),
+            body: init.body instanceof FormData ? init.body : init.body && JSON.parse(init.body) };
+        requests.push(request);
+        if (!Object.hasOwn(routes, key)) {
+            unexpected.push(key);
+            throw new Error('意外请求 ' + key);
+        }
+        const result = typeof routes[key] === 'function' ? routes[key](request) : routes[key];
+        return result instanceof Response ? result : ok(result);
+    }));
+    await act(async () => root.render(<MemoryRouter initialEntries={[path]}>{element}</MemoryRouter>));
+}
+
+const find = (selector) => container.querySelector(selector);
+const button = (text, scope = container) => [...scope.querySelectorAll('button')].find((node) => node.textContent.trim() === text);
+const calls = (key) => requests.filter((request) => request.key === key);
+const values = (select) => [...select.options].map((option) => option.value);
+
+async function click(target) {
+    const element = typeof target === 'string' ? button(target) : target;
+    expect(element?.disabled, String(target)).toBe(false);
+    await act(async () => element.click());
+}
+
+async function change(name, value, scope = container) {
+    const field = scope.querySelector('[name="' + name + '"]');
+    expect(field, name).toBeTruthy();
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, value);
+        field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    });
+}
+
+describe('缺陷代码与隔离处置', () => {
+    it('只有生产主管权限也能打开缺陷代码库', async () => {
+        await mount(<AuthProvider><QualityPage /></AuthProvider>, {
+            'GET /me': { id: 5, roles: ['supervisor'], permissions: ['execution.supervise'] },
+            'GET /quality/defect-codes': [defect],
+        }, '/quality?tab=defect-codes');
+        expect(button('缺陷代码库').getAttribute('aria-selected')).toBe('true');
+    });
+
+    it('按七类缺陷筛选、新建代码，删除前须确认', async () => {
+        let codes = [defect];
+        await mount(<DefectCodesTab />, {
+            'GET /quality/defect-codes': ({ query }) => codes.filter((row) => !query.category || row.category === query.category),
+            'POST /quality/defect-codes': ({ body }) => {
+                const created = { ...body, id: 9 };
+                codes.push(created);
+                return created;
+            },
+            'DELETE /quality/defect-codes/9': () => {
+                codes = [defect];
+                return {};
+            },
+        });
+        const table = () => find('table[aria-label="缺陷代码"]');
+        const categories = ['assembly', 'electrical', 'piping', 'leak_test', 'appearance', 'incoming', 'other'];
+        expect(table().textContent).toContain('接头划伤');
+        expect(values(find('[name="category"]'))).toEqual(['', ...categories]);
+        await change('category', 'leak_test');
+        expect(calls('GET /quality/defect-codes').at(-1).query).toEqual({ category: 'leak_test' });
+        expect(container.textContent).not.toContain('接头划伤');
+        await click('新增缺陷代码');
+        const editor = find('dialog[open]');
+        expect(values(editor.querySelector('[name="category"]'))).toEqual(categories);
+        await change('category', 'leak_test', editor);
+        await change('code', 'D09');
+        await change('name', '压降超差');
+        await click('保存');
+        expect(calls('POST /quality/defect-codes')[0].body).toEqual({
+            code: 'D09', name: '压降超差', category: 'leak_test', severity: 'major', sort_order: 0, is_active: true,
+        });
+        expect(table().textContent).toContain('压降超差');
+        await click('删除');
+        expect(calls('DELETE /quality/defect-codes/9')).toHaveLength(0);
+        await click('确认删除');
+        expect(calls('DELETE /quality/defect-codes/9')).toHaveLength(1);
+        expect(container.textContent).toContain('缺陷代码已删除');
+    });
+
+    it.each(['A', null])('开箱登记只提交所选物料的已签收批次及其版本 %s', async (revision) => {
+        await mount(<BadPartClosedLoopTab />, {
+            'GET /quality/bad-parts': [],
+            'GET /quality/bad-parts/options': ({ query }) => ({
+                work_orders: [{ id: 3, order_no: 'WO-03' }], defect_codes: [defect],
+                units: query.work_order_id === '3' ? [{ id: 15, serial_no: 'SN-15' }] : [],
+                installed_components: query.unit_id === '15' ? [{ id: 25, identifier: 'P-25' }] : [],
+                signed_lots: query.work_order_id === '3' ? [
+                    { material_id: 11, material_code: 'P', material_lot_id: 31, lot_number: 'L-31', material_revision: revision, available_quantity: 2 },
+                    { material_id: 12, material_code: 'Q', material_lot_id: 32, lot_number: 'L-32', available_quantity: 1 },
+                ] : [],
+            }),
+            'POST /quality/bad-parts': { id: 8, serial_unit_id: null, status: 'registered' },
+        });
+        await click('+ 登记坏件');
+        expect(find('[name="unit_id"]').disabled).toBe(true);
+        await change('work_order_id', '3');
+        await change('unit_id', '15');
+        expect(values(find('[name="component_id"]'))).toEqual(['', '25']);
+        expect(calls('GET /quality/bad-parts/options').at(-1).query).toEqual({ work_order_id: '3', unit_id: '15' });
+        await click('开箱坏件（无整机）');
+        expect(find('[name="unit_id"], [name="component_id"], [name="raise_hold"]')).toBeNull();
+        expect(calls('GET /quality/bad-parts/options').at(-1).query).toEqual({ work_order_id: '3' });
+        await change('material_id', '11');
+        expect(values(find('[name="material_lot_id"]'))).toEqual(['', '31']);
+        await change('material_lot_id', '31');
+        expect(find('[name="quantity"]').max).toBe('2');
+        await change('quantity', '1');
+        await change('defect_code_id', '4');
+        await change('defect_reason', '开箱发现裂纹');
+        await click('登记坏件');
+        expect(calls('POST /quality/bad-parts')[0].body).toEqual({ work_order_id: '3', material_id: '11',
+            material_lot_id: '31', material_revision: revision, quantity: '1', defect_code_id: '4', defect_reason: '开箱发现裂纹', raise_hold: false });
+    });
+
+    it.each([
+        ['quarantined', 'lineside_pool'],
+        ['reissued', 'emergency_voucher'],
+    ])('在 %s 状态按可用来源 %s 复装', async (status, mode) => {
+        let row = { ...part, status };
+        await mount(<BadPartClosedLoopTab />, {
+            'GET /quality/bad-parts': () => [row],
+            'POST /quality/bad-parts/7/reinstall': () => {
+                row = { ...row, replacement_source_mode: mode, status: 'reinstalled' };
+                return row;
+            },
+        });
+        expect(find('[name="replacement_source_mode"]:checked').value).toBe(mode);
+        expect(find('[value="emergency_voucher"]').disabled).toBe(status === 'quarantined');
+        await change('part-0', 'P-42');
+        await click('复装绑定新件');
+        expect(calls('POST /quality/bad-parts/7/reinstall')[0].body).toEqual({
+            replacement_source_mode: mode, replacements: [{ replacement_identifier: 'P-42' }],
+        });
+        expect(Boolean(button('为线边池申请紧急补发回补库存'))).toBe(mode === 'lineside_pool');
+    });
+
+    it('补发到账后刷新同一张坏件单，复装来源切换为紧急补发单', async () => {
+        let status = 'reissue_requested';
+        await mount(<BadPartClosedLoopTab />, { 'GET /quality/bad-parts': () => [{ ...part, status }] });
+        const source = () => find('[name="replacement_source_mode"]:checked').value;
+        expect(source()).toBe('lineside_pool');
+        status = 'reissued';
+        await click('刷新');
+        expect(source()).toBe('emergency_voucher');
+    });
+
+    it.each(['scrapped', 'returned_to_supplier', 'reinspected_ok'])('对隔离实物登记 %s 及处置单号', async (disposition) => {
+        let row = part;
+        await mount(<BadPartClosedLoopTab />, {
+            'GET /quality/bad-parts': () => [row],
+            'POST /quality/bad-parts/7/dispose': () => {
+                row = { ...row, quarantine_disposition: disposition };
+                return row;
+            },
+        });
+        await change('disposition', disposition);
+        await change('reference', 'Q-42');
+        await click('确认隔离处置');
+        expect(calls('POST /quality/bad-parts/7/dispose')[0].body).toEqual({ disposition, reference: 'Q-42', notes: null });
+        expect(button('确认隔离处置')).toBeUndefined();
+    });
+
+    it.each(['reissue_requested', 'reinstalled'])('平板在 %s 状态仍可处置已隔离实物，处置后隐藏入口', async (status) => {
+        const path = 'POST /quality/bad-parts/7/dispose';
+        let row = { ...part, status, evidences_count: 0 };
+        await mount(<IpqcBadPartPanel />, {
+            'GET /quality/bad-parts': () => [row],
+            'GET /quality/bad-parts/options': {},
+            [path]: ({ body }) => {
+                row = { ...row, quarantine_disposition: body.disposition };
+                return row;
+            },
+        });
+        await click('隔离区实物处置');
+        await click('退回供应商');
+        expect(calls(path)[0].body).toEqual({ disposition: 'returned_to_supplier' });
+        expect(button('隔离区实物处置')).toBeUndefined();
+    });
+
+    it('展开照片后以表单文件上传并展示可预览的证据', async () => {
+        const photos = [];
+        await mount(<BadPartClosedLoopTab />, {
+            'GET /quality/bad-parts': [part],
+            'GET /quality/bad-parts/7/evidences': () => photos,
+            'POST /quality/bad-parts/7/evidences': () => {
+                photos.push({ id: 2, download_url: '/api/mes/v1/quality/bad-parts/7/evidences/2' });
+                return photos[0];
+            },
+        });
+        await click('坏件照片（0）');
+        const input = find('input[type="file"][name="photo"]');
+        expect(input.accept).toContain('image/jpeg');
+        const file = new File(['sample'], '划伤.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(input, 'files', { value: [file], configurable: true });
+        await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+        expect(calls('POST /quality/bad-parts/7/evidences')[0].body.get('photo').name).toBe(file.name);
+        expect(find('img[alt="坏件照片 1"]').getAttribute('src')).toBe(photos[0].download_url);
+    });
+});
+
+describe('冻结与返工', () => {
+    it('终检打回超限时保留工序与打回原因，补填超限返工原因后才可重试', async () => {
+        const path = 'POST /quality/fqc/reject';
+        await mount(<FqcQueueTab />, {
+            'GET /quality/fqc-queue': [{ card_id: 2, unit_id: 15, sn: 'SN-15', work_order_id: 3 }],
+            'GET /orders/3/traveler': { steps: [{ number: 1, state: 'completed' }, { number: 2, state: 'completed' }] },
+            [path]: ({ body }) => body.max_rework_override_reason ? { rework_id: 11 }
+                : Response.json({ code: 'MAX_REWORK_LIMIT_REACHED' }, { status: 422 }),
+        });
+        await click('签署 FQC 放行');
+        await act(async () => find('details summary').click());
+        await change('target_step', '2');
+        await change('reason', '铭牌不符');
+        await click('确认打回返工');
+        const original = { unit_id: 15, target_step: 2, reason: '铭牌不符' };
+        expect(calls(path)[0].body).toEqual(original);
+        expect(find('.mes-alert--warning').textContent).toContain('已达到返工次数上限');
+        expect(find('[name="max_rework_override_reason"]').required).toBe(true);
+        await click('确认打回返工');
+        expect(calls(path)).toHaveLength(1);
+        await change('max_rework_override_reason', ' 需重新铆接铭牌 ');
+        await click('确认打回返工');
+        expect(calls(path)[1].body).toEqual({ ...original, max_rework_override_reason: '需重新铆接铭牌' });
+        expect(container.textContent).toContain('整机 SN-15 已打回返工');
+    });
+
+    it.each([
+        ['改派他人', 'reassign', { target_user_id: 6 }],
+        ['释放签收（退回待认领）', 'release-claim', {}],
+    ])('从活动冻结行%s并保留返工单及整机上下文', async (label, command, extra) => {
+        const path = 'POST /quality/rework/' + command;
+        const rework = { id: 9, status: 'claimed', claimed_by: 5, claimed_by_name: '甲' };
+        await mount(<HoldsReworkTab can={(permission) => permission === 'execution.quality'} />, {
+            'GET /quality/holds': () => ok([{ ...hold, guidance_stage: 'repair_rework', rework }], {
+                rework_operators: [{ id: 5, name: '甲' }, { id: 6, name: '乙' }],
+            }),
+            [path]: {},
+        });
+        await click(label);
+        if (command === 'reassign') {
+            expect(values(find('[name="target_user_id"]'))).toEqual(['', '6']);
+            await change('target_user_id', '6');
+        }
+        await change('reason', '换班交接');
+        await click(find('dialog button[type="submit"]'));
+        expect(calls(path)[0].body).toEqual({ unit_id: 15, rework_id: 9, reason: '换班交接', ...extra });
+        expect(calls('GET /quality/holds')).toHaveLength(2);
+    });
+
+    it('达到次数上限时保留原返工表单，补填超限原因后再提交', async () => {
+        const path = 'POST /quality/rework';
+        await mount(<HoldsReworkTab />, {
+            'GET /quality/holds': [{ ...hold, guidance_stage: 'open_rework', route_steps: [{ number: 1, name: '装配' }] }],
+            [path]: ({ body }) => body.max_rework_override_reason ? { rework_id: 11 }
+                : Response.json({ code: 'MAX_REWORK_LIMIT_REACHED', message: '已达到返工次数上限', max_rework_count: 3,
+                    errors: { max_rework_override_reason: ['本台已达到 3 次返工上限，请填写超限返工原因。'] } }, { status: 422 }),
+        });
+        await click('发起返工');
+        await change('reason', '更换接头');
+        await click(find('dialog button[type="submit"]'));
+        const original = { serial: 'SN-15', step: 1, test_step: 1, reason: '更换接头' };
+        expect(calls(path)[0].body).toEqual(original);
+        expect(container.textContent).toContain('已达到返工次数上限');
+        expect(container.textContent).toContain('本台已达到 3 次返工上限');
+        expect(find('[name="max_rework_override_reason"]').required).toBe(true);
+        await change('max_rework_override_reason', '复检仍有泄漏');
+        await click(find('dialog button[type="submit"]'));
+        expect(calls(path)[1].body).toEqual({ ...original, max_rework_override_reason: '复检仍有泄漏' });
+        expect(container.textContent).toContain('发起返工完成');
+    });
+
+    it('无需搜索报废整机即可处理待判定拆回件', async () => {
+        await mount(<HoldsReworkTab />, {
+            'GET /quality/holds': () => ok([], { pending_recoveries: [
+                { id: 19, binding_id: 22, identifier: 'REC-22', serial_no: 'SN-15', order_no: 'WO-3', removed_at: '2026-01-03T08:00:00Z' },
+            ] }),
+        });
+        const table = find('table[aria-label="待判定拆回件"]');
+        expect(table.textContent).toContain('REC-22');
+        expect(button('质量放行回库', table)).toBeTruthy();
+        expect(button('报废拒收', table)).toBeTruthy();
+        expect(requests.map((request) => request.key)).toEqual(['GET /quality/holds']);
+    });
+});
+
+it('平板质量工作台切换三个页签，巡检 NG 冻结只允许选择已启用的缺陷代码', async () => {
+    const ticket = { unit_id: 15, sn: 'SN-15', order_no: 'WO-3', step_no: 1, step_name: '装配',
+        cycle: 2, station_id: 8, queue_state: 'ipqc_ng', total_ipqc: 1, completed_ipqc: 1 };
+    const ref = { action_id: 'check', item_id: 'surface' };
+    const inspection = {
+        sheets: [{ id: 'check', parameters: { title: '外观检验', sign_policy: 'none', items: [
+            { id: 'surface', label: '外观', type: 'boolean', ipqc_verify: true, photo_policy: 'none' },
+        ] } }],
+        items: [{ ...ref, verdict: 'ok', text_value: 'true' }], ipqc_items: [{ ...ref, verdict: 'ng', text_value: 'false' }],
+        evidences: [], signatures: [], gate: { ng_items: [], ng_ipqc_items: [ref], missing_ipqc_items: [], missing_photos: [] },
+    };
+    await mount(<AuthProvider><IpqcTabletPage /></AuthProvider>, {
+        'GET /me': { id: 5, name: '巡检员', roles: ['quality'], permissions: ['execution.quality'] },
+        'GET /quality/ipqc-queue': [ticket],
+        'GET /quality/bad-parts': [],
+        'GET /quality/bad-parts/options': { work_orders: [] },
+        'GET /quality/holds': [],
+        'GET /quality/ipqc-units/15': { unit: { ...ticket, id: 15 }, unit_id: 15, release: 9, step: 1,
+            steps: [ticket], active_step: { ...ticket, inspection } },
+        'GET /orders/units/15/shortages': [{ id: 7, kind: 'deferred_sn' }],
+        'GET /quality/defect-codes': [defect, { ...defect, id: 5, is_active: false }],
+        'POST /orders/units/15/inspection/ng-hold': { hold_id: 3 },
+    });
+    const tabs = [...container.querySelectorAll('[role="tablist"][aria-label="平板质量工作台"] [role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['过程巡检 IPQC', '坏件隔离与拍照', '返工复检与放行']);
+    await click(tabs[1]);
+    expect(find('[role="tabpanel"]:not([hidden])').textContent).toContain('登记坏件');
+    await click(tabs[2]);
+    expect(find('[role="tabpanel"]:not([hidden])').textContent).toContain('待判定拆回件');
+    await click(tabs[0]);
+    await click(find('.ipqc-ticket'));
+    expect(container.textContent).toContain('本台仍有未关闭的欠料或待补录 SN');
+    await click('一键 NG 冻结');
+    expect(calls('GET /quality/defect-codes')[0].query).toEqual({ is_active: '1' });
+    const select = find('dialog [name="defect_code_id"]');
+    expect(values(select)).toEqual(['', '4']);
+    expect(select.checkValidity()).toBe(false);
+    await change('defect_code_id', '4');
+    await click('确认冻结');
+    expect(calls('POST /orders/units/15/inspection/ng-hold')[0].body).toEqual({
+        step: 1, cycle: 2, station_id: 8, release: 9, defect_code_id: 4, reason: null,
+    });
+});
+
+it('批次 SN 补录核对缺码、拦截重复码，手工提交后仅打印本次自动生成的标签', async () => {
+    const onSaved = vi.fn();
+    const path = '/warehouse/lots/31/serials';
+    const lot = { lot_number: 'L-31', material_code: 'P', registered_count: 1, available_registered: 1,
+        outstanding_binding: 5, serial_deficit: 4, supplementable_count: 4, serials: [{ serial_no: 'P-0', available: true }] };
+    await mount(<LotSerialSupplementModal open lotId={31} onClose={vi.fn()} onSaved={onSaved} />, {
+        ['GET ' + path]: lot,
+        ['POST ' + path]: ({ body }) => {
+            const created = body.serials ?? ['P+3', 'P-4'];
+            lot.serials.push(...created.map((serial_no) => ({ serial_no, available: true })));
+            lot.registered_count += created.length;
+            lot.available_registered += created.length;
+            lot.serial_deficit -= created.length;
+            lot.supplementable_count -= created.length;
+            return { ...lot, created_serials: created };
+        },
+    });
+    expect(find('table[aria-label="已登记零件 SN"]').textContent).toContain('P-0');
+    expect(container.textContent).toContain('还缺 4 个 SN');
+    await change('serials', 'P-1,P-1');
+    expect(button('确认补录').disabled).toBe(true);
+    await change('serials', ' P-1\nP-2 ');
+    await change('delivery_note_no', 'DN-1');
+    await click('确认补录');
+    expect(calls('POST ' + path)[0].body).toEqual({ serials: ['P-1', 'P-2'], delivery_note_no: 'DN-1' });
+    expect(container.textContent).toContain('还缺 2 个 SN');
+    await click('按规则自动生成并打印');
+    await change('auto_generate_count', '2');
+    await click('确认生成 SN');
+    expect(calls('POST ' + path)[1].body).toEqual({ auto_generate_count: 2, delivery_note_no: 'DN-1' });
+    expect(onSaved).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('已生成 2 个 SN');
+    const link = find('a[href*="/serial-labels?"]');
+    expect(link.pathname).toBe('/api/mes/v1/warehouse/lots/31/serial-labels');
+    expect(new URL(link.href).searchParams.getAll('serials[]')).toEqual(['P+3', 'P-4']);
+    expect(container.textContent).not.toContain('还缺');
+});

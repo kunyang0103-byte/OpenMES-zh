@@ -574,9 +574,9 @@ class ProcessInspectionService
         return $gate;
     }
 
-    public function triggerNgHold(SerialUnit $unit, int $step, int $cycle, int $station, User $actor, bool $shiftSupport = false, ?string $reason = null): int
+    public function triggerNgHold(SerialUnit $unit, int $step, int $cycle, int $station, User $actor, bool $shiftSupport = false, ?string $reason = null, ?int $defectCodeId = null): int
     {
-        return DB::transaction(function () use ($unit, $step, $cycle, $station, $actor, $shiftSupport, $reason) {
+        return DB::transaction(function () use ($unit, $step, $cycle, $station, $actor, $shiftSupport, $reason, $defectCodeId) {
             $unit = $this->lockUnit($unit->id, $actor, $shiftSupport);
             $qualityBypass = Execution::can($actor, Execution::QUALITY);
             abort_unless($qualityBypass || Execution::can($actor, Execution::OPERATE), 403);
@@ -600,12 +600,12 @@ class ProcessInspectionService
             } else {
                 [$card, , $frozen] = app(UnitProductionService::class)->station($unit, $step, $station, $actor, shiftSupport: $shiftSupport);
             }
-            Execution::require(Execution::stepCycle($card, $step) === $cycle, 'The inspection cycle has changed.');
+            Execution::require(Execution::stepCycle($card, $step) === $cycle, __('The inspection cycle has changed.'));
             $gate = $this->evaluateGate($card, $step, $cycle, StationActionSequence::actions($frozen));
             $failures = [...$gate['ng_items'], ...$gate['ng_ipqc_items']];
-            Execution::require($failures !== [], 'The inspection has no failed items.');
+            Execution::require($failures !== [], '当前检验没有不合格项。');
 
-            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $failures, $station, $actor, $reason);
+            return app(UnitQualityService::class)->holdProcessInspection($unit, $card, $step, $cycle, $failures, $station, $actor, $reason, $defectCodeId);
         });
     }
 

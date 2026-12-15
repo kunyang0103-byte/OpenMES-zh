@@ -3,6 +3,7 @@
 namespace Tests\Feature\Api;
 
 use App\Models\LotSequence;
+use App\Models\Material;
 use App\Models\ProductType;
 use App\Models\Tenant;
 use App\Models\User;
@@ -40,8 +41,9 @@ class MesLotSequenceBffTest extends TestCase
         $options = $this->withSession(['locale' => 'en'])->getJson(self::API.'/options')->assertOk()
             ->assertJsonCount(1, 'data.products')->assertJsonPath('data.products.0.code', 'CDU125')
             ->assertJsonPath('data.pattern_tokens.0.label', '流水号，按设置位数补零')
-            ->assertJsonCount(12, 'data.pattern_tokens')->assertJsonCount(3, 'data.purposes')
+            ->assertJsonCount(12, 'data.pattern_tokens')->assertJsonCount(4, 'data.purposes')
             ->assertJsonCount(5, 'data.reset_periods')->json('data');
+        $this->assertEqualsCanonicalizing(['lot', 'unit_serial', 'process_serial', 'material_serial'], array_keys($options['purposes']));
         $this->assertSame(['seq', 'year', 'year2', 'year1', 'month', 'day', 'doy', 'week', 'weekday', 'hour', 'product', 'date'],
             array_column($options['pattern_tokens'], 'token'));
 
@@ -148,6 +150,21 @@ class MesLotSequenceBffTest extends TestCase
         $this->patchJson($path, ['tenant_id' => null, 'purpose' => null, 'reset_period' => null])
             ->assertUnprocessable()->assertJsonValidationErrors(['tenant_id', 'purpose', 'reset_period']);
         $this->assertDatabaseCount('lot_sequences', 2);
+    }
+
+    public function test_material_rules_are_unique_within_their_own_tenant_and_material(): void
+    {
+        $tenant = Tenant::factory()->create();
+        $material = Material::factory()->create(['tenant_id' => $tenant->id, 'tracking_type' => 'serial']);
+        $foreign = Material::factory()->create(['tenant_id' => Tenant::factory()->create()->id, 'tracking_type' => 'serial']);
+        $this->actingAs($this->actor('Admin', ['tenant_id' => $tenant->id]));
+        $data = ['name' => '核心件', 'purpose' => 'material_serial', 'material_id' => $material->id, 'pattern' => 'MSN-[seq]'];
+        $id = $this->postJson(self::API, $data)->assertCreated()->assertJsonPath('data.material_id', $material->id)->json('data.id');
+        $this->postJson(self::API, $data)->assertUnprocessable()->assertJsonValidationErrors('material_id');
+        $this->postJson(self::API, [...$data, 'material_id' => $foreign->id])->assertNotFound();
+        $this->patchJson(self::API.'/'.$id, ['material_id' => $foreign->id])->assertNotFound();
+        $this->getJson(self::API.'?material_id='.$material->id)->assertOk()->assertJsonPath('data.0.id', $id);
+        $this->getJson(self::API.'?material_id='.$foreign->id)->assertNotFound();
     }
 
     public function test_permissions_apply_to_every_endpoint(): void

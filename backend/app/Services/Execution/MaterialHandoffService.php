@@ -104,7 +104,8 @@ class MaterialHandoffService
         Execution::require(in_array($order->status, ['ACCEPTED', 'IN_PROGRESS'], true), '工单当前不能发料。');
         $releaseId = $approvalReleaseId ?? (int) $order->execution_release_id;
         $caseId = $voucherLine?->voucher?->bad_part_case_id;
-        if ($releaseId !== (int) $order->execution_release_id) {
+        // A pool refill is checked against its own card in replacementCredit(), even on an older release.
+        if ($releaseId !== (int) $order->execution_release_id && ! $voucherLine?->voucher?->badPartCase?->isLinesideReplenishment()) {
             Execution::require(($approvalId !== null || $caseId !== null) && DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
                 ->where('c.work_order_id', $order->id)->where('c.release_id', $releaseId)->whereNull('c.completed_at')
                 ->whereNotIn('u.status', SerialUnit::TERMINAL_STATUSES)->exists(), '历史锁版当前无在制台可使用替代料。');
@@ -276,7 +277,7 @@ class MaterialHandoffService
             ->where('t.work_order_id', $orderId)->where('d.status', StockDocument::STATUS_POSTED);
     }
 
-    private function signedBindingTransfers(int $orderId): Builder
+    public function signedBindingTransfers(int $orderId): Builder
     {
         return $this->postedTransfers($orderId)->whereNotNull('t.signed_at')
             ->leftJoin('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
@@ -287,6 +288,19 @@ class MaterialHandoffService
     {
         return $this->signedBindingTransfers($orderId)->whereNull('t.substitute_approval_id')->groupBy('t.material_lot_id')
             ->selectRaw('t.material_lot_id, sum('.self::SIGNED_QUANTITY.') as qty')->pluck('qty', 'material_lot_id');
+    }
+
+    /** Removed components already retain their original debit against the lot. */
+    public function quarantinedLots(int $orderId, array $lotIds): Collection
+    {
+        if ($lotIds === []) {
+            return collect();
+        }
+
+        return ExecutionBadPartCase::where('work_order_id', $orderId)->whereIn('material_lot_id', $lotIds)
+            ->whereNull('removed_component_id')->whereNotNull('quarantine_scanned_at')
+            ->where('status', '!=', ExecutionBadPartCase::CANCELLED)
+            ->groupBy('material_lot_id')->selectRaw('material_lot_id, sum(quantity) as qty')->pluck('qty', 'material_lot_id');
     }
 
     public function signedSubstitutes(int $orderId): Collection
@@ -313,15 +327,17 @@ class MaterialHandoffService
     private function replacementCredit(WorkOrder $order, int $releaseId, ExecutionMaterialVoucherLine $line, MaterialLot $lot, ?string $revision, float $quantity, ?object $approval): ?int
     {
         $case = ExecutionBadPartCase::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
-            ->where('emergency_voucher_id', $line->voucher_id)->where('status', ExecutionBadPartCase::REISSUE_REQUESTED)
+            ->where('emergency_voucher_id', $line->voucher_id)
+            ->where(fn ($q) => $q->where('status', ExecutionBadPartCase::REISSUE_REQUESTED)
+                ->orWhere(fn ($pool) => $pool->where('replacement_source_mode', 'lineside_pool')
+                    ->whereIn('status', [ExecutionBadPartCase::REINSTALLED, ExecutionBadPartCase::CLOSED])))
             ->lockForUpdate()->findOrFail($line->voucher->bad_part_case_id);
-        $card = DB::table('execution_cards')->where([
-            'id' => $case->card_id, 'work_order_id' => $order->id, 'release_id' => $releaseId, 'serial_unit_id' => $case->serial_unit_id,
-        ])->whereNull('completed_at')->exists();
-        $unit = $case->serialUnit()->where('tenant_id', $order->tenant_id)->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)->exists();
-        Execution::require($case->quarantine_scanned_at && $card && $unit, '请先隔离坏件并确认执行卡仍在生产中。');
-        Execution::require($case->material_id !== null && $case->step_no !== null, '补发前请先确认坏件物料和对应工序。');
-        Execution::require((int) ($approval->primary_material_id ?? $lot->material_id) === $case->material_id
+        $cardless = $case->serial_unit_id === null;
+        Execution::require($case->quarantine_scanned_at !== null && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
+            '请先隔离坏件并确认工单已下达或正在生产。');
+        Execution::require($case->material_id !== null && ($cardless || $case->step_no !== null), '补发前请先确认坏件物料和对应工序。');
+        Execution::require($line->material_id === $case->material_id && $line->material_revision === $case->material_revision
+            && (int) ($approval->primary_material_id ?? $lot->material_id) === $case->material_id
             && ($approval ? $approval->primary_revision : $revision) === $case->material_revision
             && $line->step_no === $case->step_no, '补发物料、版本和工序必须与坏件单一致。');
         $incoming = $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity));
@@ -329,6 +345,27 @@ class MaterialHandoffService
         Execution::require($issued->isLessThanOrEqualTo(self::decimilliunits($case->quantity))
             && $issued->isLessThanOrEqualTo(self::decimilliunits($line->qty_requested)), '补发量不能超过本单已隔离的坏件数量或申请量。');
 
+        $replenishment = $case->isLinesideReplenishment();
+        if ($cardless) {
+            Execution::require(! $replenishment && $case->card_id === null && $case->removed_component_id === null, '开箱坏件不能关联执行卡或拆回件。');
+            if ($case->step_no !== null && $order->execution_release_id) {
+                // Unboxing can cover several units on one order, without a card to reserve against.
+                $bom = collect(Execution::directBom(Execution::plan($order->execution_release_id)))
+                    ->where('id', $case->material_id)->whereStrict('revision', $case->material_revision)->where('step', $case->step_no);
+                $limit = BigRational::of($order->planned_qty)->multipliedBy($bom->sum(fn ($item) => self::decimilliunits($item['qty'])));
+                Execution::require($issued->isLessThanOrEqualTo($limit), '开箱坏件的补发量不能超过工单本工序的 BOM 需求量。');
+            }
+
+            return $case->id;
+        }
+
+        $card = DB::table('execution_cards')->where([
+            'id' => $case->card_id, 'work_order_id' => $order->id, 'release_id' => $releaseId, 'serial_unit_id' => $case->serial_unit_id,
+        ])->when(! $replenishment, fn ($q) => $q->whereNull('completed_at'))->exists();
+        $unit = $case->serialUnit()->where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->whereNotIn('status', $replenishment ? [SerialUnit::STATUS_SCRAPPED] : SerialUnit::TERMINAL_STATUSES)->exists();
+        Execution::require($card && $unit, $replenishment
+            ? '补库须关联本工单的有效执行卡和未报废整机。' : '请先隔离坏件并确认执行卡仍在生产中。');
         if ($case->removed_component_id === null) {
             // An unmounted part has no unique removal record. Share the cap across
             // registrations for this card and BOM line, even after case closure.
@@ -440,13 +477,15 @@ class MaterialHandoffService
 
     public function used(int $orderId, int $lotId, ?int $approvalId = null, ?int $releaseId = null): float
     {
-        return (float) SerialUnitComponent::where('material_lot_id', $lotId)
+        $used = (float) SerialUnitComponent::where('material_lot_id', $lotId)
             ->where('substitute_approval_id', $approvalId)
             ->where(fn ($q) => $q->whereNull('unbound_at')->orWhere('restores_lot_quota', false))
             ->whereIn('serial_unit_id', $approvalId === null
                 ? SerialUnit::where('work_order_id', $orderId)->select('id')
                 : DB::table('execution_cards')->where('work_order_id', $orderId)->where('release_id', $releaseId)->select('serial_unit_id'))
             ->sum('quantity');
+
+        return $approvalId === null ? round($used + $this->quarantinedLots($orderId, [$lotId])->get($lotId, 0), 4) : $used;
     }
 
     public function returnMaterial(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor): void

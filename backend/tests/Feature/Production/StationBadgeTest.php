@@ -264,10 +264,15 @@ class StationBadgeTest extends TestCase
             ->update(['cycle' => 2]);
         $cutoff = now()->setTime(18, 0);
 
-        $this->travel(9)->hours();
-        // The clock can begin while the previously saved deadline still
-        // represents idle time. The scheduler must recheck before closing.
-        $this->access->expire();
+        // Keep the operator active throughout the shift. Only the first scheduler
+        // check still sees the short deadline saved before the clock started.
+        for ($hour = 0; $hour < 10; $hour++) {
+            $this->travel(1)->hours();
+            $this->access->expire();
+            $terminal = StationTerminal::sole();
+            $this->assertSame($entered->json('worker.session_id'), $terminal->session_id);
+            $this->access->refresh($terminal, $operator);
+        }
         $this->getJson('/station-terminal/session')->assertJsonPath('worker.session_id', $entered->json('worker.session_id'))
             ->assertJsonPath('worker.expires_at', $cutoff->toIso8601String());
         $this->assertDatabaseHas('execution_time_segments', ['run_id' => $run, 'user_id' => $operator->id, 'ended_at' => null]);

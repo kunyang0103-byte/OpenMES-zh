@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\AuditLog;
+use App\Models\SerialUnit;
 use App\Models\StationBadge;
 use App\Models\StationTerminal;
 use App\Models\User;
@@ -13,6 +14,7 @@ use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Exceptions\ThrottleRequestsException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
@@ -63,7 +65,7 @@ class StationBadgeAccess
 
     public function canIssue(User $user): bool
     {
-        return ($this->badgeAccount($user) || $this->materialSignerAccount($user))
+        return ($this->badgeAccount($user) || $this->materialSignerAccount($user) || $this->supervisorSignerAccount($user))
             && ($user->worker_id === null || $this->hasActiveWorker($user));
     }
 
@@ -77,7 +79,7 @@ class StationBadgeAccess
         $signer = $this->materialSignerAccount($user);
 
         return [
-            'badge_eligible' => ($checker || $signer) && $usable,
+            'badge_eligible' => ($checker || $signer || $this->supervisorSignerAccount($user)) && $usable,
             'can_operate_station' => $operator && $usable,
             'can_material_sign' => $signer && $usable,
             'can_countersign' => $checker && $usable,
@@ -87,7 +89,7 @@ class StationBadgeAccess
     public function rosterCandidates(Builder $users): Builder
     {
         $grants = fn (Builder $permissions) => $permissions->whereIn('name', [
-            Execution::OPERATE, Execution::MATERIAL_SIGN, ...self::CHECKER_GRANTS,
+            Execution::OPERATE, Execution::MATERIAL_SIGN, Execution::SUPERVISE, ...self::CHECKER_GRANTS,
         ]);
 
         return $users->where('account_type', 'user')
@@ -100,6 +102,14 @@ class StationBadgeAccess
         return $this->operatorAccount($user) || ($user->isUserAccount()
             && ! $user->hasAnyRole(['Admin', 'Supervisor'])
             && (Execution::can($user, Execution::QUALITY) || Execution::can($user, Execution::FINAL)));
+    }
+
+    // A supervisor's secondary badge alone cannot open a terminal session or sign a mutual inspection.
+    private function supervisorSignerAccount(User $user): bool
+    {
+        return $user->isUserAccount()
+            && ! $user->hasAnyRole(['Admin', 'Supervisor'])
+            && Execution::can($user, Execution::SUPERVISE);
     }
 
     private function materialSignerAccount(User $user): bool
@@ -232,7 +242,7 @@ class StationBadgeAccess
         try {
             DB::transaction(function () use ($admin, $userId, $code) {
                 $user = User::where('tenant_id', $admin->tenant_id)->lockForUpdate()->findOrFail($userId);
-                Execution::require($this->canIssue($user), '此人员没有可用于工位作业、产线物料签收或互检签核的账号。');
+                Execution::require($this->canIssue($user), '此人员没有可用于工位作业、产线物料签收、互检签核或主管次签的账号。');
                 if ($user->worker_id === null) {
                     $worker = new Worker([
                         'code' => 'MES-U'.$user->id.'-'.Str::ulid(),
@@ -415,9 +425,9 @@ class StationBadgeAccess
 
             return null;
         }
-        // A terminal upgraded with an open session keeps its previous idle
-        // deadline until it records a new operator action.
-        $terminal->last_activity_at ??= max($terminal->opened_at, $terminal->expires_at - self::IDLE_MINUTES * 60);
+        // Legacy shift-end deadlines must never imply activity in the future.
+        $terminal->last_activity_at = min(now()->timestamp,
+            $terminal->last_activity_at ?? max($terminal->opened_at, $terminal->expires_at - self::IDLE_MINUTES * 60));
         $deadline = $this->deadline($actor, $terminal, $accessEnd);
         if ($deadline <= now()->timestamp) {
             if ($persist) {
@@ -483,6 +493,10 @@ class StationBadgeAccess
                 'session_id' => $terminal->session_id, 'expires_at' => now()->setTimestamp($terminal->expires_at)->toIso8601String(),
                 'can_operate' => $this->eligible($worker),
                 'can_material_sign' => $this->canMaterialSign($worker),
+                'can_supervise' => Execution::can($worker, Execution::SUPERVISE),
+                'can_quality' => Execution::can($worker, Execution::QUALITY),
+                'can_authorize_shortage' => UnitShortageService::canAuthorize($worker),
+                'can_generate_sn' => LotSerialRegistry::canGenerateAtStation($worker),
             ] : null,
             'pending_material_sign_count' => $station && $worker
                 ? app(TerminalMaterialSignService::class)->pendingCount($station, $worker)
@@ -493,10 +507,16 @@ class StationBadgeAccess
 
     public function expire(): void
     {
-        StationTerminal::whereNotNull('active_user_id')->where('expires_at', '<=', now()->timestamp)
-            ->eachById(fn (StationTerminal $candidate) => DB::transaction(function () use ($candidate) {
+        // Recheck older sessions whose stored deadline may still be the end of the shift.
+        $idleBefore = now()->timestamp - $this->activeIdleSeconds();
+        StationTerminal::whereNotNull('active_user_id')
+            ->where(fn ($q) => $q->where('expires_at', '<=', now()->timestamp)->orWhere('last_activity_at', '<=', $idleBefore)
+                ->orWhere(fn ($legacy) => $legacy->whereNull('last_activity_at')->where('opened_at', '<=', $idleBefore)))
+            ->eachById(fn (StationTerminal $candidate) => DB::transaction(function () use ($candidate, $idleBefore) {
                 $terminal = StationTerminal::lockForUpdate()->find($candidate->id);
-                if ($terminal?->active_user_id !== null && $terminal->expires_at <= now()->timestamp) {
+                if ($terminal?->active_user_id !== null
+                    && ($terminal->expires_at <= now()->timestamp || ($terminal->last_activity_at ?? $terminal->opened_at) <= $idleBefore)) {
+                    $terminal->last_activity_at ??= $terminal->opened_at;
                     if ($this->station($terminal)) {
                         $this->currentUser($terminal);
                     } else {
@@ -511,7 +531,13 @@ class StationBadgeAccess
         $identifying = ! isset($data['signer_id']);
         if ($identifying) {
             $key = 'secondary-identify:'.$terminal->id;
-            if (RateLimiter::hit($key, 60) > self::BADGE_ATTEMPTS_PER_MINUTE) {
+            $attempts = RateLimiter::hit($key, 60);
+            $store = config('cache.limiter') ?: config('cache.default');
+            if (config("cache.stores.$store.driver") === 'database'
+                && DB::connection(config("cache.stores.$store.connection")) === DB::connection()) {
+                $this->retainAttemptOnRollback($key);
+            }
+            if ($attempts > self::BADGE_ATTEMPTS_PER_MINUTE) {
                 $this->rejectScanLimit($key);
             }
         }
@@ -529,6 +555,7 @@ class StationBadgeAccess
         abort_if((int) $terminal->active_user_id === $signer->id, 403, '次签人须与在岗主操作人不同。');
         Execution::authorize($signer, match ($data['kind']) {
             'ipqc' => Execution::QUALITY, 'supervisor' => Execution::SUPERVISE, 'fqc' => Execution::FINAL,
+            'label_reprint' => Execution::can($signer, Execution::SUPERVISE) ? Execution::SUPERVISE : Execution::QUALITY,
         });
         if (! $identifying && $data['badge_id'] !== null) {
             $badge = $signer->stationBadge()->where('tenant_id', $terminal->tenant_id)->where('worker_id', $signer->worker_id)
@@ -548,6 +575,17 @@ class StationBadgeAccess
         }
 
         return $signer;
+    }
+
+    private function retainAttemptOnRollback(string $key): void
+    {
+        // A failed identification may roll back a service savepoint and then the command receipt.
+        if (DB::transactionLevel() > 0) {
+            DB::afterRollBack(function () use ($key) {
+                RateLimiter::hit($key, 60);
+                $this->retainAttemptOnRollback($key);
+            });
+        }
     }
 
     public function signingUser(?int $tenantId, string $code, bool $secondary = false): ?User
@@ -577,9 +615,52 @@ class StationBadgeAccess
             $terminal->workstation_id, $actor, now()->setTimestamp($terminal->opened_at), now(),
         );
 
-        $idleEnd = $terminal->last_activity_at + self::IDLE_MINUTES * 60;
+        $idleEnd = $terminal->last_activity_at + ($shiftEnd ? $this->activeIdleSeconds() : self::IDLE_MINUTES * 60);
 
-        return min($shiftEnd?->timestamp ?? $idleEnd, $accessEnd);
+        return min($shiftEnd?->timestamp ?? PHP_INT_MAX, $idleEnd, $accessEnd);
+    }
+
+    private function activeIdleSeconds(): int
+    {
+        return max(1, (int) config('station_terminal.active_job_idle_minutes', 120)) * 60;
+    }
+
+    private function pauseIdleRuns(StationTerminal $terminal, User $actor, Carbon $cutoff): void
+    {
+        // The scheduler may run late. A manual pause uses now(), which would overcount the idle tail.
+        $participation = DB::table('execution_time_segments as s')
+            ->join('execution_time_runs as r', 'r.id', '=', 's.run_id')
+            ->join('execution_passes as p', 'p.id', '=', 'r.pass_id')
+            ->join('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
+            ->where('u.tenant_id', $actor->tenant_id)->where('r.workstation_id', $terminal->workstation_id)
+            ->where('s.user_id', $actor->id)->where('s.started_at', '<=', $cutoff)->where('s.shift_ends_at', '>', $cutoff)
+            ->whereNull('s.ended_at')->whereNull('s.superseded_at')->whereNull('p.finished_at')->whereNull('p.invalidated_at');
+        $runs = DB::table('execution_time_runs')->where('state', 'active')
+            ->whereIn('id', (clone $participation)->select('s.run_id'))->orderBy('id')->lockForUpdate()->get();
+        foreach ($runs as $run) {
+            $pass = (clone $participation)->where('r.id', $run->id)->first(['c.serial_unit_id', 'p.step_no', 'p.cycle']);
+            if (! $pass) {
+                continue;
+            }
+            $open = DB::table('execution_time_segments')->where('run_id', $run->id)->whereNull('ended_at')->whereNull('superseded_at');
+            // Preserve a later join or a colleague still operating the same run from another terminal.
+            if ((clone $open)->where('started_at', '>', $cutoff)->exists()
+                || StationTerminal::where('tenant_id', $terminal->tenant_id)->where('workstation_id', $terminal->workstation_id)
+                    ->where('expires_at', '>', $cutoff->timestamp)->whereNotNull('session_id')
+                    ->whereIn('active_user_id', (clone $open)->where('user_id', '!=', $actor->id)->select('user_id'))->exists()) {
+                continue;
+            }
+            DB::table('execution_time_runs')->where('id', $run->id)->update([
+                'state' => 'paused', 'revision' => $run->revision + 1, 'updated_at' => $cutoff, 'handoff_note' => null,
+            ]);
+            $open->where(fn ($q) => $q->whereNull('user_id')->orWhere('user_id', '!=', $actor->id))
+                ->update(['ended_at' => $cutoff, 'end_reason' => 'auto_paused_idle']);
+            $unit = SerialUnit::withoutGlobalScope(TenantScope::class)->where('tenant_id', $actor->tenant_id)->findOrFail($pass->serial_unit_id);
+            Execution::event($unit, $actor, 'production_time_auto_paused_idle', [
+                'run' => $run->id, 'step' => $pass->step_no, 'cycle' => $pass->cycle, 'paused_at' => $cutoff->toIso8601String(),
+            ], $terminal->workstation_id);
+        }
     }
 
     private function lineAccessEnd(User $actor, StationTerminal $terminal): int
@@ -613,7 +694,14 @@ class StationBadgeAccess
             if ($cutoff !== null) {
                 $at = $at->min(now()->setTimestamp($cutoff));
             }
-            $this->time->leaveStation($terminal->workstation_id, $actor, $at, $reason);
+            $idleEnd = $terminal->last_activity_at + $this->activeIdleSeconds();
+            $idle = $terminal->last_activity_at !== null && $idleEnd <= $at->timestamp;
+            if ($idle) {
+                $at = now()->setTimestamp($idleEnd);
+                $this->pauseIdleRuns($terminal, $actor, $at);
+            }
+            // leaveStation also signs the departing worker out of the crew.
+            $this->time->leaveStation($terminal->workstation_id, $actor, $at, $idle ? 'auto_paused_idle' : $reason);
         }
 
         if ($terminal->session_id) {

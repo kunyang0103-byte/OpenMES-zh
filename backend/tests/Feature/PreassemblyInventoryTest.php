@@ -262,7 +262,7 @@ class PreassemblyInventoryTest extends TestCase
                         ]],
                     ]],
             ],
-            'bom' => [['id' => $this->fixture['material']->id, 'revision' => 'A', 'qty' => 1, 'step_id' => 'merge']],
+            'bom' => [['id' => $this->fixture['material']->id, 'revision' => 'A', 'qty' => 1, 'supply_mode' => 'factory_bind', 'step_id' => 'merge']],
         ]])->assertRedirect()->assertSessionHasNoErrors();
         $this->post($url.'/publish', ['token' => $draft->value('edit_token')])
             ->assertRedirect($url.'?version=1')->assertSessionHasNoErrors();

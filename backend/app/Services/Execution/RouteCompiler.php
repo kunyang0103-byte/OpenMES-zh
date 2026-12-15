@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\BomItem;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\ProductRevision;
@@ -9,6 +10,7 @@ use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\Testing\TestReportPolicy;
+use App\Services\Material\BomService;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -270,45 +272,67 @@ class RouteCompiler
         $assignments = $design['bom'] ?? [];
         $materials = [];
         $seen = [];
-        if ($design['source'] === 'erp') {
+        $erp = $design['source'] === 'erp';
+        if ($erp) {
             Execution::require($erpRef !== null && count($assignments) === count($erpRows), '正式生产须分配该产品版本已发布 ERP BOM 的全部物料行。');
             $source = collect($erpRows)->keyBy('key');
+            $automaticIds = collect($assignments)
+                ->filter(fn ($assignment) => blank($assignment['supply_mode'] ?? null))
+                ->map(fn ($assignment) => $source->get($assignment['key'] ?? ''))
+                ->filter(fn ($row) => $row && blank($row['supply_mode'] ?? null))
+                ->pluck('id')->unique();
+            $trackingTypes = $automaticIds->isEmpty() ? collect() : Material::where('tenant_id', $actor->tenant_id)
+                ->whereIn('id', $automaticIds)->pluck('tracking_type', 'id');
             $reference = $erpRef;
         } else {
             Execution::require($erpRef === null && $assignments !== [], '试制须使用独立产品版本并填写完整物料清单。');
             $source = Material::where('tenant_id', $actor->tenant_id)->active()->whereIn('id', array_column($assignments, 'id'))
-                ->get(['id', 'code'])->keyBy('id');
+                ->get(['id', 'code', 'tracking_type'])->keyBy('id');
             $reference = $design['trial_ref'] ?? $revision->revision_code;
         }
 
         foreach ($assignments as $assignment) {
-            $mode = $assignment['supply_mode'] ?? 'factory_bind';
+            $mode = $assignment['supply_mode'] ?? null;
             $requiresLineSign = array_key_exists('requires_line_sign', $assignment) && $assignment['requires_line_sign'] !== null
                 ? (bool) $assignment['requires_line_sign'] : true;
             $supplierQty = $assignment['supplier_qty'] ?? null;
             $step = $steps[$assignment['step_id'] ?? ''] ?? null;
             Execution::require($step !== null, '每条 BOM 物料都需要选择安装工序。');
-            if ($design['source'] === 'erp') {
+            if ($erp) {
                 $key = $assignment['key'] ?? '';
                 $row = $source->pull($key);
                 Execution::require((bool) $row, 'ERP 物料行重复或与当前快照不符。');
-                unset($row['key'], $row['requires_line_sign']);
-                Execution::require($mode !== 'factory_bind' || ! isset($assignment['qty']) || $assignment['qty'] > 0,
-                    '扫码安装物料的每台用量必须大于零。');
-                if ($mode !== 'factory_bind' && isset($assignment['qty'])) {
-                    $row['qty'] = (float) $assignment['qty'];
+                if (blank($mode)) {
+                    $mode = $row['supply_mode'] ?? null;
                 }
+                unset($row['key'], $row['requires_line_sign']);
             } else {
                 $material = $source->get($assignment['id'] ?? 0);
-                Execution::require($material && (isset($assignment['qty']) || ($mode === 'supplier_provided' && $supplierQty > 0)), '请填写试制物料和每台数量。');
+                Execution::require($material && (isset($assignment['qty']) || ($mode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $supplierQty > 0)), '请填写试制物料和每台数量。');
                 $row = ['id' => $material->id, 'code' => $material->code, 'revision' => $assignment['revision'] ?? null, 'qty' => (float) ($assignment['qty'] ?? 0)];
             }
-            Execution::require($mode === 'factory_bind' ? $row['qty'] > 0 : $row['qty'] >= 0, '扫码安装物料的每台用量必须大于零，其他物料用量不能为负。');
-            if ($mode !== 'factory_bind') {
+
+            $automatic = blank($mode);
+            if ($automatic) {
+                $mode = BomService::defaultSupplyMode($erp ? $trackingTypes->get($row['id']) : $material->tracking_type);
+            }
+            Execution::require(in_array($mode, BomItem::SUPPLY_MODES, true), '请选择有效的供料方式。');
+            $bind = $mode === BomItem::SUPPLY_FACTORY_BIND;
+            if ($erp && isset($assignment['qty'])) {
+                Execution::require(! $bind || $assignment['qty'] > 0, '扫码安装物料的每台用量必须大于零。');
+                if (! $bind) {
+                    $row['qty'] = (float) $assignment['qty'];
+                }
+            }
+            Execution::require($bind ? $row['qty'] > 0 : $row['qty'] >= 0, '扫码安装物料的每台用量必须大于零，其他物料用量不能为负。');
+            // Frozen BOMs encode an implicit binding by omission. Preserve explicit choices, including a binding override.
+            if ($automatic && $bind) {
+                unset($row['supply_mode']);
+            } else {
                 $row['supply_mode'] = $mode;
             }
             // 默认签收规则不写入快照，保持已有路线的质量指纹不变。
-            if (! $requiresLineSign && $mode !== 'supplier_provided') {
+            if (! $requiresLineSign && $mode !== BomItem::SUPPLY_SUPPLIER_PROVIDED) {
                 $row['requires_line_sign'] = false;
             }
             if ($supplierQty !== null && (float) $supplierQty > 0) {

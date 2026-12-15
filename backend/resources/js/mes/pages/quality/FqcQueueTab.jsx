@@ -277,20 +277,28 @@ function FqcChecklist({ row, onVerified }) {
     const stations = finalStep?.station_choices ?? [];
     const [station, setStation] = useState('');
     const [rejecting, setRejecting] = useState(false);
+    const [limitWarning, setLimitWarning] = useState('');
     const [error, setError] = useState('');
 
     async function reject(event) {
         event.preventDefault();
         if (rejecting || signing) return;
         const form = new FormData(event.currentTarget);
+        const override = form.get('max_rework_override_reason')?.trim();
+        if (limitWarning && !override) return;
         setRejecting(true);
         setError('');
         try {
             await api(`${QUALITY_API}/fqc/reject`, { method: 'POST', body: {
                 unit_id: row.unit_id, target_step: Number(form.get('target_step')), reason: form.get('reason').trim(),
+                ...(override && { max_rework_override_reason: override }),
             } });
             onVerified({ rejected: true });
         } catch (failure) {
+            if (failure.status === 422 && (failure.code ?? failure.details?.code) === 'MAX_REWORK_LIMIT_REACHED') {
+                setLimitWarning(failure.details?.errors?.max_rework_override_reason?.[0] || '请填写超限返工原因后重新提交。');
+                return;
+            }
             const message = qualityError(failure);
             setError(/\p{Script=Han}/u.test(message) ? message : '打回失败，请核对工序和终检状态后重试。');
         } finally {
@@ -331,6 +339,10 @@ function FqcChecklist({ row, onVerified }) {
                 {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
                     <Select name="target_step" label="返工工序" options={targets} required />
                     <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
+                    {limitWarning && <>
+                        <InlineAlert tone="warning" title="已达到返工次数上限">{limitWarning}</InlineAlert>
+                        <Input name="max_rework_override_reason" label="超限返工原因" required pattern=".*\S.*" maxLength={1500} />
+                    </>}
                     {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                     <Button type="submit" variant="danger" disabled={rejecting || Boolean(signing)}>确认打回返工</Button>
                 </form> : <p className="mes-muted">暂无可返工的已完成工序。</p>}

@@ -59,8 +59,9 @@ class TemplateBomSyncService
             $overrides = collect($definition['bom'] ?? [])->pluck('supply_mode', 'key');
             $rows = array_map(function (array $row) use ($overrides) {
                 $key = 'm'.self::materialId($row).'_s'.($row['step'] ?? '');
+                $override = $overrides->get($key);
 
-                return [...$row, 'supply_mode' => $overrides->get($key) ?: null];
+                return filled($override) ? [...$row, 'supply_mode' => $override] : $row;
             }, json_decode($record->materials, true, 512, JSON_THROW_ON_ERROR));
             $resolvedVersion = null;
             $sourceLabel .= "ERP BOM（{$record->source_ref}）";
@@ -86,9 +87,8 @@ class TemplateBomSyncService
         if (! $template || $template->bomItems()->exists()) {
             return null;
         }
-        $rows = array_map(fn (array $row) => [...$row, 'supply_mode' => null], $items);
 
-        return $this->syncRows($template, $rows, 'merge', allowEmpty: true);
+        return $this->syncRows($template, $items, 'merge', allowEmpty: true);
     }
 
     /** Reuse the same step resolution for the snapshot preview and the write. */
@@ -106,12 +106,14 @@ class TemplateBomSyncService
         $rows = array_map(function (array $row) use ($draft, $steps) {
             $key = $row[$draft ? 'step_id' : 'step'] ?? null;
             $step = $key === null ? null : $steps->get($key);
+            // Published plans already encode binding by omission. Only draft rows follow live tracking.
+            $mode = $row['supply_mode'] ?? null;
 
             return [
                 ...$row,
                 'step' => $draft ? ($step['number'] ?? $row['step'] ?? null) : $key,
                 'step_name' => $step['name'] ?? $row['step_name'] ?? null,
-                'supply_mode' => ($row['supply_mode'] ?? null) ?: BomItem::SUPPLY_FACTORY_BIND,
+                'supply_mode' => filled($mode) ? $mode : ($draft ? null : BomItem::SUPPLY_FACTORY_BIND),
             ];
         }, $snapshot['bom'] ?? []);
 
@@ -190,7 +192,8 @@ class TemplateBomSyncService
 
                 continue;
             }
-            $rowMode = $row['supply_mode'];
+            $automatic = blank($row['supply_mode'] ?? null);
+            $rowMode = $automatic ? BomService::defaultSupplyMode($material->tracking_type) : $row['supply_mode'];
             $qty = (float) ($row['qty'] ?? 0);
             $supplierQty = (float) ($row['supplier_qty'] ?? 0);
             if ($rowMode === BomItem::SUPPLY_SUPPLIER_PROVIDED && $qty <= 0 && $supplierQty > 0) {
@@ -203,8 +206,9 @@ class TemplateBomSyncService
             }
 
             $items[$id] ??= [
-                'quantity_per_unit' => 0, 'snapshot_steps' => [], 'supply_mode' => null, 'sort_order' => count($items),
+                'quantity_per_unit' => 0, 'snapshot_steps' => [], 'supply_mode' => null, 'automatic' => true, 'sort_order' => count($items),
             ];
+            $items[$id]['automatic'] = $items[$id]['automatic'] && $automatic;
             $items[$id]['quantity_per_unit'] += $qty;
             $number = (int) ($row['step'] ?? $byName->get(self::normalizeName($row['step_name'] ?? '')));
             if ($number > 0) {
@@ -220,6 +224,11 @@ class TemplateBomSyncService
             }
         }
         foreach ($items as $id => $fields) {
+            // Leave automatic rows live and keep any existing engineer preset on a later sync.
+            if ($fields['automatic']) {
+                unset($items[$id]['supply_mode']);
+            }
+            unset($items[$id]['automatic']);
             $quantity = round($fields['quantity_per_unit'], 4);
             if ($quantity > 99999999.9999) {
                 throw ValidationException::withMessages(['bom' => '同一物料的合计用量不能超过 99999999.9999。']);

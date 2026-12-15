@@ -19,7 +19,7 @@ describe('mesRealtimeChannel', () => {
     it('uses the tenant or standalone segment for the supported private channels', () => {
         expect(MES_REALTIME_EVENT).toBe('.mes.updated');
         expect(Object.isFrozen(MES_REALTIME_TOPICS)).toBe(true);
-        expect(MES_REALTIME_TOPICS).toEqual(['wallboard', 'orders', 'quality', 'andon', 'maintenance', 'terminal']);
+        expect(MES_REALTIME_TOPICS).toEqual(['wallboard', 'orders', 'quality', 'maintenance', 'terminal']);
         expect(mesRealtimeChannel(user, 'wallboard')).toEqual(wallboard);
         expect(mesRealtimeChannel({ id: 2, tenant_id: null }, 'orders')).toEqual({
             channel: 'mes.tenant.g.orders', event: '.mes.updated',

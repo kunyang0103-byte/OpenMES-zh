@@ -134,7 +134,7 @@ class EngineeringLineSetupTest extends TestCase
                 'id' => 'bind', 'number' => 20, 'name' => 'Install part', 'responsible' => 'Assembly', 'capability_id' => $primary->id,
                 'actions' => [['id' => 'bind_action', 'action_version_id' => $bind]],
             ]],
-            'bom' => [['id' => $material->id, 'qty' => 1, 'step_id' => 'bind']],
+            'bom' => [['id' => $material->id, 'qty' => 1, 'supply_mode' => 'factory_bind', 'step_id' => 'bind']],
         ];
         $frozen = app(RouteCompiler::class)->compile($revision, $definition, $engineer);
         $this->assertSame([$station->id, $station->id], array_column($frozen['steps'], 'station'));

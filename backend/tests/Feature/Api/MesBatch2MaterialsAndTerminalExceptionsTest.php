@@ -76,8 +76,8 @@ class MesBatch2MaterialsAndTerminalExceptionsTest extends TestCase
         $design['source'] = 'erp';
         $design['fqc'] = ['外观合格'];
         $design['bom'] = [
-            ['key' => $rows[0]['key'], 'step_id' => 'operation_1'],
-            ['key' => $rows[1]['key'], 'step_id' => 'operation_2'],
+            ['key' => $rows[0]['key'], 'supply_mode' => 'factory_bind', 'step_id' => 'operation_1'],
+            ['key' => $rows[1]['key'], 'supply_mode' => 'factory_bind', 'step_id' => 'operation_2'],
         ];
         $compiler = app(RouteCompiler::class);
         $original = $compiler->compile($revision, $design, $engineer);

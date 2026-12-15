@@ -122,6 +122,8 @@ function TerminalSettings() {
         <ResourceError resource={resource} />
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         <Card title="工位终端绑定" className="grid grid-cols-1 gap-3" actions={<MonitorCheck size={20} />}>
+            <p>每个物理工位默认绑定 1 台固定 PC 终端。请在对应电脑上打开本页，绑定当前浏览器。</p>
+            <p className="mes-muted">产线划定作业范围，设备能力用于匹配工位。操作员刷工牌上岗，系统按工序要求核对工种和有效证书。</p>
             <p className="mes-muted">人员录入、发牌和换牌请前往「车间工人与工牌」。</p>
             <DataTable label="工位终端" columns={stations} rows={data?.stations ?? []} loading={resource.loading} rowKey={(row) => row.station.id} />
         </Card>

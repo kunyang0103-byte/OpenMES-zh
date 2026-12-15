@@ -38,7 +38,10 @@ class InspectionActionRequest extends FormRequest
             'inspection_sign' => [...$action, 'role' => 'required|in:self,mutual,supervisor', 'quality_method' => 'sometimes|in:session,badge,password,pin',
                 'signer_id' => 'sometimes|integer|min:1', 'quality_credential' => 'required_if:quality_method,password,pin|string|max:512',
                 'badge_code' => 'required_if:quality_method,badge|string|max:100'],
-            'inspection_ng_hold' => [],
+            'inspection_ng_hold' => [
+                'reason' => 'sometimes|nullable|string|max:1500',
+                'defect_code_id' => 'sometimes|nullable|integer|min:1|max:9007199254740991',
+            ],
             UnitProductionService::BIND_FINAL_SN => [
                 'code' => ['required', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],
                 'rescan' => ['sometimes', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH],

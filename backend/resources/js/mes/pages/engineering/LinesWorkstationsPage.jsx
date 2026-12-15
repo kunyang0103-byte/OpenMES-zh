@@ -17,7 +17,7 @@ import {
 
 const tabs = [
     { value: 'lines', label: '产线与工位' },
-    { value: 'capabilities', label: '工位能力字典（Capabilities）' },
+    { value: 'capabilities', label: '工位能力字典' },
 ];
 const titles = {
     line: ['新建产线', '编辑产线'],
@@ -116,17 +116,17 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
                             value: id, label: `${code} · ${name}${is_active ? '' : '（已停用）'}`,
                         })),
                     ]} />
-                {capabilities.data && <MultiChoice label="附加工位能力" values={additional} onChange={setAdditional}
+                {capabilities.data && <MultiChoice label="附加设备能力" values={additional} onChange={setAdditional}
                     options={directory.filter(({ id, is_active }) => id !== primary && (is_active || additional.includes(id)))}
                     empty="暂无可选能力，可在工位能力字典中创建。" />}
                 {inactiveAdditional && <p className="mes-muted text-sm">更新附加能力时，请取消勾选已停用的能力。</p>}
                 <Input label="并发容量" name="execution_capacity" type="number" min="1" max="1000" step="1"
                     defaultValue={station?.execution_capacity ?? 1} required
-                    hint="同一工位允许同时在制的整机台数，可在系统设置中为该工位绑定多台工位电脑并行作业。" />
+                    hint="同一工位允许同时在制的整机台数，默认 1 台。需要并行作业时，可在系统设置中增绑终端。" />
                 {canAssignCrafts && bindings.length > 0 && <>
                     <EngineeringError error={crafts.error} title="读取工种目录" onRetry={crafts.reload} />
                     {crafts.data && bindings.map((binding) => (
-                        <MultiChoice key={binding.qualification_id} label={`作业工种 · 资质 #${binding.qualification_id}`}
+                        <MultiChoice key={binding.qualification_id} label={`操作员工种 · 授权记录 #${binding.qualification_id}`}
                             values={binding.craft_ids} options={crafts.data} empty="暂无作业工种"
                             onChange={(values) => setBindings((previous) => previous.map((entry) => entry.qualification_id === binding.qualification_id
                                 ? { ...entry, craft_ids: values } : entry))} />
@@ -223,14 +223,14 @@ export function LinesWorkstationsPage() {
         { key: 'workstation_type_id', label: '主工位类型', value: (station) => (
             station.workstation_type_id ? capabilityName(station, station.workstation_type_id) : null
         ) },
-        { key: 'execution_capability_ids', label: '附加能力', sortable: false, render: (station) => {
+        { key: 'execution_capability_ids', label: '附加设备能力', sortable: false, render: (station) => {
             const ids = (station.execution_capability_ids ?? []).filter((id) => id !== station.workstation_type_id);
             return ids.length ? <div className="flex flex-wrap gap-1">{ids.map((id) => (
                 <Badge key={id} tone="teal">{capabilityName(station, id)}</Badge>
             ))}</div> : '—';
         } },
         { key: 'execution_capacity', label: '并发容量', numeric: true },
-        { key: 'crafts', label: '作业工种', sortable: false, render: (station) => {
+        { key: 'crafts', label: '操作员工种', sortable: false, render: (station) => {
             const ids = [...new Set((station.craft_bindings ?? []).flatMap(({ craft_ids }) => craft_ids))];
             return ids.length ? <div className="flex flex-wrap gap-1">{ids.map((id) => (
                 <Badge key={id}>{crafts.data?.find((craft) => craft.id === id)?.name ?? `#${id}`}</Badge>
@@ -275,7 +275,10 @@ export function LinesWorkstationsPage() {
 
     return (
         <PageTransition className="mes-stack mes-numeric">
-            <header className="mes-page-heading"><h1>产线与工位</h1></header>
+            <header className="mes-page-heading">
+                <h1>产线与工位</h1>
+                <p>每个物理工位默认绑定 1 台固定 PC 终端。产线划定作业范围，工序按设备能力匹配工位，操作员按工种和有效证书上岗。</p>
+            </header>
             {!permissions.read ? <AccessDenied title="产线与工位" /> : <>
                 <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="产线配置范围" onChange={setTab} />
                 {!editor && !removeLine && <EngineeringError error={mutation.error} title="产线配置操作失败" />}
@@ -345,6 +348,7 @@ export function LinesWorkstationsPage() {
                         <Button title={capabilityTitle} disabled={!permissions.capabilityWrite || busy}
                             onClick={() => openEditor('capability')}>新建能力</Button>
                     }>
+                        <p className="mes-muted">主工位类型和附加设备能力都可用于匹配工序。人员工种和证书请在「车间工人与工牌」中维护。</p>
                         <EngineeringError error={capabilities.error} title="读取工位能力字典" onRetry={capabilities.reload} />
                         <DataTable label="工位能力字典" columns={capabilityColumns} rows={capabilities.data ?? []}
                             loading={capabilities.loading && !capabilities.data} />
