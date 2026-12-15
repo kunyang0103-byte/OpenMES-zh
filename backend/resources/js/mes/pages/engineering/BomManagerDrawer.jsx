@@ -96,14 +96,35 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
 }
 
 const snapshotColumns = [
-    { key: 'code', label: '物料', render: (row) => row.code ?? row.key ?? `物料 #${row.id}` },
+    { key: 'code', label: '物料', render: (row) => [row.code, row.name].filter(Boolean).join(' · ') || row.key || `物料 #${row.id}` },
     { key: 'qty', label: '用量', numeric: true },
     { key: 'step', label: '工序', value: (row) => row.step ?? row.step_id },
-    { key: 'supply_mode', label: '供料与绑定', render: (row) => <SupplyModeBadge mode={row.supply_mode || 'factory_bind'} /> },
+    { key: 'supply_mode', label: '供料与绑定', render: (row) => (
+        <SupplyModeBadge mode={row.supply_mode || (['batch', 'none'].includes(row.tracking_type) ? 'factory_consumable' : 'factory_bind')} />
+    ) },
     { key: 'revision', label: '物料版本' },
 ];
 
-function SnapshotGroup({ title, description, snapshots, trial }) {
+function snapshotKey(snapshot) {
+    return `${snapshot.source}:${snapshot.revision_id}:${snapshot.version ?? ''}`;
+}
+
+function snapshotLabel(snapshot) {
+    const source = snapshot.source === 'erp' ? `ERP BOM（${snapshot.source_ref}）`
+        : snapshot.version === 0 ? '试制路线草稿' : `试制路线 V${snapshot.version}`;
+    return `产品版本 ${snapshot.revision_code} · ${source}`;
+}
+
+function availableSnapshots(data) {
+    const timestamp = (entry) => Date.parse(entry.snapshot_at?.replace(' ', 'T')) || 0;
+    const trials = (data?.trial_route_boms ?? []).filter((entry) => entry.rows?.length)
+        .sort((a, b) => b.version - a.version || b.revision_id - a.revision_id);
+    const erp = (data?.execution_boms ?? []).filter((entry) => entry.rows?.length)
+        .sort((a, b) => timestamp(b) - timestamp(a) || b.revision_id - a.revision_id);
+    return [...trials, ...erp];
+}
+
+function SnapshotGroup({ title, description, snapshots, trial, onSync, disabled }) {
     return (
         <section className="mes-form">
             <div>
@@ -119,6 +140,9 @@ function SnapshotGroup({ title, description, snapshots, trial }) {
                             <Badge tone="info">{snapshot.source_ref}</Badge>
                             {snapshot.snapshot_at && <time dateTime={snapshot.snapshot_at} className="mes-muted">{snapshot.snapshot_at}</time>}
                         </>}
+                        {onSync && snapshot.rows?.length > 0 && (
+                            <Button variant="secondary" disabled={disabled} onClick={() => onSync(snapshot)}>同步到模板 BOM</Button>
+                        )}
                     </div>
                     <DataTable columns={snapshotColumns} rows={snapshot.rows ?? []}
                         rowKey={(row) => row.key ?? `${row.id}:${row.step ?? row.step_id}`} label={title} searchable={false} />
@@ -136,26 +160,68 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     const [editor, setEditor] = useState(null);
     const [remove, setRemove] = useState(null);
     const [importOpen, setImportOpen] = useState(false);
+    const [syncOpen, setSyncOpen] = useState(false);
+    const [syncNotice, setSyncNotice] = useState('');
+    const [selectedSnapshotKey, setSelectedSnapshotKey] = useState('');
+    const [syncMode, setSyncMode] = useState('merge');
     const path = `/templates/${template.id}/bom`;
     const bom = useEngineeringData(open ? path : null, { list: true });
     const materials = useEngineeringData(open && permissions.materialRead ? '/materials' : null, { list: true });
-    const snapshots = useEngineeringData(open && tab === 'snapshots' && permissions.routeRead ? `${path}/snapshots` : null);
+    const snapshots = useEngineeringData(open && permissions.routeRead && (tab === 'snapshots' || syncOpen) ? `${path}/snapshots` : null);
+    const choices = availableSnapshots(snapshots.data);
+    const selected = selectedSnapshotKey ? choices.find((entry) => snapshotKey(entry) === selectedSnapshotKey) : choices[0];
     const materialRows = materials.data ?? [];
     const components = products.filter(({ id }) => id !== template.product_type_id);
     const steps = template.steps ?? [];
-    const editingBlocked = !permissions.productEngineering || Boolean(editor) || mutation.busy || Boolean(bom.loading && bom.data);
+    const editingBlocked = !permissions.productEngineering || Boolean(editor) || mutation.busy || Boolean(bom.loading && bom.data) || syncOpen;
+
+    function closeSync() {
+        setSyncOpen(false);
+        setSelectedSnapshotKey('');
+        setSyncMode('merge');
+        mutation.clearError();
+    }
+
+    function openSync(snapshot) {
+        // Invalidate cached options when reopening, but keep the exact card the user just reviewed.
+        if (!snapshot) snapshots.reload();
+        mutation.clearError();
+        setSyncNotice('');
+        setSelectedSnapshotKey(snapshot ? snapshotKey(snapshot) : '');
+        setSyncMode('merge');
+        setSyncOpen(true);
+        setTab('template');
+    }
+
+    function syncSnapshot(event) {
+        event.preventDefault();
+        if (!selected || snapshots.loading || snapshots.error || !permissions.productEngineering || !permissions.routeRead) return;
+        mutation.run(async () => {
+            const { data: result } = await api(`${ENGINEERING_API}${path}/sync-from-snapshot`, {
+                method: 'POST',
+                body: { source: selected.source, revision_id: selected.revision_id, version: selected.version ?? null, mode: syncMode },
+            });
+            const skipped = Object.values(result.skipped ?? {}).reduce((sum, count) => sum + count, 0);
+            setSyncNotice(`已从「${result.source_label ?? snapshotLabel(selected)}」同步：新增 ${result.created} 项，更新 ${result.updated} 项，移除 ${result.removed ?? 0} 项，跳过 ${skipped} 行。`);
+            closeSync();
+            bom.reload();
+        });
+    }
 
     function close() {
         if (mutation.busy) return;
         setTab('template');
         setEditor(null);
         setRemove(null);
-        mutation.clearError();
+        setImportOpen(false);
+        closeSync();
+        setSyncNotice('');
         onClose();
     }
 
     function edit(row) {
         mutation.clearError();
+        setSyncNotice('');
         setEditor({ row });
     }
 
@@ -189,7 +255,12 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
             <div className="[&_.mes-overlay\_\_panel]:w-[min(100%,66rem)]!">
                 <AnimatedDrawer open={open} title={`管理 BOM · ${template.name} · V${template.version}`} onClose={close}>
                     <div className="mes-form mes-numeric">
-                        <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="BOM 数据来源" onChange={setTab} />
+                        <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="BOM 数据来源" onChange={(next) => {
+                            if (mutation.busy) return;
+                            if (next === 'snapshots' && tab !== next && !syncOpen) snapshots.reload();
+                            if (syncOpen && next !== 'template') closeSync();
+                            setTab(next);
+                        }} />
                         <section role="tabpanel" id={`${tabId}-panel-template`} aria-labelledby={`${tabId}-tab-template`} hidden={tab !== 'template'}>
                             <div className="mes-form">
                                 <InlineAlert title="模板 BOM">
@@ -201,8 +272,35 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                         onClick={() => edit(null)}>新增 BOM 行</Button>
                                     <Button variant="secondary" disabled={editingBlocked}
                                         title={!permissions.productEngineering ? '需要产品工程配置权限' : undefined}
-                                        onClick={() => setImportOpen(true)}>CSV 导入</Button>
+                                        onClick={() => { setSyncNotice(''); setImportOpen(true); }}>CSV 导入</Button>
+                                    <Button variant="secondary" disabled={editingBlocked || !permissions.routeRead}
+                                        title={!permissions.productEngineering ? '需要产品工程配置权限' : !permissions.routeRead ? '需要路线查看权限' : undefined}
+                                        onClick={() => openSync()}>从路线 / ERP 快照同步</Button>
                                 </div>
+                                {syncNotice && <InlineAlert tone="ok">{syncNotice}</InlineAlert>}
+                                {syncOpen && <form className="mes-form rounded-lg border border-teal-200 bg-teal-50/50 p-3"
+                                    aria-label="从快照同步到模板 BOM" onSubmit={syncSnapshot}>
+                                    <h3 className="font-semibold">从快照同步到模板 BOM</h3>
+                                    <EngineeringError error={snapshots.error} title="读取执行 BOM 快照" onRetry={snapshots.reload} />
+                                    {snapshots.loading && <p className="mes-muted" role="status">正在加载执行 BOM 快照…</p>}
+                                    {!snapshots.loading && !snapshots.error && (choices.length > 0 ? <>
+                                        <fieldset disabled={mutation.busy} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                            <Select label="来源快照" value={selected ? snapshotKey(selected) : ''}
+                                                onChange={(event) => setSelectedSnapshotKey(event.target.value)}
+                                                options={[
+                                                    ...(!selected ? [{ value: '', label: '快照已变更，请重新选择' }] : []),
+                                                    ...choices.map((entry) => ({ value: snapshotKey(entry), label: `${snapshotLabel(entry)} · ${entry.rows.length} 行` })),
+                                                ]} />
+                                            <Select label="同步方式" value={syncMode} onChange={(event) => setSyncMode(event.target.value)} options={[
+                                                { value: 'merge', label: '合并更新（默认，保留子产品行）' },
+                                                { value: 'replace', label: '全量覆盖物料行（与快照对齐，保留子产品行）' },
+                                            ]} />
+                                        </fieldset>
+                                        {syncMode === 'replace' && <InlineAlert tone="warning">将移除本次未同步的模板物料行，保留子产品行。</InlineAlert>}
+                                    </> : <p className="mes-muted">暂无可同步的路线或 ERP 物料快照。</p>)}
+                                    <SaveActions label="确认同步" busy={mutation.busy} onCancel={closeSync}
+                                        disabled={!selected || snapshots.loading || Boolean(snapshots.error)} />
+                                </form>}
                                 {!remove && <EngineeringError error={mutation.error} title="维护模板 BOM" />}
                                 <EngineeringError error={bom.error} title="读取模板 BOM" onRetry={bom.reload} />
                                 <EngineeringError error={materials.error} title="读取物料单位与编码" onRetry={materials.reload} />
@@ -251,7 +349,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                                 })}
                                                 {!bom.data?.length && !bom.error && (
                                                     <tr><td colSpan={header.length} className="mes-muted">
-                                                        {bom.loading ? '正在加载模板 BOM…' : '暂无模板 BOM 行'}
+                                                        {bom.loading ? '正在加载模板 BOM…' : '暂无模板 BOM 行。若已在工艺路线或 ERP 中维护执行 BOM，可点击「从路线 / ERP 快照同步」一键导入。'}
                                                     </td></tr>
                                                 )}
                                             </tbody>
@@ -268,11 +366,11 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                 {!permissions.routeRead && <AccessDenied title="ERP / 试制路线 BOM 快照" />}
                                 <EngineeringError error={snapshots.error} title="读取执行 BOM 快照" onRetry={snapshots.reload} />
                                 {snapshots.loading && <p className="mes-muted" role="status">正在加载执行 BOM 快照…</p>}
-                                {snapshots.data && <>
+                                {!snapshots.loading && !snapshots.error && snapshots.data && <>
                                     <SnapshotGroup title="ERP BOM 快照" description="来源为产品版本导入的正式 ERP 执行物料清单。"
-                                        snapshots={snapshots.data.execution_boms} />
+                                        snapshots={snapshots.data.execution_boms} disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
                                     <SnapshotGroup title="试制路线 BOM" description="来源为路线画布中的试制草稿，或已发布试制路线的冻结清单。"
-                                        snapshots={snapshots.data.trial_route_boms} trial />
+                                        snapshots={snapshots.data.trial_route_boms} trial disabled={editingBlocked} onSync={permissions.productEngineering ? openSync : null} />
                                 </>}
                             </motion.div>}
                         </section>

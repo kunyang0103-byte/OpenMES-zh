@@ -58,6 +58,9 @@ const orderLink = (id) => `/orders/${id}`;
 const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_by) !== String(user?.id);
 const canSign = (row, user) => !row.auto_signed && !row.signed_at && isOtherIssuer(row, user);
 const primaryLot = (line, lot) => lot.material_id === line.material_id && (lot.revision ?? null) === (line.material_revision ?? null);
+const splitSerials = (text) => text.split(/\r?\n/).map((sn) => sn.trim()).filter(Boolean);
+const needsSerialCheck = (line, lot) => !line.is_consumable && (line.supply_mode ?? 'factory_bind') === 'factory_bind'
+    && (lot?.tracking_type ?? line.tracking_type) === 'serial';
 const unitCount = (value) => Math.max(1, Math.floor(Number(value) || 1));
 const batchEligible = (line) => pendingIssue(line) > 0 && Number(line.per_unit_qty) > 0;
 const batchQuantity = (line, sets) => String(Math.min(pendingIssue(line), round(sets * Number(line.per_unit_qty))));
@@ -221,11 +224,50 @@ function ProductionRequest({ onCreated }) {
     </div>;
 }
 
+function serialRequirement(amount, freeCount, text = '', deficitCount = 0) {
+    const quantity = Number(amount);
+    const free = Number(freeCount ?? 0);
+    const deficit = Number(deficitCount ?? 0);
+    const signedBalance = free - deficit;
+    const missingSerials = Number.isInteger(quantity) && quantity >= 1 ? Math.max(0, quantity - signedBalance) : null;
+    return { quantity, free, deficit, missingSerials, entered: missingSerials > 0 ? splitSerials(text) : [] };
+}
+
+function serialError({ missingSerials, entered }) {
+    if (missingSerials === null) return '序列号物料发料数量须为正整数。';
+    if (missingSerials > 500) return '每行最多补录 500 个零件 SN，请分次发料。';
+    if (entered.length !== missingSerials) return `请补录 ${missingSerials} 个零件 SN，当前已录 ${entered.length} 个。`;
+    if (new Set(entered).size !== entered.length) return '零件序列号不能重复。';
+    if (entered.some((sn) => [...sn].length > 100)) return '每个零件序列号不能超过 100 个字符。';
+    return '';
+}
+
+function IssueSerials({ requirement, value, onChange, compact = false }) {
+    const { quantity, free, deficit, missingSerials, entered } = requirement;
+    if (missingSerials === null) {
+        return quantity > 0 && <InlineAlert tone="warning">序列号物料发料数量须为正整数。</InlineAlert>;
+    }
+    if (missingSerials === 0) {
+        return compact ? <Badge tone="ok">已录 SN</Badge>
+            : <small className="mes-muted">该批次已登记可用零件 SN（可用 {free} 个），本次发料无需补录。</small>;
+    }
+    return <>
+        {!compact && <InlineAlert tone="warning">该核心件批次缺少零件序列号，发料须补录 {missingSerials} 个 SN</InlineAlert>}
+        {deficit > 0 && <small className="mes-muted">其中 {deficit} 个 SN 用于补齐此前发料的缺口。</small>}
+        <label className="mes-field">
+            <span>{compact ? `需补录 ${missingSerials} 个零件 SN（每行一个，已录 ${entered.length} / ${missingSerials}）`
+                : `补录零件序列号（需 ${missingSerials} 个，每行一个，已录 ${entered.length} / ${missingSerials}）`}</span>
+            <textarea className="mes-input" rows={compact ? 2 : 4} required value={value} onChange={(event) => onChange(event.target.value)} />
+        </label>
+    </>;
+}
+
 function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const { user } = useAuth();
     const [reference] = useState(newOperationId);
     const [lot, setLot] = useState('');
     const [amount, setAmount] = useState('');
+    const [serialText, setSerialText] = useState('');
     const [unitSets, setUnitSets] = useState('1');
     const [clamped, setClamped] = useState(false);
     const [approval, setApproval] = useState('');
@@ -238,6 +280,8 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const issuing = action === 'issue';
     const available = line.available_lots ?? [];
     const selectedLot = available.find((row) => row.lot_number === lot.trim());
+    const requirement = issuing && selectedLot && needsSerialCheck(line, selectedLot)
+        ? serialRequirement(amount, selectedLot.free_serial_count, serialText, selectedLot.serial_deficit) : null;
     const approvals = selectedLot?.substitute_approval_ids ?? [];
     const primary = selectedLot && primaryLot(line, selectedLot);
     const allLineTransfers = line.execution_transfers ?? [];
@@ -266,6 +310,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     function fill(value) {
         setAmount(String(Math.min(value, fullFill)));
         setClamped(value > fullFill);
+        setError('');
     }
 
     function applyUnitSets() {
@@ -275,6 +320,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     }
 
     function changeLot(value, pickedTransfer = null) {
+        if (value.trim() !== lot.trim()) setSerialText('');
         setLot(value);
         setClamped(false);
         setApproval('');
@@ -301,13 +347,21 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             setError(issuing ? '请扫描可用批次，并在使用替代料时选择批准记录。' : '请扫描本行待签收批次，并确认发料记录。');
             return;
         }
+        const problem = requirement && serialError(requirement);
+        if (problem) {
+            setError(problem);
+            return;
+        }
+        const entered = requirement?.entered ?? [];
         setBusy(true);
         setError('');
         try {
             const { data } = await api(`${vouchers}/${voucher.id}/lines/${line.id}/${action}`, {
                 method: 'POST',
-                body: issuing ? { lot: lot.trim(), quantity: amount, reference, ...(approval && { substitute_approval_id: Number(approval) }) }
-                    : { lot: transfer.lot, quantity: amount, transfer_id: transfer.id, ...(short && { discrepancy_reason: reason.trim() }) },
+                body: issuing ? {
+                    lot: lot.trim(), quantity: amount, reference, ...(approval && { substitute_approval_id: Number(approval) }),
+                    ...(entered.length > 0 && { serials: entered }),
+                } : { lot: transfer.lot, quantity: amount, transfer_id: transfer.id, ...(short && { discrepancy_reason: reason.trim() }) },
             });
             onSaved(issuing ? '仓库发料已登记' : '产线签收已登记', data);
         } catch (failure) {
@@ -328,6 +382,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             {issuing && <div className="mes-button-row" aria-label="可发料批次">
                 {available.map((row) => <Button key={row.id} variant={lot === row.lot_number ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot_number)}>
                     <span className="mes-numeric">{row.lot_number} · {qty(row.quantity_available)}</span>
+                    {needsSerialCheck(line, row) && <span>{row.free_serial_count > 0 ? `已录 SN ${row.free_serial_count}` : '缺 SN'}</span>}
                 </Button>)}
                 {!available.length && <p className="mes-muted">当前没有可用的放行批次。</p>}
             </div>}
@@ -363,7 +418,8 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                 {clamped && <small role="status" className="mes-muted">（已按当前上限 {fillQty(fullFill)} 填入）</small>}
             </div>}
             <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '0.0001' : '0'} step="0.0001"
-                max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => { setAmount(event.target.value); setClamped(false); }} />
+                max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => { setAmount(event.target.value); setClamped(false); setError(''); }} />
+            {requirement && <IssueSerials requirement={requirement} value={serialText} onChange={(value) => { setSerialText(value); setError(''); }} />}
             {short && <InlineAlert tone="warning" title="实收短缺">
                 <span className="mes-numeric">发 {qty(transfer.quantity)} / 实收 {qty(amount)} / 差异 {qty(Number(transfer.quantity) - Number(amount))}</span>
             </InlineAlert>}
@@ -385,6 +441,7 @@ function batchDraft(lines, sets, previous = {}, reset = false) {
         return [line.id, {
             checked: prior?.checked ?? Boolean(lot && Number(quantity) > 0), quantity, manualQty, lot, manualLot: prior?.manualLot,
             approval: lot === prior?.lot ? prior.approval : '',
+            serialText: lot === prior?.lot ? prior.serialText : '',
         }];
     }));
 }
@@ -404,15 +461,25 @@ function BatchIssueForm({ voucher, onSaved }) {
     const [draft, setDraft] = useState(() => batchDraft(lines, 1));
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    const remainingBalance = new Map();
     const rows = lines.map((line) => {
-        const entry = draft[line.id] ?? { checked: false, lot: '', quantity: batchQuantity(line, unitCount(unitSets)), approval: '' };
+        const entry = draft[line.id] ?? { checked: false, lot: '', quantity: batchQuantity(line, unitCount(unitSets)), approval: '', serialText: '' };
         const lots = line.available_lots ?? [];
         const lot = lots.find((item) => item.lot_number === entry.lot);
         const primary = lot && primaryLot(line, lot);
         const approvals = lot?.substitute_approval_ids ?? [];
         const checked = Boolean(entry.checked && lot);
         const shortage = lot && Number(lot.quantity_available) < Number(entry.quantity);
-        return { line, entry, lots, lot, primary, approvals, checked, shortage };
+        let requirement = null;
+        if (checked && needsSerialCheck(line, lot)) {
+            // 按提交顺序分配可用 SN，同批次的历史缺口只由首个勾选行补齐。
+            const balance = remainingBalance.get(lot.lot_number) ?? (Number(lot.free_serial_count ?? 0) - Number(lot.serial_deficit ?? 0));
+            requirement = serialRequirement(entry.quantity, Math.max(0, balance), entry.serialText, Math.max(0, -balance));
+            if (requirement.missingSerials !== null) {
+                remainingBalance.set(lot.lot_number, Math.max(0, balance - requirement.quantity));
+            }
+        }
+        return { line, entry, lots, lot, primary, approvals, checked, shortage, requirement };
     });
     const selected = rows.filter((row) => row.checked && Number(row.entry.quantity) > 0);
     const maxSets = selected.length ? Math.min(...selected.map(availableSets)) : 1;
@@ -431,10 +498,22 @@ function BatchIssueForm({ voucher, onSaved }) {
     async function submit(event) {
         event.preventDefault();
         if (busy || !selected.length || selected.length > 100) return;
-        const items = selected.map(({ line, entry }) => ({
-            line_id: line.id, lot: entry.lot, quantity: entry.quantity,
-            substitute_approval_id: entry.approval ? Number(entry.approval) : null,
-        }));
+        const items = [];
+        const seen = new Set();
+        for (const { line, entry, requirement } of selected) {
+            const entered = requirement?.entered ?? [];
+            const problem = requirement && serialError(requirement);
+            if (problem || entered.some((sn) => seen.has(sn))) {
+                setError(`第 ${line.line_no} 行（${line.material_code}）：${problem || '零件序列号与其他行重复。'}`);
+                return;
+            }
+            entered.forEach((sn) => seen.add(sn));
+            items.push({
+                line_id: line.id, lot: entry.lot, quantity: entry.quantity,
+                substitute_approval_id: entry.approval ? Number(entry.approval) : null,
+                ...(entered.length > 0 && { serials: entered }),
+            });
+        }
         setBusy(true);
         setError('');
         try {
@@ -460,7 +539,7 @@ function BatchIssueForm({ voucher, onSaved }) {
             </div>
             <p className="mes-muted">仅发放勾选的物料。修改台套数会保留手工用量，重算会覆盖手工用量。请逐行核对实物批次和数量。</p>
             {selected.length > 100 && <InlineAlert tone="warning">每次最多发放 100 行，已选 {selected.length} 行，请分批发料。</InlineAlert>}
-            {rows.map(({ line, entry, lots, lot, primary, approvals, checked, shortage }) => (
+            {rows.map(({ line, entry, lots, lot, primary, approvals, checked, shortage, requirement }) => (
                 <section key={line.id} className="mes-form mes-batch-line">
                     <div className="mes-button-row">
                         <label><input type="checkbox" disabled={!lot || !(Number(entry.quantity) > 0)} checked={checked}
@@ -474,7 +553,7 @@ function BatchIssueForm({ voucher, onSaved }) {
                         {shortage && <Badge tone="warning">批次库存不足，仅余 {fillQty(lot.quantity_available)} {line.uom}</Badge>}
                     </div>
                     <Select label="发料批次" disabled={!lots.length} value={lot ? entry.lot : ''}
-                        onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '' })}>
+                        onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '', serialText: '' })}>
                         {!lot && <option value="" disabled>请选择批次</option>}
                         {lots.map((item) => <option key={item.lot_number} value={item.lot_number}>
                             {item.lot_number} · 可用 {fillQty(item.quantity_available)}{primaryLot(line, item) ? '' : ' · 替代料'}
@@ -489,6 +568,8 @@ function BatchIssueForm({ voucher, onSaved }) {
                         hint={lot && !primary ? '请按批准的折算比例核对替代料实际发料数量。' : undefined}
                         max={primary ? Math.min(pendingIssue(line), Number(lot.quantity_available)) : lot?.quantity_available}
                         value={entry.quantity} onChange={(event) => edit(line.id, { quantity: event.target.value, manualQty: true })} />
+                    {requirement && <IssueSerials compact requirement={requirement} value={entry.serialText}
+                        onChange={(serialText) => edit(line.id, { serialText })} />}
                 </section>
             ))}
         </fieldset>

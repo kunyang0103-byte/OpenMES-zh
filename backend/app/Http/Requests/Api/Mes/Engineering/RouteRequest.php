@@ -17,12 +17,20 @@ class RouteRequest extends EngineeringRequest
         return match ($this->route()->getActionMethod()) {
             'show' => ['version' => 'sometimes|integer|between:0,2147483647'],
             'start' => ['version' => 'nullable|integer|between:1,2147483647'],
-            'save' => ['token' => self::TOKEN, 'request_id' => ['sometimes', 'required', 'string', 'regex:/^'.self::REQUEST_ID.'$/D'], 'design' => 'required|array'],
+            'save' => [
+                'token' => self::TOKEN, 'request_id' => ['sometimes', 'required', 'string', 'regex:/^'.self::REQUEST_ID.'$/D'],
+                'design' => 'required|array', 'sync_template_bom' => 'sometimes|boolean',
+            ],
             'approve' => ['token' => self::TOKEN, 'fingerprint' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/']],
             'validateDesign' => ['design' => 'required|array'],
             'simulate' => ['design' => 'required|array', 'options' => 'sometimes|array|max:12', 'options.*' => ['required', 'string', 'regex:/^[a-z][a-z0-9_]{0,39}$/']],
             default => ['token' => self::TOKEN],
         };
+    }
+
+    public function messages(): array
+    {
+        return ['sync_template_bom.boolean' => '请选择是否同步到模板 BOM。'];
     }
 
     public function after(): array

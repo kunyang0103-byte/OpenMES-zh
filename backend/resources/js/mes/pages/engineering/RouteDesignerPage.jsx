@@ -37,7 +37,7 @@ const routeErrorText = (error) => ({
     network_error: '网络连接失败，请重试。',
 })[error.code] ?? '工艺路线操作失败，请核对当前状态后重试。';
 const copyId = (prefix) => prefix + newOperationId().replaceAll('-', '');
-const emptyHistory = { past: [], present: null, future: [] };
+const emptyHistory = { past: [], present: { design: null, pendingTemplateSync: false }, future: [] };
 
 function RoutesIndex() {
     const [query, setQuery] = useState('');
@@ -127,7 +127,7 @@ function TrackingHint({ type, mode, preset }) {
     return null;
 }
 
-function BomConfig({ design, data, update }) {
+function BomConfig({ design, data, update, readOnly, dirty, onSyncTemplate }) {
     const { bom, steps, source } = design;
     const materialsById = new Map((data.materials ?? []).map((item) => [Number(item.id), item]));
     const templateById = new Map((data.template_bom ?? []).map((item) => [Number(item.material_id), item]));
@@ -180,6 +180,10 @@ function BomConfig({ design, data, update }) {
             onClick={() => update({ bom: rows.map(({ entry, trackingType, preset }) => classifyMaterial(entry, trackingType, preset)) })}>
             按物料属性一键归类
         </Button>}
+        {!readOnly && bom.length > 0 && data.template?.id && <>
+            <Button variant="secondary" disabled={dirty || !onSyncTemplate} onClick={onSyncTemplate}>同步到模板 BOM</Button>
+            {dirty && <small className="mes-muted">请先保存草稿后再同步到模板 BOM</small>}
+        </>}
     </>;
     if (source === 'erp') {
         return <div className="rd-fields">
@@ -314,7 +318,7 @@ function RouteOptions({ graph, onChange }) {
     </div>;
 }
 
-function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUpdate }) {
+function RoutePalette({ design, data, readOnly, dirty, onSyncTemplate, onInsert, onDeleteTemplate, onUpdate }) {
     const [collapsed, setCollapsed] = useState(false);
     const [tab, setTab] = useState('base');
     const update = (changes) => onUpdate((current) => ({ ...current, ...changes }));
@@ -380,7 +384,8 @@ function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUp
                     <Select label="默认产线" value={design.line_id ?? ''} options={[...none, ...referenceChoices(data.lines)]}
                         onChange={(event) => update({ line_id: numberOrNull(event.target.value) })} />
                 </>}
-                {tab === 'bom' && <BomConfig design={design} data={data} update={update} />}
+                {tab === 'bom' && <BomConfig design={design} data={data} update={update} readOnly={readOnly}
+                    dirty={dirty} onSyncTemplate={onSyncTemplate} />}
                 {tab === 'fqc' && <>
                     {design.fqc.map((check, index) => <div className="rd-fields" key={index}>
                         <Input label={'终检项目 ' + (index + 1)} value={check} maxLength={200}
@@ -428,14 +433,14 @@ function RouteEditor({ revisionId }) {
     const viewRequest = useRef(null);
     const editRevisionRef = useRef(0);
     const pendingPresets = useRef(0);
-    const design = history.present;
+    const { design, pendingTemplateSync } = history.present;
     // 模板用量保留四位小数，路线接口最多接受三位。仅移除多余的尾零，保留原值供核对。
     const requestDesign = useMemo(() => design?.source === 'trial' ? {
         ...design,
         bom: design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row),
     } : design, [design]);
     const serialized = JSON.stringify(design);
-    const dirty = Boolean(design && serialized !== baseline);
+    const dirty = Boolean(design && (serialized !== baseline || pendingTemplateSync));
     const draft = data?.selected_version === 0 && Boolean(data.draft);
     const readOnly = !engineer || !draft;
     const token = data?.draft_token ?? data?.draft?.token;
@@ -464,7 +469,7 @@ function RouteEditor({ revisionId }) {
             }
             lastSave.current = null;
             setSaving(null);
-            setHistory({ ...emptyHistory, present: next });
+            setHistory({ ...emptyHistory, present: { design: next, pendingTemplateSync: false } });
             setBaseline(JSON.stringify(next));
             setData(view);
             setSelected(null);
@@ -500,11 +505,13 @@ function RouteEditor({ revisionId }) {
         return () => window.removeEventListener('focus', refreshDraft);
     }, [canRefresh, refreshDraft]);
 
-    const update = useCallback((transform) => {
+    const update = useCallback((transform, meta) => {
         if (readOnly || busy) return;
         editRevisionRef.current++;
         setHistory(({ past, present, future }) => {
-            const next = transform(present);
+            const design = transform(present.design);
+            // Undoing the import must also undo the request to update the template.
+            const next = { design, pendingTemplateSync: meta?.syncTemplateBom ?? (present.pendingTemplateSync && design.source === present.design.source) };
             if (JSON.stringify(next) === JSON.stringify(present)) return { past, present, future };
             return { past: [...past.slice(-59), present], present: next, future: [] };
         });
@@ -571,11 +578,12 @@ function RouteEditor({ revisionId }) {
         const previous = savingPromiseRef.current;
         if (readOnly || busy || conflict || !dirty || !token || previous?.serialized === serialized) return;
         // Each queued snapshot must use the preceding receipt's token. A failed save stops the queue.
-        const pending = { serialized };
+        const syncTemplateBom = pendingTemplateSync && !previous?.syncQueued;
+        const pending = { serialized, syncQueued: syncTemplateBom || previous?.syncQueued };
         savingPromiseRef.current = pending;
         setSaving(serialized);
         pending.promise = (previous?.promise ?? Promise.resolve(token))
-            .then((nextToken) => nextToken && persistDraft(nextToken))
+            .then((nextToken) => nextToken && persistDraft(nextToken, syncTemplateBom))
             .finally(() => {
                 if (savingPromiseRef.current === pending) {
                     savingPromiseRef.current = null;
@@ -584,7 +592,7 @@ function RouteEditor({ revisionId }) {
             });
     }
 
-    async function persistDraft(token) {
+    async function persistDraft(token, syncTemplateBom) {
         const requestId = newOperationId();
         const snapshot = requestDesign;
         lastSave.current = requestId;
@@ -594,7 +602,7 @@ function RouteEditor({ revisionId }) {
             let result;
             try {
                 ({ data: result } = await api(endpoint + '/draft', {
-                    method: 'PUT', body: { token, request_id: requestId, design: snapshot },
+                    method: 'PUT', body: { token, request_id: requestId, design: snapshot, ...(syncTemplateBom && { sync_template_bom: true }) },
                 }));
             } catch (failure) {
                 if (lastSave.current !== requestId) return;
@@ -611,10 +619,49 @@ function RouteEditor({ revisionId }) {
             setData((view) => ({ ...view, draft: result.draft, draft_token: receipt.token, inspection: result.inspection }));
             setBaseline(serialized);
             setErrors(routeErrors(result.inspection?.errors, snapshot));
-            setNotice('草稿已保存。');
+            const sync = result.template_bom_sync;
+            setNotice(sync ? `草稿已保存，并已同步 ${sync.created + sync.updated} 项物料到模板 BOM。` : '草稿已保存。');
+            if (syncTemplateBom) {
+                // A recovered save receipt also confirms the transaction, even without its counts.
+                const clearSync = (entry) => entry.pendingTemplateSync ? { ...entry, pendingTemplateSync: false } : entry;
+                setHistory(({ past, present, future }) => ({
+                    past: past.map(clearSync), present: clearSync(present), future: future.map(clearSync),
+                }));
+                await reloadBomOptions();
+            }
             return receipt.token;
         } catch (failure) {
             if (lastSave.current === requestId) reportFailure(failure, snapshot);
+        }
+    }
+
+    async function reloadBomOptions() {
+        try {
+            const { data: options } = await api(endpoint + '/options');
+            setData((view) => ({
+                ...view, template_bom: options.template_bom ?? view.template_bom, erp_rows: options.erp_rows ?? view.erp_rows,
+            }));
+        } catch {
+            setError('模板 BOM 数据刷新失败，请点击「刷新状态」重试。');
+        }
+    }
+
+    async function syncTemplate() {
+        if (readOnly || dirty || busy || saving || refreshing || conflict || !data.template?.id) return;
+        setCommand('sync-template');
+        setError('');
+        setNotice('');
+        try {
+            const { data: result } = await api(`${engineeringApi}/templates/${data.template.id}/bom/sync-from-snapshot`, {
+                method: 'POST',
+                body: { source: design.source, revision_id: data.revision.id, version: data.selected_version ?? 0, mode: 'merge' },
+            });
+            setNotice(`已同步 ${result.created + result.updated} 项物料到模板 BOM。`);
+            await reloadBomOptions();
+        } catch (failure) {
+            setError(Object.values(failure.details?.errors ?? {}).flat()[0] ?? routeErrorText(failure));
+        } finally {
+            setCommand('');
         }
     }
 
@@ -904,6 +951,7 @@ function RouteEditor({ revisionId }) {
         {data && !design && !pendingView && <div className="mes-card"><p>该产品版本暂无路线。{engineer && '新建草稿后即可编排工序。'}</p></div>}
         {design && <div className="rd-workbench">
             <RoutePalette design={design} data={data} readOnly={readOnly || busy} onInsert={insertStep}
+                dirty={dirty} onSyncTemplate={saving || refreshing || conflict ? null : syncTemplate}
                 onDeleteTemplate={requestDeleteTemplate} onUpdate={update} />
             <RouteFlowCanvas design={design} data={data} problems={problems} selected={step?.id} focusRequest={focus}
                 readOnly={readOnly || busy} onSelect={selectStep} onMove={moveSteps} onConnect={connect} onInsert={insertStep}

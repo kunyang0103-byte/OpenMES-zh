@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Mes\Engineering;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Engineering\BomImportRequest;
 use App\Http\Requests\Api\Mes\Engineering\BomItemRequest;
+use App\Http\Requests\Api\Mes\Engineering\BomSnapshotSyncRequest;
 use App\Http\Requests\Api\Mes\Engineering\EmptyRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
@@ -12,20 +13,24 @@ use App\Http\Requests\Api\Mes\Engineering\MaterialRequest;
 use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Services\Erp\BomImportService;
 use App\Services\Execution\Execution;
-use App\Services\Execution\RouteDesignService;
 use App\Services\Import\SpreadsheetReader;
 use App\Services\Material\BomExplosionService;
 use App\Services\Material\BomService;
+use App\Services\Material\TemplateBomSyncService;
+use App\Support\TabRegistry;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class BomController extends Controller
 {
@@ -66,23 +71,62 @@ class BomController extends Controller
     {
         $revisions = $template->productRevisions()->where('product_type_id', $template->product_type_id)
             ->orderBy('id')->pluck('revision_code', 'id');
-        $erp = DB::table('execution_boms')->whereIn('product_revision_id', $revisions->keys())->orderBy('product_revision_id')->get();
-        $trial = DB::table('execution_route_versions')->whereIn('product_revision_id', $revisions->keys())->where('source', 'trial')
-            ->orderBy('product_revision_id')->orderByDesc('version')->get();
-
-        return Api::ok([
-            'execution_boms' => $erp->map(fn ($row) => [
+        $erp = DB::table('execution_boms')->whereIn('product_revision_id', $revisions->keys())->orderBy('product_revision_id')->get()
+            ->map(fn ($row) => [
                 'revision_id' => $row->product_revision_id, 'revision_code' => $revisions[$row->product_revision_id],
                 'source' => 'erp', 'label' => 'Formal ERP BOM snapshot', 'read_only' => true,
                 'source_ref' => $row->source_ref, 'snapshot_at' => $row->snapshot_at,
                 'rows' => json_decode($row->materials, true, 512, JSON_THROW_ON_ERROR),
-            ]),
-            'trial_route_boms' => $trial->map(fn ($row) => [
+            ]);
+        $trial = DB::table('execution_route_versions')->whereIn('product_revision_id', $revisions->keys())->where('source', 'trial')
+            ->orderBy('product_revision_id')->orderByDesc('version')->get()
+            ->map(fn ($row) => [
                 'revision_id' => $row->product_revision_id, 'revision_code' => $revisions[$row->product_revision_id],
                 'source' => 'trial', 'label' => 'Trial route BOM', 'version' => $row->version,
-                'rows' => $row->version > 0 ? RouteDesignService::frozen($row)['bom'] : (RouteDesignService::definition($row)['bom'] ?? []),
-            ]),
-        ]);
+                'rows' => TemplateBomSyncService::trialRows($row),
+            ]);
+
+        $ids = $erp->concat($trial)->pluck('rows')->collapse()->map(TemplateBomSyncService::materialId(...))->filter()->unique();
+        $materials = Material::where('tenant_id', $template->tenant_id)->whereIn('id', $ids)
+            ->get(['id', 'code', 'name', 'tracking_type'])->keyBy('id');
+        $enrich = function (array $snapshot) use ($materials) {
+            $snapshot['rows'] = array_map(function (array $row) use ($materials) {
+                $material = $materials->get(TemplateBomSyncService::materialId($row));
+
+                return [
+                    ...$row, 'code' => $row['code'] ?? $material?->code, 'name' => $row['name'] ?? $material?->name,
+                    'tracking_type' => $material?->tracking_type ?? $row['tracking_type'] ?? null,
+                ];
+            }, $snapshot['rows']);
+
+            return $snapshot;
+        };
+
+        return Api::ok(['execution_boms' => $erp->map($enrich), 'trial_route_boms' => $trial->map($enrich)]);
+    }
+
+    public function syncFromSnapshot(BomSnapshotSyncRequest $request, TemplateBomSyncService $sync, ProcessTemplate $template): JsonResponse
+    {
+        $actor = $request->user();
+        abort_unless(Execution::can($actor, Execution::ENGINEER)
+            || ($actor->can(TabRegistry::permission('product_engineering')) && Execution::can($actor, Execution::QUALITY)), 403);
+        $data = $request->validated();
+
+        return DB::transaction(function () use ($request, $sync, $template, $data) {
+            $locked = $this->lockTemplate($request, $template);
+            try {
+                $revision = $locked->productRevisions()->where('product_type_id', $locked->product_type_id)->findOrFail($data['revision_id']);
+            } catch (ModelNotFoundException $exception) {
+                // Distinguish a mismatched local version without disclosing another tenant's revisions.
+                if (ProductRevision::whereKey($data['revision_id'])->whereHas('productType', fn ($products) => $products->where('tenant_id', $locked->tenant_id))->exists()) {
+                    throw ValidationException::withMessages(['revision_id' => '所选产品版本未关联当前工艺模板。']);
+                }
+                throw $exception;
+            }
+            $result = $sync->syncFromSnapshot($locked, $revision, $data['source'], $data['version'] ?? null, $data['mode'] ?? 'merge');
+
+            return Api::ok($result + ['items' => $this->items($locked)->get()->map($this->item(...))->all()]);
+        });
     }
 
     public function store(BomItemRequest $request, ProcessTemplate $template): JsonResponse
