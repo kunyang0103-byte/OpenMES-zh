@@ -112,7 +112,7 @@ class MesEngineeringBffTest extends TestCase
         $draft = $this->postJson($route.'/draft')->assertCreated()->assertJsonPath('data.design.source', 'trial')->json('data');
         $design = [
             'title' => 'Refill production route', 'line_id' => $line, 'source' => 'trial', 'steps' => $steps,
-            'bom' => [['id' => $material, 'qty' => '4', 'step_id' => 'assembly']],
+            'bom' => [['id' => $material, 'qty' => '4', 'supply_mode' => 'factory_bind', 'step_id' => 'assembly']],
             'graph' => [
                 'version' => 1,
                 'edges' => [['from' => 'label', 'to' => 'assembly'], ['from' => 'label', 'to' => 'verification']],
@@ -441,7 +441,7 @@ class MesEngineeringBffTest extends TestCase
         $this->assertSame('factory_consumable', $item->effectiveSupplyMode());
     }
 
-    public function test_route_draft_inherits_only_explicit_non_binding_modes_and_exposes_sorted_template_references(): void
+    public function test_route_draft_inherits_all_explicit_supply_modes_and_exposes_sorted_template_references(): void
     {
         $this->actingAs($this->actor(Execution::ENGINEER));
         $template = $this->supplyTemplate();
@@ -468,7 +468,7 @@ class MesEngineeringBffTest extends TestCase
         $this->postJson($route.'/draft')->assertCreated()->assertJsonPath('data.design.source', 'erp')
             ->assertJsonPath('data.design.bom.0.step_id', 'step_20')->assertJsonPath('data.design.bom.0.supply_mode', 'factory_consumable')
             ->assertJsonPath('data.design.bom.1.supply_mode', 'supplier_provided')
-            ->assertJsonMissingPath('data.design.bom.2.supply_mode')->assertJsonMissingPath('data.design.bom.3.supply_mode');
+            ->assertJsonPath('data.design.bom.2.supply_mode', 'factory_bind')->assertJsonMissingPath('data.design.bom.3.supply_mode');
         foreach ([$route, $route.'/options'] as $url) {
             $this->getJson($url)->assertOk()->assertJsonCount(4, 'data.template_bom')
                 ->assertJsonPath('data.erp_rows.0.template_supply_mode', 'factory_consumable')

@@ -14,6 +14,15 @@ class BomService
 {
     public function __construct(private readonly BomExplosionService $explosion) {}
 
+    /** Match BomItem::effectiveSupplyMode() when resolving rows without a template item. */
+    public static function defaultSupplyMode(?string $trackingType): string
+    {
+        return match ($trackingType) {
+            'batch', 'none' => BomItem::SUPPLY_FACTORY_CONSUMABLE,
+            default => BomItem::SUPPLY_FACTORY_BIND,
+        };
+    }
+
     /**
      * Get all BOM items for a process template.
      */
@@ -53,7 +62,8 @@ class BomService
         // explicitly, tripping the constraint. Fall back to the column defaults.
         $data['scrap_percentage'] ??= 0;
         $data['consumed_at'] ??= 'start';
-        if (array_key_exists('supply_mode', $data) && $data['supply_mode'] === '') {
+        // A null preset follows the material's current tracking type, including later changes.
+        if (blank($data['supply_mode'] ?? null)) {
             $data['supply_mode'] = null;
         }
 
@@ -84,7 +94,7 @@ class BomService
         // rather than passing an explicit null (which trips the constraint).
         $data['scrap_percentage'] ??= $item->scrap_percentage;
         $data['consumed_at'] ??= $item->consumed_at;
-        if (array_key_exists('supply_mode', $data) && $data['supply_mode'] === '') {
+        if (array_key_exists('supply_mode', $data) && blank($data['supply_mode'])) {
             $data['supply_mode'] = null;
         }
 

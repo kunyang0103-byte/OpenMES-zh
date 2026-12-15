@@ -8,6 +8,7 @@ import { AnimatedDrawer, AnimatedProgressBar, PageTransition } from '../../compo
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
@@ -15,7 +16,7 @@ import Select from '../../components/ui/Select.jsx';
 import { useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
 import { mesRealtime } from '../../lib/realtimeChannels.js';
-import { useRealtimeNudge } from '../../lib/realtime.js';
+import { usePolledResource, useRealtimeNudge } from '../../lib/realtime.js';
 import { ChangeRequestsPanel } from './WorkOrderControlDrawer.jsx';
 
 const statuses = {
@@ -59,14 +60,68 @@ function OrderState({ order, detail }) {
         <div className="mes-numeric flex flex-wrap gap-1.5">
             <Badge tone={tone}>{label}</Badge>
             {held > 0 && <Badge tone="danger">冻结 {held} 台</Badge>}
+            {Number(detail?.open_shortages_count) > 0 &&
+                <Badge tone="warning">带欠料 {detail.open_shortages_units} 台 / {detail.open_shortages_count} 项</Badge>}
             {version != null && <Badge>路线 V{version}</Badge>}
             {!order.execution_release_id && <Badge>路线未下达</Badge>}
         </div>
     );
 }
 
-function TravelerLink({ order }) {
-    return <Link className="mes-button mes-button--secondary whitespace-nowrap" to={`/orders/${order.id}`}>打开电子流转卡</Link>;
+const readinessStates = {
+    ready: ['齐套', 'ok'],
+    awaiting_line_sign: ['仓库已发待签收', 'warning'],
+    awaiting_warehouse_issue: ['待仓库发料', 'info'],
+    warehouse_shortage: ['库存短缺', 'danger'],
+};
+const trackingLabels = { serial: '序列号', batch: '批次', none: '免追溯' };
+const readinessColumns = [
+    { key: 'step_no', label: '工序' },
+    { key: 'material_code', label: '物料 / 版本', render: (item) => <>
+        <strong>{item.material_code}</strong>{item.material_revision && ` · ${item.material_revision}`}
+        {item.material_name && <p className="mes-muted">{item.material_name}</p>}
+    </> },
+    { key: 'tracking_type', label: '追溯方式', value: (item) => trackingLabels[item.tracking_type] ?? '—' },
+    { key: 'required_qty', label: '需求量', numeric: true },
+    { key: 'installed_qty', label: '已安装', numeric: true },
+    { key: 'authorized_short_qty', label: '已放行欠料', numeric: true },
+    { key: 'signed_available_qty', label: '已签收可用', numeric: true },
+    { key: 'issued_unsigned_qty', label: '已发未签收', numeric: true },
+    { key: 'warehouse_available_qty', label: '仓库可用', numeric: true },
+    { key: 'status', label: '齐套状态', render: (item) => {
+        const [label, tone] = readinessStates[item.status] ?? ['待核对', 'neutral'];
+        return <Badge tone={tone}>{label}</Badge>;
+    } },
+];
+
+export function OrderReadiness({ orderId, collapsible = false, revision = 0 }) {
+    const [expanded, setExpanded] = useState(!collapsible);
+    const resource = usePolledResource(({ signal }) => api(`${MES_API}/orders/${orderId}/readiness`, { signal }), {
+        deps: [orderId, revision], intervalMs: 0,
+    });
+    const items = resource.data?.data?.items ?? [];
+    const pending = items.filter((item) => item.status !== 'ready').length;
+    return <div className="mes-form">
+        <div className="mes-button-row">
+            {collapsible && <Button variant="secondary" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>齐套诊断</Button>}
+            {resource.loading && <span role="status">正在核对工单齐套情况…</span>}
+            {resource.data && <Badge tone={pending ? 'warning' : 'ok'}>已齐套 {items.length - pending} / {items.length} 项</Badge>}
+            {Number(resource.data?.data?.pending_sign_count) > 0 &&
+                <Badge tone="warning">待签收 {resource.data.data.pending_sign_count} 笔</Badge>}
+            <Link className="mes-button mes-button--secondary" to={`/warehouse/issues?work_order_id=${orderId}`}>查看工单领退料单</Link>
+            <Button variant="ghost" disabled={resource.loading} onClick={resource.refresh}>刷新诊断</Button>
+        </div>
+        {resource.error && <InlineAlert tone="danger">读取齐套诊断失败，请刷新诊断后重试。</InlineAlert>}
+        {expanded && resource.data && <DataTable label="工单齐套诊断" rows={items} columns={readinessColumns}
+            searchable={false} rowKey={(row) => [row.release_id, row.step_no, row.material_id ?? row.material_code, row.material_revision].join(':')} />}
+    </div>;
+}
+
+function OrderActions({ order, onReadiness }) {
+    return <div className="mes-button-row">
+        <Link className="mes-button mes-button--secondary whitespace-nowrap" to={`/orders/${order.id}`}>打开电子流转卡</Link>
+        {order.execution_release_id && <Button variant="secondary" onClick={() => onReadiness(order)}>齐套诊断</Button>}
+    </div>;
 }
 
 export default function OrdersListPage() {
@@ -113,6 +168,7 @@ function OrdersList({ auth }) {
     const [result, setResult] = useState(null);
     const [lines, setLines] = useState({});
     const [details, setDetails] = useState({});
+    const [diagnosis, setDiagnosis] = useState(null);
     const [error, setError] = useState('');
     const [retry, setRetry] = useState(0);
 
@@ -227,7 +283,7 @@ function OrdersList({ auth }) {
                                                 <td>{row.line?.name ?? '—'}</td>
                                                 <td><OrderProgress order={row} /></td>
                                                 <td><OrderState order={row} detail={details[row.id]} /></td>
-                                                <td><TravelerLink order={row} /></td>
+                                                <td><OrderActions order={row} onReadiness={setDiagnosis} /></td>
                                             </tr>
                                         ))}</tbody>
                                     </table>
@@ -241,7 +297,7 @@ function OrdersList({ auth }) {
                                             <p>{product(row)?.name ?? product(row)?.code} · {row.line?.name ?? '未分配产线'}</p>
                                             <OrderState order={row} detail={details[row.id]} />
                                             <OrderProgress order={row} />
-                                            <div><TravelerLink order={row} /></div>
+                                            <OrderActions order={row} onReadiness={setDiagnosis} />
                                         </div>
                                     </Card>
                                 ))}
@@ -250,6 +306,9 @@ function OrdersList({ auth }) {
                     </motion.div>
                 </AnimatePresence>
             )}
+            <AnimatedDrawer open={Boolean(diagnosis)} size="xl" title={`齐套诊断 · ${diagnosis?.order_no ?? ''}`} onClose={() => setDiagnosis(null)}>
+                {diagnosis && <OrderReadiness orderId={diagnosis.id} />}
+            </AnimatedDrawer>
             {result && (result.lastPage > 1 || page > 1) && (
                 <nav className="mes-button-row mes-numeric justify-end" aria-label="工单分页">
                     <Button variant="secondary" disabled={page === 1} onClick={() => setPage(page - 1)}>上一页</Button>

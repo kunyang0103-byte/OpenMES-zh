@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Camera, ScanBarcode } from 'lucide-react';
-import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
+import { AnimatedModal, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import { prepareTabletPhoto } from '../../components/inspection/photoUpload.js';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -16,8 +16,16 @@ import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { formatNumericSpec, InspectionInput } from '../terminal/InspectionInput.jsx';
 import { inspectionModel, inspectionRoles, itemKey, itemValue, roleName } from '../terminal/inspectionState.js';
 import SopLightboxModal from '../terminal/SopLightboxModal.jsx';
+import IpqcBadPartPanel from './IpqcBadPartPanel.jsx';
+import IpqcReworkVerifyPanel from './IpqcReworkVerifyPanel.jsx';
 import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './QualityPage.jsx';
 import './ipqc.css';
+
+const tabs = [
+    { value: 'ipqc', label: '过程巡检 IPQC' },
+    { value: 'bad-parts', label: '坏件隔离与拍照' },
+    { value: 'rework', label: '返工复检与放行' },
+];
 
 const filters = {
     actionable: '待处理', ready: '可立即复核', ng: '有 NG', waiting_self: '待自检', held: '已冻结', all: '全部',
@@ -276,14 +284,20 @@ function InspectionItem({ item, self, review, edited, operator, editable, canCap
 function ActionDialog({ dialog, busy, error, close, submit }) {
     const signing = dialog.kind === 'sign';
     const holding = dialog.kind === 'hold';
+    const defectCodes = useQualityQuery(holding ? `${QUALITY_API}/defect-codes?is_active=1` : null);
+    const codes = (defectCodes.data ?? []).filter((item) => item.is_active !== false);
     const title = signing ? '互检签字' : holding ? '确认 NG 冻结' : '作废检验照片';
     return <AnimatedModal open title={title} onClose={close}>
         <form className="ipqc-stack" onSubmit={(event) => {
             event.preventDefault();
+            if (busy || (holding && defectCodes.loading)) return;
             const values = Object.fromEntries(new FormData(event.currentTarget));
             if (!signing) {
-                values.reason = values.reason.trim();
-                if (!values.reason) return;
+                values.reason = values.reason.trim() || null;
+                if (holding) {
+                    if (codes.length && !values.defect_code_id) return;
+                    values.defect_code_id = Number(values.defect_code_id) || null;
+                } else if (!values.reason) return;
             }
             submit(values);
         }}>
@@ -293,14 +307,29 @@ function ActionDialog({ dialog, busy, error, close, submit }) {
                     { value: 'pin', label: '个人 PIN' }, { value: 'password', label: '个人密码' },
                 ]} />
                 <Input name="quality_credential" type="password" label="个人 PIN 或密码" autoComplete="off" maxLength={512} required />
+            </> : holding ? <>
+                <p>冻结本台并通知质量人员处理。</p>
+                {defectCodes.loading && <p role="status">正在读取缺陷代码…</p>}
+                {!defectCodes.loading && !defectCodes.error && <Select name="defect_code_id" label="缺陷代码"
+                    required={codes.length > 0} disabled={busy || !codes.length} options={[
+                    { value: '', label: codes.length ? '请选择缺陷代码' : '暂无启用的缺陷代码' },
+                    ...codes.map(({ id, code, name }) => ({ value: id, label: `${code} · ${name}` })),
+                ]} />}
+                {defectCodes.error ? <>
+                    <InlineAlert tone="warning">缺陷代码读取失败，可填写冻结原因后直接冻结，或关闭后重试。</InlineAlert>
+                    <Input name="reason" label="冻结原因" required pattern=".*\S.*" maxLength={1500} disabled={busy} />
+                </> : <label className="mes-field">冻结原因（选填）
+                    <textarea className="mes-input" name="reason" rows={3} maxLength={1500} disabled={busy || defectCodes.loading}
+                        placeholder="可补充缺陷部位、实测结果或其他说明" />
+                </label>}
             </> : <>
-                <p>{holding ? '冻结本台并通知质量人员处理。' : '作废后需重新核对照片和签字。'}</p>
-                <Input name="reason" label={holding ? '冻结原因' : '作废原因'} required pattern=".*\S.*" maxLength={1500} />
+                <p>作废后需重新核对照片和签字。</p>
+                <Input name="reason" label="作废原因" required pattern=".*\S.*" maxLength={1500} />
             </>}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             <div className="mes-dialog-actions">
                 <Button variant="secondary" disabled={busy} onClick={close}>取消</Button>
-                <Button type="submit" variant={signing ? 'primary' : 'danger'} disabled={busy}>
+                <Button type="submit" variant={signing ? 'primary' : 'danger'} disabled={busy || (holding && defectCodes.loading)}>
                     {signing ? '确认签字' : holding ? '确认冻结' : '确认作废'}
                 </Button>
             </div>
@@ -410,7 +439,7 @@ function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh }) {
     </section>;
 }
 
-function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, setModal }) {
+function UnitDetail({ selected, select, query, revision, refresh, busy, setBusy, modal, setModal }) {
     const [drafts, setDrafts] = useState({});
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -418,6 +447,11 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
     const detail = query.data;
     const step = detail?.active_step;
     const cycle = step?.cycle;
+    const summaries = [detail?.unit, detail];
+    const hasSummary = summaries.some((item) => item?.open_shortages_count != null || Array.isArray(item?.open_shortages));
+    // Some inspection responses only include unit identity, without the traveler's shortage summary.
+    const shortages = useQualityQuery(detail?.unit?.id && !hasSummary
+        ? `${MES_API}/orders/units/${detail.unit.id}/shortages?status=open` : null, revision);
     const previousCycle = useRef(null);
     useEffect(() => {
         // A failed poll has no cycle. Keep the draft until the server confirms a different round.
@@ -437,7 +471,12 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
     }, [cycle, query.error, setModal]);
 
     if (query.error) return <InlineAlert tone="danger" title="巡检详情读取失败">{qualityError(query.error)}</InlineAlert>;
-    if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <EmptyState title="本台暂无可巡检工序" />;
+    const hasShortages = summaries.some((item) => item?.open_shortages_count > 0 || item?.open_shortages?.length > 0)
+        || shortages.data?.length > 0;
+    const warning = hasShortages ? <InlineAlert tone="warning" title="本台仍有未关闭的欠料或待补录 SN">
+        请在 FQC 终检前完成补料或补录序列号，并关闭相关记录。
+    </InlineAlert> : shortages.error && <InlineAlert tone="info">暂时无法核对欠料和待补录 SN，请刷新后重试。</InlineAlert>;
+    if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <>{warning}<EmptyState title="本台暂无可巡检工序" /></>;
 
     const { unitId } = selected;
     const state = step.inspection ?? {};
@@ -551,8 +590,8 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
         if (modal.kind === 'sign') return sign(modal.sheet, values);
         if (modal.kind === 'hold') {
             return write(() => api(`${MES_API}/orders/units/${unitId}/inspection/ng-hold`, {
-                method: 'POST', body: { ...focus, reason: values.reason },
-            }), '已冻结本台，请前往冻结与返工处理。');
+                method: 'POST', body: { ...focus, defect_code_id: values.defect_code_id, reason: values.reason },
+            }), '已冻结本台，请前往「返工复检与放行」处理。');
         }
         const { photo } = modal;
         write(() => api(`${MES_API}/orders/units/${unitId}/inspection/evidence/${photo.id}`, {
@@ -575,6 +614,7 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
                 </Button>)}
             </div>}
         </header>
+        {warning}
         {!noSheets && !step.station_id && <InlineAlert tone="warning">本工序尚未被操作工认领工位，暂不可提交 IPQC 复核。</InlineAlert>}
         {held && <InlineAlert tone="danger" title="本台已冻结">
             {step.hold?.reason} <Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
@@ -635,6 +675,42 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
 
 export default function IpqcWorkspace({ standalone = false, onChange = () => {} }) {
     const { user, role } = useAuth();
+    const tabId = useId();
+    const [tab, setTab] = useState('ipqc');
+    const [busy, setBusy] = useState(false);
+    const [revision, setRevision] = useState(0);
+
+    function switchTab(next) {
+        if (busy || tab === next) return;
+        setTab(next);
+        if (next === 'ipqc') setRevision((value) => value + 1);
+    }
+
+    return <div className={`ipqc ipqc-stack${standalone ? ' ipqc-standalone' : ''}`}>
+        <header className="ipqc-between">
+            {standalone ? <>
+                <Link className="mes-button mes-button--secondary" to="/quality">← 返回质量工作台</Link>
+                <h1>平板质量工作台</h1>
+                <span className="mes-button-row">{user?.name ?? user?.username}<Badge tone="teal">{roleLabel(role)}</Badge></span>
+            </> : <Link className="mes-button mes-button--secondary" to="/ipqc">进入平板全屏巡检</Link>}
+        </header>
+        <fieldset className="ipqc-tabs" disabled={busy}>
+            <AnimatedTabs tabs={tabs} value={tab} onChange={switchTab} label="平板质量工作台" id={tabId} />
+        </fieldset>
+        {/* Keep inspection drafts mounted when the inspector visits another panel. */}
+        <section role="tabpanel" hidden={tab !== 'ipqc'} id={`${tabId}-panel-ipqc`} aria-labelledby={`${tabId}-tab-ipqc`}>
+            <InspectionPanel active={tab === 'ipqc'} {...{ busy, setBusy, onChange, revision, setRevision }} />
+        </section>
+        <section role="tabpanel" hidden={tab !== 'bad-parts'} id={`${tabId}-panel-bad-parts`} aria-labelledby={`${tabId}-tab-bad-parts`}>
+            {tab === 'bad-parts' && <IpqcBadPartPanel onChange={onChange} onBusyChange={setBusy} />}
+        </section>
+        <section role="tabpanel" hidden={tab !== 'rework'} id={`${tabId}-panel-rework`} aria-labelledby={`${tabId}-tab-rework`}>
+            {tab === 'rework' && <IpqcReworkVerifyPanel onChange={onChange} />}
+        </section>
+    </div>;
+}
+
+function InspectionPanel({ active, busy, setBusy, onChange, revision, setRevision }) {
     const [mode, setMode] = useState('queue');
     const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
@@ -643,9 +719,7 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
     const [selected, setSelected] = useState(null);
     const [showList, setShowList] = useState(true);
     const [camera, setCamera] = useState(false);
-    const [busy, setBusy] = useState(false);
     const [modal, setModal] = useState(null);
-    const [revision, setRevision] = useState(0);
     const params = new URLSearchParams({ status, page, per_page: 20 });
     if (line) params.set('line_id', line);
     const spotParams = new URLSearchParams({ page, per_page: 20 });
@@ -680,19 +754,12 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
         onChange();
     }
     useEffect(() => {
-        if (busy || modal || camera) return;
+        if (!active || busy || modal || camera) return;
         const timer = setInterval(() => setRevision((value) => value + 1), 15_000);
         return () => clearInterval(timer);
-    }, [busy, modal, camera]);
+    }, [active, busy, modal, camera, setRevision]);
 
-    return <div className={`ipqc ipqc-stack${standalone ? ' ipqc-standalone' : ''}`} data-view={showList ? 'queue' : 'detail'}>
-        <header className="ipqc-between">
-            {standalone ? <>
-                <Link className="mes-button mes-button--secondary" to="/quality">← 返回质量工作台</Link>
-                <h1>平板过程巡检（IPQC）</h1>
-                <span className="mes-button-row">{user?.name ?? user?.username}<Badge tone="teal">{roleLabel(role)}</Badge></span>
-            </> : <Link className="mes-button mes-button--secondary" to="/ipqc">进入平板全屏巡检</Link>}
-        </header>
+    return <div className="ipqc-stack" data-view={showList ? 'queue' : 'detail'}>
         <div className="mes-card ipqc-stack">
             <div role="group" aria-label="巡检模式" className="mes-button-row">
                 {[['queue', '待复核队列'], ['spot', '现场抽检（不阻塞）']].map(([key, label]) => <Button key={key}
@@ -723,7 +790,7 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
             <section className="ipqc-detail ipqc-stack" aria-label="巡检详情">
                 <Button className="ipqc-back" variant="secondary" disabled={busy} onClick={() => setShowList(true)}>← 返回待检列表</Button>
                 {selected ? <UnitDetail key={`${selected.unitId}-${selected.step}`} query={detail}
-                    {...{ selected, select, refresh, busy, setBusy, modal, setModal }} />
+                    {...{ selected, select, revision, refresh, busy, setBusy, modal, setModal }} />
                     : <EmptyState title="请选择待检单台" description="点击左侧工序卡片或扫描 SN / PSN 条码开始巡检。" />}
             </section>
         </div>

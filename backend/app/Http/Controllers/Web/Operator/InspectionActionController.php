@@ -60,7 +60,8 @@ class InspectionActionController
                 'inspection_issue_token' => ['photo_token' => $this->tokens->issueToken($unit, $step, $cycle, $action, $data['item_id'], $station, $actor)],
                 'inspection_revoke_token' => $this->tokens->revokeToken($data['token_id'], $unit, $step, $cycle, $actor),
                 'inspection_sign' => $this->inspection->signInspection($unit, $step, $cycle, $action, $data['role'], $station, $actor, $data),
-                'inspection_ng_hold' => ['hold_id' => $this->inspection->triggerNgHold($unit, $step, $cycle, $station, $actor)],
+                'inspection_ng_hold' => ['hold_id' => $this->inspection->triggerNgHold($unit, $step, $cycle, $station, $actor,
+                    reason: $data['reason'] ?? null, defectCodeId: $data['defect_code_id'] ?? null)],
                 UnitProductionService::BIND_FINAL_SN => ['binding' => app(UnitProductionService::class)
                     ->bindFinalSn($unit, $step, $station, $data['code'], $actor, $data['rescan'] ?? null)],
                 UnitProductionService::CANCEL_FINAL_SN => app(UnitProductionService::class)->cancelFinalSn($unit, $step, $station, $actor),

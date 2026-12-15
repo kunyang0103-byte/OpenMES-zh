@@ -6,6 +6,7 @@ use App\Models\AuditLog;
 use App\Models\Batch;
 use App\Models\ExecutionBadPartCase;
 use App\Models\ExecutionMaterialVoucher;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
@@ -312,7 +313,7 @@ class WorkOrderPlanService
 
         $nextStatus = match (true) {
             $target === 0 => WorkOrder::STATUS_CANCELLED,
-            self::completedCards($order)->count() >= $target => WorkOrder::STATUS_DONE,
+            self::completedCards($order)->count() >= $target && ! self::completedCardsHaveOpenShortages($order) => WorkOrder::STATUS_DONE,
             default => $order->status,
         };
         if (in_array($nextStatus, [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_DONE], true)) {
@@ -370,6 +371,11 @@ class WorkOrderPlanService
                 ->whereNotNull('reserved_step_no')->delete();
             DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')
                 ->update(['status' => 'cancelled', 'closed_at' => now(), 'updated_at' => now()]);
+            ExecutionUnitShortage::where('tenant_id', $order->tenant_id)->where('card_id', $card->id)
+                ->where('status', ExecutionUnitShortage::STATUS_OPEN)->update([
+                    'status' => ExecutionUnitShortage::STATUS_CANCELLED, 'cancelled_by' => $actor->id,
+                    'cancelled_at' => now(), 'cancel_reason' => '整机已报废',
+                ]);
             $cases = ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
                 ->where('serial_unit_id', $unit->id)->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
                 ->orderBy('id')->lockForUpdate()->get();
@@ -449,6 +455,12 @@ class WorkOrderPlanService
         return DB::table('execution_cards as c')->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')
             ->when($order, fn (Builder $query) => $query->where('c.work_order_id', $order->id))
             ->whereNotNull('c.completed_at')->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED);
+    }
+
+    public static function completedCardsHaveOpenShortages(WorkOrder $order): bool
+    {
+        return ExecutionUnitShortage::where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+            ->where('status', ExecutionUnitShortage::STATUS_OPEN)->whereIn('card_id', self::completedCards($order)->select('c.id'))->exists();
     }
 
     public function settledBatchCards(Batch $batch): int

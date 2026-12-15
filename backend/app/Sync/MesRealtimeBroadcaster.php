@@ -16,7 +16,7 @@ use Throwable;
 
 class MesRealtimeBroadcaster
 {
-    public const TOPICS = ['wallboard', 'orders', 'quality', 'andon', 'maintenance', 'terminal'];
+    public const TOPICS = ['wallboard', 'orders', 'quality', 'maintenance', 'terminal'];
 
     private static ?Dispatcher $events = null;
 

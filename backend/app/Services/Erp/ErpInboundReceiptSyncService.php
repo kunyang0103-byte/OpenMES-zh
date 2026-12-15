@@ -8,6 +8,7 @@ use App\Models\ReceivingLocation;
 use App\Models\StockDocument;
 use App\Models\Warehouse;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Quality\MaterialLotStopService;
 use App\Services\Warehouse\StockDocumentService;
@@ -24,6 +25,7 @@ class ErpInboundReceiptSyncService
         private TenantContext $tenant,
         private StockDocumentService $stock,
         private MaterialHandoffService $handoff,
+        private LotSerialRegistry $registry,
     ) {}
 
     public function import(array $receipts): array
@@ -45,11 +47,20 @@ class ErpInboundReceiptSyncService
             'material_revision' => 'nullable|string|max:80',
             'supplier_code' => 'nullable|string|max:100',
             'supplier_lot_no' => 'nullable|string|max:100',
+            'delivery_note_no' => 'nullable|string|max:100',
+            'external_source' => 'nullable|string|max:100',
+            'serials' => 'nullable|array|list|max:500',
+            'serials.*' => 'required|string|max:100',
             'unit_of_measure' => 'nullable|string|max:32',
             'received_at' => 'nullable|date',
             'expiry_date' => 'nullable|date',
             'booked_at_source' => 'nullable|boolean',
             'notes' => 'nullable|string|max:1000',
+        ], [
+            'serials.*.*' => '每个零件序列号须为非空文本，最多 100 个字符。',
+            'serials.*' => '请按列表提供零件序列号，每行最多 500 个。',
+            'delivery_note_no.*' => '送货单号须为不超过 100 个字符的文本。',
+            'external_source.*' => '外部来源须为不超过 100 个字符的文本。',
         ])->validate();
 
         $tenantId = $this->tenant->id();
@@ -74,12 +85,13 @@ class ErpInboundReceiptSyncService
         $qty = (float) $data['quantity'];
         $link = DB::table('execution_erp_inbound_links')->where($key)->lockForUpdate()->first();
         if ($link) {
-            $lotMatches = MaterialLot::where('tenant_id', $tenantId)->whereKey($link->material_lot_id)
-                ->where('lot_number', $data['lot_number'])->exists();
-            if ($link->material_id !== $material->id || ! $lotMatches || $link->warehouse_id !== $warehouse->id
+            $lot = MaterialLot::where('tenant_id', $tenantId)->whereKey($link->material_lot_id)
+                ->where('material_id', $material->id)->where('lot_number', $data['lot_number'])->first();
+            if ($link->material_id !== $material->id || ! $lot || $link->warehouse_id !== $warehouse->id
                 || abs((float) $link->quantity - $qty) >= 0.0001) {
                 throw ValidationException::withMessages(['erp_receipt_no' => '同一 ERP 入库单号的物料、批次、仓库或数量与历史记录不一致。']);
             }
+            $this->registry->assertErpReplayMatches($lot, 'receipt:'.$link->stock_document_id, $data['serials'] ?? []);
 
             return ['status' => 'skipped', 'idempotent_replay' => true,
                 'stock_document_id' => $link->stock_document_id, 'material_lot_id' => $link->material_lot_id];
@@ -87,7 +99,7 @@ class ErpInboundReceiptSyncService
 
         $receivedAt = Carbon::parse($data['received_at'] ?? now())->utc();
         $booked = (bool) ($data['booked_at_source'] ?? false);
-        $lot = $this->receiveLot($data, $material, $warehouse, $location, $receivedAt, $booked);
+        $lot = $this->receiveLot($data, $material, $warehouse, $location, $receivedAt);
         $document = $this->stock->createDraft([
             'type' => StockDocument::TYPE_MATERIAL_RECEIPT, 'tenant_id' => $tenantId,
             'warehouse_id' => $warehouse->id, 'notes' => $data['notes'] ?? $reference,
@@ -98,6 +110,7 @@ class ErpInboundReceiptSyncService
         ], null);
         $posted = $this->stock->post($document, null);
         $posted->forceFill(['erp_reference' => $reference, 'erp_synced_at' => $receivedAt])->save();
+        $this->registry->recordErpSerials($lot, $data, 'receipt:'.$posted->id);
         DB::table('execution_erp_inbound_links')->insert([
             ...$key, 'stock_document_id' => $posted->id, 'material_id' => $material->id,
             'material_lot_id' => $lot->id, 'warehouse_id' => $warehouse->id, 'quantity' => $qty,
@@ -107,7 +120,7 @@ class ErpInboundReceiptSyncService
         return ['status' => 'imported', 'idempotent_replay' => false, 'stock_document_id' => $posted->id, 'material_lot_id' => $lot->id];
     }
 
-    private function receiveLot(array $data, Material $material, Warehouse $warehouse, ?ReceivingLocation $location, Carbon $receivedAt, bool $booked): MaterialLot
+    private function receiveLot(array $data, Material $material, Warehouse $warehouse, ?ReceivingLocation $location, Carbon $receivedAt): MaterialLot
     {
         $lot = MaterialLot::where('tenant_id', $material->tenant_id)->where('lot_number', $data['lot_number'])->lockForUpdate()->first();
         $revision = $data['material_revision'] ?? null;
@@ -147,10 +160,8 @@ class ErpInboundReceiptSyncService
                 $lot->$field = $data[$field];
             }
         }
-        // StockDocumentService::post owns the available quantity and both stock ledgers.
-        if (! $booked) {
-            $lot->quantity_received = round((float) ($lot->getRawOriginal('quantity_received') ?? $lot->quantity_received ?? 0) + $quantity, 4);
-        }
+        // Every receipt adds serial capacity. StockDocumentService::post handles availability and both ledgers.
+        $lot->quantity_received = round((float) $lot->quantity_received + $quantity, 4);
         $lot->save();
 
         return $lot;

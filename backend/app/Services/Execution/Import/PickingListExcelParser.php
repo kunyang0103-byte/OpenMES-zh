@@ -58,7 +58,7 @@ class PickingListExcelParser
                     if ($code !== '' || $name !== '') {
                         if ($qty > 0 || $supplier > 0) {
                             $items[] = [...$context, 'material_code' => $code, 'material_name' => $name,
-                                'supply_mode' => $qty > 0 ? 'factory_bind' : 'supplier_provided', 'qty' => $qty, 'supplier_qty' => $supplier];
+                                'supply_mode' => $qty > 0 ? null : 'supplier_provided', 'qty' => $qty, 'supplier_qty' => $supplier];
                         } else {
                             $unquantified++;
                         }

@@ -167,7 +167,7 @@ describe('MES navigation', () => {
         expect(breadcrumb.querySelector('a')).toBeNull();
     });
 
-    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/engineering/materials', '/mes/settings', '/mes/andon', '/mes/maintenance', '/mes/connectivity'])('keeps After Sales out of %s with overlapping grants', async (path) => {
+    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/engineering/materials', '/mes/settings', '/mes/maintenance', '/mes/connectivity'])('keeps After Sales out of %s with overlapping grants', async (path) => {
         await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
         expect((await find('.mes-alert')).textContent).toContain('无权访问');
         expect(window.location.pathname).toBe(path);
@@ -186,7 +186,6 @@ describe('MES navigation', () => {
     });
 
     it.each([
-        ['/mes/andon', 'Operator', 'execution.operate', '安灯与停线'],
         ['/mes/maintenance', 'Engineer', 'execution.engineer', '工装与校准维保'],
     ])('opens %s with the corresponding permission', async (path, role, permission, heading) => {
         const permissions = [permission];

@@ -64,6 +64,7 @@ class FinishedGoodsService
                 try {
                     $card = Execution::card($member);
                     if ($stored->has($member->id)) {
+                        app(UnitShortageService::class)->assertNoOpenShortages($member);
                         continue;
                     }
                     Execution::require($card->work_order_id === $unit->work_order_id && $card->fqc_at && empty($member->extra_data['hold']),
@@ -94,6 +95,7 @@ class FinishedGoodsService
         $card = Execution::card($unit);
         $packing = RouteRequirements::packStep(Execution::plan($card->release_id));
         $station = $this->authorizeStorage($unit, $card, $packing, $actor, $station);
+        app(UnitShortageService::class)->assertNoOpenShortages($unit);
         Execution::require(! PreassemblyInventory::isBranchOrder($card->work_order_id), '支线预装件须通过预装交接办理入库。');
         Execution::eligible($unit, $card);
         BadPartWorkflowService::assertNoOpenCases($unit);
@@ -187,6 +189,7 @@ class FinishedGoodsService
 
     public function assertPackable(SerialUnit $unit): ?array
     {
+        app(UnitShortageService::class)->assertNoOpenShortages($unit);
         $card = Execution::card($unit);
         $plan = Execution::plan($card->release_id);
         $packing = RouteRequirements::packStep($plan);

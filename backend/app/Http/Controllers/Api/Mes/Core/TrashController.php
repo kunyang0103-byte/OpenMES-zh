@@ -95,6 +95,7 @@ class TrashController extends Controller
         'execution_material_vouchers' => ['领料凭证', 'tenant_id'],
         'execution_material_voucher_lines' => ['领料凭证明细', 'voucher'],
         'execution_bad_part_cases' => ['不良件记录', 'tenant_id'],
+        'execution_defect_codes' => ['缺陷代码', 'tenant_id'],
         'tools' => ['工具', 'optional'],
         'maintenance_events' => ['维护事件', 'optional'],
         'maintenance_schedules' => ['维护计划', 'optional'],

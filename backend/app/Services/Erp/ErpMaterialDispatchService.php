@@ -11,6 +11,7 @@ use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\LinesideWarehouseService;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Quality\MaterialLotStopService;
@@ -35,6 +36,7 @@ class ErpMaterialDispatchService
         private MaterialVoucherService $vouchers,
         private MaterialHandoffService $handoff,
         private StockDocumentService $stock,
+        private LotSerialRegistry $registry,
     ) {}
 
     public function import(array $dispatches): array
@@ -91,7 +93,7 @@ class ErpMaterialDispatchService
                 ->on('dl.material_lot_id', '=', 't.material_lot_id'))
             ->where('t.work_order_id', $order->id)->where('t.erp_external_key', $row['external_reference'])
             ->where('l.tenant_id', $order->tenant_id)->orderBy('t.id')
-            ->get(['t.id', 't.quantity', 't.actual_revision', 'l.material_id', 'l.lot_number', 'dl.unit_of_measure']);
+            ->get(['t.id', 't.material_lot_id', 't.quantity', 't.actual_revision', 'l.material_id', 'l.lot_number', 'dl.unit_of_measure']);
         if ($existing->isNotEmpty()) {
             $issued = BigDecimal::zero();
             foreach ($existing as $transfer) {
@@ -104,6 +106,9 @@ class ErpMaterialDispatchService
                 $issued = $issued->plus((string) $transfer->quantity);
             }
             Execution::require($issued->isEqualTo($quantity), '同一 ERP 发料凭据的数量不一致。');
+            $first = $existing->first();
+            $lot = MaterialLot::where('tenant_id', $order->tenant_id)->findOrFail($first->material_lot_id);
+            $this->registry->assertErpReplayMatches($lot, 'dispatch:'.$first->id, $row['serials'] ?? []);
 
             return ['status' => 'skipped', 'idempotent_replay' => true, 'work_order_id' => $order->id,
                 'transfer_ids' => $existing->pluck('id')->all()];
@@ -167,6 +172,8 @@ class ErpMaterialDispatchService
                 $autoSignedVoucherIds[$voucher->id] = true;
             }
         }
+        // Dispatch-only lots have zero receipt quantity. All transfer slices must exist before computing the deficit.
+        $this->registry->recordErpSerials($lot, $row, 'dispatch:'.$ids[0]);
         foreach ($touched as $voucher) {
             $pending = $this->hasUnsyncedDocuments($voucher);
             $voucher->fill([

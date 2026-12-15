@@ -72,9 +72,11 @@ beforeEach(() => {
         });
         let data;
         if (path === base + '/me') data = { id: 1, name: '巡检员', roles: ['quality'], permissions: ['execution.quality'] };
+        else if (path === quality + '/defect-codes') data = [{ id: 4, code: 'D-04', name: '裂纹', category: 'appearance', is_active: true }];
+        else if (path === base + '/orders/units/17/shortages') data = [];
         else if (path === quality + '/ipqc-lookup' || path === quality + '/ipqc-units/17') data = {
             unit_id: 17, step: 3,
-            unit: row, release: 9, order_no: row.order_no, line_name: row.line_name, product: '成品机',
+            unit: { ...row, id: 17 }, release: 9, order_no: row.order_no, line_name: row.line_name, product: '成品机',
             active_step: step, steps: [row, { step_no: 4, step_name: '复查' }],
         };
         else if (path.startsWith(inspection + '/')) data = {};
@@ -110,7 +112,7 @@ async function click(node) {
 
 async function change(input, value) {
     const select = input.tagName === 'SELECT';
-    const prototype = select ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    const prototype = Object.getPrototypeOf(input);
     await act(async () => {
         Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, value);
         input.dispatchEvent(new Event(select ? 'change' : 'input', { bubbles: true }));
@@ -246,8 +248,11 @@ describe('平板过程巡检', () => {
         expect(width()).toBeTruthy();
         expect(find('.ipqc-ticket').getAttribute('aria-pressed')).toBe('true');
         await click(button('4 · 复查'));
-        expect(requests.at(-1).query.get('step')).toBe('4');
-        expect(requests.at(-1).query.has('all_steps')).toBe(false);
+        const detail = requests.findLast(({ path }) => path === quality + '/ipqc-units/17');
+        expect(detail.query.get('step')).toBe('4');
+        expect(detail.query.has('all_steps')).toBe(false);
+        const shortages = requests.find(({ path }) => path === base + '/orders/units/17/shortages');
+        expect(shortages.query.get('status')).toBe('open');
     });
 
     it('自检值只读，保留手填复核值和备注，按工位和轮次保存布尔值与精确小数', async () => {
@@ -473,12 +478,13 @@ describe('平板过程巡检', () => {
         step.queue_state = 'ipqc_ng';
         await open();
         await click(button('一键 NG 冻结'));
-        await change(find('input[name="reason"]'), '表面有裂纹');
+        await change(find('select[name="defect_code_id"]'), '4');
+        await change(find('textarea[name="reason"]'), '表面有裂纹');
         step.queue_state = 'held';
         step.hold = { reason: '表面有裂纹', inspection_failures: [boolean] };
         await click(button('确认冻结'));
         expect(writes()[0]).toMatchObject({
-            path: inspection + '/ng-hold', method: 'POST', body: { ...focus, reason: '表面有裂纹' },
+            path: inspection + '/ng-hold', method: 'POST', body: { ...focus, defect_code_id: 4, reason: '表面有裂纹' },
         });
         expect(container.textContent).toContain('表面有裂纹');
         expect(find('a[href="/quality?tab=holds"]')).toBeTruthy();

@@ -406,10 +406,7 @@ describe('工作台班报与人员设置', () => {
 describe('生产电视大屏与出勤', () => {
     it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
-        const requests = await mount(<WallboardPage />, (url) => {
-            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
-            return ok({ ...board, as_of: new Date().toISOString() });
-        });
+        const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
         const mark = container.querySelector('.mes-tv__title .mes-tv__brand[alt="AxisOne Skip"]');
         expect(mark?.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         const reads = () => requests.mock.calls.filter(([url]) => url.startsWith(`${apiRoot}/wallboard`)).length;
@@ -424,12 +421,8 @@ describe('生产电视大屏与出勤', () => {
         expect(container.querySelector('time').dateTime).not.toBe(first);
 
         await click('暂停轮询');
-        const bannerReads = () => requests.mock.calls.filter(([url]) => url === `${apiRoot}/andon/summary`).length;
-        const pausedReads = bannerReads();
-        expect(pausedReads).toBeGreaterThan(0);
         expect(reads()).toBe(4);
         await advance(30_000);
-        expect(bannerReads()).toBe(pausedReads);
         expect(reads()).toBe(4);
         await click('手动刷新');
         expect(reads()).toBe(5);
@@ -457,11 +450,7 @@ describe('生产电视大屏与出勤', () => {
         });
         setProperty(document.documentElement, 'requestFullscreen', { value: enter });
         setProperty(document, 'exitFullscreen', { value: exit });
-        const requests = await mount(<WallboardPage />, (url) => {
-            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
-            expect(url).toBe(`${apiRoot}/wallboard`);
-            return ok(board);
-        });
+        const requests = await mount(<WallboardPage />, () => ok(board));
         const wall = container.querySelector('main');
         expect(wall.dataset.theme).toBe('dark');
         expect(wall.textContent).toContain('当日合格产量');
@@ -480,7 +469,7 @@ describe('生产电视大屏与出勤', () => {
         expect(wall.dataset.fullscreen).toBe('false');
         expect(container.querySelector('main')).toBe(wall);
         expect(container.querySelector('output').textContent).toBe('/wallboard');
-        expect(requests.mock.calls.filter(([url]) => url === `${apiRoot}/wallboard`)).toHaveLength(1);
+        expect(requests.mock.calls.map(([url]) => url)).toEqual([`${apiRoot}/me`, `${apiRoot}/wallboard`]);
     });
 
     it('previews valid and invalid rows, then commits a fresh all-valid preview', async () => {

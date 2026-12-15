@@ -5,7 +5,9 @@ namespace App\Http\Controllers\Api\Mes\Execution;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionDefectCode;
 use App\Models\ReceivingLocation;
+use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\User;
 use App\Models\Warehouse;
@@ -55,9 +57,27 @@ class BadPartController
                 ->orWhereLike('defective_identifier', "%$text%")));
         $counts = (clone $query)->pluck('status')->countBy();
         $page = $query->when($data['status'] ?? null, fn ($q, $status) => $q->where('status', $status))
+            ->with(['defectCode:id,code,name,category,severity', 'workOrder:id,order_no', 'serialUnit:id,serial_no,psn'])
+            ->withCount('evidences')
             ->latest('id')->paginate($request->perPage());
+        foreach ($page as $case) {
+            $case->order_no = $case->workOrder?->order_no;
+            $case->serial_no = $case->serialUnit?->serial_no;
+            $case->psn = $case->serialUnit?->psn;
+            $case->unsetRelation('workOrder')->unsetRelation('serialUnit');
+        }
         $this->enrich($page->getCollection(), $actor);
-        $quarantineBins = ReceivingLocation::where('tenant_id', $actor->tenant_id)
+
+        return ExecutionJson::success($page->items(), meta: [
+            'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
+            'last_page' => $page->lastPage(), 'counts' => (object) $counts->all(),
+            'quarantine_bins' => $this->quarantineBins($actor),
+        ]);
+    }
+
+    private function quarantineBins(User $actor): Collection
+    {
+        return ReceivingLocation::where('tenant_id', $actor->tenant_id)
             ->where('is_active', true)
             ->where('is_quarantine', true)
             ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)
@@ -74,11 +94,53 @@ class BadPartController
                 'warehouse_name' => $bin->warehouse?->name,
             ])
             ->values();
+    }
 
-        return ExecutionJson::success($page->items(), meta: [
-            'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
-            'last_page' => $page->lastPage(), 'counts' => (object) $counts->all(),
-            'quarantine_bins' => $quarantineBins,
+    public function options(ExecutionRequest $request): JsonResponse
+    {
+        $actor = $request->user();
+        $terminal = $request->attributes->get('stationTerminal');
+        if ($terminal) {
+            Execution::authorize($actor, Execution::OPERATE);
+        } else {
+            $this->authorizeRead($actor);
+        }
+        $data = $request->validated();
+        $orderFields = ['id', 'order_no', 'line_id', 'status', 'execution_release_id'];
+        $orders = app(ShiftSupport::class)->constrainOrders(WorkOrder::where('tenant_id', $actor->tenant_id), $actor)
+            ->when($terminal, fn ($q) => $q->where('line_id', $terminal->workstation->line_id))
+            ->whereIn('status', [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS])->whereNotNull('execution_release_id')
+            ->orderByDesc('id')->get([...$orderFields, 'tenant_id']);
+        $units = $components = $lots = collect();
+        if (isset($data['work_order_id'])) {
+            $order = $orders->find((int) $data['work_order_id']);
+            abort_unless($order, 404);
+            $units = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                ->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)->whereNull('packed_at')
+                ->whereIn('id', DB::table('execution_cards')->where('work_order_id', $order->id)->select('serial_unit_id'))
+                ->orderBy('id')->get(['id', 'work_order_id', 'serial_no', 'psn', 'status']);
+            abort_if(isset($data['unit_id']) && ! $units->find((int) $data['unit_id']), 404);
+            $components = SerialUnitComponent::where('serial_unit_components.tenant_id', $actor->tenant_id)->installed()
+                ->whereIn('serial_unit_components.serial_unit_id', isset($data['unit_id']) ? [$data['unit_id']] : $units->modelKeys())
+                ->leftJoin('batch_steps as s', 's.id', '=', 'serial_unit_components.batch_step_id')
+                ->whereNull('s.deleted_at')
+                ->when($data['step'] ?? null, fn ($q, $step) => $q->where('s.step_number', $step))
+                ->with(['material' => fn ($q) => $q->where('tenant_id', $actor->tenant_id)->select('id', 'code', 'name')])
+                ->orderBy('serial_unit_components.id')->get([
+                    'serial_unit_components.id', 'serial_unit_components.serial_unit_id', 'serial_unit_components.identifier',
+                    'serial_unit_components.quantity', 'serial_unit_components.material_id', 'serial_unit_components.material_lot_id',
+                    'serial_unit_components.actual_revision as material_revision', 'serial_unit_components.substitute_approval_id',
+                    's.step_number as step_no',
+                ]);
+            $lots = $this->workflow->signedLots($order);
+        }
+
+        return ExecutionJson::success([
+            'work_orders' => $orders->map(fn (WorkOrder $order) => $order->only($orderFields)),
+            'quarantine_bins' => $this->quarantineBins($actor),
+            'defect_codes' => ExecutionDefectCode::where('tenant_id', $actor->tenant_id)->where('is_active', true)
+                ->orderBy('sort_order')->orderBy('code')->get(['id', 'code', 'name', 'category', 'severity']),
+            'units' => $units, 'installed_components' => $components, 'signed_lots' => $lots,
         ]);
     }
 
@@ -86,7 +148,7 @@ class BadPartController
     {
         $actor = $request->user();
         $this->authorizeRead($actor);
-        $row = self::visible($actor)->findOrFail($case);
+        $row = self::visible($actor)->with('defectCode:id,code,name,category,severity')->withCount('evidences')->findOrFail($case);
 
         $this->enrich(collect([$row]), $actor);
 
@@ -102,7 +164,9 @@ class BadPartController
         foreach ($cases as $case) {
             $case->close_ipqc_step_no = null;
         }
-        $active = $cases->whereIn('status', [ExecutionBadPartCase::REISSUED, ExecutionBadPartCase::REINSTALLED]);
+        $active = $cases->whereNotNull('serial_unit_id')->whereIn('status', [
+            ExecutionBadPartCase::QUARANTINED, ExecutionBadPartCase::REISSUE_REQUESTED, ExecutionBadPartCase::REISSUED, ExecutionBadPartCase::REINSTALLED,
+        ]);
         if ($active->isEmpty()) {
             return;
         }
@@ -111,7 +175,7 @@ class BadPartController
             ->installed()->whereIn('serial_unit_id', $units)
             ->join('batch_steps as s', 's.id', '=', 'serial_unit_components.batch_step_id')->whereNull('s.deleted_at')
             ->orderBy('serial_unit_components.id')->get(['serial_unit_components.*', 's.step_number'])->groupBy('serial_unit_id');
-        $reissued = $active->where('status', ExecutionBadPartCase::REISSUED);
+        $reissued = $active->where('status', '!=', ExecutionBadPartCase::REINSTALLED);
         if ($reissued->isNotEmpty()) {
             $linked = ExecutionBadPartCase::withTrashed()->where('tenant_id', $actor->tenant_id)
                 ->whereIn('serial_unit_id', $reissued->pluck('serial_unit_id'))
@@ -211,16 +275,21 @@ class BadPartController
         $data = $request->validated();
 
         return DB::transaction(function () use ($actor, $data, $terminal) {
-            $unit = OrderTravelerController::unit($actor, $data['unit_id'], lock: true, shiftSupport: true);
-            $card = Execution::card($unit);
-            OrderTravelerController::checkFocus($card, $data);
+            $unit = isset($data['unit_id']) ? OrderTravelerController::unit($actor, $data['unit_id'], lock: true, shiftSupport: true) : null;
+            if ($unit) {
+                $card = Execution::card($unit);
+                OrderTravelerController::checkFocus($card, $data);
+            }
             if (isset($data['station_id'])) {
                 OrderTravelerController::workstation($actor, $data['station_id']);
             }
             if ($terminal) {
                 Execution::authorize($actor, Execution::OPERATE);
-                abort_unless((int) $unit->workOrder->line_id === (int) $terminal->line_id, 404);
                 abort_if(isset($data['station_id']) && (int) $data['station_id'] !== $terminal->id, 403);
+                $order = $unit ? $unit->workOrder : Execution::order((int) $data['work_order_id'], $actor, shiftSupport: true);
+                abort_unless((int) $order->line_id === (int) $terminal->line_id, 404);
+            }
+            if ($terminal && $unit) {
                 abort_unless(isset($data['step']), 422, '请选择受影响工序。');
                 $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
                 app(StationAssignments::class)->at($unit, $card, $step, $actor, $terminal->id, shiftSupport: true);
@@ -234,7 +303,7 @@ class BadPartController
                 }
             }
             $case = $this->workflow->register([
-                ...$data, 'serial_unit_id' => $unit->id, 'step_no' => $data['step'] ?? null,
+                ...$data, 'serial_unit_id' => $unit?->id, 'step_no' => $data['step'] ?? null,
                 'station_id' => $terminal?->id ?? ($data['station_id'] ?? null),
                 'defect_reason' => $data['defect_reason'] ?? $data['reason'],
                 'defect_category' => $data['defect_category'] ?? $data['defect_code'] ?? null,
@@ -252,6 +321,7 @@ class BadPartController
         $command = $request->command();
         abort_unless(match ($command) {
             'quarantine-scan' => BadPartWorkflowService::canQuarantine($actor),
+            'bad-part-dispose' => BadPartWorkflowService::canDispose($actor),
             'bad-part-cancel' => BadPartWorkflowService::canCancel($actor),
             'bad-part-close' => Execution::can($actor, Execution::QUALITY),
             default => Execution::can($actor, Execution::OPERATE),
@@ -259,11 +329,13 @@ class BadPartController
         $row = self::visible($actor)->findOrFail($case);
         $allowed = match ($command) {
             'quarantine-scan' => $row->quarantine_scanned_at || $row->status === ExecutionBadPartCase::REGISTERED,
-            'emergency-reissue' => $row->emergency_voucher_id || $row->status === ExecutionBadPartCase::QUARANTINED,
-            'reinstall' => in_array($row->status, [ExecutionBadPartCase::REISSUED, ExecutionBadPartCase::REINSTALLED, ExecutionBadPartCase::CLOSED], true),
+            'bad-part-dispose' => $row->quarantine_scanned_at && $row->quarantine_disposition === null && $row->status !== ExecutionBadPartCase::CANCELLED,
+            'emergency-reissue' => BadPartWorkflowService::canRequestEmergencyReissue($row),
+            'reinstall' => $row->serial_unit_id && in_array($row->status, [ExecutionBadPartCase::QUARANTINED, ExecutionBadPartCase::REISSUE_REQUESTED,
+                ExecutionBadPartCase::REISSUED, ExecutionBadPartCase::REINSTALLED, ExecutionBadPartCase::CLOSED], true),
             'bad-part-cancel' => in_array($row->status, [ExecutionBadPartCase::REGISTERED, ExecutionBadPartCase::QUARANTINED,
                 ExecutionBadPartCase::REISSUE_REQUESTED, ExecutionBadPartCase::CANCELLED], true),
-            'bad-part-close' => in_array($row->status, [ExecutionBadPartCase::REINSTALLED, ExecutionBadPartCase::CLOSED], true),
+            'bad-part-close' => $row->serial_unit_id && in_array($row->status, [ExecutionBadPartCase::REINSTALLED, ExecutionBadPartCase::CLOSED], true),
         };
         abort_unless($allowed, 409, '坏件单当前状态不允许该操作。');
         if ($command === 'quarantine-scan' && isset($data['code'])) {
@@ -284,12 +356,13 @@ class BadPartController
         }
         $result = match ($command) {
             'quarantine-scan' => $this->workflow->scanToQuarantine($row, $data['bin_code'] ?? $data['bin'], $actor),
+            'bad-part-dispose' => $this->workflow->disposeQuarantined($row, $data['disposition'], $actor, $data['notes'] ?? null, $data['reference'] ?? null),
             'reinstall' => $this->workflow->recordReinstall($row, $data, $actor),
             'bad-part-cancel' => $this->workflow->cancel($row, $data['reason'], $actor),
             'bad-part-close' => $this->workflow->recordRetestAndClose($row, $data, $actor),
         };
         $this->enrich(collect([$result]), $actor);
 
-        return ExecutionJson::success($result);
+        return ExecutionJson::success($result->withoutRelations());
     }
 }

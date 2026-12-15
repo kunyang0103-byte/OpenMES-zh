@@ -14,6 +14,7 @@ import {
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
+import DataTable from '../../components/ui/DataTable.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
@@ -22,6 +23,7 @@ import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
+import { OrderReadiness } from './OrdersListPage.jsx';
 import TestLogImportModal from './TestLogImportModal.jsx';
 import TravelerDagStrip from './TravelerDagStrip.jsx';
 import WorkOrderControlDrawer from './WorkOrderControlDrawer.jsx';
@@ -218,10 +220,12 @@ export default function OrderTravelerPage() {
     return <OrderTraveler key={orderId} orderId={orderId} />;
 }
 
-function ActionDialog({ action, onClose, onDone }) {
+export function ActionDialog({ action, onClose, onDone }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [challenge, setChallenge] = useState(null);
+    const [limitWarning, setLimitWarning] = useState('');
+    const rework = action.path === `${quality}/rework` || action.path === `${quality}/rework/authorize-retest`;
     const [time, setTime] = useState(0);
     const operation = useRef(null);
     const pending = useRef(false);
@@ -239,12 +243,17 @@ function ActionDialog({ action, onClose, onDone }) {
         if (pending.current || (challenge && Date.now() >= challenge.expires)) return;
         const form = new FormData(event.currentTarget);
         const fields = Object.fromEntries(form);
+        const buildBody = () => {
+            const body = action.body?.(fields, form) ?? {};
+            if (limitWarning) body.max_rework_override_reason = fields.max_rework_override_reason.trim();
+            return body;
+        };
         pending.current = true;
         setBusy(true);
         setError('');
         try {
             if (action.prepare && !challenge) {
-                const body = action.body(fields, form);
+                const body = buildBody();
                 const result = await post(action.prepare, body);
                 if (!result?.challenge) throw new Error('签字核验未能发起，请重试。');
                 const expires = Math.min(Date.parse(result.expires_at) || Infinity, Date.now() + 120_000);
@@ -255,7 +264,7 @@ function ActionDialog({ action, onClose, onDone }) {
             const body = challenge ? {
                 ...challenge.body, quality_challenge: challenge.challenge,
                 quality_method: fields.quality_method, quality_credential: fields.quality_credential,
-            } : action.body?.(fields, form) ?? {};
+            } : buildBody();
             if (action.idempotent || action.receipt) {
                 const payload = JSON.stringify(body);
                 if (operation.current?.payload !== payload) operation.current = { payload, id: newOperationId() };
@@ -266,6 +275,11 @@ function ActionDialog({ action, onClose, onDone }) {
             const result = await post(action.path, body, action.method, headers);
             onDone(action, result);
         } catch (failure) {
+            if (rework && failure.details?.code === 'MAX_REWORK_LIMIT_REACHED') {
+                setChallenge(null);
+                setLimitWarning(failure.details?.errors?.max_rework_override_reason?.[0] ?? '请填写超限返工原因后重新提交。');
+                return;
+            }
             if (challenge && (failure.status === 409 || failure.status === 410)) setChallenge(null);
             const fieldErrors = Object.values(failure.details?.errors ?? {}).flat().join(' ');
             const message = fieldErrors || failure.message;
@@ -286,8 +300,17 @@ function ActionDialog({ action, onClose, onDone }) {
                 {action.context && <p className="mes-muted">{action.context}</p>}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 <fieldset disabled={busy} className="mes-form">
+                    {rework && <fieldset hidden={Boolean(challenge)} disabled={Boolean(challenge)} className={challenge ? 'hidden' : 'mes-form'}>
+                        {action.fields}
+                        {limitWarning && <>
+                            <InlineAlert tone="warning" title="已达到返工次数上限">{limitWarning}</InlineAlert>
+                            <Input name="max_rework_override_reason" label="超限返工原因" maxLength={1500} required pattern=".*\S.*" />
+                        </>}
+                    </fieldset>}
                     {challenge ? (
                         <>
+                            {rework && <p>复测工序 {challenge.body.step} · 报告 #{challenge.body.report_id} · {challenge.body.reason}
+                                {challenge.body.max_rework_override_reason && ` · 超限原因 ${challenge.body.max_rework_override_reason}`}</p>}
                             <p>{time > 0 ? `本人签字核验剩余 ${time} 秒` : '签字核验已过期。'}</p>
                             <Select label="核验方式" name="quality_method" options={(challenge.methods ?? ['password']).map((method) => ({
                                 value: method, label: method === 'pin' ? '个人 PIN' : '个人密码',
@@ -295,9 +318,9 @@ function ActionDialog({ action, onClose, onDone }) {
                             <Input key={challenge.challenge} autoFocus type="password" autoComplete="off" label="个人密码 / PIN" name="quality_credential" required maxLength={512} />
                             <Button variant="secondary" onClick={() => { setError(''); setChallenge(null); }}>重新发起核验</Button>
                         </>
-                    ) : action.fields}
+                    ) : !rework && action.fields}
                     <Button type="submit" disabled={busy || Boolean(challenge && time === 0)}>
-                        {busy ? '正在提交…' : action.prepare && !challenge ? '发起本人签字核验' : action.submitLabel ?? action.title}
+                        {busy ? '正在提交…' : action.prepare && !challenge ? action.prepareLabel ?? '发起本人签字核验' : action.submitLabel ?? action.title}
                     </Button>
                 </fieldset>
             </form>
@@ -333,6 +356,7 @@ function UnitState({ unit, selected, data }) {
     return (
         <>
             <Badge tone={tone}><span className="size-1.5 rounded-full bg-current" />{label}</Badge>
+            {Number(unit.open_shortages_count) > 0 && <Badge tone="warning">欠料 {unit.open_shortages_count}</Badge>}
             {selected && unit.status !== 'blocked' && data.holds?.some((hold) => !hold.cleared_at) && <Badge tone="danger">冻结</Badge>}
             {(unit.fqc_at || (selected && data.fqc?.passed)) && <Badge tone="ok">FQC 已放行</Badge>}
         </>
@@ -446,6 +470,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     const [action, setActionState] = useState(null);
     const [preview, setPreview] = useState(null);
     const [printLabels, setPrintLabels] = useState(false);
+    const [materialRevision, setMaterialRevision] = useState(0);
     const { order, unit, unit_label: label, route = {}, current } = data;
     const product = order.productType ?? order.product_type;
     const progress = data.steps?.find((row) => same(row.number, current?.number));
@@ -470,6 +495,9 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
     function finishAction(config, result) {
         setAction(null);
         config.onSuccess?.(result);
+        if (config.path.includes('/shortages') || config.path === `${orders}/execution/bind` || config.path === `${orders}/execution/remove`) {
+            setMaterialRevision((value) => value + 1);
+        }
         if (config.refresh !== false) reload();
         if (config.notify !== false) toast(config.success ?? '作业记录已保存。', { tone: 'ok' });
     }
@@ -533,6 +561,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         </div>
                         <div className="mes-button-row">
                             <FrozenRoute route={route} />
+                            {Number(unit?.open_shortages_count) > 0 && <Badge tone="warning">欠料 {unit.open_shortages_count}</Badge>}
                             {order.customer_order_no && (
                                 <Link className="mes-button mes-button--ghost" to={`/planning?${new URLSearchParams({ q: order.customer_order_no })}`}>
                                     销售单 {order.customer_order_no}
@@ -543,7 +572,10 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     {data.units?.length > 0 && (
                         <div className="grid gap-2 border-t border-slate-200 pt-3">
                             <Select label="单台 SN / PSN" value={unit?.id ?? ''} onChange={(event) => selectUnit(event.target.value)} disabled={loading}>
-                                {data.units.map((row) => <option key={row.id} value={row.id}>{serial(row) ?? `单台 #${row.id}`}{row.psn && row.psn !== serial(row) ? ` · ${row.psn}` : ''}{row.status === 'blocked' ? ' · 冻结' : ''}</option>)}
+                                {data.units.map((row) => <option key={row.id} value={row.id}>
+                                    {serial(row) ?? `单台 #${row.id}`}{row.psn && row.psn !== serial(row) ? ` · ${row.psn}` : ''}
+                                    {row.status === 'blocked' ? ' · 冻结' : ''}{Number(row.open_shortages_count) > 0 ? ` · 欠料 ${row.open_shortages_count}` : ''}
+                                </option>)}
                             </Select>
                             {data.units.length <= 8 && (
                                 <div className="mes-button-row" role="group" aria-label="单台快捷切换">
@@ -604,6 +636,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                     </div>
                 </div>
             </Card>
+            <Card><OrderReadiness orderId={orderId} revision={materialRevision} collapsible /></Card>
             {data.preparations?.length > 0 && <Card title="贴码前工单准备">
                 <ul className="divide-y divide-slate-200">
                     {data.preparations.map((prep) => <li className="grid gap-2 py-3" key={prep.id}>
@@ -624,6 +657,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
             <Card title="冻结工艺路线">
                 <TravelerDagStrip graph={data.graph} steps={data.steps} selected={current?.number} disabled={loading || !unit} onSelect={onStep} />
             </Card>
+            {unit && <UnitShortages key={unit.id} revision={materialRevision} {...{ data, identity, auth, loading, setAction }} />}
             <AnimatedTabs id="traveler" label="流转卡页签" tabs={tabs} value={tab} onChange={onTab} />
             {loading && <p className="sr-only" role="status">正在读取选中的流转记录…</p>}
             {!loading && !unit && <EmptyState title="本工单尚无单台" description="在首站发号建台后查看单台工序和作业记录。" />}
@@ -636,7 +670,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
                         {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
                         {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
-                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction }} />}
+                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload }} />}
                         {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
                     </motion.div>
                 </AnimatePresence>
@@ -655,6 +689,125 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
             </AnimatedModal>
         </WorkstationMapContext.Provider>
     );
+}
+
+const shortageStates = { open: ['待补齐', 'warning'], resolved: ['已补齐', 'ok'], cancelled: ['已撤销', 'neutral'] };
+const remainingQty = (row) => Number(row.remaining_qty ?? (Number(row.qty_short) - Number(row.qty_resolved ?? 0)).toFixed(4));
+
+function shortageOptions(data, rows, step) {
+    const bom = data.remaining_bom ?? [];
+    return bom.map((item, index) => {
+        const reserved = rows.filter((row) => row.status === 'open' && same(row.step_no, step) && same(row.material_id, item.id)
+            && (row.material_revision ?? null) === (item.revision ?? null)).reduce((sum, row) => sum + remainingQty(row), 0);
+        const quantity = Number((Number(item.required) - Number(item.installed ?? 0) - reserved).toFixed(4));
+        const value = bom.some((other, i) => i !== index && same(other.id, item.id)) ? `${item.id}-${index}` : String(item.id);
+        const label = [item.code, item.name, item.revision && `版本 ${item.revision}`, `可放行 ${quantity}`].filter(Boolean).join(' · ');
+        return { value, label, item, quantity };
+    }).filter(({ quantity }) => quantity > 0);
+}
+
+function AuthorizeShortageFields({ options }) {
+    const [selected, setSelected] = useState(options[0].value);
+    const [kind, setKind] = useState('missing_material');
+    const { item, quantity } = options.find((option) => option.value === selected);
+    const deferred = kind === 'deferred_sn';
+    return <>
+        <Select label="工序物料" name="material_id" value={selected} options={options} required
+            onChange={(event) => { setSelected(event.target.value); setKind('missing_material'); }} />
+        <Select label="放行类型" name="kind" required value={kind} onChange={(event) => setKind(event.target.value)}>
+            <option value="missing_material">欠料放行</option>
+            <option value="deferred_sn" disabled={item.tracking_type !== 'serial' || quantity < 1}>待补录 SN</option>
+        </Select>
+        <Input key={`${selected}:${kind}`} label="放行数量" name="qty_short" type="number" required
+            min={deferred ? 1 : 0.0001} step={deferred ? 1 : 0.0001} max={deferred ? Math.floor(quantity) : quantity}
+            defaultValue={Math.min(1, quantity)} />
+        <Input name="reason" label="放行原因" maxLength={1500} required pattern=".*\S.*" />
+    </>;
+}
+
+function UnitShortages({ data, identity, auth, loading, revision, setAction }) {
+    const { unit } = data;
+    const path = `${orders}/units/${unit.id}/shortages`;
+    const resource = usePolledResource(({ signal }) => api(`${path}?status=all`, { signal }), {
+        deps: [unit.id, revision], intervalMs: 0,
+    });
+    const rows = Array.isArray(resource.data?.data) ? resource.data.data : [];
+    const canAuthorize = auth.role === 'admin' || auth.can('execution.supervise') || auth.can('execution.quality');
+    const canResolve = canAuthorize || auth.can('execution.operate');
+    const unavailable = loading || resource.loading || Boolean(resource.error);
+    const editable = !['completed', 'scrapped', 'shipped'].includes(unit.status) && !data.packing?.packed_at;
+    const options = shortageOptions(data, rows, identity.step);
+
+    function authorize() {
+        setAction({
+            title: '新增欠料放行', path, receipt: true, context: `${serial(unit)} · 工序 ${identity.step}`,
+            fields: <AuthorizeShortageFields options={options} />,
+            body: (values) => {
+                const { item } = options.find((option) => option.value === values.material_id);
+                return {
+                    step_no: identity.step, cycle: identity.cycle, release: identity.release, material_id: item.id,
+                    material_revision: item.revision ?? null, kind: values.kind, qty_short: Number(values.qty_short), reason: values.reason.trim(),
+                };
+            },
+            success: '欠料放行已登记。',
+        });
+    }
+
+    function change(row, resolve) {
+        const progress = data.steps?.find((step) => same(step.number, row.step_no));
+        const deferred = row.kind === 'deferred_sn';
+        const remaining = remainingQty(row);
+        setAction({
+            title: resolve ? '扫码补齐' : '撤销放行', receipt: true,
+            path: `${orders}/shortages/${row.id}/${resolve ? 'resolve' : 'cancel'}`,
+            context: `${serial(unit)} · 工序 ${row.step_no} · ${row.material_code} · 剩余 ${remaining}`,
+            fields: resolve ? <>
+                <StationField choices={progress?.station_choices} station={progress?.station_id} label="补料工位" emptyOption="使用本台已认领工位" />
+                <Input name="quantity" label="本次补齐数量" type="number" min="0.0001" max={remaining} step="0.0001"
+                    readOnly={deferred} defaultValue={deferred ? 1 : remaining} required />
+                <Input name="scanned_identifier" label={deferred ? '扫描零件 SN' : '扫描批次或零件 SN'}
+                    scanner maxLength={UNIT_IDENTIFIER_MAX_LENGTH} required pattern=".*\S.*" />
+            </> : <Input name="reason" label="撤销原因" required maxLength={1500} pattern=".*\S.*" />,
+            body: (values) => ({
+                unit_id: unit.id, step_no: row.step_no, release: progress?.release,
+                ...(resolve ? {
+                    cycle: row.cycle, scanned_identifier: values.scanned_identifier.trim(), quantity: Number(values.quantity),
+                    ...(values.station_id && { station_id: Number(values.station_id) }),
+                } : { reason: values.reason.trim() }),
+            }),
+            success: resolve ? '补料已登记。' : '欠料放行已撤销。',
+        });
+    }
+
+    return <Card title="单台欠料与待补录 SN 管控" actions={<div className="mes-button-row">
+        <Button variant="secondary" disabled={loading || resource.loading} onClick={resource.refresh}>刷新欠料</Button>
+        {editable && canAuthorize && <Button disabled={unavailable || !identity.step || !options.length} onClick={authorize}>新增欠料放行</Button>}
+    </div>}>
+        {resource.error && <InlineAlert tone="danger">读取本台欠料记录失败，请刷新欠料后重试。</InlineAlert>}
+        {!unavailable && editable && canAuthorize && <p className="mes-muted">
+            {options.length ? `工序 ${identity.step} 有 ${options.length} 项可登记。` : '当前工序没有可放行的缺件。'}可在上方路线中切换工序。
+        </p>}
+        {!unavailable && !rows.length && <p className="mes-muted">本台暂无欠料或待补录 SN 记录。</p>}
+        {resource.loading && <p role="status">正在读取本台欠料记录…</p>}
+        {rows.length > 0 && <DataTable label="单台欠料与待补录 SN" rows={rows} searchable={false} columns={[
+            { key: 'step_no', label: '工序' },
+            { key: 'material_code', label: '物料', render: (row) => [row.material_code, row.material_revision].filter(Boolean).join(' · ') },
+            { key: 'kind', label: '类型', value: (row) => row.kind === 'deferred_sn' ? '待补录 SN' : '欠料' },
+            { key: 'qty_short', label: '放行数量', numeric: true },
+            { key: 'qty_resolved', label: '已补齐', numeric: true },
+            { key: 'remaining_qty', label: '待补齐', numeric: true, value: (row) => row.status === 'open' ? remainingQty(row) : 0 },
+            { key: 'status', label: '状态', render: (row) => {
+                const [label, tone] = shortageStates[row.status] ?? ['待核对', 'neutral'];
+                return <Badge tone={tone}>{label}</Badge>;
+            } },
+            { key: 'reason', label: '原因', render: (row) => <>{row.reason}{row.cancel_reason && <p>撤销原因 · {row.cancel_reason}</p>}</> },
+            { key: 'actions', label: '操作', sortable: false, render: (row) => row.status === 'open' && canResolve
+                ? <div className="mes-button-row">
+                    {editable && <Button disabled={unavailable} onClick={() => change(row, true)}>扫码补齐</Button>}
+                    {canAuthorize && <Button variant="danger" disabled={unavailable} onClick={() => change(row, false)}>撤销放行</Button>}
+                </div> : '—' },
+        ]} />}
+    </Card>;
 }
 
 function usePhotoReceipt(preview, inspection, reload) {
@@ -1225,6 +1378,20 @@ function InspectionSheet({ sheet, state, working, failedItems, mutual, canIpqc, 
     );
 }
 
+function DefectCodeField() {
+    const codes = usePolledResource(({ signal }) => api(`${quality}/defect-codes?is_active=1`, { signal }), { intervalMs: 0 });
+    const options = Array.isArray(codes.data?.data) ? codes.data.data : [];
+    return <>
+        <Select name="defect_code_id" label="缺陷代码" disabled={!options.length}>
+            <option value="">{codes.loading ? '正在读取缺陷代码…' : options.length ? '请选择缺陷代码（可选）' : '暂无启用的缺陷代码'}</option>
+            {options.map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}
+        </Select>
+        {codes.error && <InlineAlert tone="warning" actions={<Button variant="secondary" onClick={codes.refresh}>重试</Button>}>
+            读取缺陷代码失败，可先填写冻结原因。
+        </InlineAlert>}
+    </>;
+}
+
 function InspectionPanel({ state, data, identity, progress, stationField, operate, setAction, setPreview }) {
     const auth = useAuth();
     const rework = reworkForStep(data, progress);
@@ -1264,8 +1431,10 @@ function InspectionPanel({ state, data, identity, progress, stationField, operat
             {(state.gate?.ng_items?.length > 0 || state.gate?.ng_ipqc_items?.length > 0) && (working || canIpqc) && (
                 <InlineAlert tone="danger" title="有 NG 检验结果" actions={(
                     <Button variant="danger" onClick={() => setAction(actionConfig('ng-hold', 'NG 冻结',
-                        <>{stationField}<p>冻结本台并通知质量处理。</p><Input name="reason" label="冻结原因" maxLength={1500} /></>,
-                        ({ reason, ...values }) => ({ ...values, reason: reason.trim() || undefined })))}>NG 冻结</Button>
+                        <>{stationField}<p>冻结本台并通知质量处理。</p><DefectCodeField /><Input name="reason" label="冻结原因" maxLength={1500} /></>,
+                        ({ reason, defect_code_id, ...values }) => ({
+                            ...values, reason: reason.trim() || undefined, ...(defect_code_id && { defect_code_id: Number(defect_code_id) }),
+                        })))}>NG 冻结</Button>
                 )}>请处理异常并按要求保留照片。</InlineAlert>
             )}
             <InspectionHistory state={state} setPreview={setPreview} />
@@ -1505,7 +1674,80 @@ function TestingPanel({ data, identity, progress, stationField, setAction, auth,
 const holdLabels = { ipqc: 'IPQC 冻结', process_inspection: '过程检验冻结', test: '测试冻结', fqc: '终检冻结', lot: '物料批次冻结' };
 const reworkStates = { open: '待签收', claimed: '返工中', awaiting_retest: '待复测', closed: '已关闭' };
 
-function QualityPanel({ data, identity, operate, auth, setAction }) {
+export function ReworkHistory({ work }) {
+    if (!work) return null;
+    const name = (field) => work[`${field}_name`] ?? (work[field] ? `#${work[field]}` : '');
+    return <div className="grid gap-1 text-sm whitespace-normal">
+        {name('claimed_by') && <p>签收人 {name('claimed_by')}</p>}
+        {work.handover_count != null && <p>交接 {work.handover_count} 次</p>}
+        {(name('last_handover_from') || work.last_handover_at) &&
+            <p>上次交接人 {name('last_handover_from')} · {formatDateTime(work.last_handover_at)}</p>}
+        {(name('reassigned_by') || work.reassigned_at) &&
+            <p>改派人 {name('reassigned_by')} · {formatDateTime(work.reassigned_at)}</p>}
+        {work.max_rework_override_reason && <Badge tone="warning" className="whitespace-normal break-all">
+            超限返工 · {work.max_rework_override_reason}
+        </Badge>}
+    </div>;
+}
+
+function ReworkTargetField({ operators, unitId, claimedBy }) {
+    const holds = usePolledResource(({ signal }) => api(`${quality}/holds?active=1&unit_id=${unitId}`, { signal }), {
+        deps: [unitId], enabled: operators == null, intervalMs: 0,
+    });
+    const people = (operators ?? holds.data?.meta?.rework_operators ?? []).filter((person) => !same(person.id, claimedBy));
+    return <>
+        <Select name="target_user_id" label="接收返工人员" required>
+            <option value="">{holds.loading ? '正在读取可改派人员…' : people.length ? '请选择接收人员' : '暂无其他可改派人员'}</option>
+            {people.map((person) => <option key={person.id} value={person.id}>
+                {person.name}{person.username && ` · ${person.username}`}
+            </option>)}
+        </Select>
+        {holds.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={holds.refresh}>重试</Button>}>
+            无法读取可改派人员，请核对权限。
+        </InlineAlert>}
+    </>;
+}
+
+export function ReworkTransfers({ work, context, operators, can, userId, onDone, compact = false }) {
+    const [action, setAction] = useState(null);
+    if (work?.status !== 'claimed') return null;
+    const manager = can('execution.quality') || can('execution.supervise');
+    const operate = can('execution.operate');
+    const mine = userId != null && same(userId, work.claimed_by);
+    const station = work.claimed_station_id ?? context.claimed_station_id;
+    const choices = context.station_choices ?? [];
+
+    function start(command, title) {
+        setAction({
+            title, path: `${quality}/rework/${command}`, context: `${context.serial ?? ''} · 返工 #${work.id}`,
+            fields: <>
+                {command === 'reassign' && (operators == null && !can('execution.quality')
+                    ? <Input name="target_user_id" label="接收返工人员编号" type="number" min="1" required />
+                    : <ReworkTargetField operators={operators} unitId={context.unit_id} claimedBy={work.claimed_by} />)}
+                {command === 'handover' && <StationField label="原签收工位" choices={choices} station={station} />}
+                <Input name="reason" label="原因 / 说明" maxLength={1500} required pattern=".*\S.*" />
+            </>,
+            body: (values) => ({
+                ...(context.unit_id ? { unit_id: context.unit_id } : { serial: context.serial }),
+                rework_id: work.id, reason: values.reason.trim(),
+                ...(values.target_user_id && { target_user_id: Number(values.target_user_id) }),
+                ...(values.station_id && { station_id: Number(values.station_id) }),
+            }),
+        });
+    }
+
+    return <>
+        {manager && <Button variant="secondary" onClick={() => start('reassign', '改派他人')}>{compact ? '改派' : '改派他人'}</Button>}
+        {(manager || (operate && mine)) && <Button variant="secondary" onClick={() => start('release-claim', '释放签收')}>
+            {compact ? '释放签收' : '释放签收（退回待认领）'}
+        </Button>}
+        {operate && !mine && <Button variant="secondary" onClick={() => start('handover', '接手返工')}>{compact ? '接手' : '接手返工'}</Button>}
+        {action && <ActionDialog action={action} onClose={() => setAction(null)} onDone={() => { setAction(null); onDone(action.title); }} />}
+    </>;
+}
+
+function QualityPanel({ data, identity, operate, auth, setAction, reload }) {
+    const { toast } = useToast();
     const trace = useUnitTrace(data.unit);
     const logs = (trace.data?.history ?? []).filter((row) => row.parameters?.event === 'ipqc');
     const holds = data.holds ?? [];
@@ -1517,6 +1759,19 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
     const canFqc = auth.can('execution.fqc');
     const unitId = identity.unit_id;
     const context = serial(data.unit);
+    const missingCodes = [...holds, ...reworks, ...(data.bad_part_cases ?? [])].some((row) => row.defect_code_id && !row.defect_code);
+    const directory = usePolledResource(({ signal }) => api(`${quality}/defect-codes`, { signal }), {
+        deps: [unitId], intervalMs: 0,
+        enabled: missingCodes && (canQuality || operate || auth.can('execution.supervise') || auth.can('execution.engineer')
+            || ['admin', 'supervisor'].includes(auth.role)),
+    });
+    const codes = new Map((Array.isArray(directory.data?.data) ? directory.data.data : []).map((item) => [item.id, item]));
+
+    function defectBadge(row) {
+        const code = row.defect_code ?? codes.get(row.defect_code_id);
+        if (code) return <Badge tone="danger">{code.code} · {code.name}</Badge>;
+        return row.defect_code_id ? <Badge tone="danger">缺陷代码 #{row.defect_code_id}</Badge> : null;
+    }
 
     function command(suffix, title, fields, body, challenge = false) {
         const path = `${quality}/${suffix}`;
@@ -1558,6 +1813,7 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                             <div className="mes-button-row">
                                 <Badge tone={hold.cleared_at ? 'neutral' : 'danger'}>{hold.cleared_at ? '已解除' : '冻结中'}</Badge>
                                 <strong>{holdLabels[hold.kind] ?? '质量冻结'} #{hold.id}</strong>
+                                {defectBadge(hold)}
                                 <span>{hold.step_no ? `工序 ${hold.step_no}` : '整台 / 批次'}</span>
                                 {hold.disposition_type === 'concession' && hold.concession_ref && <Badge tone="warning">让步 {hold.concession_ref}</Badge>}
                             </div>
@@ -1596,11 +1852,14 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                         <section key={row.id} className="grid gap-1 border-b border-slate-200 pb-2">
                             <div className="mes-button-row"><strong>返工 #{row.id}</strong><Badge>{reworkStates[row.status] ?? row.status}</Badge></div>
                             <p>返工工序 {row.target_step} · 复检工序 {row.test_step} · {row.reason}</p>
+                            {defectBadge(row)}
+                            <ReworkHistory work={row} />
                             {row.repair_notes && <p>{row.repair_notes}</p>}
                         </section>
                     ))}
                     {(data.bad_part_cases ?? []).map((row) => (
-                        <p key={row.id}><Link className="text-teal-800 underline" to="/quality?tab=bad-parts">不良品单 #{row.id}</Link> · {row.defect_reason ?? row.reason}</p>
+                        <p key={row.id}><Link className="text-teal-800 underline" to="/quality?tab=bad-parts">不良品单 #{row.id}</Link>
+                            {defectBadge(row)} · {row.defect_reason ?? row.reason}</p>
                     ))}
                     <div className="mes-button-row">
                         <Link className="mes-button mes-button--secondary" to="/quality?tab=bad-parts">不良品台账</Link>
@@ -1617,6 +1876,9 @@ function QualityPanel({ data, identity, operate, auth, setAction }) {
                             <StationField choices={reworkProgress?.station_choices} station={reworkProgress?.station_id} label="返工工位" />
                             <Input name="reason" label="实际返工和换件记录" maxLength={1500} required />
                         </>, (values) => ({ ...values, unit_id: unitId }))}>登记返工处理</Button>}
+                        <ReworkTransfers compact work={rework} operators={data.rework_operators} userId={auth.user?.id} can={auth.can}
+                            onDone={(title) => { toast(`${title}完成。`, { tone: 'ok' }); reload(); }}
+                            context={{ unit_id: unitId, serial: context, station_choices: reworkProgress?.station_choices, claimed_station_id: reworkProgress?.station_id }} />
                     </div>
                 </div>
             </Card>

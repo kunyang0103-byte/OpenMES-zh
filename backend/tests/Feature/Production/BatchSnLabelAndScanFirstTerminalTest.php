@@ -302,7 +302,13 @@ class BatchSnLabelAndScanFirstTerminalTest extends TestCase
             'card_id' => $card->id, 'target_step' => 1, 'test_step' => 2, 'status' => 'open',
             'reason' => '需要复核', 'opened_by' => $this->admin->id, 'created_at' => now(),
         ]);
-        $this->failedScan($unit->psn, $headers, '当前处于返工流程（目标工序：首道装配）');
+        $this->scan($unit->psn, $headers)->assertOk()->assertJsonPath('status', 'rework_open');
+        $other = $this->terminal($this->stationC);
+        $this->failedScan($unit->psn, $other, '返工工序「首道装配」尚未签收');
+        DB::table('execution_reworks')->where('card_id', $card->id)->update([
+            'status' => 'awaiting_retest', 'claimed_by' => $this->operator->id, 'claimed_at' => now(), 'repaired_at' => now(),
+        ]);
+        $this->failedScan($unit->psn, $other, '当前处于返工流程（目标工序：首道装配）');
     }
 
     public function test_unconfirmed_label_and_craft_diagnostics(): void

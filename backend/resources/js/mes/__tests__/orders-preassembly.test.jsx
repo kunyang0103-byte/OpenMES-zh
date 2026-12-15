@@ -84,6 +84,10 @@ async function mount(path, handle, permissions = ['execution.operate', 'executio
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
         if (url.pathname === `${base}/me`) return json({ user: { id: 7, badge_assigned: badgeAssigned }, tenant_id: 1, roles: [role], permissions });
+        if (!options.method || options.method === 'GET') {
+            if (url.pathname === `${base}/orders/18/readiness`) return json({ items: [], pending_sign_count: 0 });
+            if (/^\/api\/mes\/v1\/orders\/units\/\d+\/shortages$/.test(url.pathname)) return json([]);
+        }
         return handle(url, options);
     }));
     await act(async () => {

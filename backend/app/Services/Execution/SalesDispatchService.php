@@ -227,6 +227,7 @@ class SalesDispatchService
             if (! $unit->workOrder?->execution_release_id) {
                 continue;
             }
+            app(UnitShortageService::class)->assertNoOpenShortages($unit);
             BadPartWorkflowService::assertNoOpenCases($unit);
             $card = Execution::card($unit);
             Execution::require(DB::table('execution_dispatch_units as d')->join('stock_documents as s', 's.id', '=', 'd.issue_document_id')
@@ -297,6 +298,13 @@ class SalesDispatchService
         foreach ($groups as $group) {
             $first = $group->first();
             $order = $this->shippingOrder($first->work_order_id, $actor, true);
+            $shortages = app(UnitShortageService::class);
+            $blocked = $shortages->openCountsForUnits($group->pluck('serial_unit_id')->all());
+            if ($blocked !== []) {
+                $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                    ->lockForUpdate()->findOrFail(array_key_first($blocked));
+                $shortages->assertNoOpenShortages($unit);
+            }
             $stock = app(StockDocumentService::class);
             $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_ISSUE, 'warehouse_id' => $first->warehouse_id, 'work_order_id' => $order->id,
                 'notes' => $shipment->shipment_no, 'lines' => [['product_type_id' => $order->product_type_id, 'quantity' => $group->count(), 'unit_of_measure' => 'pcs']]], $actor);

@@ -94,33 +94,55 @@ class MaterialVoucherService
             $order = Execution::order($case->work_order_id, $actor, shiftSupport: true);
             $case = BadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($case->id);
             if ($case->emergency_voucher_id) {
-                $voucher = Voucher::where('tenant_id', $actor->tenant_id)->where('bad_part_case_id', $case->id)->findOrFail($case->emergency_voucher_id);
-                Execution::require($qty === null || (float) $voucher->lines()->sole()->qty_requested === $qty, 'The existing emergency voucher has a different quantity.');
+                $voucher = Voucher::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                    ->where('bad_part_case_id', $case->id)->findOrFail($case->emergency_voucher_id);
+                Execution::require($qty === null || (float) $voucher->lines()->sole()->qty_requested === $qty, '已有紧急补发单的数量与本次申请不一致。');
 
                 return $voucher;
             }
-            Execution::require($case->status === BadPartCase::QUARANTINED && $case->quarantine_scanned_at && $case->material_id && $case->card_id,
-                'Scan the bad part into quarantine and identify its BOM material first.');
+            Execution::require(BadPartWorkflowService::canRequestEmergencyReissue($case) && $case->quarantine_scanned_at && $case->material_id,
+                '请先确认坏件物料并扫码隔离后再申请补发。');
             $quantity = $this->quantity($qty ?? $case->quantity);
-            Execution::require($quantity <= (float) $case->quantity, 'The emergency quantity exceeds the registered defective quantity.');
+            Execution::require($quantity <= (float) $case->quantity, '紧急补发量不能超过已登记的坏件数量。');
 
-            $card = DB::table('execution_cards')->where(['id' => $case->card_id, 'work_order_id' => $order->id, 'serial_unit_id' => $case->serial_unit_id])->firstOrFail();
-            $material = Material::withTrashed()->where('tenant_id', $order->tenant_id)->findOrFail($case->material_id);
-            $matched = collect(Execution::directBom(Execution::plan($card->release_id)))
-                ->first(fn (array $row) => $row['id'] === $material->id && ($row['revision'] ?? null) === $case->material_revision
-                    && ($row['step'] ?? null) === $case->step_no);
+            $cardless = $case->serial_unit_id === null;
+            if ($cardless) {
+                Execution::require($case->card_id === null && $case->removed_component_id === null && $case->material_lot_id
+                    && $order->execution_release_id && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
+                    '请为已下达或生产中的工单选择已隔离的开箱坏件。');
+                $releaseId = $order->execution_release_id;
+            } else {
+                Execution::require($case->card_id !== null, '请先确认坏件对应的执行卡。');
+                $releaseId = DB::table('execution_cards')->where(['id' => $case->card_id, 'work_order_id' => $order->id,
+                    'serial_unit_id' => $case->serial_unit_id])->firstOrFail(['release_id'])->release_id;
+            }
+            $material = Material::query()->when(! $cardless, fn ($q) => $q->withTrashed())
+                ->where('tenant_id', $order->tenant_id)->findOrFail($case->material_id);
+            $matches = collect(Execution::directBom(Execution::plan($releaseId)))
+                ->where('id', $material->id)->whereStrict('revision', $case->material_revision)
+                ->when($case->step_no !== null, fn ($rows) => $rows->where('step', $case->step_no));
+            if ($cardless) {
+                $matches = $matches->reject(fn ($row) => ($row['supply_mode'] ?? null) === 'supplier_provided');
+                Execution::require($matches->isNotEmpty(), '开箱坏件的物料、版本和工序须与工单锁定的工厂供料清单一致。');
+                Execution::require($matches->map(fn ($row) => $row['supply_mode'] ?? 'factory_bind')->unique()->count() === 1,
+                    '该物料有多种供料方式，请指定坏件所属工序。');
+            }
+            $matched = $matches->first();
             $voucher = $this->create($order, [$this->lineData($material, [
                 'id' => $material->id, 'code' => $case->material_code, 'revision' => $case->material_revision, 'step' => $case->step_no,
-                'requires_line_sign' => ($matched['requires_line_sign'] ?? true) !== false,
+                'supply_mode' => $matched['supply_mode'] ?? 'factory_bind',
+                'requires_line_sign' => $matches->count() !== 1 || ($matched['requires_line_sign'] ?? true) !== false,
             ], $quantity)], $actor, [
                 'voucher_type' => Voucher::EMERGENCY_REISSUE,
                 'priority' => 'urgent',
-                'execution_release_id' => $card->release_id,
+                'execution_release_id' => $releaseId,
                 'serial_unit_id' => $case->serial_unit_id,
                 'bad_part_case_id' => $case->id,
                 'notes' => $notes,
             ]);
-            $case->update(['emergency_voucher_id' => $voucher->id, 'status' => BadPartCase::REISSUE_REQUESTED]);
+            // Replenishing a lineside swap must preserve its installation and retest progress.
+            $case->update(['emergency_voucher_id' => $voucher->id]
+                + ($case->status === BadPartCase::QUARANTINED ? ['status' => BadPartCase::REISSUE_REQUESTED] : []));
 
             return $voucher;
         });
@@ -329,8 +351,13 @@ class MaterialVoucherService
                     '请先完成签收，或结清补发单退料、核销并填写放弃补发的原因。');
                 if ($exception && $voucher->status !== Voucher::RECEIVED) {
                     $case = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
-                        ->whereIn('status', [BadPartCase::REISSUE_REQUESTED, BadPartCase::CANCELLED])->lockForUpdate()->firstOrFail();
-                    if ($case->status !== BadPartCase::CANCELLED) {
+                        ->where('work_order_id', $voucher->work_order_id)->lockForUpdate()->firstOrFail();
+                    if ($case->isLinesideReplenishment()) {
+                        if (! $this->hasNetIssuedMaterial($voucher)) {
+                            $case->update(['emergency_voucher_id' => null]);
+                        }
+                    } elseif ($case->status !== BadPartCase::CANCELLED) {
+                        Execution::require($case->status === BadPartCase::REISSUE_REQUESTED, '坏件单状态已变更，请核对后再关闭补发单。');
                         Execution::require(! $this->hasNetIssuedMaterial($voucher), '该紧急补发单仍有净发料余量，请先办结退料后再关闭并作废坏件单。');
                         $case->update(['status' => BadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
                     }
@@ -359,9 +386,13 @@ class MaterialVoucherService
                 Execution::require(! $this->hasIssuedMaterial($voucher),
                     'Material has already been issued for this voucher.');
                 $voucher->update(['status' => Voucher::CANCELLED, 'cancelled_reason' => trim($reason)]);
-                $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
-                    ->where('status', BadPartCase::REISSUE_REQUESTED)
-                    ->update(['status' => BadPartCase::QUARANTINED, 'emergency_voucher_id' => null]);
+                $case = $voucher->badPartCase()->where('tenant_id', $actor->tenant_id)->where('emergency_voucher_id', $voucher->id)
+                    ->where('work_order_id', $voucher->work_order_id)->lockForUpdate()->first();
+                if ($case?->status === BadPartCase::REISSUE_REQUESTED) {
+                    $case->update(['status' => BadPartCase::QUARANTINED, 'emergency_voucher_id' => null]);
+                } elseif ($case?->isLinesideReplenishment()) {
+                    $case->update(['emergency_voucher_id' => null]);
+                }
             }
 
             return $voucher;
@@ -636,12 +667,17 @@ class MaterialVoucherService
         };
         $voucher->save();
         if ($emergency) {
+            // Reinstalled and closed cases can receive stock for the lineside pool without changing state.
             $case = $voucher->badPartCase()->where('tenant_id', $voucher->tenant_id)->where('emergency_voucher_id', $voucher->id)
                 ->whereIn('status', [BadPartCase::REISSUE_REQUESTED, BadPartCase::REISSUED])->lockForUpdate()->first();
             if ($case && $case->status === BadPartCase::REISSUE_REQUESTED && $voucher->status === Voucher::RECEIVED) {
-                $case->update(['status' => BadPartCase::REISSUED,
-                    'replacement_binding_after_id' => SerialUnitComponent::where('tenant_id', $case->tenant_id)
-                        ->where('serial_unit_id', $case->serial_unit_id)->max('id') ?? 0]);
+                $close = $case->serial_unit_id === null && $case->quarantine_disposition !== null;
+                $case->update([
+                    'status' => $close ? BadPartCase::CLOSED : BadPartCase::REISSUED,
+                    'replacement_binding_after_id' => $case->serial_unit_id === null ? 0 : (SerialUnitComponent::where('tenant_id', $case->tenant_id)
+                        ->where('serial_unit_id', $case->serial_unit_id)->max('id') ?? 0),
+                    ...($close ? ['closed_at' => now(), 'closed_by' => $case->quarantine_disposed_by] : []),
+                ]);
             } elseif ($case && $case->status === BadPartCase::REISSUED && $voucher->status !== Voucher::RECEIVED) {
                 $case->update(['status' => BadPartCase::REISSUE_REQUESTED]);
             }

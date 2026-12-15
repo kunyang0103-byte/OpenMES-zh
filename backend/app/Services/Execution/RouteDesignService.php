@@ -2,7 +2,6 @@
 
 namespace App\Services\Execution;
 
-use App\Models\BomItem;
 use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
@@ -139,7 +138,7 @@ class RouteDesignService
             'bom' => array_map(function (array $row) use ($stepIds, $presets) {
                 $item = ['key' => $row['key'], 'step_id' => $stepIds[$row['step']] ?? null];
                 $preset = $presets->get($row['id']);
-                if ($preset !== null && $preset !== BomItem::SUPPLY_FACTORY_BIND) {
+                if ($preset !== null) {
                     $item['supply_mode'] = $preset;
                 }
 

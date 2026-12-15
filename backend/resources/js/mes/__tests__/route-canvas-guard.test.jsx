@@ -1,0 +1,207 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import RouteDesignerPage from '../pages/engineering/RouteDesignerPage.jsx';
+import InventoryErpPage from '../pages/warehouse/InventoryErpPage.jsx';
+
+// jsdom 不计算连线的 SVG 几何位置。保留真实工序节点、画布事件及草稿更新逻辑。
+vi.mock('@xyflow/react', async (importOriginal) => ({
+    ...await importOriginal(),
+    Handle: () => null,
+    ReactFlow: ({ nodes, nodeTypes, edges, onNodeClick, onEdgeClick }) => <>
+        {nodes.map((node) => {
+            const Node = nodeTypes[node.type];
+            return <div key={node.id} data-node={node.id} onClick={(event) => onNodeClick(event, node)}>
+                <Node data={node.data} selected={node.selected} />
+            </div>;
+        })}
+        {edges.map((edge) => <button key={edge.id} type="button" onClick={(event) => onEdgeClick(event, edge)}>
+            {edge.ariaLabel}
+        </button>)}
+    </>,
+}));
+
+const route = '/engineering/routes/34';
+const material = { id: 12, code: 'SEAL', name: '密封圈', tracking_type: 'batch' };
+const dialog = HTMLDialogElement.prototype;
+const originalDialog = Object.getOwnPropertyDescriptors(dialog);
+let root;
+let container;
+let unexpected;
+
+beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    dialog.showModal = function () { this.setAttribute('open', ''); };
+    dialog.close = function () { this.removeAttribute('open'); };
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    unexpected = [];
+});
+
+afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    for (const method of ['showModal', 'close']) {
+        if (originalDialog[method]) Object.defineProperty(dialog, method, originalDialog[method]);
+        else delete dialog[method];
+    }
+    vi.unstubAllGlobals();
+    expect(unexpected).toEqual([]);
+});
+
+async function mount(path, handler, permissions) {
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+        const request = new URL(url, location.origin).pathname.replace(/^\/api\/mes\/v1/, '');
+        const data = request === '/me' ? { user: { id: 2 }, permissions, tenant_id: 1 } : handler(request, init);
+        if (data === undefined) {
+            unexpected.push(request);
+            throw new Error('意外请求 ' + request);
+        }
+        return Response.json({ ok: true, data });
+    }));
+    await act(async () => root.render(<MemoryRouter initialEntries={[path]}><AuthProvider><Routes>
+        <Route path="/engineering/routes/:revisionId" element={<RouteDesignerPage />} />
+        <Route path="/warehouse/inventory" element={<InventoryErpPage />} />
+    </Routes></AuthProvider></MemoryRouter>));
+}
+
+const find = (selector) => container.querySelector(selector);
+const button = (text) => [...container.querySelectorAll('button')].find((node) => node.textContent.trim() === text);
+const field = (label) => [...container.querySelectorAll('label')].find((node) => node.textContent === label)?.control;
+
+async function click(text) {
+    const node = button(text);
+    expect(node?.disabled, text).toBe(false);
+    await act(async () => node.click());
+}
+
+async function select(label, value) {
+    const control = field(label);
+    await act(async () => {
+        control.value = value;
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+}
+
+async function mountRoute({ source = 'trial', editable = true } = {}) {
+    const design = {
+        title: '装配路线', source, steps: [
+            { id: 'fit', name: '安装', number: 1, station_id: 7, capability_id: 2 },
+            { id: 'check', name: '复核', number: 2, station_id: 7 },
+        ],
+        graph: { edges: [{ from: 'fit', to: 'check' }] },
+        bom: [source === 'trial' ? { id: 12, qty: '1', step_id: 'fit' } : { key: 'seal', step_id: 'fit' }],
+    };
+    const saved = [];
+    await mount(route, (path, init) => {
+        if (path === route) return {
+            revision: { id: 34, revision_code: 'R1' }, product: { code: 'P', name: '成品' },
+            draft: { design, token: 'draft-1' }, selected_version: 0, versions: [], design,
+            materials: [material], erp_rows: [{ ...material, key: 'seal', qty: 1 }],
+            stations: [{ id: 7, name: '一号工位' }], capabilities: [{ id: 2, name: '装配能力' }, { id: 3, name: '试压能力' }],
+            inspection: { valid: true },
+        };
+        if (path === route + '/draft' && init.method === 'PUT') {
+            const body = JSON.parse(init.body);
+            saved.push(body.design);
+            return { draft: { token: 'draft-2', design: body.design }, inspection: { valid: true },
+                save: { request_id: body.request_id, previous_token: body.token, token: 'draft-2' } };
+        }
+    }, editable ? ['execution.engineer'] : ['view work orders']);
+    return saved;
+}
+
+describe('路线画布与物料分配', () => {
+    it('节点和属性面板优先显示能力，切换能力后清空旧工位', async () => {
+        const saved = await mountRoute();
+        const node = find('[data-node="fit"]');
+        expect(node.textContent).toContain('能力 · 装配能力');
+        expect(node.textContent).not.toContain('一号工位');
+        expect(find('[data-node="check"]').textContent).toContain('工位 · 一号工位');
+        await act(async () => node.click());
+        expect(field('工位绑定方式').value).toBe('capability');
+        const label = '工位设备能力（匹配产线工位）';
+        expect(field(label).value).toBe('2');
+        await select(label, '3');
+        expect(node.textContent).toContain('能力 · 试压能力');
+        await click('保存草稿');
+        expect(saved[0].steps[0]).toMatchObject({ capability_id: 3, station_id: null });
+    });
+
+    it.each([false, true])('点击连线后由弹窗决定是否删除，确认 = %s', async (confirm) => {
+        const saved = await mountRoute();
+        await click('fit → check');
+        expect(find('dialog[open]').textContent).toContain('「安装」到「复核」');
+        expect(button('fit → check')).toBeTruthy();
+        await click(confirm ? '删除连线' : '取消');
+        expect(Boolean(button('fit → check'))).toBe(!confirm);
+        expect(container.querySelectorAll('.rd-node')).toHaveLength(2);
+        if (confirm) {
+            await click('保存草稿');
+            expect(saved[0].graph.edges).toEqual([]);
+        } else {
+            expect(button('保存草稿').disabled).toBe(true);
+        }
+    });
+
+    it('只读路线点击连线不弹出删除确认', async () => {
+        await mountRoute({ editable: false });
+        await click('fit → check');
+        expect(find('dialog[open]')).toBeNull();
+        expect(button('fit → check')).toBeTruthy();
+    });
+
+    it.each(['trial', 'erp'])('%s 批次件默认仅发料，显式改为逐台绑定后原样保存', async (source) => {
+        const saved = await mountRoute({ source });
+        await click('BOM 分配');
+        expect(field('供料与绑定方式').value).toBe('factory_consumable');
+        await select('供料与绑定方式', 'factory_bind');
+        await click('保存草稿');
+        expect(saved[0].bom[0]).toMatchObject({ ...(source === 'trial' ? { id: 12 } : { key: 'seal' }),
+            step_id: 'fit', supply_mode: 'factory_bind' });
+    });
+});
+
+describe('库存与 ERP 对账', () => {
+    const serial = { ...material, tracking_type: 'serial' };
+    async function inventory() {
+        await mount('/warehouse/inventory', (path) => {
+            if (path === '/warehouse/inventory/materials') return [
+                { id: 31, lot_number: 'LOT-31', material: serial, serial_pool: { serial_deficit: 2 } },
+                { id: 32, lot_number: 'LOT-32', material: serial, serial_pool: { serial_deficit: 0, available_registered: 5 } },
+                { id: 33, lot_number: 'LOT-33', material },
+            ];
+            if (path === '/warehouse/lots/31/serials') return { lot_number: 'LOT-31', serials: [], serial_deficit: 2, supplementable_count: 2 };
+            if (path === '/warehouse/erp/reconciliation') return { stock_documents: [
+                { id: 1, document_no: 'S-1', erp_status: 'acknowledged', manual_reconciled: true },
+                { id: 2, document_no: 'S-2', erp_status: 'pending', manual_reconciled: true, manual_erp_reference: 'M-2' },
+                { id: 3, document_no: 'S-3', erp_status: 'pending' },
+            ] };
+        }, ['receiving.receive']);
+    }
+
+    it('仅序列号件显示缺码量或可用量，并可直接打开该批次补录', async () => {
+        await inventory();
+        const rows = container.querySelectorAll('table[aria-label="原料批次库存"] tbody tr');
+        expect(rows[0].textContent).toContain('缺 2 个 SN');
+        expect(rows[1].textContent).toContain('SN 已录 5');
+        expect(rows[2].textContent).not.toContain('补录 / 打印 SN');
+        await click('补录 / 打印 SN');
+        expect(find('dialog[open]').textContent).toContain('批号 LOT-31');
+    });
+
+    it('正式回执优先于人工凭证，区分三种对账状态', async () => {
+        await inventory();
+        await click('ERP 同步与凭证对账');
+        const rows = [...container.querySelectorAll('table[aria-label="库存单据对账"] tbody tr')];
+        expect(rows.map((row) => row.querySelector('.mes-badge').textContent)).toEqual([
+            'ERP 已自动同步', '人工已记凭证', '待 ERP 回执',
+        ]);
+        expect(rows[1].textContent).toContain('M-2');
+        expect(rows[1].textContent).toContain('仍待 ERP 回执');
+    });
+});

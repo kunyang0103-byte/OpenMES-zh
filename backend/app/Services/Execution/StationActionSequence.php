@@ -69,8 +69,16 @@ class StationActionSequence
 
     public static function materialComplete(array $step, array $record, array $materials): bool
     {
-        return collect($materials)->every(fn ($material) => $material['installed'] === $material['required'] && ! $material['invalid'])
+        return self::materialQuantitiesComplete($step, $materials)
             && ! array_diff(array_column($step['traveler']['stock_feeders'] ?? [], 'key'), array_keys($record['stock_feeders'] ?? []));
+    }
+
+    public static function materialQuantitiesComplete(array $step, array $materials): bool
+    {
+        $packToStock = $step['traveler']['pack_to_stock'] ?? false;
+
+        return collect($materials)->every(fn ($material) => ! $material['invalid']
+            && round($material['installed'] + ($packToStock ? 0.0 : ($material['authorized_short_qty'] ?? 0)), 4) === round($material['required'], 4));
     }
 
     public function rows(array $step, array $record, array $signatures, callable $evidence): array

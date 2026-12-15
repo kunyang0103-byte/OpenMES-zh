@@ -12,6 +12,7 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
+import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
 
 const warehouseApi = `${MES_API}/warehouse`;
 const inventoryTabs = [
@@ -90,6 +91,7 @@ function TableResult({ resource, rows, columns, label }) {
 
 function MaterialInventory() {
     const [status, setStatus] = useState('');
+    const [lotId, setLotId] = useState(null);
     const resource = useInventoryList('inventory/materials', status ? { status } : {});
     const columns = [
         { key: 'lot_number', label: '批次号', render: (row) => <strong>{row.lot_number}</strong> },
@@ -102,6 +104,13 @@ function MaterialInventory() {
         { key: 'status', label: '状态', render: (row) => <Badge tone={row.is_held || row.status === 'quarantine' ? 'danger' : row.status === 'released' ? 'ok' : 'warning'}>
             {materialStates[row.is_held ? 'held' : row.status] ?? row.status}
         </Badge> },
+        { key: 'serial_pool', label: '零件 SN', sortable: false, render: (row) => row.material?.tracking_type === 'serial'
+            ? <div className="mes-button-row">
+                {Number(row.serial_pool?.serial_deficit) > 0
+                    ? <Badge tone="warning">缺 {row.serial_pool.serial_deficit} 个 SN</Badge>
+                    : <Badge tone="teal">SN 已录 {row.serial_pool?.available_registered ?? 0}</Badge>}
+                <Button variant="secondary" onClick={() => setLotId(row.id)}>补录 / 打印 SN</Button>
+            </div> : '—' },
     ];
 
     return <div className="mes-form">
@@ -112,6 +121,7 @@ function MaterialInventory() {
             </Select>
         </FilterForm>
         <TableResult resource={resource} rows={resource.data?.data} columns={columns} label="原料批次库存" />
+        <LotSerialSupplementModal open={Boolean(lotId)} lotId={lotId} onClose={() => setLotId(null)} onSaved={resource.refresh} />
     </div>;
 }
 
@@ -168,7 +178,7 @@ function BinForm({ bin, warehouses, onSaved }) {
         <Input label="库位编码" required maxLength={128} value={code} onChange={(event) => setCode(event.target.value)} />
         <Input label="库位名称" required maxLength={160} value={name} onChange={(event) => setName(event.target.value)} />
         <label><input type="checkbox" checked={active} onChange={(event) => setActive(event.target.checked)} /> 启用库位</label>
-        <label><input type="checkbox" checked={quarantine} onChange={(event) => setQuarantine(event.target.checked)} /> 待处理隔离区 (Quarantine)</label>
+        <label><input type="checkbox" checked={quarantine} onChange={(event) => setQuarantine(event.target.checked)} /> 待处理隔离区</label>
         {error && <InlineAlert tone="danger" title="保存库位失败">{error}</InlineAlert>}
         <Button type="submit" disabled={busy || !code.trim() || !name.trim() || (!bin && !warehouseId)}>{busy ? '保存中…' : '保存库位'}</Button>
     </form>;
@@ -186,7 +196,7 @@ function WarehouseBins({ canManage }) {
         { key: 'code', label: '库位编码', render: (row) => <strong>{row.code}</strong> },
         { key: 'name', label: '库位名称' },
         { key: 'type', label: '库位类型', render: (row) => row.is_quarantine || row.type === 'quarantine'
-            ? <Badge tone="danger"><ShieldAlert size={16} aria-hidden="true" />待处理隔离区 (Quarantine)</Badge> : warehouseKinds[row.type] ?? '普通库位' },
+            ? <Badge tone="danger"><ShieldAlert size={16} aria-hidden="true" />待处理隔离区</Badge> : warehouseKinds[row.type] ?? '普通库位' },
         { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
         ...(canManage ? [{ key: 'actions', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setDrawer({ bin: row })}>编辑库位</Button> }] : []),
     ];
@@ -358,8 +368,18 @@ export function ErpSnapshotStatus({ sync, canManage = false, onSynced }) {
     </Card>;
 }
 
+const hasErpReceipt = (row) => Boolean(row.erp_synced_at) || row.erp_status === 'acknowledged';
+const hasManualEvidence = (row) => row.manual_reconciled ?? Boolean(row.manual_reconcile);
+const manualReference = (row) => row.manual_erp_reference ?? row.manual_reconcile?.erp_reference;
+
+function reconciliationStatus(row) {
+    if (hasErpReceipt(row)) return ['ERP 已自动同步', 'ok'];
+    if (hasManualEvidence(row)) return ['人工已记凭证', 'info'];
+    return ['待 ERP 回执', 'warning'];
+}
+
 function ReconcileForm({ document, onSaved }) {
-    const [reference, setReference] = useState(document.manual_reconcile?.erp_reference ?? document.erp_reference ?? '');
+    const [reference, setReference] = useState(manualReference(document) ?? document.erp_reference ?? '');
     const [notes, setNotes] = useState(document.manual_reconcile?.erp_notes ?? '');
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
@@ -384,7 +404,7 @@ function ReconcileForm({ document, onSaved }) {
     return <form className="mes-form" onSubmit={save}>
         <strong className="mes-numeric">{document.document_no}</strong>
         <InlineAlert tone="info" title="登记人工对账依据">正式 ERP 回执到达后才会更新库存单据的导出状态。</InlineAlert>
-        <Input label="ERP 对账凭证号" required maxLength={128} value={reference} readOnly={Boolean(document.manual_reconcile)}
+        <Input label="ERP 对账凭证号" required maxLength={128} value={reference} readOnly={hasManualEvidence(document)}
             onChange={(event) => setReference(event.target.value)} />
         <Input label="对账备注" maxLength={1500} value={notes} onChange={(event) => setNotes(event.target.value)} />
         {error && <InlineAlert tone="danger" title="对账登记失败">{error}</InlineAlert>}
@@ -406,18 +426,26 @@ function ErpReconciliation({ canManage = false }) {
             {row.voucher && <Link to={`/warehouse/issues?voucher=${encodeURIComponent(row.voucher.id)}`}>{row.voucher.voucher_no}</Link>}
         </div> },
         { key: 'posted_at', label: '过账时间', render: (row) => <time className="mes-numeric">{dateTime(row.posted_at)}</time> },
-        { key: 'erp_status', label: 'ERP 回执', render: (row) => <div>
-            <Badge tone={row.erp_status === 'acknowledged' ? 'ok' : 'warning'}>{row.erp_status === 'acknowledged' ? '已回执' : '待 ERP 回执'}</Badge>
-            {row.erp_reference && <p className="mes-numeric">{row.erp_reference}</p>}
-            {row.erp_synced_at && <time className="mes-numeric">{dateTime(row.erp_synced_at)}</time>}
-        </div> },
-        { key: 'manual_reconcile', label: '人工对账依据', sortable: false, render: (row) => row.manual_reconcile ? <>
-            <strong className="mes-numeric">{row.manual_reconcile.erp_reference}</strong>
-            {row.manual_reconcile.erp_notes && <p>{row.manual_reconcile.erp_notes}</p>}
-            <p className="mes-muted mes-numeric">{dateTime(row.manual_reconcile.recorded_at)} · #{row.manual_reconcile.recorded_by}</p>
+        { key: 'erp_status', label: '对账状态', value: (row) => reconciliationStatus(row)[0], render: (row) => {
+            const [label, tone] = reconciliationStatus(row);
+            const manualOnly = hasManualEvidence(row) && !hasErpReceipt(row);
+            return <div>
+                <Badge tone={tone}>{label}</Badge>
+                {manualOnly && <p className="mes-muted">仍待 ERP 回执</p>}
+                {row.erp_reference && <p className="mes-numeric">{manualOnly && '原单参考号 '}{row.erp_reference}</p>}
+                {row.erp_synced_at && <time className="mes-numeric">{dateTime(row.erp_synced_at)}</time>}
+            </div>;
+        } },
+        { key: 'manual_reconcile', label: '人工对账依据', sortable: false, render: (row) => hasManualEvidence(row) ? <>
+            <strong className="mes-numeric">{manualReference(row)}</strong>
+            {row.manual_reconcile?.erp_notes && <p>{row.manual_reconcile.erp_notes}</p>}
+            <p className="mes-muted mes-numeric">
+                {dateTime(row.manual_reconciled_at ?? row.manual_reconcile?.recorded_at)}
+                {row.manual_reconcile?.recorded_by != null && ` · #${row.manual_reconcile.recorded_by}`}
+            </p>
         </> : '—' },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => row.erp_status !== 'acknowledged' &&
-            <Button variant="secondary" onClick={() => setSelected(row)}>{row.manual_reconcile ? '编辑对账备注' : '人工对账'}</Button> },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => !hasErpReceipt(row) &&
+            <Button variant="secondary" onClick={() => setSelected(row)}>{hasManualEvidence(row) ? '编辑对账备注' : '人工对账'}</Button> },
     ];
 
     return <div className="mes-form">

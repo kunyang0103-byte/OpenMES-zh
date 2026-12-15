@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\ExecutionShiftStaffing;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Issue;
 use App\Models\Line;
 use App\Models\SerialUnit;
@@ -80,15 +81,26 @@ class WallboardService
         $holdsByLine = $holds->groupBy('line_id');
         $alertsByLine = $alerts->groupBy('line_id');
         $ordersByLine = $orders->groupBy('line_id');
+        $shortages = ExecutionUnitShortage::withoutGlobalScope(TenantScope::class)
+            ->join('work_orders as o', 'o.id', '=', 'execution_unit_shortages.work_order_id')
+            ->join('serial_units as u', 'u.id', '=', 'execution_unit_shortages.serial_unit_id')
+            ->where('u.tenant_id', $tenantId)->where('u.status', '!=', SerialUnit::STATUS_SCRAPPED)
+            ->where('execution_unit_shortages.tenant_id', $tenantId)->whereIn('o.id', $orders->modelKeys())
+            ->where('execution_unit_shortages.status', ExecutionUnitShortage::STATUS_OPEN)
+            ->groupBy('o.line_id')->selectRaw('o.line_id, count(distinct execution_unit_shortages.serial_unit_id) as units, count(*) as total')
+            ->toBase()->get()->keyBy('line_id');
 
         $metrics = $lines->map(fn (Line $line) => $this->lineMetrics(
             $line, $day, $shiftName, $staffing->get($line->id, collect()),
             $stations->get($line->id, collect()), $ordersByLine->get($line->id, collect()),
             $holdsByLine->get($line->id, collect()), $alertsByLine->get($line->id, collect()),
-        ));
+        ) + [
+            'open_shortages_units' => (int) ($shortages->get($line->id)?->units ?? 0),
+            'open_shortages_count' => (int) ($shortages->get($line->id)?->total ?? 0),
+        ]);
         $summary = ['line_count' => $lines->count(), 'active_holds_count' => $holds->count(), 'active_alerts_count' => $alerts->count()];
         foreach (['planned_output', 'good_output_today', 'ng_or_held_count', 'wip_units_count', 'planned_headcount', 'actual_headcount',
-            'active_stations_count', 'total_stations_count'] as $key) {
+            'active_stations_count', 'total_stations_count', 'open_shortages_units', 'open_shortages_count'] as $key) {
             $summary[$key] = $metrics->sum($key);
         }
         foreach (['recorded', 'crew_adjusted'] as $kind) {

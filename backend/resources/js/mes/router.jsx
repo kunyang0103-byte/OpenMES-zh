@@ -11,7 +11,6 @@ import MesShell from './layouts/MesShell.jsx';
 
 const LoginPage = lazy(() => import('./pages/LoginPage.jsx'));
 const HomeOverviewPage = lazy(() => import('./pages/home/HomeOverviewPage.jsx'));
-const AndonPage = lazy(() => import('./pages/andon/AndonPage.jsx'));
 const TerminalPage = lazy(() => import('./pages/terminal/TerminalPage.jsx'));
 const IpqcTabletPage = lazy(() => import('./pages/quality/IpqcTabletPage.jsx'));
 const WallboardPage = lazy(() => import('./pages/wallboard/WallboardPage.jsx'));
@@ -32,7 +31,6 @@ const domainRoutes = [
     [pages.order, lazy(() => import('./pages/orders/OrderTravelerPage.jsx'))],
     [pages.preassembly, lazy(() => import('./pages/preassembly/PreassemblyPage.jsx'))],
     [pages.lineside, lazy(() => import('./pages/lineside/LinesideWarehousePage.jsx'))],
-    [pages.andon, AndonEntry],
     [pages.connectivity, lazy(() => import('./pages/connectivity/ConnectivityPage.jsx'))],
     [pages.quality, lazy(() => import('./pages/quality/QualityPage.jsx'))],
     [pages.shipping, lazy(() => import('./pages/shipping/ShippingPage.jsx'))],
@@ -99,11 +97,6 @@ function Workspace() {
 
 function RouteContent({ children }) {
     return <Suspense fallback={<Loading />}>{children}</Suspense>;
-}
-
-function AndonEntry() {
-    const { user } = useAuth();
-    return <AndonPage user={user} />;
 }
 
 function TerminalEntry() {

@@ -4,6 +4,7 @@ namespace App\Services\Traceability;
 
 use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\Pallet;
@@ -16,6 +17,7 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\LinesideWarehouseService;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
@@ -643,6 +645,9 @@ class SerialTraceService
                 if (($componentUnit->extra_data['received_lot_id'] ?? null) !== $sourceLot) {
                     throw new BindingException(__('The component lot changed while it was scanned. Scan the component again.'));
                 }
+                if ($sourceLot && app(LotSerialRegistry::class)->isQuarantined($componentUnit)) {
+                    throw new BindingException('该零件序列号已隔离、报废或退回供应商，不能安装。');
+                }
                 // A sub-assembly that is held, scrapped or gone does not go into a product.
                 if (in_array($componentUnit->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)
                     || \App\Services\Quality\MaterialLotStopService::holds($componentUnit)
@@ -1026,6 +1031,13 @@ class SerialTraceService
                     ->where(fn ($query) => $query->where('removed_component_id', $component->id)
                         ->orWhere('replacement_binding_id', $component->id)->orWhereJsonContains('replacement_binding_ids', $component->id))
                     ->exists(), '已登记坏件或复装的物料不能撤销误扫。');
+                $credited = ExecutionUnitShortage::where('tenant_id', $operator->tenant_id)
+                    ->whereIn('card_id', DB::table('execution_cards')->where('serial_unit_id', $parent->id)->select('id'))
+                    ->where('status', '!=', ExecutionUnitShortage::STATUS_CANCELLED)->whereNotNull('resolution_binding_ids')
+                    ->get(['resolution_binding_ids'])->contains(fn (ExecutionUnitShortage $row) => in_array(
+                        $component->id, array_map('intval', $row->resolution_binding_ids ?? []), true
+                    ));
+                Execution::require(! $credited, '已用于补齐欠料的物料不能撤销误扫。');
                 if ($parent->workOrder?->execution_release_id && $component->batch_step_id) {
                     $card = Execution::card($parent);
                     $number = $parent->batch->steps()->findOrFail($component->batch_step_id)->step_number;

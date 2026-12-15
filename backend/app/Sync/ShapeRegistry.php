@@ -171,7 +171,7 @@ class ShapeRegistry
         'lot_sequences' => [
             'table' => 'lot_sequences',
             'tabs' => ['production'],
-            'columns' => ['id', 'name', 'product_type_id', 'purpose', 'prefix', 'suffix', 'pattern', 'next_number', 'pad_size', 'year_prefix', 'reset_period', 'created_at', 'updated_at'],
+            'columns' => ['id', 'name', 'product_type_id', 'material_id', 'purpose', 'prefix', 'suffix', 'pattern', 'next_number', 'pad_size', 'year_prefix', 'reset_period', 'created_at', 'updated_at'],
         ],
         'pallets' => [
             'table' => 'pallets',

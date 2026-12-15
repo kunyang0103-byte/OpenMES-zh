@@ -6,11 +6,52 @@ use App\Models\ExecutionStationException;
 use App\Services\Execution\StationBadgeAccess;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\ValidationException;
 
 class StationTerminalWorkRequest extends FormRequest
 {
+    protected function prepareForValidation(): void
+    {
+        if ($this->routeIs('mes-inline.label-reprint')) {
+            if (array_intersect(['badge_code', 'signer_badge', 'quality_credential'], array_keys($this->query()))) {
+                throw ValidationException::withMessages(['badge_code' => '工牌和个人凭据只能通过请求正文提交。']);
+            }
+            if ($this->has('signer_badge')) {
+                $this->mergeIfMissing(['badge_code' => $this->input('signer_badge')]);
+            }
+            $this->merge([
+                'unit_id' => $this->input('unit_id', $this->input('serial_unit_id', $this->input('unit'))),
+                'request_key' => $this->header('Idempotency-Key') ?? $this->input('operation', $this->input('request_key')),
+            ]);
+        }
+    }
+
     public function messages(): array
     {
+        if ($this->routeIs('mes-inline.label-reprint')) {
+            return [
+                'unit_id.*' => '请选择要补打标签的设备。',
+                'station_id.*' => '请选择当前终端绑定的工位。',
+                'mode.*' => '请选择原标签可读或不可读。',
+                'scan.*' => '请扫描损坏标签上仍可识读的原 SN。',
+                'reason.*' => '请填写补打原因，最多 500 个字符。',
+                'evidence.*' => '请填写核实原 SN 的依据，最多 500 个字符。',
+                'request_key.*' => '补打请求编号无效，请重新提交。',
+                'badge_code.*' => '请刷主管或质量员的有效工牌。',
+                'quality_method.*' => '请选择使用签名 PIN 或密码核验次签人。',
+                'quality_credential.*' => '请输入次签人的有效签名 PIN 或密码。',
+            ];
+        }
+        if ($this->input('kind') === 'cancel_misscan') {
+            return [
+                'operation.*' => '操作编号无效，请刷新工位后重试。',
+                'unit.*' => '请选择要撤销误扫的设备。',
+                'step.*' => '请选择有效的工序。',
+                'cycle.*' => '请提供有效的工序轮次。',
+                'release.*' => '请提供有效的工艺发布版本。',
+                'reason.*' => '撤销原因最多 500 个字符。',
+            ];
+        }
         if (! $this->routeIs('station-terminal.exceptions.*')) {
             return [];
         }
@@ -33,6 +74,18 @@ class StationTerminalWorkRequest extends FormRequest
     public function rules(): array
     {
         return match ($this->route()->getName()) {
+            'mes-inline.label-reprint' => [
+                'unit_id' => 'required|integer|min:1|max:9007199254740991',
+                'station_id' => 'sometimes|integer|min:1|max:9007199254740991',
+                'mode' => 'required|in:readable,unreadable',
+                'scan' => 'required_if:mode,readable|nullable|string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH,
+                'reason' => 'required|string|max:500',
+                'evidence' => 'required_if:mode,unreadable|nullable|string|max:500',
+                'request_key' => 'required|uuid',
+                'badge_code' => ['required_if:mode,unreadable', 'prohibited_unless:mode,unreadable', ...StationBadgeAccess::CODE_RULES],
+                'quality_method' => 'required_if:mode,unreadable|prohibited_unless:mode,unreadable|in:pin,password',
+                'quality_credential' => 'required_if:mode,unreadable|prohibited_unless:mode,unreadable|string|max:512',
+            ],
             'station-terminal.exceptions.open' => [
                 'operation' => 'required|uuid',
                 'category' => ['required', 'in:'.implode(',', ExecutionStationException::CATEGORIES)],
@@ -105,6 +158,7 @@ class StationTerminalWorkRequest extends FormRequest
                 'code' => ['sometimes', 'nullable', 'string', 'max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH]],
             'material' => [...$context, 'code' => 'required|string|max:100', 'quantity' => 'required|numeric|decimal:0,4|min:0.0001|max:999999999',
                 'substitute_approval_id' => 'sometimes|nullable|integer|min:1'],
+            'cancel_misscan' => [...$context, 'reason' => 'sometimes|nullable|string|max:500'],
             'unbind_mistake' => [...$context, 'component_id' => $id, 'reason' => 'sometimes|nullable|string|max:500'],
             'store' => [...$context, 'code' => 'required|string|max:100'],
             'manual', 'legacy_manual' => [...$context, ...$checks, 'records' => 'sometimes|array|max:16', 'records.*' => 'required|string|max:250'],

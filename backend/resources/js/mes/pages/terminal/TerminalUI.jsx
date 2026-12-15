@@ -3,7 +3,10 @@ import { motion, useReducedMotion } from 'motion/react';
 import Button from '../../components/ui/Button.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { AnimatedModal } from '../../components/MotionPrimitives.jsx';
-import { fetchDocument, quick } from './terminalApi.js';
+import { api } from '../../lib/api.js';
+import { usePolledResource } from '../../lib/realtime.js';
+import { fetchDocument, inlineRoot, payload, quick, stationHeaders } from './terminalApi.js';
+import { playScanTone } from './scanAudio.js';
 
 export const StationFeedback = createContext(null);
 
@@ -26,6 +29,96 @@ export function StationModal({ children, ...props }) {
     return <AnimatedModal {...props}>{props.open && <DialogBody>{children}</DialogBody>}</AnimatedModal>;
 }
 
+function useInlineOptions(path, version) {
+    const { session } = useContext(StationFeedback);
+    const sessionId = session?.worker?.session_id;
+    const resource = usePolledResource(async ({ signal }) => payload(await api(inlineRoot + path, {
+        headers: stationHeaders(session), cache: 'no-store', signal,
+    })), { enabled: Boolean(path && sessionId), deps: [sessionId, path, version], intervalMs: 0 });
+    useEffect(() => { if (resource.error) playScanTone('error'); }, [resource.error]);
+    return resource;
+}
+
+export function useBadPartOptions(orderId, unitJob, version) {
+    const query = new URLSearchParams({ work_order_id: orderId });
+    if (unitJob?.unit && unitJob.step) {
+        query.set('unit_id', unitJob.unit);
+        query.set('step', unitJob.step);
+    }
+    const options = useInlineOptions(orderId ? '/bad-parts/options?' + query : null, version);
+    const installedComponents = (options.data?.installed_components ?? []).filter((row) =>
+        Number(row.serial_unit_id) === Number(unitJob?.unit) && Number(row.step_no) === Number(unitJob?.step));
+    return { ...options, installedComponents };
+}
+
+export function useDefectCodes() {
+    const resource = useInlineOptions('/defect-codes');
+    const rows = resource.data?.defect_codes ?? resource.data;
+    const codes = Array.isArray(rows) ? rows.filter((row) => row.is_active !== false && row.is_active !== 0) : null;
+    return { ...resource, codes, ready: Boolean(codes && !resource.loading && !resource.error) };
+}
+
+export function DefectCodeField({ resource }) {
+    if (resource.loading && !resource.codes) return <p role="status">正在读取缺陷代码…</p>;
+    if (resource.error || !resource.codes) return <InlineAlert tone="danger"
+        actions={<Button variant="secondary" onClick={resource.refresh}>重新读取</Button>}>
+        {resource.error?.message || '无法读取缺陷代码。'}
+    </InlineAlert>;
+    if (!resource.codes.length) return <p className="mes-muted">暂无启用的缺陷代码。</p>;
+    return <label className="st-field">缺陷代码
+        <select name="defect_code_id" required defaultValue="">
+            <option value="">请选择缺陷代码</option>
+            {resource.codes.map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}
+        </select>
+    </label>;
+}
+
+// Older station sessions do not expose the authorization flags. In that case
+// the worker may request self-approval, which the server must still verify.
+export function ApprovalFields({ worker, permission, forceSecondary = false }) {
+    const [self, setSelf] = useState(false);
+    const [method, setMethod] = useState('pin');
+    const permitted = worker?.[permission] ?? (worker?.can_supervise || worker?.can_quality);
+    if (!forceSecondary && permitted) return <p className="mes-muted">由当前上岗人员授权，系统将核验权限。</p>;
+    const optional = !forceSecondary && permitted == null;
+    return <fieldset className="st-stack st-subpanel">
+        <legend>主管或质量员核验</legend>
+        {optional && <label className="st-check"><input type="checkbox" checked={self}
+            onChange={(event) => setSelf(event.target.checked)} />本人有主管或质量权限，使用当前工牌授权</label>}
+        {(!optional || !self) && <>
+            <label className="st-field">主管或质量员工牌
+                <input name="badge_code" type="password" required autoComplete="off" maxLength={100}
+                    onKeyDown={(event) => {
+                        if (event.key !== 'Enter') return;
+                        event.preventDefault();
+                        event.currentTarget.form.elements.quality_credential.focus();
+                    }} />
+            </label>
+            <div className="st-fields">
+                <label className="st-field">核验方式
+                    <select name="quality_method" value={method} onChange={(event) => setMethod(event.target.value)}>
+                        <option value="pin">个人 PIN</option><option value="password">个人密码</option>
+                    </select>
+                </label>
+                <label className="st-field">{method === 'pin' ? '车间签名 PIN（4–8 位数字）' : '个人密码'}
+                    <input key={method} type="password" name="quality_credential" autoComplete="off" required
+                        maxLength={method === 'pin' ? 8 : 512} inputMode={method === 'pin' ? 'numeric' : undefined}
+                        pattern={method === 'pin' ? '[0-9]{4,8}' : undefined} />
+                </label>
+            </div>
+        </>}
+    </fieldset>;
+}
+
+export function takeApproval(form) {
+    const { badge_code, quality_method, quality_credential } = form.elements;
+    if (!badge_code) return {};
+    const credentials = { badge_code: badge_code.value.trim(), quality_method: quality_method.value, quality_credential: quality_credential.value };
+    badge_code.value = '';
+    quality_credential.value = '';
+    return credentials;
+}
+
 export function useCountdown(expiresAt) {
     const [now, setNow] = useState(Date.now);
     useEffect(() => {
@@ -44,7 +137,7 @@ export function countdownText(seconds) {
 export function useObjectUrl(blob) {
     const [current, setCurrent] = useState(null);
     useEffect(() => {
-        if (!blob) return;
+        if (!blob || !URL.createObjectURL) return;
         const url = URL.createObjectURL(blob);
         setCurrent({ blob, url });
         return () => URL.revokeObjectURL(url);

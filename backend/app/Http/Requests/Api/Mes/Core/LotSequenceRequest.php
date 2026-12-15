@@ -27,7 +27,14 @@ class LotSequenceRequest extends CoreRequest
     {
         $purpose = Rule::in(LotSequence::PURPOSES);
         $resetPeriod = Rule::in(LotSequence::RESET_PERIODS);
-        $product = ['nullable', 'integer', 'min:1'];
+        $scope = [
+            'product_type_id' => ['nullable', 'integer', 'min:1', 'prohibited_if:purpose,material_serial'],
+            'material_id' => ['nullable', 'integer', 'min:1', 'prohibited_unless:purpose,material_serial'],
+        ];
+        // A filter can omit the purpose. A partial update inherits it from the locked rule.
+        if (! $this->filled('purpose') && $this->routeIs('mes.core.settings.lot-sequences.index', 'mes.core.settings.lot-sequences.update')) {
+            $scope['material_id'] = ['nullable', 'integer', 'min:1', 'prohibits:product_type_id'];
+        }
         $pattern = ['nullable', 'string', 'max:100', new ValidLotPattern('zh-CN')];
         $prefix = ['nullable', 'string', 'max:20'];
         $suffix = ['nullable', 'string', 'max:20'];
@@ -38,8 +45,8 @@ class LotSequenceRequest extends CoreRequest
             'mes.core.settings.lot-sequences.index' => [
                 ...$this->pageRules(),
                 'purpose' => ['sometimes', 'nullable', $purpose],
-                'product_type_id' => ['sometimes', ...$product],
-                'scope' => ['sometimes', 'nullable', Rule::in(['all', 'global', 'product'])],
+                ...$scope,
+                'scope' => ['sometimes', 'nullable', Rule::in(['all', 'global', 'product', 'material'])],
             ],
             'mes.core.settings.lot-sequences.preview' => [
                 'pattern' => $pattern,
@@ -48,11 +55,12 @@ class LotSequenceRequest extends CoreRequest
                 'pad_size' => ['nullable', ...$padSize],
                 'year_prefix' => ['nullable', 'boolean'],
                 'next_number' => ['nullable', ...$nextNumber],
-                'product_type_id' => $product,
+                'purpose' => ['nullable', $purpose],
+                ...$scope,
             ],
             'mes.core.settings.lot-sequences.store' => [
                 'name' => ['required', 'string', 'max:50'],
-                'product_type_id' => $product,
+                ...$scope,
                 'purpose' => ['nullable', $purpose],
                 'pattern' => $pattern,
                 'prefix' => ['required_without:pattern', ...$prefix],
@@ -64,7 +72,7 @@ class LotSequenceRequest extends CoreRequest
             ],
             'mes.core.settings.lot-sequences.update' => [
                 'name' => ['sometimes', 'required', 'string', 'max:50'],
-                'product_type_id' => ['sometimes', ...$product],
+                ...$scope,
                 'purpose' => ['sometimes', 'required', $purpose],
                 'pattern' => ['sometimes', ...$pattern],
                 'prefix' => ['sometimes', ...$prefix],
@@ -86,6 +94,11 @@ class LotSequenceRequest extends CoreRequest
             'name.max' => '规则名称不能超过 50 个字符。',
             'product_type_id.integer' => '请选择有效的产品。',
             'product_type_id.min' => '请选择有效的产品。',
+            'product_type_id.prohibited_if' => '原料核心件序列号规则不能指定产品。',
+            'material_id.integer' => '请选择有效的物料。',
+            'material_id.min' => '请选择有效的物料。',
+            'material_id.prohibited_unless' => '只有原料核心件序列号规则可以指定物料。',
+            'material_id.prohibits' => '不能同时指定产品和物料。',
             'pattern.string' => '编码模板必须为文本。',
             'pattern.max' => '编码模板不能超过 100 个字符。',
             'prefix.required_without' => '请填写前缀，或输入包含 [seq] 的编码模板。',
