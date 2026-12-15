@@ -23,7 +23,11 @@ use Illuminate\Validation\ValidationException;
 
 class MaterialVoucherService
 {
-    public function __construct(private MaterialHandoffService $handoff, private SubstituteApprovals $substitutes) {}
+    public function __construct(
+        private MaterialHandoffService $handoff,
+        private SubstituteApprovals $substitutes,
+        private LotSerialRegistry $registry,
+    ) {}
 
     public function ensureReleaseVoucher(WorkOrder $wo, ?User $actor = null): ?Voucher
     {
@@ -141,6 +145,7 @@ class MaterialVoucherService
                     $this->issueLine($voucher, $line, [
                         'lot' => $item['lot'] ?? null, 'quantity' => $item['quantity'] ?? null,
                         'reference' => $baseReference.'-'.$seq, 'substitute_approval_id' => $item['substitute_approval_id'] ?? null,
+                        'serials' => $item['serials'] ?? [],
                     ], $issuer);
                 } catch (ValidationException $exception) {
                     $message = collect($exception->errors())->flatten()->first();
@@ -168,8 +173,10 @@ class MaterialVoucherService
         $reference = trim((string) ($payload['reference'] ?? Str::ulid()));
         Execution::require($reference !== '', 'Provide a valid dispatch reference.');
         $approvalId = isset($payload['substitute_approval_id']) ? (int) $payload['substitute_approval_id'] : null;
+        $serials = $payload['serials'] ?? [];
+        Execution::require(is_array($serials), '请按列表录入零件序列号。');
 
-        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $issuer) {
+        return app(LinesideWarehouseService::class)->transaction(function () use ($voucher, $line, $quantity, $lotCode, $reference, $approvalId, $serials, $issuer) {
             [$order, $voucher] = $this->lockVoucher($voucher, $issuer);
             $line = $voucher->lines()->where('tenant_id', $issuer->tenant_id)->lockForUpdate()->findOrFail($line->id);
             $reference = $voucher->voucher_no.'/'.$line->line_no.'/'.$reference;
@@ -178,6 +185,10 @@ class MaterialVoucherService
             if ($prior) {
                 abort_unless($prior->voucher_line_id === $line->id, 409);
                 $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId, $voucher->execution_release_id, $line);
+                $lot = MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode)->lockForUpdate()->first();
+                if ($lot) {
+                    $this->registry->assertReplayMatches($lot, $prior->id, $serials);
+                }
 
                 return $line;
             }
@@ -199,8 +210,13 @@ class MaterialVoucherService
             Execution::require($issued->plus($equivalent)->isLessThanOrEqualTo($this->requestedDecimilliunits($line)),
                 'The issue quantity exceeds the outstanding voucher line quantity.');
 
+            $lot->loadMissing('material');
+            $toRegister = $this->registry->prepareForIssue($lot, $line, $quantity, $serials);
             $transfer = $this->handoff->dispatch($order, $lotCode, $quantity, $reference, $issuer, $approvalId,
                 $voucher->execution_release_id, $line->setRelation('voucher', $voucher));
+            if ($toRegister !== []) {
+                $this->registry->registerForIssue($lot, $line, $transfer->id, $revision, $toRegister);
+            }
             $line->update([
                 'linked_transfer_ids' => [...($line->linked_transfer_ids ?? []), $transfer->id],
                 'linked_stock_document_ids' => [...($line->linked_stock_document_ids ?? []), $transfer->stock_document_id],

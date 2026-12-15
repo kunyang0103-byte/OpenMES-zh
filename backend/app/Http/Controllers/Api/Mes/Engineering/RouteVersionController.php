@@ -22,6 +22,7 @@ use App\Services\Execution\RouteDesignService;
 use App\Services\Execution\RouteGraph;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
+use App\Services\Material\TemplateBomSyncService;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Http\JsonResponse;
@@ -179,7 +180,7 @@ class RouteVersionController extends Controller
 
     public function save(RouteRequest $request, ProductRevision $revision): JsonResponse
     {
-        return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor) use ($request) {
+        return $this->withDraft($request, $revision, function (ProductRevision $revision, object $draft, User $actor, ?ProcessTemplate $lockedTemplate) use ($request) {
             $requestId = $request->validated('request_id') ?? (string) Str::ulid();
             $identity = $this->receiptIdentity($revision, $actor, $requestId);
             if (DB::table('mes_route_save_receipts')->where($identity)->exists()) {
@@ -194,12 +195,18 @@ class RouteVersionController extends Controller
                 'draft' => $this->draft($saved),
                 'save' => $receipt,
             ];
+            if ($lockedTemplate) {
+                $data['template_bom_sync'] = app(TemplateBomSyncService::class)->syncFromSnapshot(
+                    $lockedTemplate, $revision, $saved->source, $saved->source === 'trial' ? 0 : null,
+                    mode: 'merge', allowEmpty: true,
+                );
+            }
             if ($this->workspaceRoute($request)) {
                 $data['inspection'] = $this->inspect($revision, $saved, $actor);
             }
 
             return Api::ok($data);
-        });
+        }, lockTemplate: $request->boolean('sync_template_bom'));
     }
 
     public function receipt(Request $request, ProductRevision $revision, string $requestId): JsonResponse
@@ -377,13 +384,19 @@ class RouteVersionController extends Controller
         ];
     }
 
-    private function withDraft(RouteRequest $request, ProductRevision $revision, Closure $mutation): JsonResponse
+    private function withDraft(RouteRequest $request, ProductRevision $revision, Closure $mutation, bool $lockTemplate = false): JsonResponse
     {
         $actor = $request->user();
 
-        return DB::transaction(function () use ($actor, $request, $revision, $mutation) {
+        return DB::transaction(function () use ($actor, $request, $revision, $mutation, $lockTemplate) {
+            $lockedTemplate = $lockTemplate && $revision->process_template_id
+                ? ProcessTemplate::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($revision->process_template_id)
+                : null;
             $revision = $this->lockRevision($revision, $actor);
-            $this->template($revision, $actor);
+            $template = $this->template($revision, $actor);
+            if ($lockTemplate && $template?->id !== $lockedTemplate?->id) {
+                return Api::error(409, 'STATE_CONFLICT', '产品版本关联的工艺模板已变更，请刷新后重试。');
+            }
             $draft = RouteDesignService::versions($revision->id)->where('version', 0)->lockForUpdate()->first();
             if (! $draft || ! hash_equals($draft->edit_token, $request->validated('token'))) {
                 return $this->conflict($draft);
@@ -392,7 +405,7 @@ class RouteVersionController extends Controller
                 return Api::error(409, 'STATE_CONFLICT', 'Only released product revisions can change a route draft.');
             }
 
-            return $mutation($revision, $draft, $actor);
+            return $mutation($revision, $draft, $actor, $lockedTemplate);
         });
     }
 

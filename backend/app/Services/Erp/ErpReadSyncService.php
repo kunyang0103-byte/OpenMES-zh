@@ -8,12 +8,14 @@ use App\Http\Requests\Api\V1\Erp\ImportMaterialLotsRequest;
 use App\Http\Requests\Api\V1\Erp\ImportStockRequest;
 use App\Models\ExecutionErpSyncRun;
 use App\Models\Material;
+use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\PurchaseReceipt;
 use App\Models\Tenant;
 use App\Services\Execution\ErpSnapshotStatus;
 use App\Services\Execution\Execution;
+use App\Services\Material\TemplateBomSyncService;
 use App\Support\TenantContext;
 use DomainException;
 use Illuminate\Support\Arr;
@@ -330,7 +332,13 @@ class ErpReadSyncService
                 $counts['bom']['skipped']++;
             } else {
                 $counts['bom']['imported']++;
+                // Lock the template before the insert takes a foreign-key lock on the revision.
+                $template = $rev->process_template_id ? ProcessTemplate::where('tenant_id', $tenant)
+                    ->where('product_type_id', $rev->product_type_id)->lockForUpdate()->find($rev->process_template_id) : null;
                 DB::table('execution_boms')->insert(['product_revision_id' => $rev->id, 'source_ref' => $bom['source_ref'], 'snapshot_at' => $at, 'materials' => Execution::json($items)]);
+                if ($template) {
+                    app(TemplateBomSyncService::class)->syncFromErpRowsIfEmpty($template, $items);
+                }
             }
         }
     }

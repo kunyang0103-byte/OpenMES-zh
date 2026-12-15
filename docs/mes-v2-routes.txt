@@ -308,6 +308,7 @@ POST /api/mes/v1/engineering/standard-actions/{segment}/versions App\Http\Contro
 POST /api/mes/v1/engineering/templates/{template}/bom App\Http\Controllers\Api\Mes\Engineering\BomController@store
 POST /api/mes/v1/engineering/templates/{template}/bom/import App\Http\Controllers\Api\Mes\Engineering\BomController@commitImport
 POST /api/mes/v1/engineering/templates/{template}/bom/import-preview App\Http\Controllers\Api\Mes\Engineering\BomController@previewImport
+POST /api/mes/v1/engineering/templates/{template}/bom/sync-from-snapshot App\Http\Controllers\Api\Mes\Engineering\BomController@syncFromSnapshot
 POST /api/mes/v1/engineering/templates/{template}/toggle-active App\Http\Controllers\Api\Mes\Engineering\ProductController@templateToggle
 POST /api/mes/v1/engineering/unit-aliases App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController@storeUnitAlias
 POST /api/mes/v1/engineering/workstations App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@stationStore

@@ -58,6 +58,7 @@ Route::prefix('api/mes/v1/engineering')
             Route::get('templates/{template}/bom/snapshots', 'snapshots')->middleware(EngineeringEndpoint::class.':route');
             Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {
                 Route::post('templates/{template}/bom', 'store');
+                Route::post('templates/{template}/bom/sync-from-snapshot', 'syncFromSnapshot');
                 Route::match(['put', 'patch'], 'templates/{template}/bom/{item}', 'update');
                 Route::delete('templates/{template}/bom/{item}', 'destroy');
                 Route::post('bom-import/preview', 'previewImport');

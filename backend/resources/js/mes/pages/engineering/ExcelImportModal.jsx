@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileSpreadsheet } from 'lucide-react';
 import { AnimatedModal, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
@@ -98,6 +98,12 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
 
     const [confirmed, setConfirmed] = useState(false);
     const needsConfirmation = tab === 'picking' && design?.source === 'erp';
+    const emptyTemplate = (data?.template_bom?.length ?? 0) === 0;
+    const [syncTemplateBom, setSyncTemplateBom] = useState(emptyTemplate);
+
+    useEffect(() => {
+        if (open && tab === 'picking') setSyncTemplateBom(emptyTemplate);
+    }, [open, tab, emptyTemplate]);
 
     async function handleParse(event) {
         event.preventDefault();
@@ -170,7 +176,7 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
 
         if (tab === 'picking') {
             const { steps, bom, added, updated, unmatched, consumables } = mergePicking(design, sheet, data?.materials ?? []);
-            onApply((current) => ({ ...current, source: 'trial', bom, steps }));
+            onApply((current) => ({ ...current, source: 'trial', bom, steps }), { syncTemplateBom });
             setNotice(`已导入「${sheet.name}」：新增 ${added} 项，更新 ${updated} 项，未匹配 ${unmatched} 项，写入辅料清单 ${consumables} 项。`);
             return;
         }
@@ -231,6 +237,10 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
                         <Button type="submit" disabled={!file || busy}><FileSpreadsheet size={16} />{busy ? '正在解析…' : '解析预览'}</Button>
                     </div>
                 </form>
+                {tab === 'picking' && <label className="rd-check">
+                    <input type="checkbox" checked={syncTemplateBom} onChange={(event) => setSyncTemplateBom(event.target.checked)} />
+                    保存草稿时同步导入明细到模板 BOM
+                </label>}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
                 {preview && <div className="rd-box rd-fields">

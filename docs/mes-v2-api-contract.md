@@ -127,6 +127,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | PATCH | `/templates/{id}/bom/{item}` | `Patch<BomInput>` | `BomItem` |
 | DELETE | `/templates/{id}/bom/{item}` | — | `{id:Id,deleted:true}` |
 | GET | `/templates/{id}/bom/snapshots` | — | `{execution_boms:ErpSnapshot[],trial_route_boms:TrialSnapshot[]}` |
+| POST | `/templates/{id}/bom/sync-from-snapshot` | `BomSnapshotSyncInput` | `BomSnapshotSyncResult` |
 | POST | `/templates/{id}/bom/import-preview` | multipart `{file:File}` · CSV, XLSX or XLS, up to 10 MiB | `{template_id:Id,token:Token\|null,expires_at:Time\|null,rows:BomImportRow[],can_import:boolean}` |
 | POST | `/templates/{id}/bom/import` | `Key`, `{token:Token}` | `{created:Count,updated:Count,items:BomItem[]}` |
 | GET | `/lines` | `List & {is_active?:boolean}` | `Page<Line>` |
@@ -151,7 +152,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | GET | `/routes/{revision}` | `{version?:Count}` | `RouteView & RouteOptions` with workspace references |
 | GET | `/routes/{revision}/options` | — | `RouteOptions` |
 | POST | `/revisions/{id}/route/draft` | `{version?:Id}` · source published version, defaults to latest, then template seed | `Draft` · 201 |
-| PUT | `/revisions/{id}/route/draft` | `{token:ULID,request_id:S(64),design:RouteDesign}` | `{draft:Draft,save:{request_id:S(64),previous_token:ULID,token:ULID}}` |
+| PUT | `/revisions/{id}/route/draft` | `{token:ULID,request_id:S(64),design:RouteDesign,sync_template_bom?:boolean}` | `{draft:Draft,save:{request_id:S(64),previous_token:ULID,token:ULID},template_bom_sync?:TemplateBomSyncSummary}` |
 | GET | `/revisions/{id}/route/draft/receipts/{request_id}` | — | `SaveReceipt` |
 | DELETE | `/revisions/{id}/route/draft` | `{token:ULID}` | `{revision_id:Id,draft:null}` |
 | POST | `/revisions/{id}/route/validate` | `{design:RouteDesign}` | `RouteInspection` |
@@ -191,9 +192,15 @@ BomItem = {id:Id,process_template_id:Id,material_id:Id|null,product_type_id:Id|n
            quantity_per_unit:BomQuantity,per:BomBasis,scrap_percentage:number,consumed_at:"start"|"during"|"end",
            supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode,sort_order:Count,notes:string|null}
 BomImportRow = {row:Id,action:"create"|"update"|"error",item:BomInput|null,errors:Record<string,string[]>}
+ErpSnapshotRow = FrozenBom & {code:string|null,name:string|null,tracking_type:TrackingType|null}
 ErpSnapshot = {revision_id:Id,revision_code:string,source:"erp",label:string,read_only:true,
-               source_ref:string,snapshot_at:Time,rows:FrozenBom[]}
-TrialSnapshot = {revision_id:Id,revision_code:string,source:"trial",label:string,version:Count,rows:RouteBom[]|FrozenBom[]}
+               source_ref:string,snapshot_at:Time,rows:ErpSnapshotRow[]}
+TrialSnapshotRow = (RouteBom|FrozenBom) & {code:string|null,name:string|null,step:Id|null,step_name:string|null,tracking_type:TrackingType|null,supply_mode:SupplyMode}
+TrialSnapshot = {revision_id:Id,revision_code:string,source:"trial",label:string,version:Count,rows:TrialSnapshotRow[]}
+BomSnapshotSyncInput = {source:"erp"|"trial",revision_id:Id,version?:Count|null,mode?:"merge"|"replace"}
+TemplateBomSyncSummary = {created:Count,updated:Count,removed:Count,skipped:{missing_material:Count,cycle:Count,zero_qty:Count},
+                          source:"erp"|"trial",revision_id:Id,version:Count|null,source_label:string,synced_ids:Id[]}
+BomSnapshotSyncResult = TemplateBomSyncSummary & {items:BomItem[]}
 LineInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean,planning_efficiency_pct?:number|null}
 Line = {id:Id,code:string,name:string,description:string|null,is_active:boolean,planning_efficiency_pct:number|null}
 StationInput = {code:S(50),name:S(255),is_active?:boolean,workstation_type_id?:Id|null,capability_ids?:Id[]}
@@ -261,6 +268,8 @@ Template BOM rows store an optional `supply_mode`. `factory_bind` requires facto
 Base BOM spreadsheets support `material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes` plus `consumed_at` and `sort_order`. Supply exactly one component code and a quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. A blank or omitted `supply_mode` preserves the current setting on update and selects automatic mode on creation. An invalid choice populates `rows[].errors.supply_mode` and sets `can_import:false`. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. A concurrent change to the template, including a change to supply mode alone, invalidates the preview with 409 `STALE_PREVIEW`. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM preview and commit](../backend/app/Http/Controllers/Api/Mes/Engineering/BomController.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php)
 
 The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. Seeding an ERP draft or switching to ERP copies only explicit non-default presets. An omitted route or snapshot `supply_mode` means `factory_bind` and requires a positive quantity. These reference fields leave the frozen BOM schema and quality fingerprint unchanged.
+
+`GET /templates/{id}/bom/snapshots` resolves `code`, `name`, `step`, `step_name` and `tracking_type` on both ERP and trial route BOM snapshot rows. `POST /templates/{id}/bom/sync-from-snapshot` requires `execution.engineer` or both `tab:product_engineering` and `execution.quality`, locks the template and verifies the target `revision_id` belongs to the template in the same tenant, aggregates duplicate `material_id` occurrences across steps (summing quantity, clearing conflicting `template_step_id` to `null` and keeping the strictest `supply_mode`), and updates `bom_items`. `mode="replace"` soft-deletes stale material rows while preserving sub-product (`product_type_id`) rows. Passing `sync_template_bom:true` on `PUT /routes/{revision}/draft` runs a `merge` sync into the linked template inside the same save transaction, and new ERP BOM snapshot imports seed an empty linked template BOM automatically without overwriting existing rows.
 
 Bulk classification and trial material selection prefer an explicit preset over tracking-based suggestions. Engineers can override individual rows. An empty trial BOM can import template materials with their effective modes and match `step_number` to the route step number. Unmatched steps remain unassigned. Imported inactive materials display their original code and name until replaced. Route quantities allow three fractional digits. The editor removes extra trailing zeros when submitting a draft and flags any nonzero fourth digit for review.
 
@@ -367,7 +376,7 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 | GET | `/vouchers/{voucher}/prep-list` | `{mode?:"summary"\|"by_job"\|"by_workstation"}` | `PrepList` |
 | GET | `/vouchers/{voucher}/prep-list/export` | `{mode?:"summary"\|"by_job"\|"by_workstation",format?:"xlsx"\|"csv"}` | XLSX file or UTF-8 CSV with BOM |
 | POST | `/vouchers/{voucher}/batch-issue` | `{reference:S(48),items:BatchIssueItem[]}` | Updated `Voucher` |
-| POST | `/vouchers/{voucher}/lines/{line}/issue` | `{lot:S(100),quantity:Qty+,reference?:S(100),substitute_approval_id?:Id}` | `Voucher` |
+| POST | `/vouchers/{voucher}/lines/{line}/issue` | `{lot:S(100),quantity:Qty+,reference?:S(100),substitute_approval_id?:Id,serials?:S(100)[]}` | `Voucher` |
 | POST | `/vouchers/{voucher}/lines/{line}/receive` | `{transfer_id?:Id,lot:S(100),quantity:Qty,discrepancy_reason?:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{id}/cancel` | `{reason:S(1500)}` | `Voucher` |
 | POST | `/vouchers/{voucher}/erp-voucher` | `{erp_voucher_no?:S(128)\|null,erp_sync_status?:"pending"\|"posted"\|"discrepancy"\|"not_required",erp_notes?:S(1500)\|null}` | `Voucher` |
@@ -404,8 +413,10 @@ VoucherLine = IssueClassification & {id:Id,line_no:Id,material_id:Id,material_co
                qty_requested:Qty,qty_issued:Qty,qty_received:Qty,qty_discrepancy:Qty,qty_written_off:Qty,
                qty_returned:Qty,per_unit_qty:Qty|null,requires_line_sign:boolean,over_issued_qty:Qty,
                available_lots:IssueLot[],execution_transfers:Transfer[]}
-IssueLot = {id:Id,lot_number:string,material_id:Id,revision:string|null,quantity_available:Qty,substitute_approval_ids:Id[]}
-BatchIssueItem = {line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id|null}
+IssueLot = {id:Id,lot_number:string,material_id:Id,revision:string|null,quantity_available:Qty,
+            tracking_type:TrackingType|null,registered_serial_count:Count,free_serial_count:Count,serial_deficit:Count,
+            substitute_approval_ids:Id[]}
+BatchIssueItem = {line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id|null,serials?:S(100)[]}
 Transfer = {id:Id,material_lot_id:Id,lot:string,quantity:Qty,received_qty:Qty|null,supplemented_qty:Qty,
             written_off_qty:Qty,returned_qty:Qty,returnable_qty:number,substitute_approval_id:Id|null,
             stock_document_id:Id,issued_at:Time,signed_at:Time|null,auto_signed:boolean}
@@ -464,6 +475,8 @@ Production requests exclude `supply_mode:"supplier_provided"` rows. For regular 
 `per_unit_qty` gives the material demand for one finished unit when available. On non-emergency vouchers the warehouse can fill one or more sets. Multiply the set count by the per-unit quantity, round to four decimal places and limit the primary issue to the outstanding quantity and available lot stock.
 
 `POST /api/mes/v1/warehouse/vouchers/{voucher}/batch-issue` requires `receiving.receive`. Send a reference prefix and 1–100 selected items. Use the voucher line ID, lot number, positive quantity (number or decimal string with up to four decimal places) and the approved substitution ID when applicable. The server applies the single-line checks to every item in one transaction and returns the updated detail in `data`. A validation error rolls back the batch. Keep the reference and item order unchanged when retrying the same request because the server appends the one-based item position to the reference.
+
+For `factory_bind` lines whose issued lot has `tracking_type:"serial"`, `issue` and `batch-issue` require positive integer quantities and check the lot's usable registered part SN pool (`registered_serial_count`, `free_serial_count`, `serial_deficit`) under the lot lock. When existing free SNs already cover `outstanding_binding + quantity`, `serials` must be omitted or empty; otherwise `serials` must supply the exact missing count of unique, unclaimed part SNs (each at most 100 chars), which are atomically created as `SerialUnit` records linked to `received_lot_id`. Consumable and non-serial lines reject `serials`. On an idempotent retry with the same dispatch `reference`, submitted `serials` must match the original registered SN set regardless of order.
 
 Work-order plan reductions, including reductions and cancellations applied through change requests, lower each `auto_on_release` line's `qty_requested` to the revised plan demand. This also applies to already-issued vouchers and those in `received` status. Posted movements remain intact. The line exposes excess net-issued stock as `over_issued_qty = max(0, qty_issued - qty_written_off - qty_returned - qty_requested)`. Use the production line return workflow for eligible excess stock.
 

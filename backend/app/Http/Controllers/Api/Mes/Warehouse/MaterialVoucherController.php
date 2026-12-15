@@ -13,6 +13,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialPrepListService;
 use App\Services\Execution\MaterialVoucherService;
@@ -490,23 +491,26 @@ class MaterialVoucherController extends Controller
             ->where(fn ($q) => $q->whereNull('expiry_date')->orWhereDate('expiry_date', '>=', today()))
             ->where('quantity_available', '>', 0)->whereNotIn('id', MaterialLotStopService::stoppedLots())
             ->whereHas('material', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
+            ->with('material:id,tracking_type')
             ->withSum(['warehouseStocks as warehouse_balance' => fn ($q) => $q->where('warehouse_stocks.tenant_id', $actor->tenant_id)
                 ->whereColumn('warehouse_stocks.material_id', 'material_lots.material_id')
                 ->whereColumn('warehouse_stocks.warehouse_id', 'material_lots.warehouse_id')], 'quantity')
             ->when($voucher->warehouse_id, fn ($q, $warehouse) => $q->where('warehouse_id', $warehouse))
             ->whereIn('material_id', $lines->pluck('material_id')->merge($approvals->pluck('actual_material_id')))
             ->orderBy('received_at')->orderBy('id')->get()->where('warehouse_balance', '>', 0)->groupBy('material_id');
+        $lots = $candidates->collapse();
+        $pools = app(LotSerialRegistry::class)->poolsForLots($actor->tenant_id, $lots);
         $receipts = \App\Models\PurchaseReceipt::where('tenant_id', $actor->tenant_id)
-            ->whereIn('inspection_id', $candidates->collapse()->pluck('inspection_id')->filter())
+            ->whereIn('inspection_id', $lots->pluck('inspection_id')->filter())
             ->pluck('material_revision', 'inspection_id');
 
-        return $lines->mapWithKeys(function ($line) use ($candidates, $receipts, $approvals) {
+        return $lines->mapWithKeys(function ($line) use ($candidates, $receipts, $approvals, $pools) {
             $approved = $approvals->where('primary_material_id', $line->material_id)
                 ->whereStrict('primary_revision', $line->material_revision)->where('step_no', $line->step_no);
             $matches = $candidates->get($line->material_id, collect())->merge(
                 $approved->pluck('actual_material_id')->unique()->flatMap(fn ($id) => $candidates->get($id, collect())),
             )->unique('id');
-            $lots = $matches->map(function (MaterialLot $lot) use ($line, $receipts, $approved) {
+            $lots = $matches->map(function (MaterialLot $lot) use ($line, $receipts, $approved, $pools) {
                 $revision = $receipts->get($lot->inspection_id) ?? $lot->extra_data['revision'] ?? null;
                 $primary = $lot->material_id === $line->material_id && $revision === $line->material_revision;
                 $substitutes = $approved->where('actual_material_id', $lot->material_id)->whereStrict('actual_revision', $revision)->pluck('id')->values();
@@ -517,6 +521,10 @@ class MaterialVoucherController extends Controller
                 return [
                     ...$lot->only('id', 'lot_number', 'material_id', 'warehouse_id', 'supplier_lot_no'),
                     'quantity_available' => min((float) $lot->quantity_available, (float) $lot->warehouse_balance),
+                    'tracking_type' => $lot->material?->tracking_type,
+                    'registered_serial_count' => $pools[$lot->id]['available_registered'] ?? 0,
+                    'free_serial_count' => $pools[$lot->id]['free_serials'] ?? 0,
+                    'serial_deficit' => $pools[$lot->id]['serial_deficit'] ?? 0,
                     'revision' => $revision, 'substitute_approval_ids' => $substitutes,
                 ];
             })->filter()->values();
