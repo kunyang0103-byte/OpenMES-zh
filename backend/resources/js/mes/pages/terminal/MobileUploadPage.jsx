@@ -111,8 +111,8 @@ export function MobileUploadPage() {
             <header className="mes-page-heading"><Camera size={26} /><h1>上传作业照片</h1></header>
             <Card className="st-stack">
                 {data && <div className="st-stack">
-                    <div className="st-meta"><span>{data.step_label}</span><span>{data.masked_ref}</span></div>
-                    <h2>{data.item_label}</h2>
+                    <div className="st-meta [overflow-wrap:anywhere]"><span>{data.step_label}</span><span>{data.masked_ref}</span></div>
+                    <h2 className="[overflow-wrap:anywhere]">{data.item_label}</h2>
                     <div className="mes-button-row">
                         <Badge tone="teal">剩余 {data.remaining_uploads} 次</Badge>
                         <Badge tone={remaining < 60 ? 'warning' : 'info'}>有效期 {countdownText(remaining)}</Badge>

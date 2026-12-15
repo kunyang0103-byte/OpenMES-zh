@@ -113,7 +113,7 @@ function TerminalSettings() {
     return <div className="mes-stack">
         <ResourceError resource={resource} />
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-        <Card title="工位终端绑定" actions={<MonitorCheck size={20} />}>
+        <Card title="工位终端绑定" className="grid grid-cols-1 gap-3" actions={<MonitorCheck size={20} />}>
             <p className="mes-muted">人员录入、发牌和换牌请前往「车间工人与工牌」。</p>
             <DataTable label="工位终端" columns={stations} rows={data?.stations ?? []} loading={resource.loading} rowKey={(row) => row.station.id} />
         </Card>
@@ -144,7 +144,7 @@ const effectiveLabel = '最终有效权限（含角色继承）';
 function EffectivePermissions({ profile }) {
     if (!profile.effective_permissions) return '未获取权限信息';
     if (!profile.effective_permissions.length) return '暂无模块权限';
-    return <div className="flex min-w-48 flex-wrap gap-1">
+    return <div className="flex min-w-[14rem] max-w-[24rem] flex-wrap gap-1">
         {profile.effective_permissions.map((key) => <Badge key={key} tone="teal">{permissionNames[key] ?? key}</Badge>)}
     </div>;
 }
@@ -263,8 +263,9 @@ function UserSettings() {
     const [saved, setSaved] = useState('');
     const columns = [
         { key: 'id', label: 'ID', numeric: true, value: (row) => `#${row.id}` },
-        { key: 'name', label: '姓名' }, { key: 'username', label: '账号' }, { key: 'email', label: '邮箱', value: (row) => row.email || '—' },
-        { key: 'account_type', label: '类型', value: (row) => row.account_type === 'workstation' ? '工位账号' : row.workbench_login_enabled === false ? '仅工牌' : '工作台账号' },
+        { key: 'name', label: '姓名', nowrap: true }, { key: 'username', label: '账号', nowrap: true },
+        { key: 'email', label: '邮箱', value: (row) => row.email || '—' },
+        { key: 'account_type', label: '类型', nowrap: true, value: (row) => row.account_type === 'workstation' ? '工位账号' : row.workbench_login_enabled === false ? '仅工牌' : '工作台账号' },
         { key: 'roles', label: '角色', value: (row) => row.roles.map(roleLabel).join('、') },
         { key: 'effective_permissions', label: effectiveLabel, sortable: false, render: (row) => <EffectivePermissions profile={row} /> },
         { key: 'line_ids', label: '分配产线', value: (row) => row.lines?.map((line) => `${line.code} · ${line.name}`).join('、') || row.line_ids.join('、') || '—' },
@@ -525,7 +526,7 @@ export default function SettingsPage() {
     return <PageTransition className="mes-stack">
         <header className="mes-page-heading"><h1 className="flex items-center gap-2"><Settings size={24} />系统设置</h1></header>
         {active ? <>
-            <div className="overflow-x-auto"><div className="min-w-max"><AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} /></div></div>
+            <AnimatedTabs id={id} tabs={tabs} label="设置模块" value={active.value} onChange={selectTab} />
             <div role="tabpanel" id={`${id}-panel-${active.value}`} aria-labelledby={`${id}-tab-${active.value}`}>
                 {active.value === 'lot-sequences'
                     ? <LotSequencesTab key={`${productId}:${purpose}:${autoCreate}`} initialProductId={productId} initialPurpose={purpose} autoCreate={autoCreate} />

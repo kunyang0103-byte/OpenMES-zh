@@ -58,7 +58,7 @@
 
 @media (min-width: 1024px) {
     .ipqc-layout { grid-template-columns: minmax(300px, 36%) minmax(0, 1fr); gap: 1rem; }
-    .ipqc-queue { position: sticky; top: .5rem; max-height: calc(100dvh - 1rem); overflow-y: auto; padding: .2rem; }
+    .ipqc-queue { grid-auto-rows: max-content; position: sticky; top: .5rem; max-height: calc(100dvh - 1rem); overflow-y: auto; padding: .2rem; }
 }
 @media (max-width: 1023px) {
     .ipqc[data-view="queue"] .ipqc-detail, .ipqc[data-view="detail"] .ipqc-queue { display: none; }

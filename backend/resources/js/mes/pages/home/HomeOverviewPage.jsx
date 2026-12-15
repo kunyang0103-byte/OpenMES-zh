@@ -60,10 +60,10 @@ export default function HomeOverviewPage() {
             </StaggerItem>)}
         </StaggerList>
         {stages.length > 0 && <Card title="端到端业务流程" className="grid gap-3">
-            <nav aria-label="端到端业务流程"><ol className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2 rounded-lg bg-[#10283f] p-3">
+            <nav aria-label="端到端业务流程"><ol className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] gap-2 rounded-lg bg-[#10283f] p-3">
                 {stages.map(({ icon: Icon, path, title }) => <li key={path}>
                     <Link to={path} className="flex h-full min-h-13 items-center gap-2 rounded-md border border-[#345468] bg-[#17374d] px-3 py-2 text-sm font-semibold text-white hover:border-teal-300 hover:bg-[#1c4758]">
-                        <Icon size={19} className="shrink-0 text-teal-300" aria-hidden="true" /><span className="flex-1 whitespace-nowrap">{title}</span><ArrowRight size={14} className="shrink-0 text-teal-300" aria-hidden="true" />
+                        <Icon size={19} className="shrink-0 text-teal-300" aria-hidden="true" /><span className="min-w-0 flex-1 truncate">{title}</span><ArrowRight size={14} className="shrink-0 text-teal-300" aria-hidden="true" />
                     </Link>
                 </li>)}
             </ol></nav>
@@ -73,7 +73,7 @@ export default function HomeOverviewPage() {
                 {orders.length ? <ul className="divide-y divide-slate-200">
                     {orders.map((order) => <li key={order.id} className="grid gap-2 py-3 tabular-nums">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            {hasAny(pages.order.permissions) ? <Link className="font-semibold text-teal-800 underline" to={`/orders/${order.id}`}>{order.order_no}</Link> : <strong>{order.order_no}</strong>}
+                            {hasAny(pages.order.permissions) ? <Link className="break-all font-semibold text-teal-800 underline" to={`/orders/${order.id}`}>{order.order_no}</Link> : <strong className="break-all">{order.order_no}</strong>}
                             <Badge tone={order.status === 'IN_PROGRESS' ? 'ok' : 'info'}>{orderStatuses[order.status] ?? order.status}</Badge>
                         </div>
                         <p className="text-sm mes-muted">完成 {order.produced_qty ?? 0} / {order.planned_qty ?? 0}</p>
@@ -84,8 +84,8 @@ export default function HomeOverviewPage() {
             <Card title="紧急通知">
                 {pending.length ? <ul className="divide-y divide-slate-200">
                     {pending.map(([key, label, page, tone]) => <li className="flex items-center justify-between gap-3 py-3" key={key}>
-                        <div className="flex items-center gap-2"><Badge tone={tone} className="tabular-nums">{data[key]}</Badge><span>{label}</span></div>
-                        {hasAny(page.permissions) && <Link to={page.path} className="mes-button mes-button--ghost" aria-label={`查看${label}`}>查看 <ArrowRight size={16} /></Link>}
+                        <div className="flex min-w-0 items-center gap-2"><Badge tone={tone} className="tabular-nums">{data[key]}</Badge><span>{label}</span></div>
+                        {hasAny(page.permissions) && <Link to={page.path} className="mes-button mes-button--ghost shrink-0 whitespace-nowrap" aria-label={`查看${label}`}>查看 <ArrowRight size={16} /></Link>}
                     </li>)}
                 </ul> : <EmptyState title={data ? '暂无紧急通知' : overview.loading ? '正在加载…' : '通知数据暂不可用'} />}
             </Card>

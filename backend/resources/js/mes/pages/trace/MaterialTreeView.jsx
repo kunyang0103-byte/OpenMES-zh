@@ -33,7 +33,7 @@ function MaterialBranch({ node }) {
                     className="mes-button mes-button--ghost" onClick={() => setOpen(!open)}>
                     {open ? <ChevronDown size={17} /> : <ChevronRight size={17} />}{name}
                 </button> : <span className="flex items-center gap-2 font-semibold"><Component size={17} />{name}</span>}
-                <code className="text-sm">{node.identifier}</code><BindingStatus row={node} />
+                <code className="break-all text-sm">{node.identifier}</code><BindingStatus row={node} />
             </div>
             <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-sm mes-muted tabular-nums">
                 {node.component_sn && <span>部件 SN {node.component_sn}</span>}
@@ -55,12 +55,14 @@ export default function MaterialTreeView({ tree = [], materials = [], serial }) 
     const [view, setView] = useState(tree.length || !materials.length ? 'tree' : 'flat');
     const id = useId();
 
-    return <Card title="实际用料与预装追溯" className="grid gap-3">
+    return <Card title="实际用料与预装追溯" className="grid grid-cols-1 gap-3">
         <AnimatedTabs id={id} label="用料视图" tabs={tabs} value={view} onChange={setView} />
         <div role="tabpanel" id={`${id}-panel-${view}`} aria-labelledby={`${id}-tab-${view}`}>
             {view === 'tree' ? <div className="grid gap-3">
                 {serial && <div className="flex items-center gap-2 font-semibold"><Layers3 size={18} />{serial}</div>}
-                {tree.length ? <ul className="grid gap-2">{tree.map((node) => <MaterialBranch key={node.id} node={node} />)}</ul> : <EmptyState title="暂无嵌套用料" />}
+                {tree.length ? <div className="overflow-x-auto">
+                    <ul className="grid gap-2">{tree.map((node) => <MaterialBranch key={node.id} node={node} />)}</ul>
+                </div> : <EmptyState title="暂无嵌套用料" />}
             </div> : <DataTable label="用料清单" columns={columns} rows={materials} />}
         </div>
     </Card>;

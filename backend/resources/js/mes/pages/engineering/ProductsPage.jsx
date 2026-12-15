@@ -357,7 +357,7 @@ export function ProductsPage() {
                     1. 建产品与版本 → 2. 关联模板并维护 BOM → 3. 发布版本 → 4. 进入可视化画布设计并发布工艺路线 → 5. 在产线与工位映射能力 → 6. 配置成品 SN / 过程码发号规则
                 </InlineAlert>
                 {!editor && !confirmation && <EngineeringError error={mutation.error} title="产品主数据操作失败" />}
-                <div className="grid items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
+                <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
                     <Card title="产品列表" className="min-w-0" actions={
                         <Button disabled={!permissions.configure || busy} title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
                             onClick={() => openEditor('product')}>新建产品</Button>
@@ -370,7 +370,7 @@ export function ProductsPage() {
                             <EngineeringError error={products.error} title="读取产品列表" onRetry={products.reload} />
                             {products.loading && <p className="mes-muted" role="status">正在加载产品…</p>}
                             {products.data && !visibleProducts.length && <EmptyState title="暂无匹配产品" />}
-                            <ul aria-label="产品列表" className="grid max-h-[36rem] gap-1 overflow-auto">
+                            <ul aria-label="产品列表" className="grid grid-cols-1 content-start auto-rows-max max-h-[36rem] gap-1 overflow-auto">
                                 {visibleProducts.map((product) => (
                                     <li key={product.id}>
                                         <button type="button" aria-current={selected?.id === product.id ? 'true' : undefined}
@@ -379,7 +379,7 @@ export function ProductsPage() {
                                             onClick={() => { mutation.clearError(); setSelectedId(product.id); }}>
                                             <span className="min-w-0 break-words"><strong className="block">{product.name}</strong>
                                                 <small className="mes-muted">{product.code}</small></span>
-                                            <ActiveBadge active={product.is_active} />
+                                            <ActiveBadge active={product.is_active} className="shrink-0" />
                                         </button>
                                     </li>
                                 ))}

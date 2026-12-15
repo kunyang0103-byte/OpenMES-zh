@@ -149,7 +149,7 @@ function OrderConsumableBatches({ batches, internal = false }) {
         ...(internal ? [{ key: 'voucher_no', label: '发料单号' }, { key: 'signed_by_name', label: '签收人' }] : []),
         signedAtColumn,
     ];
-    return <Card title={title}>
+    return <Card title={title} className="grid grid-cols-1 gap-3">
         <InlineAlert>一般物料按发料单全量签收至工单/产线，不在工位逐台绑码；此处列出该工单已签收批次供追溯参考。</InlineAlert>
         <DataTable label={title} columns={columns} rows={batches} rowKey={(row) => row.transfer_id} />
     </Card>;
@@ -399,7 +399,7 @@ function ProcessInspections({ process, serial, internal = false }) {
             const open = expanded === group.id;
             const panel = `${id}-step-${group.id}`;
             return <section key={group.id} className="rounded-md border border-slate-200">
-                <h3><button type="button" className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-semibold tabular-nums"
+                <h3><button type="button" className="flex w-full min-h-11 min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-semibold tabular-nums [overflow-wrap:anywhere]"
                     aria-expanded={open} aria-controls={panel} onClick={() => setExpanded(open ? null : group.id)}>
                     <span>工序 {group.step ?? '—'} · 循环 {group.cycle ?? '—'}</span><span className="text-sm mes-muted">{group.results.length} 项检验 · {group.photos.length} 张原图 {open ? '▾' : '▸'}</span>
                 </button></h3>

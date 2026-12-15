@@ -48,10 +48,10 @@ export default function IqcTab({ onChange = () => {}, can = unrestricted }) {
                 { key: 'action', label: '操作', sortable: false, render: (row) => <Button variant="secondary" onClick={() => setSelected(row.id)}>打开检验</Button> },
             ]} />
             <QualityPager meta={list.meta} onPage={setPage} />
-            <AnimatedDrawer open={selected !== null} title="来料检验记录" onClose={() => setSelected(null)}>
+            <AnimatedDrawer open={selected !== null} size="lg" title="来料检验记录" onClose={() => setSelected(null)}>
                 {selected !== null && <InspectionDrawer key={selected} id={selected} onChange={refresh} can={can} />}
             </AnimatedDrawer>
-            <AnimatedDrawer open={plansOpen} title="来料检验方案" onClose={() => setPlansOpen(false)}>
+            <AnimatedDrawer open={plansOpen} size="lg" title="来料检验方案" onClose={() => setPlansOpen(false)}>
                 {plansOpen && <InspectionPlans />}
             </AnimatedDrawer>
         </Card>

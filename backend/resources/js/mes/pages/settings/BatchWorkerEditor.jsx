@@ -136,8 +136,8 @@ export default function BatchWorkerEditor({ lines, crafts, onClose, onSaved }) {
     }
 
     return <AnimatedModal open size="xl" title="批量录入工人" onClose={() => { if (!busy) onClose(); }}>
-        <form onSubmit={save} className="grid gap-4">
-            <fieldset disabled={busy} className="grid gap-3">
+        <form onSubmit={save} className="grid grid-cols-1 min-w-0 gap-4">
+            <fieldset disabled={busy} className="grid grid-cols-1 min-w-0 gap-3">
                 <legend className="mb-2 font-semibold">批次公共设置</legend>
                 <WorkerAccessFields lines={lines} crafts={crafts} value={access} onChange={setAccess} batch />
                 <WorkerPinField batch />
@@ -159,7 +159,7 @@ export default function BatchWorkerEditor({ lines, crafts, onClose, onSaved }) {
                     <p className="mes-muted">解析文本或上传文件会替换下方录入表格，核对后再提交。</p>
                 </> : <>
                     <p className="mes-muted">工牌码留空时使用工号。特殊技能留空时沿用批次设置，填写多项时用顿号分隔。</p>
-                    <div className="mes-table__scroll"><table className="w-full min-w-[52rem]" aria-label="批量录入工人明细">
+                    <div className="mes-table"><div className="mes-table__scroll"><table className="w-full min-w-[52rem]" aria-label="批量录入工人明细">
                         <thead><tr>{['行号', '工号（必填）', '姓名（必填）', '自定义工牌码', '特殊技能（可选）', '操作'].map((label) =>
                             <th key={label} scope="col">{label}</th>)}</tr></thead>
                         <tbody>{rows.map((row, index) => <tr key={row.id}>
@@ -171,7 +171,7 @@ export default function BatchWorkerEditor({ lines, crafts, onClose, onSaved }) {
                             <td><Button variant="ghost" aria-label={`删除第 ${index + 1} 行`} disabled={rows.length <= 1}
                                 onClick={() => setRows(rows.filter((item) => item.id !== row.id))}>删除</Button></td>
                         </tr>)}</tbody>
-                    </table></div>
+                    </table></div></div>
                     <div><Button variant="secondary" disabled={rows.length >= maxWorkers} onClick={() => setRows([...rows, { id: nextId.current++ }])}>增加一行</Button></div>
                 </>}
             </fieldset>

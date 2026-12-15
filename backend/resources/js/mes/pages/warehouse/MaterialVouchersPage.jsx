@@ -632,21 +632,26 @@ function LineSignBadge({ line }) {
     </Badge>;
 }
 
+function renderSuggestedLots(row) {
+    return <div className="mes-prep-wrap">
+        {row.suggested_lots?.length ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
+            {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {lot.quantity_available}
+        </div>) : '—'}
+    </div>;
+}
+
 function WorkstationPrepList({ data }) {
     const { groups, summary, voucher, work_order: order } = data;
     const columns = [
         { key: 'material_code', label: '物料编码' },
-        { key: 'material_name', label: '物料名称' },
+        { key: 'material_name', label: '物料名称', render: (row) => <div className="mes-prep-wrap">{row.material_name ?? '—'}</div> },
         { key: 'material_revision', label: '版本' },
         { key: 'requires_line_sign', label: '签收方式', render: (line) => <LineSignBadge line={line} /> },
         { key: 'per_unit_qty', label: '单台用量', numeric: true },
         { key: 'qty_requested', label: '应备数', numeric: true },
         { key: 'qty_issued', label: '已发', numeric: true },
         { key: 'qty_pending_issue', label: '待备', numeric: true },
-        { key: 'suggested_lots', label: '推荐批次/库位', render: (row) => row.suggested_lots?.length
-            ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
-                {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {lot.quantity_available}
-            </div>) : '—' },
+        { key: 'suggested_lots', label: '推荐批次/库位', render: renderSuggestedLots },
         { key: 'uom', label: '单位' },
     ].map((column) => ({ ...column, sortable: false }));
 
@@ -681,7 +686,7 @@ function PrepList({ data }) {
         { key: 'erp_project_no', label: 'ERP 项目号', render: () => order.erp_project_no || '—' },
         { key: 'erp_job_no', label: 'ERP 任务号', render: (row) => row.erp_job_no || order.erp_job_nos?.join('、') || '整单汇总' },
         { key: 'material_code', label: '物料编码' },
-        { key: 'material_name', label: '物料名称' },
+        { key: 'material_name', label: '物料名称', render: (row) => <div className="mes-prep-wrap">{row.material_name ?? '—'}</div> },
         { key: 'material_revision', label: '版本' },
         { key: 'supply_mode', label: '供料属性', render: (row) => supplyLabels[row.supply_mode] ?? '—' },
         { key: 'uom', label: '单位' },
@@ -689,10 +694,7 @@ function PrepList({ data }) {
         { key: 'qty_issued', label: split ? '整单已发数量' : '已发数量', numeric: true },
         { key: 'qty_pending_issue', label: split ? '整单待备数量' : '待备数量', numeric: true },
         { key: 'warehouse_available_qty', label: 'ERP 参考可用量', numeric: true },
-        { key: 'suggested_lots', label: '推荐批次/库位', render: (row) => row.suggested_lots?.length
-            ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
-                {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {lot.quantity_available}
-            </div>) : '—' },
+        { key: 'suggested_lots', label: '推荐批次/库位', render: renderSuggestedLots },
         { key: 'step_nos', label: '涉及工序', render: (row) => row.step_nos?.join('、') || '—' },
     ];
 
@@ -967,10 +969,10 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             </div>
         </div>
         {prepOpen && <ErpPrepListModal voucher={voucher} initialMode={showPrep} onClose={() => setShowPrep(null)} />}
-        <AnimatedDrawer open={batchOpen && canBatchIssue} onClose={() => setBatchOpen(false)} title="按台套批量扫码发料">
+        <AnimatedDrawer open={batchOpen && canBatchIssue} size="lg" onClose={() => setBatchOpen(false)} title="按台套批量扫码发料">
             {batchOpen && canBatchIssue && <BatchIssueForm voucher={voucher} onSaved={saved} />}
         </AnimatedDrawer>
-        <AnimatedDrawer open={Boolean(scan)} onClose={() => setScan(null)} title={scan?.action === 'issue' ? '仓库扫码发料' : '产线扫码核量签收'}>
+        <AnimatedDrawer open={Boolean(scan)} size="lg" onClose={() => setScan(null)} title={scan?.action === 'issue' ? '仓库扫码发料' : '产线扫码核量签收'}>
             {scan && <ScanForm entry={scan} voucher={voucher} onSaved={saved} approvalNames={approvalNames} />}
         </AnimatedDrawer>
         <AnimatedModal open={Boolean(task)} onClose={() => setTask(null)} title={commands[task?.kind]}>
@@ -980,11 +982,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
 }
 
 const queueStyles = `
-.mes-voucher-status .mes-tabs { overflow-x: auto; }
-.mes-voucher-status .mes-tabs > button { flex: 1 0 auto; padding-inline: .55rem; white-space: nowrap; }
-.mes-voucher-layout { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); gap: 1rem; align-items: start; }
-.mes-voucher-queue { display: grid; gap: .5rem; max-height: 55vh; overflow-y: auto; }
-.mes-voucher-queue .mes-button { height: auto; padding: .65rem; display: grid; justify-items: start; text-align: left; overflow-wrap: anywhere; }
+.mes-voucher-status { min-width: 0; }
+.mes-voucher-status .mes-tabs > button { padding-inline: .55rem; }
+.mes-voucher-layout { display: grid; grid-template-columns: minmax(14rem, 18rem) minmax(0, 1fr); gap: 1rem; align-items: start; min-width: 0; }
+.mes-voucher-search { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.mes-voucher-search .mes-field { flex: 1; min-width: 0; }
+.mes-voucher-queue { display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; align-content: start; gap: .5rem; max-height: 55vh; overflow-y: auto; padding-right: .15rem; }
+.mes-voucher-queue .mes-button { width: 100%; min-width: 0; height: auto; padding: .65rem; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; justify-items: start; gap: .3rem; text-align: left; overflow-wrap: anywhere; }
 .mes-voucher-document { min-width: 0; overflow-wrap: anywhere; }
 .mes-voucher-detail { min-height: 35rem; min-width: 0; }
 .mes-batch-line { min-width: 0; padding: .85rem; border: 1px solid #d3e0ea; border-radius: .65rem; gap: .6rem; overflow-wrap: anywhere; }
@@ -996,7 +1000,7 @@ const queueStyles = `
 .mes-prep-group header { margin-bottom: .6rem; font-weight: 650; }
 .mes-prep-group__sign { display: none; }
 .mes-prep-list th, .mes-prep-list td { white-space: nowrap; padding-inline: .6rem; }
-.mes-prep-list td:nth-child(2) { white-space: normal; min-width: 10rem; max-width: 18rem; }
+.mes-prep-list .mes-prep-wrap { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
 @media (max-width: 920px) {
     .mes-voucher-layout { grid-template-columns: minmax(0, 1fr); }
     .mes-voucher-queue { max-height: 17rem; }
@@ -1014,7 +1018,7 @@ const queueStyles = `
     .mes-prep-list table { table-layout: fixed; }
     .mes-prep-list tr { break-inside: avoid; }
     .mes-prep-list th, .mes-prep-list td { white-space: normal; padding: 2pt; font-size: 8pt; height: auto; }
-    .mes-prep-list td:nth-child(2) { min-width: 0; }
+    .mes-prep-list .mes-prep-wrap { min-width: 0; }
     .mes-prep-group { break-inside: avoid; margin-top: 12pt; }
     .mes-prep-group header { break-after: avoid; }
     .mes-prep-group .mes-badge { font-size: 8pt; padding: 0; white-space: normal; }
@@ -1089,7 +1093,7 @@ export default function MaterialVouchersPage() {
             <Card title="发料队列" className="mes-voucher-screen" role="tabpanel" id={`voucher-queue-status-panel-${filter}`}
                 aria-labelledby={`voucher-queue-status-tab-${filter}`}>
                 <div className="mes-form">
-                    <form className="mes-button-row" onSubmit={(event) => { event.preventDefault(); setQuery(input.trim()); setPage(1); }}>
+                    <form className="mes-voucher-search" onSubmit={(event) => { event.preventDefault(); setQuery(input.trim()); setPage(1); }}>
                         <Input aria-label="搜索发料单" placeholder="单号、工单、物料或 ERP 项目/任务号" value={input} maxLength={120} onChange={(event) => setInput(event.target.value)} />
                         <Button type="submit" variant="secondary">查询</Button>
                     </form>
@@ -1112,7 +1116,7 @@ export default function MaterialVouchersPage() {
                             aria-current={String(selectedId) === String(row.id) ? 'true' : undefined}>
                             <strong className="mes-numeric">{row.voucher_no}</strong>
                             <span>{row.work_order?.order_no ?? '—'} · {types[row.voucher_type]}</span>
-                            <div className="mes-button-row"><Status value={row.status} />{row.priority === 'urgent' && <Badge tone="danger">紧急</Badge>}</div>
+                            <span className="mes-button-row"><Status value={row.status} />{row.priority === 'urgent' && <Badge tone="danger">紧急</Badge>}</span>
                         </Button>)}
                         {list.loading && !list.data && <p role="status">正在读取队列…</p>}
                         {!list.loading && !rows.length && <EmptyState title="当前队列无单据" />}
@@ -1132,7 +1136,7 @@ export default function MaterialVouchersPage() {
                     : activeLink ? '未找到指定发料单' : '选择一张发料单'} /></Card>}
             </div>
         </div>
-        <AnimatedModal open={create} title="生产发起领料单" onClose={() => setCreate(false)}>
+        <AnimatedModal open={create} size="lg" title="生产发起领料单" onClose={() => setCreate(false)}>
             {create && <ProductionRequest onCreated={(data) => {
                 setCreate(false);
                 setCreated(data.voucher_no);

@@ -322,7 +322,7 @@ function ReceiptAction({ action, receipt, initialBins = [], onSaved }) {
         {action === 'refresh-standard' && <p>按当前发布的标准重新核对这行收货。</p>}
         {action === 'put-away' && <>
             <div className="mes-button-row" style={formStrip}>
-                <div style={{ flex: '1 1 14rem' }}>
+                <div style={{ minWidth: 0, flex: '1 1 min(100%, 14rem)' }}>
                     <Input label="扫描上架批次条码" scanner required maxLength={100} value={lot} hint={`应扫 ${receipt.lot_code}`}
                         onChange={(event) => setLot(event.target.value)} />
                 </div>
@@ -885,7 +885,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
         </div>}>
             <div className="mes-form">
                 <form className="mes-button-row" style={formStrip} onSubmit={lookupDocument}>
-                    <div style={{ flex: '1 1 20rem' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 min(100%, 20rem)' }}>
                         <Input label="采购单号 / 电子送货单号" scanner maxLength={4000}
                             placeholder="扫描或输入采购单号（如 PO-20260001）或电子送货单号（如 SHD-00000001）"
                             value={docQuery} disabled={busy}
@@ -962,7 +962,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                     )}
 
                     {hasReceivable && <form className="mes-button-row" style={formStrip} onSubmit={scanMaterial}>
-                        <div ref={materialScannerWrapRef} style={{ flex: '1 1 18rem' }}>
+                        <div ref={materialScannerWrapRef} style={{ minWidth: 0, flex: '1 1 min(100%, 18rem)' }}>
                             <Input label="扫描物料条码（物料编码）" scanner value={materialScan} disabled={busy}
                                 placeholder="拿扫码枪连续扫物料条码，扫中自动勾选并填满可收数"
                                 onChange={(event) => { setMaterialScan(event.target.value); setFeedback(null); }} />
@@ -1197,7 +1197,7 @@ function ReceiptQueue({ version, onChanged }) {
                 <Select label="日期范围" value={range} onChange={(event) => { setRange(event.target.value); setPage(1); }}>
                     {rangeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </Select>
-                <div style={{ flex: '1 1 16rem' }}>
+                <div style={{ minWidth: 0, flex: '1 1 min(100%, 16rem)' }}>
                     <Input label="查收货记录" placeholder="送货单、采购单、物料、项目号、供应商或批次" maxLength={120}
                         value={input} onChange={(event) => setInput(event.target.value)} />
                 </div>

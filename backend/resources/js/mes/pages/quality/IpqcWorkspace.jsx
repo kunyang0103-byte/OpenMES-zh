@@ -335,7 +335,7 @@ function canSign(id, model) {
 }
 
 function SpotCheckList({ entries, showStep = false }) {
-    return <ul className="grid max-h-48 gap-2 overflow-y-auto text-sm">
+    return <ul className="grid grid-cols-1 content-start auto-rows-max max-h-48 gap-2 overflow-y-auto text-sm">
         {entries.map((entry) => <li key={entry.id} className="grid gap-1 rounded-md bg-slate-50 p-2">
             <div className="mes-button-row">
                 <Badge tone={entry.passed ? 'ok' : 'danger'}>{entry.passed ? '抽检合格' : '抽检不合格'}</Badge>

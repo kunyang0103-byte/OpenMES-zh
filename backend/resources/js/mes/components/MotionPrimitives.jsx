@@ -51,7 +51,7 @@ export function ScanFeedbackBanner({ status, message, feedbackId }) {
                     transition={{ duration: 0.2 }}
                 >
                     <Icon size={20} aria-hidden="true" />
-                    <span>{message}</span>
+                    <div className="mes-alert__content">{message}</div>
                 </motion.div>
             )}
         </div>

@@ -319,7 +319,7 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
                 {!loading && !holds.loading && scrapped && detail &&
                     <RecoveryTable materials={detail.materials ?? []} bins={holds.meta?.recovery_bins} start={setAction} />}
             </Card>
-            <AnimatedDrawer open={lotOpen} title="批次停用与影响范围追查" onClose={() => setLotOpen(false)}>
+            <AnimatedDrawer open={lotOpen} size="lg" title="批次停用与影响范围追查" onClose={() => setLotOpen(false)}>
                 {lotOpen && <LotImpact onChange={refresh} />}
             </AnimatedDrawer>
             {action && <QualityAction key={action.title} action={action} onClose={() => setAction(null)} onDone={(result) => complete(result, action)} />}
@@ -373,7 +373,7 @@ function LotImpact({ onChange }) {
     const affected = impact.data?.affected_units ?? [];
 
     return (
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4">
             <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                 event.preventDefault();
                 setLookup({ term: term.trim() });
@@ -390,7 +390,7 @@ function LotImpact({ onChange }) {
             {error && <InlineAlert tone="danger">{qualityError(error)}</InlineAlert>}
             {candidates.data && !candidates.loading && <div className="grid gap-2">
                 <p className="text-sm mes-muted">{candidates.data.lots.length ? '请选择要追查的物料批次' : '未找到匹配的物料批次，请更换关键词。'}</p>
-                {candidates.data.lots.map((item) => <Button key={item.id} variant="secondary" onClick={() => {
+                {candidates.data.lots.map((item) => <Button key={item.id} variant="secondary" className="w-full justify-start text-left [overflow-wrap:anywhere]" onClick={() => {
                     setTerm(item.lot_number);
                     setLookup({ id: item.id });
                 }}>{item.lot_number} · {materialLabel(item)} · {item.is_stopped ? '已停用' : '正常'}</Button>)}

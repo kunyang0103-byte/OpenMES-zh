@@ -203,7 +203,7 @@ export default function ExcelImportModal({ open, design, data, onClose, onApply 
     const activeSheet = sheets[chosenSheet] ?? sheets[0];
 
     return (
-        <AnimatedModal open={open} title="Excel 工艺与标准表导入" onClose={() => { if (!busy) onClose(); }}>
+        <AnimatedModal open={open} size="lg" title="Excel 工艺与标准表导入" onClose={() => { if (!busy) onClose(); }}>
             {open && <div className="rd-fields">
                 <AnimatedTabs id="excel-import" label="Excel 类型" tabs={importTabs} value={tab} onChange={(next) => {
                     if (busy) return;

@@ -159,7 +159,7 @@ export default function ShippingPage() {
                 <Button variant={mobilePanel === 'loading' ? 'primary' : 'secondary'} aria-pressed={mobilePanel === 'loading'}
                     onClick={() => setMobilePanel('loading')}>扫码装车</Button>
             </div>
-            <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
+            <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
                 <div className={`${mobilePanel === 'manifest' ? 'grid' : 'hidden'} min-w-0 content-start gap-4 xl:grid`}>
                     <DispatchManifest busy={pending} onCreating={setCreating} onCreated={(shipment) => {
                         refreshList();
@@ -276,7 +276,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
 
     return (
         <Card title="新建受控销售发运清单" className="grid gap-3">
-            <form className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={scan}>
+            <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={scan}>
                 <Input label="清单扫描" ref={input} scanner value={barcode} onChange={(event) => setBarcode(event.target.value)}
                     placeholder="托盘码 / 箱码 / 成品 SN" maxLength={UNIT_IDENTIFIER_MAX_LENGTH} disabled={busy || scanning} required />
                 <Button type="submit" variant="secondary" disabled={busy || scanning || !barcode.trim()}>
@@ -493,7 +493,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
     }
 
     return (
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4">
             <Card title="扫码装车与发运确认" actions={<ShipmentBadge shipment={shipment} />} className="grid gap-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -505,7 +505,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                 <p className="text-sm font-medium">已扫 {totals.loaded} / 总 {totals.expected} 容器</p>
                 <AnimatedProgressBar value={totals.loaded} max={totals.expected} label="已扫码装车容器" />
                 {activeError && <InlineAlert tone="danger">{activeError}</InlineAlert>}
-                {editable && <form className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={(event) => {
+                {editable && <form className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end" onSubmit={(event) => {
                     event.preventDefault();
                     const value = code.trim();
                     if (busy || !value) return;
@@ -531,7 +531,7 @@ function LoadingPanel({ shipment, busy, mutate, saveLogistics, refresh, activeEr
                     <ul className="grid gap-2">
                         {items.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-mes-border p-2">
                             <div className="flex min-w-0 items-center gap-2">
-                                <Badge tone={item.loaded_at ? 'ok' : 'neutral'}>{item.loaded_at ? <><Check size={14} aria-hidden="true" />已扫</> : '待扫'}</Badge>
+                                <Badge className="shrink-0" tone={item.loaded_at ? 'ok' : 'neutral'}>{item.loaded_at ? <><Check size={14} aria-hidden="true" />已扫</> : '待扫'}</Badge>
                                 <span className="break-all">{containerLabels[item.unit_type] ?? '容器'} {item.identifier} · {item.unit_count ?? 0} 台</span>
                             </div>
                             {editable && item.loaded_at && <Button variant="secondary" disabled={busy} aria-label={`卸下 ${item.identifier}`}

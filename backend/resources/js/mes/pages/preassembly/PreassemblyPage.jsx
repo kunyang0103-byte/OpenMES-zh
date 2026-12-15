@@ -302,7 +302,7 @@ export default function PreassemblyPage() {
                 <h1>预装作业</h1>
                 <Button onClick={() => setAction({ kind: 'create' })}><Plus size={18} />新建通用预装批次</Button>
             </header>
-            <Card className="grid gap-4">
+            <Card className="grid grid-cols-1 gap-4">
                 <AnimatedTabs id="preassembly" label="预装台账" tabs={tabs} value={tab} onChange={(value) => {
                     setTab(value);
                     setSearch('');
@@ -319,7 +319,7 @@ export default function PreassemblyPage() {
             </Card>
             {error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={() => setRefresh(refresh + 1)}>重试</Button>}>{error}</InlineAlert>}
             {!result && !error && <p role="status" className="mes-loading">正在读取预装台账…</p>}
-            <AnimatePresence initial={false}>
+            <AnimatePresence initial={false} mode="wait">
                 <motion.div key={tab} id={`preassembly-panel-${tab}`} role="tabpanel" aria-labelledby={`preassembly-tab-${tab}`}
                     className="mes-stack mes-numeric" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
                     {tab === 'batches' && result?.rows.map((batch) => {

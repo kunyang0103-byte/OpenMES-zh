@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { URL as NodeURL } from 'node:url';
 import React, { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -186,6 +188,46 @@ it('refreshes quality approval on focus or by button while the draft is clean', 
     await act(async () => window.dispatchEvent(new Event('focus')));
     expect(reads()).toBe(3);
     expect(field('路线名称').value).toBe('未保存的工艺路线');
+});
+
+it('keeps all four route configuration tabs usable below the operation templates without collapsing', async () => {
+    await mountEditor();
+    const palette = container.querySelector('.rd-palette');
+    const templates = palette.querySelector('details.rd-box');
+    const tablist = palette.querySelector('.mes-tabs[role="tablist"][aria-label="路线配置"]');
+    expect(templates.querySelector('summary').textContent).toBe('工序模板');
+    expect(templates.nextElementSibling).toBe(tablist);
+
+    const panels = {
+        '基础信息': '路线名称',
+        'BOM 分配': '试制 BOM 分配',
+        'FQC 终检清单': '添加终检项目',
+        '产品选配项': '添加选配项',
+    };
+    const tabs = [...tablist.querySelectorAll(':scope > button[role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(Object.keys(panels));
+    // Return to the initially selected tab last so every click changes the panel.
+    for (const tab of [...tabs.slice(1), tabs[0]]) {
+        await act(async () => tab.click());
+        const panel = palette.querySelector('[role="tabpanel"]:not([hidden])');
+        expect(tab.getAttribute('aria-selected')).toBe('true');
+        expect(panel.id).toBe(tab.getAttribute('aria-controls'));
+        expect(panel.textContent).toContain(panels[tab.textContent]);
+    }
+
+    const rules = [...container.querySelector('style').sheet.cssRules];
+    const styleFor = (selector) => rules.find((rule) => rule.selectorText === selector).style;
+    expect(styleFor('.rd-fields').getPropertyValue('grid-template-columns')).toBe('minmax(0, 1fr)');
+    expect(styleFor('.rd-panel-body').getPropertyValue('grid-auto-rows')).toBe('max-content');
+    expect(styleFor('.rd-template-list').getPropertyValue('grid-auto-rows')).toBe('max-content');
+    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('flex-wrap')).toBe('wrap');
+    expect(styleFor('.rd-palette .mes-tabs').getPropertyValue('overflow')).toBe('visible');
+    expect(styleFor('.rd-palette .mes-tabs > button').getPropertyValue('white-space')).toBe('normal');
+
+    const css = readFileSync(new NodeURL('../mes.css', import.meta.url), 'utf8');
+    const sharedTabs = css.match(/^\s*\.mes-tabs\s*\{[^}]*\}/m)?.[0];
+    expect(sharedTabs).toContain('flex-shrink: 0;');
+    expect(sharedTabs).toContain('min-height: calc(var(--mes-touch) + .5rem);');
 });
 
 describe('operation template deletion', () => {

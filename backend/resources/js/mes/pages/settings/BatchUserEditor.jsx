@@ -142,9 +142,9 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
 
     return <AnimatedModal size="xl" open title="批量注册用户" onClose={() => { if (!busy) onClose(); }}>
         {children}
-        {roles && catalog && <form onSubmit={save} className="grid gap-4">
+        {roles && catalog && <form onSubmit={save} className="grid grid-cols-1 min-w-0 gap-4">
             {errors.length > 0 && <InlineAlert tone="danger"><ul>{errors.map((message, index) => <li key={index}>{message}</li>)}</ul></InlineAlert>}
-            <fieldset disabled={busy} className="grid gap-3">
+            <fieldset disabled={busy} className="grid grid-cols-1 min-w-0 gap-3">
                 <legend className="font-semibold">公共默认设置</legend>
                 <Input label="统一初始密码" name="default_password" type="password" autoComplete="new-password" maxLength={512}
                     hint="单行未填密码时使用。" />
@@ -160,7 +160,7 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
                     selected={lines} onChange={setLines} />
                 <label className="flex items-center gap-2"><input name="force_password_change" type="checkbox" defaultChecked />下次登录时更新密码</label>
             </fieldset>
-            <fieldset disabled={busy} className="grid min-w-0 gap-2">
+            <fieldset disabled={busy} className="grid grid-cols-1 min-w-0 gap-2">
                 <legend className="font-semibold">待注册列表</legend>
                 <div className="mes-button-row">
                     <Button type="button" variant="secondary" aria-pressed={mode === 'rows'} onClick={() => setMode('rows')}>逐行录入</Button>
@@ -177,7 +177,7 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
                         <a className="mes-button mes-button--secondary" href={template} download="批量注册模板.csv">下载 CSV 模板</a>
                     </div>
                 </> : <>
-                    <div className="overflow-x-auto"><table className="w-full text-sm">
+                    <div className="mes-table"><div className="mes-table__scroll"><table className="w-full text-sm">
                         <thead><tr><th scope="col">行号</th>{fields.map(([key, label]) => <th scope="col" key={key}>{label}</th>)}
                             <th scope="col">操作</th></tr></thead>
                         <tbody>{rows.map((row, index) => <tr key={row.id}>
@@ -190,7 +190,7 @@ export default function BatchUserEditor({ onClose, onSaved, roles, catalog, chil
                             <td><Button type="button" variant="ghost" aria-label={`删除第 ${index + 1} 行`} disabled={rows.length <= 1}
                                 onClick={() => setRows(rows.filter((current) => current.id !== row.id))}>删除</Button></td>
                         </tr>)}</tbody>
-                    </table></div>
+                    </table></div></div>
                     <div><Button type="button" variant="secondary" disabled={rows.length >= maxRows} onClick={() => setRows([...rows, newRow()])}>增加一行</Button></div>
                 </>}
             </fieldset>

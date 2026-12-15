@@ -376,8 +376,8 @@ function BatchLabelPicker({ orderId, units, hasTemplate }) {
         </div>
         <ul className="max-h-64 overflow-y-auto divide-y divide-slate-200 border-y border-slate-200" aria-label="设备标签">
             {units.map((unit) => <li key={unit.id}>
-                <label className="flex min-h-11 items-center gap-3 px-2 py-2">
-                    <input type="checkbox" checked={canPrintUnit(unit) && selected.has(unit.id)} disabled={!canPrintUnit(unit)}
+                <label className="flex min-h-11 flex-wrap items-center gap-3 px-2 py-2">
+                    <input type="checkbox" className="shrink-0" checked={canPrintUnit(unit) && selected.has(unit.id)} disabled={!canPrintUnit(unit)}
                         onChange={(event) => {
                             const { checked } = event.currentTarget;
                             setSelected((previous) => {
@@ -387,10 +387,10 @@ function BatchLabelPicker({ orderId, units, hasTemplate }) {
                                 return next;
                             });
                         }} />
-                    <strong className="mes-numeric min-w-0 break-all">{serial(unit) ?? `设备 #${unit.id}`}</strong>
-                    <Badge tone={unitStates[unit.status]?.[1]}>{unitStates[unit.status]?.[0] ?? '状态未知'}</Badge>
+                    <strong className="mes-numeric min-w-0 flex-1 break-all">{serial(unit) ?? `设备 #${unit.id}`}</strong>
+                    <Badge className="shrink-0" tone={unitStates[unit.status]?.[1]}>{unitStates[unit.status]?.[0] ?? '状态未知'}</Badge>
                     {typeof unit.label_confirmed === 'boolean' &&
-                        <Badge tone={unit.label_confirmed ? 'ok' : 'warning'}>{unit.label_confirmed ? '已回扫' : '未贴码'}</Badge>}
+                        <Badge className="shrink-0" tone={unit.label_confirmed ? 'ok' : 'warning'}>{unit.label_confirmed ? '已回扫' : '未贴码'}</Badge>}
                 </label>
             </li>)}
         </ul>
@@ -1709,9 +1709,9 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                                     {packaging.state !== 'sealed' && <div className="grid gap-2 rounded border border-slate-200 bg-white p-3">
                                         <Select label="选择在用包装箱" value={selectedCarton} onChange={(event) => setSelectedCarton(event.target.value)}
                                             options={[{ value: '', label: '不使用包装箱 / 待选' }, ...openCartons.map((c) => ({ value: String(c.id), label: `${c.carton_no} · ${c.qty} 台` }))]} />
-                                        <div className="flex items-end gap-2">
-                                            <Input label="新箱号（选填）" value={cartonCode} maxLength={30} onChange={(event) => setCartonCode(event.target.value)} />
-                                            <Button variant="secondary" disabled={busy || !effectiveStation} onClick={async () => {
+                                        <div className="flex flex-wrap items-end gap-2 [&>.mes-field]:flex-1">
+                                            <Input label="新箱号（选填）" className="min-w-0 flex-1" value={cartonCode} maxLength={30} onChange={(event) => setCartonCode(event.target.value)} />
+                                            <Button variant="secondary" className="shrink-0" disabled={busy || !effectiveStation} onClick={async () => {
                                                 const created = await callPack('/cartons', {
                                                     ...(cartonCode.trim() ? { code: cartonCode.trim() } : {}),
                                                     ...(selectedPallet ? { pallet_id: Number(selectedPallet) } : {}),
@@ -1726,9 +1726,9 @@ function PackingPanel({ data, identity, operate, setAction, reload }) {
                                     <div className="grid gap-2 rounded border border-slate-200 bg-white p-3">
                                         <Select label="选择在用托盘" value={selectedPallet} onChange={(event) => setSelectedPallet(event.target.value)}
                                             options={[{ value: '', label: '不装托盘 / 待选' }, ...openPallets.map((p) => ({ value: String(p.id), label: `${p.pallet_no} · ${p.qty} 台` }))]} />
-                                        <div className="flex items-end gap-2">
-                                            <Input label="新托号（选填）" value={palletCode} maxLength={30} onChange={(event) => setPalletCode(event.target.value)} />
-                                            <Button variant="secondary" disabled={busy || !effectiveStation} onClick={async () => {
+                                        <div className="flex flex-wrap items-end gap-2 [&>.mes-field]:flex-1">
+                                            <Input label="新托号（选填）" className="min-w-0 flex-1" value={palletCode} maxLength={30} onChange={(event) => setPalletCode(event.target.value)} />
+                                            <Button variant="secondary" className="shrink-0" disabled={busy || !effectiveStation} onClick={async () => {
                                                 const created = await callPack('/pallets', {
                                                     ...(palletCode.trim() ? { code: palletCode.trim() } : {}),
                                                 }, '已创建托盘。');

@@ -1,5 +1,5 @@
 .lineside-print { display: none; }
-.lineside-screen .mes-table th, .lineside-screen .mes-table td { white-space: nowrap; }
+.lineside-screen .mes-table th { white-space: nowrap; }
 .lineside-screen .mes-table input[type="checkbox"] { width: 1.2rem; height: 1.2rem; accent-color: var(--color-mes-teal-hover); }
 .lineside-screen .mes-form { min-width: 0; }
 @media print {

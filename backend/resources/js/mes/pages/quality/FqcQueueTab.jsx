@@ -47,7 +47,7 @@ export default function FqcQueueTab({ onChange = () => {} }) {
         <div className="grid gap-4">
             {receipt?.rejected && <InlineAlert tone="ok">整机 {receipt.sn} 已打回返工。</InlineAlert>}
             {receipt?.receipt?.verified && <Card title="FQC 放行签名回执" actions={<Badge tone="ok">签名已验证</Badge>}>
-                <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm mes-numeric">
+                <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm mes-numeric">
                     <dt>成品 SN</dt><dd>{receipt.sn}</dd>
                     <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
                     <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
@@ -216,7 +216,7 @@ function QualityOverview({ detail, routeSteps, workSteps }) {
 
     return <section aria-label="过程质量一屏总览" className="mes-numeric grid min-w-0 gap-2 break-words text-sm">
         <h3 className="text-base font-semibold">过程质量一屏总览</h3>
-        <dl className="grid grid-cols-3 gap-2 lg:grid-cols-9">
+        <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-2">
             {metrics.map(([label, value]) => <div key={label} className="rounded-md bg-slate-50 p-2 text-center">
                 <dt className="text-xs mes-muted">{label}</dt><dd className="font-semibold">{value}</dd>
             </div>)}

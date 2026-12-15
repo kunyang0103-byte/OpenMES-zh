@@ -113,7 +113,7 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
     }
 
     return <div className="mes-staffing-json grid gap-4">
-        <style>{'.mes-overlay__panel:has(.mes-staffing-json){width:min(100%,58rem)}'}</style>
+        <style>{'.mes-staffing-json { grid-template-columns: minmax(0, 1fr); min-width: 0; }'}</style>
         <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" onClick={download} disabled={Boolean(busy)}><Download size={16} />下载/导出当前产线 JSON 模板</Button>
             <select className="mes-input" style={{ width: 'auto' }} aria-label="模板字段语言" value={locale} onChange={(event) => setLocale(event.target.value)}>
@@ -126,7 +126,7 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
             onDrop={(event) => { event.preventDefault(); setDragging(false); selectFile(event.dataTransfer.files[0]); }}>
             <label htmlFor={fileId}><FileJson size={17} className="inline" /> 拖入 .json 文件或选择文件</label>
             <input id={fileId} type="file" accept=".json,application/json" disabled={Boolean(busy)} onChange={(event) => { selectFile(event.target.files[0]); event.target.value = ''; }} />
-            {file && <div>{file.name} <Button variant="ghost" disabled={Boolean(busy)} onClick={() => { setFile(null); resetPreview(); }}>移除文件</Button></div>}
+            {file && <div><span className="break-all">{file.name}</span> <Button variant="ghost" disabled={Boolean(busy)} onClick={() => { setFile(null); resetPreview(); }}>移除文件</Button></div>}
         </div>
         <div className="mes-field"><label htmlFor={jsonId}>粘贴 JSON</label>
             <textarea id={jsonId} className="mes-input font-mono" rows={7} spellCheck={false} value={text} disabled={Boolean(busy)}
@@ -152,7 +152,7 @@ function ImportWorkflow({ filters, businessDate, onImported, onBusy }) {
 
 export default function JsonImportModal({ open, onClose, ...props }) {
     const [busy, setBusy] = useState(false);
-    return <AnimatedModal open={open} title="导入 JSON 模板" onClose={() => { if (!busy) onClose(); }}>
+    return <AnimatedModal open={open} size="lg" title="导入 JSON 模板" onClose={() => { if (!busy) onClose(); }}>
         {open && <ImportWorkflow {...props} onBusy={setBusy} />}
     </AnimatedModal>;
 }

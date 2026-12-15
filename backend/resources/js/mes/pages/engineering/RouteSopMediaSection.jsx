@@ -97,12 +97,12 @@ export default function RouteSopMediaSection({ revisionId, stepId, selectedIds =
             {loading && <p className="mes-muted" role="status">正在加载图片…</p>}
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             {displayedIds.length > 0 && (
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] gap-2">
                     {displayedIds.map((id) => {
                         const row = mediaById.get(id);
                         const linked = selectedIds.includes(id);
                         return (
-                            <div key={id} className="rounded border border-slate-200 p-2 text-xs grid gap-1">
+                            <div key={id} className="min-w-0 rounded border border-slate-200 p-2 text-xs grid gap-1">
                                 {row?.download_url
                                     ? <img src={row.download_url} alt={row.caption || row.original_name || `图 #${id}`} className="h-20 w-full rounded object-cover" />
                                     : <span className="mes-muted">图片 #{id}</span>}

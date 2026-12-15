@@ -10,7 +10,7 @@ const columnValue = (column, row) => column.value ? column.value(row) : row[colu
 /**
  * @typedef {{key: string, label: string, value?: (row: object) => unknown,
  *   render?: (row: object) => React.ReactNode, sortable?: boolean,
- *   searchable?: boolean, numeric?: boolean}} Column
+ *   searchable?: boolean, numeric?: boolean, nowrap?: boolean}} Column
  * @param {{columns: Column[], rows: object[], loading?: boolean, searchable?: boolean,
  *   label?: string, rowKey?: (row: object) => string | number}} props
  */
@@ -78,7 +78,7 @@ export default function DataTable({
                         {!loading && visibleRows.map((row) => (
                             <tr key={rowKey(row)}>
                                 {columns.map((column) => (
-                                    <td key={column.key} className={column.numeric ? 'mes-table__number' : ''}>
+                                    <td key={column.key} className={[column.numeric && 'mes-table__number', column.nowrap && 'whitespace-nowrap'].filter(Boolean).join(' ')}>
                                         {column.render ? column.render(row) : columnValue(column, row) ?? '—'}
                                     </td>
                                 ))}

@@ -34,7 +34,7 @@ function MultiChoice({ label, options, values, onChange, empty }) {
     return (
         <fieldset className="min-w-0 rounded-lg border border-slate-200 p-3">
             <legend className="px-1 text-sm font-semibold">{label}</legend>
-            {options.length ? <div className="grid max-h-48 gap-1 overflow-auto">
+            {options.length ? <div className="grid grid-cols-1 content-start auto-rows-max max-h-48 gap-1 overflow-auto">
                 {options.map(({ id, name, code, is_active }) => (
                     <label key={id} className="flex min-h-10 items-center gap-2 rounded-md px-2 text-sm hover:bg-slate-50">
                         <input type="checkbox" checked={values.includes(id)}
@@ -280,8 +280,8 @@ export function LinesWorkstationsPage() {
                 <AnimatedTabs tabs={tabs} value={tab} id={tabId} label="产线配置范围" onChange={setTab} />
                 {!editor && !removeLine && <EngineeringError error={mutation.error} title="产线配置操作失败" />}
                 <section role="tabpanel" id={`${tabId}-panel-lines`} aria-labelledby={`${tabId}-tab-lines`} hidden={tab !== 'lines'}>
-                    <div className="grid items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
-                        <Card title="产线列表" actions={<Button title={configureTitle} disabled={!permissions.configure || busy}
+                    <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(14rem,18rem)_minmax(0,1fr)]">
+                        <Card title="产线列表" className="min-w-0" actions={<Button title={configureTitle} disabled={!permissions.configure || busy}
                             onClick={() => openEditor('line')}>新建产线</Button>}>
                             <div className="grid gap-3">
                                 <Input type="search" aria-label="搜索产线" placeholder="搜索产线编码或名称" value={query}
@@ -289,7 +289,7 @@ export function LinesWorkstationsPage() {
                                 <EngineeringError error={lines.error} title="读取产线列表" onRetry={lines.reload} />
                                 {lines.loading && <p className="mes-muted" role="status">正在加载产线…</p>}
                                 {lines.data && !visibleLines.length && <EmptyState title="暂无匹配产线" />}
-                                <ul aria-label="产线列表" className="grid max-h-[36rem] gap-1 overflow-auto">
+                                <ul aria-label="产线列表" className="grid grid-cols-1 content-start auto-rows-max max-h-[36rem] gap-1 overflow-auto">
                                     {visibleLines.map((line) => (
                                         <li key={line.id}>
                                             <button type="button" aria-current={selected?.id === line.id ? 'true' : undefined}
@@ -298,7 +298,7 @@ export function LinesWorkstationsPage() {
                                                 onClick={() => { mutation.clearError(); setSelectedId(line.id); }}>
                                                 <span className="min-w-0 break-words"><strong className="block">{line.name}</strong>
                                                     <small className="mes-muted">{line.code}</small></span>
-                                                <ActiveBadge active={line.is_active} />
+                                                <ActiveBadge active={line.is_active} className="shrink-0" />
                                             </button>
                                         </li>
                                     ))}

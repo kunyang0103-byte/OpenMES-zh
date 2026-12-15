@@ -168,7 +168,7 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
         }
     }
 
-    return <AnimatedDrawer open title={editing ? '编辑发号规则' : '新建发号规则'} onClose={() => { if (!busy) onClose(); }}>
+    return <AnimatedDrawer open size="lg" title={editing ? '编辑发号规则' : '新建发号规则'} onClose={() => { if (!busy) onClose(); }}>
         <form className="mes-stack" onSubmit={save} noValidate>
             {failure && <InlineAlert tone="danger">{errorFor('_') ?? chineseMessage(failure.message, '保存失败，请检查规则后重试。')}</InlineAlert>}
             <fieldset className="mes-stack" disabled={busy}>

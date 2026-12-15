@@ -117,8 +117,8 @@ export function EngineeringError({ error, title, onRetry }) {
     );
 }
 
-export function ActiveBadge({ active }) {
-    return <Badge tone={active ? 'ok' : 'neutral'}>{active ? '启用' : '停用'}</Badge>;
+export function ActiveBadge({ active, className }) {
+    return <Badge tone={active ? 'ok' : 'neutral'} className={className}>{active ? '启用' : '停用'}</Badge>;
 }
 
 export function CodeNameFields({ record }) {
