@@ -45,6 +45,7 @@ class OrderPackagingController
                 ? Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                     ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail((int) $data['pallet_id'])
                 : null;
+            $this->checkStation($station, $pallet);
             $carton = $this->packing->openCarton($actor, $unit->workOrder, $pallet, $station);
             if (! empty($data['code'])) {
                 abort_if(
@@ -108,10 +109,12 @@ class OrderPackagingController
                 ? UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                     ->lockForUpdate()->findOrFail((int) $data['carton_id'])
                 : null;
-            $pallet = isset($data['pallet_id'])
+            $palletId = $data['pallet_id'] ?? $carton?->pallet_id;
+            $pallet = $palletId
                 ? Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
-                    ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail((int) $data['pallet_id'])
+                    ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail((int) $palletId)
                 : null;
+            $this->checkStation($station, $carton, $pallet);
             if (! $carton && ! $pallet) {
                 $pallet = Pallet::create([
                     'tenant_id' => $unit->tenant_id,
@@ -130,6 +133,50 @@ class OrderPackagingController
         }, 3);
     }
 
+    public function unpack(OrderPackagingRequest $request, int $serialUnit)
+    {
+        $actor = $request->user();
+
+        return DB::transaction(function () use ($request, $serialUnit, $actor) {
+            // unpackUnit locks the containers before the serial row.
+            [$unit, $card, $pack, $station] = $this->resolve($request, $serialUnit, $actor, lock: false, claimIfMissing: false);
+            Execution::order($unit->work_order_id, $actor, lock: true);
+            if ($this->assignments->actual($card, $pack) === null) {
+                // An interruption releases the claim. Check eligibility without starting production again.
+                Execution::require($station !== null, '请先选择包装工位。');
+                $this->assignments->qualify($unit->workOrder, $pack, $station, $actor);
+            } else {
+                $station = $this->assignments->at($unit, $card, $pack, $actor, $station);
+            }
+            $unit = $this->packing->unpackUnit($unit, $actor, $request->validated('reason'), $station);
+
+            return ExecutionJson::success($this->statePayload($unit, $card, $pack, $station));
+        }, 3);
+    }
+
+    public function discardCarton(OrderPackagingRequest $request, int $serialUnit, int $carton)
+    {
+        $actor = $request->user();
+
+        return DB::transaction(function () use ($request, $serialUnit, $carton, $actor) {
+            [$unit, $card, $pack, $station] = $this->resolve($request, $serialUnit, $actor, lock: true, claimIfMissing: true);
+            $row = UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
+                ->lockForUpdate()->findOrFail($carton);
+            $this->checkStation($station, $row);
+            $this->packing->discardEmptyCarton($row, $actor);
+
+            return ExecutionJson::success($this->statePayload($unit->fresh(), $card, $pack, $station));
+        }, 3);
+    }
+
+    private function checkStation(?int $station, UnitCarton|Pallet|null ...$containers): void
+    {
+        foreach ($containers as $container) {
+            abort_if($station !== null && $container?->active_workstation_id !== null && (int) $container->active_workstation_id !== $station,
+                409, '请选择当前工位的包装箱或托盘。');
+        }
+    }
+
     public function assignCartonPallet(OrderPackagingRequest $request, int $serialUnit, int $carton)
     {
         $actor = $request->user();
@@ -141,6 +188,7 @@ class OrderPackagingController
                 ->lockForUpdate()->findOrFail($carton);
             $pallet = Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                 ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail((int) $data['pallet_id']);
+            $this->checkStation($station, $cartonRow, $pallet);
             $this->packing->assignCartonToPallet($cartonRow, $pallet, $actor, $station);
 
             return ExecutionJson::success($this->statePayload($unit->fresh(), $card, $pack, $station));
@@ -155,6 +203,7 @@ class OrderPackagingController
             [$unit, $card, $pack, $station] = $this->resolve($request, $serialUnit, $actor, lock: true, claimIfMissing: true);
             $cartonRow = UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                 ->lockForUpdate()->findOrFail($carton);
+            $this->checkStation($station, $cartonRow);
             $this->packing->closeCarton($cartonRow, $actor);
 
             return ExecutionJson::success($this->statePayload($unit->fresh(), $card, $pack, $station));
@@ -168,7 +217,9 @@ class OrderPackagingController
         return DB::transaction(function () use ($request, $serialUnit, $pallet, $actor) {
             [$unit, $card, $pack, $station] = $this->resolve($request, $serialUnit, $actor, lock: true, claimIfMissing: true);
             $palletRow = Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
-                ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail($pallet);
+                ->where('batch_id', $unit->batch_id)->findOrFail($pallet);
+            $palletRow = $this->packing->lockPalletForClose($palletRow);
+            $this->checkStation($station, $palletRow);
             if ($palletRow->status !== PalletStatus::Closed) {
                 abort_unless(
                     $palletRow->isOpen()

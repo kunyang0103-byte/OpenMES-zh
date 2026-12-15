@@ -25,6 +25,7 @@ use App\Services\Execution\RouteSopMedia;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\StationExceptionService;
 use App\Services\Execution\StepCrew;
 use App\Services\Execution\Testing\TestReportService;
 use App\Services\Execution\TravelerDownloads;
@@ -75,6 +76,13 @@ class OrderTravelerController
         }));
     }
 
+    public function stationExceptions(ExecutionRequest $request, StationExceptionService $exceptions)
+    {
+        return ExecutionJson::page($exceptions->listForTenant(
+            $request->user(), $request->validated(), $request->perPage(), (int) $request->validated('page', 1),
+        ));
+    }
+
     public function traveler(ExecutionRequest $request, int $workOrder)
     {
         $actor = $request->user();
@@ -114,6 +122,8 @@ class OrderTravelerController
         $selected = $number !== null ? collect($steps)->firstWhere('number', $number) : null;
         abort_if($number !== null && ! $selected, 404);
         $passes = $card ? DB::table('execution_passes')->where('card_id', $card->id)->orderBy('id')->get() : collect();
+        $runs = DB::table('execution_time_runs')->whereIn('pass_id', $passes->pluck('id'))
+            ->orderBy('id')->get(['pass_id', 'state'])->keyBy('pass_id');
         $holds = $card ? DB::table('execution_holds')->where('batch_id', $card->batch_id)
             ->where(fn ($q) => $q->whereNull('card_id')->orWhere('card_id', $card->id))->orderBy('id')->get() : collect();
         $openRework = $card ? Execution::openRework($card) : null;
@@ -126,7 +136,7 @@ class OrderTravelerController
             $actions = StationActionSequence::actions($step);
             $cycle = $card ? Execution::stepCycle($card, $stepNumber) : 1;
             if ($card && ProcessInspectionService::sheets($actions)) {
-                $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle)];
+                $inspections[] = ['step' => $stepNumber, ...$this->sheetState($unit, $card, $stepNumber, $cycle, includeRecorders: true)];
             }
             if ($card && ($report = $this->reports->traveler($card, $step, $actor)) !== null) {
                 $report['reports']->each(function ($row) use ($canReadTestDefinitions) {
@@ -142,14 +152,15 @@ class OrderTravelerController
             $pass = $passes->where('step_no', $stepNumber)->where('cycle', $cycle)->whereNull('invalidated_at')->last();
             $claimedStation = $card ? $assignments->actual($card, $step) : null;
             $timed = (bool) ($step['timed'] ?? true);
-            $reinspection = (bool) ($openRework && $openRework->inspection_hold_id && $openRework->status === 'awaiting_retest'
-                && Execution::allowsRetestStep($plan, $openRework, $stepNumber));
+            $latestRun = $pass ? $runs->get($pass->id) : null;
+            $reinspection = $openRework && UnitProductionService::allowsReworkStep($plan, $openRework, $stepNumber, $actor);
             $held = $holds->whereNull('cleared_at')->contains(function ($hold) use ($stepNumber, $cycle, $openRework, $reinspection) {
                 $applies = $hold->step_no === null || (int) $hold->step_no === $stepNumber;
                 if (! $applies) {
                     return false;
                 }
-                if ($reinspection && ((int) $hold->id === (int) $openRework->inspection_hold_id
+                if ($reinspection && (in_array($hold->kind, ['test', 'fqc'], true)
+                    || (int) $hold->id === (int) $openRework->inspection_hold_id
                     || ($hold->kind === 'process_inspection' && (int) ($hold->inspection_cycle ?? 0) < $cycle))) {
                     return false;
                 }
@@ -159,6 +170,8 @@ class OrderTravelerController
             $progress[] = [
                 'number' => $stepNumber, 'cycle' => $cycle, 'release' => $card?->release_id ?? $order->execution_release_id,
                 'reinspection' => $reinspection,
+                'time_run_state' => $latestRun?->state,
+                'needs_resume' => in_array($latestRun?->state, ['paused', 'handoff', 'interrupted'], true),
                 'timed' => $timed,
                 'claimed' => $claimedStation !== null,
                 'state' => match (true) {
@@ -205,6 +218,7 @@ class OrderTravelerController
             ]),
             'graph' => ['nodes' => $plan['steps'], 'edges' => $this->edges($plan)],
             'steps' => $progress, 'passes' => $passes, 'current' => $selected, 'inspections' => $inspections,
+            'ipqc_records' => $card ? $this->sheets->ipqcRecords($card, $actor)->all() : [],
             'materials' => $unit ? $this->travelerMaterials($unit, $card, $plan, $actor) : [],
             'remaining_bom' => $materials,
             'preassembly_bindings' => $card ? app(PreassemblyInventory::class)->unitBindings($card->id) : [],
@@ -214,6 +228,7 @@ class OrderTravelerController
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
             'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
             'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
+            'station_exceptions' => $unit ? app(StationExceptionService::class)->forUnit($unit) : [],
             'fqc' => $card ? [
                 'passed' => $card->fqc_at !== null,
                 'at' => $card->fqc_at,
@@ -231,15 +246,20 @@ class OrderTravelerController
 
     private function travelerMaterials(SerialUnit $unit, object $card, array $plan, User $actor)
     {
-        return $unit->components()->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get()
-            ->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor) {
-                $component->setRelation('unit', $unit);
+        $components = $unit->components()->where('tenant_id', $actor->tenant_id)
+            ->with('material:id,code,name', 'batchStep:id,step_number')->orderBy('id')->get();
+        $recoveries = DB::table('execution_component_recoveries')->whereIn('binding_id', $components->modelKeys())
+            ->get()->keyBy('binding_id');
 
-                return $component->attributesToArray() + [
-                    'material' => $component->material,
-                    'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
-                ];
-            });
+        return $components->map(function (SerialUnitComponent $component) use ($unit, $card, $plan, $actor, $recoveries) {
+            $component->setRelation('unit', $unit);
+
+            return $component->attributesToArray() + [
+                'material' => $component->material,
+                'recovery' => $recoveries->get($component->id),
+                'removal_station_id' => $this->production->removalStation($component, $card, $plan, $actor),
+            ];
+        });
     }
 
     private function edges(array $plan): array
@@ -516,7 +536,7 @@ class OrderTravelerController
                 'station-actions' => $this->production->recordStationActions($unit, $number, $station, $data['checks'],
                     $data['records'] ?? [], $actor, shiftSupport: true),
                 'return-station' => $this->production->returnStation($unit, $number, $station, $actor, $data['reason']),
-                'store-product' => app(FinishedGoodsService::class)->store($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
+                'store-product' => app(FinishedGoodsService::class)->storePackage($unit, $data['bin'], $actor, $data['checks'] ?? [], $data['records'] ?? [], $data['feeders'] ?? [], $station)->fresh(),
                 'bind' => $trace->bindComponent($unit, $data['lot'], $actor, ['workstation_id' => (int) $station, 'step_number' => $number,
                     'quantity' => (float) $data['quantity'], 'substitute_approval_id' => $data['substitute_approval_id'] ?? null]),
                 'remove' => $this->remove($unit, $data, $actor, $trace),
@@ -544,14 +564,16 @@ class OrderTravelerController
         $component = $unit->components()->where('tenant_id', $actor->tenant_id)->findOrFail($data['component_id']);
         abort_if(isset($data['step']) && (int) BatchStep::whereKey($component->batch_step_id)->value('step_number') !== (int) $data['step'], 404);
 
-        return $trace->unbindComponent($component, $actor, $data['reason'], (int) $data['station_id']);
+        return $trace->unbindComponent($component, $actor, $data['reason'], (int) $data['station_id'],
+            restoreQuota: (bool) ($data['restore_quota'] ?? false));
     }
 
     public function inspection(ExecutionRequest $request, int $serialUnit)
     {
         $actor = $request->user();
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
-            || Execution::can($actor, Execution::SUPERVISE), 403);
+            || Execution::can($actor, Execution::SUPERVISE)
+            || (Execution::can($actor, Execution::FINAL) && $actor->can('view work orders')), 403);
         $unit = self::unit($actor, $serialUnit);
         $card = Execution::card($unit);
         $step = (int) $request->validated('step');
@@ -561,7 +583,7 @@ class OrderTravelerController
         return ExecutionJson::success($this->sheetState($unit, $card, $step, $cycle, $request->validated('action_id')));
     }
 
-    private function sheetState(SerialUnit $unit, object $card, int $step, int $cycle, ?string $action = null, bool $terminal = false): array
+    private function sheetState(SerialUnit $unit, object $card, int $step, int $cycle, ?string $action = null, bool $terminal = false, bool $includeRecorders = false): array
     {
         $state = $this->sheets->getSheetState($card, $step, $cycle);
         if ($action !== null) {
@@ -570,7 +592,7 @@ class OrderTravelerController
             $state['gate'] = $this->sheets->evaluateGate($card, $step, $cycle, $state['sheets']);
         }
 
-        return self::presentSheetState($unit, $state, $action, $terminal);
+        return self::presentSheetState($unit, $state, $action, $terminal, $includeRecorders);
     }
 
     public static function presentSheetState(SerialUnit $unit, array $state, ?string $action = null, bool $terminal = false, bool $includeRecorders = false): array

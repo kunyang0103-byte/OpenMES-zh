@@ -70,6 +70,9 @@ class SoftDeleteRegistry
         'material_lots' => Models\MaterialLot::class,
         'material_sublots' => Models\MaterialSublot::class,
         'lines' => Models\Line::class,
+        'lineside_warehouses' => Models\LinesideWarehouse::class,
+        'lineside_stocktakes' => Models\LinesideStocktake::class,
+        'lineside_stocktake_lines' => Models\LinesideStocktakeLine::class,
         'workstations' => Models\Workstation::class,
         'workstation_devices' => Models\WorkstationDevice::class,
         'line_view_columns' => Models\LineViewColumn::class,
@@ -127,7 +130,7 @@ class SoftDeleteRegistry
 
     /** Attributes tried (in order) to label a trashed row in the Trash UI. */
     private const LABEL_ATTRIBUTES = [
-        'name', 'title', 'lot_number', 'order_no', 'pallet_no', 'ean',
+        'name', 'title', 'lot_number', 'order_no', 'stocktake_no', 'pallet_no', 'ean',
         'serial_no', 'shipment_no', 'voucher_no', 'case_no', 'identifier', 'scanned_code', 'code', 'email', 'topic', 'key', 'original_filename', 'alias',
     ];
 

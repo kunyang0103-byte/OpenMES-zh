@@ -158,6 +158,17 @@ export default function MaterialsDrawer({ open, onClose }) {
     );
 }
 
+const trackingTypes = {
+    serial: { label: '核心件 · 序列号 (SN)', tone: 'teal' },
+    batch: { label: '一般件 · 批次', tone: 'neutral' },
+    none: { label: '一般件 · 无需追溯', tone: 'neutral' },
+};
+
+export function TrackingBadge({ type }) {
+    const tracking = trackingTypes[type];
+    return tracking ? <Badge tone={tracking.tone}>{tracking.label}</Badge> : null;
+}
+
 const tabs = [
     { value: 'catalog', label: '物料目录' },
     { value: 'types', label: '物料分类' },
@@ -204,7 +215,7 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
 
     function save(event) {
         event.preventDefault();
-        if (!canWrite) return;
+        if (!canWrite || editing) return;
         const form = event.currentTarget;
         const fields = Object.fromEntries(new FormData(form));
         if (fields.material_type_id) fields.material_type_id = Number(fields.material_type_id);
@@ -243,18 +254,11 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
         <div className="mes-stack">
             <EngineeringError error={types.error} title="读取物料分类" onRetry={types.reload} />
             {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
-            {!deleting && <EngineeringError error={mutation.error} title="物料操作失败" />}
-            {canWrite && editing && (
-                <MaterialEditForm material={editing} materialTypes={materialTypes} canWrite={canWrite}
-                    onCancel={() => setEditing(null)} onSaved={(saved) => {
-                        setEditing(null);
-                        refresh(`已保存物料 ${saved.code}。`);
-                    }} />
-            )}
-            {canWrite && !editing && (
+            {!editing && !deleting && <EngineeringError error={mutation.error} title="物料操作失败" />}
+            {canWrite && (
                 <form className="mes-form" onSubmit={save} aria-label="快速创建物料">
                     <h3 className="font-semibold">快速创建物料</h3>
-                    <fieldset className="mes-form" disabled={mutation.busy}>
+                    <fieldset className="mes-form" disabled={mutation.busy || Boolean(editing)}>
                         <CodeNameFields />
                         <Select label="物料分类" name="material_type_id" defaultValue="">
                             <option value="">未分类</option>
@@ -264,11 +268,11 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                         <Select label="追溯方式" name="tracking_type" options={[
                             { value: 'none', label: '无需追溯' },
                             { value: 'batch', label: '批次' },
-                            { value: 'serial', label: '序列号' },
+                            { value: 'serial', label: '序列号（核心件，需逐件绑 SN）' },
                         ]} />
                         <Input label="说明" name="description" />
                     </fieldset>
-                    <SaveActions busy={mutation.busy} onCancel={onClose} label="创建物料" />
+                    <SaveActions busy={mutation.busy && !editing} disabled={Boolean(editing)} onCancel={onClose} label="创建物料" />
                 </form>
             )}
             <section aria-label="物料目录">
@@ -277,21 +281,30 @@ function MaterialCatalog({ canWrite, onClose, mutation }) {
                 {materials.loading && <p className="mes-muted" role="status">正在加载物料…</p>}
                 {materials.data && (
                     materialRows.length ? (
-                        <ul className="max-h-64 divide-y divide-slate-200 overflow-auto">
+                        <ul className="max-h-[60vh] divide-y divide-slate-200 overflow-auto">
                             {materialRows.map((material) => (
                                 <li key={material.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
                                     <span>{material.code} · {material.name} <small className="mes-muted">
                                         {material.unit_of_measure} · {material.material_type_id == null ? '未分类'
                                             : typeNames.get(material.material_type_id) ?? `分类 #${material.material_type_id}`}
                                     </small></span>
+                                    <TrackingBadge type={material.tracking_type ?? 'none'} />
                                     <ActiveBadge active={material.is_active} />
                                     {canWrite && !editing && <div className="mes-button-row">
-                                        <Button variant="secondary" disabled={rowBusy || types.loading} onClick={() => openAction(setEditing, material)}>编辑</Button>
+                                        <Button variant="secondary" aria-label={`编辑物料 ${material.code}`}
+                                            disabled={rowBusy || types.loading} onClick={() => openAction(setEditing, material)}>编辑</Button>
                                         <Button variant="secondary" disabled={rowBusy} onClick={() => toggle(material)}>
                                             {material.is_active ? '停用' : '启用'}
                                         </Button>
                                         <Button variant="danger" disabled={rowBusy} onClick={() => openAction(setDeleting, material)}>删除</Button>
                                     </div>}
+                                    {canWrite && editing?.id === material.id && (
+                                        <MaterialEditForm material={editing} materialTypes={materialTypes} mutation={mutation}
+                                            onCancel={() => openAction(setEditing, null)} onSaved={(saved) => {
+                                                setEditing(null);
+                                                refresh(`已更新 ${saved.code} · ${saved.name}`);
+                                            }} />
+                                    )}
                                 </li>
                             ))}
                         </ul>

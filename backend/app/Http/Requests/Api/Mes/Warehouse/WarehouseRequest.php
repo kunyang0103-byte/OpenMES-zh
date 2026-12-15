@@ -9,9 +9,9 @@ abstract class WarehouseRequest extends FormRequest
 {
     protected const ID = 'integer|min:1|max:9007199254740991';
 
-    protected const QUANTITY = 'numeric|decimal:0,3|min:0.001|max:999999999999.999';
+    protected const QUANTITY = 'numeric|decimal:0,4|min:0.0001|max:999999999999.9999';
 
-    protected const NONNEGATIVE_QUANTITY = 'numeric|decimal:0,3|min:0|max:999999999999.999';
+    protected const NONNEGATIVE_QUANTITY = 'numeric|decimal:0,4|min:0|max:999999999999.9999';
 
     protected const LIST = [
         'q' => 'nullable|string|max:120',

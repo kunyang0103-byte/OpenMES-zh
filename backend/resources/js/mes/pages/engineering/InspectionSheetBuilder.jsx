@@ -237,7 +237,7 @@ export default function InspectionSheetBuilder({ value = {}, onChange, readOnly 
                             onChange={(event) => setItem(index, cleanBooleanFlag(item, 'ipqc_verify', event.target.checked, false))} />需 IPQC 专检复核</label>
                     </div>
                     {!!item.sign_policy && item.sign_policy !== 'none' &&
-                        <Select label="单项签名策略" options={choices(signatures)} {...itemField('sign_policy')} />}
+                        <Select label="遗留单项签名策略（建议改为无）" options={choices(signatures)} {...itemField('sign_policy')} />}
                 </section>;
             })}
             {!readOnly && <Button variant="secondary" disabled={items.length >= 100} onClick={() => patch({

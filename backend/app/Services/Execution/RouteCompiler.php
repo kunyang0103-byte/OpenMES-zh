@@ -283,6 +283,8 @@ class RouteCompiler
 
         foreach ($assignments as $assignment) {
             $mode = $assignment['supply_mode'] ?? 'factory_bind';
+            $requiresLineSign = array_key_exists('requires_line_sign', $assignment) && $assignment['requires_line_sign'] !== null
+                ? (bool) $assignment['requires_line_sign'] : true;
             $supplierQty = $assignment['supplier_qty'] ?? null;
             $step = $steps[$assignment['step_id'] ?? ''] ?? null;
             Execution::require($step !== null, '每条 BOM 物料都需要选择安装工序。');
@@ -290,7 +292,7 @@ class RouteCompiler
                 $key = $assignment['key'] ?? '';
                 $row = $source->pull($key);
                 Execution::require((bool) $row, 'ERP 物料行重复或与当前快照不符。');
-                unset($row['key']);
+                unset($row['key'], $row['requires_line_sign']);
                 Execution::require($mode !== 'factory_bind' || ! isset($assignment['qty']) || $assignment['qty'] > 0,
                     '扫码安装物料的每台用量必须大于零。');
                 if ($mode !== 'factory_bind' && isset($assignment['qty'])) {
@@ -304,6 +306,10 @@ class RouteCompiler
             Execution::require($mode === 'factory_bind' ? $row['qty'] > 0 : $row['qty'] >= 0, '扫码安装物料的每台用量必须大于零，其他物料用量不能为负。');
             if ($mode !== 'factory_bind') {
                 $row['supply_mode'] = $mode;
+            }
+            // 默认签收规则不写入快照，保持已有路线的质量指纹不变。
+            if (! $requiresLineSign && $mode !== 'supplier_provided') {
+                $row['requires_line_sign'] = false;
             }
             if ($supplierQty !== null && (float) $supplierQty > 0) {
                 $row['supplier_qty'] = (float) $supplierQty;

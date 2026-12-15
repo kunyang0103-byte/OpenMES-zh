@@ -48,7 +48,7 @@ function SidebarNav({ onNavigate }) {
     const id = useId();
     const visibleGroups = navigationGroups.map((group) => ({
         ...group,
-        items: group.items.filter((item) => canAccessPage(item, { hasAny, role })),
+        items: group.items.filter((item) => canAccessPage(item, { hasAny, role, user })),
     })).filter((group) => group.items.length);
     const activeGroup = visibleGroups.find((group) => group.items.some((page) => (
         matchesPage(page, pathname) || (page === pages.orders && matchesPage(pages.order, pathname))

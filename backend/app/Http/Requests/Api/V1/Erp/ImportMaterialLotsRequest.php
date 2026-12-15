@@ -39,6 +39,7 @@ class ImportMaterialLotsRequest extends FormRequest
             'lots.*.quantity_received' => ['nullable', 'numeric', 'min:0', 'max:99999999'],
             'lots.*.unit_of_measure' => ['nullable', 'string', 'max:20'],
             'lots.*.warehouse_code' => ['nullable', 'string', 'max:100'],
+            'lots.*.location_code' => ['nullable', 'string', 'max:128'],
             'lots.*.status' => ['nullable', Rule::in(MaterialLot::STATUSES)],
             'lots.*.received_at' => ['nullable', 'date'],
             'lots.*.manufacturing_date' => ['nullable', 'date'],

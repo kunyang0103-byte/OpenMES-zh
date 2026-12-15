@@ -2,6 +2,7 @@
 
 namespace App\Services\Erp;
 
+use App\Models\BomItem;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductType;
@@ -105,6 +106,9 @@ class BomImportService
                     'notes' => $component['notes'] ?? null,
                     'sort_order' => (int) ($component['sort_order'] ?? $position),
                 ];
+                if (in_array($component['supply_mode'] ?? null, BomItem::SUPPLY_MODES, true)) {
+                    $resolved[$material->id]['supply_mode'] = $component['supply_mode'];
+                }
             }
 
             $template = ProcessTemplate::whereKey($template->id)->lockForUpdate()->firstOrFail();

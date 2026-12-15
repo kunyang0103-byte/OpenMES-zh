@@ -58,7 +58,7 @@ class WallboardService
 
     public function snapshot(?int $tenantId, ?string $businessDate = null, ?string $shiftName = null, ?int $lineId = null): array
     {
-        $day = Carbon::parse($businessDate ?? today()->toDateString())->startOfDay();
+        $day = Carbon::parse($businessDate ?? today()->toDateString(), config('app.timezone'))->startOfDay();
         $lines = $this->lines($tenantId)->get();
         $staffing = $this->staffing($tenantId)->where('business_date', $day->toDateString())
             ->whereIn('line_id', $lines->modelKeys())->get()->groupBy('line_id');
@@ -96,10 +96,17 @@ class WallboardService
         }
         $summary['first_pass_yield_pct'] = $this->yield($metrics->sum('first_pass_units'), $metrics->sum('evaluated_units'));
 
+        // The summary always describes the factory. Only the detail panels follow the selected line.
+        if ($lineId !== null) {
+            $metrics = $metrics->where('line_id', $lineId);
+            $holds = $holds->where('line_id', $lineId)->values();
+            $alerts = $alerts->where('line_id', $lineId)->values();
+        }
+
         return [
             'business_date' => $day->toDateString(),
             'shift_name' => $shiftName,
-            'lines' => $metrics->when($lineId !== null, fn (Collection $rows) => $rows->where('line_id', $lineId))->values()->all(),
+            'lines' => $metrics->values()->all(),
             'summary' => $summary,
             'holds' => $holds->all(),
             'alerts' => $alerts->all(),
@@ -198,16 +205,28 @@ class WallboardService
             if ($table === 'execution_inspection_results') {
                 $query->where('q.tenant_id', $line->tenant_id)->whereColumn('q.serial_unit_id', 'u.id');
             }
-            $events = (clone $query)->where('q.'.$timestamp, '>=', $day)->where('q.'.$timestamp, '<', $day->copy()->addDays(2))
+            // Tester timestamps are UTC. Inspection and completion timestamps are plant local.
+            $timezone = $table === 'execution_tests' ? 'UTC' : config('app.timezone');
+            $from = $day->copy()->setTimezone($timezone);
+            $until = $day->copy()->addDays(2)->setTimezone($timezone);
+            $events = (clone $query)->where('q.'.$timestamp, '>=', $from)->where('q.'.$timestamp, '<', $until)
                 ->get(['q.card_id', 'q.'.$timestamp.' as occurred_at']);
             foreach ($events as $event) {
-                $window = $this->time->shiftSnapshot($this->time->window($line->id, Carbon::parse($event->occurred_at)));
+                $at = Carbon::parse($event->occurred_at, $timezone)->setTimezone(config('app.timezone'));
+                $window = $this->time->shiftSnapshot($this->time->window($line->id, $at));
                 if ($window['business_date'] === $day->toDateString() && ($shiftName === null || $shiftName === $window['name'])) {
                     $failures->push($event->card_id);
                 }
             }
-            $prior = $prior->merge($query->whereIn('q.card_id', $completed)->whereColumn('q.'.$timestamp, '<=', 'c.completed_at')
-                ->distinct()->pluck('q.card_id'));
+            $query->whereIn('q.card_id', $completed);
+            if ($table === 'execution_tests') {
+                $firstFailures = $query->groupBy('q.card_id', 'c.completed_at')
+                    ->selectRaw('q.card_id, c.completed_at, MIN(q.tested_at) AS first_failure')->get();
+                $prior = $prior->merge($firstFailures->filter(fn ($row) => Carbon::parse($row->first_failure, 'UTC')
+                    ->lte(Carbon::parse($row->completed_at, config('app.timezone'))))->pluck('card_id'));
+            } else {
+                $prior = $prior->merge($query->whereColumn('q.'.$timestamp, '<=', 'c.completed_at')->distinct()->pluck('q.card_id'));
+            }
         }
 
         return [$failures, $prior];

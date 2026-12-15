@@ -18,6 +18,12 @@
 .st-top .mes-button--ghost:hover:not(:disabled) { background: #29485b; }
 .st-operator { background: #1d3b50; border-radius: 8px; padding: .45rem .6rem; min-height: 44px; }
 .st-workstation { display: grid; gap: .9rem; padding: .95rem clamp(1rem, 3vw, 2.5rem) 2rem; max-width: 1600px; margin: auto; }
+.st-exception-banner { flex: none; max-height: 26dvh; overflow: auto; border: 1px solid #edc46c; border-radius: 10px; background: #fffbeb; color: #783e0b; }
+.st-exception-list { list-style: none; margin: 0; padding-inline: .85rem; }
+.st-exception-item { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem 1rem; padding-block: .65rem; }
+.st-exception-item + .st-exception-item { border-top: 1px solid #f0d7a1; }
+.st-exception-summary { flex: 1 1 20rem; min-width: 0; overflow-wrap: anywhere; }
+.st-exception-summary p { margin-top: .3rem; white-space: pre-wrap; }
 .st-scan { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem 1.2rem; padding: .6rem .85rem;
     background: white; border: 1px solid #d3e0ea; border-radius: 10px; }
 .st-scan-label label { display: block; font-weight: 720; }
@@ -134,6 +140,7 @@
 @media (max-width: 780px) {
     .st-workstation { grid-template-columns: minmax(0, 1fr); }
     .st-top-actions { gap: .25rem; }
+    .st-exception-item > .mes-button { width: 100%; }
     .st-job-heading { padding: .8rem; }
 }
 @media (prefers-reduced-motion: reduce) {

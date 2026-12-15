@@ -3,6 +3,7 @@
 namespace App\Services\Traceability;
 
 use App\Models\BatchStep;
+use App\Models\ExecutionBadPartCase;
 use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\Pallet;
@@ -14,8 +15,11 @@ use App\Models\UnitStepHistory;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LinesideWarehouseService;
+use App\Services\Execution\StepMaterials;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
+use App\Services\Packaging\UnitPackingService;
 use App\Support\UnitSerialisation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -194,10 +198,10 @@ class SerialTraceService
 
         if ($policy === UnitSerialisation::FAIL_SCRAP) {
             // A late or re-imported log does not scrap a unit that already left (shipped) or is scrapped.
-            $unit->refresh();
+            [$unit, $carton, $pallet] = app(UnitPackingService::class)->lockForRecovery($unit);
             if (! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)) {
                 $unit->update(['status' => SerialUnit::STATUS_SCRAPPED]);
-                $this->takeOutOfPacking($unit);
+                $this->takeOutOfPacking($carton, $pallet);
             }
 
             return;
@@ -610,19 +614,26 @@ class SerialTraceService
                 $current = $production->bindingStep($unit, $card, $plan, $context, $operator);
                 $stepId = $unit->batch->steps()->where('step_number', $current['number'])->firstOrFail()->id;
                 $singleStep = collect(\App\Services\Execution\Execution::directBom($plan))->where('id', $lot?->material_id ?? $componentUnit?->material_id)->count() === 1;
-                $existing = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
-                    ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->first();
+                $matches = $installed->where(fn ($q) => $q->where('batch_step_id', $stepId)
+                    ->when($singleStep, fn ($q) => $q->orWhereNull('batch_step_id')))->orderBy('id')->get();
                 $approvalId = isset($context['substitute_approval_id']) ? (int) $context['substitute_approval_id'] : null;
-                \App\Services\Execution\Execution::require(! $existing || empty($context['reject_duplicate']),
-                    '该批次/条码已绑定到当前工序，请勿重复扫描。');
-                \App\Services\Execution\Execution::require(! $existing || ((float) $existing->quantity === (float) ($context['quantity'] ?? 1)
-                    && $existing->substitute_approval_id === $approvalId), '同一部件重复扫码时数量或替代批准不一致。');
+                $quantity = (float) ($context['quantity'] ?? 1);
                 $context['step_number'] = $current['number'];
-                $actualRevision = $production->verifyBinding($unit, $lot, $componentUnit, $context, $operator, (bool) $existing, $shiftSupport);
-                if ($existing) {
+                $context['batch_step_id'] = $stepId;
+                $lotOnly = $lot !== null && $componentUnit === null;
+                if ($matches->isNotEmpty() && (! $lotOnly || app(StepMaterials::class)->wouldExceedBom(
+                    $unit, $plan, $current['number'], $lot, $approvalId, $quantity
+                ))) {
+                    Execution::require(empty($context['reject_duplicate']), $lotOnly
+                        ? '该物料在本工序已绑齐或将超出 BOM 需求量，请勿重复扫描。'
+                        : '该批次/条码已绑定到当前工序，请勿重复扫描。');
+                    $existing = $matches->first(fn ($row) => (float) $row->quantity === $quantity && $row->substitute_approval_id === $approvalId);
+                    Execution::require($existing !== null, '同一部件重复扫码时数量或替代批准不一致。');
+                    $production->verifyBinding($unit, $lot, $componentUnit, $context, $operator, true, $shiftSupport);
+
                     return $existing;
                 }
-                $context['batch_step_id'] = $stepId;
+                $actualRevision = $production->verifyBinding($unit, $lot, $componentUnit, $context, $operator, false, $shiftSupport);
             }
             if ($componentUnit) {
                 // Locked: two benches scanning the same board into two products at
@@ -666,6 +677,7 @@ class SerialTraceService
                 'workstation_id' => $context['workstation_id'] ?? null,
                 'parameters' => array_filter([
                     'event' => 'component_bound',
+                    'binding_id' => $component->id,
                     'identifier' => $identifier,
                     'material' => $component->material?->code,
                     'material_revision' => $component->actual_revision,
@@ -673,38 +685,32 @@ class SerialTraceService
                     'kind' => $componentUnit ? 'serial_unit' : ($lot ? 'material_lot' : 'identifier'),
                 ]),
             ]);
+            if ($controlled && $lot !== null) {
+                app(LinesideWarehouseService::class)->component($unit->workOrder, $component, $operator);
+            }
 
             return $component;
         }, 3);
     }
 
     /**
-     * Scrap a unit - final. The reason goes into its history next to who did
-     * it and where; the row itself is never deleted, the label exists.
-     *
-     * @throws BindingException when the unit already left the line
-     */
-    /**
-     * A scrapped unit that was already packed is pulled out of its box: the
-     * carton and pallet stop counting it (so the box has room for its
-     * replacement and the pallet's piece count is what ships), the carton
-     * label leaves it off, and the pallet's quality verdict is re-read. The
-     * unit keeps its carton and pallet link, so the packing list and the trace
-     * still show where it was scrapped from.
+     * Use the containers locked by lockForRecovery() before the unit. Scrap
+     * frees space in both containers and triggers a pallet quality check.
+     * Keep the original links on the unit for the packing list and trace.
      *
      * @return array{carton_no?: string, pallet_no?: string} what it was taken out of
      */
-    private function takeOutOfPacking(SerialUnit $unit): array
+    private function takeOutOfPacking(?UnitCarton $carton, ?Pallet $pallet): array
     {
         $from = [];
-        if ($unit->carton_id && ($carton = UnitCarton::whereKey($unit->carton_id)->lockForUpdate()->first())) {
+        if ($carton) {
             if ($carton->qty > 0) {
                 $carton->decrement('qty');
                 \App\Sync\CollectionBroadcaster::flush($carton); // decrement bypasses model events
             }
             $from['carton_no'] = $carton->carton_no;
         }
-        if ($unit->pallet_id && ($pallet = Pallet::whereKey($unit->pallet_id)->lockForUpdate()->first())) {
+        if ($pallet) {
             if ($pallet->qty > 0) {
                 $pallet->decrement('qty');
             }
@@ -716,9 +722,15 @@ class SerialTraceService
         return $from;
     }
 
+    /**
+     * Permanently scrap a unit and record the reason, operator and station in its history.
+     *
+     * @throws BindingException when the unit already left the line
+     */
     public function scrapUnit(SerialUnit $unit, User $operator, string $reason, ?int $workstationId = null): SerialUnit
     {
         return DB::transaction(function () use ($unit, $operator, $reason, $workstationId) {
+            [$unit, $carton, $pallet] = app(UnitPackingService::class)->lockForRecovery($unit);
             if ($unit->workOrder?->execution_release_id) {
                 $recorded = DB::table('execution_scrap_decisions as d')->join('execution_cards as c', 'c.id', '=', 'd.original_card_id')
                     ->where('c.serial_unit_id', $unit->id)->exists();
@@ -731,7 +743,7 @@ class SerialTraceService
             }
             if ($unit->status !== SerialUnit::STATUS_SCRAPPED) {
                 $unit->update(['status' => SerialUnit::STATUS_SCRAPPED]);
-                $packed = $this->takeOutOfPacking($unit);
+                $packed = $this->takeOutOfPacking($carton, $pallet);
                 $this->recordStep($unit, $operator, null, [
                     'workstation_id' => $workstationId ?? $operator->workstation_id,
                     'parameters' => array_filter(['event' => 'scrapped', ...$packed]),
@@ -987,9 +999,9 @@ class SerialTraceService
     }
 
     /** @throws BindingException when the product has shipped or been scrapped - its genealogy is final */
-    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $approvedScrapRemoval = false, bool $shiftSupport = false, bool $qualityRegistration = false): SerialUnitComponent
+    public function unbindComponent(SerialUnitComponent $component, User $operator, ?string $reason = null, ?int $workstationId = null, bool $approvedScrapRemoval = false, bool $shiftSupport = false, bool $qualityRegistration = false, bool $restoreQuota = false): SerialUnitComponent
     {
-        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport, $qualityRegistration) {
+        return DB::transaction(function () use ($component, $operator, $reason, $workstationId, $approvedScrapRemoval, $shiftSupport, $qualityRegistration, $restoreQuota) {
             if ($component->unit->workOrder?->execution_release_id || $approvedScrapRemoval) {
                 \App\Services\Execution\Execution::order($component->unit->work_order_id, $operator, shiftSupport: $shiftSupport && ! $approvedScrapRemoval);
             }
@@ -1005,6 +1017,23 @@ class SerialTraceService
             $parent = $lockedUnits->get($component->serial_unit_id);
             $component = SerialUnitComponent::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->id);
             $component->setRelation('unit', $parent);
+            if ($restoreQuota) {
+                Execution::require(! $approvedScrapRemoval && ! $qualityRegistration && $component->material_lot_id !== null
+                    && $component->component_serial_unit_id === null, '仅误扫的非序列号批次物料可恢复签收余量。');
+                Execution::require(! in_array($parent->status, [...SerialUnit::TERMINAL_STATUSES, SerialUnit::STATUS_BLOCKED], true)
+                    && (! $component->unbound_at || $component->restores_lot_quota), '整机已冻结、已结束或物料已拆除，无法撤销误扫。');
+                Execution::require(! ExecutionBadPartCase::withTrashed()->where('tenant_id', $operator->tenant_id)
+                    ->where(fn ($query) => $query->where('removed_component_id', $component->id)
+                        ->orWhere('replacement_binding_id', $component->id)->orWhereJsonContains('replacement_binding_ids', $component->id))
+                    ->exists(), '已登记坏件或复装的物料不能撤销误扫。');
+                if ($parent->workOrder?->execution_release_id && $component->batch_step_id) {
+                    $card = Execution::card($parent);
+                    $number = $parent->batch->steps()->findOrFail($component->batch_step_id)->step_number;
+                    Execution::require(! DB::table('execution_passes')->where('card_id', $card->id)->where('step_no', $number)
+                        ->where('cycle', Execution::stepCycle($card, $number))->whereNull('invalidated_at')->whereNotNull('finished_at')->exists(),
+                        '本轮工序已完工，无法撤销误扫。');
+                }
+            }
             if ($approvedScrapRemoval) {
                 \App\Services\Execution\Execution::authorize($operator, \App\Services\Execution\Execution::OPERATE);
                 \App\Services\Execution\Execution::require($parent->status === SerialUnit::STATUS_SCRAPPED && trim($reason ?? '') !== ''
@@ -1024,15 +1053,20 @@ class SerialTraceService
             if ($component->component_serial_unit_id && ! $lockedUnits->has($component->component_serial_unit_id)) {
                 SerialUnit::where('tenant_id', $operator->tenant_id)->lockForUpdate()->findOrFail($component->component_serial_unit_id);
             }
-            $component->update(['unbound_at' => now(), 'unbound_by_id' => $operator->id, 'unbind_reason' => $reason]);
-            if ($approvedScrapRemoval || $parent->workOrder?->execution_release_id) {
+            $component->update(['unbound_at' => now(), 'unbound_by_id' => $operator->id, 'unbind_reason' => $reason,
+                'restores_lot_quota' => $restoreQuota]);
+            if (! $restoreQuota && ($approvedScrapRemoval || $parent->workOrder?->execution_release_id)) {
                 app(\App\Services\Quality\ComponentRecoveryService::class)->recordRemoval($component, $operator);
             }
             $this->recordStep($component->unit, $operator, null, [
                 'workstation_id' => $workstationId ?? $operator->workstation_id,
-                'parameters' => ['event' => 'component_unbound', 'identifier' => $component->identifier],
+                'parameters' => ['event' => 'component_unbound', 'binding_id' => $component->id,
+                    'identifier' => $component->identifier, 'restore_quota' => $restoreQuota],
                 'notes' => $reason,
             ]);
+            if ($restoreQuota && $component->material_lot_id !== null && $parent->workOrder?->execution_release_id) {
+                app(LinesideWarehouseService::class)->component($parent->workOrder, $component, $operator, restore: true);
+            }
 
             return $component;
         }, 3);

@@ -15,7 +15,8 @@ class OrderPackagingRequest extends FormRequest
         return $actor
             && $actor->isUserAccount()
             && ! $actor->force_password_change
-            && Execution::can($actor, Execution::OPERATE);
+            && (Execution::can($actor, Execution::OPERATE)
+                || ($this->route()?->getActionMethod() === 'unpack' && Execution::can($actor, Execution::QUALITY)));
     }
 
     public function withValidator(Validator $validator): void
@@ -42,9 +43,15 @@ class OrderPackagingRequest extends FormRequest
             'openCarton' => ['station_id' => $optionalId, 'code' => $codeRule, 'pallet_id' => $optionalId],
             'openPallet' => ['station_id' => $optionalId, 'code' => $codeRule],
             'pack' => ['station_id' => $optionalId, 'carton_id' => $optionalId, 'pallet_id' => $optionalId],
+            'unpack' => ['station_id' => $optionalId, 'reason' => 'required|string|max:1500'],
             'assignCartonPallet' => ['station_id' => $optionalId, 'pallet_id' => $requiredId],
-            'closeCarton', 'closePallet' => ['station_id' => $optionalId],
+            'closeCarton', 'discardCarton', 'closePallet' => ['station_id' => $optionalId],
             default => [],
         };
+    }
+
+    public function messages(): array
+    {
+        return ['reason.required' => '移出容器必须填写原因。'];
     }
 }

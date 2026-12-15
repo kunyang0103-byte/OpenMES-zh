@@ -1,13 +1,19 @@
 <?php
 
+use App\Services\Erp\ErpReadSyncService;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
-if (config('execution.erp_snapshot_url')) {
+if (ErpReadSyncService::isScheduleConfigured()) {
     $tenant = config('execution.erp_read_tenant');
-    Schedule::command('execution:sync-erp', $tenant === null ? [] : ['--tenant' => $tenant])
-        ->everyFiveMinutes()->withoutOverlapping(10);
+    $params = ['--trigger' => 'schedule'];
+    if ($tenant !== null && $tenant !== '') {
+        $params['--tenant'] = $tenant;
+    }
+    Schedule::command('execution:sync-erp', $params)
+        ->cron(ErpReadSyncService::cronExpression())
+        ->withoutOverlapping(10);
 }
 
 Artisan::command('inspire', function () {

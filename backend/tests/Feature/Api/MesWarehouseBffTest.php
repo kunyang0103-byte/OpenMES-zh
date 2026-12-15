@@ -21,6 +21,7 @@ use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\Events\QueryExecuted;
@@ -28,6 +29,7 @@ use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Tests\Support\MaterialVoucherFixture;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\TestCase;
@@ -93,6 +95,39 @@ class MesWarehouseBffTest extends TestCase
             ->assertOk()->assertJsonPath('data.removed_qty', 1);
         $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE.'/vouchers?q=BFF-WO')
             ->assertOk()->assertJsonPath('data.vouchers.0.id', $released['voucher_ids'][0])->assertJsonPath('data.counts.requested', 1);
+    }
+
+    public function test_voucher_detail_and_terminal_sign_queue_and_verification_expose_the_same_material_classification(): void
+    {
+        $order = $this->releaseOrder(1);
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $line = $voucher->lines()->sole();
+        $lot = $this->stockLot('SIGN-CLASSIFICATION');
+        app(MaterialVoucherService::class)->issueLine($voucher, $line, [
+            'lot' => $lot->lot_number, 'quantity' => 1,
+        ], $this->fixture['users']['receiving']);
+        $classification = [
+            'material_id' => $line->material_id, 'tracking_type' => 'batch', 'supply_mode' => 'factory_bind', 'is_consumable' => false,
+        ];
+        $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE."/vouchers/{$voucher->id}")
+            ->assertOk()->assertJson(['data' => ['lines' => [['id' => $line->id, ...$classification]]]]);
+
+        $badges = app(StationBadgeAccess::class);
+        $admin = User::factory()->admin()->create(['tenant_id' => $order->tenant_id]);
+        $badges->assign($admin, $this->fixture['users']['operator']->id, 'SIGN-OPERATOR');
+        $token = $badges->bind($admin, $this->fixture['stations'][0]->id, null);
+        $this->actingAsGuest()->withCredentials()->withCookie(StationBadgeAccess::COOKIE, $token);
+        $session = $this->postJson('/station-terminal/badge', ['code' => 'SIGN-OPERATOR', 'revision' => 0, 'intent' => 'auto'])
+            ->assertOk()->json('worker.session_id');
+        $headers = ['X-Station-Session' => $session];
+        $item = ['voucher_line_id' => $line->id, ...$classification];
+        $this->getJson('/station-terminal/material-sign/queue?voucher_id='.$voucher->id, $headers)
+            ->assertOk()->assertJsonPath('pending_count', 1)
+            ->assertJson(['vouchers' => [['items' => [$item]]], 'active_voucher' => ['items' => [$item]]]);
+        $this->postJson('/station-terminal/material-sign/scan', [
+            'code' => $lot->lot_number, 'mode' => 'verify', 'operation' => (string) Str::uuid(),
+        ], $headers)->assertOk()->assertJsonPath('status', 'verify_required')->assertJson(['transfer' => $item]);
+        $this->assertSame('0.0000', $line->refresh()->qty_received);
     }
 
     public function test_vouchers_and_traveler_expose_the_frozen_operation_and_physical_destinations(): void

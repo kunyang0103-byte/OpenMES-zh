@@ -17,6 +17,7 @@ class ExecutionMaterialVoucherLine extends Model
     {
         return [
             'is_consumable' => 'boolean',
+            'requires_line_sign' => 'boolean',
             'qty_requested' => 'decimal:4',
             'qty_issued' => 'decimal:4',
             'qty_received' => 'decimal:4',

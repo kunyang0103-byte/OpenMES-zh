@@ -4,6 +4,8 @@ namespace App\Services\Execution;
 
 use App\Models\AuditLog;
 use App\Models\Batch;
+use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionMaterialVoucher;
 use App\Models\Line;
 use App\Models\ProductRevision;
 use App\Models\SerialUnit;
@@ -11,6 +13,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderErpJob;
+use App\Services\Material\MaterialAllocationService;
 use App\Services\Traceability\SerialTraceService;
 use App\Services\WorkOrder\WorkOrderService;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
@@ -245,64 +248,107 @@ class WorkOrderPlanService
         abort_unless(self::canPlan($actor), 403);
         DB::transaction(function () use ($order, $input, $actor) {
             $order = Execution::order($order->id, $actor);
-            $cancel = (bool) ($input['cancel_remaining'] ?? false);
-            $key = ['work_order_id' => $order->id, 'request_key' => $input['request_key']];
-            $existing = DB::table('execution_plan_adjustments')->where($key)->first();
-            if ($existing) {
-                Execution::require((bool) $existing->cancel_remaining === $cancel && $existing->reason === $input['reason']
-                    && ($cancel || (int) $existing->new_target === (int) $input['new_target']), '请求编号已用于另一项计划变更。');
-
-                return;
-            }
-
-            Execution::require($order->execution_release_id && ! $order->isOnChangeHold()
-                && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true), '工单当前无法减量。');
-            $launched = $this->launchedSlots($order);
-            $priorTarget = (int) $order->planned_qty;
-            $target = $cancel ? $launched : (int) $input['new_target'];
-            Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");
-            Execution::require($target < $priorTarget, '新计划台数须少于当前计划。');
-
-            $remaining = $priorTarget - $target;
-            foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {
-                $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
-                $cut = min($remaining, max(0, (int) $batch->target_qty - $issued));
-                if ($cut === 0) {
-                    continue;
-                }
-                $batchTarget = (int) $batch->target_qty - $cut;
-                $batch->update(['target_qty' => $batchTarget, 'status' => match (true) {
-                    $batchTarget === 0 => Batch::STATUS_CANCELLED,
-                    $batchTarget === $issued && $this->settledBatchCards($batch) >= $batchTarget => Batch::STATUS_DONE,
-                    default => $batch->status,
-                }]);
-                $remaining -= $cut;
-            }
-            DB::table('execution_plan_adjustments')->insert([...$key, 'prior_target' => $priorTarget,
-                'new_target' => $target, 'launched_slots' => $launched, 'cancel_remaining' => $cancel, 'reason' => $input['reason'],
-                'changed_by' => $actor->id, 'created_at' => now()]);
-            $order->applyExecutionPlanTarget($target, match (true) {
-                $target === 0 => WorkOrder::STATUS_CANCELLED,
-                self::completedCards($order)->count() >= $target => WorkOrder::STATUS_DONE,
-                default => $order->status,
-            });
-            if ($target === 0) {
-                app(MaterialVoucherService::class)->cancelUnissuedReleaseVouchers($order, $input['reason']);
-            }
+            $this->applyTargetReductionLocked($order, $input, $actor);
         });
+    }
+
+    /**
+     * The caller authorizes the operation and locks the work order in its transaction.
+     *
+     * @throws ValidationException
+     */
+    public function applyTargetReductionLocked(
+        WorkOrder $order,
+        array $input,
+        User $actor,
+        bool $allowChangeHold = false,
+        bool $returnCancelledAllocations = false,
+        ?int $changeRequestId = null,
+    ): void {
+        $cancel = (bool) ($input['cancel_remaining'] ?? false);
+        $key = ['work_order_id' => $order->id, 'request_key' => $input['request_key']];
+        $existing = DB::table('execution_plan_adjustments')->where($key)->first();
+        if ($existing) {
+            Execution::require((bool) $existing->cancel_remaining === $cancel && $existing->reason === $input['reason']
+                && ($cancel || (int) $existing->new_target === (int) $input['new_target']), '请求编号已用于另一项计划变更。');
+
+            return;
+        }
+
+        Execution::require(
+            $order->execution_release_id
+                && ($allowChangeHold || ! $order->isOnChangeHold())
+                && ! in_array($order->status, WorkOrder::TERMINAL_STATUSES, true),
+            '工单当前无法减量。',
+        );
+        $launched = $this->launchedSlots($order);
+        $priorTarget = (int) $order->planned_qty;
+        $target = $cancel ? $launched : (int) $input['new_target'];
+        Execution::require($target >= $launched, "该工单已有 {$launched} 台上线，减量只能取消未上线范围。已上线设备继续逐台作业或处置。");
+        Execution::require($target < $priorTarget, '新计划台数须少于当前计划。');
+
+        $remaining = $priorTarget - $target;
+        foreach ($order->batches()->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->orderByDesc('id')->lockForUpdate()->get() as $batch) {
+            $issued = DB::table('execution_cards')->where('batch_id', $batch->id)->count();
+            $cut = min($remaining, max(0, (int) $batch->target_qty - $issued));
+            if ($cut === 0) {
+                continue;
+            }
+            $batchTarget = (int) $batch->target_qty - $cut;
+            $nextBatchStatus = match (true) {
+                $batchTarget === 0 => Batch::STATUS_CANCELLED,
+                $batchTarget === $issued && $this->settledBatchCards($batch) >= $batchTarget => Batch::STATUS_DONE,
+                default => $batch->status,
+            };
+            $batch->update(['target_qty' => $batchTarget, 'status' => $nextBatchStatus]);
+            if ($returnCancelledAllocations && $nextBatchStatus === Batch::STATUS_CANCELLED) {
+                app(MaterialAllocationService::class)->returnForBatch($batch);
+            }
+            $remaining -= $cut;
+        }
+        DB::table('execution_plan_adjustments')->insert([...$key, 'prior_target' => $priorTarget,
+            'new_target' => $target, 'launched_slots' => $launched, 'cancel_remaining' => $cancel, 'reason' => $input['reason'],
+            'changed_by' => $actor->id, 'created_at' => now()]);
+
+        $nextStatus = match (true) {
+            $target === 0 => WorkOrder::STATUS_CANCELLED,
+            self::completedCards($order)->count() >= $target => WorkOrder::STATUS_DONE,
+            default => $order->status,
+        };
+        if (in_array($nextStatus, [WorkOrder::STATUS_CANCELLED, WorkOrder::STATUS_DONE], true)) {
+            WorkOrderService::closeOpenStopsLocked(
+                $order,
+                $nextStatus,
+                $actor,
+                $changeRequestId,
+                $target === 0 ? '工单已取消' : '工单减量完工',
+            );
+        }
+
+        $order->applyExecutionPlanTarget($target, $nextStatus);
+        if ($nextStatus === WorkOrder::STATUS_CANCELLED) {
+            $order->update(['status_before_block' => null]);
+        } elseif ($nextStatus === WorkOrder::STATUS_DONE && $order->completed_at === null) {
+            $order->update(['completed_at' => now()]);
+        }
+        if ($target === 0) {
+            app(MaterialVoucherService::class)->cancelUnissuedReleaseVouchers($order, $input['reason']);
+        } else {
+            app(MaterialVoucherService::class)->adjustUnissuedReleaseVouchers($order, $target, $input['reason']);
+        }
     }
 
     public function recordScrap(WorkOrder $order, SerialUnit $unit, array $input, User $actor): void
     {
         Execution::authorize($actor, Execution::QUALITY);
         Execution::require($unit->work_order_id === $order->id, '整机与所选工单不匹配。');
-        $card = Execution::card($unit);
         $data = ['approval_reference' => $input['approval_reference'], 'approved_by_name' => $input['approved_by_name'],
             'approved_on' => $input['approved_on'], 'reason' => $input['reason']];
 
-        DB::transaction(function () use ($order, $unit, $card, $data, $actor) {
+        DB::transaction(function () use ($order, $unit, $data, $actor) {
             $order = Execution::order($order->id, $actor);
-            $unit = SerialUnit::lockForUpdate()->findOrFail($unit->id);
+            $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->lockForUpdate()->findOrFail($unit->id);
+            $card = Execution::card($unit);
             $existing = DB::table('execution_scrap_decisions')->where('original_card_id', $card->id)->first();
             if ($existing) {
                 Execution::require(array_intersect_key((array) $existing, $data) == $data, '该整机已登记另一份批准依据。');
@@ -317,6 +363,28 @@ class WorkOrderPlanService
                 && ! DB::table('execution_dispatch_units')->where('card_id', $card->id)->exists(), '整机已有包装、入库或发运记录，须先按企业流程完成撤回。');
             DB::table('execution_scrap_decisions')->insert(['original_card_id' => $card->id, ...$data,
                 'recorded_by' => $actor->id, 'created_at' => now()]);
+            // Interrupting the card also checks out all open StepCrew members.
+            app(ProductionTimeService::class)->interrupt($unit, $card, $actor);
+            app(StationAssignments::class)->interrupt($card);
+            DB::table('execution_identifiers')->where('tenant_key', $unit->tenant_id ?? 0)->where('serial_unit_id', $unit->id)
+                ->whereNotNull('reserved_step_no')->delete();
+            DB::table('execution_reworks')->where('card_id', $card->id)->whereNull('closed_at')
+                ->update(['status' => 'cancelled', 'closed_at' => now(), 'updated_at' => now()]);
+            $cases = ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                ->where('serial_unit_id', $unit->id)->whereNotIn('status', [ExecutionBadPartCase::CLOSED, ExecutionBadPartCase::CANCELLED])
+                ->orderBy('id')->lockForUpdate()->get();
+            foreach ($cases as $case) {
+                $reason = '整机报废：'.$data['reason'];
+                $voucher = $case->emergencyVoucher()->where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+                    ->where('bad_part_case_id', $case->id)->whereNotIn('status', [ExecutionMaterialVoucher::CANCELLED, ExecutionMaterialVoucher::CLOSED])
+                    ->lockForUpdate()->first();
+                // Already issued stock must remain available to warehouse reconciliation.
+                if ($voucher && ! app(MaterialVoucherService::class)->hasIssuedMaterial($voucher)) {
+                    $voucher->update(['status' => ExecutionMaterialVoucher::CANCELLED, 'cancelled_reason' => $reason]);
+                }
+                $case->update(['status' => ExecutionBadPartCase::CANCELLED, 'closed_by' => $actor->id, 'closed_at' => now()]);
+                Execution::event($unit, $actor, 'bad_part_cancelled', ['case_id' => $case->id, 'reason' => $reason]);
+            }
             app(SerialTraceService::class)->scrapUnit($unit, $actor, $data['reason']);
             Execution::event($unit, $actor, 'enterprise_scrap_decision_recorded', ['reference' => $data['approval_reference']]);
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck } from 'lucide-react';
+import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
 import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
@@ -12,10 +12,11 @@ import { useAuth } from '../../lib/auth.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import LabelPrintQueueDrawer, { useLabelQueue } from './LabelPrintQueueDrawer.jsx';
 import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
-import { materialKey } from './MaterialBindChecklist.jsx';
+import { materialBindingStatus, materialKey } from './MaterialBindChecklist.jsx';
 import MaterialSignDesk from './MaterialSignDesk.jsx';
 import QuickAndonModal from './QuickAndonModal.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
+import StationExceptionModal, { ExceptionSummary } from './StationExceptionModal.jsx';
 import OrderPreparationCard from './OrderPreparationCard.jsx';
 import { clearSessionCache } from './sopMediaCache.js';
 import TerminalJob from './TerminalJob.jsx';
@@ -25,6 +26,7 @@ import useStationDesk from './useStationDesk.js';
 import './terminal.css';
 
 const normalized = (value) => String(value ?? '').replace(/\s/g, '').toUpperCase();
+const jobMaterials = (job) => job?.materials?.length ? job.materials : job?.next?.materials ?? [];
 const contextKey = (job) => [job?.order_id, job?.unit, job?.step, job?.cycle, job?.release].join(':');
 const unitLabel = (job) => ({
     id: 'unit:' + job.unit, status: 'queued', type: 'unit', subject_id: job.unit,
@@ -77,6 +79,8 @@ function StationCockpit({ model }) {
     const [drawer, setDrawer] = useState(false);
     const [preview, setPreview] = useState(null);
     const [badPartFocus, setBadPartFocus] = useState(null);
+    const [exceptionModal, setExceptionModal] = useState(null);
+    const openExceptions = desk?.station_exceptions ?? [];
     const [inspectionBlocked, setInspectionBlocked] = useState(false);
     const [andonOpen, setAndonOpen] = useState(false);
     const [docsOrderId, setDocsOrderId] = useState(null);
@@ -90,7 +94,7 @@ function StationCockpit({ model }) {
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
     const select = (values) => setSelection({ key: focusKey, values });
-    const currentMaterials = job?.materials ?? job?.next?.materials ?? [];
+    const currentMaterials = jobMaterials(job);
     const remembered = ledger?.key === focusKey ? ledger : null;
     const materials = new Map((remembered?.materials ?? []).map((row) => [materialKey(row), row]));
     for (const row of currentMaterials) materials.set(materialKey(row), row);
@@ -122,6 +126,7 @@ function StationCockpit({ model }) {
         setPendingPreparation(null);
         setPreview(null);
         setBadPartFocus(null);
+        setExceptionModal(null);
         setMaterialSignOpen(false);
         setAndonOpen(false);
         setDocsOrderId(null);
@@ -133,6 +138,21 @@ function StationCockpit({ model }) {
 
     function write(path, values, method, options) {
         return run(stationWrite(session, path, values, method), { expected: session, ...options });
+    }
+
+    const resolveException = (exception) => setExceptionModal({ mode: 'resolve', exception });
+    function closeException() {
+        setExceptionModal(null);
+        setTimeout(focusScanner, 0);
+    }
+
+    async function finishException(request) {
+        if (await request) closeException();
+    }
+
+    function submitException(values) {
+        const path = exceptionModal.mode === 'resolve' ? `/exceptions/${exceptionModal.exception.id}/resolve` : '/exceptions';
+        return finishException(write(path, values, 'POST', { recoverable: true }));
     }
 
     function crewCheckin(values) {
@@ -210,7 +230,7 @@ function StationCockpit({ model }) {
         if (!['material_saved', 'completed'].includes(result.status)) return;
         const sameFocus = result.job && contextKey(result.job) === focusKey;
         if (!sameFocus && result.status !== 'completed') return;
-        const remaining = sameFocus ? result.job.materials ?? result.job.next?.materials ?? [] : [];
+        const remaining = sameFocus ? jobMaterials(result.job) : [];
         const byKey = new Map(remaining.map((row) => [materialKey(row), row]));
         const reconciled = rows.map((row) => byKey.get(materialKey(row)) ?? { ...row, installed: row.required, invalid: 0 });
         const increases = reconciled.filter((row) => row.installed > rows.find((prior) => materialKey(row) === materialKey(prior)).installed);
@@ -302,10 +322,12 @@ function StationCockpit({ model }) {
         badgeScan(code, intent === 'auto' && !worker ? 'enter' : intent);
     }
 
+    const { allPendingSerial } = materialBindingStatus(rows);
+    const materialLabel = allPendingSerial ? '扫描核心件 SN' : '扫描物料批次码 / 序列号';
     const scannerLabel = intent === 'enter' ? '扫描接班员工牌' : intent === 'leave' ? '扫描当前员工牌离岗'
         : !worker ? '扫描员工牌上岗' : !job ? '请扫描设备 SN 码' : scanMode === 'bin' ? '扫描成品库位码'
             : scanMode === 'unit' ? '回扫整机 SN 装箱 / 装托' : job?.next?.pending_final_sn ? '回扫最终 SN'
-                : job?.next?.kind === 'material' ? '扫描物料批次码 / 序列号' : '回扫整机 SN';
+                : job?.next?.kind === 'material' ? materialLabel : '回扫整机 SN';
     const queueCount = queue.jobs.filter((label) => label.status !== 'printed').length;
     const openBadPart = () => setBadPartFocus(focusKey);
     const closeMaterialSign = () => {
@@ -339,6 +361,10 @@ function StationCockpit({ model }) {
                     <>
                         <Button variant="secondary" disabled={!worker || locked} onClick={() => setMaterialSignOpen(true)}>
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 ? ` (${pendingMaterialSignCount})` : ''}
+                        </Button>
+                        <Button variant={openExceptions.length > 0 ? 'danger' : 'secondary'} disabled={!worker || locked}
+                            onClick={() => setExceptionModal({ mode: 'open', job })}>
+                            <PauseCircle size={17} />{openExceptions.length > 0 ? `异常停工中 (${openExceptions.length})` : '异常 / 停工'}
                         </Button>
                         {(Boolean(job?.unit) || queueCount > 0) &&
                             <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
@@ -379,7 +405,8 @@ function StationCockpit({ model }) {
                     </div>
                     <form className="st-scan-form" onSubmit={scan}>
                         <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
-                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
+                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} readOnly={locked}
+                            placeholder={allPendingSerial && scannerLabel === materialLabel ? scannerLabel : '扫码后按回车'}
                             onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
                         <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
                         <Button type="submit">确认</Button>
@@ -392,6 +419,14 @@ function StationCockpit({ model }) {
                 </div>}>重试会沿用原操作编号。</InlineAlert>}
                 {error && <InlineAlert tone="warning" title="工位状态暂未刷新" actions={<Button onClick={() => refresh()}>重试</Button>}>{error.message}</InlineAlert>}
                 <ScanFeedbackBanner {...feedback} />
+                {worker && openExceptions.length > 0 && <section className="st-exception-banner" aria-label="未解除的工位异常">
+                    <ul className="st-exception-list">
+                        {openExceptions.map((exception) => <li key={exception.id} className="st-exception-item">
+                            <ExceptionSummary exception={exception} />
+                            <Button variant="secondary" disabled={locked} onClick={() => resolveException(exception)}>恢复作业 / 解除异常</Button>
+                        </li>)}
+                    </ul>
+                </section>}
                 {feedback?.code === 'STATION_OCCUPIED_USE_MATERIAL_SIGN' && worker && (
                     <div className="mes-button-row">
                         <Button variant="primary" onClick={() => setMaterialSignOpen(true)}>
@@ -405,7 +440,7 @@ function StationCockpit({ model }) {
                             setPendingPreparation(null);
                             report(null);
                             focusScanner();
-                        }} /> : job ? <TerminalJob key={worker.session_id + ':' + focusKey}
+                        }} /> : job ? <TerminalJob key={worker.session_id + ':' + focusKey} onResolveException={resolveException}
                         {...{ job, worker, busy: locked, action, request, refresh, materials: rows, scans, batchScan,
                             focusScanner, previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate: setInspectionBlocked,
                             crewCheckin, crewCheckout }} />
@@ -447,6 +482,11 @@ function StationCockpit({ model }) {
             onSubmitted={() => { setAndonOpen(false); refresh(); }} />
         <QuickBadPartModal key={focusKey} open={badPartFocus === focusKey && Boolean(job?.unit)} close={() => setBadPartFocus(null)}
             {...{ job, materials: rows, request, busy: locked }} />
+        {worker && !materialSignOnly && exceptionModal && (
+            <StationFeedback.Provider value={{ ...model, retryWrite: () => finishException(model.retryWrite()) }}>
+                <StationExceptionModal open {...exceptionModal} busy={locked} onClose={closeException} onSubmit={submitException} />
+            </StationFeedback.Provider>
+        )}
     </main>;
 }
 

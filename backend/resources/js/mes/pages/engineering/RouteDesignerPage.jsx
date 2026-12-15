@@ -3,6 +3,7 @@ import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, Pan
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
+import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -88,66 +89,167 @@ function RoutesIndex() {
     </PageTransition>;
 }
 
-const supplyModeOptions = choices({
-    factory_bind: '主材扫码绑定 (factory_bind)',
-    factory_consumable: '工厂领料辅料 (factory_consumable)',
-    supplier_provided: '供应商随件 (免扫码)',
-});
+const supplyModeLabels = {
+    factory_bind: '核心件 · 发料并逐台绑码',
+    factory_consumable: '一般件 · 仅发料免绑码',
+    supplier_provided: '供应商随件 · 免发料免绑码',
+};
+const supplyModeOptions = choices(supplyModeLabels);
+const supplyOverride = (mode) => mode && mode !== 'factory_bind' ? { supply_mode: mode } : {};
+const erpAssignment = (row) => ({ key: row.key, step_id: null, ...supplyOverride(row.template_supply_mode) });
+
+function LineSignOption({ required, onChange }) {
+    return <div>
+        <label className="rd-check">
+            <input type="checkbox" checked={required}
+                onChange={(event) => onChange({ requires_line_sign: event.target.checked ? undefined : false })} />
+            需要产线双人签收
+        </label>
+        {!required && <small className="mes-muted">关闭后仓库发料即自动签收，产线可直接投用（建议仅对普通/低值物料关闭）</small>}
+    </div>;
+}
+
+function TrackingBadge({ type }) {
+    if (type === 'serial') return <Badge tone="teal">核心件 · SN</Badge>;
+    if (type === 'batch') return <Badge tone="neutral">一般件 · 批次</Badge>;
+    if (type === 'none') return <Badge tone="neutral">一般件 · 免追溯</Badge>;
+    return null;
+}
+
+function TrackingHint({ type, mode, preset }) {
+    if (preset) return <small className="mes-muted">模板 BOM 预设：{supplyModeLabels[preset]}</small>;
+    if (type === 'serial' && mode !== 'factory_bind') {
+        return <small className="mes-muted">提示：该物料为序列号核心件，当前未要求工位逐件绑 SN。</small>;
+    }
+    if ((type === 'batch' || type === 'none') && mode === 'factory_bind') {
+        return <small className="mes-muted">提示：该物料为一般件，如无需工位扫码绑码，可设为「一般件 · 仅发料免绑码」。</small>;
+    }
+    return null;
+}
 
 function BomConfig({ design, data, update }) {
     const { bom, steps, source } = design;
+    const materialsById = new Map((data.materials ?? []).map((item) => [Number(item.id), item]));
+    const templateById = new Map((data.template_bom ?? []).map((item) => [Number(item.material_id), item]));
     const stepOptions = [...none, ...steps.map(({ id, name, number }) => ({ value: id, label: number + ' · ' + (name || id) }))];
-    const assign = (index, changes) => update({ bom: bom.map((row, i) => i === index ? { ...row, ...changes } : row) });
+    const sourceRows = source === 'erp' ? data.erp_rows ?? [] : bom;
+    const erpAssignments = source === 'erp' ? new Map(bom.map((entry) => [entry.key, entry])) : null;
+    const rows = sourceRows.map((row) => {
+        const entry = erpAssignments ? erpAssignments.get(row.key) ?? erpAssignment(row) : row;
+        const template = templateById.get(Number(row.id));
+        const preset = source === 'erp' ? row.template_supply_mode : template?.supply_mode;
+        const type = materialsById.get(Number(row.id))?.tracking_type;
+        const trackingType = source === 'erp' ? row.tracking_type ?? type : type ?? template?.tracking_type;
+        return { row, entry, trackingType, preset, mode: entry.supply_mode ?? 'factory_bind' };
+    });
+    const assign = (index, changes) => update({ bom: rows.map(({ entry }, i) => i === index ? { ...entry, ...changes } : entry) });
+
+    function classifyMaterial(entry, trackingType, preset) {
+        if (preset) {
+            return {
+                ...entry, supply_mode: preset === 'factory_bind' ? undefined : preset,
+                supplier_qty: preset === 'supplier_provided' ? entry.supplier_qty : undefined,
+                ...(preset === 'supplier_provided' && { requires_line_sign: undefined }),
+            };
+        }
+        if (entry.supply_mode === 'supplier_provided') return entry;
+        if (trackingType === 'serial') {
+            return { ...entry, supply_mode: undefined, supplier_qty: source === 'erp' ? entry.supplier_qty : undefined };
+        }
+        if (trackingType === 'batch' || trackingType === 'none') {
+            return { ...entry, supply_mode: 'factory_consumable', supplier_qty: undefined };
+        }
+        return entry;
+    }
+
+    function importTemplate() {
+        const stepsByNumber = new Map(steps.filter((step) => step.number).map((step) => [Number(step.number), step.id]));
+        update({ bom: data.template_bom.map((item) => ({
+            id: item.material_id, qty: String(item.quantity_per_unit),
+            step_id: stepsByNumber.get(Number(item.step_number)) ?? null,
+            ...supplyOverride(item.effective_supply_mode),
+        })) });
+    }
+
+    const bindCount = rows.filter(({ mode }) => mode === 'factory_bind').length;
+    const consumableCount = rows.filter(({ mode }) => mode === 'factory_consumable').length;
+    const supplierCount = rows.filter(({ mode }) => mode === 'supplier_provided').length;
+    const summary = <>
+        <small className="mes-muted">逐台绑码 {bindCount} 项 · 仅发料免绑码 {consumableCount} 项 · 供应商随件 {supplierCount} 项</small>
+        {rows.length > 0 && <Button variant="secondary" type="button"
+            onClick={() => update({ bom: rows.map(({ entry, trackingType, preset }) => classifyMaterial(entry, trackingType, preset)) })}>
+            按物料属性一键归类
+        </Button>}
+    </>;
     if (source === 'erp') {
-        const rows = data.erp_rows ?? [];
-        const updateErpRow = (key, changes) => {
-            const byKey = new Map(bom.map((entry) => [entry.key, entry]));
-            const current = byKey.get(key) ?? { key, step_id: null };
-            byKey.set(key, { ...current, ...changes });
-            update({ bom: rows.map((row) => byKey.get(row.key) ?? { key: row.key, step_id: null }) });
-        };
         return <div className="rd-fields">
             <strong>ERP BOM 分配</strong>
+            {summary}
             {!rows.length && <p>此产品版本暂无 ERP BOM 快照。</p>}
-            {rows.map((row) => {
-                const entry = bom.find(({ key }) => key === row.key);
-                const mode = entry?.supply_mode ?? 'factory_bind';
+            {rows.map(({ row, entry, trackingType, preset, mode }, index) => {
                 return <div className="rd-box rd-fields" key={row.key}>
-                    <strong>{row.code} · {row.qty}</strong>
-                    <Select label="安装工序" value={entry?.step_id ?? ''} options={stepOptions}
-                        onChange={(event) => updateErpRow(row.key, { step_id: event.target.value || null })} />
+                    <div className="rd-inline">
+                        <strong>{row.code}{row.name ? ` · ${row.name}` : ''} · {row.qty}</strong>
+                        <TrackingBadge type={trackingType} />
+                    </div>
+                    <Select label="安装工序" value={entry.step_id ?? ''} options={stepOptions}
+                        onChange={(event) => assign(index, { step_id: event.target.value || null })} />
                     <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
                         onChange={(event) => {
                             const nextMode = event.target.value;
-                            updateErpRow(row.key, nextMode === 'factory_bind' ? { supply_mode: undefined } : { supply_mode: nextMode });
+                            assign(index, {
+                                supply_mode: nextMode === 'factory_bind' ? undefined : nextMode,
+                                ...(nextMode === 'supplier_provided' && { requires_line_sign: undefined }),
+                            });
                         }} />
+                    <TrackingHint type={trackingType} mode={mode} preset={preset} />
+                    {mode !== 'supplier_provided' && <LineSignOption required={entry.requires_line_sign !== false}
+                        onChange={(changes) => assign(index, changes)} />}
                 </div>;
             })}
         </div>;
     }
+    const materialOptions = [...none, ...referenceChoices(data.materials ?? []).map((option) =>
+        materialsById.get(Number(option.value))?.tracking_type === 'serial'
+            ? { ...option, label: option.label + '（核心件·SN）' } : option)];
     return <div className="rd-fields">
         <strong>试制 BOM 分配</strong>
-        {bom.map((row, index) => {
-            const mode = row.supply_mode ?? 'factory_bind';
+        {summary}
+        {data.template_bom?.length > 0 && bom.length === 0 && (
+            <Button variant="secondary" onClick={importTemplate}>从模板 BOM 导入明细</Button>
+        )}
+        {rows.map(({ row, trackingType, preset, mode }, index) => {
+            const inactive = !materialsById.has(Number(row.id)) && templateById.get(Number(row.id));
+            const options = inactive ? [...materialOptions, {
+                value: row.id, label: `${inactive.code} · ${inactive.name}（已停用）`, disabled: true,
+            }] : materialOptions;
             return <div className="rd-box rd-fields" key={index}>
-                <Select label="物料" value={row.id ?? ''} options={[...none, ...referenceChoices(data.materials)]}
-                    onChange={(event) => assign(index, { id: numberOrNull(event.target.value) })} />
+                <Select label="物料" value={row.id ?? ''} options={options}
+                    onChange={(event) => {
+                        const id = numberOrNull(event.target.value);
+                        const template = templateById.get(Number(id));
+                        const type = materialsById.get(Number(id))?.tracking_type ?? template?.tracking_type;
+                        assign(index, classifyMaterial({ ...row, id }, type, template?.supply_mode));
+                    }} />
+                <TrackingBadge type={trackingType} />
                 <div className="rd-grid">
                     <Input label="物料版本" maxLength={80} value={row.revision ?? ''} onChange={(event) => assign(index, { revision: event.target.value })} />
                     <Input label={mode === 'supplier_provided' ? '工厂领料用量 (可为 0)' : '单台用量'} inputMode="decimal"
                         value={row.qty ?? ''} onChange={(event) => assign(index, { qty: event.target.value })} />
                 </div>
+                {/\.\d{3}\d*[1-9]/.test(row.qty) && <small className="text-amber-800">路线用量最多保留三位小数，请核对并调整用量。</small>}
                 <Select label="供料与绑定方式" value={mode} options={supplyModeOptions}
                     onChange={(event) => {
                         const supply_mode = event.target.value;
                         assign(index, supply_mode === 'supplier_provided'
-                            ? { supply_mode, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
+                            ? { supply_mode, requires_line_sign: undefined, qty: row.qty ?? '0', supplier_qty: row.supplier_qty ?? '1' }
                             : { supply_mode: supply_mode === 'factory_bind' ? undefined : supply_mode, supplier_qty: undefined });
                     }} />
-                {mode === 'supplier_provided' && (
+                <TrackingHint type={trackingType} mode={mode} preset={preset} />
+                {mode === 'supplier_provided' ? (
                     <Input label="供应商随件用量" inputMode="decimal" value={row.supplier_qty ?? ''}
                         onChange={(event) => assign(index, { supplier_qty: event.target.value })} />
-                )}
+                ) : <LineSignOption required={row.requires_line_sign !== false} onChange={(changes) => assign(index, changes)} />}
                 <Select label="安装工序" value={row.step_id ?? ''} options={stepOptions} onChange={(event) => assign(index, { step_id: event.target.value || null })} />
                 <Button variant="ghost" onClick={() => update({ bom: bom.filter((_, i) => i !== index) })}>删除物料分配</Button>
             </div>;
@@ -272,7 +374,7 @@ function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUp
                             const source = event.target.value;
                             if (source === design.source) return;
                             if (design.bom?.length && !window.confirm('切换 BOM 来源将重置当前工序物料映射，是否继续？')) return;
-                            update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(({ key }) => ({ key, step_id: null })) : [] });
+                            update({ source, bom: source === 'erp' ? (data.erp_rows ?? []).map(erpAssignment) : [] });
                         }} />
                     {design.source === 'trial' && <Input label="试制参考号" maxLength={120} {...field('trial_ref')} />}
                     <Select label="默认产线" value={design.line_id ?? ''} options={[...none, ...referenceChoices(data.lines)]}
@@ -327,6 +429,11 @@ function RouteEditor({ revisionId }) {
     const editRevisionRef = useRef(0);
     const pendingPresets = useRef(0);
     const design = history.present;
+    // 模板用量保留四位小数，路线接口最多接受三位。仅移除多余的尾零，保留原值供核对。
+    const requestDesign = useMemo(() => design?.source === 'trial' ? {
+        ...design,
+        bom: design.bom.map((row) => typeof row.qty === 'string' ? { ...row, qty: row.qty.replace(/^(\d+\.\d{3})0+$/, '$1') } : row),
+    } : design, [design]);
     const serialized = JSON.stringify(design);
     const dirty = Boolean(design && serialized !== baseline);
     const draft = data?.selected_version === 0 && Boolean(data.draft);
@@ -479,7 +586,7 @@ function RouteEditor({ revisionId }) {
 
     async function persistDraft(token) {
         const requestId = newOperationId();
-        const snapshot = design;
+        const snapshot = requestDesign;
         lastSave.current = requestId;
         setError('');
         setNotice('');
@@ -818,7 +925,7 @@ function RouteEditor({ revisionId }) {
         </AnimatedDrawer>
         {data && <StandardActionsDrawer open={showActions} onClose={() => setShowActions(false)} canEdit={engineer} data={data}
             onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
-        {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={design} onErrors={setErrors}
+        {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={requestDesign} onErrors={setErrors}
             onSelect={(id) => { setSimulate(false); setSelected(id); setFocus({ id }); }} />}
         {design && excelOpen && <ExcelImportModal open design={design} data={data} onClose={() => setExcelOpen(false)} onApply={update} />}
         <AnimatedModal open={blueprintOpen} title="套用行业标准工艺蓝图" onClose={() => setBlueprintOpen(false)}>

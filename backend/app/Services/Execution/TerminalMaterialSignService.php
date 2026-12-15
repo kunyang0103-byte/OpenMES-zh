@@ -137,6 +137,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -210,6 +213,7 @@ class TerminalMaterialSignService
             ->where('v.tenant_id', $signer->tenant_id)
             ->where('wo.line_id', $station->line_id)
             ->where('t.signed_by', $signer->id)
+            ->where('t.auto_signed', false)
             ->whereDate('t.signed_at', today())
             ->whereNull('v.deleted_at')
             ->whereNull('vl.deleted_at')
@@ -320,6 +324,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -349,9 +356,13 @@ class TerminalMaterialSignService
         if ($allMatches->isEmpty()) {
             $alreadySigned = $this->findSignedLineTransfer($station, $signer, $compactCode, $voucherFilterId);
             if ($alreadySigned) {
+                $isAutoSigned = (bool) ($alreadySigned->auto_signed ?? false);
+
                 return [
                     'status' => 'already_signed',
-                    'message' => "批次 {$alreadySigned->lot_number}（发料单 {$alreadySigned->voucher_no} / 工单 {$alreadySigned->order_no}）已完成签收，无需重复扫码。",
+                    'message' => $isAutoSigned
+                        ? "批次 {$alreadySigned->lot_number} 为免产线签收物料，已于发料时自动签收，可直接投用。"
+                        : "批次 {$alreadySigned->lot_number}（发料单 {$alreadySigned->voucher_no} / 工单 {$alreadySigned->order_no}）已完成签收，无需重复扫码。",
                     'signed' => [
                         'transfer_id' => (int) $alreadySigned->transfer_id,
                         'voucher_no' => $alreadySigned->voucher_no,
@@ -436,6 +447,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -528,6 +542,7 @@ class TerminalMaterialSignService
     {
         return DB::table('execution_transfers as t')
             ->join('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
+            ->leftJoin('materials as m', fn ($join) => $join->on('m.id', '=', 'vl.material_id')->where('m.tenant_id', $tenantId))
             ->join('execution_material_vouchers as v', 'v.id', '=', 'vl.voucher_id')
             ->join('work_orders as wo', 'wo.id', '=', 'v.work_order_id')
             ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
@@ -581,6 +596,7 @@ class TerminalMaterialSignService
             ->orderByDesc('t.id')
             ->first([
                 't.id as transfer_id',
+                't.auto_signed',
                 't.quantity',
                 't.received_qty',
                 't.signed_at',
@@ -634,6 +650,9 @@ class TerminalMaterialSignService
             'material_code' => $row->material_code,
             'material_name' => $row->material_name,
             'material_revision' => $row->material_revision,
+            'supply_mode' => $row->supply_mode ?? 'factory_bind',
+            'is_consumable' => (bool) ($row->is_consumable ?? false),
+            'tracking_type' => $row->tracking_type ?? null,
             'step_no' => $row->step_no === null ? null : (int) $row->step_no,
             'uom' => $row->uom,
             'lot_id' => (int) $row->lot_id,

@@ -39,14 +39,28 @@ const commands = {
     return: '产线退料', extra: '发起超领申请', approve: '审批超领申请', substitute: '登记替代料',
     quality: '质量确认替代料', revoke: '撤销替代料批准',
 };
-const qty = (value) => Number(value ?? 0).toFixed(3);
-const round = (value) => Math.round(value * 1000) / 1000;
+const qty = (value) => Number(value ?? 0).toFixed(4).replace(/0$/, '');
+const fillQty = (value) => qty(value).replace(/\.000$/, '');
+const round = (value) => Math.round(value * 10000) / 10000;
+const netIssued = (line) => round(Number(line.qty_issued ?? 0) - Number(line.qty_written_off ?? 0) - Number(line.qty_returned ?? 0));
+const pendingIssue = (line) => round(Number(line.qty_requested) - netIssued(line));
+const overIssued = (line) => line.over_issued_qty !== undefined
+    ? Number(line.over_issued_qty)
+    : Math.max(0, round(netIssued(line) - Number(line.qty_requested)));
+const returnBlocked = (row) => row.returnable_qty !== undefined && Number(row.returnable_qty) <= 0;
 const normalizeLot = (value) => String(value ?? '').replace(/\s+/g, '').toUpperCase();
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
-const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+const errorText = (error) => {
+    const message = Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
+    return /\p{Script=Han}/u.test(message) ? message : '操作未完成，请核对发料单状态和物料数量后重试。';
+};
 const orderLink = (id) => `/orders/${id}`;
 const isOtherIssuer = (row, user) => row.issued_by == null || String(row.issued_by) !== String(user?.id);
-const canSign = (row, user) => !row.signed_at && isOtherIssuer(row, user);
+const canSign = (row, user) => !row.auto_signed && !row.signed_at && isOtherIssuer(row, user);
+const primaryLot = (line, lot) => lot.material_id === line.material_id && (lot.revision ?? null) === (line.material_revision ?? null);
+const unitCount = (value) => Math.max(1, Math.floor(Number(value) || 1));
+const batchEligible = (line) => pendingIssue(line) > 0 && Number(line.per_unit_qty) > 0;
+const batchQuantity = (line, sets) => String(Math.min(pendingIssue(line), round(sets * Number(line.per_unit_qty))));
 const transferShortage = (row) => row.signed_at ? round(Number(row.quantity) - Number(row.received_qty ?? row.quantity)
     - Number(row.supplemented_qty ?? 0) - Number(row.written_off_qty ?? 0)) : 0;
 const transferRemaining = (row) => row.signed_at ? round(Number(row.received_qty ?? row.quantity) + Number(row.supplemented_qty ?? 0)
@@ -54,7 +68,7 @@ const transferRemaining = (row) => row.signed_at ? round(Number(row.received_qty
 
 function Status({ value }) {
     const tone = ['discrepancy', 'cancelled'].includes(value) ? 'danger' : ['closed', 'received'].includes(value) ? 'ok' : 'info';
-    return <Badge tone={tone}>{statusLabels[value] ?? value}</Badge>;
+    return <Badge tone={tone}>{statusLabels[value] ?? '状态未知'}</Badge>;
 }
 
 function crossLine(station, voucherLineId) {
@@ -123,7 +137,7 @@ function ProductionRequest({ onCreated }) {
         intervalMs: 0, enabled: Boolean(selected), deps: [selected?.id],
     });
     const plan = route.data?.data?.route;
-    const bom = plan?.direct_bom ?? plan?.bom ?? [];
+    const bom = (plan?.direct_bom ?? plan?.bom ?? []).filter((row) => row.supply_mode !== 'supplier_provided');
     const voucherLine = route.data?.data?.order?.line;
     const stationsById = new Map((route.data?.data?.workstations ?? []).map((station) => [String(station.id), station]));
     const destinations = new Map((plan?.steps ?? []).map((step) => [String(step.number), {
@@ -186,9 +200,13 @@ function ProductionRequest({ onCreated }) {
                         <thead><tr><th scope="col">发料工序 / 工位</th><th scope="col">物料 / 版本</th><th scope="col">请领数量</th></tr></thead>
                         <tbody>{bom.map((item, index) => <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
                             <td><StepDestination line={destinations.get(String(item.step)) ?? { step_no: item.step }} voucherLine={voucherLine} /></td>
-                            <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}</td>
-                            <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min=".001" max="999999999999.999"
-                                step=".001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
+                            <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}{' '}
+                                {item.supply_mode === 'factory_consumable'
+                                    ? <Badge tone="neutral">一般件 · 免绑码</Badge>
+                                    : <Badge tone="teal">核心件 · 需绑码</Badge>}
+                            </td>
+                            <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min="0.0001" max="999999999999.9999"
+                                step="0.0001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
                         </tr>)}</tbody>
                     </table>
                 </div></div>
@@ -208,6 +226,8 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const [reference] = useState(newOperationId);
     const [lot, setLot] = useState('');
     const [amount, setAmount] = useState('');
+    const [unitSets, setUnitSets] = useState('1');
+    const [clamped, setClamped] = useState(false);
     const [approval, setApproval] = useState('');
     const [reason, setReason] = useState('');
     const [transferId, setTransferId] = useState('');
@@ -219,7 +239,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     const available = line.available_lots ?? [];
     const selectedLot = available.find((row) => row.lot_number === lot.trim());
     const approvals = selectedLot?.substitute_approval_ids ?? [];
-    const primary = selectedLot && selectedLot.material_id === line.material_id && (selectedLot.revision ?? null) === (line.material_revision ?? null);
+    const primary = selectedLot && primaryLot(line, selectedLot);
     const allLineTransfers = line.execution_transfers ?? [];
     const transfers = allLineTransfers.filter((row) => canSign(row, user));
     const normalizedInput = normalizeLot(lot);
@@ -235,12 +255,28 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                     : '未在本行待签收发料记录中匹配到此批次号，请核对是否属于其他物料行或发料单。'
     ) : '';
     const short = transfer && amount !== '' && Number(amount) < Number(transfer.quantity);
+    const remaining = Math.max(0, pendingIssue(line));
+    const perUnit = Number(line.per_unit_qty ?? 0);
     const maximumIssue = selectedLot ? primary && !approval
-        ? Math.min(Number(selectedLot.quantity_available), round(Number(line.qty_requested) - Number(line.qty_issued)
-            + (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0))) : selectedLot.quantity_available : undefined;
+        ? Math.min(Number(selectedLot.quantity_available), remaining) : selectedLot.quantity_available : undefined;
+    const showQuickFill = issuing && perUnit > 0 && remaining > perUnit && voucher.voucher_type !== 'emergency_reissue' && (!selectedLot || (primary && !approval));
+    const singleUnitFill = selectedLot && maximumIssue !== undefined ? Math.min(perUnit, maximumIssue) : perUnit;
+    const fullFill = maximumIssue ?? remaining;
+
+    function fill(value) {
+        setAmount(String(Math.min(value, fullFill)));
+        setClamped(value > fullFill);
+    }
+
+    function applyUnitSets() {
+        const sets = unitCount(unitSets);
+        setUnitSets(String(sets));
+        fill(round(sets * perUnit));
+    }
 
     function changeLot(value, pickedTransfer = null) {
         setLot(value);
+        setClamped(false);
         setApproval('');
         setError('');
         if (pickedTransfer) {
@@ -286,6 +322,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             <Badge tone={issuing ? 'teal' : 'info'}>{issuing ? '仓库发料员' : '产线签收员'}</Badge>
         </div>
         <p className="mes-muted">发料去向：{destinationSummary(line, voucher.line)}</p>
+        {issuing && line.requires_line_sign === false && <InlineAlert tone="info">该物料已设为免产线签收，仓库确认发料后将自动签收并可供产线直接投用。</InlineAlert>}
         {!issuing && <p className="mes-muted">请由与发料人不同的产线人员扫码并核对实收数量。</p>}
         <fieldset className="mes-form" disabled={busy}>
             {issuing && <div className="mes-button-row" aria-label="可发料批次">
@@ -317,8 +354,16 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
                 {matching.map((row) => <option key={row.id} value={row.id}>{row.reference ?? `#${row.id}`} · 发 {qty(row.quantity)}</option>)}
             </Select>}
             {!issuing && transfer && <p className="mes-numeric">仓库实发 {qty(transfer.quantity)} {line.uom}</p>}
-            <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '.001' : '0'} step=".001"
-                max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => setAmount(event.target.value)} />
+            {showQuickFill && <div className="mes-button-row" aria-label="快捷填入发料数量">
+                <Button variant="secondary" onClick={() => fill(singleUnitFill)}>按 1 台发料（{fillQty(singleUnitFill)}）</Button>
+                <Button variant="secondary" onClick={() => fill(fullFill)}>按剩余全发（{fillQty(fullFill)}）</Button>
+                <Input aria-label="发料台套数" type="number" min="1" step="1" value={unitSets} style={{ width: '6rem' }}
+                    onChange={(event) => { setUnitSets(event.target.value); setClamped(false); }} />
+                <Button variant="secondary" onClick={applyUnitSets}>按 N 台套填入</Button>
+                {clamped && <small role="status" className="mes-muted">（已按当前上限 {fillQty(fullFill)} 填入）</small>}
+            </div>}
+            <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '0.0001' : '0'} step="0.0001"
+                max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => { setAmount(event.target.value); setClamped(false); }} />
             {short && <InlineAlert tone="warning" title="实收短缺">
                 <span className="mes-numeric">发 {qty(transfer.quantity)} / 实收 {qty(amount)} / 差异 {qty(Number(transfer.quantity) - Number(amount))}</span>
             </InlineAlert>}
@@ -329,11 +374,135 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
     </form>;
 }
 
+function batchDraft(lines, sets, previous = {}, reset = false) {
+    return Object.fromEntries(lines.map((line) => {
+        const prior = previous[line.id];
+        const lots = line.available_lots ?? [];
+        const manualQty = !reset && prior?.manualQty;
+        const quantity = manualQty ? prior.quantity : batchQuantity(line, sets);
+        const suggested = lots.find((lot) => primaryLot(line, lot) && Number(lot.quantity_available) >= Number(quantity)) ?? lots[0];
+        const lot = prior?.manualLot ? prior.lot : suggested?.lot_number ?? '';
+        return [line.id, {
+            checked: prior?.checked ?? Boolean(lot && Number(quantity) > 0), quantity, manualQty, lot, manualLot: prior?.manualLot,
+            approval: lot === prior?.lot ? prior.approval : '',
+        }];
+    }));
+}
+
+function availableSets({ line, lots, lot, entry, primary }) {
+    // 每行只发一个批次。未锁定批次时，只比较原料批次，替代料不能按原料用量直接折算。
+    const stock = entry.manualLot || !primary ? Number(lot.quantity_available) : lots.reduce((largest, item) =>
+        primaryLot(line, item) ? Math.max(largest, Number(item.quantity_available)) : largest, 0);
+    const perUnit = Math.round(Number(line.per_unit_qty) * 10000);
+    return perUnit > 0 ? Math.round(Math.min(pendingIssue(line), stock) * 10000) / perUnit : 0;
+}
+
+function BatchIssueForm({ voucher, onSaved }) {
+    const lines = voucher.lines.filter(batchEligible);
+    const [batchRef] = useState(newOperationId);
+    const [unitSets, setUnitSets] = useState('1');
+    const [draft, setDraft] = useState(() => batchDraft(lines, 1));
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const rows = lines.map((line) => {
+        const entry = draft[line.id] ?? { checked: false, lot: '', quantity: batchQuantity(line, unitCount(unitSets)), approval: '' };
+        const lots = line.available_lots ?? [];
+        const lot = lots.find((item) => item.lot_number === entry.lot);
+        const primary = lot && primaryLot(line, lot);
+        const approvals = lot?.substitute_approval_ids ?? [];
+        const checked = Boolean(entry.checked && lot);
+        const shortage = lot && Number(lot.quantity_available) < Number(entry.quantity);
+        return { line, entry, lots, lot, primary, approvals, checked, shortage };
+    });
+    const selected = rows.filter((row) => row.checked && Number(row.entry.quantity) > 0);
+    const maxSets = selected.length ? Math.min(...selected.map(availableSets)) : 1;
+
+    function edit(id, patch) {
+        setDraft((current) => ({ ...current, [id]: { ...current[id], ...patch } }));
+        setError('');
+    }
+
+    function recalculate(value, reset = false) {
+        setUnitSets(value);
+        setDraft((current) => batchDraft(lines, unitCount(value), current, reset));
+        setError('');
+    }
+
+    async function submit(event) {
+        event.preventDefault();
+        if (busy || !selected.length || selected.length > 100) return;
+        const items = selected.map(({ line, entry }) => ({
+            line_id: line.id, lot: entry.lot, quantity: entry.quantity,
+            substitute_approval_id: entry.approval ? Number(entry.approval) : null,
+        }));
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await api(`${vouchers}/${voucher.id}/batch-issue`, {
+                method: 'POST', body: { reference: batchRef, items },
+            });
+            onSaved('批量发料已登记', data);
+        } catch (failure) {
+            setError(errorText(failure));
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <form className="mes-form" onSubmit={submit}>
+        <fieldset className="mes-form" disabled={busy}>
+            <Input label="发料台套数" aria-label="发料台套数" type="number" min="1" step="1" required value={unitSets}
+                onChange={(event) => recalculate(event.target.value)} />
+            <div className="mes-button-row">
+                <Button variant="secondary" onClick={() => recalculate('1')}>1 台套</Button>
+                <Button variant="secondary" onClick={() => recalculate(String(Math.max(1, Math.floor(maxSets))))}>剩余可配台套</Button>
+                <Button variant="secondary" onClick={() => recalculate(String(unitCount(unitSets)), true)}>按当前台套数重算用量</Button>
+            </div>
+            <p className="mes-muted">仅发放勾选的物料。修改台套数会保留手工用量，重算会覆盖手工用量。请逐行核对实物批次和数量。</p>
+            {selected.length > 100 && <InlineAlert tone="warning">每次最多发放 100 行，已选 {selected.length} 行，请分批发料。</InlineAlert>}
+            {rows.map(({ line, entry, lots, lot, primary, approvals, checked, shortage }) => (
+                <section key={line.id} className="mes-form mes-batch-line">
+                    <div className="mes-button-row">
+                        <label><input type="checkbox" disabled={!lot || !(Number(entry.quantity) > 0)} checked={checked}
+                            onChange={(event) => edit(line.id, { checked: event.target.checked })} /> {line.material_code} {line.material_name}</label>
+                        <Badge tone={line.requires_line_sign === false ? 'neutral' : 'teal'}>{line.requires_line_sign === false ? '自动签收' : '需签收'}</Badge>
+                    </div>
+                    <StepDestination line={line} voucherLine={voucher.line} />
+                    <div className="mes-button-row">
+                        <span>单台 {fillQty(line.per_unit_qty)} · 待发 {fillQty(pendingIssue(line))} {line.uom}</span>
+                        {!lot && <Badge tone="warning">{lots.length ? '请重新选择批次' : '暂无可用批次'}</Badge>}
+                        {shortage && <Badge tone="warning">批次库存不足，仅余 {fillQty(lot.quantity_available)} {line.uom}</Badge>}
+                    </div>
+                    <Select label="发料批次" disabled={!lots.length} value={lot ? entry.lot : ''}
+                        onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '' })}>
+                        {!lot && <option value="" disabled>请选择批次</option>}
+                        {lots.map((item) => <option key={item.lot_number} value={item.lot_number}>
+                            {item.lot_number} · 可用 {fillQty(item.quantity_available)}{primaryLot(line, item) ? '' : ' · 替代料'}
+                        </option>)}
+                    </Select>
+                    {lot && !primary && <Select label="替代料批准" required={checked} disabled={!checked} value={entry.approval}
+                        onChange={(event) => edit(line.id, { approval: event.target.value })}>
+                        <option value="">请选择已批准的替代料</option>
+                        {approvals.map((id) => <option key={id} value={id}>批准 #{id}</option>)}
+                    </Select>}
+                    <Input label="本次发料数量" type="number" min="0.0001" step="0.0001" required={checked} disabled={!checked}
+                        hint={lot && !primary ? '请按批准的折算比例核对替代料实际发料数量。' : undefined}
+                        max={primary ? Math.min(pendingIssue(line), Number(lot.quantity_available)) : lot?.quantity_available}
+                        value={entry.quantity} onChange={(event) => edit(line.id, { quantity: event.target.value, manualQty: true })} />
+                </section>
+            ))}
+        </fieldset>
+        {error && <InlineAlert tone="danger" title="批量发料失败">{error}</InlineAlert>}
+        <Button type="submit" disabled={busy || !selected.length || selected.length > 100}>确认批量发料</Button>
+    </form>;
+}
+
 function VoucherAction({ voucher, task, onSaved }) {
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
     const [values, setValues] = useState(() => ({
         reference: task.transfer ? newOperationId() : '',
+        quantity: task.kind === 'return' ? task.transfer.returnable_qty ?? '' : '',
         erp_voucher_no: voucher.erp_voucher_no ?? '', erp_sync_status: 'posted', erp_notes: voucher.erp_notes ?? '',
         scope: 'order', requires_quality: true, lineId: String(voucher.lines[0]?.id ?? ''),
     }));
@@ -413,7 +582,8 @@ function VoucherAction({ voucher, task, onSaved }) {
                 <p className="mes-numeric">原发料批次 {transfer.lot} · 发料 {qty(transfer.quantity)}</p>
                 {field('lot', '扫描原发料批次', { required: true, scanner: true, maxLength: 100 })}
                 {field('quantity', kind === 'return' ? '退料数量' : '处理数量', {
-                    required: true, type: 'number', min: '.001', step: '.001', max: kind === 'return' ? transferRemaining(transfer) : transferShortage(transfer),
+                    required: true, type: 'number', min: '0.0001', step: '0.0001',
+                    max: kind === 'return' ? transfer.returnable_qty ?? transferRemaining(transfer) : transferShortage(transfer),
                 })}
                 {field('reference', '处理凭据编号', { required: true, maxLength: 100 })}
             </>}
@@ -430,15 +600,15 @@ function VoucherAction({ voucher, task, onSaved }) {
                 {field('reason', '例外关闭原因（选填）', { maxLength: 1500 })}
             </>}
             {kind === 'cancel' && <InlineAlert tone="warning" title={`取消未发料的单据 ${voucher.voucher_no}`} />}
-            {kind === 'extra' && <>{materialChoice}{field('quantity', '超领数量', { required: true, type: 'number', min: '.001', step: '.001' })}</>}
+            {kind === 'extra' && <>{materialChoice}{field('quantity', '超领数量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}</>}
             {kind === 'approve' && <p>以{side === 'engineering' ? '工艺' : '质量'}身份审批 #{extra.id}，数量 {qty(extra.quantity)}。申请原因：{extra.reason}</p>}
             {kind === 'substitute' && <>
                 {materialChoice}
                 <Select label="批准范围" {...useValue('scope')}><option value="order">仅本工单</option><option value="long">同版本长期有效</option></Select>
                 {field('actual_material_code', '替代物料编码', { required: true, maxLength: 100 })}
                 {field('actual_revision', '替代物料版本', { maxLength: 80 })}
-                {field('primary_quantity', '原料折算量', { required: true, type: 'number', min: '.001', step: '.001' })}
-                {field('actual_quantity', '替代料用量', { required: true, type: 'number', min: '.001', step: '.001' })}
+                {field('primary_quantity', '原料折算量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}
+                {field('actual_quantity', '替代料用量', { required: true, type: 'number', min: '0.0001', step: '0.0001' })}
                 {field('valid_from', '生效日期', { required: true, type: 'date' })}
                 {field('valid_until', '失效日期', { required: values.scope === 'order', type: 'date', min: values.valid_from })}
                 {field('engineering_reference', '工艺批准依据', { required: true, maxLength: 150 })}
@@ -454,9 +624,58 @@ function VoucherAction({ voucher, task, onSaved }) {
 }
 
 const supplyLabels = { factory_bind: '主材扫码绑定', factory_consumable: '工厂领料辅料', supplier_provided: '供应商随件' };
-const prepModes = { summary: '整单汇总（推荐）', by_job: '按 ERP 任务号展开' };
+const prepModes = { summary: '整单汇总（推荐）', by_job: '按 ERP 任务号展开', by_workstation: '按工位分组（备料发料）' };
+
+function LineSignBadge({ line }) {
+    return <Badge tone={line.requires_line_sign === false ? 'neutral' : 'teal'}>
+        {line.requires_line_sign === false ? '发料自动签收' : '需产线签收'}
+    </Badge>;
+}
+
+function WorkstationPrepList({ data }) {
+    const { groups, summary, voucher, work_order: order } = data;
+    const columns = [
+        { key: 'material_code', label: '物料编码' },
+        { key: 'material_name', label: '物料名称' },
+        { key: 'material_revision', label: '版本' },
+        { key: 'requires_line_sign', label: '签收方式', render: (line) => <LineSignBadge line={line} /> },
+        { key: 'per_unit_qty', label: '单台用量', numeric: true },
+        { key: 'qty_requested', label: '应备数', numeric: true },
+        { key: 'qty_issued', label: '已发', numeric: true },
+        { key: 'qty_pending_issue', label: '待备', numeric: true },
+        { key: 'suggested_lots', label: '推荐批次/库位', render: (row) => row.suggested_lots?.length
+            ? row.suggested_lots.map((lot) => <div key={lot.lot_number}>
+                {[lot.lot_number, lot.warehouse_code, lot.bin_code].filter(Boolean).join(' / ')} × {lot.quantity_available}
+            </div>) : '—' },
+        { key: 'uom', label: '单位' },
+    ].map((column) => ({ ...column, sortable: false }));
+
+    return <div className="mes-form mes-prep-list">
+        <p>工单 {order.order_no} · 发料单 {voucher.voucher_no}</p>
+        <div className="mes-button-row mes-numeric">
+            <Badge>物料项数 {summary.total_items}</Badge>
+            <Badge>应备总数 {summary.total_requested}</Badge>
+            <Badge tone="teal">已发数量 {summary.total_issued}</Badge>
+            <Badge tone="info">待备数量 {summary.total_pending_issue}</Badge>
+        </div>
+        {!groups.length && <EmptyState title="暂无按工位分组的备料明细" />}
+        {groups.map((group) => {
+            const name = group.workstation_label || group.step_name || '未指定工位';
+            return <section className="mes-prep-group" key={`${group.step_no}:${name}`}>
+                <header className="mes-button-row">
+                    <h3>{name}</h3>
+                    <span>工序号 {group.step_no ?? '—'}{group.step_name && group.step_name !== name && ` · ${group.step_name}`}</span>
+                    <Badge>阶段：{stepStages[group.step_stage] ?? '未指定'}</Badge>
+                </header>
+                <DataTable label={`${name}备料明细`} searchable={false} columns={columns} rows={group.items} rowKey={(row) => row.line_id} />
+                <div className="mes-prep-group__sign">发料人签字：________    产线/工位接收确认：________</div>
+            </section>;
+        })}
+    </div>;
+}
 
 function PrepList({ data }) {
+    if (data.mode === 'by_workstation' && Array.isArray(data.groups)) return <WorkstationPrepList data={data} />;
     const { items, summary, work_order: order, split_applied: split } = data;
     const columns = [
         { key: 'erp_project_no', label: 'ERP 项目号', render: () => order.erp_project_no || '—' },
@@ -493,8 +712,10 @@ function PrepList({ data }) {
     </div>;
 }
 
-function ErpPrepListModal({ voucher, onClose }) {
-    const [mode, setMode] = useState('summary');
+function ErpPrepListModal({ voucher, onClose, initialMode = 'summary' }) {
+    const [mode, setMode] = useState(initialMode);
+    useEffect(() => setMode(initialMode), [initialMode]);
+    const title = mode === 'by_workstation' ? '按工位分组备料与发料单' : '导出 ERP 备料清单';
     const [printing, setPrinting] = useState(false);
     const preview = usePolledResource(({ signal }) => api(`${vouchers}/${voucher.id}/prep-list?mode=${mode}`, { signal }),
         { deps: [voucher.id, mode], intervalMs: 0 });
@@ -513,7 +734,7 @@ function ErpPrepListModal({ voucher, onClose }) {
     }, []);
 
     return <>
-        <AnimatedModal open size="xl" title="导出 ERP 备料清单" onClose={onClose}>
+        <AnimatedModal open size="xl" title={title} onClose={onClose}>
             <div className="mes-form">
                 <div className="mes-button-row" role="group" aria-label="备料清单模式">
                     {Object.entries(prepModes).map(([key, label]) => <Button key={key} aria-pressed={mode === key}
@@ -534,7 +755,7 @@ function ErpPrepListModal({ voucher, onClose }) {
                 </>}
             </div>
         </AnimatedModal>
-        {printing && data && <section className="mes-prep-paper"><h2>ERP 备料清单</h2><PrepList data={data} /></section>}
+        {printing && data && <section className="mes-prep-paper"><h2>{title}</h2><PrepList data={data} /></section>}
     </>;
 }
 
@@ -544,12 +765,14 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const receive = can('receiving.receive');
     const operate = can('execution.operate');
     const materialSign = can('execution.material_sign');
+    const canCancel = receive || ((operate || materialSign) && voucher.voucher_type !== 'auto_on_release');
     const engineer = can('execution.engineer');
     const quality = can('execution.quality');
     const [tab, setTab] = useState('differences');
     const [scan, setScan] = useState(null);
     const [task, setTask] = useState(null);
-    const [showPrep, setShowPrep] = useState(false);
+    const [showPrep, setShowPrep] = useState(null);
+    const [batchOpen, setBatchOpen] = useState(false);
     const sync = syncLabels[voucher.erp_sync_status];
     const [notice, setNotice] = useState('');
     const [extraPage, setExtraPage] = useState(1);
@@ -557,6 +780,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const cancelled = voucher.status === 'cancelled';
     const closed = cancelled || voucher.status === 'closed';
     const lines = voucher.lines ?? [];
+    const canBatchIssue = receive && !closed && voucher.voucher_type !== 'emergency_reissue' && lines.some(batchEligible);
     const transfers = voucher.execution_transfers ?? lines.flatMap((line) => line.execution_transfers ?? []);
     const anyIssued = transfers.length > 0 || lines.some((line) => Number(line.qty_issued) > 0);
     const extras = usePolledResource(({ signal }) => api(`${warehouse}/extra-requests?${new URLSearchParams({
@@ -570,6 +794,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
 
     function saved(message, data) {
         setScan(null);
+        setBatchOpen(false);
         setTask(null);
         setNotice(message);
         if (data) onUpdated(data);
@@ -581,19 +806,31 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const lineColumns = [
         { key: 'line_no', label: '行号', numeric: true, nowrap: true },
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
-            <br />{line.material_revision ?? '无版本'}</> },
+            <br />{line.material_revision ?? '无版本'} <LineSignBadge line={line} />{' '}
+            {line.is_consumable || line.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
+                : line.tracking_type === 'serial' ? <Badge tone="teal">核心件 · 需绑 SN</Badge>
+                    : line.supply_mode === 'factory_bind' && <Badge tone="info">需工位绑码</Badge>}
+        </> },
         { key: 'destination', label: '发料工序 / 工位', value: (line) => destinationSortValue(line, voucher.line),
             render: (line) => <StepDestination line={line} voucherLine={voucher.line} /> },
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>
             <span>{qty(line.qty_requested)} / {qty(line.qty_issued)} / {qty(line.qty_received)} / </span>
             <span className="whitespace-nowrap"><strong style={Number(line.qty_discrepancy) > 0 ? { color: '#991b1b' } : undefined}>{qty(line.qty_discrepancy)}</strong> {line.uom}</span>
-            <AnimatedProgressBar label="发料进度" value={Number(line.qty_issued)} max={Number(line.qty_requested)} />
+            {Number(line.per_unit_qty) > 0 && Number(voucher.work_order?.planned_qty) > 1 && voucher.voucher_type !== 'emergency_reissue' &&
+                <div className="mes-muted">单台 {qty(line.per_unit_qty)} {line.uom}</div>}
+            {(Number(line.qty_written_off) > 0 || Number(line.qty_returned) > 0) &&
+                <div>已核销 {qty(line.qty_written_off)} · 已退 {qty(line.qty_returned)} · 待发 {qty(Math.max(0, pendingIssue(line)))}</div>}
+            {overIssued(line) > 0 && <div><Badge tone="warning">减量超发 {qty(overIssued(line))} {line.uom}（请退料）</Badge></div>}
+            <AnimatedProgressBar label="发料进度" value={netIssued(line)} max={Number(line.qty_requested)} />
             <AnimatedProgressBar label="签收进度" value={Number(line.qty_received)} max={Number(line.qty_requested)} />
-            {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">{line.discrepancy_reason}</div>}
+            {Number(line.qty_discrepancy) > 0 && line.discrepancy_reason && <div className="mes-field__error">
+                {line.discrepancy_reason === 'Received quantity is below the issued quantity.' ? '实收数量少于发料数量。' : line.discrepancy_reason}
+            </div>}
         </div> },
         { key: 'transfers', label: '实发批次', sortable: false, render: (line) => (line.execution_transfers ?? []).map((row) => (
             <div className="mes-numeric" key={row.id}>
                 {row.lot} · {qty(row.quantity)}
+                {row.auto_signed && <Badge tone="ok">自动签收</Badge>}
                 {row.issued_source === 'erp' && <div className="mes-button-row">
                     <Badge tone="info">ERP 自动同步</Badge>
                     {row.erp_job_no && <span>ERP 任务 {row.erp_job_no}</span>}
@@ -602,8 +839,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             </div>
         )) },
         { key: 'actions', label: '扫码', sortable: false, nowrap: true, render: (line) => <div className="mes-button-row">
-            {receive && !closed && Number(line.qty_requested) > Number(line.qty_issued)
-                - (voucher.voucher_type === 'emergency_reissue' ? Number(line.qty_returned ?? 0) : 0) &&
+            {receive && !closed && pendingIssue(line) > 0 &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'issue', line })}><ScanLine size={16} aria-hidden="true" />仓库扫码发料</Button>}
             {materialSign && !closed && (line.execution_transfers ?? []).some((row) => canSign(row, user)) &&
                 <Button variant="secondary" onClick={() => setScan({ action: 'receive', line })}>产线扫码核量签收</Button>}
@@ -615,11 +851,16 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         { key: 'quantity', label: '原发数量', numeric: true, nowrap: true, render: (row) => qty(row.quantity) },
         { key: 'balance', label: tab === 'differences' ? '待核差异' : '净签收数量', sortable: false, numeric: true, nowrap: true,
             render: (row) => qty(tab === 'differences' ? transferShortage(row) : transferRemaining(row)) },
+        ...(tab === 'returns' ? [{ key: 'returnable_qty', label: '可退数量', numeric: true, nowrap: true,
+            render: (row) => row.returnable_qty === undefined ? '—' : qty(row.returnable_qty) }] : []),
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {tab === 'differences' && materialSign && !closed && isOtherIssuer(row, user) &&
                 <Button variant="secondary" onClick={() => action('supplement', { transfer: row })}>补签</Button>}
             {tab === 'differences' && receive && !closed && <Button className="whitespace-nowrap" variant="secondary" onClick={() => action('write-off', { transfer: row })}>核销</Button>}
-            {tab === 'returns' && receive && <Button variant="secondary" onClick={() => action('return', { transfer: row })}>登记退料</Button>}
+            {tab === 'returns' && receive && <>
+                <Button variant="secondary" disabled={returnBlocked(row)} onClick={() => action('return', { transfer: row })}>登记退料</Button>
+                {returnBlocked(row) && <small className="mes-muted">已被在制整机投用或占用，请先撤销误绑或完结在制</small>}
+            </>}
         </div> },
     ];
     const extraColumns = [
@@ -636,7 +877,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const substituteColumns = [
         { key: 'label', label: '批准范围和折算' },
         { key: 'valid_until', label: '有效期', render: (row) => `${row.valid_from} 至 ${row.valid_until ?? '长期'}` },
-        { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'active' ? 'ok' : 'warning'}>{substituteStatuses[row.status] ?? row.status}</Badge> },
+        { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'active' ? 'ok' : 'warning'}>{substituteStatuses[row.status] ?? '状态未知'}</Badge> },
         { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
             {quality && row.status === 'pending_quality' && <Button variant="secondary" onClick={() => action('quality', { approval: row })}>质量确认</Button>}
             {(engineer || quality) && !row.revoked_at && <Button variant="secondary" onClick={() => action('revoke', { approval: row })}>撤销</Button>}
@@ -654,7 +895,6 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         return '—';
     }
 
-    const onOpenPrep = () => setShowPrep(true);
     const prepOpen = showPrep && !cancelled && canExportPrep;
     return <Card className={`mes-voucher-document ${prepOpen ? 'mes-print-prep' : 'mes-print-voucher'}`}>
         <div className="mes-form">
@@ -662,19 +902,23 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 <div>
                     <h2 style={{ fontSize: '1.35rem', fontWeight: 720 }}>发料单 <span className="mes-numeric">{voucher.voucher_no}</span></h2>
                     <div className="mes-button-row" style={{ marginTop: '.5rem' }}>
-                        <Badge tone="teal">{types[voucher.voucher_type] ?? voucher.voucher_type}</Badge>
+                        <Badge tone="teal">{types[voucher.voucher_type] ?? '其他发料单'}</Badge>
                         <Badge tone={voucher.priority === 'urgent' ? 'danger' : 'neutral'}>{voucher.priority === 'urgent' ? '紧急' : '普通'}</Badge>
                         <Status value={voucher.status} />
                     </div>
                 </div>
                 <div className="mes-button-row mes-voucher-screen">
                     <Button variant="secondary" onClick={() => window.print()}><Printer size={16} aria-hidden="true" />打印发料单</Button>
-                    {!cancelled && canExportPrep && <Button variant="secondary" onClick={onOpenPrep}>导出 ERP 备料清单</Button>}
+                    {!cancelled && canExportPrep && <>
+                        <Button variant="secondary" onClick={() => setShowPrep('summary')}>导出 ERP 备料清单</Button>
+                        <Button variant="secondary" onClick={() => setShowPrep('by_workstation')}>按工位打印备料单</Button>
+                    </>}
+                    {canBatchIssue && <Button onClick={() => setBatchOpen(true)}>按 N 台套批量发料</Button>}
                     {receive && <>
                         <Button variant="secondary" disabled={cancelled} onClick={() => action('erp')}>登记 ERP 凭证号</Button>
                         <Button variant="secondary" disabled={closed || !anyIssued} onClick={() => action('close')}>关闭</Button>
                     </>}
-                    <Button variant="secondary" disabled={!receive || anyIssued || closed}
+                    <Button variant="secondary" disabled={!canCancel || anyIssued || closed}
                         title={anyIssued ? '已有发料记录，不能取消' : undefined} onClick={() => action('cancel')}>取消</Button>
                 </div>
             </header>
@@ -722,7 +966,10 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
                 </div>
             </div>
         </div>
-        {prepOpen && <ErpPrepListModal voucher={voucher} onClose={() => setShowPrep(false)} />}
+        {prepOpen && <ErpPrepListModal voucher={voucher} initialMode={showPrep} onClose={() => setShowPrep(null)} />}
+        <AnimatedDrawer open={batchOpen && canBatchIssue} onClose={() => setBatchOpen(false)} title="按台套批量扫码发料">
+            {batchOpen && canBatchIssue && <BatchIssueForm voucher={voucher} onSaved={saved} />}
+        </AnimatedDrawer>
         <AnimatedDrawer open={Boolean(scan)} onClose={() => setScan(null)} title={scan?.action === 'issue' ? '仓库扫码发料' : '产线扫码核量签收'}>
             {scan && <ScanForm entry={scan} voucher={voucher} onSaved={saved} approvalNames={approvalNames} />}
         </AnimatedDrawer>
@@ -740,8 +987,14 @@ const queueStyles = `
 .mes-voucher-queue .mes-button { height: auto; padding: .65rem; display: grid; justify-items: start; text-align: left; overflow-wrap: anywhere; }
 .mes-voucher-document { min-width: 0; overflow-wrap: anywhere; }
 .mes-voucher-detail { min-height: 35rem; min-width: 0; }
+.mes-batch-line { min-width: 0; padding: .85rem; border: 1px solid #d3e0ea; border-radius: .65rem; gap: .6rem; overflow-wrap: anywhere; }
+.mes-batch-line label { cursor: pointer; }
+.mes-batch-line input[type="checkbox"] { width: 1.1rem; height: 1.1rem; vertical-align: middle; }
 .mes-prep-paper { display: none; }
 .mes-prep-list { min-width: 0; }
+.mes-prep-group { min-width: 0; }
+.mes-prep-group header { margin-bottom: .6rem; font-weight: 650; }
+.mes-prep-group__sign { display: none; }
 .mes-prep-list th, .mes-prep-list td { white-space: nowrap; padding-inline: .6rem; }
 .mes-prep-list td:nth-child(2) { white-space: normal; min-width: 10rem; max-width: 18rem; }
 @media (max-width: 920px) {
@@ -762,6 +1015,10 @@ const queueStyles = `
     .mes-prep-list tr { break-inside: avoid; }
     .mes-prep-list th, .mes-prep-list td { white-space: normal; padding: 2pt; font-size: 8pt; height: auto; }
     .mes-prep-list td:nth-child(2) { min-width: 0; }
+    .mes-prep-group { break-inside: avoid; margin-top: 12pt; }
+    .mes-prep-group header { break-after: avoid; }
+    .mes-prep-group .mes-badge { font-size: 8pt; padding: 0; white-space: normal; }
+    .mes-prep-group__sign { display: block; white-space: pre-wrap; margin-block: 14pt; break-before: avoid; }
 }
 `;
 

@@ -296,7 +296,7 @@ class WallboardController extends Controller
             $payload = ["\u{6A21}\u{677F}" => 'execution_shift_staffing', "\u{7248}\u{672C}" => 1, "\u{884C}" => array_map(
                 fn ($row) => array_combine(["\u{751F}\u{4EA7}\u{65E5}\u{671F}", "\u{4EA7}\u{7EBF}\u{7F16}\u{7801}",
                     isset($row['shift_code']) ? "\u{73ED}\u{6B21}\u{7F16}\u{7801}" : "\u{73ED}\u{6B21}",
-                    "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}", "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}"], array_values($row)), array_slice($rows, 0, 1))];
+                    "\u{73ED}\u{7EC4}\u{4EBA}\u{6570}", "\u{73ED}\u{7EC4}\u{7CFB}\u{6570}"], array_values($row)), $rows)];
         }
 
         return response()->json($payload, headers: ['Content-Disposition' => 'attachment; filename="shift-staffing.json"']);

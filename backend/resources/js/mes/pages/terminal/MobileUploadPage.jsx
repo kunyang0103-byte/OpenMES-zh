@@ -10,6 +10,33 @@ import { countdownText, useCountdown, useObjectUrl } from './TerminalUI.jsx';
 import { mobileRequest } from './terminalApi.js';
 import './terminal.css';
 
+const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
+const unsupportedPhoto = '仅支持 JPG、PNG、WebP 照片；若为 iPhone 拍摄的 HEIC 原图，请在“设置 → 相机 → 格式”切换为“兼容性最佳”后重拍。';
+
+async function preparePhoto(file) {
+    const mime = (file.type || '').toLowerCase();
+    if ((photoTypes.includes(mime) || mime === 'image/jpg' || (mime === '' && /\.(?:jpe?g|png|webp)$/i.test(file.name)))
+        && !/\.hei[cf]$/i.test(file.name)) return file;
+
+    const canvas = document.createElement('canvas');
+    const bitmap = await createImageBitmap(file);
+    try {
+        const scale = Math.min(1, Math.sqrt(12_000_000 / (bitmap.width * bitmap.height)));
+        canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error(unsupportedPhoto);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+        if (!blob) throw new Error(unsupportedPhoto);
+        return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+    } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        bitmap.close?.();
+    }
+}
+
 function closedMessage(error) {
     if (error?.status === 429 && /limit/i.test(error.message)) return '上传次数已用完。';
     if ([401, 403, 404, 409, 410].includes(error?.status)) return '上传链接已失效、撤销或过期。';
@@ -22,6 +49,7 @@ export function MobileUploadPage() {
     const [receipt, setReceipt] = useState(null);
     const [failure, setFailure] = useState(null);
     const [pending, setPending] = useState(false);
+    const [preparing, setPreparing] = useState(false);
     const upload = useRef(null);
     const grant = usePolledResource(({ signal }) => mobileRequest(token, { signal }), {
         enabled: Boolean(token), deps: [token], intervalMs: 0,
@@ -39,10 +67,26 @@ export function MobileUploadPage() {
     }, []);
     useEffect(() => () => upload.current?.abort(), []);
 
+    async function selectPhoto(event) {
+        const file = event.target.files[0];
+        event.target.value = '';
+        setPhoto(null);
+        setFailure(null);
+        if (!file) return;
+        setPreparing(true);
+        try {
+            setPhoto(await preparePhoto(file));
+        } catch {
+            setFailure(new Error(unsupportedPhoto));
+        } finally {
+            setPreparing(false);
+        }
+    }
+
     async function submit(event) {
         event.preventDefault();
         if (!photo || !data || closed || upload.current || receipt) return;
-        if (photo.size > 10 * 1024 * 1024 || (photo.type && !['image/jpeg', 'image/png', 'image/webp'].includes(photo.type))) {
+        if (photo.size > 10 * 1024 * 1024) {
             setFailure(new Error('请选择 10 MB 以内的 JPG、PNG 或 WebP 照片。'));
             return;
         }
@@ -83,9 +127,9 @@ export function MobileUploadPage() {
                 {preview && <img className="st-mobile-preview" src={preview} alt={receipt ? '已上传照片' : '待上传照片'} />}
                 {data && !closed && !receipt && <form className="mes-form" onSubmit={submit}>
                     <label className="st-camera">
-                        <Camera size={28} />{photo ? '重新拍摄' : '拍摄照片'}
-                        <input type="file" accept="image/*" capture="environment" aria-label="拍摄照片" disabled={pending}
-                            onChange={(event) => { setPhoto(event.target.files[0] ?? null); setFailure(null); }} />
+                        <Camera size={28} />{preparing ? '正在处理照片…' : photo ? '重新拍摄' : '拍摄照片'}
+                        <input type="file" accept={photoTypes.join(',')} capture="environment" aria-label="拍摄照片"
+                            disabled={pending || preparing} onChange={selectPhoto} />
                     </label>
                     <Button type="submit" disabled={!photo || pending}>{pending ? '正在上传…' : '上传照片'}</Button>
                 </form>}

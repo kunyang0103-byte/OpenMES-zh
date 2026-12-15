@@ -19,6 +19,7 @@ const clearDispositionField = {
     name: 'disposition',
     label: '处置方式',
     type: 'select',
+    required: false,
     defaultValue: '',
     options: [
         { value: '', label: '标准解冻' },
@@ -29,39 +30,185 @@ const concessionRefField = {
     name: 'concession_ref',
     label: '让步审批单号',
     maxLength: 200,
-    showWhen: (values) => values.disposition === 'concession',
 };
-const orderField = { name: 'order_id', label: '工单 ID', type: 'number' };
-const stepField = { name: 'step', label: '工序号', type: 'number' };
-const stationField = { name: 'station_id', label: '实际工位 ID', type: 'number', required: false };
-const bindingField = { name: 'binding_id', label: '部件绑定 ID', type: 'number' };
+const holdLabels = { process_inspection: '检验 NG', ipqc: '巡检冻结', test: '测试 NG', fqc: '终检冻结', bad_part: '坏件冻结', rework: '返工冻结' };
+const stageLabels = {
+    open_rework: '待发起返工', claim_rework: '待认领', repair_rework: '待修复',
+    awaiting_reinspection: '待复检', ready_to_clear: '待签字解冻', authorize_retest: '待复核报告',
+    other: '待处理', cleared: '已解除',
+};
+const unitStatuses = {
+    shipped: '已发运', scrapped: '已报废', blocked: '已冻结', ready: '待生产', in_progress: '生产中',
+    in_production: '生产中', packed: '已包装', active: '生产中', completed: '已完工',
+};
+const reworkStatuses = { open: '待认领', claimed: '修复中', awaiting_retest: '待复测', closed: '已关闭' };
+const travelerPath = (row) => `/orders/${row.order_id}?unit_id=${row.unit_id}`;
+const unitLabel = (row) => [row.serial, row.order_no].filter(Boolean).join(' · ');
+const materialLabel = (row) => [row.material?.code, row.material?.name].filter(Boolean).join(' ');
 
-const reworkActions = [
-    { title: '发起返工', path: '/rework', fields: [serialField, { ...stepField, label: '返工工序号' }, { name: 'test_step', label: '复测工序号', type: 'number' }, reason] },
-    { title: '认领', path: '/rework/claim', fields: [serialField, { name: 'scanned_unit', label: '回扫本台 SN / PSN', scanner: true }, stationField] },
-    { title: '登记修复', path: '/rework/repair', fields: [serialField, stationField, { ...reason, label: '修复与换件说明' }] },
-    { title: '授权复测', path: '/rework/authorize-retest', signed: true, fields: [
-        serialField, { ...stepField, label: '失败测试工序号' }, { name: 'report_id', label: '失败测试报告 ID', type: 'number' }, reason,
-    ] },
-];
-const scrapActions = [
-    { title: '登记整机报废', path: '/scrap', fields: [
-        serialField, orderField, { name: 'approval_reference', label: '企业报废批准编号', maxLength: 150 },
+function unitAction(context, config) {
+    const identity = context.serial ? { serial: context.serial } : context.unit_id ? { unit_id: context.unit_id } : null;
+    return {
+        ...config,
+        subject: [unitLabel(context), config.subject].filter(Boolean).join(' · '),
+        fixed: { ...config.fixed, ...identity },
+        fields: identity ? config.fields : [serialField, ...config.fields],
+    };
+}
+
+function openRework(context) {
+    const options = context.route_steps?.map(({ number, name }) => ({
+        value: number, label: `工序 ${number} · ${name}`,
+    }));
+    function stepField(name, label) {
+        if (!options) return { name, label: `${label}号`, type: 'number', defaultValue: context.step_no };
+        const selected = options.find((option) => option.value === context.step_no);
+        return {
+            name, label, type: 'select', defaultValue: selected?.value ?? '',
+            options: selected ? options : [{ value: '', label: options.length ? '请选择工序' : '暂无可选工序' }, ...options],
+        };
+    }
+    return unitAction(context, {
+        title: '发起返工', path: '/rework', fields: [stepField('step', '返工工序'), stepField('test_step', '复测工序'), reason],
+    });
+}
+
+function stationField({ station_choices: choices = [], claimed_station_id: claimed }) {
+    const options = choices.map(({ id, code, name }) => ({ value: id, label: `${code} · ${name}` }));
+    const selected = options.find((option) => option.value === claimed)?.value ?? (options.length === 1 ? options[0].value : '');
+    return {
+        name: 'station_id', label: '实际工位', type: 'select', defaultValue: selected,
+        options: selected ? options : [{ value: '', label: options.length ? '请选择实际工位' : '暂无可选工位' }, ...options],
+    };
+}
+
+function claimRework(context) {
+    return unitAction(context, {
+        title: '认领返工', path: '/rework/claim', fields: [
+            stationField(context), { name: 'scanned_unit', label: '回扫本台 SN / PSN', scanner: true, maxLength: UNIT_IDENTIFIER_MAX_LENGTH },
+        ],
+    });
+}
+
+function repairRework(context) {
+    return unitAction(context, {
+        title: '登记修复', path: '/rework/repair', fields: [stationField(context), { ...reason, label: '修复与换件说明' }],
+    });
+}
+
+function authorizeRetest(context, reports) {
+    return unitAction(context, {
+        title: '授权复测', path: '/rework/authorize-retest', signed: true, fields: [{
+            name: 'report_id', label: '失败测试报告', type: 'select', defaultValue: reports[0].id,
+            options: reports.map(({ id, step }) => ({ value: id, label: `工序 ${step} · 报告 #${id}`, extra: { step } })),
+        }, reason],
+    });
+}
+
+function clearHold(row, concessionOnly = false) {
+    const legacy = row.guidance_stage === undefined;
+    const fields = [];
+    if (concessionOnly) fields.push(concessionRefField);
+    else if (legacy || row.allow_concession) fields.push(clearDispositionField, {
+        ...concessionRefField, showWhen: (values) => values.disposition === 'concession',
+    });
+    return unitAction(row, {
+        title: concessionOnly ? '让步放行' : legacy ? '解冻' : '签字解冻',
+        subject: `冻结 #${row.id} · ${row.reason}`, path: '/holds/clear', signed: true,
+        fields: [...fields, { ...reason, label: '解冻原因' }],
+        fixed: { hold_id: row.id, ...(concessionOnly && { disposition: 'concession' }) },
+    });
+}
+
+function HoldActions({ row, start, refresh }) {
+    switch (row.guidance_stage) {
+        case 'open_rework':
+            return <div className="mes-button-row">
+                <Button onClick={() => start(openRework(row))}>发起返工</Button>
+                {row.allow_concession && <Button variant="secondary" onClick={() => start(clearHold(row, true))}>让步放行</Button>}
+            </div>;
+        case 'claim_rework':
+            return <Button onClick={() => start(claimRework(row))}>认领返工</Button>;
+        case 'repair_rework':
+            return <Button onClick={() => start(repairRework(row))}>登记修复</Button>;
+        case 'awaiting_reinspection':
+            return <div className="mes-button-row">
+                <Link className="mes-button mes-button--primary" to={travelerPath(row)}>去工位流转卡</Link>
+                <Button variant="secondary" onClick={refresh}>刷新状态</Button>
+            </div>;
+        case 'ready_to_clear':
+            return <Button onClick={() => start(clearHold(row))}>签字解冻</Button>;
+        case 'authorize_retest':
+            return <div className="mes-button-row">
+                {row.kind === 'test' && row.failed_report?.id && row.failed_report.step && !row.failed_report.reviewed_at &&
+                    <Button onClick={() => start(authorizeRetest(row, [row.failed_report]))}>授权复测</Button>}
+                <Button variant="secondary" onClick={() => start(openRework(row))}>发起返工</Button>
+            </div>;
+        case undefined:
+            if (['ipqc', 'process_inspection'].includes(row.kind)) {
+                return <Button variant="secondary" onClick={() => start(clearHold(row))}>解冻</Button>;
+            }
+    }
+    return <span className="mes-muted">按原处置流程解除</span>;
+}
+
+const scrapAction = {
+    title: '登记整机报废', path: '/scrap', fields: [
+        { name: 'approval_reference', label: '企业报废批准编号', maxLength: 150 },
         { name: 'approved_by_name', label: '企业批准人', maxLength: 100 },
         { name: 'approved_on', label: '批准日期', type: 'date' }, reason,
-    ] },
-    { title: 'PMC 授权补投', path: '/scrap/replacement', fields: [serialField, orderField] },
-    { title: '批准拆件回收', path: '/salvage', fields: [bindingField, reason] },
-    { title: '登记拆件', path: '/salvage', fields: [bindingField, { name: 'part', label: '回扫拆下件条码', scanner: true, maxLength: 255 }, reason] },
-    { title: '回收件质量放行', path: (body) => `/salvage/${body.binding_id}/release`, signed: true, fields: [
-        bindingField, { name: 'location', label: '可用物料库位', scanner: true, maxLength: 100 }, reason,
-    ] },
-    { title: '回收件质量拒收', path: (body) => `/salvage/${body.binding_id}/reject`, signed: true, fields: [bindingField, reason] },
-];
+    ],
+};
+const replacementAction = { title: 'PMC 授权补投', path: '/scrap/replacement', fields: [] };
 
-const holdLabels = { process_inspection: '检验 NG', ipqc: '巡检冻结', test: '测试 NG', bad_part: '坏件冻结', rework: '返工冻结' };
-const unitStatuses = { shipped: '已发运', scrapped: '已报废', blocked: '已冻结', ready: '待生产', in_progress: '生产中', packed: '已包装', active: '生产中' };
-const reworkStatuses = { open: '待认领', claimed: '修复中', awaiting_retest: '待复测', closed: '已关闭' };
+function locationField(bins) {
+    const field = { name: 'location', label: '可用物料库位' };
+    if (!bins.length) return { ...field, scanner: true, maxLength: 100 };
+    return {
+        ...field, type: 'select', options: [{ value: '', label: '请选择可用物料库位' }, ...bins.map(({ code, name, warehouse_name }) => ({
+            value: code, label: `${code} · ${name}（${warehouse_name}）`,
+        }))],
+    };
+}
+
+function RecoveryTable({ materials, bins = [], start }) {
+    function progress({ recovery, unbound_at }) {
+        if (recovery?.decided_at) return recovery.decision === 'released'
+            ? <Badge tone="ok">已放行 REC-{recovery.id}</Badge> : <Badge tone="danger">已拒收</Badge>;
+        if (recovery?.removed_at) return <Badge tone="warning">待质量判定</Badge>;
+        if (recovery?.approved_at) return <Badge tone="info">待拆件</Badge>;
+        return <Badge>{unbound_at ? '已拆下' : '待批准'}</Badge>;
+    }
+
+    function actions(row) {
+        const { id, recovery } = row;
+        const subject = [materialLabel(row), row.identifier].filter(Boolean).join(' · ');
+        if (!recovery && !row.unbound_at) return <Button onClick={() => start({
+            title: '批准拆件回收', path: '/salvage', subject, fixed: { binding_id: id }, fields: [reason],
+        })}>批准拆件回收</Button>;
+        if (recovery?.approved_at && !recovery.removed_at && !recovery.decided_at) return <Button onClick={() => start({
+            title: '登记拆件', path: '/salvage', subject, fixed: { binding_id: id },
+            fields: [{ name: 'part', label: '回扫拆下件条码', scanner: true, maxLength: 255 }, reason],
+        })}>登记拆件</Button>;
+        if (recovery?.removed_at && !recovery.decided_at) return <div className="mes-button-row">
+            <Button onClick={() => start({
+                title: '质量放行', path: `/salvage/${id}/release`, signed: true, subject, fields: [locationField(bins), reason],
+            })}>质量放行</Button>
+            <Button variant="danger" onClick={() => start({
+                title: '质量拒收', path: `/salvage/${id}/reject`, signed: true, subject, fields: [reason],
+            })}>质量拒收</Button>
+        </div>;
+        return '—';
+    }
+
+    return <DataTable label="报废整机部件" searchable={false} rows={materials} columns={[
+        { key: 'identifier', label: '部件条码' },
+        { key: 'material', label: '物料', value: materialLabel },
+        { key: 'unbound_at', label: '状态', render: (row) => row.unbound_at ? '已拆下' : '仍在装' },
+        { key: 'recovery', label: '回收进度', sortable: false, render: progress },
+        { key: 'action', label: '操作', sortable: false, render: actions },
+    ]} />;
+}
 
 export default function HoldsReworkTab({ onChange = () => {} }) {
     const [action, setAction] = useState(null);
@@ -71,47 +218,65 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
     const [notice, setNotice] = useState('');
     const [serial, setSerial] = useState('');
     const [lookup, setLookup] = useState('');
-    const trace = useQualityQuery(lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, revision);
+    const [unitRevision, setUnitRevision] = useState(0);
+    const trace = useQualityQuery(lookup ? `${MES_API}/trace/search?type=serial&q=${encodeURIComponent(lookup)}` : null, unitRevision);
     const unit = trace.data?.unit;
-    const traveler = useQualityQuery(unit ? `${MES_API}/orders/${unit.order_id}/traveler?unit_id=${unit.id}` : null, revision);
+    const traveler = useQualityQuery(unit ? `${MES_API}/orders/${unit.order_id}/traveler?unit_id=${unit.id}` : null, unitRevision);
     const holds = useQualityQuery(`${QUALITY_API}/holds?active=1&page=${page}&per_page=20`, revision);
-    const reworks = traveler.data?.reworks ?? [];
-    const activeWork = reworks.find((work) => !work.closed_at);
-    const failedReport = traveler.data?.test_reports?.flatMap((group) => (group.reports ?? []).map((report) => ({ ...report, step: group.step })))
-        .filter((report) => report.failure_hold_id && !report.reviewed_at).at(-1);
+    const detail = traveler.data;
+    const loading = trace.loading || traveler.loading;
+    const context = {
+        serial: unit?.sn ?? unit?.psn ?? (unit && lookup),
+        order_no: detail?.order?.order_no ?? unit?.order_no ?? trace.data?.order?.order_no,
+        order_id: unit?.order_id, unit_id: unit?.id,
+    };
+    const scrapped = unit?.status === 'scrapped';
+    const packed = unit?.status === 'packed' || Boolean(trace.data?.packing?.packed_at);
+    const unavailable = scrapped || packed || unit?.status === 'shipped';
 
     function refresh() {
         setRevision((value) => value + 1);
+        setUnitRevision((value) => value + 1);
         onChange();
     }
 
     function complete(result, current) {
         const recovery = result?.decision === 'released' && result.recovered_lot_id ? ` · 回收批次 REC-${result.id}` : '';
         setNotice(`${current.title}完成${recovery}`);
+        if (current.path === '/scrap' && !unit && result?.unit) {
+            const selected = result.unit.sn ?? result.unit.psn;
+            if (selected) {
+                setSerial(selected);
+                setLookup(selected);
+            }
+        }
         setAction(null);
         refresh();
     }
 
+    function startScrap(config) {
+        setAction(unitAction(context, { ...config, fixed: unit?.order_id ? { order_id: unit.order_id } : {} }));
+    }
+
     const columns = [
         { key: 'id', label: '冻结号', numeric: true },
-        { key: 'scope', label: '范围', render: (row) => row.card_id ? `单台 · 卡 #${row.card_id}` : `批次 #${row.batch_id}` },
-        { key: 'kind', label: '类型', render: (row) => holdLabels[row.kind] ?? row.kind },
-        { key: 'step_no', label: '工序', numeric: true },
+        { key: 'serial', label: '整机 / 工单', render: (row) => row.serial
+            ? <div className="grid gap-1 mes-numeric">
+                <Link className="text-mes-teal-hover underline" to={travelerPath(row)}>{row.serial}</Link>
+                {row.order_no && <span className="mes-muted">{row.order_no}</span>}
+            </div>
+            : row.card_id ? `单台 · 卡 #${row.card_id}` : `批次 #${row.batch_id}` },
+        { key: 'kind', label: '类型与工序', render: (row) => <>
+            {holdLabels[row.kind] ?? row.kind}
+            {row.step_no != null && ` · 工序 ${row.step_no}${row.step_name ? ' ' + row.step_name : ''}`}
+        </> },
         { key: 'reason', label: '冻结原因' },
-        { key: 'action', label: '操作', sortable: false, render: (row) => (
-            ['ipqc', 'process_inspection'].includes(row.kind) ? <Button variant="secondary" onClick={() => setAction({
-                title: '解冻', subject: `冻结 #${row.id} · ${row.reason}`, path: '/holds/clear', signed: true,
-                fields: row.kind === 'process_inspection'
-                    ? [serialField, clearDispositionField, concessionRefField, { ...reason, label: '解冻原因' }]
-                    : [serialField, { ...reason, label: '解冻原因' }],
-                fixed: { hold_id: row.id },
-            })}>解冻</Button> : <span className="mes-muted">按原处置流程解除</span>
-        ) },
+        { key: 'guidance_stage', label: '当前进度与指引', render: (row) => <>
+            <Badge tone={row.guidance_stage === 'ready_to_clear' ? 'ok' : 'warning'}>{stageLabels[row.guidance_stage] ?? '冻结中'}</Badge>
+            {row.guidance_text && <p className="mt-1 text-sm mes-muted whitespace-normal">{row.guidance_text}</p>}
+        </> },
+        { key: 'action', label: '操作', sortable: false, render: (row) => <HoldActions row={row} start={setAction} refresh={refresh} /> },
     ];
-
-    function start(config, defaults = {}) {
-        setAction({ ...config, defaults: { serial: unit?.sn ?? unit?.psn ?? serial.trim(), order_id: unit?.order_id, ...defaults } });
-    }
 
     return (
         <div className="grid gap-4">
@@ -127,35 +292,32 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
             <Card title="返工与复测" className="grid gap-3">
                 <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                     event.preventDefault();
-                    if (lookup === serial.trim()) refresh();
-                    else setLookup(serial.trim());
+                    setLookup(serial.trim());
+                    setUnitRevision((value) => value + 1);
                 }}>
-                    <Input label="查询整机 SN / PSN" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} value={serial} onChange={(event) => setSerial(event.target.value)} />
-                    <Button type="submit" variant="secondary">查看返工记录</Button>
+                    <Input label="查询整机 SN / PSN" scanner required maxLength={UNIT_IDENTIFIER_MAX_LENGTH} value={serial}
+                        onChange={(event) => {
+                            setSerial(event.target.value);
+                            if (lookup !== event.target.value.trim()) setLookup('');
+                        }} />
+                    <Button type="submit" variant="secondary" disabled={!serial.trim()}>查看返工记录</Button>
                 </form>
                 {(trace.error || traveler.error) && <InlineAlert tone="danger">{qualityError(trace.error ?? traveler.error)}</InlineAlert>}
-                {(trace.loading || traveler.loading) && <p role="status">正在读取整机记录…</p>}
-                {unit && <div className="text-sm mes-numeric">
-                    <Link className="text-mes-teal-hover underline" to={`/orders/${unit.order_id}?unit_id=${unit.id}`}>{unit.sn ?? unit.psn} · 查看流转卡</Link>
-                    <p>{activeWork ? `返工 #${activeWork.id} · ${reworkStatuses[activeWork.status] ?? activeWork.status} · 工序 ${activeWork.target_step} → ${activeWork.test_step}` : '暂无活动返工'}</p>
+                {loading && <p role="status">正在读取整机记录…</p>}
+                {!loading && unit && <div className="text-sm mes-numeric">
+                    <Link className="text-mes-teal-hover underline" to={travelerPath(context)}>{unitLabel(context)} · 查看流转卡</Link>
+                    <Badge>{unitStatuses[unit.status] ?? '状态未知'}</Badge>
+                    {detail && <UnitRework detail={detail} context={context} unavailable={unavailable} start={setAction} />}
                 </div>}
-                <div className="mes-button-row">
-                    {reworkActions.map((config) => <Button key={config.title} variant="secondary" onClick={() => start(config, {
-                        step: config.signed ? failedReport?.step : undefined, report_id: failedReport?.id,
-                        station_id: traveler.data?.steps?.find((step) => step.number === activeWork?.target_step)?.station_id,
-                    })}>{config.title}</Button>)}
-                </div>
             </Card>
             <Card title="整机报废与拆件回收（REC-*）" className="grid gap-3">
+                {!loading && unit && <p className="mes-numeric">{unitLabel(context)}</p>}
                 <div className="mes-button-row">
-                    {scrapActions.map((config) => <Button key={config.title} variant="secondary" onClick={() => start(config)}>{config.title}</Button>)}
+                    <Button variant="secondary" disabled={loading || unavailable} onClick={() => startScrap(scrapAction)}>登记整机报废</Button>
+                    <Button variant="secondary" disabled={loading || (unit && !scrapped)} onClick={() => startScrap(replacementAction)}>PMC 授权补投</Button>
                 </div>
-                {unit?.status === 'scrapped' && traveler.data?.materials?.length > 0 && <DataTable label="报废整机部件"
-                    searchable={false} rows={traveler.data.materials} columns={[
-                        { key: 'id', label: '绑定 ID', numeric: true }, { key: 'identifier', label: '部件条码' },
-                        { key: 'material', label: '物料', render: (row) => row.material?.code ?? '—' },
-                        { key: 'unbound_at', label: '状态', render: (row) => row.unbound_at ? '已拆下' : '仍在装' },
-                    ]} />}
+                {!loading && !holds.loading && scrapped && detail &&
+                    <RecoveryTable materials={detail.materials ?? []} bins={holds.meta?.recovery_bins} start={setAction} />}
             </Card>
             <AnimatedDrawer open={lotOpen} title="批次停用与影响范围追查" onClose={() => setLotOpen(false)}>
                 {lotOpen && <LotImpact onChange={refresh} />}
@@ -165,12 +327,47 @@ export default function HoldsReworkTab({ onChange = () => {} }) {
     );
 }
 
+function UnitRework({ detail, context, unavailable, start }) {
+    const work = detail.reworks?.findLast((row) => !row.closed_at && !['closed', 'cancelled'].includes(row.status));
+    const failedReports = (detail.test_reports ?? []).flatMap((group) => (group.reports ?? [])
+        .filter((report) => group.step && report.id && report.failure_hold_id && !report.reviewed_at)
+        .map((report) => ({ id: report.id, step: group.step })));
+    const progress = detail.steps?.find((step) => step.number === work?.target_step);
+    const stations = (progress?.station_choices ?? []).map((choice) => typeof choice === 'object'
+        ? choice : detail.workstations?.find((station) => station.id === choice)).filter(Boolean);
+    const hold = detail.holds?.find((row) => !row.cleared_at && row.step_no != null);
+    const target = {
+        ...context, route_steps: detail.route?.steps, step_no: hold?.step_no ?? failedReports[0]?.step ?? detail.current?.number,
+        station_choices: stations, claimed_station_id: work?.claimed_station_id ?? progress?.station_id,
+    };
+
+    return <>
+        <p className="my-2">
+            {work ? `返工 #${work.id} · ${reworkStatuses[work.status] ?? '处理中'} · 工序 ${work.target_step} → ${work.test_step}` : '暂无活动返工'}
+            {failedReports.length > 0 && ` · 待复核失败报告 ${failedReports.length} 份`}
+        </p>
+        {!unavailable && <div className="mes-button-row">
+            {!work && <Button onClick={() => start(openRework(target))}>发起返工</Button>}
+            {!work && failedReports.length > 0 &&
+                <Button variant="secondary" onClick={() => start(authorizeRetest(target, failedReports))}>授权复测</Button>}
+            {work?.status === 'open' && <Button onClick={() => start(claimRework(target))}>认领返工</Button>}
+            {work?.status === 'claimed' && <Button onClick={() => start(repairRework(target))}>登记修复</Button>}
+            {work?.status === 'awaiting_retest' &&
+                <Link className="mes-button mes-button--secondary" to={travelerPath(context)}>去工位流转卡</Link>}
+        </div>}
+    </>;
+}
+
 function LotImpact({ onChange }) {
-    const [lotId, setLotId] = useState('');
-    const [lookup, setLookup] = useState('');
+    const [term, setTerm] = useState('');
+    const [lookup, setLookup] = useState(null);
     const [revision, setRevision] = useState(0);
     const [action, setAction] = useState(null);
-    const impact = useQualityQuery(lookup ? `${QUALITY_API}/holds/impact?lot_id=${encodeURIComponent(lookup)}` : null, revision);
+    const impact = useQualityQuery(lookup?.id ? `${QUALITY_API}/holds/impact?lot_id=${lookup.id}`
+        : lookup?.term ? `${QUALITY_API}/holds/impact?lot_number=${encodeURIComponent(lookup.term)}` : null, revision);
+    const search = lookup?.term && impact.error?.status === 404;
+    const candidates = useQualityQuery(search ? `${QUALITY_API}/holds/impact?q=${encodeURIComponent(lookup.term)}` : null, revision);
+    const error = search ? candidates.error : impact.error;
     const stop = impact.data?.active_stop;
     const lot = impact.data?.lot;
     const affected = impact.data?.affected_units ?? [];
@@ -179,14 +376,25 @@ function LotImpact({ onChange }) {
         <div className="grid gap-4">
             <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
                 event.preventDefault();
-                setLookup(lotId);
+                setLookup({ term: term.trim() });
                 setRevision((value) => value + 1);
             }}>
-                <Input label="物料批次 ID" type="number" min="1" value={lotId} onChange={(event) => setLotId(event.target.value)} required />
-                <Button type="submit">查询影响范围</Button>
+                <Input label="物料批次号 / 物料关键词" scanner placeholder="扫描批次号 LOT-... 或输入物料编码搜索"
+                    value={term} maxLength={128} onChange={(event) => {
+                        setTerm(event.target.value);
+                        setLookup(null);
+                    }} required />
+                <Button type="submit" disabled={!term.trim()}>查询影响范围</Button>
             </form>
-            {impact.loading && <p role="status">正在追查在制及已发运整机…</p>}
-            {impact.error && <InlineAlert tone="danger">{qualityError(impact.error)}</InlineAlert>}
+            {(impact.loading || candidates.loading) && <p role="status">正在追查在制及已发运整机…</p>}
+            {error && <InlineAlert tone="danger">{qualityError(error)}</InlineAlert>}
+            {candidates.data && !candidates.loading && <div className="grid gap-2">
+                <p className="text-sm mes-muted">{candidates.data.lots.length ? '请选择要追查的物料批次' : '未找到匹配的物料批次，请更换关键词。'}</p>
+                {candidates.data.lots.map((item) => <Button key={item.id} variant="secondary" onClick={() => {
+                    setTerm(item.lot_number);
+                    setLookup({ id: item.id });
+                }}>{item.lot_number} · {materialLabel(item)} · {item.is_stopped ? '已停用' : '正常'}</Button>)}
+            </div>}
             {lot && <>
                 <div className="mes-button-row mes-numeric">
                     <strong>{lot.lot_number}</strong>
@@ -196,7 +404,7 @@ function LotImpact({ onChange }) {
                 <DataTable label="受影响整机" rows={affected} searchable={false} columns={[
                     { key: 'sn', label: 'SN / PSN', render: (row) => row.sn ?? row.psn },
                     { key: 'order_id', label: '工单', numeric: true },
-                    { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'shipped' ? 'warning' : 'neutral'}>{unitStatuses[row.status] ?? row.status}</Badge> },
+                    { key: 'status', label: '状态', render: (row) => <Badge tone={row.status === 'shipped' ? 'warning' : 'neutral'}>{unitStatuses[row.status] ?? '状态未知'}</Badge> },
                 ]} />
                 <Button disabled={impact.loading} variant={stop ? 'secondary' : 'danger'} onClick={() => setAction(stop
                     ? { title: '解冻批次', path: '/holds/clear', signed: true, subject: lot.lot_number, fields: [reason], fixed: { stop_id: stop.id } }
@@ -218,7 +426,7 @@ function QualityAction({ action, onClose, onDone }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [values, setValues] = useState(() => Object.fromEntries(action.fields.map((field) => [
-        field.name, action.defaults?.[field.name] ?? field.defaultValue ?? '',
+        field.name, field.defaultValue ?? '',
     ])));
     const visibleFields = action.fields.filter((field) => !field.showWhen || field.showWhen(values));
 
@@ -229,10 +437,12 @@ function QualityAction({ action, onClose, onDone }) {
         const body = { ...action.fixed };
         for (const field of visibleFields) {
             const value = form.get(field.name)?.trim();
-            if (value) body[field.name] = field.type === 'number' ? Number(value) : value;
+            if (!value) continue;
+            const option = field.options?.find((item) => String(item.value) === value);
+            body[field.name] = field.type === 'number' ? Number(value) : option?.value ?? value;
+            if (option?.extra) Object.assign(body, option.extra);
         }
-        const path = typeof action.path === 'function' ? action.path(body) : action.path;
-        const endpoint = `${QUALITY_API}${path}`;
+        const endpoint = `${QUALITY_API}${action.path}`;
         if (action.signed) {
             setSigning({ endpoint, body });
             return;
@@ -252,13 +462,13 @@ function QualityAction({ action, onClose, onDone }) {
     return <>
         <AnimatedModal open title={action.title} onClose={() => { if (!busy) onClose(); }}>
             <form className="grid gap-3" onSubmit={submit}>
-                {action.subject && <p className="mes-numeric">{action.subject}</p>}
+                {action.subject && <p className="rounded-lg border border-mes-border bg-mes-canvas p-3 mes-numeric">{action.subject}</p>}
                 {visibleFields.map(({ showWhen, defaultValue, ...field }) => field.type === 'select'
                     ? <Select key={field.name} name={field.name} label={field.label} options={field.options}
-                        value={values[field.name] ?? ''}
-                        onChange={(event) => setValues((prev) => ({ ...prev, [field.name]: event.target.value }))} />
+                        required={field.required !== false} value={values[field.name] ?? ''}
+                        onChange={(event) => setValues({ ...values, [field.name]: event.target.value })} />
                     : <Input key={field.name} required min={field.type === 'number' ? 1 : undefined}
-                        defaultValue={action.defaults?.[field.name] ?? ''} {...field} />)}
+                        defaultValue={defaultValue ?? ''} {...field} />)}
                 {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                 <Button type="submit" disabled={busy}>{action.signed ? '进入签署' : action.title}</Button>
             </form>
@@ -267,7 +477,7 @@ function QualityAction({ action, onClose, onDone }) {
             summary={<div className="grid gap-1 text-sm">
                 {action.subject && <strong className="mes-numeric">{action.subject}</strong>}
                 {visibleFields.map((field) => signing?.body[field.name] != null && (
-                    <p key={field.name}>{field.label} · {signing.body[field.name]}</p>
+                    <p key={field.name}>{field.label} · {field.options?.find((option) => option.value === signing.body[field.name])?.label ?? signing.body[field.name]}</p>
                 ))}
             </div>}
             onClose={() => setSigning(null)} onVerified={onDone} />

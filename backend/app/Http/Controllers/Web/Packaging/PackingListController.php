@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Web\Packaging;
 
+use App\Enums\PalletStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AfterSalesTraceRequest;
 use App\Models\Pallet;
@@ -24,7 +25,19 @@ class PackingListController extends Controller
     {
         $unit = $trace->find($request->validated('serial'), $request->user());
         $pallet = $unit?->pallet()->withTrashed()->where('tenant_id', $unit->tenant_id)->first();
-        abort_unless($pallet, 404);
+        if (! $pallet) {
+            $carton = $unit?->carton()->where('tenant_id', $unit->tenant_id)->whereNull('pallet_id')->first();
+            abort_unless($carton && $unit->pallet_id === null, 404);
+            // An unsaved header selects null pallet_id. The shipped-unit filter
+            // in PalletPackingList still limits both queries to this serial.
+            $pallet = (new Pallet)->forceFill([
+                'tenant_id' => $unit->tenant_id,
+                'pallet_no' => $carton->carton_no,
+                'status' => PalletStatus::Shipped,
+                'created_at' => $carton->created_at,
+                'shipped_at' => $carton->shipped_at ?? $unit->shipped_at,
+            ]);
+        }
 
         return $this->render($pallet, PalletPackingList::data($pallet, $unit))
             ->header('Cache-Control', 'private, no-store');

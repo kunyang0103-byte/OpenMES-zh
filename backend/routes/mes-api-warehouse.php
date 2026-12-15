@@ -17,7 +17,7 @@ Route::prefix('api/mes/v1')
     ->withoutMiddleware([ValidateCsrfToken::class, AuthenticateSession::class, EnsurePasswordChanged::class,
         EnsureAfterSalesScope::class, HandleInertiaRequests::class])
     ->middleware(WarehouseRequestMiddleware::class)
-    ->where(array_fill_keys(['workOrder', 'receipt', 'purchaseLine', 'voucher', 'line', 'transfer', 'id', 'bin', 'document'], '[1-9][0-9]{0,15}'))
+    ->where(array_fill_keys(['workOrder', 'receipt', 'purchaseLine', 'voucher', 'line', 'transfer', 'id', 'bin', 'document', 'run'], '[1-9][0-9]{0,15}'))
     ->group(function () {
         Route::prefix('planning')->controller(PlanningController::class)->group(function () {
             Route::get('options', 'options');
@@ -55,6 +55,7 @@ Route::prefix('api/mes/v1')
                 Route::get('vouchers/{voucher}', 'show');
                 Route::get('vouchers/{voucher}/prep-list', 'prepList');
                 Route::get('vouchers/{voucher}/prep-list/export', 'exportPrepList');
+                Route::post('vouchers/{voucher}/batch-issue', 'batchIssue');
                 Route::post('vouchers/{voucher}/lines/{line}/issue', 'issue');
                 Route::post('vouchers/{voucher}/lines/{line}/receive', 'receive');
                 Route::post('vouchers/{voucher}/erp-voucher', 'stampErp');
@@ -79,6 +80,8 @@ Route::prefix('api/mes/v1')
                 Route::post('bins', 'storeBin');
                 Route::put('bins/{bin}', 'updateBin');
                 Route::get('erp/reconciliation', 'reconciliation');
+                Route::post('erp/sync', 'triggerSync')->middleware('throttle:10,1');
+                Route::get('erp/sync-runs/{run}', 'syncRun');
                 Route::post('erp/stock-documents/{document}/reconcile', 'reconcile');
             });
         });

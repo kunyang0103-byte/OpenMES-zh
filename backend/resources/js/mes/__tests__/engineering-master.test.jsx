@@ -193,7 +193,7 @@ describe('工程主数据', () => {
             [`GET ${bomPath}`]: [{ id: 1, material_id: 100, material, quantity_per_unit: '2.0000', scrap_percentage: 3, per: 'unit' }],
             [`GET ${bomPath}/snapshots`]: {
                 execution_boms: [{ source: 'erp', revision_id: 42, revision_code: 'B.1', source_ref: 'ERP-92', rows: [{ id: 100, code: 'SCREW', qty: 4, step: 10 }] }],
-                trial_route_boms: [{ source: 'trial', revision_id: 42, revision_code: 'B.1', version: 1, rows: [{ id: 100, code: 'SCREW', qty: 3, step: 10 }] }],
+                trial_route_boms: [{ source: 'trial', revision_id: 42, revision_code: 'B.1', version: 1, rows: [{ id: 100, code: 'SCREW', qty: 3, step: 10, supply_mode: 'factory_consumable' }] }],
             },
         });
         await click('管理 BOM');
@@ -212,7 +212,9 @@ describe('工程主数据', () => {
         await heading('ERP BOM 快照');
         expect(panel.textContent).toContain('只读');
         expect(panel.textContent).toContain('ERP-92');
+        expect(panel.querySelector('table[aria-label="ERP BOM 快照"]').textContent).toContain('核心件 · 逐台绑码');
         expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('SCREW');
+        expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('一般件 · 发料免绑码');
         expect(textButton('新增 BOM 行', panel)).toBeUndefined();
     });
 
@@ -271,7 +273,7 @@ describe('工程主数据', () => {
         const form = drawer.querySelector('form[aria-label="编辑物料"]');
         expect(form.elements.default_scrap_percentage.value).toBe('2.5');
         expect(form.elements.material_type_id.value).toBe('8');
-        await submit(drawer, { name: '新螺钉' });
+        await submit(drawer.querySelector('li'), { name: '新螺钉' });
         expect(drawer.querySelector('li').textContent).toContain('新螺钉');
         await click('物料分类', drawer);
         expect(drawer.querySelector('table').textContent).toContain('紧固件');
@@ -307,6 +309,133 @@ describe('工程主数据', () => {
         expect(confirmation.textContent).toContain('该物料仍被 BOM 明细引用');
         await click('取消', confirmation);
         expect(drawer.querySelector('li').textContent).toContain(material.code);
+    });
+
+    it('模板 BOM 显示追溯属性，支持手动指定、修改和恢复自动供料方式', async () => {
+        const screw = { ...material, tracking_type: 'batch' };
+        const pump = { ...material, id: 101, code: 'PUMP', name: '循环泵', tracking_type: 'serial' };
+        const tape = { ...material, id: 102, code: 'TAPE', name: '胶带', tracking_type: 'none' };
+        let rows = [];
+        const writes = [];
+        const save = ({ body }) => {
+            const fields = JSON.parse(body);
+            writes.push(fields);
+            rows = [{ id: 1, material_id: screw.id, material: screw, ...fields, effective_supply_mode: fields.supply_mode ?? 'factory_consumable' }];
+            return rows[0];
+        };
+        await mount(ProductsPage, {
+            'GET /materials': [screw, pump, tape],
+            [`GET ${bomPath}`]: () => rows,
+            [`POST ${bomPath}`]: save,
+            [`PATCH ${bomPath}/1`]: save,
+        });
+        await click('管理 BOM');
+        const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
+        const details = await bySelector('table[aria-label="模板 BOM 明细"]');
+        expect(details.querySelector('thead').textContent).toContain('供料与绑定');
+        expect(details.querySelector('tbody td').colSpan).toBe(details.querySelectorAll('th').length);
+        await click('新增 BOM 行', drawer);
+        await select(drawer, '物料', pump.id);
+        expect(drawer.querySelector('form').textContent).toContain('核心件 · 序列号 (SN)');
+        await select(drawer, '物料', tape.id);
+        expect(drawer.querySelector('form').textContent).toContain('一般件 · 无需追溯');
+        await select(drawer, '物料', screw.id);
+        expect(drawer.querySelector('form').textContent).toContain('一般件 · 批次');
+        expect(drawer.querySelector('[name="supply_mode"]').value).toBe('');
+        await select(drawer, '供料与绑定方式', 'factory_bind');
+        await submit(drawer, { quantity_per_unit: '2' });
+        expect(writes[0]).toMatchObject({ material_id: screw.id, supply_mode: 'factory_bind' });
+        expect(details.textContent).toContain('核心件 · 逐台绑码');
+        expect(details.textContent).toContain('手动');
+
+        await click('编辑', details);
+        expect(drawer.querySelector('[name="supply_mode"]').value).toBe('factory_bind');
+        await select(drawer, '供料与绑定方式', 'supplier_provided');
+        await submit(drawer, {});
+        expect(writes[1].supply_mode).toBe('supplier_provided');
+        expect(details.textContent).toContain('供应商随件 · 免发料');
+        await click('编辑', details);
+        await select(drawer, '供料与绑定方式', '');
+        await submit(drawer, {});
+        expect(writes[2].supply_mode).toBeNull();
+        expect(details.textContent).toContain('一般件 · 发料免绑码');
+        expect(details.textContent).toContain('自动');
+    });
+
+    it('切换为子产品时清除已选物料的供料方式', async () => {
+        const create = vi.fn(({ body }) => JSON.parse(body));
+        await mount(ProductsPage, { [`GET ${bomPath}`]: [], [`POST ${bomPath}`]: create });
+        await click('管理 BOM');
+        const drawer = await dialog('管理 BOM · 装配工艺模板 · V1');
+        await click('新增 BOM 行', drawer);
+        await select(drawer, '供料与绑定方式', 'factory_consumable');
+        await select(drawer, '组件类型', 'product');
+        expect(drawer.querySelector('[name="supply_mode"]')).toBeNull();
+        await select(drawer, '子产品', subProduct.id);
+        await submit(drawer, { quantity_per_unit: '1' });
+        expect(JSON.parse(create.mock.calls[0][0].body)).toMatchObject({ product_type_id: subProduct.id, supply_mode: null });
+    });
+
+    it('按追溯方式标记物料，行内修改后刷新物料目录并保留快速创建表单', async () => {
+        let items = [
+            { ...material, tracking_type: 'batch', description: '按批入库' },
+            { ...material, id: 101, code: 'PUMP', name: '循环泵', tracking_type: 'serial' },
+            { ...material, id: 102, code: 'WASHER', name: '垫圈', tracking_type: 'none' },
+        ];
+        const patch = vi.fn(({ body }) => {
+            items = [{ ...items[0], ...JSON.parse(body) }, ...items.slice(1)];
+            return items[0];
+        });
+        await mount(ProductsPage, { 'GET /materials': () => items, 'PATCH /materials/100': patch });
+        await click('物料主数据');
+        const catalog = await dialog('物料主数据');
+        const quickCreate = catalog.querySelector('form');
+        expect(quickCreate.getAttribute('aria-label')).toBe('快速创建物料');
+        expect(quickCreate.querySelector('option[value="serial"]').textContent).toBe('序列号（核心件，需逐件绑 SN）');
+        const list = await bySelector('section[aria-label="物料目录"] ul');
+        expect(list.querySelector('.mes-badge--teal').textContent).toBe('核心件 · 序列号 (SN)');
+        expect(list.textContent).toContain('一般件 · 批次');
+        expect(list.textContent).toContain('一般件 · 无需追溯');
+
+        const row = list.querySelector('[aria-label="编辑物料 SCREW"]').closest('li');
+        await click('编辑', row);
+        expect(row.querySelector('select[name="tracking_type"]').value).toBe('batch');
+        expect(row.querySelector('[name="description"]').value).toBe('按批入库');
+        await select(row, '启用状态', '0');
+        const changes = { name: '定位螺钉', unit_of_measure: '件', tracking_type: 'serial', description: '逐件绑码' };
+        await submit(row, changes);
+        expect(patch).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(patch.mock.calls[0][0].body)).toEqual({ ...changes, is_active: false });
+        expect(catalog.querySelector('.mes-alert--ok').textContent).toBe('已更新 SCREW · 定位螺钉');
+        expect(row.querySelector('form')).toBeNull();
+        expect(row.textContent).toContain('定位螺钉');
+        expect(row.textContent).toContain('核心件 · 序列号 (SN)');
+        expect(row.textContent).toContain('停用');
+        expect(catalog.querySelector('form')).toBe(quickCreate);
+    });
+
+    it('修改物料校验失败时保留行内输入，取消时清除错误', async () => {
+        await mount(ProductsPage, {
+            'PATCH /materials/100': () => Response.json({ message: '物料追溯方式不可变更' }, { status: 422 }),
+        });
+        await click('物料主数据');
+        const row = await bySelector('section[aria-label="物料目录"] li');
+        await click('编辑', row);
+        await submit(row, { name: '试制螺钉', tracking_type: 'serial' });
+        expect(row.querySelector('[role="alert"]').textContent).toContain('物料追溯方式不可变更');
+        expect(row.querySelector('[name="name"]').value).toBe('试制螺钉');
+        await click('取消', row);
+        expect(row.querySelector('form')).toBeNull();
+        expect((await dialog('物料主数据')).textContent).not.toContain('物料追溯方式不可变更');
+    });
+
+    it('仅有质量读取权限时可查看追溯方式，不能创建或编辑物料', async () => {
+        await mount(ProductsPage, { 'GET /materials': [{ ...material, tracking_type: 'batch' }] }, ['execution.quality']);
+        await click('物料主数据');
+        const row = await bySelector('section[aria-label="物料目录"] li');
+        expect(row.textContent).toContain('一般件 · 批次');
+        expect(textButton('编辑', row)).toBeUndefined();
+        expect((await dialog('物料主数据')).querySelector('form')).toBeNull();
     });
 
     it('uses a quick-created material in an inline template BOM row and preserves it when editing quantities', async () => {
@@ -377,7 +506,8 @@ describe('工程主数据', () => {
             expect([...body.keys()]).toEqual(['file']);
             if (body.get('file').name === 'invalid.csv') {
                 return { token: null, template_id: 22, can_import: false, rows: [
-                    { row: 2, action: 'error', item: null, errors: { component_product_code: ['请选择当前组织内有效的物料或子产品编码。'] } },
+                    { row: 2, action: 'error', item: null, errors: { component_product_code: ['请选择当前组织内有效的物料或子产品编码。'], supply_mode: ['供料方式无效。'] } },
+                    { row: 3, action: 'update', item: { material_id: material.id, supply_mode: 'factory_consumable' }, errors: {} },
                 ] };
             }
             return { token, template_id: 22, can_import: true, rows: [
@@ -395,12 +525,19 @@ describe('工程主数据', () => {
         const sample = modal.querySelector('a[download]');
         expect(sample.href).toContain('component_product_code');
         expect(sample.href).toContain('step_number');
-        await upload(modal, 'component_product_code,quantity_per_unit,step_number\nINVALID,2,10\n', 'invalid.csv');
-        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('子产品编码 · 请选择当前组织内有效的物料或子产品编码。');
+        expect(decodeURIComponent(sample.href)).toContain('step_number,per,supply_mode,notes');
+        await upload(modal, 'material_code,component_product_code,quantity_per_unit,step_number,supply_mode\n,INVALID,2,10,invalid\nSCREW,,2,10,factory_consumable\n', 'invalid.csv');
+        const previewTable = await bySelector('table[aria-label="CSV 导入预览"]');
+        const modeColumn = [...previewTable.querySelectorAll('th')].findIndex((cell) => cell.textContent === '供料与绑定');
+        expect(previewTable.querySelector('tbody tr').cells[modeColumn].textContent).toBe('—');
+        expect(previewTable.textContent).toContain('子产品编码 · 请选择当前组织内有效的物料或子产品编码。');
+        expect(previewTable.textContent).toContain('供料与绑定方式 · 供料方式无效。');
+        expect(previewTable.textContent).toContain('一般件 · 发料免绑码');
         expect((await button('确认导入', modal)).disabled).toBe(true);
         expect(commit).not.toHaveBeenCalled();
         await upload(modal, 'component_product_code,quantity_per_unit,step_number\nSUB-001,2,10\n', 'valid.csv');
         expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('有效 · 新增');
+        expect((await bySelector('table[aria-label="CSV 导入预览"]')).textContent).toContain('自动');
         await click('确认导入', modal);
         expect(modal.textContent).toContain('网络连接失败');
         await click('确认导入', modal);

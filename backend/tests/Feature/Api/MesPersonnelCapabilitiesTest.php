@@ -78,6 +78,7 @@ class MesPersonnelCapabilitiesTest extends TestCase
         $worker->lines()->detach($line);
         $this->assertSame([
             'job' => null, 'waiting' => '当前人员未分配至本工位所属产线，或本工位未启用。', 'queue' => [],
+            'station_exceptions' => [],
         ], app(StationTerminalWork::class)->desk($station, $worker, $unit->id));
         $this->scan($unit, $headers)->assertUnauthorized();
     }

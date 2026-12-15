@@ -10,6 +10,7 @@ use App\Models\StockDocument;
 use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
+use App\Services\Execution\LinesideWarehouseService;
 use App\Services\Execution\MaterialHandoffService;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Quality\MaterialLotStopService;
@@ -45,7 +46,7 @@ class ErpMaterialDispatchService
             $key = ['row' => $index + 1, 'external_reference' => $row['external_reference']];
             $order = null;
             try {
-                $result = DB::transaction(function () use ($row, $units, &$order) {
+                $result = app(LinesideWarehouseService::class)->transaction(function () use ($row, $units, &$order) {
                     $order = null;
                     $order = $this->lockOrder($row);
 
@@ -141,7 +142,7 @@ class ErpMaterialDispatchService
         $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $order->tenant_id)
             ->active()->forMaterials()->find($lot->warehouse_id);
         $issuedAt = isset($row['issued_at']) ? Carbon::parse($row['issued_at'])->setTimezone(config('app.timezone')) : now();
-        $ids = $touched = $references = $warehouseIds = [];
+        $ids = $touched = $references = $warehouseIds = $autoSignedVoucherIds = [];
         $base = $row['external_reference'];
         if (count($slices) > 1 && mb_strlen($base) > 80) {
             $base = mb_substr($base, 0, 72).'-'.substr(hash('sha256', $base), 0, 8);
@@ -162,6 +163,9 @@ class ErpMaterialDispatchService
             $references[$reference] = true;
             $ids[] = $this->postSlice($order, $line, $lot, $warehouseIds[$voucher->id], (string) $slice['quantity'], $reference, $row, $issuedAt);
             $touched[$voucher->id] = $voucher;
+            if ($line->requires_line_sign === false) {
+                $autoSignedVoucherIds[$voucher->id] = true;
+            }
         }
         foreach ($touched as $voucher) {
             $pending = $this->hasUnsyncedDocuments($voucher);
@@ -170,6 +174,9 @@ class ErpMaterialDispatchService
                 'erp_voucher_no' => $voucher->erp_voucher_no ?? $row['erp_voucher_no'] ?? $row['erp_transaction_id'] ?? $row['external_reference'],
                 'erp_sync_status' => $pending ? 'pending' : 'posted', 'erp_synced_at' => $pending ? null : now(),
             ]);
+            if (isset($autoSignedVoucherIds[$voucher->id])) {
+                $voucher->fill(['received_at' => $voucher->received_at ?? $issuedAt]);
+            }
             $this->vouchers->refreshStatus($voucher);
         }
 
@@ -307,11 +314,13 @@ class ErpMaterialDispatchService
                 'quantity' => $quantity, 'unit_of_measure' => $lot->material->unit_of_measure, 'booked_at_source' => true,
             ]],
         ], null);
+        $autoSign = $line->requires_line_sign === false;
         $id = DB::table('execution_transfers')->insertGetId([
             'work_order_id' => $order->id, 'release_id' => $order->execution_release_id, 'material_lot_id' => $lot->id,
             'stock_document_id' => $document->id, 'quantity' => $quantity, 'reference' => $reference,
             'voucher_line_id' => $line->id, 'actual_revision' => $line->material_revision,
-            'issued_by' => null, 'issued_source' => 'erp', 'signed_by' => null, 'signed_at' => null, 'created_at' => $issuedAt,
+            'issued_by' => null, 'issued_source' => 'erp', 'signed_by' => null, 'created_at' => $issuedAt,
+            'signed_at' => $autoSign ? $issuedAt : null, 'received_qty' => $autoSign ? $quantity : null, 'auto_signed' => $autoSign,
             'erp_external_key' => $row['external_reference'], 'erp_transaction_id' => $row['erp_transaction_id'] ?? null,
             'erp_job_no' => $row['erp_job_no'] ?? null, 'erp_project_no' => $row['erp_project_no'] ?? $order->erp_project_no,
         ]);
@@ -324,6 +333,9 @@ class ErpMaterialDispatchService
             'linked_transfer_ids' => [...($line->linked_transfer_ids ?? []), $id],
             'linked_stock_document_ids' => [...($line->linked_stock_document_ids ?? []), $document->id],
         ]);
+        if ($autoSign) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $quantity, null);
+        }
 
         return $id;
     }

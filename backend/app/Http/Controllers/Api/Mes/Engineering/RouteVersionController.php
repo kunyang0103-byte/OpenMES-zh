@@ -7,6 +7,7 @@ use App\Http\Requests\Api\Mes\Engineering\ApplyBlueprintRequest;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
 use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\RouteRequest;
+use App\Models\BomItem;
 use App\Models\Line;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
@@ -124,7 +125,7 @@ class RouteVersionController extends Controller
         $this->template($revision, $request->user());
 
         return Api::ok(array_intersect_key($this->referenceData($request->user(), $revision), array_flip([
-            'lines', 'stations', 'capabilities', 'crafts', 'materials', 'erp_ref', 'erp_rows', 'actions', 'operation_templates',
+            'lines', 'stations', 'capabilities', 'crafts', 'materials', 'erp_ref', 'erp_rows', 'template_bom', 'actions', 'operation_templates',
         ])));
     }
 
@@ -328,7 +329,7 @@ class RouteVersionController extends Controller
         [$reference, $erpRows] = RouteCompiler::erpRows($revision);
         $lines = Line::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')
             ->get(['id', 'code', 'name', 'description', 'is_active', 'planning_efficiency_pct']);
-        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name']);
+        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get(['id', 'code', 'name', 'tracking_type']);
         $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->orderBy('code')->orderBy('id')->get();
         $stations = Workstation::active()->whereIn('line_id', $lines->modelKeys())->with('executionCapabilities')
             ->orderBy('code')->orderBy('id')->get()->map(fn (Workstation $station) => $station->only('id', 'line_id', 'code', 'name', 'is_active', 'execution_capacity') + [
@@ -336,7 +337,28 @@ class RouteVersionController extends Controller
                 'capability_ids' => $capabilities->whereIn('id', [$station->workstation_type_id, ...$station->executionCapabilities->modelKeys()])->modelKeys(),
             ]);
         $actions = $this->actions->versions($actor, selectable: true);
+        $templateBom = $revision->processTemplate?->bomItems()->whereNotNull('material_id')
+            ->whereHas('material', fn ($q) => $q->where('tenant_id', $actor->tenant_id))
+            ->with([
+                'material:id,code,name,tracking_type',
+                'templateStep' => fn ($q) => $q->where('process_template_id', $revision->process_template_id)->select('id', 'step_number'),
+            ])->orderBy('id')->get() ?? collect();
+        $templateBomByMaterial = $templateBom->keyBy('material_id');
         $erpRows = array_map($this->frozenBom(...), $erpRows);
+        $erpMaterials = $erpRows === [] ? collect() : Material::withTrashed()
+            ->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', array_column($erpRows, 'id'))
+            ->get(['id', 'name', 'tracking_type'])
+            ->keyBy('id');
+        $erpRows = array_map(function (array $row) use ($erpMaterials, $templateBomByMaterial): array {
+            $material = $erpMaterials->get($row['id'] ?? null);
+
+            return $row + [
+                'name' => $row['name'] ?? $material?->name,
+                'tracking_type' => $material?->tracking_type,
+                'template_supply_mode' => $templateBomByMaterial->get($row['id'])?->supply_mode,
+            ];
+        }, $erpRows);
 
         return [
             'materials' => $materials, 'lines' => $lines, 'capabilities' => $capabilities->map(LineWorkstationController::capability(...)),
@@ -346,6 +368,12 @@ class RouteVersionController extends Controller
             'inspection_presets' => StandardActionController::presets(),
             'erp_bom' => $reference === null ? null : ['source' => 'erp', 'source_ref' => $reference, 'rows' => $erpRows],
             'erp_ref' => $reference, 'erp_rows' => $erpRows,
+            'template_bom' => $templateBom->map(fn (BomItem $item) => [
+                'material_id' => $item->material_id, 'code' => $item->material?->code, 'name' => $item->material?->name,
+                'tracking_type' => $item->material?->tracking_type, 'quantity_per_unit' => $item->quantity_per_unit,
+                'step_number' => $item->templateStep?->step_number, 'supply_mode' => $item->supply_mode,
+                'effective_supply_mode' => $item->effectiveSupplyMode(),
+            ])->all(),
         ];
     }
 

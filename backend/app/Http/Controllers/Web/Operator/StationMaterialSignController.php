@@ -57,7 +57,7 @@ class StationMaterialSignController extends Controller
             'mode' => ['sometimes', 'in:quick,verify'],
             'voucher_id' => ['nullable', 'integer', 'min:1'],
             'transfer_id' => ['nullable', 'integer', 'min:1'],
-            'quantity' => ['nullable', 'numeric', 'decimal:0,3', 'min:0', 'max:999999999'],
+            'quantity' => ['nullable', 'numeric', 'decimal:0,4', 'min:0', 'max:999999999'],
             'discrepancy_reason' => ['nullable', 'string', 'max:1500'],
             'operation' => ['required', 'uuid'],
         ]);

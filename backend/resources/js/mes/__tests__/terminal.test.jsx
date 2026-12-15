@@ -144,6 +144,87 @@ function calls(path) {
     return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
 }
 
+describe('工位物料绑定与签收', () => {
+    const serial = {
+        id: 11, code: 'PUMP', name: '循环泵', revision: 'A', tracking_type: 'serial',
+        installed: 2, required: 3, bound_identifiers: ['PUMP-001', 'PUMP-002'],
+    };
+    const batch = {
+        id: 12, code: 'SEAL', name: '密封圈', tracking_type: 'batch',
+        installed: 2, required: 2, bound_identifiers: ['LOT-01'],
+    };
+
+    it('仅剩核心件待绑时提示逐件扫码，已完成的批次件不开放按批录入', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [], next: { kind: 'material', materials: [serial, batch] } } });
+        const checklist = await until(() => container.querySelector('section[aria-label="物料绑定"]'));
+        expect(checklist.textContent).toContain('PUMP · 循环泵');
+        expect(checklist.querySelector('.mes-badge--teal').textContent).toBe('核心件 · 扫SN');
+        expect(checklist.textContent).toContain('已绑 SN · PUMP-001、PUMP-002');
+        expect(checklist.textContent).toContain('已绑 · LOT-01');
+        expect(checklist.textContent).toContain('核心物料须逐件扫描已登记零件 SN（每次绑定 1 件）。');
+        expect(checklist.textContent).not.toContain('按批录入数量');
+        expect(checklist.querySelector('form')).toBeNull();
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描核心件 SN');
+        const scanner = container.querySelector('#st-scan');
+        expect(scanner.placeholder).toBe('扫描核心件 SN');
+        await click('扫描核心件 SN');
+        expect(document.activeElement).toBe(scanner);
+    });
+
+    it('混合待绑可按批录入，批次核对通过后即使已展开也隐藏数量表单', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [serial, { ...batch, invalid: 1 }] } };
+        await mountTerminal(state);
+        await button('扫描物料');
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描物料批次码 / 序列号');
+        await click('按批录入数量');
+        const checklist = container.querySelector('section[aria-label="物料绑定"]');
+        expect(checklist.querySelector('input[name="quantity"]').value).toBe('1');
+        expect(checklist.textContent).toContain('绑定批次');
+        state.job = { ...state.job, materials: [serial, batch] };
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        await button('扫描核心件 SN');
+        expect(checklist.textContent).not.toContain('按批录入数量');
+        expect(checklist.querySelector('form')).toBeNull();
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描核心件 SN');
+    });
+
+    it('待绑批次件仍按实际数量提交绑定', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [{ ...batch, installed: 0 }] } };
+        await mountTerminal(state, (path) => {
+            if (path === '/station-terminal/action') {
+                state.job = { ...state.job, next: { kind: 'finish' }, materials: [batch] };
+                return Response.json({ status: 'material_saved', job: state.job });
+            }
+        });
+        await click('按批录入数量');
+        await write('.st-inline-form input[name="code"]', 'LOT-01');
+        await write('.st-inline-form input[name="quantity"]', '2');
+        await click('绑定批次');
+        const [call] = calls('/station-terminal/action');
+        expect(JSON.parse(call[1].body)).toMatchObject({ kind: 'material', code: 'LOT-01', quantity: '2' });
+    });
+
+    it('待签明细同时标识核心件和免绑码的一般件', async () => {
+        const transfer = { can_sign: true, quantity: 1, step_no: 4, uom: '件', voucher_no: 'ISS-1', order_no: 'WO-20' };
+        const items = [
+            { ...transfer, transfer_id: 1, material_code: 'PUMP', material_name: '循环泵', lot_number: 'L1', tracking_type: 'serial' },
+            { ...transfer, transfer_id: 2, material_code: 'SEAL', material_name: '密封圈', lot_number: 'L2', supply_mode: 'factory_consumable' },
+            { ...transfer, transfer_id: 3, material_code: 'TAPE', material_name: '胶带', lot_number: 'L3', is_consumable: true, tracking_type: 'serial' },
+        ];
+        await mountTerminal({}, (path) => {
+            if (path === '/station-terminal/material-sign/queue') return Response.json({
+                pending_count: 3, vouchers: [{ id: 1, voucher_no: 'ISS-1', order_no: 'WO-20', pending_count: 3, items }],
+            });
+        }, { ...session, worker: { ...worker, can_operate: false, can_material_sign: true } });
+        await until(() => container.textContent.includes('待签批次明细 (3)'));
+        const rows = container.querySelectorAll('.st-materials li');
+        expect(rows[0].textContent).toContain('核心件 · 需绑 SN');
+        expect(rows[1].textContent).toContain('一般件 · 免绑码');
+        expect(rows[2].textContent).toContain('一般件 · 免绑码');
+        expect(rows[2].textContent).not.toContain('需绑 SN');
+    });
+});
+
 describe('fixed station terminal', () => {
     it('accepts a 128-character scan and uses a receipt UUID for work scans', async () => {
         await mountTerminal({ job: { ...jobBase, mine: false, mode: 'start', next: null } }, (path) => {
@@ -181,22 +262,82 @@ describe('fixed station terminal', () => {
         expect(JSON.parse(calls('/station-terminal/inline/inspection/record')[0][1].body).items[0].value).toBe('19.5');
     });
 
-    it('reports the selected installed component binding from the quick bad-part dialog', async () => {
+    it('按批绑定预填唯一缺料量，提交四位小数和所选代料审批，完工前仍可撤销误绑', async () => {
+        const material = { id: 11, code: 'M-11', revision: 'A', installed: 1.1, required: 1.2345 };
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [material],
+            substitute_approvals: [{ id: 18, label: '替代批次批准单' }] } };
+        await mountTerminal(state, (path, options) => {
+            if (path.endsWith('/action')) {
+                const { kind } = JSON.parse(options.body);
+                state.job = { ...state.job, next: { kind: 'finish' }, materials: [{ ...material, installed: material.required }],
+                    installed_components: kind === 'material' ? [
+                        { id: 33, identifier: 'LOT-33', quantity: '0.1345', can_undo_mistake: true },
+                        { id: 34, identifier: 'PART-34', quantity: '1', can_undo_mistake: false },
+                    ] : [] };
+                return Response.json({ status: 'material_saved', job: state.job });
+            }
+        });
+        await click('按批录入数量');
+        const quantity = container.querySelector('input[name="quantity"]');
+        expect(quantity.value).toBe('0.1345');
+        expect(quantity.checkValidity()).toBe(true);
+        await write('input[name="quantity"]', '0.13456');
+        expect(quantity.checkValidity()).toBe(false);
+        await write('input[name="quantity"]', '0.1345');
+        await write('[aria-label="物料绑定"] input[name="code"]', 'LOT-33');
+        const approval = container.querySelector('select[name="substitute_approval_id"]');
+        expect(approval.options[0].textContent).toBe('默认主料 / 自动匹配代料');
+        approval.value = '18';
+        await click('绑定批次');
+        const path = '/station-terminal/action';
+        expect(JSON.parse(calls(path)[0][1].body)).toMatchObject({ kind: 'material', code: 'LOT-33', quantity: '0.1345', substitute_approval_id: 18 });
+        expect(container.querySelectorAll('[aria-label="已装组件"] button')).toHaveLength(1);
+        await click('撤销误绑');
+        expect(JSON.parse(calls(path)[1][1].body)).toMatchObject({ kind: 'unbind_mistake', component_id: 33, reason: '现场误扫撤销' });
+    });
+
+    it('未装坏件必须选择锁定 BOM 物料并附带版本', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [{ id: 11, code: 'M-11', revision: 'A' }] } }, (path) => {
+            if (path.endsWith('/bad-part')) return data({ id: 31 });
+        });
+        await click('快速报坏件');
+        const material = await until(() => container.querySelector('dialog[open] select[name="material"]'));
+        expect(material.required).toBe(true);
+        expect([...material.options].every((option) => option.value !== '')).toBe(true);
+        expect(container.textContent).toContain('误扫未坏请使用物料清单中的“撤销误绑”');
+        await write('dialog[open] input[name="quantity"]', '0.0001');
+        await write('dialog[open] textarea[name="reason"]', '外观破损');
+        await click('登记坏件');
+        expect(JSON.parse(calls('/station-terminal/inline/bad-part')[0][1].body)).toMatchObject({
+            material_id: 11, material_revision: 'A', quantity: '0.0001', defect_reason: '外观破损',
+        });
+    });
+
+    it('快速报坏件自动选中唯一在装件', async () => {
         await mountTerminal({ job: { ...jobBase, installed_components: [{ id: 94, identifier: 'P2-A-M02', quantity: '2.0000' }] } }, (path) => {
             if (path.endsWith('/bad-part')) return data({ id: 31, removed_component_id: 94 });
         });
         await click('快速报坏件');
         const select = await until(() => container.querySelector('dialog[open] select'));
-        await act(async () => {
-            select.value = '94';
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-        });
+        expect(select.value).toBe('94');
+        expect(container.querySelector('dialog[open] [name="material"]')).toBeNull();
         await write('dialog[open] textarea[name="reason"]', '螺纹破损');
         await click('登记坏件');
         const [call] = calls('/station-terminal/inline/bad-part');
         expect(JSON.parse(call[1].body)).toEqual({
             unit_id: 7, step: 4, cycle: 2, release: 41, component_binding_id: 94, defect_reason: '螺纹破损', defect_category: null,
         });
+    });
+
+    it('非主操的 IPQC 复核人可提交已保存的 NG 冻结', async () => {
+        const inspection = sheet({ rows: [measurement('21', 'ok')], gate: { ng_ipqc_items: [reference] } });
+        inspection.sheets[0].parameters.items[0].ipqc_verify = true;
+        inspection.ipqc_items = [measurement('24', 'ng')];
+        await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } }, (path) => {
+            if (path.endsWith('/inspection/ng-hold')) return data({ hold_id: 9 });
+        });
+        await click('提交 NG 冻结并登记异常');
+        expect(calls('/station-terminal/inline/inspection/ng-hold')).toHaveLength(1);
     });
 
     it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
@@ -249,6 +390,8 @@ describe('fixed station terminal', () => {
         const url = new URL(modal.querySelector('a').href);
         expect(url.pathname + url.hash).toBe('/mes/mobile-upload#token=' + photoToken);
         expect(url.search).toBe('');
+        expect(modal.textContent).toContain('当前通过本机地址访问');
+        expect(modal.textContent).toContain('手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。');
         expect(modal.querySelector('svg[role="img"]')).toBeTruthy();
         expect(JSON.parse(calls('/station-terminal/inline/inspection/mobile-token')[0][1].body)).toMatchObject({ item_id: 'torque' });
     });
@@ -398,6 +541,46 @@ describe('fixed station terminal', () => {
 });
 
 describe('mobile photo grant', () => {
+    async function selectCameraFile(file) {
+        window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
+        stub((path) => {
+            if (path.endsWith('/info')) return data({ remaining_uploads: 4, expires_at: expiry });
+            if (path.endsWith('/upload')) return data({ evidence: { id: 3, filename: 'camera.jpg' } });
+        });
+        await act(async () => root.render(<MobileUploadPage />));
+        const camera = await until(() => container.querySelector('input[type="file"]'));
+        Object.defineProperty(camera, 'files', { value: [file] });
+        await act(async () => camera.dispatchEvent(new Event('change', { bubbles: true })));
+    }
+
+    it('rejects undecodable HEIC even with a JPEG MIME type and explains the camera setting', async () => {
+        vi.stubGlobal('createImageBitmap', vi.fn().mockRejectedValue(new Error('decode failed')));
+        await selectCameraFile(new File(['heic'], 'camera.HEIC', { type: 'image/jpeg' }));
+        expect(container.querySelector('[role="alert"]').textContent).toContain(
+            '仅支持 JPG、PNG、WebP 照片；若为 iPhone 拍摄的 HEIC 原图，请在“设置 → 相机 → 格式”切换为“兼容性最佳”后重拍。');
+        expect(container.querySelector('button[type="submit"]').disabled).toBe(true);
+        expect(calls('/api/mes/v1/mobile-upload/upload')).toHaveLength(0);
+    });
+
+    it('scales a decoded HEIF to 12 MP, releases the canvas and uploads a JPEG', async () => {
+        const bitmap = { width: 8000, height: 6000, close: vi.fn() };
+        vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue(bitmap));
+        const drawImage = vi.fn();
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage });
+        const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((done, type) => {
+            done(new Blob(['jpeg'], { type }));
+        });
+        await selectCameraFile(new File(['heif'], 'camera.heif', { type: 'image/heif' }));
+        expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 4000, 3000);
+        expect(encode.mock.calls[0][1]).toBe('image/jpeg');
+        expect(encode.mock.contexts[0]).toMatchObject({ width: 0, height: 0 });
+        expect(bitmap.close).toHaveBeenCalledOnce();
+        await click('上传照片');
+        const photo = calls('/api/mes/v1/mobile-upload/upload')[0][1].body.get('photo');
+        expect(photo.name).toBe('camera.jpg');
+        expect(photo.type).toBe('image/jpeg');
+    });
+
     it('removes the fragment credential and sends it only in the inspection header', async () => {
         window.history.replaceState(null, '', '/mes/mobile-upload#token=' + photoToken);
         stub((path) => {
@@ -410,7 +593,7 @@ describe('mobile photo grant', () => {
         </MemoryRouter>));
         expect(location.pathname + location.hash).toBe('/mes/mobile-upload');
         const camera = await until(() => container.querySelector('input[type="file"]'));
-        expect(camera.getAttribute('accept')).toBe('image/*');
+        expect(camera.getAttribute('accept')).toBe('image/jpeg,image/png,image/webp');
         expect(camera.getAttribute('capture')).toBe('environment');
         expect(container.textContent).toContain('••••1234');
         const picture = new File(['photo'], 'camera.jpg', { type: 'image/jpeg' });
@@ -1025,6 +1208,19 @@ describe('固定终端作业边界', () => {
         expect(container.textContent).toContain('正在处理上一次扫码，请稍候');
         expect(calls('/station-terminal/scan')).toHaveLength(1);
         await act(async () => finish());
+    });
+
+    it('旧版包装路线封箱后仍可移出整机，仅可作废空箱', async () => {
+        const path = '/station-terminal/inline/packaging';
+        const job = { ...jobBase, next: { kind: 'finish', name: '请回扫本台实物 SN 确认包装完工。' } };
+        const packing = { unit: { serial_no: jobBase.serial }, package: { state: 'sealed', carton_id: 3 },
+            pallets: [], cartons: [{ id: 4, carton_no: '空箱四', qty: '0' }, { id: 5, carton_no: '箱五', qty: 1 }] };
+        await mountTerminal({ job }, (url) => url === path ? data(packing) : data({}));
+        await click('作废空箱');
+        expect(JSON.parse(calls(path + '/cartons/4/discard')[0][1].body)).toEqual({ unit_id: 7, step: 4, cycle: 2, release: 41 });
+        await write('[aria-label="包装入库"] input[name="reason"]', '整机装错箱');
+        await click('移出容器');
+        expect(JSON.parse(calls(path + '/unpack')[0][1].body)).toMatchObject({ unit_id: 7, reason: '整机装错箱' });
     });
 
     it('在岗包装从开托开箱到封装回扫与库位入库', async () => {

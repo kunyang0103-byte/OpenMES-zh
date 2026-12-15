@@ -78,7 +78,7 @@ function CameraScanner({ onScan, close }) {
     </AnimatedModal>;
 }
 
-function ScanBar({ onSelect, disabled, camera, setCamera, setBusy }) {
+function ScanBar({ mode, onSelect, disabled, camera, setCamera, setBusy }) {
     const [code, setCode] = useState('');
     const [looking, setLooking] = useState(false);
     const [error, setError] = useState('');
@@ -93,7 +93,8 @@ function ScanBar({ onSelect, disabled, camera, setCamera, setBusy }) {
         const controller = new AbortController();
         request.current = controller;
         try {
-            const { data } = await api(`${QUALITY_API}/ipqc-lookup?q=${encodeURIComponent(value)}`, { signal: controller.signal });
+            const { data } = await api(`${QUALITY_API}/ipqc-lookup?q=${encodeURIComponent(value)}${mode === 'spot' ? '&all_steps=1' : ''}`,
+                { signal: controller.signal });
             if (controller.signal.aborted) return;
             onSelect(data.unit_id, data.step, data.active_step ? data : null);
             setCode('');
@@ -105,7 +106,7 @@ function ScanBar({ onSelect, disabled, camera, setCamera, setBusy }) {
                 setBusy(false);
             }
         }
-    }, [onSelect, setCamera, setBusy]);
+    }, [mode, onSelect, setCamera, setBusy]);
     const canScan = typeof window !== 'undefined' && window.isSecureContext && 'BarcodeDetector' in window
         && navigator.mediaDevices?.getUserMedia;
 
@@ -129,7 +130,9 @@ function Serial({ unit }) {
 }
 
 function StepInfo({ step }) {
-    const [label, tone] = states[step.queue_state] ?? states.waiting_self;
+    const [label, tone] = step.has_sheets === false && step.queue_state !== 'held'
+        ? (step.can_spot_check ? ['可现场抽检', 'teal'] : ['暂不可抽检', 'neutral'])
+        : states[step.queue_state] ?? states.waiting_self;
     return <>
         <span>工序 {step.step_no} · {step.step_name} · {step.station_name || '待认领工位'}</span>
         <span className="mes-button-row">
@@ -140,13 +143,22 @@ function StepInfo({ step }) {
     </>;
 }
 
-function Queue({ query, selected, select, setPage, disabled }) {
+function Queue({ mode, query, selected, select, setPage, disabled }) {
     const rows = query.data ?? [];
     return <aside className="ipqc-queue" aria-label="待检列表" aria-busy={query.loading}>
         {query.loading && !query.data && <p role="status">正在读取巡检队列…</p>}
         {query.error && <InlineAlert tone="danger">{qualityError(query.error)}</InlineAlert>}
         {!query.loading && !query.error && !rows.length && <EmptyState title="当前筛选下暂无待检单台" />}
-        {rows.map((row) => <button type="button" className="ipqc-ticket mes-card" key={`${row.unit_id}-${row.step_no}-${row.cycle}`}
+        {rows.map((row) => mode === 'spot' ? <button type="button" className="ipqc-ticket mes-card" key={row.unit_id}
+            aria-pressed={selected?.unitId === row.unit_id} disabled={disabled} onClick={() => select(row.unit_id, null)}>
+            <Serial unit={row} />
+            <span className="mes-muted">{row.order_no} · {row.line_name}</span>
+            <span>{row.product_name}</span>
+            <span className="ipqc-between">
+                <strong>已抽检 {row.spot_check_count ?? 0} 次</strong>
+                {row.has_open_hold && <Badge tone="danger">有活动冻结</Badge>}
+            </span>
+        </button> : <button type="button" className="ipqc-ticket mes-card" key={`${row.unit_id}-${row.step_no}-${row.cycle}`}
             aria-pressed={selected?.unitId === row.unit_id && selected.step === row.step_no}
             disabled={disabled} onClick={() => select(row.unit_id, row.step_no)}>
             <Serial unit={row} />
@@ -322,6 +334,82 @@ function canSign(id, model) {
         .every((key) => !model[key].some((entry) => entry.action_id === id));
 }
 
+function SpotCheckList({ entries, showStep = false }) {
+    return <ul className="grid max-h-48 gap-2 overflow-y-auto text-sm">
+        {entries.map((entry) => <li key={entry.id} className="grid gap-1 rounded-md bg-slate-50 p-2">
+            <div className="mes-button-row">
+                <Badge tone={entry.passed ? 'ok' : 'danger'}>{entry.passed ? '抽检合格' : '抽检不合格'}</Badge>
+                {showStep && <span>工序 {entry.step_no}{entry.step_name && ` · ${entry.step_name}`}</span>}
+                <span>第 {entry.cycle} 轮 · {entry.inspector_name || '巡检员'} · {formatDateTime(entry.created_at)}</span>
+            </div>
+            <p>{entry.observations}</p>
+        </li>)}
+    </ul>;
+}
+
+function SpotChecks({ unitId, step, query, noSheets, busy, setBusy, refresh }) {
+    const [spotPassed, setSpotPassed] = useState(true);
+    const [spotScope, setSpotScope] = useState('unit');
+    const [spotNotes, setSpotNotes] = useState('');
+    const [error, setError] = useState('');
+    const [result, setResult] = useState(null);
+    const otherSteps = (query.data.unit_spot_checks ?? []).filter((entry) => Number(entry.step_no) !== Number(step.step_no));
+    const disabled = busy || query.loading || !spotNotes.trim();
+
+    async function submitSpotCheck(event) {
+        event.preventDefault();
+        if (disabled || !step.can_spot_check) return;
+        setBusy(true);
+        setError('');
+        setResult(null);
+        try {
+            await api(`${QUALITY_API}/ipqc`, { method: 'POST', body: {
+                unit_id: unitId, step: step.step_no, ...(step.station_id ? { station_id: step.station_id } : {}),
+                passed: spotPassed, batch_scope: !spotPassed && spotScope === 'batch', notes: spotNotes.trim(),
+            } });
+            setSpotNotes('');
+            setResult(spotPassed ? 'passed' : 'held');
+            setSpotPassed(true);
+            setSpotScope('unit');
+            refresh();
+        } catch (failure) {
+            setError(qualityError(failure));
+            if (failure.status === 409) refresh();
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    return <section className="mes-card ipqc-stack" aria-label="现场抽检（不阻塞工序）">
+        <h3>现场抽检（不阻塞工序）</h3>
+        {noSheets && <InlineAlert tone="info">本工序未配置结构化过程检验表，可直接核对现场作业并登记非阻塞抽检结果。</InlineAlert>}
+        {step.spot_checks?.length > 0 && <SpotCheckList entries={step.spot_checks} />}
+        {otherSteps.length > 0 && <details>
+            <summary className="cursor-pointer py-2 font-medium">本台近期抽检记录</summary>
+            <SpotCheckList entries={otherSteps} showStep />
+        </details>}
+        {step.can_spot_check === false && step.spot_check_blocker && <InlineAlert tone="warning">{step.spot_check_blocker}</InlineAlert>}
+        {step.can_spot_check === true && <form className="ipqc-stack" onSubmit={submitSpotCheck}>
+            <p className="mes-muted">现场抽检不影响正常工位流转；仅当发现乱填或实物不合格时，选择「抽检不合格并冻结」拦截后续流转。</p>
+            <div className="mes-button-row" role="group" aria-label="抽检结论">
+                <Button aria-pressed={spotPassed} variant={spotPassed ? 'primary' : 'secondary'} disabled={busy}
+                    onClick={() => { setSpotPassed(true); setSpotScope('unit'); }}>抽检合格（继续流转）</Button>
+                <Button aria-pressed={!spotPassed} variant={spotPassed ? 'secondary' : 'danger'} disabled={busy}
+                    onClick={() => setSpotPassed(false)}>抽检不合格并冻结</Button>
+            </div>
+            {!spotPassed && <Select label="冻结范围" value={spotScope} disabled={busy} onChange={(event) => setSpotScope(event.target.value)}
+                options={[{ value: 'unit', label: '仅冻结本台' }, { value: 'batch', label: '冻结同批次全部在制' }]} />}
+            <Input label="现场抽检说明" value={spotNotes} disabled={busy} onChange={(event) => setSpotNotes(event.target.value)}
+                placeholder="填写核对结果、实测复查值或异常原因" maxLength={1500} required />
+            <Button type="submit" variant={spotPassed ? 'primary' : 'danger'} disabled={disabled}>提交现场抽检</Button>
+        </form>}
+        {error && <InlineAlert tone="danger">{error}</InlineAlert>}
+        {result && <InlineAlert tone="ok">{result === 'passed' ? '现场抽检合格，已登记。' : <>
+            现场抽检不合格，已冻结。<Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
+        </>}</InlineAlert>}
+    </section>;
+}
+
 function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, setModal }) {
     const [drafts, setDrafts] = useState({});
     const [error, setError] = useState('');
@@ -352,13 +440,14 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
     if (!step) return query.loading ? <p role="status">正在读取巡检详情…</p> : <EmptyState title="本台暂无可巡检工序" />;
 
     const { unitId } = selected;
-    const state = step.inspection;
-    const { gate } = state;
+    const state = step.inspection ?? {};
+    const gate = state.gate ?? {};
     const held = step.queue_state === 'held';
     const editable = typeof step.editable === 'boolean'
         ? step.editable
         : (!['held', 'unavailable', 'completed'].includes(step.queue_state) && step.station_id != null);
     const model = inspectionModel(state, {}, editable ? drafts : {});
+    const noSheets = !step.has_sheets && model.sheets.length === 0;
     const signatures = (state.signatures ?? []).filter((row) => !row.invalidated_at
         && !model.stale_signatures.some((ref) => ref.action_id === row.action_id && ref.role_type === row.role_type));
     const focus = { step: step.step_no, cycle, release: detail.release, station_id: step.station_id };
@@ -486,11 +575,11 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
                 </Button>)}
             </div>}
         </header>
-        {!step.station_id && <InlineAlert tone="warning">本工序尚未被操作工认领工位，暂不可提交 IPQC 复核。</InlineAlert>}
+        {!noSheets && !step.station_id && <InlineAlert tone="warning">本工序尚未被操作工认领工位，暂不可提交 IPQC 复核。</InlineAlert>}
         {held && <InlineAlert tone="danger" title="本台已冻结">
             {step.hold?.reason} <Link className="underline font-semibold" to="/quality?tab=holds">前往冻结与返工</Link>
         </InlineAlert>}
-        {step.reinspection && <InlineAlert tone="warning" title={`返工复测 · 第 ${cycle} 轮`}>
+        {!noSheets && step.reinspection && <InlineAlert tone="warning" title={`返工复测 · 第 ${cycle} 轮`}>
             请完成本轮检验、照片及签字，再前往<Link className="underline" to="/quality?tab=holds">冻结与返工</Link>解除冻结。
         </InlineAlert>}
         {model.invalid_evidence.length > 0 && <InlineAlert tone="danger">
@@ -509,7 +598,9 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
                     upload={(file) => upload(sheet.id, item.id, file)} remove={(photo) => open({ kind: 'remove', photo })} zoom={zoom} />;
             })}
         </section>)}
-        <footer className="ipqc-actions ipqc-stack">
+        {(step.can_spot_check !== undefined || step.spot_checks?.length > 0) && <SpotChecks key={`${step.step_no}-${cycle}`}
+            {...{ unitId, step, query, noSheets, busy, setBusy, refresh }} />}
+        {!noSheets && <footer className="ipqc-actions ipqc-stack">
             {error && !modal && <InlineAlert tone="danger">{error}</InlineAlert>}
             {message && <InlineAlert tone="ok">{message}</InlineAlert>}
             <div className="mes-button-row" aria-live="polite">
@@ -530,7 +621,7 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
                 {failed.length > 0 && <Button variant="danger" disabled={busy || query.loading}
                     onClick={() => open({ kind: 'hold' })}>一键 NG 冻结</Button>}
             </div>}
-        </footer>
+        </footer>}
         {modal?.kind === 'sop' && <SopGuide sop={step.sop ?? {}} zoom={zoom} close={close} />}
         {viewer && <SopLightboxModal open items={viewer.items} index={viewer.index} sessionId={null}
             title={modal?.kind === 'photo' ? '检验照片大图' : undefined}
@@ -544,6 +635,8 @@ function UnitDetail({ selected, select, query, refresh, busy, setBusy, modal, se
 
 export default function IpqcWorkspace({ standalone = false, onChange = () => {} }) {
     const { user, role } = useAuth();
+    const [mode, setMode] = useState('queue');
+    const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
     const [status, setStatus] = useState('actionable');
     const [page, setPage] = useState(1);
@@ -555,16 +648,27 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
     const [revision, setRevision] = useState(0);
     const params = new URLSearchParams({ status, page, per_page: 20 });
     if (line) params.set('line_id', line);
-    const queue = useQualityQuery(`${QUALITY_API}/ipqc-queue?${params}`, revision);
-    const detail = useQualityQuery(
-        selected ? `${QUALITY_API}/ipqc-units/${selected.unitId}?step=${selected.step}` : null,
-        revision, selected?.revision === revision ? selected.snapshot : null,
-    );
+    const spotParams = new URLSearchParams({ page, per_page: 20 });
+    if (line) spotParams.set('line_id', line);
+    if (search.trim()) spotParams.set('q', search.trim());
+    const queue = useQualityQuery(mode === 'queue' ? `${QUALITY_API}/ipqc-queue?${params}`
+        : `${QUALITY_API}/ipqc-spot-units?${spotParams}`, revision);
+    const detailParams = new URLSearchParams();
+    if (selected?.step != null) detailParams.set('step', selected.step);
+    if (mode === 'spot') detailParams.set('all_steps', '1');
+    const detail = useQualityQuery(selected ? `${QUALITY_API}/ipqc-units/${selected.unitId}?${detailParams}` : null,
+        revision, selected?.revision === revision ? selected.snapshot : null);
     const layout = useRef(null);
     const select = useCallback((unitId, step, snapshot) => {
         setSelected({ unitId, step, snapshot, revision });
         setShowList(false);
     }, [revision]);
+    // Keep the chosen step stable when a spot-check candidate was opened without a step number.
+    useEffect(() => {
+        if (mode === 'spot' && selected?.step === null && !detail.loading && detail.data?.active_step) {
+            setSelected({ ...selected, step: detail.data.active_step.step_no, snapshot: detail.data, revision });
+        }
+    }, [mode, selected, detail.loading, detail.data, revision]);
     useEffect(() => {
         if (selected && layout.current?.getBoundingClientRect().top < 0) {
             layout.current.scrollIntoView({ block: 'start' });
@@ -590,19 +694,32 @@ export default function IpqcWorkspace({ standalone = false, onChange = () => {} 
             </> : <Link className="mes-button mes-button--secondary" to="/ipqc">进入平板全屏巡检</Link>}
         </header>
         <div className="mes-card ipqc-stack">
-            <ScanBar onSelect={select} disabled={busy} {...{ camera, setCamera, setBusy }} />
+            <div role="group" aria-label="巡检模式" className="mes-button-row">
+                {[['queue', '待复核队列'], ['spot', '现场抽检（不阻塞）']].map(([key, label]) => <Button key={key}
+                    aria-pressed={mode === key} variant={mode === key ? 'primary' : 'secondary'} disabled={busy}
+                    onClick={() => {
+                        if (mode === key) return;
+                        setMode(key);
+                        setPage(1);
+                        setSelected(null);
+                        setShowList(true);
+                    }}>{label}</Button>)}
+            </div>
+            <ScanBar key={mode} onSelect={select} disabled={busy} {...{ mode, camera, setCamera, setBusy }} />
             <div className="ipqc-filters mes-button-row">
                 <Select aria-label="产线" value={line} onChange={(event) => { setLine(event.target.value); setPage(1); }}
                     options={[{ value: '', label: '全部产线' }, ...(queue.lines ?? []).map((row) => ({ value: row.id, label: row.name }))]} />
-                {Object.entries(filters).map(([key, label]) => <Button key={key} aria-pressed={status === key}
-                    variant={status === key ? 'primary' : 'secondary'} onClick={() => { setStatus(key); setPage(1); }}>
-                    {label} {queue.counts?.[countKeys[key] ?? key] ?? '—'}
-                </Button>)}
+                {mode === 'spot' ? <Input label="筛选整机 SN / PSN / 工单号" value={search} maxLength={120}
+                    onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
+                    : Object.entries(filters).map(([key, label]) => <Button key={key} aria-pressed={status === key}
+                        variant={status === key ? 'primary' : 'secondary'} onClick={() => { setStatus(key); setPage(1); }}>
+                        {label} {queue.counts?.[countKeys[key] ?? key] ?? '—'}
+                    </Button>)}
                 <Button variant="secondary" disabled={busy || queue.loading || detail.loading} onClick={refresh}>刷新</Button>
             </div>
         </div>
         <div className="ipqc-layout" ref={layout}>
-            <Queue query={queue} {...{ selected, select, setPage }} disabled={busy} />
+            <Queue query={queue} {...{ mode, selected, select, setPage }} disabled={busy} />
             <section className="ipqc-detail ipqc-stack" aria-label="巡检详情">
                 <Button className="ipqc-back" variant="secondary" disabled={busy} onClick={() => setShowList(true)}>← 返回待检列表</Button>
                 {selected ? <UnitDetail key={`${selected.unitId}-${selected.step}`} query={detail}

@@ -1,0 +1,110 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { api, MES_API, newOperationId } from '../../lib/api.js';
+import { useToast } from '../../components/ui/ToastProvider.jsx';
+import Button from '../../components/ui/Button.jsx';
+import InlineAlert from '../../components/ui/InlineAlert.jsx';
+
+export const base = `${MES_API}/lineside`;
+export const categories = { consumable: '辅料', semi_finished: '半成品', main_material: '主料' };
+export const manualTypes = { opening_balance: '期初录入', manual_consume: '手工耗用', scrap_writeoff: '报废核销' };
+export const scopes = { full: '全仓', high_value: '高值物料', consumable: '辅料', semi_finished: '半成品', selected: '已选物料' };
+export const options = (labels) => Object.entries(labels).map(([value, label]) => ({ value, label }));
+export const filtersFrom = (form) => Object.fromEntries([...new FormData(form)]
+    .map(([key, value]) => [key, value.trim()]).filter(([, value]) => value !== ''));
+
+const reads = {
+    warehouses: (_, options) => api(`${base}/warehouses`, options),
+    summary: (query, options) => api(`${base}/summary?${query}`, options),
+    movements: (query, options) => api(`${base}/movements?${query}`, options),
+    stocktakes: (query, options) => api(`${base}/stocktakes?${query}`, options),
+    detail: (id, options) => api(`${base}/stocktakes/${id}`, options),
+};
+
+const commands = {
+    configure: (id, body, signal) => api(`${base}/warehouses/${id}`, { method: 'PATCH', body, signal }),
+    highValue: (id, body, signal) => api(`${base}/balances/${id}/high-value`, { method: 'PATCH', body, signal }),
+    movements: (_, body, signal) => api(`${base}/movements`, { method: 'POST', body, signal }),
+    stocktakes: (_, body, signal) => api(`${base}/stocktakes`, { method: 'POST', body, signal }),
+    counts: (id, body, signal) => api(`${base}/stocktakes/${id}/counts`, { method: 'POST', body, signal }),
+    confirm: (id, body, signal) => api(`${base}/stocktakes/${id}/confirm`, { method: 'POST', body, signal }),
+    cancel: (id, body, signal) => api(`${base}/stocktakes/${id}/cancel`, { method: 'POST', body, signal }),
+};
+
+export function useRead(resource, parameter = '', revision = 0, poll = false) {
+    const [attempt, setAttempt] = useState(0);
+    const [result, setResult] = useState(null);
+    const key = JSON.stringify([resource, parameter, revision, attempt]);
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        let timer;
+        async function load() {
+            try {
+                const response = await reads[resource](parameter, { signal, cache: 'no-store' });
+                if (!signal.aborted) setResult({ ...response, key });
+            } catch (error) {
+                if (!signal.aborted) setResult({ error: error.message, key });
+            }
+            if (poll && !signal.aborted) timer = setTimeout(load, 30000);
+        }
+        load();
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+        };
+    }, [key, resource, parameter, poll]);
+
+    return { ...(result?.key === key ? result : { loading: true }), reload: () => setAttempt((n) => n + 1) };
+}
+
+export function ReadStatus({ request }) {
+    if (request.error) return <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={request.reload}>重试</Button>}>{request.error}</InlineAlert>;
+    if (request.loading) return <p className="mes-loading" role="status">正在读取线边仓数据…</p>;
+    return null;
+}
+
+export function useWrite() {
+    const { toast } = useToast();
+    const active = useRef(null);
+    const retry = useRef(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    useEffect(() => () => active.current?.abort(), []);
+
+    async function write(command, fields, message, done, id) {
+        if (active.current) return;
+        const body = { ...fields };
+        if (command === 'movements' || command === 'stocktakes') {
+            const payload = JSON.stringify([command, fields]);
+            if (retry.current?.payload !== payload) retry.current = { payload, id: newOperationId() };
+            body[command === 'movements' ? 'idempotency_key' : 'request_id'] = retry.current.id;
+        }
+        active.current = new AbortController();
+        const { signal } = active.current;
+        setBusy(true);
+        setError('');
+        try {
+            const { data } = await commands[command](id, body, signal);
+            if (signal.aborted) return;
+            retry.current = null;
+            toast(message, { tone: 'ok' });
+            done(data);
+        } catch (failure) {
+            if (signal.aborted) return;
+            const errors = failure.details?.errors ?? failure.details?.error?.errors;
+            const detail = errors && Object.values(errors).flat().join(' ');
+            setError(detail || failure.message);
+        } finally {
+            active.current = null;
+            if (!signal.aborted) setBusy(false);
+        }
+    }
+    return { write, busy, error, clearError: () => setError('') };
+}
+
+export function Material({ row }) {
+    return <div className="min-w-32">
+        <strong>{row.material_code}</strong>{row.material_revision && ` · ${row.material_revision}`}
+        <div className="mes-muted">{row.material_name}</div>
+    </div>;
+}

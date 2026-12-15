@@ -29,6 +29,7 @@ import TrashTab from './TrashTab.jsx';
 import TwoFactorCard from './TwoFactorCard.jsx';
 import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
+import { ErpSyncControls, snapshotNames } from '../warehouse/InventoryErpPage.jsx';
 
 const endpoint = `${MES_API}/settings`;
 const localTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
@@ -320,13 +321,24 @@ function UnitAliasesSettings() {
 function ErpStatus() {
     const resource = useSettingsResource('erp-sync/status');
     const data = resource.data?.data;
-    const sources = [['purchase', '采购'], ['bom', '物料清单 BOM'], ['sales', '销售']];
+    const sources = Object.entries({ ...snapshotNames, bom: '物料清单 BOM' });
     const conditions = { fresh: ['最新', 'ok'], stale: ['已过期', 'warning'], missing: ['暂无快照', 'neutral'], unavailable: ['同步不可用', 'danger'] };
+
+    function triggerSync(source) {
+        return api(`${MES_API}/settings/erp-sync/trigger`, { method: 'POST', body: { source } });
+    }
+
     return <Card title="ERP 同步状态" className="grid gap-3" actions={<Button variant="secondary" onClick={resource.refresh}>刷新状态</Button>}>
         <ResourceError resource={resource} />
         {resource.loading && !data && <p role="status">正在读取 ERP 同步状态…</p>}
         {data && <>
-            <div className="flex flex-wrap items-center gap-3 tabular-nums"><Server size={20} /><Badge tone={data.configured ? 'ok' : 'warning'}>{data.configured ? '已配置' : '未配置'}</Badge>
+            <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                <Server size={20} />
+                <Badge tone="info">仅只读拉取（不写回 ERP）</Badge>
+                <Badge tone={data.configured ? 'ok' : 'warning'}>{data.configured ? '已配置' : '未配置'}</Badge>
+                {data.configured && (data.auto_sync_enabled
+                    ? <Badge tone="ok">自动轮询每 {data.interval_minutes ?? 5} 分钟</Badge>
+                    : <Badge tone="neutral">自动轮询已停用</Badge>)}
                 <span className="mes-muted">快照有效期 {data.max_age_hours} 小时</span>
             </div>
             <p className="mes-muted tabular-nums">最近成功 {localTime(data.last_success_at)} · 最近失败 {localTime(data.failed_at)}</p>
@@ -338,6 +350,9 @@ function ErpStatus() {
                     <span className="text-sm mes-muted">快照 {localTime(snapshot?.snapshot_at)}</span>
                 </li>;
             })}</ul>
+            <ErpSyncControls sync={data} trigger={triggerSync} disabled={!data.configured} onSynced={resource.refresh}
+                buttonLabel="立即同步 ERP" detailTitle="ERP 同步任务明细"
+                loadRun={(runId) => api(`${MES_API}/settings/erp-sync/jobs/${runId}`)} />
         </>}
     </Card>;
 }

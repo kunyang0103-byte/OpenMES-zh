@@ -4,8 +4,12 @@ namespace Tests\Feature\Production;
 
 use App\Models\Batch;
 use App\Models\BatchStep;
+use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\LabelTemplate;
+use App\Models\Material;
 use App\Models\MaterialLot;
+use App\Models\PurchaseOrderLine;
+use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\Shift;
 use App\Models\StationTerminal;
@@ -16,10 +20,13 @@ use App\Models\Worker;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Services\Execution\Execution;
+use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
+use App\Services\Execution\WorkOrderPlanService;
+use App\Services\Warehouse\PurchaseReceivingService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -27,6 +34,7 @@ use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
 
@@ -447,6 +455,7 @@ class StationTerminalWorkTest extends TestCase
         $this->getJson('/station-terminal/work', ['X-Station-Session' => $session])->assertOk()->assertJsonPath('job', null);
         $this->scan($shortage->serial_no, $session)->assertUnprocessable()->assertJsonValidationErrors('execution');
         $this->scan($ready->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')->assertJsonPath('job.next.kind', 'material')
+            ->assertJsonPath('job.next.name', '扫描物料批次')->assertJsonPath('job.next.materials.0.tracking_type', 'batch')
             ->assertJsonPath('job.next.materials.0.bound_identifiers', []);
         $this->travel(2)->seconds();
         $job = $this->assertNotReady($this->scan($ready->serial_no, $session));
@@ -463,6 +472,131 @@ class StationTerminalWorkTest extends TestCase
             'bound_by_id' => $worker->id, 'workstation_id' => $this->station->id]);
         $this->assertDatabaseHas('execution_passes', ['card_id' => $card->id, 'finished_by' => $worker->id]);
         $this->assertDatabaseCount('serial_unit_components', 1);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_only_the_purchased_core_part_sn_is_required_even_when_the_consumable_is_unissued(bool $issueConsumable): void
+    {
+        $worker = $this->worker('70000031')->givePermissionTo(Execution::MATERIAL_SIGN);
+        [$order, $voucher, $core, $general] = $this->issuePartsOrder('factory_consumable', $issueConsumable);
+        $coreRow = ['material_id' => $core->id, 'supply_mode' => 'factory_bind', 'is_consumable' => false, 'tracking_type' => 'serial'];
+        $generalRow = ['material_id' => $general->id, 'supply_mode' => 'factory_consumable', 'is_consumable' => true, 'tracking_type' => 'batch'];
+        $this->asPersonalUser($this->fixture['users']['receiving'])->getJson("/api/mes/v1/warehouse/vouchers/{$voucher->id}")
+            ->assertOk()->assertJsonCount(2, 'data.lines')->assertJson(['data' => ['lines' => [$coreRow, $generalRow]]])
+            ->assertJsonPath('data.lines.1.qty_requested', '2.0000');
+        $this->actingAsGuest();
+
+        $this->pair();
+        $session = $this->badge('70000031', 0)->assertOk()->json('worker.session_id');
+        $headers = ['X-Station-Session' => $session];
+        $this->getJson('/station-terminal/material-sign/queue', $headers)->assertOk()
+            ->assertJsonPath('pending_count', $issueConsumable ? 2 : 1)
+            ->assertJson(['vouchers' => [['items' => $issueConsumable ? [$coreRow, $generalRow] : [$coreRow]]]]);
+        foreach ($issueConsumable ? ['PUMP-LOT', 'SCREW-LOT'] : ['PUMP-LOT'] as $lot) {
+            $this->postJson('/station-terminal/material-sign/scan', ['operation' => (string) Str::uuid(), 'code' => $lot], $headers)
+                ->assertOk()->assertJsonPath('status', 'signed');
+        }
+        $this->assertSame($issueConsumable ? '2.0000' : '0.0000', $voucher->lines()->where('material_id', $general->id)->sole()->qty_received);
+        $unit = app(UnitProductionService::class)->launch($order, '', $worker, $this->station->id, 'CORE-UNIT-01', (string) Str::uuid());
+        $started = $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'started')
+            ->assertJsonPath('job.next.kind', 'material')->assertJsonPath('job.next.name', '扫描核心件 SN')
+            ->assertJsonCount(1, 'job.materials')->assertJsonCount(1, 'job.next.materials')
+            ->assertJsonPath('job.materials.0.id', $core->id)->assertJsonPath('job.materials.0.name', $core->name)
+            ->assertJsonPath('job.materials.0.tracking_type', 'serial')->assertJsonPath('job.materials.0.bound_identifiers', []);
+        $this->assertSame($started->json('job.materials'), $started->json('job.next.materials'));
+        $focus = $started->json('job');
+        $scan = fn (string $code) => [
+            'operation' => (string) Str::uuid(), 'code' => $code, 'unit' => $unit->id,
+            'step' => $focus['step'], 'cycle' => $focus['cycle'], 'release' => $focus['release'],
+        ];
+        $this->postJson('/station-terminal/scan', $scan('SCREW-LOT'), $headers)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '此物料无须逐台扫码安装。');
+        $this->postJson('/station-terminal/scan', $scan('PUMP-LOT'), $headers)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '序列号物料须逐件扫描已登记的零件 SN。');
+        $this->assertDatabaseCount('serial_unit_components', 0);
+        $bind = $scan('PUMP-SN-01');
+        $this->postJson('/station-terminal/scan', $bind, $headers)->assertOk()->assertJsonPath('status', 'material_saved')
+            ->assertJsonCount(1, 'job.materials')->assertJsonPath('job.materials.0.bound_identifiers', ['PUMP-SN-01'])
+            ->assertJsonPath('job.materials.0.installed', 1)->assertJsonPath('job.next.kind', 'finish');
+        $this->postJson('/station-terminal/scan', $bind, $headers)->assertOk()->assertJsonPath('replayed', true);
+        $component = $unit->components()->sole();
+        $this->assertSame(SerialUnit::where('serial_no', 'PUMP-SN-01')->sole()->id, $component->component_serial_unit_id);
+        $this->assertSame('PUMP-LOT', $component->materialLot->lot_number);
+        $this->travel(3)->seconds();
+        $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('status', 'completed')->assertJsonPath('job', null);
+        $this->assertDatabaseHas('execution_passes', ['card_id' => Execution::card($unit)->id, 'finished_by' => $worker->id]);
+    }
+
+    public function test_manual_batch_binding_override_changes_the_mixed_prompt_as_parts_are_installed(): void
+    {
+        $worker = $this->worker('70000032');
+        [$order, $voucher, $core, $general] = $this->issuePartsOrder('factory_bind', true);
+        $vouchers = app(MaterialVoucherService::class);
+        $signer = $this->fixture['users']['operator'];
+        $lines = $voucher->lines->keyBy('material_id');
+        $vouchers->receiveLine($voucher, $lines[$core->id], ['lot' => 'PUMP-LOT', 'quantity' => 1], $signer);
+        $vouchers->receiveLine($voucher, $lines[$general->id], ['lot' => 'SCREW-LOT', 'quantity' => 2], $signer);
+        $unit = app(UnitProductionService::class)->launch($order, '', $worker, $this->station->id, 'MIXED-UNIT-01', (string) Str::uuid());
+        $this->pair();
+        $session = $this->badge('70000032', 0)->assertOk()->json('worker.session_id');
+        $job = $this->scan($unit->serial_no, $session)->assertOk()->assertJsonPath('job.next.name', '扫描核心件 SN 或物料批次')
+            ->assertJsonCount(2, 'job.next.materials')->json('job');
+        $headers = ['X-Station-Session' => $session];
+        $focus = ['unit' => $unit->id, 'step' => $job['step'], 'cycle' => $job['cycle'], 'release' => $job['release']];
+        $this->postJson('/station-terminal/scan', [
+            ...$focus, 'operation' => (string) Str::uuid(), 'code' => 'PUMP-SN-01',
+        ], $headers)->assertOk()->assertJsonPath('job.next.name', '扫描物料批次')
+            ->assertJsonCount(1, 'job.next.materials')->assertJsonPath('job.next.materials.0.id', $general->id);
+        $this->postJson('/station-terminal/action', [
+            ...$focus, 'operation' => (string) Str::uuid(), 'kind' => 'material', 'code' => 'SCREW-LOT', 'quantity' => 2,
+        ], $headers)->assertOk()->assertJsonPath('job.next.kind', 'finish')
+            ->assertJsonPath('job.materials.0.bound_identifiers', ['PUMP-SN-01'])
+            ->assertJsonPath('job.materials.1.bound_identifiers', ['SCREW-LOT']);
+    }
+
+    private function issuePartsOrder(string $generalMode, bool $issueGeneral): array
+    {
+        $users = $this->fixture['users'];
+        $core = $this->fixture['material'];
+        $core->update(['tracking_type' => 'serial']);
+        $general = Material::factory()->create(['code' => 'SCREW', 'name' => '安装螺钉', 'tracking_type' => 'batch', 'unit_of_measure' => '件']);
+        $design = ProcessInspectionFixture::design($this->fixture, [
+            ['station' => 0, 'actions' => [['label', 'unit_label_confirm', []], ['install', 'material_bind', []], ['finish', 'finish_step', []]]],
+        ]);
+        $design['steps'][0]['station_id'] = $this->station->id;
+        $design['bom'][0]['supply_mode'] = 'factory_bind';
+        $design['bom'][] = ['id' => $general->id, 'step_id' => 'operation_1', 'revision' => 'A', 'qty' => 2, 'supply_mode' => $generalMode];
+        ProcessInspectionFixture::publish($this->fixture, $design);
+        $order = app(WorkOrderPlanService::class)->create([
+            'order_no' => 'CORE-SN-WO', 'line_id' => $this->station->line_id, 'quantity' => 1,
+        ], $this->fixture['revisions']['A'], $users['pmc'])['order'];
+        $voucher = Voucher::where('work_order_id', $order->id)->where('voucher_type', Voucher::AUTO_ON_RELEASE)->sole();
+        $location = ReceivingLocation::create(['warehouse_id' => $voucher->warehouse_id, 'code' => 'PARTS-BIN', 'name' => '零件库位']);
+        $this->putAwayParts($core, $location, 'PUMP-LOT', 1, ['PUMP-SN-01']);
+        $this->putAwayParts($general, $location, 'SCREW-LOT', 2);
+        $vouchers = app(MaterialVoucherService::class);
+        $lines = $voucher->lines->keyBy('material_id');
+        $vouchers->issueLine($voucher, $lines[$core->id], ['lot' => 'PUMP-LOT', 'quantity' => 1], $users['receiving']);
+        if ($issueGeneral) {
+            $vouchers->issueLine($voucher, $lines[$general->id], ['lot' => 'SCREW-LOT', 'quantity' => 2], $users['receiving']);
+        }
+
+        return [$order, $voucher, $core, $general];
+    }
+
+    private function putAwayParts(Material $material, ReceivingLocation $location, string $lot, int $quantity, array $serials = []): void
+    {
+        $receiver = $this->fixture['users']['receiving'];
+        $line = PurchaseOrderLine::create([
+            'organization_code' => 'TEST', 'order_no' => 'PO-PARTS', 'line_no' => (string) $material->id,
+            'material_id' => $material->id, 'revision' => 'A', 'supplier_code' => 'PARTS', 'ordered_qty' => $quantity, 'snapshot_at' => now(),
+        ]);
+        $receipt = $line->receipts()->create([
+            'supplier_code' => $line->supplier_code, 'delivery_no' => 'DEL-PARTS', 'delivery_line_no' => $line->line_no,
+            'material_revision' => $line->revision, 'received_qty' => $quantity, 'received_by_id' => $receiver->id, 'intake_code' => $lot,
+        ]);
+        app(PurchaseReceivingService::class)->putAway($receipt, $lot, $location->code, $receiver, $serials);
     }
 
     public function test_same_station_parallel_steps_require_one_choice_and_finish_only_the_operators_actual_step(): void
@@ -496,7 +630,7 @@ class StationTerminalWorkTest extends TestCase
         $this->assertDatabaseHas('execution_cards', ['id' => $card->id, 'completed_at' => null]);
     }
 
-    public function test_station_terminal_rejects_a_second_identical_lot_scan_with_an_explicit_message(): void
+    public function test_station_terminal_accepts_same_lot_until_full_and_rejects_the_third_scan(): void
     {
         $worker = $this->worker('70000023');
         $unit = $this->unit('DUPLICATE-LOT-UNIT', material: true);
@@ -518,9 +652,12 @@ class StationTerminalWorkTest extends TestCase
         $first = [...$scan, 'operation' => (string) Str::uuid()];
         $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('status', 'material_saved');
         $this->postJson('/station-terminal/scan', $first, $headers)->assertOk()->assertJsonPath('replayed', true);
-        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
-            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '该批次/条码已绑定到当前工序，请勿重复扫描。');
         $this->assertSame('1.0000', $unit->components()->installed()->sole()->quantity);
+        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
+            ->assertOk()->assertJsonPath('status', 'material_saved');
+        $this->postJson('/station-terminal/scan', [...$scan, 'operation' => (string) Str::uuid()], $headers)
+            ->assertUnprocessable()->assertJsonPath('errors.execution.0', '该物料在本工序已绑齐或将超出 BOM 需求量，请勿重复扫描。');
+        $this->assertSame(2.0, (float) $unit->components()->installed()->sum('quantity'));
     }
 
     public function test_work_codes_do_not_spend_or_depend_on_the_badge_guess_quota(): void

@@ -210,7 +210,7 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
     };
     const allNg = [...model.ng_items, ...(model.ng_ipqc_items ?? [])];
     const ready = !gaps.length && !allNg.length && job.mine && job.next?.kind === 'finish';
-    const canHold = job.mine && !model.unrecorded.length && !model.ipqc_unrecorded.length;
+    const canHold = (job.mine || job.next?.can_ipqc) && !model.unrecorded.length && !model.ipqc_unrecorded.length;
     const packingMode = packagingScanMode(job, packing);
     const progress = [...Object.values(model.items), ...Object.values(model.ipqcItems)];
     const done = progress.filter(({ verdict }) => verdict === 'ok').length;
@@ -250,7 +250,7 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
 }
 
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout }) {
+    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout, onResolveException }) {
     const [fqcOpen, setFqcOpen] = useState(false);
     const [ipqcDrafts, setIpqcDrafts] = useState({});
     const [drafts, setDrafts] = useState({});
@@ -345,9 +345,20 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                         <Button className="st-next" type="submit" disabled={busy || !job.mine}>{next.rescan ? '登记最终 SN' : '绑定最终 SN'}</Button>
                     </form>}
                 </div>}
-                {job.mode === 'work' && !job.mine && <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>}
+                {job.mode === 'work' && !job.mine && (job.time_clock?.state === 'paused'
+                    ? <InlineAlert tone="warning" title="当前设备作业计时已暂停"
+                        actions={job.active_exception && onResolveException && <Button disabled={busy}
+                            onClick={() => onResolveException(job.active_exception)}>解除异常并恢复计时</Button>}>
+                        请解除异常或回扫本台实物 SN 恢复作业计时后继续办理。
+                    </InlineAlert>
+                    : <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>)}
                 <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
-                {next?.kind === 'material' && job.mine && <MaterialBindChecklist {...{ materials, scans, busy, batchScan, focusScanner }} />}
+                {job.mine && (next?.kind === 'material' || job.installed_components?.length > 0) &&
+                    <MaterialBindChecklist {...{ materials, scans, busy, focusScanner }} canBind={next?.kind === 'material'}
+                        installedComponents={job.installed_components ?? []} substituteApprovals={job.substitute_approvals ?? []}
+                        batchScan={(code, quantity, approval) => approval
+                            ? action('material', { code, quantity, substitute_approval_id: approval }) : batchScan(code, quantity)}
+                        onUndoMistake={(comp) => action('unbind_mistake', { component_id: comp.id, reason: '现场误扫撤销' })} />}
                 {completedSheets.length > 0 && <div className="mes-button-row">
                     {completedSheets.filter((sheet) => sheet.id !== inspectionAction).map((sheet) => <Button key={sheet.id}
                         variant="secondary" aria-pressed={reviewAction === sheet.id}

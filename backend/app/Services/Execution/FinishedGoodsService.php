@@ -2,10 +2,14 @@
 
 namespace App\Services\Execution;
 
+use App\Enums\PalletStatus;
+use App\Models\Pallet;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\StockDocument;
+use App\Models\UnitCarton;
 use App\Models\User;
+use App\Services\Packaging\UnitPackingService;
 use App\Services\Warehouse\StockDocumentService;
 use App\Support\InspectionPermissions;
 use Illuminate\Database\Eloquent\Collection;
@@ -16,9 +20,23 @@ class FinishedGoodsService
 {
     public function lockPackage(SerialUnit $unit, User $actor): Collection
     {
-        Execution::order($unit->work_order_id, $actor, lock: true);
+        Execution::order($unit->work_order_id, $actor, lock: true, shiftSupport: true);
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)->findOrFail($unit->id);
         $pallet = $unit->pallet_id ?? $unit->carton?->pallet_id;
+        if ($unit->carton_id || $pallet) {
+            UnitCarton::where('tenant_id', $actor->tenant_id)
+                ->where(function ($cartons) use ($unit, $pallet) {
+                    if ($unit->carton_id) {
+                        $cartons->orWhere('id', $unit->carton_id);
+                    }
+                    if ($pallet) {
+                        $cartons->orWhere('pallet_id', $pallet);
+                    }
+                })->orderBy('id')->lockForUpdate()->get(['id']);
+        }
+        if ($pallet) {
+            Pallet::where('tenant_id', $actor->tenant_id)->lockForUpdate()->findOrFail($pallet);
+        }
 
         return SerialUnit::where('tenant_id', $actor->tenant_id)->where('work_order_id', $unit->work_order_id)
             ->where(function ($members) use ($unit, $pallet) {
@@ -36,12 +54,16 @@ class FinishedGoodsService
     {
         return DB::transaction(function () use ($unit, $binCode, $actor, $checks, $records, $feeders, $station) {
             $members = $this->lockPackage($unit, $actor);
+            $location = $this->finishedLocation($binCode, $actor);
+            $stored = DB::table('execution_stock_units as s')->join('execution_cards as c', 'c.id', '=', 's.card_id')
+                ->whereIn('c.serial_unit_id', $members->modelKeys())->pluck('s.location_id', 'c.serial_unit_id');
+            Execution::require($stored->every(fn ($id) => $id === $location->id), '同箱或同托整机已在其他库位上架，请使用相同的成品库位。');
             $blocked = [];
             $pending = [];
             foreach ($members as $member) {
                 try {
                     $card = Execution::card($member);
-                    if (DB::table('execution_stock_units')->where('card_id', $card->id)->exists()) {
+                    if ($stored->has($member->id)) {
                         continue;
                     }
                     Execution::require($card->work_order_id === $unit->work_order_id && $card->fqc_at && empty($member->extra_data['hold']),
@@ -76,8 +98,7 @@ class FinishedGoodsService
         Execution::eligible($unit, $card);
         BadPartWorkflowService::assertNoOpenCases($unit);
         Execution::require($unit->serial_no && $card->fqc_at && ($packing || $card->completed_at), '请先完成逐台 FQC 签放行。');
-        $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $binCode)->where('is_active', true)->first();
-        Execution::require($location?->warehouse?->is_active && $location->warehouse->acceptsProducts(), '请扫描已启用的成品库位。');
+        $location = $this->finishedLocation($binCode, $actor);
         $exists = DB::table('execution_stock_units')->where('card_id', $card->id)->first();
         if ($exists) {
             Execution::require($exists->location_id === $location->id, '该台已在其他库位上架。');
@@ -86,7 +107,9 @@ class FinishedGoodsService
         }
         if ($packing) {
             $this->requireSealedPackage($unit);
-            app(UnitProductionService::class)->finish($unit, $packing['number'], $station ?? $packing['station'], $checks, $actor, $feeders, $records, true);
+            $station ??= $packing['station'] ?? $packing['stations'][0] ?? null;
+            Execution::require($station !== null, '请先选择包装工位。');
+            app(UnitProductionService::class)->finish($unit, $packing['number'], $station, $checks, $actor, $feeders, $records, true, shiftSupport: true);
         }
         $stock = app(StockDocumentService::class);
         $doc = $stock->createDraft(['type' => StockDocument::TYPE_PRODUCT_RECEIPT, 'warehouse_id' => $location->warehouse_id,
@@ -98,10 +121,19 @@ class FinishedGoodsService
         return $doc;
     }
 
+    private function finishedLocation(string $binCode, User $actor): ReceivingLocation
+    {
+        $location = ReceivingLocation::where('tenant_id', $actor->tenant_id)->where('code', $binCode)->where('is_active', true)->first();
+        Execution::require($location?->warehouse?->is_active && ! $location->is_quarantine
+            && $location->warehouse->tenant_id === $actor->tenant_id && $location->warehouse->acceptsProducts(), '请扫描已启用的成品库位。');
+
+        return $location;
+    }
+
     public function authorizeStorage(SerialUnit $unit, object $card, ?array $packing, User $actor, ?int $station): ?int
     {
         if ($packing && Execution::can($actor, Execution::OPERATE)) {
-            return app(StationAssignments::class)->at($unit, $card, $packing, $actor, $station);
+            return app(StationAssignments::class)->at($unit, $card, $packing, $actor, $station, shiftSupport: true);
         }
         Execution::authorize($actor, InspectionPermissions::RECEIVE);
 
@@ -216,16 +248,48 @@ class FinishedGoodsService
 
     public function reverse(StockDocument $document): void
     {
-        $rows = DB::table('execution_stock_units')->where('stock_document_id', $document->id)->get();
-        foreach ($rows as $row) {
-            $card = DB::table('execution_cards')->where('id', $row->card_id)->firstOrFail();
-            $unit = SerialUnit::lockForUpdate()->findOrFail($card->serial_unit_id);
-            Execution::require(! $unit->packed_at && $unit->status !== SerialUnit::STATUS_SHIPPED, '已包装或发运的整机不能直接撤销成品入库。');
-        }
+        $this->assertReversibleUnits($document);
         DB::table('execution_stock_units')->where('stock_document_id', $document->id)->delete();
         Execution::require(! \App\Models\PurchaseReceipt::where('stock_document_id', $document->id)->exists(), '采购收货上架单不能脱离原收货记录单独冲销。');
         Execution::require(! DB::table('execution_dispatch_units')->where('issue_document_id', $document->id)->exists()
             && ! DB::table('execution_transfers')->where('stock_document_id', $document->id)->exists()
             && ! DB::table('execution_returns')->where('stock_document_id', $document->id)->exists(), '关联逐台业务的出库或退料单须从原业务办理。');
+    }
+
+    private function assertReversibleUnits(StockDocument $document): void
+    {
+        $cardIds = DB::table('execution_stock_units')->where('stock_document_id', $document->id)->orderBy('card_id')->pluck('card_id');
+        if ($cardIds->isEmpty()) {
+            return;
+        }
+        $cards = DB::table('execution_cards')->whereIn('id', $cardIds)->orderBy('id')->get(['work_order_id', 'serial_unit_id']);
+        abort_unless($cards->count() === $cardIds->count(), 404);
+        $unitIds = $cards->pluck('serial_unit_id')->unique();
+        $units = SerialUnit::where('tenant_id', $document->tenant_id)->whereIn('id', $unitIds)->orderBy('id');
+        $snapshots = (clone $units)->get(['id', 'carton_id', 'pallet_id'])->keyBy('id');
+
+        // Lock each level for the entire receipt before moving on to the next level.
+        $cartonIds = $snapshots->pluck('carton_id')->filter()->unique();
+        $cartons = UnitCarton::where('tenant_id', $document->tenant_id)->whereIn('id', $cartonIds)
+            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $palletIds = $snapshots->pluck('pallet_id')->concat($cartons->pluck('pallet_id'))->filter()->unique();
+        $pallets = Pallet::where('tenant_id', $document->tenant_id)->whereIn('id', $palletIds)
+            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $locked = $units->lockForUpdate()->get()->keyBy('id');
+        $packing = app(UnitPackingService::class);
+        foreach ($cards as $card) {
+            $unit = $locked->get($card->serial_unit_id);
+            $snapshot = $snapshots->get($card->serial_unit_id);
+            abort_unless($unit && $snapshot && $unit->work_order_id === $card->work_order_id, 404);
+            $carton = $cartons->get($unit->carton_id);
+            $palletId = $unit->pallet_id ?? $carton?->pallet_id;
+            $pallet = $pallets->get($palletId);
+            Execution::require($unit->carton_id === $snapshot->carton_id && $unit->pallet_id === $snapshot->pallet_id
+                && (! $carton?->pallet_id || $carton->pallet_id === $palletId), '包装容器已变更，请刷新后重试。');
+            abort_if(($unit->carton_id && ! $carton) || ($palletId && ! $pallet), 404);
+            Execution::require($unit->status !== SerialUnit::STATUS_SHIPPED && ! $unit->shipped_at
+                && ! $carton?->isShipped() && $pallet?->status !== PalletStatus::Shipped, '已发运的整机不能撤销成品入库。');
+            Execution::require(! $packing->isLoaded($carton, $pallet), '请先从发运装车单卸下后再撤销成品入库。');
+        }
     }
 }

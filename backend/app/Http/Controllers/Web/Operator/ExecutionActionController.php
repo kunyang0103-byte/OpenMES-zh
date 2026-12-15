@@ -68,7 +68,7 @@ class ExecutionActionController extends Controller
         $id = 'required|integer|min:1';
         $text = 'required|string|max:100';
         $identifier = 'string|max:'.UnitSerialisation::IDENTIFIER_MAX_LENGTH;
-        $qty = 'required|numeric|decimal:0,3|gt:0|max:999999999';
+        $qty = 'required|numeric|decimal:0,4|min:0.0001|max:999999999';
         $reason = 'required|string|max:1500';
         $planQty = 'integer|min:1|max:999999';
         $checks = ['checks' => 'present|array', 'checks.*' => 'string|max:200|distinct:strict'];
@@ -98,15 +98,15 @@ class ExecutionActionController extends Controller
             'qualification-crafts' => ['qualification_id' => $id, 'craft_ids' => 'present|array|max:50', 'craft_ids.*' => $id.'|distinct'],
             'dispatch-material' => [...$order, 'lot' => $text, 'quantity' => $qty, 'reference' => $text,
                 'substitute_approval_id' => 'nullable|integer|min:1', 'substitute_selection' => 'nullable|string|json|max:120'],
-            'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => 'required|numeric|decimal:0,3|min:0|max:999999999'],
+            'sign-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => 'required|numeric|decimal:0,4|min:0|max:999999999'],
             'supplement-material', 'write-off-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'return-material' => [...$order, 'transfer_id' => $id, 'lot' => $text, 'quantity' => $qty, 'reference' => $text, 'reason' => $reason],
             'extra' => [...$order, 'material_id' => $id, 'material_revision' => 'nullable|string|max:80', 'quantity' => $qty, 'reason' => $reason],
             'approve-extra' => [...$order, 'request_id' => $id, 'side' => 'required|in:engineering,quality'],
             'register-substitute' => [...$order, 'bom_line' => 'required|string|json|max:250', 'scope' => 'required|in:long,order',
                 'actual_material_code' => $text, 'actual_revision' => 'nullable|string|max:80',
-                'primary_quantity' => 'required|numeric|decimal:0,3|gt:0|max:99999',
-                'actual_quantity' => 'required|numeric|decimal:0,3|gt:0|max:99999',
+                'primary_quantity' => 'required|numeric|decimal:0,4|min:0.0001|max:99999',
+                'actual_quantity' => 'required|numeric|decimal:0,4|min:0.0001|max:99999',
                 'valid_from' => 'required|date_format:Y-m-d', 'valid_until' => 'nullable|date_format:Y-m-d|after_or_equal:valid_from',
                 'engineering_reference' => 'required|string|max:150', 'requires_quality' => 'required|boolean', 'reason' => $reason],
             'confirm-substitute-quality' => [...$order, 'substitute_approval_id' => $id, 'quality_reference' => 'required|string|max:150'],
@@ -131,9 +131,9 @@ class ExecutionActionController extends Controller
             'supplement' => [...$unit, 'station_id' => $id, 'number' => 'sometimes|integer|min:1', 'run_id' => $text, 'verdict' => 'required|in:pass,fail,rework', 'ended_at' => 'required|date', 'reason' => $reason, 'original' => 'required|file|max:10240'],
             'store-product' => [...$unit, 'bin' => $text, 'station_id' => 'sometimes|integer|min:1', 'checks' => 'sometimes|array', 'checks.*' => 'string|max:200', ...$entries],
             'reverse-product' => [...$unit, 'reason' => $reason],
-            'resolution' => ['receipt_id' => $id, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,3|min:0.001|max:999999999999.999',
+            'resolution' => ['receipt_id' => $id, 'quantity' => 'required_without:batches|nullable|numeric|decimal:0,4|min:0.0001|max:999999999999.9999',
                 'batches' => 'sometimes|array|list|max:100', 'batches.*' => 'array:reference,accepted_qty',
-                'batches.*.reference' => 'required|string|max:100|distinct:strict', 'batches.*.accepted_qty' => 'required|numeric|decimal:0,3|min:0|max:999999999999.999',
+                'batches.*.reference' => 'required|string|max:100|distinct:strict', 'batches.*.accepted_qty' => 'required|numeric|decimal:0,4|min:0|max:999999999999.9999',
                 'deviation' => 'required|boolean', 'reason' => $reason],
             'allow-return' => ['receipt_id' => $id], 'supplier-return' => ['receipt_id' => $id, 'reference' => $text, 'quantity' => $qty, 'reason' => $reason, 'supplier_batch' => 'nullable|string|max:100'],
             'approve-resolution' => ['receipt_id' => $id, 'side' => 'required|in:engineering,purchasing'],

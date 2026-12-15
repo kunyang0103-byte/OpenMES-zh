@@ -41,7 +41,7 @@ class MaterialMasterRequest extends ListRequest
             'code' => ['bail', 'sometimes', 'required', 'string', 'max:50', $this->uniqueCode('materials', (int) $this->route('material'))],
             'name' => 'sometimes|required|string|max:255',
             'description' => 'nullable|string',
-            'unit_of_measure' => 'sometimes|required|string|max:20',
+            'unit_of_measure' => 'sometimes|nullable|string|max:20',
             'tracking_type' => 'sometimes|string|in:none,batch,serial',
             'default_scrap_percentage' => 'bail|sometimes|numeric|decimal:0,2|between:0,100',
             'material_type_id' => ['bail', 'nullable', 'integer', 'min:1', MaterialType::referenceRule($this->user()->tenant_id)],

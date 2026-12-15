@@ -123,6 +123,109 @@ async function open() {
 }
 
 describe('平板过程巡检', () => {
+    it('现场抽检可筛选和扫码定位无检验表工序，登记合格或按批次冻结', async () => {
+        const records = [
+            { id: 10, step_no: 3, cycle: 1, passed: true, inspector_name: '巡检员乙', created_at: '2026-12-06T07:00:00Z', observations: '紧固正常' },
+            { id: 11, step_no: 4, cycle: 1, passed: false, inspector_name: '巡检员甲', created_at: '2026-12-06T07:30:00Z', observations: '漏装垫片' },
+        ];
+        const candidate = { ...row, spot_check_count: 2, product_name: '成品机', has_open_hold: true };
+        const field = (label) => [...container.querySelectorAll('label')].find((node) => node.textContent === label)?.control;
+        let canCheck = true;
+        respond = ({ path, query, body }) => {
+            if (path === quality + '/ipqc-spot-units') return Response.json({
+                ok: true, data: [candidate], lines: [{ id: 7, name: '装配一线' }], meta: { page: 1, last_page: 1 },
+            });
+            if (path === quality + '/ipqc') {
+                canCheck = body.passed;
+                records.unshift({ id: records.length + 10, step_no: body.step, cycle: 2, passed: body.passed, observations: body.notes });
+                return Response.json({ ok: true, data: { id: records[0].id } });
+            }
+            if (path !== quality + '/ipqc-lookup' && path !== quality + '/ipqc-units/17') return;
+            const stepNo = Number(query.get('step') ?? 3);
+            const steps = [row, { ...row, step_no: 4, step_name: '复查' }];
+            const active = steps.find((item) => item.step_no === stepNo);
+            return Response.json({ ok: true, data: {
+                unit_id: 17, unit: row, step: stepNo, steps, unit_spot_checks: records,
+                active_step: { ...active, has_sheets: false, reinspection: false, can_spot_check: canCheck,
+                    spot_check_blocker: canCheck ? null : '当前工序暂停抽检', inspection: { sheets: [], gate: {} },
+                    spot_checks: records.filter((entry) => entry.step_no === stepNo) },
+            } });
+        };
+        await mount();
+        expect(button('待复核队列').getAttribute('aria-pressed')).toBe('true');
+        expect(requests.some(({ path }) => path.endsWith('/ipqc-spot-units'))).toBe(false);
+        await click(button('现场抽检（不阻塞）'));
+        expect(requests.at(-1).path).toBe(quality + '/ipqc-spot-units');
+        expect(find('.ipqc-ticket').textContent).toContain('已抽检 2 次');
+        expect(find('.ipqc-ticket').textContent).toContain('有活动冻结');
+        await change(find('select[aria-label="产线"]'), '7');
+        await change(field('筛选整机 SN / PSN / 工单号'), ' 生产-001 ');
+        expect(Object.fromEntries(requests.at(-1).query)).toEqual({ line_id: '7', q: '生产-001', page: '1', per_page: '20' });
+        await click(find('.ipqc-ticket'));
+        expect(requests.at(-1).path).toBe(quality + '/ipqc-units/17');
+        expect(Object.fromEntries(requests.at(-1).query)).toEqual({ all_steps: '1' });
+        await click(button('4 · 复查'));
+        expect(Object.fromEntries(requests.at(-1).query)).toEqual({ step: '4', all_steps: '1' });
+        await change(find('.mes-input--scanner'), '试装-17 +号');
+        await click(button('查找单台'));
+        const lookup = requests.find(({ path }) => path.endsWith('/ipqc-lookup'));
+        expect(Object.fromEntries(lookup.query)).toEqual({ q: '试装-17 +号', all_steps: '1' });
+        const panel = find('section[aria-label="现场抽检（不阻塞工序）"]');
+        expect(panel.textContent).toContain('本工序未配置结构化过程检验表');
+        for (const text of ['抽检合格', '第 1 轮', '巡检员乙', '紧固正常', '本台近期抽检记录', '漏装垫片']) {
+            expect(panel.textContent).toContain(text);
+        }
+        expect(find('.ipqc-sheet, .ipqc-actions')).toBeNull();
+        expect(button('提交现场抽检').disabled).toBe(true);
+        await click(button('抽检合格（继续流转）'));
+        await change(field('现场抽检说明'), '  实物复查合格  ');
+        await click(button('提交现场抽检'));
+        expect(writes()[0]).toMatchObject({ method: 'POST', path: quality + '/ipqc', body: {
+            unit_id: 17, step: 3, station_id: 8, passed: true, batch_scope: false, notes: '实物复查合格',
+        } });
+        expect(field('现场抽检说明').value).toBe('');
+        expect(container.textContent).toContain('现场抽检合格，已登记。');
+        expect(container.textContent).toContain('实物复查合格');
+        await click(button('抽检不合格并冻结'));
+        expect(field('冻结范围').value).toBe('unit');
+        await change(field('冻结范围'), 'batch');
+        await change(field('现场抽检说明'), '  同批存在裂纹  ');
+        await click(button('提交现场抽检'));
+        expect(writes()).toHaveLength(2);
+        expect(writes()[1]).toMatchObject({ method: 'POST', path: quality + '/ipqc', body: {
+            unit_id: 17, step: 3, station_id: 8, passed: false, batch_scope: true, notes: '同批存在裂纹',
+        } });
+        expect(find('a[href="/quality?tab=holds"]').textContent).toBe('前往冻结与返工');
+        expect(container.textContent).toContain('当前工序暂停抽检');
+        expect(button('提交现场抽检')).toBeUndefined();
+        await click(button('待复核队列'));
+        expect(requests.at(-1).path).toBe(quality + '/ipqc-queue');
+        expect(find('[aria-label="现场抽检（不阻塞工序）"]')).toBeNull();
+    });
+
+    it('有检验表时抽检与复核分别填报，抽检校验失败保留两份草稿', async () => {
+        step.can_spot_check = true;
+        step.has_sheets = true;
+        respond = ({ path }) => path === quality + '/ipqc' && Response.json({ message: '请复查抽检说明' }, { status: 422 });
+        await open();
+        const panel = find('[aria-label="现场抽检（不阻塞工序）"]');
+        expect(panel.closest('.ipqc-sheet')).toBeNull();
+        const notes = panel.querySelector('input');
+        await change(width(), '2.22');
+        await change(notes, '  ');
+        expect(button('提交现场抽检').disabled).toBe(true);
+        await change(notes, '核对间隙');
+        await click(button('提交现场抽检'));
+        expect(writes()).toHaveLength(1);
+        expect(panel.textContent).toContain('请复查抽检说明');
+        expect(notes.value).toBe('核对间隙');
+        expect(width().value).toBe('2.22');
+        expect(button('保存 IPQC 复核').disabled).toBe(false);
+        step.cycle++;
+        await click(button('刷新'));
+        expect(find('[aria-label="现场抽检（不阻塞工序）"] input').value).toBe('');
+    });
+
     it('按状态与产线筛选，扫码选中工序，切换工序时重新读取', async () => {
         await mount();
         expect(find('a[href="/ipqc"]').textContent).toContain('进入平板全屏巡检');
@@ -138,10 +241,13 @@ describe('平板过程巡检', () => {
         await change(scanner, '试装-17 +号');
         await click(button('查找单台'));
         expect(requests.find(({ path }) => path.endsWith('/ipqc-lookup')).query.get('q')).toBe('试装-17 +号');
+        expect(requests.find(({ path }) => path.endsWith('/ipqc-lookup')).query.has('all_steps')).toBe(false);
+        expect(find('[aria-label="现场抽检（不阻塞工序）"]')).toBeNull();
         expect(width()).toBeTruthy();
         expect(find('.ipqc-ticket').getAttribute('aria-pressed')).toBe('true');
         await click(button('4 · 复查'));
         expect(requests.at(-1).query.get('step')).toBe('4');
+        expect(requests.at(-1).query.has('all_steps')).toBe(false);
     });
 
     it('自检值只读，保留手填复核值和备注，按工位和轮次保存布尔值与精确小数', async () => {

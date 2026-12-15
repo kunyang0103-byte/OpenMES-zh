@@ -12,7 +12,9 @@ use App\Models\PurchaseReceipt;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\Shipment;
+use App\Models\UnitCarton;
 use App\Models\User;
+use App\Services\Execution\BadPartWorkflowService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\PreassemblyInventory;
@@ -97,7 +99,37 @@ class ExecutionReplayAuthorization
         if ($unit !== null) {
             $row = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($unit);
             $stationActions = $request->command() === 'station-actions';
-            $order = Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: $terminal || $stationActions);
+            $order = Execution::order($row->work_order_id, $actor, lock: false,
+                shiftSupport: $terminal || $stationActions || $request->command() === 'bad-part-register');
+            if ($request->command() === 'ipqc-record') {
+                Execution::authorize($actor, Execution::QUALITY);
+                $card = Execution::card($row);
+                $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);
+                app(StationAssignments::class)->at($row, $card, $step, $actor, $data['station_id'] ?? null,
+                    critical: true, requireCraft: false, requireCertifications: false);
+            } elseif ($request->command() === 'fqc-reject') {
+                abort_unless(Execution::can($actor, Execution::FINAL) || Execution::can($actor, Execution::QUALITY), 403);
+            }
+            if (in_array($request->command(), ['unit-packaging-unpack', 'unit-packaging-carton-discard'], true)) {
+                $unpack = $request->command() === 'unit-packaging-unpack';
+                abort_unless(Execution::can($actor, Execution::OPERATE) || ($unpack && Execution::can($actor, Execution::QUALITY)), 403);
+                $card = Execution::card($row);
+                $pack = RouteRequirements::packStep(Execution::plan($card->release_id));
+                abort_unless($pack, 404);
+                $assignments = app(StationAssignments::class);
+                $actual = $assignments->actual($card, $pack);
+                $station = $data['station_id'] ?? $actual;
+                if ($unpack && $station === null && count($choices = StationAssignments::stationIds($pack)) === 1) {
+                    $station = $choices[0];
+                }
+                if ($station !== null) {
+                    abort_if($actual !== null && (int) $station !== $actual, 403);
+                    $assignments->qualify($order, $pack, (int) $station, $actor);
+                }
+                if (! $unpack) {
+                    UnitCarton::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)->findOrFail($request->route('carton'));
+                }
+            }
             if ($request->command() === 'store-product') {
                 $bin = OrderTravelerController::finishedBin($actor, $data['bin']);
                 $card = Execution::card($row);
@@ -137,6 +169,9 @@ class ExecutionReplayAuthorization
             Execution::order((int) $order, $actor, lock: false, shiftSupport: $terminal);
         }
         if ($case = $request->route('case')) {
+            if ($request->command() === 'bad-part-cancel') {
+                abort_unless(BadPartWorkflowService::canCancel($actor), 403);
+            }
             BadPartController::visible($actor)->findOrFail($case);
         }
         if ($batch = $request->route('batch') ?? $data['batch'] ?? null) {

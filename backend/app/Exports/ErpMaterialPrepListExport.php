@@ -16,6 +16,11 @@ class ErpMaterialPrepListExport implements FromArray, ShouldAutoSize, WithHeadin
 
     public function headings(): array
     {
+        if (($this->list['mode'] ?? 'summary') === 'by_workstation') {
+            return ['工位/工序', 'ERP项目号', 'ERP任务号', 'MES工单号', '发料单号', '物料编码', '物料名称', '版本', '供料属性',
+                '签收方式', '单位', '单台用量', '应备总数', '已发数量', '待备数量', 'ERP参考可用量', '推荐批次/库位'];
+        }
+
         $quantities = ($this->list['split_applied'] ?? false) === true
             ? ['每任务应备数', '整单已发数量', '整单待备数量']
             : ['应备总数', '已发数量', '待备数量'];
@@ -51,6 +56,16 @@ class ErpMaterialPrepListExport implements FromArray, ShouldAutoSize, WithHeadin
             $lots = array_map(fn ($lot) => implode('/', array_filter([
                 $lot['lot_number'], $lot['warehouse_code'], $lot['bin_code'],
             ], fn ($value) => $value !== null)).' × '.$lot['quantity_available'], $item['suggested_lots']);
+            if (($this->list['mode'] ?? 'summary') === 'by_workstation') {
+                $rows[] = array_map(fn ($value) => MaterialPrepListService::sanitizeSpreadsheetCell((string) $value), [
+                    $item['workstation_label'], $order['erp_project_no'], $jobs, $order['order_no'], $this->list['voucher']['voucher_no'],
+                    $item['material_code'], $item['material_name'], $item['material_revision'], $supplyMode,
+                    $item['requires_line_sign'] ? '需产线签收' : '发料自动签收', $item['uom'], $item['per_unit_qty'] ?? '',
+                    $item['qty_requested'], $item['qty_issued'], $item['qty_pending_issue'], $item['warehouse_available_qty'], implode('、', $lots),
+                ]);
+
+                continue;
+            }
             $rows[] = array_map(fn ($value) => MaterialPrepListService::sanitizeSpreadsheetCell((string) $value), [
                 $order['erp_project_no'], $item['erp_job_no'] ?? $jobs, $order['order_no'], $this->list['voucher']['voucher_no'],
                 $item['material_code'], $item['material_name'], $item['material_revision'], $supplyMode, $item['uom'],

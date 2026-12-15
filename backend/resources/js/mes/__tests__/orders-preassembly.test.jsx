@@ -79,11 +79,11 @@ function traveler(url, inspection) {
     });
 }
 
-async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator') {
+async function mount(path, handle, permissions = ['execution.operate', 'execution.quality', 'execution.fqc'], role = 'operator', badgeAssigned = false) {
     window.history.replaceState(null, '', path);
     vi.stubGlobal('fetch', vi.fn(async (request, options = {}) => {
         const url = new URL(request, 'http://localhost');
-        if (url.pathname === `${base}/me`) return json({ user: { id: 7 }, tenant_id: 1, roles: [role], permissions });
+        if (url.pathname === `${base}/me`) return json({ user: { id: 7, badge_assigned: badgeAssigned }, tenant_id: 1, roles: [role], permissions });
         return handle(url, options);
     }));
     await act(async () => {
@@ -174,6 +174,7 @@ describe('电子流转卡', () => {
         }, ['execution.operate']);
         const status = await find(() => [...container.querySelectorAll('span')].find((node) => node.textContent === '仅授权测试/质量可下载原件'));
         expect(status.closest('section').textContent).toContain('restricted.txt');
+        expect(status.closest('section').textContent).toContain('报告 #1');
         expect([...container.querySelectorAll('a[download]')].map((link) => link.getAttribute('href'))).toEqual([
             `${base}/orders/testing/reports/2/original`,
         ]);
@@ -196,6 +197,170 @@ describe('电子流转卡', () => {
         expect(buttons[0].disabled).toBe(true);
         expect(buttons[0].title).toContain('当前状态不允许');
         expect(buttons[1].disabled).toBe(false);
+    });
+
+    it.each(['claimed', 'awaiting_retest'])('返工 %s 时可绑定批次，重试复用回执，误扫撤销须主动勾选', async (status) => {
+        const posts = [];
+        await mount('/mes/orders/18?unit=101&step=20&tab=materials', async (url, options) => {
+            if (url.pathname.includes('/trace/')) return json({ materials: [] });
+            if (options.method === 'POST') {
+                posts.push({ path: url.pathname, key: options.headers.get('Idempotency-Key'), body: JSON.parse(options.body) });
+                if (posts.length === 1) return Response.json({ message: '请重试' }, { status: 503 });
+                return json({});
+            }
+            const { data } = await traveler(url).json();
+            Object.assign(data.steps[1], { state: 'waiting', reinspection: true });
+            data.reworks = [{ id: 9, status, target_step: 20, test_step: 30, inspection_hold_id: status === 'claimed' ? 5 : null }];
+            data.materials = [{ id: 37, identifier: 'LOT-37', material_lot_id: 7, quantity: 1, removal_station_id: 8 }];
+            return json(data);
+        });
+        await click('绑定组件');
+        await submit({ lot: 'LOT-78', quantity: '0.1001' });
+        expect(dialog().textContent).toContain('请重试');
+        await submit();
+        expect(posts[0].path).toBe(`${base}/orders/execution/bind`);
+        expect(posts[0].key).toMatch(/^[0-9a-f-]{36}$/i);
+        expect(posts[1]).toEqual(posts[0]);
+        expect(posts[1].body).not.toHaveProperty('request_key');
+        expect(posts[1].body).toMatchObject({ quantity: '0.1001', lot: 'LOT-78', unit_id: 101, step: 20 });
+        await click('拆除组件');
+        const restore = await find(() => dialog()?.querySelector('[name="restore_quota"]'));
+        expect(restore.checked).toBe(false);
+        await act(async () => restore.click());
+        await submit({ reason: '误扫' });
+        expect(posts[2]).toMatchObject({ path: `${base}/orders/execution/remove`,
+            body: { station_id: 8, unit_id: 101, component_id: 37, restore_quota: true, reason: '误扫' } });
+    });
+
+    it.each([['held', true], ['waiting', false]])('返工工序另有冻结或未获处理权限时禁止绑定，状态 %s', async (state, reinspection) => {
+        await mount('/mes/orders/18?unit=101&step=20&tab=materials', async (url) => {
+            if (url.pathname.includes('/trace/')) return json({ materials: [] });
+            const { data } = await traveler(url).json();
+            Object.assign(data.steps[1], { state, reinspection });
+            data.reworks = [{ id: 9, status: 'claimed', target_step: 20 }];
+            return json(data);
+        });
+        await find(() => container.textContent.includes('实装批次与序列号'));
+        expect(button('绑定组件')).toBeUndefined();
+    });
+
+    it.each([
+        ['active', true, [8], '恢复 / 接续作业'],
+        ['ready', false, [8], '开工'],
+        ['ready', false, [8, 9], '认领工位'],
+    ])('工序 %s 需要恢复 %s，按工位范围显示正确开工操作', async (state, needs_resume, station_choices, title) => {
+        let started;
+        await mount('/mes/orders/18?unit=101&step=20', async (url, options) => {
+            if (url.pathname.endsWith('/execution/start')) {
+                started = JSON.parse(options.body);
+                return json({});
+            }
+            const { data } = await traveler(url).json();
+            Object.assign(data.steps[1], { state, needs_resume, timed: needs_resume, station_choices,
+                time_run_state: needs_resume ? 'paused' : null });
+            return json(data);
+        });
+        await click(title);
+        await submit({ serial: 'SN-A' });
+        expect(started).toMatchObject({ unit_id: 101, step: 20, station_id: '8', serial: 'SN-A', time_mode: 'scan' });
+    });
+
+    it.each([false, true])('最终 SN 先登记，再回扫确认或取消预留，取消 %s', async (cancel) => {
+        const posts = [];
+        let pending;
+        await mount('/mes/orders/18?unit=101&step=20', async (url, options) => {
+            if (options.method === 'POST') {
+                const body = JSON.parse(options.body);
+                posts.push([url.pathname, body]);
+                pending = posts.length === 1 ? body.code : null;
+                return json({ pending_rescan: Boolean(pending), serial_no: body.code });
+            }
+            const { data } = await traveler(url).json();
+            data.unit.sn = null;
+            data.steps[1].actions = [{ id: 'bind_sn', kind: 'bind_final_sn', parameters: { rescan: true } }];
+            data.passes = [{ id: 4, step_no: 20, cycle: 1, production_record: { pending_final_sn: 'OLD' } },
+                { id: 6, step_no: 20, cycle: 2, production_record: JSON.stringify({ pending_final_sn: pending }) }];
+            return json(data);
+        });
+        await click('中途绑最终 SN');
+        expect((await find(dialog)).querySelector('[name="rescan"]')).toBeNull();
+        await submit({ psn: 'PSN-A', code: 'SN-NEW' });
+        const path = `${base}/orders/units/101/bind-final-sn`;
+        expect(posts[0][0]).toBe(path);
+        expect(posts[0][1]).toMatchObject({ code: 'SN-NEW', psn: 'PSN-A', action_id: 'bind_sn', cycle: 2 });
+        expect(posts[0][1]).not.toHaveProperty('rescan');
+        await click(cancel ? '取消待确认 SN' : '回扫确认最终 SN');
+        expect((await find(dialog)).querySelector('[name="code"]')).toBeNull();
+        await submit(cancel ? {} : { rescan: 'SN-NEW' });
+        if (cancel) {
+            expect(posts[1][0]).toBe('/operator/execution/process-inspection/101');
+            expect(posts[1][1]).toMatchObject({ kind: 'cancel_bind_final_sn', step: 20, release: 92, cycle: 2 });
+        } else {
+            expect(posts[1][0]).toBe(path);
+            expect(posts[1][1]).toMatchObject({ code: 'SN-NEW', rescan: 'SN-NEW', action_id: 'bind_sn' });
+        }
+    });
+
+    it('已封箱可选择在用托盘上托、作废其他空箱并填写移出原因', async () => {
+        const path = `${base}/orders/units/101/packaging`;
+        const posts = [];
+        await mount('/mes/orders/18?unit=101&step=40&tab=packing', async (url, options) => {
+            if (options.method === 'POST') {
+                posts.push([url.pathname, JSON.parse(options.body)]);
+                return json({});
+            }
+            if (url.pathname === path) return json({ pallets: [{ id: 5, pallet_no: 'P-5', qty: 1 }],
+                cartons: [{ id: 6, carton_no: 'C-6', qty: '0' }, { id: 8, carton_no: 'C-8', qty: '1' }] });
+            const { data } = await traveler(url).json();
+            data.route.steps[3].traveler = { pack_to_stock: true };
+            data.packing = { state: 'sealed', carton_id: 4, carton: 'C-4' };
+            data.fqc = { passed: true };
+            return json(data);
+        });
+        expect((await find(() => button('本箱上托'))).disabled).toBe(true);
+        const pallet = [...container.querySelectorAll('label')].find((label) => label.textContent === '选择在用托盘').control;
+        await select(pallet, '5');
+        await click('本箱上托');
+        await click('作废空箱');
+        await type(container.querySelector('input[name="reason"]'), '装箱错误');
+        await click('移出容器');
+        expect(posts).toEqual([
+            [`${path}/cartons/4/pallet`, { station_id: 8, pallet_id: 5 }],
+            [`${path}/cartons/6/discard`, { station_id: 8 }],
+            [`${path}/unpack`, { station_id: 8, reason: '装箱错误' }],
+        ]);
+    });
+
+    it('让步后保留原始 NG，按当前门禁决定是否提示冻结', async () => {
+        const inspection = { step: 20, cycle: 2, sheets: [sheet], signatures: [],
+            items: [{ action_id: 'dimension', item_id: 'width', numeric_value: '1', verdict: 'ng' }],
+            gate: { ng_items: [], ng_ipqc_items: [] } };
+        await mount('/mes/orders/18?unit=101&step=20', (url) => traveler(url, inspection));
+        await find(() => button('保存过程检验'));
+        expect(button('NG 冻结')).toBeUndefined();
+    });
+
+    it.each(['active', 'ready'])('已签收返工时，%s 工序只能查看检验记录，不能签名或保存本组作业', async (state) => {
+        const inspection = {
+            step: 20, cycle: 2, signatures: [],
+            sheets: [{ ...sheet, parameters: { ...sheet.parameters, sign_policy: 'both', supervisor_sign: true,
+                items: [{ ...sheet.parameters.items[0], ipqc_verify: true, photo_policy: 'optional' }] } }],
+            items: [{ action_id: 'dimension', item_id: 'width', numeric_value: '123456789012.000001', verdict: 'ok' }],
+        };
+        await mount('/mes/orders/18?unit=101&step=20&tab=steps', async (url) => {
+            const { data } = await traveler(url, inspection).json();
+            Object.assign(data.steps[1], { state, reinspection: true,
+                actions: [{ id: 'setting', kind: 'record_field', name: '工位设定' }] });
+            data.reworks = [{ id: 9, status: 'claimed', target_step: 20, test_step: 30 }];
+            return json(data);
+        }, ['execution.operate', 'execution.quality', 'execution.supervise']);
+        await find(() => container.textContent.includes('已签收返工'));
+        expect(container.textContent).toContain('实际宽度');
+        expect(container.querySelector('input[aria-label="实际宽度"]')).toBeNull();
+        expect(container.querySelector('input[aria-label="实际宽度 IPQC 复核"]')).toBeNull();
+        for (const label of ['保存过程检验', '自检签名', '互检签名', '主管签认', '上传照片', '手机拍照二维码', '保存本组作业记录']) {
+            expect(button(label)).toBeUndefined();
+        }
     });
 
     it('saves a station action group through the focused MES JSON endpoint', async () => {
@@ -307,6 +472,140 @@ describe('电子流转卡', () => {
         expect(table.textContent).toContain('123456789012.000003');
         expect(table.textContent).toContain('123456789012.000001');
         expect(table.querySelector('input')).toBeNull();
+    });
+
+    it.each([
+        [false, false, ['session', 'password', 'pin']],
+        [false, true, ['password', 'pin']],
+        [true, false, ['session', 'badge', 'password', 'pin']],
+        [true, true, ['password', 'pin', 'badge']],
+    ])('offers the correct Quality mutual signing methods with badge=%s and reauthentication=%s', async (badged, reauth, methods) => {
+        const mutual = { ...sheet, parameters: { ...sheet.parameters, sign_policy: 'mutual', mutual_reauth: reauth } };
+        const inspection = { step: 20, cycle: 2, sheets: [mutual], items: [], signatures: [] };
+        let signed;
+        await mount('/mes/orders/18?unit=101&step=20', (url, options) => {
+            if (url.pathname.endsWith('/inspection/sign')) {
+                signed = JSON.parse(options.body);
+                return json(inspection);
+            }
+            return traveler(url, inspection);
+        }, ['execution.quality'], 'Quality', badged);
+        await click('互检签名');
+        const form = (await find(dialog)).querySelector('form');
+        const method = form.elements.namedItem('quality_method');
+        expect([...method.options].map((option) => option.value)).toEqual(methods);
+        expect(method.value).toBe(methods[0]);
+        if (!badged || !reauth) expect(form.elements.namedItem('badge_code')).toBeNull();
+        if (!reauth) expect(form.elements.namedItem('quality_credential')).toBeNull();
+        if (badged) {
+            await select(method, 'badge');
+            expect(form.elements.namedItem('badge_code').required).toBe(true);
+            expect(form.elements.namedItem('quality_credential')).toBeNull();
+            await select(method, 'pin');
+            expect(form.elements.namedItem('badge_code').required).toBe(false);
+            expect(form.elements.namedItem('quality_credential').required).toBe(true);
+            await select(method, methods[0]);
+            if (reauth) expect(form.elements.namedItem('badge_code').required).toBe(false);
+        }
+        const credentials = reauth ? { quality_credential: 'test-password' } : {};
+        await submit(credentials);
+        expect(signed).toEqual({
+            step: 20, cycle: 2, release: 92, station_id: '8', action_id: sheet.id,
+            role: 'mutual', quality_method: methods[0], ...credentials,
+        });
+    });
+
+    async function openPhotoPreview(setIntervalSpy, lifetime = 60_000) {
+        const camera = { ...sheet, parameters: { ...sheet.parameters, items: [{ ...sheet.parameters.items[0], photo_policy: 'required' }] } };
+        const photo = { action_id: sheet.id, item_id: 'width', id: 1, filename: 'width.jpg', url: '/width.jpg' };
+        const inspection = { step: 20, cycle: 2, sheets: [camera], items: [], signatures: [], evidences: [photo] };
+        const read = vi.fn((url) => traveler(url, inspection));
+        await mount('/mes/orders/18?unit=101&step=20', (url) => {
+            if (url.pathname.endsWith('/inspection/mobile-token')) return json({
+                upload_url: '/mes/mobile-upload#token=photo', expires_at: new Date(Date.now() + lifetime).toISOString(),
+            });
+            return read(url);
+        });
+        await click('手机拍照二维码');
+        await find(dialog);
+        read.mockClear();
+        await submit();
+        expect(dialog().textContent).toContain('当前通过本机地址访问');
+        expect(dialog().textContent).toContain('手机扫码无法连通本机地址，请改用局域网 IP 或域名打开后再生成二维码。');
+        expect(dialog().querySelector('svg[aria-label="手机上传二维码"]')).toBeTruthy();
+        const index = setIntervalSpy.mock.calls.findIndex(([, delay]) => delay === 2500);
+        expect(index).toBeGreaterThanOrEqual(0);
+        const [poll] = setIntervalSpy.mock.calls[index];
+        const timer = setIntervalSpy.mock.results[index].value;
+        return { inspection, photo, read, poll, timer };
+    }
+
+    it('polls every 2500 ms without overlap until a new active photo arrives for this item', async () => {
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { inspection, photo, read, poll, timer } = await openPhotoPreview(setIntervalSpy);
+            inspection.evidences.push({ ...photo, id: 2, invalidated_at: '2026-01-01' },
+                { ...photo, id: 3, item_id: 'length' }, { ...photo, id: 4, action_id: 'other' });
+            let complete;
+            read.mockImplementationOnce((url) => new Promise((resolve) => { complete = () => resolve(traveler(url, inspection)); }));
+            expect(read).not.toHaveBeenCalled();
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            await act(async () => complete());
+            expect(dialog().textContent).not.toContain('照片已收到');
+            expect(clearIntervalSpy).not.toHaveBeenCalledWith(timer);
+            inspection.evidences.push({ ...photo, id: 5 });
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(2);
+            expect(dialog().textContent).toContain('照片已收到');
+            expect(dialog().querySelector('svg[aria-label="手机上传二维码"]')).toBeNull();
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+        }
+    });
+
+    it('stops polling when the mobile grant expires', async () => {
+        const baseNow = Date.now();
+        const now = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+        const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { read, poll, timer } = await openPhotoPreview(setIntervalSpy, 3000);
+            const [expire] = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 3000);
+            await act(async () => poll());
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(clearIntervalSpy).not.toHaveBeenCalledWith(timer);
+            now.mockReturnValue(baseNow + 3500);
+            await act(async () => expire());
+            expect(dialog().textContent).toContain('二维码已过期');
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+            expect(read).toHaveBeenCalledTimes(1);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+            setTimeoutSpy.mockRestore();
+            now.mockRestore();
+        }
+    });
+
+    it('clears the poll timer on close while retaining the immediate manual refresh', async () => {
+        const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+        try {
+            const { read, timer } = await openPhotoPreview(setIntervalSpy);
+            await act(async () => dialog().querySelector('button[aria-label="关闭"]').click());
+            expect(read).toHaveBeenCalledTimes(1);
+            expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+        } finally {
+            clearIntervalSpy.mockRestore();
+            setIntervalSpy.mockRestore();
+        }
     });
 
     it('requires a personal FQC challenge before sending the selected PIN and signed checks', async () => {

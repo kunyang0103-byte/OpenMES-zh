@@ -40,6 +40,8 @@ export const pages = {
         permissions: [supervise, planning, 'edit work orders', 'view work orders', 'approve work order changes'], roles: ['admin', 'supervisor'] },
     order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
+    lineside: { path: '/lineside', title: '线边仓', icon: Warehouse,
+        permissions: [operate, materialSign, supervise, 'view work orders', planning, 'edit work orders', 'manage system settings'] },
     andon: { path: '/andon', title: '安灯与停线', icon: TriangleAlert, permissions: [supervise, quality, operate, 'manage system settings'], roles: ['admin', 'supervisor'] },
     connectivity: { path: '/connectivity', title: '设备联网', icon: Cpu, permissions: ['manage system settings', 'tab:connectivity', 'tab:machine_counters', supervise], roles: ['admin', 'supervisor'] },
     quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, supervise, 'inspections.perform', disposition], roles: ['admin', 'supervisor'] },
@@ -54,7 +56,7 @@ export const pages = {
 export const navigationGroups = [
     { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines, pages.maintenance] },
     { id: 'planning', title: '计划与物料', icon: Boxes, items: [pages.planning, pages.receiving, pages.issues, pages.inventory] },
-    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.andon, pages.connectivity] },
+    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.lineside, pages.andon, pages.connectivity] },
     { id: 'delivery', title: '质量与交付', icon: ShieldCheck, items: [pages.quality, pages.shipping, pages.trace] },
 ];
 
@@ -67,6 +69,7 @@ export function currentPage(pathname) {
 }
 
 export function canAccessPage(page, { hasAny, role, user }) {
+    if (page === pages.lineside && user?.account_type === 'workstation') return false;
     if (page === pages.settings && role !== 'after-sales' && user?.id && user.account_type !== 'workstation') return true;
     return hasAny(page.permissions) || Boolean(page.roles?.includes(role));
 }

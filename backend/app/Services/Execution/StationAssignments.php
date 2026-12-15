@@ -274,6 +274,12 @@ class StationAssignments
     {
         $key = $this->key($card, $step);
         if (DB::table('execution_tests')->where($key)->exists() || DB::table('execution_ipqc')->where($key)->exists()
+            || DB::table(ProcessInspectionService::RESULTS)->where($key)->exists()
+            || DB::table(ProcessInspectionService::EVIDENCE)->where($key)->exists()
+            || DB::table(ProcessInspectionService::SIGNATURES)->where($key)->exists()
+            || DB::table(MobilePhotoTokenService::TABLE)->where($key)->exists()
+            || DB::table('execution_holds')->where('card_id', $card->id)->where('step_no', $step['number'])
+                ->where('inspection_cycle', $key['cycle'])->exists()
             || DB::table('execution_route_tasks')->where($key)->where('kind', 'signer')->exists()
             || DB::table('execution_passes')->where($key)->whereNotNull('finished_at')->exists()) {
             return '已有测试、巡检、签认或完工结果，请提交质量处置或返工。';
@@ -283,7 +289,7 @@ class StationAssignments
             return '已有工序记录或预装安装，请提交质量处置或返工。';
         }
         $batchStep = $unit->batch->steps()->where('step_number', $step['number'])->value('id');
-        if (($batchStep && $unit->components()->where('batch_step_id', $batchStep)->where('bound_at', '>=', Carbon::parse($claim->claimed_at)->startOfSecond())->exists())
+        if (($batchStep && $unit->components()->installed()->where('batch_step_id', $batchStep)->where('bound_at', '>=', Carbon::parse($claim->claimed_at)->startOfSecond())->exists())
             || (($step['traveler']['pack_to_stock'] ?? false) && $unit->packed_at)) {
             return '已有安装或包装记录，请提交质量处置或返工。';
         }

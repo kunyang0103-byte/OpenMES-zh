@@ -3,8 +3,10 @@
 namespace Tests\Feature\Api;
 
 use App\Models\Line;
+use App\Models\Material;
 use App\Models\ProcessSegment;
 use App\Models\ProcessTemplate;
+use App\Models\ProductRevision;
 use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
@@ -12,9 +14,11 @@ use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Services\Erp\BomImportService;
 use App\Services\Execution\Execution;
 use App\Services\Execution\StandardActions;
 use App\Services\Execution\StationCrafts;
+use App\Services\Material\BomService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -253,6 +257,55 @@ class MesEngineeringBffTest extends TestCase
             ->assertJsonCount(1, 'data.operation_templates')->assertJsonPath('data.operation_templates.0.id', $secondId);
     }
 
+    public function test_material_updates_preserve_omitted_fields_and_refresh_route_options_without_rewriting_the_erp_bom(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('PUMP-UNIT')['revision']['id'];
+        $id = $this->postJson(self::API.'/materials', ['code' => 'PUMP', 'name' => '水泵', 'tracking_type' => 'none'])
+            ->assertCreated()->assertJsonPath('data.tracking_type', 'none')->json('data.id');
+        $url = self::API."/materials/{$id}";
+        $bom = [['id' => $id, 'code' => 'PUMP', 'step' => 1, 'qty' => 1]];
+        DB::table('execution_boms')->insert([
+            'product_revision_id' => $revision, 'source_ref' => 'ERP-PUMP', 'snapshot_at' => now(), 'materials' => Execution::json($bom),
+        ]);
+
+        $this->patchJson($url, ['code' => 'PUMP', 'name' => '冷却水泵', 'tracking_type' => 'serial', 'unit_of_measure' => '台'])
+            ->assertOk()->assertJsonPath('data.code', 'PUMP')->assertJsonPath('data.name', '冷却水泵')
+            ->assertJsonPath('data.tracking_type', 'serial')->assertJsonPath('data.unit_of_measure', '台');
+        $route = self::API."/routes/{$revision}";
+        $this->getJson($route)->assertOk()->assertJsonPath('data.materials.0.id', $id)
+            ->assertJsonPath('data.materials.0.tracking_type', 'serial')
+            ->assertJsonPath('data.erp_rows.0.name', '冷却水泵')->assertJsonPath('data.erp_rows.0.tracking_type', 'serial')
+            ->assertJsonPath('data.erp_bom.rows.0.tracking_type', 'serial');
+        $this->patchJson($url, ['tracking_type' => 'batch', 'unit_of_measure' => ''])
+            ->assertOk()->assertJsonPath('data.tracking_type', 'batch')->assertJsonPath('data.unit_of_measure', '台')
+            ->assertJsonPath('data.code', 'PUMP')->assertJsonPath('data.name', '冷却水泵');
+        $this->putJson($url, ['is_active' => false])->assertOk()->assertJsonPath('data.tracking_type', 'batch');
+        $this->getJson($route.'/options')->assertOk()->assertJsonCount(0, 'data.materials')
+            ->assertJsonPath('data.erp_rows.0.tracking_type', 'batch');
+        $snapshot = DB::table('execution_boms')->where('product_revision_id', $revision)->value('materials');
+        $this->assertEquals($bom, json_decode($snapshot, true, flags: JSON_THROW_ON_ERROR));
+    }
+
+    public function test_material_update_checks_write_access_tenant_and_validation_before_changing_tracking(): void
+    {
+        $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'tracking_type' => 'none']);
+        $foreign = Material::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $url = self::API."/materials/{$material->id}";
+        $update = ['tracking_type' => 'serial'];
+        $this->patchJson($url, $update)->assertUnauthorized();
+        $this->actingAs($this->actor(Execution::QUALITY))->patchJson($url, $update)
+            ->assertForbidden()->assertJsonPath('required_permissions', [Execution::ENGINEER, 'tab:materials']);
+        $this->actingAs($this->actor('tab:materials'))->patchJson(self::API."/materials/{$foreign->id}", $update)->assertNotFound();
+        $this->patchJson($url, [])->assertUnprocessable()->assertJsonValidationErrors('_');
+        $this->patchJson($url, ['tracking_type' => 'unknown'])->assertUnprocessable()->assertJsonValidationErrors('tracking_type');
+        $this->patchJson($url, [...$update, 'tenant_id' => $foreign->tenant_id])->assertUnprocessable()->assertJsonValidationErrors('tenant_id');
+        $this->assertSame('none', $material->refresh()->tracking_type);
+        $this->patchJson($url, $update)->assertOk()->assertJsonPath('data.tracking_type', 'serial');
+        $material->delete();
+        $this->patchJson($url, $update)->assertNotFound();
+    }
+
     public function test_bom_preview_commit_and_crud_keep_formal_snapshots_separate(): void
     {
         $this->actingAs($this->actor(Execution::ENGINEER));
@@ -302,6 +355,137 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson($bom)->assertOk()->assertJsonPath('data.0.quantity_per_unit', '6.0000')->assertJsonPath('meta.total', 2);
         $this->deleteJson($bom.'/'.$item)->assertOk();
         $this->assertSoftDeleted('bom_items', ['id' => $item]);
+    }
+
+    public function test_template_bom_supply_mode_crud_resets_to_live_tracking_and_is_scoped(): void
+    {
+        $template = $this->supplyTemplate();
+        $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'tracking_type' => 'batch']);
+        $foreign = Material::factory()->create(['tenant_id' => Tenant::factory()->create()->id]);
+        $bom = self::API."/templates/{$template->id}/bom";
+        $data = ['material_id' => $material->id, 'quantity_per_unit' => 2, 'supply_mode' => 'supplier_provided'];
+        $this->postJson($bom, $data)->assertUnauthorized();
+        $this->actingAs($this->actor(Execution::QUALITY))->postJson($bom, $data)->assertForbidden();
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $this->postJson($bom, [...$data, 'material_id' => $foreign->id])->assertUnprocessable()->assertJsonValidationErrors('material_id');
+        $this->postJson($bom, [...$data, 'supply_mode' => 'invalid'])->assertUnprocessable()
+            ->assertJsonPath('errors.supply_mode.0', '请选择有效的供料方式。');
+        $id = $this->postJson($bom, $data)->assertCreated()->assertJsonPath('data.material.tracking_type', 'batch')
+            ->assertJsonPath('data.supply_mode', 'supplier_provided')->assertJsonPath('data.effective_supply_mode', 'supplier_provided')
+            ->json('data.id');
+        $url = $bom.'/'.$id;
+        $this->patchJson($url, ['supply_mode' => 'factory_bind'])->assertOk()->assertJsonPath('data.effective_supply_mode', 'factory_bind');
+        $this->putJson($url, ['notes' => '手动绑定'])->assertOk()->assertJsonPath('data.supply_mode', 'factory_bind');
+        $this->patchJson($url, ['supply_mode' => 'invalid'])->assertUnprocessable()->assertJsonValidationErrors('supply_mode');
+        $this->patchJson($url, ['supply_mode' => null])->assertOk()->assertJsonStructure(['data' => ['supply_mode']])
+            ->assertJsonPath('data.supply_mode', null)->assertJsonPath('data.effective_supply_mode', 'factory_consumable');
+        $this->assertDatabaseHas('bom_items', ['id' => $id, 'supply_mode' => null]);
+        $material->update(['tracking_type' => 'serial']);
+        $this->getJson($bom)->assertOk()->assertJsonPath('data.0.material.tracking_type', 'serial')
+            ->assertJsonPath('data.0.effective_supply_mode', 'factory_bind');
+        $child = ProductType::factory()->create(['tenant_id' => $this->tenant->id]);
+        $this->postJson($bom, ['product_type_id' => $child->id, 'quantity_per_unit' => 1])
+            ->assertCreated()->assertJsonPath('data.effective_supply_mode', 'factory_bind');
+        $this->deleteJson($url)->assertOk();
+        $this->assertSoftDeleted('bom_items', ['id' => $id]);
+    }
+
+    public function test_bom_supply_mode_import_checks_the_snapshot_even_when_the_csv_overrides_the_mode(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $template = $this->supplyTemplate();
+        $bom = self::API."/templates/{$template->id}/bom";
+        $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'code' => 'SEAL']);
+        $id = $this->postJson($bom, ['material_id' => $material->id, 'quantity_per_unit' => 1])->assertCreated()->json('data.id');
+        $preview = fn (string $csv) => $this->post($bom.'/import-preview', [
+            'file' => UploadedFile::fake()->createWithContent('bom.csv', $csv),
+        ])->assertOk();
+        $header = "material_code,quantity_per_unit,supply_mode\n";
+        $preview($header."SEAL,2,invalid\n")->assertJsonPath('data.can_import', false)
+            ->assertJsonPath('data.rows.0.errors.supply_mode.0', '请选择有效的供料方式。');
+        $csv = $header."SEAL,2,factory_consumable\n";
+        $token = $preview($csv)->assertJsonPath('data.rows.0.item.supply_mode', 'factory_consumable')->json('data.token');
+        $this->patchJson($bom.'/'.$id, ['supply_mode' => 'supplier_provided'])->assertOk();
+        $this->postJson($bom.'/import', ['token' => $token], ['Idempotency-Key' => (string) Str::uuid()])
+            ->assertConflict()->assertJsonPath('code', 'STALE_PREVIEW');
+        $this->assertDatabaseHas('bom_items', ['id' => $id, 'supply_mode' => 'supplier_provided', 'quantity_per_unit' => 1]);
+
+        $token = $preview($csv)->json('data.token');
+        $headers = ['Idempotency-Key' => (string) Str::uuid()];
+        $result = $this->postJson($bom.'/import', ['token' => $token], $headers)->assertOk()
+            ->assertJsonPath('data.items.0.supply_mode', 'factory_consumable')->json();
+        $this->postJson($bom.'/import', ['token' => $token], $headers)->assertOk()->assertExactJson($result);
+        $preview("material_code,quantity_per_unit\nSEAL,3\n")->assertJsonPath('data.rows.0.item.supply_mode', 'factory_consumable');
+    }
+
+    public function test_erp_bom_import_applies_only_valid_modes_and_blank_service_inputs_restore_tracking(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $template = $this->supplyTemplate();
+        $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'tracking_type' => 'none']);
+        $service = app(BomService::class);
+        $item = $service->addItem($template, ['material_id' => $material->id, 'quantity_per_unit' => 1, 'supply_mode' => '']);
+        $this->assertNull($item->fresh()->supply_mode);
+        $component = ['material_code' => $material->code, 'quantity_per_unit' => 2];
+        $import = fn (array $data) => app(BomImportService::class)->import([[
+            'product_type_code' => $template->productType->code, 'components' => [$data],
+        ]]);
+        $this->assertSame(1, $import($component + ['supply_mode' => 'supplier_provided'])['updated']);
+        $this->assertSame('supplier_provided', $item->fresh()->supply_mode);
+        $this->assertSame(1, $import($component + ['supply_mode' => 'invalid'])['updated']);
+        $this->assertSame('supplier_provided', $item->fresh()->supply_mode);
+        $this->assertSame(1, $import($component)['updated']);
+        $this->assertSame('supplier_provided', $item->fresh()->supply_mode);
+        $item = $service->updateItem($item, ['supply_mode' => '']);
+        $this->assertNull($item->supply_mode);
+        $this->assertSame('factory_consumable', $item->effectiveSupplyMode());
+    }
+
+    public function test_route_draft_inherits_only_explicit_non_binding_modes_and_exposes_sorted_template_references(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $template = $this->supplyTemplate();
+        $step = TemplateStep::factory()->create(['process_template_id' => $template->id, 'step_number' => 20]);
+        $revision = ProductRevision::factory()->released()->create([
+            'product_type_id' => $template->product_type_id, 'process_template_id' => $template->id,
+        ]);
+        $rows = [];
+        foreach (['GLUE' => 'factory_consumable', 'PUMP' => 'supplier_provided', 'VALVE' => 'factory_bind', 'BOLT' => null] as $code => $mode) {
+            $material = Material::factory()->create(['tenant_id' => $this->tenant->id, 'code' => $code, 'tracking_type' => 'batch']);
+            $template->bomItems()->create([
+                'material_id' => $material->id, 'quantity_per_unit' => 2, 'template_step_id' => $step->id,
+                'sort_order' => $code === 'BOLT' ? 0 : 1, 'supply_mode' => $mode,
+            ]);
+            $rows[] = ['id' => $material->id, 'code' => $code, 'step' => 20, 'qty' => 2];
+        }
+        $template->bomItems()->create([
+            'product_type_id' => ProductType::factory()->create(['tenant_id' => $this->tenant->id])->id, 'quantity_per_unit' => 1,
+        ]);
+        DB::table('execution_boms')->insert([
+            'product_revision_id' => $revision->id, 'source_ref' => 'ERP-SUPPLY', 'snapshot_at' => now(), 'materials' => Execution::json($rows),
+        ]);
+        $route = self::API."/routes/{$revision->id}";
+        $this->postJson($route.'/draft')->assertCreated()->assertJsonPath('data.design.source', 'erp')
+            ->assertJsonPath('data.design.bom.0.step_id', 'step_20')->assertJsonPath('data.design.bom.0.supply_mode', 'factory_consumable')
+            ->assertJsonPath('data.design.bom.1.supply_mode', 'supplier_provided')
+            ->assertJsonMissingPath('data.design.bom.2.supply_mode')->assertJsonMissingPath('data.design.bom.3.supply_mode');
+        foreach ([$route, $route.'/options'] as $url) {
+            $this->getJson($url)->assertOk()->assertJsonCount(4, 'data.template_bom')
+                ->assertJsonPath('data.erp_rows.0.template_supply_mode', 'factory_consumable')
+                ->assertJsonPath('data.erp_rows.1.template_supply_mode', 'supplier_provided')
+                ->assertJsonPath('data.erp_rows.2.template_supply_mode', 'factory_bind')
+                ->assertJsonPath('data.erp_rows.3.template_supply_mode', null)
+                ->assertJsonPath('data.template_bom.0.material_id', $rows[3]['id'])->assertJsonPath('data.template_bom.0.code', 'BOLT')
+                ->assertJsonPath('data.template_bom.0.tracking_type', 'batch')->assertJsonPath('data.template_bom.0.quantity_per_unit', '2.0000')
+                ->assertJsonPath('data.template_bom.0.step_number', 20)->assertJsonPath('data.template_bom.0.supply_mode', null)
+                ->assertJsonPath('data.template_bom.0.effective_supply_mode', 'factory_consumable')
+                ->assertJsonPath('data.template_bom.1.code', 'GLUE')->assertJsonPath('data.template_bom.2.supply_mode', 'supplier_provided');
+        }
+        $this->assertEquals($rows, json_decode(DB::table('execution_boms')->where('product_revision_id', $revision->id)->value('materials'), true));
+        $other = User::factory()->create(['tenant_id' => Tenant::factory()->create()->id])->givePermissionTo(Execution::ENGINEER);
+        $this->actingAs($other)->getJson($route.'/options')->assertNotFound();
+        $this->getJson($route)->assertNotFound();
+        $this->getJson(self::API."/templates/{$template->id}/bom")->assertNotFound();
     }
 
     public function test_session_authorization_scope_validation_and_soft_deletion_return_json_even_without_accept_header(): void
@@ -529,6 +713,7 @@ class MesEngineeringBffTest extends TestCase
     {
         return [
             'lines' => ['lines', ['name' => 'Updated line', 'description' => 'Updated line description']],
+            'materials' => ['materials', ['name' => 'Updated material', 'tracking_type' => 'serial']],
             'products' => ['products', ['name' => 'Updated product']],
             'capabilities' => ['capabilities', ['name' => 'Updated capability']],
         ];
@@ -831,6 +1016,13 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson(self::API."/routes/{$revisionId}/options")
             ->assertOk()
             ->assertJsonFragment(['id' => $station->id, 'line_id' => $line->id]);
+    }
+
+    private function supplyTemplate(): ProcessTemplate
+    {
+        return ProcessTemplate::factory()->create([
+            'tenant_id' => $this->tenant->id, 'product_type_id' => ProductType::factory()->create(['tenant_id' => $this->tenant->id])->id,
+        ]);
     }
 
     private function quickStartProduct(string $code): array

@@ -77,6 +77,7 @@ class BomImportRequest extends EngineeringRequest
             'step_number' => 'nullable|integer|between:1,2147483647',
             'per' => ['nullable', Rule::in(BomItem::PER)],
             'consumed_at' => 'nullable|in:start,during,end',
+            'supply_mode' => ['nullable', Rule::in(BomItem::SUPPLY_MODES)],
         ];
         foreach ($parsed['headers'] as $header) {
             $column = str_replace(' ', '_', mb_strtolower($header));
@@ -103,7 +104,7 @@ class BomImportRequest extends EngineeringRequest
                     $input[$column] = $row[$header];
                 }
             }
-            $validator = Validator::make($input, $rowRules);
+            $validator = Validator::make($input, $rowRules, BomItemRequest::MESSAGES);
             $errors = $validator->errors()->toArray();
 
             return [

@@ -22,6 +22,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - 管理员可在线编辑标签模板、选择打印字段、设置默认模板，并实时预览 PDF 样张。
 - 工程人员可在物料目录中编辑物料、启停或删除物料，并维护物料分类和计量单位别名。
 - 管理员可在回收站搜索并恢复误删记录。个人账号可在账号安全中自助启停双因素认证（2FA）和重新生成恢复码。
+- Template BOM rows and CSV imports now support supply and binding presets. ERP routes inherit explicit presets, and engineers can import template materials, quantities and matching steps into an empty trial BOM.
+- Internal and after-sales SN lookups show signed consumable batches separately from per-unit installations. Lot searches distinguish exact bindings from issue, receipt and work-order associations. After-sales batch details omit voucher numbers and employee names.
+- Internal component SN lookup shows the purchase lot, installation and removal history, and links to the affected units and work orders. Received parts without bindings have a distinct status.
+- MES v2 lets engineers edit material tracking and apply suggested BOM classifications in bulk. Voucher and signing badges distinguish core parts requiring an SN scan from general materials issued without per-unit binding. Terminals now show each purchased part’s SN in the installation record.
+- 新增[虚拟线边仓与一键余料统计](docs/mes-v2-api-contract.md#虚拟线边仓与一键余料统计)。签收、退料、工序首次完工倒冲和受控部件装拆按业务规则自动记账。可按产线查询余料和高值物料，单独查看在库预装件，导出 XLSX 或 CSV，并在项目收尾时分批录入盘点结果。线边台账独立于实体仓库存和 ERP 凭证。
+- 工位和流转卡支持四位小数用料、代料审批和误绑撤销。仓库可查看每笔签收的可退数量，核销或退料后可按剩余需求补发。
+- 流转卡支持恢复作业、分步回扫最终 SN、封箱后上托、移出整机和作废空箱。内部追溯可展开实际用料树。
+- 坏件单可作废、关联已装新件并选择复检依据关闭。质检员可登记 IPQC 复检、按审批让步解冻，或在 FQC 终检时打回返工。
 - 计划员可为工单关联 ERP 项目和多个任务号。仓库可按整单或任务预览、打印和导出备料清单。ERP 已出库批次回传后可在线边扫码签收，避免重复扣库。详见[操作指南](docs/erp-warehouse-handoff-guide.md)和 [API 契约](docs/mes-v2-api-contract.md#erp-preparation-and-warehouse-handoff)。
 - Work orders support ERP projects and multiple jobs. Warehouse staff can preview, print and export preparation lists. Imported ERP issues enter the line-side receipt queue without a second inventory deduction.
 - 工位终端常驻显示 SOP 分栏，操作员可边作业边查看指导图。点开缩略图后，可在灯箱中缩放、拖动和切换原图。
@@ -53,6 +61,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- 交接班后，参与录入的任一操作员均可签署自检。互检与主管签核须由不同人员完成，且均不得由自检录入人代签。终端在发起互检核验前检查检验值、照片和签名人资格。
+- 电子流转卡允许使用本人会话、密码或 PIN 互检，无工牌账号无需刷卡。终端切换检验表时关闭上一张表的签名窗口。
+- 流转卡扫码传图后自动提示照片已收到。流转卡和工位终端会提示本机地址无法供手机访问。手机端尝试将不支持的照片转换为 JPEG，失败时提示如何调整相机格式。
+- 检验表设计器标明遗留单项签名策略。应用快捷方式改为中文并指向生产工单和生产总览。
 - 计划员可从生产计划打开发料单，粘贴用顿号分隔的 ERP 任务号。备料清单导出按钮按权限显示，打印长清单时可跨页。发料单会标明 ERP 自动发料。
 - 库存单据自动编号按租户、前缀和年份取最大纯数字流水号，忽略带后缀的单号，补录较小单号不会导致回退，遇到冲突时递增重试。
 - 非计时包装工序的作业权随在岗操作人和终端会话锁定，避免其他终端扫码抢占。封箱或封托后须由原操作人在本机回扫实物 SN，再扫库位入库。

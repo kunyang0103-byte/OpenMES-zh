@@ -105,6 +105,9 @@ class ProcessInspectionService
                 $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
                 app(StepCrew::class)->assertStepCrewReady($unit, $card, $frozen, $actor, $shiftSupport);
             }
+            // Only the terminal owner can submit self-inspection values during a handover.
+            $canAdopt = $shiftSupport && ! $ipqc && in_array('self', InspectionDefinition::roles($sheet), true)
+                && ! $this->active(self::SIGNATURES, [...$key, 'role_type' => 'self'])->exists();
             $changed = [];
             $ids = [];
             foreach ($values as $entry) {
@@ -124,7 +127,9 @@ class ProcessInspectionService
                 }
                 $row = DB::table(self::RESULTS)->where($location)->first();
                 $measurementChanged = ! $row || $row->invalidated_at !== null || $this->storedDecimal($row) !== $numeric || $row->text_value !== $text;
-                if (! $measurementChanged && $row->note === $note) {
+                $takeover = $canAdopt && ! $measurementChanged && $verdict !== 'pending'
+                    && (int) $row->recorded_by !== $actor->id;
+                if (! $measurementChanged && ! $takeover && $row->note === $note) {
                     continue;
                 }
                 $data = ['numeric_value' => $numeric, 'text_value' => $text, 'verdict' => $verdict, 'note' => $note,
@@ -132,7 +137,7 @@ class ProcessInspectionService
                     'spec_min_inclusive' => $item['min_inclusive'] ?? true, 'spec_max_inclusive' => $item['max_inclusive'] ?? true,
                     'standard_text' => $item['standard'] ?? null, 'method_tool' => $item['method'] ?? null, 'category' => $item['category'] ?? null,
                     'invalidated_at' => null, 'updated_at' => now()];
-                if ($measurementChanged) {
+                if ($measurementChanged || $takeover) {
                     $data += ['recorded_by' => $actor->id, 'recorded_at' => now()];
                     if (! $ipqc && ($item['ipqc_verify'] ?? false)) {
                         $this->active(self::RESULTS, [...$itemKey, 'inspector_role' => 'ipqc'])
@@ -253,19 +258,23 @@ class ProcessInspectionService
         });
     }
 
-    public function computeDigest(object $card, int $step, int $cycle, string $actionId): string
+    public function computeDigest(object $card, int $step, int $cycle, string $actionId, bool $selfOnly = false): string
     {
         $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => $cycle, 'action_id' => $actionId];
         $results = $this->active(self::RESULTS, $key)->orderBy('item_id')->orderBy('inspector_role')
             ->get(['item_id', 'numeric_value', 'numeric_value_scaled', 'text_value', 'note', 'verdict', 'recorded_by', 'inspector_role']);
         $evidence = $this->active(self::EVIDENCE, $key)->orderBy('item_id')->orderBy('sha256')->get(['item_id', 'sha256']);
 
-        return $this->digestFromRows($results, $evidence);
+        return $this->digestFromRows($results, $evidence, $selfOnly);
     }
 
     /** Rows must have the same database ordering as computeDigest, including within each sheet. */
-    public function digestFromRows(Collection $results, Collection $evidence): string
+    public function digestFromRows(Collection $results, Collection $evidence, bool $selfOnly = false): string
     {
+        // Evidence belongs to the sheet. Only result rows carry an inspector role.
+        if ($selfOnly) {
+            $results = $results->whereStrict('inspector_role', 'self');
+        }
         $values = $results->values()->map(fn ($row) => [
             $row->item_id, $this->storedDecimal($row), $row->text_value, $row->note, $row->verdict, (int) $row->recorded_by,
             ...($row->inspector_role === 'self' ? [] : [$row->inspector_role]),
@@ -275,11 +284,11 @@ class ProcessInspectionService
         return hash('sha256', Execution::json([$values, $photos]));
     }
 
-    public function sheetDigests(object $card, int $step, int $cycle, array $actions): array
+    public function sheetDigests(object $card, int $step, int $cycle, array $actions, bool $selfOnly = false): array
     {
         $digests = [];
         foreach (self::sheets($actions) as $action) {
-            $digests[$action['id']] = $this->computeDigest($card, $step, $cycle, $action['id']);
+            $digests[$action['id']] = $this->computeDigest($card, $step, $cycle, $action['id'], $selfOnly);
         }
 
         return $digests;
@@ -303,19 +312,13 @@ class ProcessInspectionService
             [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $actionId, $station, $actor, $shiftSupport,
                 mutual: $role === 'mutual', independentRole: $role === 'supervisor' ? $role : null);
             Execution::require(in_array($role, InspectionDefinition::roles($sheet), true), __('This inspection does not require that signature.'));
-            $gate = $this->evaluateGate($card, $step, $cycle, [['kind' => InspectionDefinition::KIND, 'id' => $actionId, 'parameters' => $sheet]]);
-            Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
-                && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
-                __('Complete the inspection values and verify the photos before signing.'));
-            $selfRecorders = $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
-                ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
+            $selfRecorders = $this->requireCompleteSheet($card, $sheet, $key);
             $signer = $actor;
             $method = $credentials['quality_method'] ?? 'session';
             $digest = $this->computeDigest($card, $step, $cycle, $actionId);
             if ($role === 'self') {
-                Execution::require($method === 'session' && $selfRecorders === [$actor->id], __('The inspector who recorded the sheet must sign the self-check.'));
+                Execution::require($method === 'session' && $selfRecorders !== [] && in_array($actor->id, $selfRecorders, true), __('The inspector who recorded the sheet must sign the self-check.'));
             } elseif ($role === 'supervisor') {
-                abort_if(in_array($actor->id, $selfRecorders, true), 403, __('The supervisor must differ from every self-inspection recorder.'));
                 abort_if(isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $actor->id, 403);
                 $verifier = app(UnitQualitySignature::class);
                 $signer = match ($method) {
@@ -325,15 +328,17 @@ class ProcessInspectionService
                     default => throw ValidationException::withMessages(['quality_method' => __('Select a supported signature method.')]),
                 };
                 abort_unless($signer->id === $actor->id, 403);
+                abort_if(in_array($signer->id, $selfRecorders, true), 403, __('The supervisor must differ from every self-inspection recorder.'));
+                abort_if(in_array($signer->id, $this->activeSignerIds($key, 'mutual'), true), 403, __('The supervisor must differ from the mutual checker.'));
             } elseif ($terminal) {
-                $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
+                $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials, $selfRecorders);
                 app(UnitQualitySignature::class)->verifyTerminalInspection($terminal, $actor, $signer,
                     $this->mutualSubject($card, $step, $cycle, $actionId, $digest), $credentials);
             } else {
                 $signer = $this->mutualSigner($unit, $card, $step, $sheet, $station, $actor, $method, $credentials, $shiftSupport);
             }
             if ($role === 'mutual') {
-                Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
+                $this->requireIndependentMutualSigner($signer, $key, $selfRecorders);
             }
             $badge = $role === 'mutual' ? UnitQualitySignature::badgeStamp($signer) : [];
             $signature = $this->active(self::SIGNATURES, [...$key, 'role_type' => $role]);
@@ -354,12 +359,44 @@ class ProcessInspectionService
 
     public function prepareTerminalMutualSignature(SerialUnit $unit, int $step, int $cycle, string $action, StationTerminal $terminal, User $actor, array $credentials): array
     {
-        [$card, $sheet] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
+        [$card, $sheet, $key] = $this->context($unit, $step, $cycle, $action, $terminal->workstation_id, $actor, shiftSupport: true, mutual: true);
         Execution::require(in_array('mutual', InspectionDefinition::roles($sheet), true), __('This inspection does not require a mutual signature.'));
-        $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials);
+        $selfRecorders = $this->requireCompleteSheet($card, $sheet, $key);
+        $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet, $terminal, $actor, $credentials, $selfRecorders);
+        $this->requireIndependentMutualSigner($signer, $key, $selfRecorders);
         $subject = $this->mutualSubject($card, $step, $cycle, $action, $this->computeDigest($card, $step, $cycle, $action));
 
         return app(UnitQualitySignature::class)->prepareTerminalInspection($terminal, $actor, $signer, $subject);
+    }
+
+    private function requireCompleteSheet(object $card, array $sheet, array $key): array
+    {
+        $gate = $this->evaluateGate($card, $key['step_no'], $key['cycle'], [
+            ['kind' => InspectionDefinition::KIND, 'id' => $key['action_id'], 'parameters' => $sheet],
+        ]);
+        Execution::require($gate['missing_items'] === [] && $gate['missing_ipqc_items'] === []
+            && $gate['missing_photos'] === [] && $gate['invalid_evidence'] === [],
+            __('Complete the inspection values and verify the photos before signing.'));
+
+        return $this->selfRecorders($key);
+    }
+
+    private function selfRecorders(array $key): array
+    {
+        return $this->active(self::RESULTS, [...$key, 'inspector_role' => 'self'])->where('verdict', '!=', 'pending')
+            ->distinct()->pluck('recorded_by')->map(fn ($id) => (int) $id)->all();
+    }
+
+    private function activeSignerIds(array $key, string $roleType): array
+    {
+        return $this->active(self::SIGNATURES, [...$key, 'role_type' => $roleType])
+            ->pluck('signer_id')->map(fn ($id) => (int) $id)->all();
+    }
+
+    private function requireIndependentMutualSigner(User $signer, array $key, array $selfRecorders): void
+    {
+        Execution::require($selfRecorders !== [] && ! in_array($signer->id, $selfRecorders, true), __('The mutual checker must be a different person from every recorder.'));
+        abort_if(in_array($signer->id, $this->activeSignerIds($key, 'supervisor'), true), 403, __('The mutual checker must differ from the supervisor.'));
     }
 
     public function authorizeTerminalMutualReplay(SerialUnit $unit, int $step, string $action, StationTerminal $terminal, User $actor, array $credentials): void
@@ -368,7 +405,10 @@ class ProcessInspectionService
         $frozen = Execution::unitStep(Execution::plan($card->release_id), $step);
         $sheet = collect(self::sheets(StationActionSequence::actions($frozen)))->firstWhere('id', $action);
         abort_unless($sheet && in_array('mutual', InspectionDefinition::roles($sheet['parameters']), true), 403);
-        $this->terminalMutualSigner($unit, $card, $step, $sheet['parameters'], $terminal, $actor, $credentials);
+        $key = ['card_id' => $card->id, 'step_no' => $step, 'cycle' => Execution::stepCycle($card, $step), 'action_id' => $action];
+        $selfRecorders = $this->selfRecorders($key);
+        $signer = $this->terminalMutualSigner($unit, $card, $step, $sheet['parameters'], $terminal, $actor, $credentials, $selfRecorders);
+        $this->requireIndependentMutualSigner($signer, $key, $selfRecorders);
     }
 
     private function mutualSubject(object $card, int $step, int $cycle, string $action, string $digest): array
@@ -377,10 +417,11 @@ class ProcessInspectionService
             'step' => $step, 'cycle' => $cycle, 'action' => $action, 'role' => 'mutual', 'digest' => $digest];
     }
 
-    private function terminalMutualSigner(SerialUnit $unit, object $card, int $step, array $sheet, StationTerminal $terminal, User $actor, array $credentials): User
+    private function terminalMutualSigner(SerialUnit $unit, object $card, int $step, array $sheet, StationTerminal $terminal, User $actor, array $credentials, array $selfRecorders = []): User
     {
         $signer = app(UnitQualitySignature::class)->verifyBadge($actor, $credentials['badge_code'] ?? '');
-        abort_if($signer->id === $actor->id || (isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $signer->id), 403);
+        abort_if(isset($credentials['signer_id']) && (int) $credentials['signer_id'] !== $signer->id, 403);
+        abort_if($signer->id === $actor->id && in_array($actor->id, $selfRecorders, true), 403);
         $this->qualifyMutualSigner($unit, $card, $step, $sheet, $terminal->workstation_id, $signer, shiftSupport: true);
 
         return $signer;
@@ -452,7 +493,7 @@ class ProcessInspectionService
             return [];
         }
         $actions = StationActionSequence::actions(Execution::unitStep(Execution::plan($card->release_id), $step));
-        $digest = $this->concessionDigest($hold, $cycle, $this->sheetDigests($card, $step, $cycle, $actions));
+        $digest = $this->concessionDigest($hold, $cycle, $this->sheetDigests($card, $step, $cycle, $actions, selfOnly: true));
         $signed = DB::table('execution_signatures')->where([
             'action' => 'clear-hold', 'card_id' => $card->id, 'hold_id' => $hold->id, 'user_id' => $hold->concession_approved_by,
             'payload_digest' => $digest,
@@ -587,7 +628,8 @@ class ProcessInspectionService
     public function streamEvidence(int $id, User $actor, ?Workstation $station = null): Response
     {
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::QUALITY)
-            || Execution::can($actor, Execution::SUPERVISE), 403);
+            || Execution::can($actor, Execution::SUPERVISE)
+            || (Execution::can($actor, Execution::FINAL) && $actor->can('view work orders')), 403);
         $evidence = DB::table(self::EVIDENCE)->where('tenant_id', $actor->tenant_id)->where('id', $id)->firstOrFail();
         $unit = SerialUnit::where('tenant_id', $actor->tenant_id)->findOrFail($evidence->serial_unit_id);
         $order = Execution::order($unit->work_order_id, $actor, lock: false, shiftSupport: $station !== null);
@@ -597,10 +639,15 @@ class ProcessInspectionService
             abort_unless((int) $card->id === (int) $evidence->card_id, 404);
             $step = collect(Execution::unitSteps(Execution::plan($card->release_id)))->firstWhere('number', (int) $evidence->step_no);
             $assignments = app(StationAssignments::class);
-            abort_unless($step && (int) $evidence->cycle > 0 && (int) $evidence->cycle <= Execution::stepCycle($card, $step['number'])
-                && $assignments->atCycle($card, $step, (int) $evidence->cycle) === $station->id, 404);
+            $cycle = (int) $evidence->cycle;
+            abort_unless($step && $cycle > 0 && $cycle <= Execution::stepCycle($card, $step['number']), 404);
+            $historical = $cycle < Execution::stepCycle($card, $step['number']);
+            $actual = $historical && isset($step['stations'])
+                ? DB::table('execution_station_claims')->where(['card_id' => $card->id, 'step_no' => $step['number'], 'cycle' => $cycle])->value('workstation_id')
+                : $assignments->atCycle($card, $step, $cycle);
+            abort_unless((int) $actual === $station->id, 404);
             try {
-                $assignments->qualify($order, $step, $station->id, $actor, shiftSupport: true);
+                $assignments->qualify($order, $step, $station->id, $actor, shiftSupport: true, requireCraft: false, requireCertifications: false);
             } catch (ValidationException) {
                 abort(403, 'This station qualification is no longer valid.');
             }
@@ -646,6 +693,24 @@ class ProcessInspectionService
         }
 
         return $file;
+    }
+
+    public function ipqcRecords(object $card, User $actor, bool $newestFirst = false): Collection
+    {
+        $query = DB::table('execution_ipqc')->where('card_id', $card->id);
+        $records = ($newestFirst ? $query->orderByDesc('id') : $query->orderBy('step_no')->orderBy('cycle')->orderBy('id'))
+            ->get(['id', 'step_no', 'cycle', 'passed', 'observations', 'inspector_id', 'created_at']);
+        if ($records->isEmpty()) {
+            return $records;
+        }
+        $names = User::where('tenant_id', $actor->tenant_id)->withTrashed()
+            ->whereIn('id', $records->pluck('inspector_id')->unique())->pluck('name', 'id');
+
+        return $records->map(fn ($row) => [
+            'id' => $row->id, 'step_no' => (int) $row->step_no, 'cycle' => (int) $row->cycle, 'passed' => (bool) $row->passed,
+            'observations' => $row->observations, 'inspector_id' => (int) $row->inspector_id,
+            'inspector_name' => $names->get($row->inspector_id), 'created_at' => $row->created_at,
+        ]);
     }
 
     public function getSheetState(object $card, int $step, int $cycle): array

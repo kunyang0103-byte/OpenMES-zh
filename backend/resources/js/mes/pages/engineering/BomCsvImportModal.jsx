@@ -8,8 +8,8 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import { ENGINEERING_API, EngineeringError, useEngineeringMutation } from './MaterialsDrawer.jsx';
 
-const sampleHeader = 'material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,notes';
-const sample = `${sampleHeader}\r\nMAT-001,,2,0,10,unit,\r\n,SUB-001,1,0,,unit,\r\n`;
+const sampleHeader = 'material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes';
+const sample = `${sampleHeader}\r\nMAT-001,,2,0,10,unit,factory_consumable,\r\n,SUB-001,1,0,,unit,,\r\n`;
 const actions = {
     create: { label: '有效 · 新增', tone: 'ok' },
     update: { label: '有效 · 更新', tone: 'info' },
@@ -23,7 +23,15 @@ const errorFields = {
     scrap_percentage: '损耗率',
     step_number: '工序编号',
     template_step_id: '模板工序',
+    supply_mode: '供料与绑定方式',
 };
+
+export function SupplyModeBadge({ mode }) {
+    if (mode === 'factory_bind') return <Badge tone="teal">核心件 · 逐台绑码</Badge>;
+    if (mode === 'factory_consumable') return <Badge tone="neutral">一般件 · 发料免绑码</Badge>;
+    if (mode === 'supplier_provided') return <Badge tone="info">供应商随件 · 免发料</Badge>;
+    return '自动';
+}
 
 export default function BomCsvImportModal({ open, onClose, templateId, materials, products, steps, onImported }) {
     const mutation = useEngineeringMutation();
@@ -92,6 +100,7 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
         { key: 'step', label: '工序', sortable: false, render: ({ item }) => (
             steps.find(({ id }) => id === item?.template_step_id)?.number ?? item?.template_step_id ?? '—'
         ) },
+        { key: 'supply_mode', label: '供料与绑定', sortable: false, render: ({ item }) => item ? <SupplyModeBadge mode={item.supply_mode} /> : '—' },
         { key: 'errors', label: '错误详情', sortable: false, render: ({ errors }) => (
             Object.entries(errors ?? {}).map(([field, messages]) => (
                 <p key={field} className="text-sm text-red-800">{errorFields[field] ?? field} · {messages.join('；')}</p>
@@ -107,7 +116,7 @@ export default function BomCsvImportModal({ open, onClose, templateId, materials
                     {receipt ? (
                         <InlineAlert tone="ok" title="导入已完成">新增 {receipt.created} 行，更新 {receipt.updated} 行。</InlineAlert>
                     ) : <>
-                        <p className="mes-muted text-sm">每行填写物料编码或子产品编码之一。工序编号可留空，填写时须对应当前模板的工序。</p>
+                        <p className="mes-muted text-sm">每行填写物料编码或子产品编码之一。工序编号可留空，填写时须对应当前模板的工序。供料与绑定方式留空时，新增行按物料属性自动归类，更新行沿用原设置。</p>
                         <a className="mes-button mes-button--secondary w-fit"
                             href={`data:text/csv;charset=utf-8,${encodeURIComponent(sample)}`} download="模板BOM示例.csv">
                             下载示例 CSV

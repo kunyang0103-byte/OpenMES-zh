@@ -1,7 +1,7 @@
 {
     "name": "AxisOne Skip",
     "short_name": "AxisOne Skip",
-    "description": "Manufacturing Execution System",
+    "description": "制造执行系统",
     "start_url": "/",
     "display": "standalone",
     "background_color": "#0f2740",
@@ -23,14 +23,14 @@
     ],
     "shortcuts": [
         {
-            "name": "Work Orders",
-            "url": "/admin/work-orders",
-            "description": "View work orders"
+            "name": "生产工单",
+            "url": "/mes/orders",
+            "description": "查看生产工单"
         },
         {
-            "name": "Dashboard",
-            "url": "/admin/dashboard",
-            "description": "Go to dashboard"
+            "name": "生产总览",
+            "url": "/mes",
+            "description": "查看生产总览"
         }
     ],
     "categories": ["productivity", "business"]

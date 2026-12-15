@@ -42,6 +42,26 @@ async function find(selector) {
 }
 
 describe('MES navigation', () => {
+    it.each(['execution.operate', 'execution.material_sign', 'execution.supervise', 'view work orders',
+        'create work orders', 'edit work orders', 'manage system settings'])('opens the lineside warehouse for %s', async (grant) => {
+        await mount('/mes/lineside', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
+            ? { user: { id: 1, account_type: 'user' }, permissions: [grant] }
+            : { warehouses: [] } }) });
+        expect((await find('main h1')).textContent).toBe('线边仓');
+        const link = await find('.mes-sidebar a[href="/mes/lineside"][aria-current="page"]');
+        expect(link.closest('.mes-nav-group').querySelector('button').title).toBe('现场执行');
+        expect(fetch.mock.calls.map(([path]) => path)).toContain('/api/mes/v1/lineside/warehouses');
+    });
+
+    it.each([['workstation', '*'], ['user', 'execution.engineer']])('blocks lineside requests for %s with %s', async (account_type, grant) => {
+        await mount('/mes/lineside', [], { fetcher: async () => Response.json({
+            data: { user: { id: 1, account_type }, permissions: [grant] },
+        }) });
+        expect((await find('main .mes-alert')).textContent).toContain('无权访问');
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(container.querySelector('nav a[href="/mes/lineside"]')).toBeNull();
+    });
+
     it('uses the AxisOne Skip lockup and collapsed sidebar mark', async () => {
         await mount('/mes/engineering/products', ['execution.engineer']);
         const logo = await find('.mes-sidebar .mes-brand__full img[alt="AxisOne Skip"]');

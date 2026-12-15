@@ -17,6 +17,8 @@ Route::prefix('station-terminal')->name('station-terminal.')->controller(Station
         Route::get('work', 'work')->name('work');
         Route::post('scan', 'scan')->name('scan');
         Route::post('action', 'action')->name('action');
+        Route::post('exceptions', 'openException')->name('exceptions.open');
+        Route::post('exceptions/{exception}/resolve', 'resolveException')->whereNumber('exception')->name('exceptions.resolve');
         Route::post('crew-checkin', 'crew')->name('crew-checkin');
         Route::post('crew-checkout', 'crew')->name('crew-checkout');
         Route::prefix('material-sign')->name('material-sign.')->controller(StationMaterialSignController::class)->group(function () {

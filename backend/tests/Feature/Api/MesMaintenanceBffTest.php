@@ -221,6 +221,31 @@ class MesMaintenanceBffTest extends TestCase
         $this->getJson(self::API.'/events?status=unknown')->assertUnprocessable();
     }
 
+    public function test_maintenance_audits_without_a_session_follow_the_target_owner(): void
+    {
+        $tenant = Tenant::factory()->create()->id;
+        $line = Line::factory()->create(['tenant_id' => $tenant]);
+        $station = Workstation::factory()->create(['line_id' => $line->id]);
+        $assignee = User::factory()->create(['tenant_id' => $tenant]);
+        $targets = [
+            [['line_id' => $line->id], $tenant],
+            [['workstation_id' => $station->id], $tenant],
+            [['assigned_to_id' => $assignee->id], $tenant],
+            [[], null],
+        ];
+        foreach ([$tenant, 0, null] as $index => $key) {
+            $type = WorkstationType::factory()->create(['tenant_key' => $key]);
+            $tool = Tool::create(['code' => 'AUDIT-'.$index, 'name' => '量具', 'workstation_type_id' => $type->id]);
+            $targets[] = [['tool_id' => $tool->id], $key ?: null];
+        }
+        foreach ($targets as [$links, $owner]) {
+            $event = MaintenanceEvent::create($this->event() + $links);
+            $this->assertDatabaseHas('audit_logs', [
+                'entity_type' => MaintenanceEvent::class, 'entity_id' => $event->id, 'action' => 'created', 'tenant_id' => $owner,
+            ]);
+        }
+    }
+
     public function test_only_organization_owned_types_and_unambiguously_owned_records_are_visible_and_generated(): void
     {
         $tenant = Tenant::factory()->create()->id;

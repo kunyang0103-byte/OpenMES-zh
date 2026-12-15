@@ -27,6 +27,9 @@ class MaterialMasterController extends Controller
 
         return $this->writeUnique('code', '该物料编码已存在。', function () use ($tenantId, $material, $data) {
             $row = Material::where('tenant_id', $tenantId)->lockForUpdate()->findOrFail($material);
+            if (array_key_exists('unit_of_measure', $data) && blank($data['unit_of_measure'])) {
+                $data['unit_of_measure'] = $row->unit_of_measure ?: 'pcs';
+            }
             if (isset($data['material_type_id'])) {
                 // Keep a concurrent hard delete from invalidating the validated reference.
                 $type = MaterialType::availableTo($tenantId)->sharedLock()->find($data['material_type_id']);

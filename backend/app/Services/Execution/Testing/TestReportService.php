@@ -11,6 +11,7 @@ use App\Services\Execution\ShiftSupport;
 use App\Services\Execution\StationActionSequence;
 use App\Services\Execution\StationAssignments;
 use App\Services\Execution\StationQualifications;
+use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\TestLog\TestLogImporter;
 use App\Services\Traceability\TestLog\TestRun;
@@ -386,16 +387,19 @@ class TestReportService
         Execution::require($step && $step['test'] && TestReportPolicy::configured($step), '该台当前没有已配置的测试任务。');
         $blocker = Execution::orderBlocker($unit->workOrder);
         Execution::require($blocker === null, $blocker ?? '');
+        $rework = Execution::openRework($card);
+        if ($rework) {
+            Execution::require($rework->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $rework, $number), '请先完成本台的返工作业，再办理复测。');
+            app(UnitProductionService::class)->assertAvailable($unit, $card, $plan, $step, $actor);
+        }
         Execution::require(! $card->fqc_at && ! $unit->packed_at && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
-            && ! Execution::holds($card)->where('kind', '!=', 'test')->exists() && empty($unit->extra_data['hold']), '该台已放行或仍有其他质量冻结。');
+            && ($rework || ! Execution::holds($card)->where('kind', '!=', 'test')->exists()) && empty($unit->extra_data['hold']), '该台已放行或仍有其他质量冻结。');
         if (isset($step['stations'])) {
             app(StationAssignments::class)->at($unit, $card, $step, $actor, $station, true, requireCraft: false);
         } else {
             Execution::require($station === $step['station'], '任务与测试工位不符。');
             Execution::qualify($actor, $station, true, $step['capability_id'] ?? null);
         }
-        $rework = Execution::openRework($card);
-        Execution::require(! $rework || ($rework->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $rework, $number)), '请先完成本台的返工作业，再办理复测。');
         app(StationActionSequence::class)->assertReady($unit, $card, $step, 'device_test');
         if ($step['timed'] && StationActionSequence::actions($step) === []) {
             Execution::require(StationActionSequence::pass($card, $step)->whereNotNull('started_at')->exists(), '请先登记本工位开工。');
@@ -469,7 +473,7 @@ class TestReportService
                 }
             });
         $rows = $query->orderByDesc('r.id')->limit(50)->get(['r.id', 'r.task_id', 'r.run_key', 'r.source', 'r.intake', 'r.status', 'r.filename',
-            'r.reason', 'r.comparison', 'r.attached_at', 'r.workstation_id', 'a.name as attached_by'])->map(function ($row) use ($actor, $task, $bench, $qualified, $pendingQualified) {
+            'r.reason', 'r.comparison', 'r.failure_hold_id', 'r.reviewed_at', 'r.attached_at', 'r.workstation_id', 'a.name as attached_by'])->map(function ($row) use ($actor, $task, $bench, $qualified, $pendingQualified) {
                 $row->comparison = json_decode($row->comparison ?? 'null', true);
                 $row->can_download_original = $this->canDownloadOriginal($actor, $bench, $row->task_id ? $task : null,
                     $row->task_id ? $qualified : $pendingQualified);

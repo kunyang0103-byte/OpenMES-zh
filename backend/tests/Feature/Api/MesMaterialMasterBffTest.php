@@ -99,6 +99,24 @@ class MesMaterialMasterBffTest extends TestCase
         $this->postJson($url, ['alias' => 'reel pack.', 'unit' => '箱'])->assertCreated();
     }
 
+    public function test_partial_material_updates_preserve_units_and_repair_blank_legacy_units(): void
+    {
+        $this->actingAs($this->editor(null));
+        $row = Material::factory()->create(['unit_of_measure' => '卷', 'default_scrap_percentage' => '2.50']);
+        $url = self::API.'/materials/'.$row->id;
+
+        $this->putJson($url, ['tracking_type' => 'serial'])->assertOk()->assertJsonPath('data.unit_of_measure', '卷');
+        foreach ([null, '', '  '] as $unit) {
+            $this->patchJson($url, ['unit_of_measure' => $unit])->assertOk()
+                ->assertJsonPath('data.unit_of_measure', '卷')->assertJsonPath('data.tracking_type', 'serial')
+                ->assertJsonPath('data.default_scrap_percentage', '2.50');
+        }
+        $this->assertSame('卷', $row->refresh()->unit_of_measure);
+        $row->update(['unit_of_measure' => '']);
+        $this->putJson($url, ['unit_of_measure' => null])->assertOk()->assertJsonPath('data.unit_of_measure', 'pcs');
+        $this->assertSame('pcs', $row->refresh()->unit_of_measure);
+    }
+
     public function test_invalid_writes_and_filters_are_rejected(): void
     {
         $this->actingAs($this->editor(null));

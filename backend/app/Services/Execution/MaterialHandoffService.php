@@ -152,6 +152,22 @@ class MaterialHandoffService
         return DB::table('execution_transfers')->where('id', $id)->firstOrFail();
     }
 
+    /** 发料事务内仅对免产线签收明细调用，单据汇总由调用方统一刷新。 */
+    public function autoSign(WorkOrder $order, int $id, ?User $actor = null): void
+    {
+        $row = DB::table('execution_transfers')->where('work_order_id', $order->id)->where('id', $id)->lockForUpdate()->firstOrFail();
+        if ($row->signed_at !== null) {
+            return;
+        }
+        Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists(), '发料库存单据尚未过账，无法自动签收。');
+        Execution::require(ExecutionMaterialVoucherLine::where('tenant_id', $order->tenant_id)->whereKey($row->voucher_line_id)
+            ->where('requires_line_sign', false)->exists(), '该物料须由产线人员签收。');
+        DB::table('execution_transfers')->where('id', $id)->update([
+            'received_qty' => $row->quantity, 'signed_by' => $actor?->id, 'signed_at' => now(), 'auto_signed' => true,
+        ]);
+        app(LinesideWarehouseService::class)->transfer($order, $id, $row->quantity, $actor);
+    }
+
     public function sign(WorkOrder $order, int $id, string $code, float $qty, User $actor): void
     {
         Execution::authorize($actor, Execution::MATERIAL_SIGN);
@@ -170,6 +186,9 @@ class MaterialHandoffService
         $this->verifyReceiptRevision($lot, $row);
         DB::table('execution_transfers')->where('id', $id)->update(['received_qty' => $qty, 'signed_by' => $actor->id, 'signed_at' => now()]);
         app(MaterialVoucherService::class)->syncTransfer($order, $row, $actor);
+        if ($qty > 0) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor);
+        }
     }
 
     public function adjustDiscrepancy(WorkOrder $order, int $id, string $code, float $qty, string $ref, string $reason, User $actor, bool $writeOff): void
@@ -197,6 +216,9 @@ class MaterialHandoffService
             'reference' => $ref, 'reason' => $reason, 'recorded_by' => $actor->id, 'created_at' => now()]);
         DB::table('execution_transfers')->where('id', $id)->increment($writeOff ? 'written_off_qty' : 'supplemented_qty', $qty);
         app(MaterialVoucherService::class)->syncTransfer($order, $row, $writeOff ? null : $actor);
+        if (! $writeOff) {
+            app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor, 'receive_supplement', $ref, $reason);
+        }
     }
 
     public function transferQuantities(object $row): array
@@ -254,17 +276,33 @@ class MaterialHandoffService
             ->where('t.work_order_id', $orderId)->where('d.status', StockDocument::STATUS_POSTED);
     }
 
+    private function signedBindingTransfers(int $orderId): Builder
+    {
+        return $this->postedTransfers($orderId)->whereNotNull('t.signed_at')
+            ->leftJoin('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
+            ->where(fn ($q) => $q->whereNull('vl.id')->orWhere('vl.is_consumable', false));
+    }
+
     public function signedLots(int $orderId): Collection
     {
-        return $this->postedTransfers($orderId)->whereNotNull('t.signed_at')->whereNull('t.substitute_approval_id')->groupBy('t.material_lot_id')
+        return $this->signedBindingTransfers($orderId)->whereNull('t.substitute_approval_id')->groupBy('t.material_lot_id')
             ->selectRaw('t.material_lot_id, sum('.self::SIGNED_QUANTITY.') as qty')->pluck('qty', 'material_lot_id');
     }
 
     public function signedSubstitutes(int $orderId): Collection
     {
-        return $this->postedTransfers($orderId)->whereNotNull('t.signed_at')->whereNotNull('t.substitute_approval_id')
+        return $this->signedBindingTransfers($orderId)->whereNotNull('t.substitute_approval_id')
             ->groupBy('t.release_id', 't.material_lot_id', 't.substitute_approval_id')
             ->selectRaw('t.release_id, t.material_lot_id, t.substitute_approval_id, sum('.self::SIGNED_QUANTITY.') as qty')->get();
+    }
+
+    public function signedReplacements(int $orderId, array $caseIds): Collection
+    {
+        // Combine fractional top-ups from the same source before projecting substitute quantities.
+        return $this->signedBindingTransfers($orderId)->whereIn('t.replacement_case_id', $caseIds)
+            ->groupBy('t.replacement_case_id', 't.release_id', 't.material_lot_id', 't.substitute_approval_id')
+            ->selectRaw('t.replacement_case_id, t.release_id, t.material_lot_id, t.substitute_approval_id, sum('.self::SIGNED_QUANTITY.') as qty')
+            ->get();
     }
 
     private function verifyReceiptRevision(MaterialLot $lot, object $row): void
@@ -281,32 +319,55 @@ class MaterialHandoffService
             'id' => $case->card_id, 'work_order_id' => $order->id, 'release_id' => $releaseId, 'serial_unit_id' => $case->serial_unit_id,
         ])->whereNull('completed_at')->exists();
         $unit = $case->serialUnit()->where('tenant_id', $order->tenant_id)->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)->exists();
-        Execution::require($case->quarantine_scanned_at && $card && $unit, 'The bad part must be quarantined and its execution card open.');
+        Execution::require($case->quarantine_scanned_at && $card && $unit, '请先隔离坏件并确认执行卡仍在生产中。');
+        Execution::require($case->material_id !== null && $case->step_no !== null, '补发前请先确认坏件物料和对应工序。');
         Execution::require((int) ($approval->primary_material_id ?? $lot->material_id) === $case->material_id
             && ($approval ? $approval->primary_revision : $revision) === $case->material_revision
-            && $line->step_no === $case->step_no, 'The emergency issue must match the bad-part material, revision and operation.');
-        if (! $case->removed_component_id) {
-            return null;
+            && $line->step_no === $case->step_no, '补发物料、版本和工序必须与坏件单一致。');
+        $incoming = $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity));
+        $issued = $this->replacementIssues($order, [$case->id])->plus($incoming);
+        Execution::require($issued->isLessThanOrEqualTo(self::decimilliunits($case->quantity))
+            && $issued->isLessThanOrEqualTo(self::decimilliunits($line->qty_requested)), '补发量不能超过本单已隔离的坏件数量或申请量。');
+
+        if ($case->removed_component_id === null) {
+            // An unmounted part has no unique removal record. Share the cap across
+            // registrations for this card and BOM line, even after case closure.
+            $bom = collect(Execution::directBom(Execution::plan($releaseId)))->filter(Execution::requiresMaterialBinding(...))
+                ->where('id', $case->material_id)->whereStrict('revision', $case->material_revision)->where('step', $case->step_no);
+            $limit = $bom->sum(fn ($item) => self::decimilliunits($item['qty']));
+            $others = ExecutionBadPartCase::withTrashed()->where('tenant_id', $order->tenant_id)->where('work_order_id', $order->id)
+                ->where('card_id', $case->card_id)->where('step_no', $case->step_no)->whereNull('removed_component_id')
+                ->where('material_id', $case->material_id)->where('material_revision', $case->material_revision)
+                ->where('id', '!=', $case->id)->pluck('id')->all();
+            Execution::require($issued->plus($this->replacementIssues($order, $others))->isLessThanOrEqualTo($limit),
+                '未安装坏件的累计补发量不能超过本台本工序的 BOM 需求量。');
+        } else {
+            $component = $case->removedComponent()->where('tenant_id', $order->tenant_id)->where('serial_unit_id', $case->serial_unit_id)
+                ->whereNotNull('unbound_at')->where('restores_lot_quota', false)->firstOrFail();
+            $removedApproval = $component->substitute_approval_id
+                ? DB::table('execution_substitute_approvals')->where('tenant_id', $order->tenant_id)->find($component->substitute_approval_id)
+                : null;
+            $removedQty = $this->substitutes->projectDecimilliunits($removedApproval, self::decimilliunits($component->quantity));
+            Execution::require($issued->isLessThanOrEqualTo($removedQty), '补发量不能超过本单实际拆除的数量。');
         }
 
-        $component = $case->removedComponent()->where('tenant_id', $order->tenant_id)->where('serial_unit_id', $case->serial_unit_id)
-            ->whereNotNull('unbound_at')->firstOrFail();
-        $removedApproval = $component->substitute_approval_id
-            ? DB::table('execution_substitute_approvals')->find($component->substitute_approval_id)
-            : null;
-        $removedQty = $this->substitutes->projectDecimilliunits($removedApproval, self::decimilliunits($component->quantity));
-        $issued = DB::table('execution_transfers as t')->leftJoin('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
-            ->where('t.replacement_case_id', $case->id)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])
+        return $case->id;
+    }
+
+    private function replacementIssues(WorkOrder $order, array $caseIds): BigRational
+    {
+        if (! $caseIds) {
+            return BigRational::zero();
+        }
+
+        return DB::table('execution_transfers as t')->leftJoin('execution_substitute_approvals as a', 'a.id', '=', 't.substitute_approval_id')
+            ->where('t.work_order_id', $order->id)->whereIn('t.replacement_case_id', $caseIds)->get(['t.*', 'a.primary_quantity', 'a.actual_quantity'])
             ->reduce(function (BigRational $sum, $row) {
                 $amounts = $this->transferDecimilliunits($row);
 
                 return $sum->plus($this->substitutes->projectDecimilliunits($row->substitute_approval_id ? $row : null,
                     $amounts['issued'] - $amounts['written_off'] - $amounts['returned']))->simplified();
-            }, $this->substitutes->projectDecimilliunits($approval, self::decimilliunits($quantity)));
-        Execution::require($issued->isLessThanOrEqualTo($removedQty) && $issued->isLessThanOrEqualTo(self::decimilliunits($case->quantity)),
-            'Replacement issues cannot exceed the quantity removed and quarantined for this case.');
-
-        return $case->id;
+            }, BigRational::zero());
     }
 
     public function verifyIssueCapacity(WorkOrder $order, int $releaseId, array $plan, int $actualId, ?string $actualRevision, float|string $quantity, ?object $approval, bool $replacement = false, bool $fractionalRedelivery = false, bool $consumable = false, ?string $combinedQuantity = null): void
@@ -329,7 +390,7 @@ class MaterialHandoffService
             $combinedCapacity = $combinedCapacity->plus(BigRational::of($count)->multipliedBy($bomQuantity($lines)));
         }
         Execution::require($capacity->isPositive(), '料号或版本未列入锁定 BOM。请注明差异并交工艺按原渠道取得替代批准。');
-        // Trace-backed replacements have their own per-removal cap and never
+        // Quarantined replacements have their own cap and never
         // consume capacity reserved for the original BOM quantities.
         $budgeted = $this->postedTransfers($order->id)->whereNull('t.replacement_case_id')
             ->leftJoin('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id');
@@ -371,16 +432,17 @@ class MaterialHandoffService
 
     public function netSigned(int $orderId, int $lotId, ?int $approvalId = null, ?int $releaseId = null): float
     {
-        return (float) $this->postedTransfers($orderId)->where('t.material_lot_id', $lotId)
+        return (float) $this->signedBindingTransfers($orderId)->where('t.material_lot_id', $lotId)
             ->where('t.substitute_approval_id', $approvalId)
             ->when($approvalId !== null, fn ($q) => $q->where('t.release_id', $releaseId))
-            ->whereNotNull('t.signed_at')->sum(DB::raw(self::SIGNED_QUANTITY));
+            ->sum(DB::raw(self::SIGNED_QUANTITY));
     }
 
     public function used(int $orderId, int $lotId, ?int $approvalId = null, ?int $releaseId = null): float
     {
         return (float) SerialUnitComponent::where('material_lot_id', $lotId)
             ->where('substitute_approval_id', $approvalId)
+            ->where(fn ($q) => $q->whereNull('unbound_at')->orWhere('restores_lot_quota', false))
             ->whereIn('serial_unit_id', $approvalId === null
                 ? SerialUnit::where('work_order_id', $orderId)->select('id')
                 : DB::table('execution_cards')->where('work_order_id', $orderId)->where('release_id', $releaseId)->select('serial_unit_id'))
@@ -399,18 +461,35 @@ class MaterialHandoffService
 
             return;
         }
-        Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists()
-            && $this->returnable($order, $lot, $row) >= $qty, '退料数量超过已签收且未投用、未占用的数量。');
+        Execution::require($this->postedTransfers($order->id)->where('t.id', $id)->exists(), '原发料单未过账，无法退料。');
+        $row->is_consumable = $this->isConsumable($order, $row);
+        $returnable = $this->returnable($order, $lot, $row);
+        if ($returnable < $qty) {
+            $signed = $row->is_consumable ? $this->transferQuantities($row)['net_qty']
+                : $this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
+            $used = $row->is_consumable ? 0 : $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id);
+            Execution::require(false, '退料数量超过可退余量（当前可退 '.round($returnable, 4).'，已签收 '.round($signed, 4).'，已投用 '.round($used, 4).'）。');
+        }
         $doc = $this->document($order, $lot, $qty, StockDocument::TYPE_MATERIAL_RECEIPT, $actor, $ref);
         DB::table('execution_returns')->insert(['transfer_id' => $id, 'stock_document_id' => $doc->id, 'quantity' => $qty, 'reference' => $ref,
             'reason' => $reason, 'returned_by' => $actor->id, 'created_at' => now()]);
         $this->stock->post($doc, $actor);
         DB::table('execution_transfers')->where('id', $id)->increment('returned_qty', $qty);
         app(MaterialVoucherService::class)->syncTransfer($order, $row);
+        app(LinesideWarehouseService::class)->transfer($order, $id, $qty, $actor, 'return_to_warehouse', $ref, $reason);
+    }
+
+    private function isConsumable(WorkOrder $order, object $row): bool
+    {
+        return $row->is_consumable ?? (! empty($row->voucher_line_id) && ExecutionMaterialVoucherLine::withTrashed()
+            ->where('tenant_id', $order->tenant_id)->whereKey($row->voucher_line_id)->where('is_consumable', true)->exists());
     }
 
     public function returnable(WorkOrder $order, MaterialLot $lot, object $row, ?array $inventory = null): float
     {
+        if ($this->isConsumable($order, $row)) {
+            return max(0.0, $this->transferQuantities($row)['net_qty']);
+        }
         $lotBalance = round($this->netSigned($order->id, $lot->id, $row->substitute_approval_id, $row->release_id)
             - $this->used($order->id, $lot->id, $row->substitute_approval_id, $row->release_id), 4);
         $free = $lotBalance;
@@ -418,7 +497,7 @@ class MaterialHandoffService
             $stepMaterials = app(StepMaterials::class);
             $free = $row->substitute_approval_id
                 ? $stepMaterials->unreservedSubstitute($order, $row, $lotBalance, $inventory)
-                : $stepMaterials->unreserved($order, $lot, $inventory);
+                : $stepMaterials->unreserved($order, $lot, $inventory, ! empty($row->replacement_case_id) ? (int) $row->replacement_case_id : null);
         }
 
         return max(0.0, min($lotBalance, $free, $this->transferQuantities($row)['net_qty']));

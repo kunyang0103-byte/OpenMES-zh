@@ -30,6 +30,7 @@ const domainRoutes = [
     [pages.orders, lazy(() => import('./pages/orders/OrdersListPage.jsx'))],
     [pages.order, lazy(() => import('./pages/orders/OrderTravelerPage.jsx'))],
     [pages.preassembly, lazy(() => import('./pages/preassembly/PreassemblyPage.jsx'))],
+    [pages.lineside, lazy(() => import('./pages/lineside/LinesideWarehousePage.jsx'))],
     [pages.andon, AndonEntry],
     [pages.connectivity, lazy(() => import('./pages/connectivity/ConnectivityPage.jsx'))],
     [pages.quality, lazy(() => import('./pages/quality/QualityPage.jsx'))],

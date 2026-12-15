@@ -68,8 +68,11 @@ function mergePicking(design, sheet, materials) {
         }
         const material = materialByCode.get(String(item.material_code ?? '').trim().toUpperCase());
         if (!material) { unmatched++; continue; }
+        const general = material.tracking_type === 'batch' || material.tracking_type === 'none';
         const entry = {
-            id: material.id, step_id: step?.id ?? null, supply_mode: item.supply_mode ?? 'factory_bind',
+            id: material.id, step_id: step?.id ?? null,
+            supply_mode: general && item.supply_mode !== 'supplier_provided'
+                ? 'factory_consumable' : item.supply_mode ?? 'factory_bind',
             qty: formatQty(item.qty ?? 0),
             ...(item.supply_mode === 'supplier_provided' ? { supplier_qty: formatQty(item.supplier_qty ?? 0) } : {}),
         };

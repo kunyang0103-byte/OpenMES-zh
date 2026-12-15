@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\SerialUnit;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
@@ -18,7 +19,14 @@ class WorkOrderPreparation
         Execution::authorize($actor, Execution::OPERATE);
         DB::transaction(function () use ($order, $releaseId, $action, $station, $actor, $shiftSupport) {
             $order = Execution::order($order->id, $actor, shiftSupport: $shiftSupport);
-            Execution::require($order->execution_release_id === $releaseId, '工单锁定版本已更新，请重新打开流转卡。');
+            $activeRelease = $order->execution_release_id === $releaseId || DB::table('execution_cards as c')
+                ->join('execution_releases as r', 'r.id', '=', 'c.release_id')
+                ->where(['c.work_order_id' => $order->id, 'r.work_order_id' => $order->id, 'c.release_id' => $releaseId])
+                ->whereNull('c.completed_at')
+                ->whereIn('c.serial_unit_id', SerialUnit::where('tenant_id', $actor->tenant_id)
+                    ->where('work_order_id', $order->id)->whereNotIn('status', SerialUnit::TERMINAL_STATUSES)->select('id'))
+                ->exists();
+            Execution::require($activeRelease, '工单锁定版本已更新，请重新打开流转卡。');
             $plan = Execution::plan($releaseId);
             $actions = $this->actions($plan);
             $item = $actions->get($action);

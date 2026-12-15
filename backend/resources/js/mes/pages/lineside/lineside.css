@@ -1,0 +1,17 @@
+.lineside-print { display: none; }
+.lineside-screen .mes-table th, .lineside-screen .mes-table td { white-space: nowrap; }
+.lineside-screen .mes-table input[type="checkbox"] { width: 1.2rem; height: 1.2rem; accent-color: var(--color-mes-teal-hover); }
+.lineside-screen .mes-form { min-width: 0; }
+@media print {
+    .lineside-screen { display: none !important; }
+    .lineside-print { display: block; color: black; font-size: 10pt; }
+    .lineside-print h1 { text-align: center; font-size: 17pt; font-weight: bold; }
+    .lineside-print p { margin: 3mm 0; break-inside: avoid; }
+    .lineside-print table { width: 100%; border-collapse: collapse; }
+    .lineside-print thead { display: table-header-group; }
+    .lineside-print tr { break-inside: avoid; }
+    .lineside-print th, .lineside-print td { padding: 1mm; border: 1px solid black; height: 10mm; overflow-wrap: anywhere; }
+    .lineside-print th { white-space: nowrap; }
+    .lineside-print th:nth-last-child(-n+3) { min-width: 17mm; }
+    .lineside-print th:last-child { min-width: 30mm; }
+}

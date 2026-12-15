@@ -53,6 +53,9 @@ class BomService
         // explicitly, tripping the constraint. Fall back to the column defaults.
         $data['scrap_percentage'] ??= 0;
         $data['consumed_at'] ??= 'start';
+        if (array_key_exists('supply_mode', $data) && $data['supply_mode'] === '') {
+            $data['supply_mode'] = null;
+        }
 
         return BomItem::create($data);
     }
@@ -81,6 +84,9 @@ class BomService
         // rather than passing an explicit null (which trips the constraint).
         $data['scrap_percentage'] ??= $item->scrap_percentage;
         $data['consumed_at'] ??= $item->consumed_at;
+        if (array_key_exists('supply_mode', $data) && $data['supply_mode'] === '') {
+            $data['supply_mode'] = null;
+        }
 
         $item->update($data);
 

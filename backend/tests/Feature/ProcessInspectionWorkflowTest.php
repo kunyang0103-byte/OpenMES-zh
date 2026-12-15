@@ -27,7 +27,9 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\Support\ProcessInspectionFixture;
 use Tests\Support\SerialExecutionFixture;
 use Tests\TestCase;
@@ -103,7 +105,8 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertUnprocessable()->assertJsonValidationErrors('concession_ref');
         $payload['concession_ref'] = 'CONCESSION-001';
         $this->fixture['users']['operator']->givePermissionTo(Execution::QUALITY);
-        $this->asRole('operator')->postJson($clear.'/signature', $payload)->assertUnprocessable();
+        $this->asRole('operator')->getJson('/api/mes/v1/quality/holds')->assertOk()->assertJsonPath('data.0.allow_concession', false);
+        $this->postJson($clear.'/signature', $payload)->assertUnprocessable();
         $signature = $this->asRole('quality')->postJson($clear.'/signature', $payload)->assertOk()->json('data.challenge');
         $this->withCredentials()->withCookie(config('session.cookie'), session()->getId());
         $credentials = ['quality_challenge' => $signature, 'quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD];
@@ -147,6 +150,9 @@ class ProcessInspectionWorkflowTest extends TestCase
         $hold = DB::table('execution_holds')->where('kind', 'ipqc')->sole();
         $this->assertFalse(UnitQualityService::ipqcAccepted($card, 2, 1));
         $this->fixture['users']['supervisor']->givePermissionTo(Execution::QUALITY);
+        $this->asRole('supervisor')->getJson('/api/mes/v1/quality/holds')->assertOk()
+            ->assertJsonPath('data.0.allow_concession', true)->assertJsonPath('data.0.can_standard_clear', false)
+            ->assertJsonPath('data.0.guidance_stage', 'open_rework');
         $disposition = ['unit_id' => $this->unit->id, 'hold_id' => $hold->id, 'reason' => 'Approved limit variance',
             'disposition' => 'concession', 'concession_ref' => 'CONCESSION-IPQC'];
         $url = '/api/mes/v1/quality/holds/clear';
@@ -314,6 +320,99 @@ class ProcessInspectionWorkflowTest extends TestCase
             'finished_by' => $theseRoles['operator']->id]);
     }
 
+    public function test_shift_handover_allows_a_co_recorder_to_sign_self_but_neither_recorder_to_countersign(): void
+    {
+        $this->sheet['mutual_reauth'] = false;
+        $this->sheet['supervisor_sign'] = true;
+        $this->launch();
+        $this->fixture['users']['relief'] = $this->qualifiedPeer();
+        $this->fixture['users']['other'] = $this->qualifiedPeer();
+        $this->record(array_slice($this->values(), 0, 3))->assertOk();
+        $this->action('inspection_record', ['action_id' => self::ACTION, 'items' => array_slice($this->values(), 3)], 'relief')->assertOk();
+        $this->requiredPhotos();
+
+        $this->webSign('other', 'self')->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->webSign('relief', 'self')->assertOk();
+        $this->webSign('relief', 'self')->assertOk();
+        $this->assertDatabaseCount(ProcessInspectionService::SIGNATURES, 1);
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, [
+            'role_type' => 'self', 'signer_id' => $this->fixture['users']['relief']->id,
+        ]);
+        foreach (['operator', 'relief'] as $recorder) {
+            $this->fixture['users'][$recorder]->givePermissionTo(Execution::SUPERVISE);
+            $this->webSign($recorder, 'mutual')->assertUnprocessable()->assertJsonValidationErrors('execution');
+            $this->webSign($recorder, 'supervisor')->assertForbidden();
+        }
+        $this->webSign('quality', 'mutual')->assertOk();
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, [
+            'role_type' => 'mutual', 'method' => 'session', 'signer_id' => $this->fixture['users']['quality']->id,
+        ]);
+        $this->fixture['users']['other']->givePermissionTo(Execution::SUPERVISE);
+        $this->webSign('other', 'supervisor')->assertOk()->assertJsonPath('data.gate.ready', true);
+    }
+
+    public function test_personal_mutual_password_needs_no_badge_and_blocks_supervisor_until_invalidated(): void
+    {
+        $this->sheet['supervisor_sign'] = true;
+        $this->sheet['mutual_reauth'] = true;
+        $this->launch();
+        $this->record($this->values())->assertOk();
+        $this->requiredPhotos();
+        $checker = $this->fixture['users']['quality'];
+        $checker->givePermissionTo(Execution::SUPERVISE);
+        $this->webSign('quality', 'mutual')->assertUnprocessable()->assertJsonValidationErrors('execution');
+        $this->webSign('quality', 'mutual', ['quality_method' => 'badge', 'badge_code' => null])
+            ->assertUnprocessable()->assertJsonValidationErrors('badge_code');
+        $this->webSign('quality', 'mutual', ['quality_method' => 'password'])
+            ->assertUnprocessable()->assertJsonValidationErrors('quality_credential');
+        $this->webSign('quality', 'mutual', ['quality_method' => 'password', 'quality_credential' => ProcessInspectionFixture::PASSWORD])->assertOk();
+        $this->assertDatabaseHas(ProcessInspectionService::SIGNATURES, [
+            'role_type' => 'mutual', 'method' => 'password', 'signer_id' => $checker->id,
+        ]);
+        $this->webSign('quality', 'supervisor')->assertForbidden();
+        $this->record($this->values('21.0'))->assertOk();
+        $this->webSign('quality', 'supervisor', ['badge_code' => null, 'quality_credential' => null])->assertOk();
+    }
+
+    public function test_mutual_preparation_rejects_incomplete_sheets_co_recorders_and_the_active_supervisor(): void
+    {
+        $this->sheet['supervisor_sign'] = true;
+        $this->launch();
+        $actor = $this->fixture['users']['operator'];
+        $relief = $this->fixture['users']['relief'] = $this->qualifiedPeer();
+        $supervisor = $this->fixture['users']['quality'];
+        $supervisor->givePermissionTo(Execution::SUPERVISE);
+        $admin = User::factory()->admin()->create(['tenant_id' => $actor->tenant_id]);
+        app(StationBadgeAccess::class)->assign($admin, $relief->id, '70000541');
+        app(StationBadgeAccess::class)->assign($admin, $supervisor->id, '70000542');
+        $terminal = new StationTerminal(['workstation_id' => $this->station, 'tenant_id' => $actor->tenant_id,
+            'active_user_id' => $actor->id, 'session_id' => (string) Str::uuid()]);
+        $prepare = fn (string $badge) => app(ProcessInspectionService::class)->prepareTerminalMutualSignature(
+            $this->unit, 2, 1, self::ACTION, $terminal, $actor, ['badge_code' => $badge]);
+
+        $this->record(array_slice($this->values(), 0, 3))->assertOk();
+        $this->action('inspection_record', ['action_id' => self::ACTION, 'items' => array_slice($this->values(), 3)], 'relief')->assertOk();
+        $this->assertThrows(fn () => $prepare('70000542'), ValidationException::class, __('Complete the inspection values and verify the photos before signing.'));
+        $this->requiredPhotos();
+        $this->assertThrows(fn () => $prepare('70000541'), ValidationException::class, __('The mutual checker must be a different person from every recorder.'));
+        $this->assertNotEmpty($prepare('70000542')['challenge']);
+        $this->webSign('quality', 'supervisor')->assertOk();
+        $this->assertThrows(fn () => $prepare('70000542'), fn (HttpException $error) => $error->getStatusCode() === 403
+            && $error->getMessage() === __('The mutual checker must differ from the supervisor.'));
+        $this->webSign('operator', 'mutual', ['quality_method' => 'badge', 'badge_code' => '70000542'])->assertForbidden();
+        $this->assertDatabaseMissing(ProcessInspectionService::SIGNATURES, ['role_type' => 'mutual']);
+    }
+
+    private function webSign(string $account, string $role, array $credentials = []): TestResponse
+    {
+        $card = Execution::card($this->unit);
+
+        return $this->asRole($account)->postJson('/api/mes/v1/orders/units/'.$this->unit->id.'/inspection/sign', [
+            'step' => 2, 'cycle' => Execution::stepCycle($card, 2), 'release' => $card->release_id,
+            'station_id' => $this->station, 'action_id' => self::ACTION, 'role' => $role, 'quality_method' => 'session', ...$credentials,
+        ]);
+    }
+
     public function test_mobile_tokens_are_scoped_limited_and_only_returned_raw_once(): void
     {
         $this->launch();
@@ -396,9 +495,11 @@ class ProcessInspectionWorkflowTest extends TestCase
             json_decode(DB::table('execution_holds')->find($hold)->inspection_failures, true));
         $this->assertSame(SerialUnit::STATUS_BLOCKED, $this->unit->fresh()->status);
         $release = ['serial' => $this->unit->serial_no, 'hold_id' => $hold, 'reason' => 'Verified reinspection.'];
-        $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertUnprocessable();
+        $this->asRole('quality')->postJson(self::ROOT.'clear-hold/signature', $release)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '请先完成返工并在工位重新检验合格后，再解除此冻结。');
         $repair = ['serial' => $this->unit->serial_no, 'number' => 2, 'test_step' => 2, 'reason' => 'Correct screw torque.'];
-        $this->postJson(self::ROOT.'rework', $repair)->assertUnprocessable();
+        $this->postJson(self::ROOT.'rework', $repair)->assertUnprocessable()
+            ->assertJsonPath('errors.execution.0', '开启返工前，请先上传不合格项要求的检验照片。');
         $id = $this->photo('screw_1_torque')->assertOk()->json('evidence.id');
         $original = DB::table(ProcessInspectionService::EVIDENCE)->find($id);
         $bytes = Storage::disk('local')->get($original->path);
@@ -469,7 +570,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->check('self')->assertOk();
         $this->check('mutual', 'quality')->assertOk();
         $this->finish()->assertUnprocessable()->assertJsonPath('errors.execution.0',
-            'The reinspection changed after quality release. Quality must approve it again.');
+            '质量放行后复检记录已被修改，需由质量人员重新复核放行。');
 
         $this->record($this->values('21.0'))->assertOk();
         $this->assertSame('awaiting_retest', (clone $work)->value('status'));
@@ -772,20 +873,7 @@ class ProcessInspectionWorkflowTest extends TestCase
         $this->requiredPhotos();
         $this->check('self')->assertOk();
 
-        $peer = User::factory()->create([
-            'tenant_id' => $this->fixture['users']['operator']->tenant_id,
-            'worker_id' => Worker::factory()->create(['tenant_id' => $this->fixture['users']['operator']->tenant_id])->id,
-            'force_password_change' => false,
-        ]);
-        $peer->assignRole('Operator');
-        $peer->givePermissionTo(Execution::OPERATE);
-        $peer->lines()->syncWithoutDetaching([$this->fixture['line']->id]);
-        DB::table('execution_qualifications')->insert([
-            'user_id' => $peer->id, 'workstation_id' => $this->station,
-            'assigned_by' => $this->fixture['users']['supervisor']->id,
-            'approved_by' => $this->fixture['users']['engineer']->id,
-            'valid_until' => today()->addMonth(),
-        ]);
+        $peer = $this->qualifiedPeer();
         $admin = User::factory()->admin()->create(['tenant_id' => $peer->tenant_id]);
         app(StationBadgeAccess::class)->assign($admin, $peer->id, '70000999');
 
@@ -802,6 +890,25 @@ class ProcessInspectionWorkflowTest extends TestCase
             'signer_id' => $peer->id,
             'method' => 'badge',
         ]);
+    }
+
+    private function qualifiedPeer(): User
+    {
+        $tenant = $this->fixture['users']['operator']->tenant_id;
+        $peer = User::factory()->operator()->create([
+            'tenant_id' => $tenant, 'worker_id' => Worker::factory()->create(['tenant_id' => $tenant])->id,
+            'account_type' => 'user', 'force_password_change' => false,
+        ]);
+        $peer->givePermissionTo(Execution::OPERATE);
+        $peer->lines()->syncWithoutDetaching([$this->fixture['line']->id]);
+        DB::table('execution_qualifications')->insert([
+            'user_id' => $peer->id, 'workstation_id' => $this->station,
+            'assigned_by' => $this->fixture['users']['supervisor']->id,
+            'approved_by' => $this->fixture['users']['engineer']->id,
+            'valid_until' => today()->addMonth(),
+        ]);
+
+        return $peer;
     }
 
     private function asRole(string $role): self

@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api\Mes\Warehouse;
 
+use App\Models\ExecutionErpSyncRun;
 use App\Models\MaterialLot;
 use App\Models\StockDocument;
 use App\Services\Execution\Execution;
@@ -16,8 +17,8 @@ class InventoryRequest extends WarehouseRequest
         $manager = $actor->hasAnyRole(['Admin', 'Warehouse Manager']);
 
         return match ($this->route()->getActionMethod()) {
-            'storeBin', 'updateBin' => $manager,
-            'reconcile', 'reconciliation' => $manager || Execution::can($actor, Permissions::RECEIVE),
+            'storeBin', 'updateBin', 'triggerSync' => $manager,
+            'reconcile', 'reconciliation', 'syncRun' => $manager || Execution::can($actor, Permissions::RECEIVE),
             default => $manager || Execution::can($actor, Permissions::RECEIVE)
                 || Execution::can($actor, Permissions::DISPOSITION) || Execution::can($actor, Execution::SHIP),
         };
@@ -41,6 +42,8 @@ class InventoryRequest extends WarehouseRequest
                 fn ($rule) => str_starts_with($rule, 'required') ? 'sometimes|'.$rule : $rule,
                 $bin,
             )],
+            'triggerSync' => ['source' => 'sometimes|string|in:'.implode(',', ExecutionErpSyncRun::SCOPES)],
+            'syncRun' => [],
             'reconciliation' => [...self::LIST, 'unsynced_only' => 'sometimes|boolean', 'warehouse_id' => 'nullable|'.self::ID,
                 'work_order_id' => 'nullable|'.self::ID, 'type' => 'nullable|in:'.implode(',', StockDocument::TYPES)],
             'reconcile' => ['erp_reference' => 'required|string|max:128', 'erp_notes' => 'nullable|string|max:1500'],

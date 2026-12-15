@@ -98,6 +98,8 @@ Route::prefix('api/mes/v1')
                             Route::delete('{lotSequence}', 'destroy')->name('destroy');
                         });
                     Route::get('erp-sync', 'erpSync')->name('erp-sync');
+                    Route::post('erp-sync/trigger', 'triggerErpSync')->middleware('throttle:10,1')->name('erp-trigger');
+                    Route::get('erp-sync/jobs/{run}', 'erpSyncJob')->where('run', '[1-9][0-9]{0,15}')->name('erp-job');
                     Route::get('audit-logs', 'auditLogs')->name('audit-logs');
 
                     Route::get('station-terminals', 'stationTerminals')->name('station-terminals');

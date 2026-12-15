@@ -28,8 +28,9 @@ function MasterError({ error, onRetry }) {
     );
 }
 
-export function MaterialEditForm({ material, materialTypes = [], onSaved, onCancel, canWrite = true }) {
-    const mutation = useEngineeringMutation();
+export function MaterialEditForm({ material, materialTypes = [], onSaved, onCancel, canWrite = true, mutation: sharedMutation }) {
+    const ownMutation = useEngineeringMutation();
+    const mutation = sharedMutation ?? ownMutation;
     const missingType = material.material_type_id != null
         && !materialTypes.some((type) => String(type.id) === String(material.material_type_id));
 
@@ -39,16 +40,19 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
         const fields = Object.fromEntries(new FormData(event.currentTarget));
         fields.is_active = fields.is_active === '1';
         fields.material_type_id = fields.material_type_id ? Number(fields.material_type_id) : null;
-        // Older list responses omit the rate. Preserve it until the user enters a value.
+        // Older list responses omit master fields. Do not clear an unseen category or rate.
+        if (material.material_type_id === undefined && fields.material_type_id === null) delete fields.material_type_id;
         if (fields.default_scrap_percentage === '') delete fields.default_scrap_percentage;
+        const partial = fields.material_type_id === undefined || fields.default_scrap_percentage === undefined;
+        if (partial && fields.code === material.code) delete fields.code;
         mutation.run(async () => {
-            const { data } = await api(`${ENGINEERING_API}/materials/${material.id}`, { method: 'PUT', body: fields });
+            const { data } = await api(`${ENGINEERING_API}/materials/${material.id}`, { method: partial ? 'PATCH' : 'PUT', body: fields });
             onSaved?.(data);
         });
     }
 
     return (
-        <form key={material.id} className="mes-form" aria-label="编辑物料" onSubmit={save}>
+        <form key={material.id} className="mes-form w-full" aria-label="编辑物料" onSubmit={save}>
             <MasterError error={mutation.error} />
             <fieldset className="mes-form" disabled={!canWrite || mutation.busy}>
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -59,16 +63,16 @@ export function MaterialEditForm({ material, materialTypes = [], onSaved, onCanc
                     <textarea className="mes-input" name="description" defaultValue={material.description ?? ''} rows={3} />
                 </label>
                 <div className="grid gap-3 sm:grid-cols-2">
-                    <Input label="计量单位" name="unit_of_measure" defaultValue={material.unit_of_measure} maxLength={20} required />
+                    <Input label="计量单位" name="unit_of_measure" defaultValue={material.unit_of_measure ?? 'pcs'} maxLength={20} />
                     <Select label="物料分类" name="material_type_id" defaultValue={material.material_type_id ?? ''}>
                         <option value="">未分类</option>
                         {missingType && <option value={material.material_type_id}>保留当前分类</option>}
                         {materialTypes.map((type) => <option key={type.id} value={type.id}>{type.code} · {type.name}</option>)}
                     </Select>
-                    <Select label="追踪方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'}>
+                    <Select label="追溯方式" name="tracking_type" defaultValue={material.tracking_type ?? 'none'}>
                         <option value="none">不追踪</option>
                         <option value="batch">按批次</option>
-                        <option value="serial">按序列号</option>
+                        <option value="serial">按序列号（核心件，需逐件绑 SN）</option>
                     </Select>
                     <Input label="默认损耗率（%）" name="default_scrap_percentage" type="number" min="0" max="100" step="0.01"
                         defaultValue={material.default_scrap_percentage ?? ''} required={material.default_scrap_percentage != null} />

@@ -254,7 +254,7 @@ class UnitProductionService
                         '过程码为空或过长，请核对发号规则。');
                     Execution::require(! Execution::lookup($psn, $actor), "编号 {$psn} 已被其他设备占用。");
                 }
-                [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, ++$count, $plan);
+                [$unit, $cardId] = $this->createUnit($order, $batch, $psn, $sn, ++$count, $plan, preLaunched: true);
                 $batchCounts[$batch->id]++;
                 if ($labelStep) {
                     $unitKey = Uuid::uuid5($namespace, 'batch-unit:'.$i)->toString();
@@ -278,7 +278,7 @@ class UnitProductionService
         }, 3);
     }
 
-    private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan): array
+    private function createUnit(WorkOrder $order, Batch $batch, string $psn, ?string $sn, int $ordinal, array $plan, bool $preLaunched = false): array
     {
         try {
             $unit = SerialUnit::create(['work_order_id' => $order->id, 'batch_id' => $batch->id, 'psn' => $psn,
@@ -289,7 +289,7 @@ class UnitProductionService
         }
         Execution::claim($unit, $psn);
         $cardId = DB::table('execution_cards')->insertGetId(['release_id' => $order->execution_release_id, 'work_order_id' => $order->id, 'batch_id' => $batch->id,
-            'serial_unit_id' => $unit->id, 'ordinal' => $ordinal, 'created_at' => now(), 'updated_at' => now()]);
+            'serial_unit_id' => $unit->id, 'ordinal' => $ordinal, 'pre_launched' => $preLaunched, 'created_at' => now(), 'updated_at' => now()]);
         $batch->update(['status' => Batch::STATUS_IN_PROGRESS]);
         $order->update(['status' => WorkOrder::STATUS_IN_PROGRESS]);
         if ($sn !== null) {
@@ -349,15 +349,19 @@ class UnitProductionService
         return [$card, $plan, $step];
     }
 
+    public static function allowsReworkStep(array $plan, object $work, int $number, User $actor, bool $repair = true): bool
+    {
+        return ($repair && $work->status === 'claimed' && $work->claimed_by === $actor->id && $work->target_step === $number)
+            || ($work->status === 'awaiting_retest' && Execution::allowsRetestStep($plan, $work, $number));
+    }
+
     public function assertAvailable(SerialUnit $unit, object $card, array $plan, array $step, User $actor, bool $repair = false): void
     {
         $number = $step['number'];
         $rw = Execution::openRework($card);
-        $repairing = $repair && $rw && $rw->status === 'claimed' && $rw->claimed_by === $actor->id && $rw->target_step === $number;
-        $retesting = $rw && $rw->status === 'awaiting_retest'
-            && (! Execution::hasGraph($plan) || Execution::allowsRetestStep($plan, $rw, $number));
-        if ($repairing || $retesting) {
-            $otherHolds = Execution::holds($card)->where('kind', '!=', 'test');
+        if ($rw && self::allowsReworkStep($plan, $rw, $number, $actor, $repair)) {
+            $otherHolds = Execution::holds($card)->where('kind', '!=', 'test')
+                ->whereNot(fn ($q) => $q->where(['kind' => 'fqc', 'card_id' => $card->id, 'step_no' => $rw->test_step]));
             if ($rw->inspection_hold_id) {
                 $otherHolds->whereNot(fn ($query) => $query->where([
                     'card_id' => $card->id, 'step_no' => $rw->test_step, 'kind' => ProcessInspectionService::HOLD_KIND,
@@ -456,17 +460,12 @@ class UnitProductionService
     {
         [$card, , $step] = $this->station($unit, $number, $station, $actor, true, shiftSupport: $shiftSupport);
         $sequence = app(StationActionSequence::class);
-        Execution::require(in_array('material_bind', array_column(StationActionSequence::actions($step), 'kind'), true)
+        $actions = StationActionSequence::actions($step);
+        Execution::require(($actions === [] || in_array('material_bind', array_column($actions, 'kind'), true))
             && ! empty($step['traveler']['stock_feeders']), '本工序未配置通用预装件安装动作。');
         $sequence->assertReady($unit, $card, $step, 'material_bind');
         app(RouteRequirements::class)->assertFeedersReady($card, $step);
         $record = $sequence->record($card, $step);
-        if (isset($record['stock_feeders'])) {
-            Execution::require(PreassemblyInventory::normalizeScans($scans) === PreassemblyInventory::normalizeScans($record['stock_feeders']),
-                '预装件已绑定，复扫必须与已绑定记录一致。');
-
-            return;
-        }
         $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station, $scans, $actor, shiftSupport: $shiftSupport);
         $sequence->write($card, $step, $record);
     }
@@ -482,6 +481,7 @@ class UnitProductionService
             Execution::require($step && ! Execution::openRework($card)
                 && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '仅当前工序的未执行认领可退回。');
             app(StationAssignments::class)->returnUnused($unit, $card, $step, $station, $actor, $reason);
+            Execution::releaseSerialReservations($unit, [$number]);
             $pass = StationActionSequence::pass($card, $step)->first();
             if ($pass) {
                 app(ProductionTimeService::class)->returnUnused($pass, $actor);
@@ -536,10 +536,23 @@ class UnitProductionService
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
         $inspection = app(ProcessInspectionService::class)->evaluateGate($card, $number, Execution::stepCycle($card, $number), StationActionSequence::actions($step));
         Execution::require($inspection['ready'], $inspection['summary']);
-        $actionRecord = [];
-        if (StationActionSequence::actions($step) !== []) {
-            $sequence = app(StationActionSequence::class);
+        $sequence = app(StationActionSequence::class);
+        $hasActions = StationActionSequence::actions($step) !== [];
+        $actionRecord = $sequence->record($card, $step);
+        $hasStock = ! empty($step['traveler']['stock_feeders']) || $stockScans !== [];
+        // Respect manual prerequisites on either side of the material action.
+        $manualFirst = $hasStock && $hasActions && $sequence->blocker($unit, $card, $step, 'material_bind', $actionRecord) !== null;
+        if ($manualFirst) {
             $actionRecord = $sequence->saveManual($unit, $card, $step, $station, $checks, $values, $actor);
+        }
+        if ($hasStock) {
+            $this->installPreassembly($unit, $number, $station, $stockScans ?: ($actionRecord['stock_feeders'] ?? []), $actor, $shiftSupport);
+            $actionRecord = $sequence->record($card, $step);
+        }
+        if ($hasActions) {
+            if (! $manualFirst) {
+                $actionRecord = $sequence->saveManual($unit, $card, $step, $station, $checks, $values, $actor);
+            }
             $sequence->assertReady($unit, $card, $step, 'finish_step', $actionRecord);
             $checks = $step['checks'];
             if ($step['sop']) {
@@ -547,10 +560,6 @@ class UnitProductionService
             }
             $values = array_intersect_key(array_map(fn ($entry) => $entry['value'], $actionRecord['action_records'] ?? []),
                 array_flip(array_column($step['traveler']['fields'] ?? [], 'key')));
-            if (isset($actionRecord['stock_feeders']) && $stockScans !== []) {
-                Execution::require(PreassemblyInventory::normalizeScans($stockScans) === PreassemblyInventory::normalizeScans($actionRecord['stock_feeders']),
-                    '复扫预装件必须与已绑定记录一致。');
-            }
         }
         $record = [...$actionRecord, ...app(RouteRequirements::class)->validateCompletion($card, $step, $scanned, $values)];
         $required = $step['checks'];
@@ -560,10 +569,6 @@ class UnitProductionService
         Execution::require(! array_diff($required, $checks) && ! array_diff($checks, $required), '尚未逐项确认锁定的工序要求。');
         $blockers = $this->completionBlockers($unit, $card, $plan, $step, actor: $actor, shiftSupport: $shiftSupport);
         Execution::require($blockers === [], $blockers[0] ?? '');
-        if (! empty($step['traveler']['stock_feeders']) || $stockScans !== []) {
-            $record['stock_feeders'] = app(PreassemblyInventory::class)->bind($unit, $card, $step, $station,
-                $record['stock_feeders'] ?? $stockScans, $actor, shiftSupport: $shiftSupport);
-        }
         $pass = $this->passRecord($card, $number, $actor);
         $finishedAt = now();
         app(ProductionTimeService::class)->finish($unit, $card, $pass, $station, $actor, $finishedAt);
@@ -573,6 +578,9 @@ class UnitProductionService
                 ->whereNull('revoked_at')->update(['revoked_at' => $finishedAt, 'updated_at' => $finishedAt]);
         }
         app(StationAssignments::class)->finish($card, $step, $finishedAt);
+        if ($rw && $rw->test_step === $number) {
+            app(UnitQualityService::class)->completeFqcRework($card, $rw, $actor);
+        }
         $batchStep = $unit->batch->steps()->where('step_number', $number)->first();
         Execution::event($unit, $actor, 'unit_step_completed', ['step' => $number, 'cycle' => $pass->cycle, 'checks' => $checks], $station, $batchStep);
         if (Execution::pendingSteps($card, $plan) === []) {
@@ -580,6 +588,7 @@ class UnitProductionService
             $unit->update(['produced_at' => $finishedAt]);
         }
         $this->refreshProgress($unit->workOrder, $unit->batch);
+        app(LinesideWarehouseService::class)->backflush($unit, $card, $plan, $number, $actor);
     }
 
     public function materialProgress(SerialUnit $unit, array $plan, int $number, ?array $inventory = null, bool $includeIdentifiers = false): array
@@ -631,7 +640,7 @@ class UnitProductionService
             }
         }
         if ($step['test']) {
-            $hold = Execution::holds($card)->where(function ($q) use ($plan, $step) {
+            $hold = Execution::holds($card)->where('kind', '!=', 'fqc')->where(function ($q) use ($plan, $step) {
                 $q->where('kind', '!=', 'test');
                 if (! Execution::hasGraph($plan)) {
                     $q->orWhere('step_no', '<=', $step['number']);

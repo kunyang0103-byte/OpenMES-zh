@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\BomItem;
 use App\Models\Line;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
@@ -128,13 +129,22 @@ class RouteDesignService
             $lineId = $availableLines->count() === 1 ? $availableLines->first() : null;
         }
         [$erpRef, $rows] = RouteCompiler::erpRows($revision);
+        $presets = $template->bomItems()->whereNotNull('material_id')->pluck('supply_mode', 'material_id');
         $recipe = DB::table('execution_recipes')->where('product_revision_id', $revision->id)->first();
 
         return [
             'title' => $template->name, 'notes' => null, 'line_id' => $lineId,
             'source' => $erpRef === null ? 'trial' : 'erp', 'trial_ref' => null,
             'steps' => $steps, 'fqc' => $recipe ? json_decode($recipe->fqc_checks, true, 512, JSON_THROW_ON_ERROR) : [],
-            'bom' => array_map(fn ($m) => ['key' => $m['key'], 'step_id' => $stepIds[$m['step']] ?? null], $rows),
+            'bom' => array_map(function (array $row) use ($stepIds, $presets) {
+                $item = ['key' => $row['key'], 'step_id' => $stepIds[$row['step']] ?? null];
+                $preset = $presets->get($row['id']);
+                if ($preset !== null && $preset !== BomItem::SUPPLY_FACTORY_BIND) {
+                    $item['supply_mode'] = $preset;
+                }
+
+                return $item;
+            }, $rows),
         ];
     }
 
