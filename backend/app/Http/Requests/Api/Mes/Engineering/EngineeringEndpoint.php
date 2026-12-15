@@ -4,6 +4,7 @@ namespace App\Http\Requests\Api\Mes\Engineering;
 
 use App\Models\BomItem;
 use App\Models\Line;
+use App\Models\Material;
 use App\Models\ProcessSegment;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
@@ -149,6 +150,7 @@ class EngineeringEndpoint
                 continue;
             }
             $query = match ($name) {
+                'material' => Material::where('tenant_id', $tenantId),
                 'product' => ProductType::where('tenant_id', $tenantId),
                 'revision' => ProductRevision::whereHas('productType', fn ($products) => $products->where('tenant_id', $tenantId)),
                 'template' => ProcessTemplate::where('tenant_id', $tenantId)

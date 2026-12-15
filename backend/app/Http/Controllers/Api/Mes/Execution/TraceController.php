@@ -6,10 +6,13 @@ use App\Http\Controllers\Web\AfterSalesTraceController;
 use App\Http\Requests\AfterSalesTraceRequest;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Models\BomItem;
+use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\Pallet;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
+use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\PreassemblyInventory;
@@ -18,6 +21,7 @@ use App\Services\Traceability\SerialTraceService;
 use App\Services\Traceability\ShippedPackingList;
 use App\Services\Traceability\ShippedUnitTrace;
 use App\Support\UnitSerialisation;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -33,20 +37,25 @@ class TraceController
         abort_unless(Execution::can($actor, 'view work orders') && ! $actor->hasRole(ShippedUnitTrace::ROLE), 403);
         $term = $request->validated('q');
         $type = match ($request->validated('type')) {
-            'wo', 'order' => 'work_order', 'unit' => 'serial', default => $request->validated('type'),
+            'wo', 'order' => 'work_order',
+            'unit' => 'serial',
+            'component', 'part_sn' => 'component_sn',
+            default => $request->validated('type'),
         };
         $orders = WorkOrder::where('tenant_id', $actor->tenant_id)->forUser($actor);
         $units = SerialUnit::where('tenant_id', $actor->tenant_id)->whereIn('work_order_id', (clone $orders)->select('id'));
         $normalized = app(UnitSerialisation::class)->normalize($term);
         $claims = DB::table('execution_identifiers')->where('tenant_key', $actor->tenant_id ?? 0)
             ->where('identifier', $normalized)->whereNull('reserved_step_no');
-        $types = $type ? [$type] : ['serial', 'lot', 'work_order', 'pallet', 'preassembly'];
+        // A batch binding also stores the lot number as its component identifier.
+        $types = $type ? [$type] : ['serial', 'lot', 'component_sn', 'work_order', 'pallet', 'preassembly'];
         foreach ($types as $candidate) {
             $found = match ($candidate) {
                 'serial' => $normalized ? $this->serial((clone $units)->where(fn ($q) => $q->where('serial_no', $normalized)->orWhere('psn', $normalized)
                     ->orWhereIn('id', $claims->select('serial_unit_id')))
                     ->latest('id')->first()) : null,
-                'lot' => $this->lot(MaterialLot::where('tenant_id', $actor->tenant_id)->where('lot_number', $term)->first(), clone $units),
+                'lot' => $this->lot($this->findLot($term, $actor), $orders, $units),
+                'component_sn' => $this->componentSn($term, $normalized, $actor, $orders, $units),
                 'work_order' => ($order = (clone $orders)->where('order_no', $term)->first()) ? [
                     'order' => $order->only('id', 'order_no', 'status', 'line_id'),
                     'units' => (clone $units)->where('work_order_id', $order->id)->orderBy('id')->get()->map(OrderTravelerController::unitData(...)),
@@ -78,6 +87,7 @@ class TraceController
 
         return ['unit' => OrderTravelerController::unitData($unit), 'aliases' => $aliases->concat([$unit->psn, $unit->serial_no])->filter()->unique()->values(),
             'materials' => $material, 'material_tree' => $tree, 'history' => $history->history,
+            'order_consumable_batches' => $this->trace->orderConsumableBatches($unit, internal: true),
             'process_inspections' => $this->trace->inspectionsForInternal($unit),
             'shipment' => $this->trace->shipmentForInternal($unit),
             'packing' => [
@@ -116,18 +126,133 @@ class TraceController
         ]);
     }
 
-    private function lot(?MaterialLot $lot, $units): ?array
+    private function findLot(string $term, User $actor): ?MaterialLot
+    {
+        $lots = MaterialLot::where('tenant_id', $actor->tenant_id);
+
+        return (clone $lots)->where('lot_number', $term)->first()
+            ?? $lots->whereRaw("UPPER(REPLACE(lot_number, ' ', '')) = ?", [strtoupper(str_replace(' ', '', trim($term)))])
+                ->orderBy('id')->first();
+    }
+
+    // A warehouse receipt is visible until its lot is used exclusively on other lines.
+    private function lotIsHidden(int $lotId, ?int $tenantId, Builder $orders, Builder $units): bool
+    {
+        $bindings = SerialUnitComponent::where('tenant_id', $tenantId)->where('material_lot_id', $lotId);
+        $issues = DB::table('execution_transfers as t')->join('work_orders as o', 'o.id', '=', 't.work_order_id')
+            ->where('o.tenant_id', $tenantId)->where('t.material_lot_id', $lotId);
+
+        return ($bindings->exists() || $issues->exists())
+            && ! $bindings->whereIn('serial_unit_id', (clone $units)->select('id'))->exists()
+            && ! $issues->whereIn('t.work_order_id', (clone $orders)->select('id'))->exists();
+    }
+
+    private function lot(?MaterialLot $lot, Builder $orders, Builder $units): ?array
     {
         if (! $lot) {
             return null;
         }
         $bindings = SerialUnitComponent::where('tenant_id', $lot->tenant_id)->where('material_lot_id', $lot->id)
-            ->whereIn('serial_unit_id', $units->select('id'))->with('unit')->orderBy('id')->limit(1000)->get();
+            ->whereIn('serial_unit_id', (clone $units)->select('id'))
+            ->with('unit')->orderBy('id')->limit(1000)->get();
+        $issues = $this->trace->lotOrderIssues($lot, $orders);
+        if ($bindings->isEmpty() && $issues->isEmpty() && $this->lotIsHidden($lot->id, $lot->tenant_id, $orders, $units)) {
+            return null;
+        }
 
-        return ['lot' => $lot->only('id', 'lot_number', 'material_id', 'status', 'supplier_lot_no'),
-            'where_used' => $bindings->map(fn ($row) => ['unit' => OrderTravelerController::unitData($row->unit),
-                'binding_id' => $row->id, 'quantity' => $row->quantity, 'bound_at' => $row->bound_at, 'unbound_at' => $row->unbound_at]),
-            'active_stop' => MaterialLotStopService::open($lot->id)->first()];
+        $lot->loadMissing(['material' => fn ($q) => $q->withTrashed()->where('tenant_id', $lot->tenant_id)]);
+        $orderIds = $issues->filter(fn (array $issue) => $issue['signed_at'] !== null
+            && ($issue['supply_mode'] === BomItem::SUPPLY_FACTORY_CONSUMABLE || $bindings->isEmpty()))
+            ->pluck('work_order_id')->unique();
+        $orderUnits = $orderIds->isEmpty() ? [] : (clone $units)->whereIn('work_order_id', $orderIds)
+            ->whereNotIn('id', $bindings->pluck('serial_unit_id'))->with('workOrder:id,order_no')
+            ->orderBy('id')->limit(500)->get()
+            ->map(fn (SerialUnit $unit) => OrderTravelerController::unitData($unit) + ['order_no' => $unit->workOrder?->order_no]);
+
+        return [
+            'lot' => $lot->only('id', 'lot_number', 'material_id', 'status', 'supplier_lot_no') + [
+                'material_code' => $lot->material?->code, 'material_name' => $lot->material?->name,
+                'tracking_type' => $lot->material?->tracking_type,
+            ],
+            'where_used' => $bindings->map(fn (SerialUnitComponent $row) => [
+                'unit' => OrderTravelerController::unitData($row->unit), 'identifier' => $row->identifier,
+                'binding_id' => $row->id, 'quantity' => $row->quantity, 'bound_at' => $row->bound_at, 'unbound_at' => $row->unbound_at,
+            ]),
+            'order_issues' => $issues,
+            'order_units' => $orderUnits,
+            'active_stop' => MaterialLotStopService::open($lot->id)->first(),
+        ];
+    }
+
+    private function componentSn(string $term, ?string $normalized, User $actor, Builder $orders, Builder $units): ?array
+    {
+        $candidates = array_values(array_unique(array_filter([trim($term), $normalized, strtoupper(trim($term))])));
+        if ($candidates === []) {
+            return null;
+        }
+
+        $matchesSerial = fn ($q) => $q->whereIn('serial_no', $candidates)->orWhereIn('psn', $candidates);
+        $bindings = SerialUnitComponent::where('tenant_id', $actor->tenant_id)
+            ->where(fn ($q) => $q->whereIn('identifier', $candidates)
+                ->orWhereHas('componentUnit', fn ($part) => $part->where('tenant_id', $actor->tenant_id)->where($matchesSerial)));
+        $historical = fn ($q) => $q->withTrashed()->where('tenant_id', $actor->tenant_id);
+        $visibleBindings = (clone $bindings)->whereIn('serial_unit_id', (clone $units)->select('id'))
+            ->with([
+                'unit:id,work_order_id,serial_no,psn,status,pallet_id,carton_id,packed_at', 'unit.workOrder:id,order_no',
+                'material' => $historical, 'materialLot' => $historical,
+                'batchStep:id,step_number', 'workstation' => fn ($q) => $historical($q)->select('id', 'code', 'name'),
+                'boundBy' => fn ($q) => $historical($q)->select('id', 'name'),
+            ])->orderByDesc('id')->limit(1000)->get()->reverse()->values();
+        if ($visibleBindings->isNotEmpty()) {
+            $current = $visibleBindings->last(fn (SerialUnitComponent $binding) => $binding->unbound_at === null) ?? $visibleBindings->last();
+
+            return [
+                'component' => $this->componentData(
+                    $current->identifier ?? $normalized ?? trim($term), $current->material, $current->materialLot,
+                    $current->unbound_at === null ? 'bound' : 'unbound'
+                ),
+                'bindings' => $visibleBindings->map(fn (SerialUnitComponent $binding) => [
+                    'binding_id' => $binding->id, 'identifier' => $binding->identifier,
+                    'unit' => OrderTravelerController::unitData($binding->unit), 'order_no' => $binding->unit->workOrder?->order_no,
+                    'step_no' => $binding->batchStep?->step_number, 'workstation_name' => $binding->workstation?->name,
+                    'bound_by_name' => $binding->boundBy?->name, 'quantity' => $binding->quantity,
+                    'bound_at' => $binding->bound_at?->toAtomString(), 'unbound_at' => $binding->unbound_at?->toAtomString(),
+                    'removed' => $binding->unbound_at !== null, 'unbind_reason' => $binding->unbind_reason,
+                ]),
+            ];
+        }
+
+        // Never expose a part on another line as an unbound warehouse receipt.
+        $anyBindingExists = $bindings->exists();
+        if ($anyBindingExists) {
+            return null;
+        }
+        $part = SerialUnit::where('tenant_id', $actor->tenant_id)->whereNull('work_order_id')
+            ->whereNotNull('material_id')->where($matchesSerial)->with(['material' => $historical])->first();
+        if (! $part?->material) {
+            return null;
+        }
+        $receivedLotId = filter_var($part->extra_data['received_lot_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($receivedLotId && $this->lotIsHidden($receivedLotId, $actor->tenant_id, $orders, $units)) {
+            return null;
+        }
+        $lot = $receivedLotId ? MaterialLot::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->where('material_id', $part->material_id)->find($receivedLotId) : null;
+
+        return [
+            'component' => $this->componentData($part->serial_no ?? $part->psn, $part->material, $lot, 'received_unbound'),
+            'bindings' => [],
+        ];
+    }
+
+    private function componentData(string $identifier, ?Material $material, ?MaterialLot $lot, string $status): array
+    {
+        return [
+            'identifier' => $identifier, 'material_id' => $material?->id, 'material_code' => $material?->code,
+            'material_name' => $material?->name, 'tracking_type' => $material?->tracking_type,
+            'lot_id' => $lot?->id, 'lot_number' => $lot?->lot_number, 'supplier_lot' => $lot?->supplier_lot_no,
+            'status' => $status,
+        ];
     }
 
     private function preassembly(string $code, $units): ?array

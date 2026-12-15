@@ -137,6 +137,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -321,6 +324,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -441,6 +447,9 @@ class TerminalMaterialSignService
                 'vl.material_code',
                 'vl.material_name',
                 'vl.material_revision',
+                'vl.supply_mode',
+                'vl.is_consumable',
+                'm.tracking_type',
                 'vl.step_no',
                 'vl.uom',
                 'v.id as voucher_id',
@@ -533,6 +542,7 @@ class TerminalMaterialSignService
     {
         return DB::table('execution_transfers as t')
             ->join('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
+            ->leftJoin('materials as m', fn ($join) => $join->on('m.id', '=', 'vl.material_id')->where('m.tenant_id', $tenantId))
             ->join('execution_material_vouchers as v', 'v.id', '=', 'vl.voucher_id')
             ->join('work_orders as wo', 'wo.id', '=', 'v.work_order_id')
             ->join('stock_documents as d', 'd.id', '=', 't.stock_document_id')
@@ -640,6 +650,9 @@ class TerminalMaterialSignService
             'material_code' => $row->material_code,
             'material_name' => $row->material_name,
             'material_revision' => $row->material_revision,
+            'supply_mode' => $row->supply_mode ?? 'factory_bind',
+            'is_consumable' => (bool) ($row->is_consumable ?? false),
+            'tracking_type' => $row->tracking_type ?? null,
             'step_no' => $row->step_no === null ? null : (int) $row->step_no,
             'uom' => $row->uom,
             'lot_id' => (int) $row->lot_id,

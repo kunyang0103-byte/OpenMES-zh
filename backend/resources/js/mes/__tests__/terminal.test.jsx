@@ -144,6 +144,87 @@ function calls(path) {
     return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
 }
 
+describe('工位物料绑定与签收', () => {
+    const serial = {
+        id: 11, code: 'PUMP', name: '循环泵', revision: 'A', tracking_type: 'serial',
+        installed: 2, required: 3, bound_identifiers: ['PUMP-001', 'PUMP-002'],
+    };
+    const batch = {
+        id: 12, code: 'SEAL', name: '密封圈', tracking_type: 'batch',
+        installed: 2, required: 2, bound_identifiers: ['LOT-01'],
+    };
+
+    it('仅剩核心件待绑时提示逐件扫码，已完成的批次件不开放按批录入', async () => {
+        await mountTerminal({ job: { ...jobBase, materials: [], next: { kind: 'material', materials: [serial, batch] } } });
+        const checklist = await until(() => container.querySelector('section[aria-label="物料绑定"]'));
+        expect(checklist.textContent).toContain('PUMP · 循环泵');
+        expect(checklist.querySelector('.mes-badge--teal').textContent).toBe('核心件 · 扫SN');
+        expect(checklist.textContent).toContain('已绑 SN · PUMP-001、PUMP-002');
+        expect(checklist.textContent).toContain('已绑 · LOT-01');
+        expect(checklist.textContent).toContain('核心物料须逐件扫描已登记零件 SN（每次绑定 1 件）。');
+        expect(checklist.textContent).not.toContain('按批录入数量');
+        expect(checklist.querySelector('form')).toBeNull();
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描核心件 SN');
+        const scanner = container.querySelector('#st-scan');
+        expect(scanner.placeholder).toBe('扫描核心件 SN');
+        await click('扫描核心件 SN');
+        expect(document.activeElement).toBe(scanner);
+    });
+
+    it('混合待绑可按批录入，批次核对通过后即使已展开也隐藏数量表单', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [serial, { ...batch, invalid: 1 }] } };
+        await mountTerminal(state);
+        await button('扫描物料');
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描物料批次码 / 序列号');
+        await click('按批录入数量');
+        const checklist = container.querySelector('section[aria-label="物料绑定"]');
+        expect(checklist.querySelector('input[name="quantity"]').value).toBe('1');
+        expect(checklist.textContent).toContain('绑定批次');
+        state.job = { ...state.job, materials: [serial, batch] };
+        await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+        await button('扫描核心件 SN');
+        expect(checklist.textContent).not.toContain('按批录入数量');
+        expect(checklist.querySelector('form')).toBeNull();
+        expect(container.querySelector('label[for="st-scan"]').textContent).toBe('扫描核心件 SN');
+    });
+
+    it('待绑批次件仍按实际数量提交绑定', async () => {
+        const state = { job: { ...jobBase, next: { kind: 'material' }, materials: [{ ...batch, installed: 0 }] } };
+        await mountTerminal(state, (path) => {
+            if (path === '/station-terminal/action') {
+                state.job = { ...state.job, next: { kind: 'finish' }, materials: [batch] };
+                return Response.json({ status: 'material_saved', job: state.job });
+            }
+        });
+        await click('按批录入数量');
+        await write('.st-inline-form input[name="code"]', 'LOT-01');
+        await write('.st-inline-form input[name="quantity"]', '2');
+        await click('绑定批次');
+        const [call] = calls('/station-terminal/action');
+        expect(JSON.parse(call[1].body)).toMatchObject({ kind: 'material', code: 'LOT-01', quantity: '2' });
+    });
+
+    it('待签明细同时标识核心件和免绑码的一般件', async () => {
+        const transfer = { can_sign: true, quantity: 1, step_no: 4, uom: '件', voucher_no: 'ISS-1', order_no: 'WO-20' };
+        const items = [
+            { ...transfer, transfer_id: 1, material_code: 'PUMP', material_name: '循环泵', lot_number: 'L1', tracking_type: 'serial' },
+            { ...transfer, transfer_id: 2, material_code: 'SEAL', material_name: '密封圈', lot_number: 'L2', supply_mode: 'factory_consumable' },
+            { ...transfer, transfer_id: 3, material_code: 'TAPE', material_name: '胶带', lot_number: 'L3', is_consumable: true, tracking_type: 'serial' },
+        ];
+        await mountTerminal({}, (path) => {
+            if (path === '/station-terminal/material-sign/queue') return Response.json({
+                pending_count: 3, vouchers: [{ id: 1, voucher_no: 'ISS-1', order_no: 'WO-20', pending_count: 3, items }],
+            });
+        }, { ...session, worker: { ...worker, can_operate: false, can_material_sign: true } });
+        await until(() => container.textContent.includes('待签批次明细 (3)'));
+        const rows = container.querySelectorAll('.st-materials li');
+        expect(rows[0].textContent).toContain('核心件 · 需绑 SN');
+        expect(rows[1].textContent).toContain('一般件 · 免绑码');
+        expect(rows[2].textContent).toContain('一般件 · 免绑码');
+        expect(rows[2].textContent).not.toContain('需绑 SN');
+    });
+});
+
 describe('fixed station terminal', () => {
     it('accepts a 128-character scan and uses a receipt UUID for work scans', async () => {
         await mountTerminal({ job: { ...jobBase, mine: false, mode: 'start', next: null } }, (path) => {

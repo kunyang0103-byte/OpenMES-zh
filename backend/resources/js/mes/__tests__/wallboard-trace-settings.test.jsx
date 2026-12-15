@@ -542,6 +542,185 @@ describe('生产电视大屏与出勤', () => {
 });
 
 describe('整机追溯', () => {
+    const unit = { id: 41, sn: 'SN-041', status: 'shipped', order_id: 12 };
+    const lot = { id: 8, lot_number: 'LOT/08', material_id: 7, material_code: 'GLUE', material_name: '密封胶', tracking_type: 'batch', supplier_lot_no: 'SUP-08' };
+    const issue = {
+        transfer_id: 91, work_order_id: 12, order_no: 'WO-12', product_code: 'P01', product_name: '补水单元',
+        step_no: 3, voucher_no: 'V-091', supply_mode: 'factory_consumable', qty_issued: 10, qty_received: 9,
+        signed_by_name: '产线签收员', issued_by_name: '仓库发料员', signed_at: stamp, unit_count: 1,
+    };
+    const batch = {
+        ...issue, material_code: lot.material_code, material_name: lot.material_name, lot_number: lot.lot_number,
+        supplier_lot: lot.supplier_lot_no, net_qty: 8.5, uom: '千克',
+    };
+    const component = { identifier: 'PUMP-7', material_code: 'PUMP', material_name: '循环泵', lot_number: 'LOT-07', supplier_lot: 'SUP-07' };
+    const table = (name) => container.querySelector(`table[aria-label="${name}"]`);
+
+    it.each([true, false])('工单签收批次独立于实际用料，内部视图才提供批次链接、发料单与签收人，内部视图为 %s', async (internal) => {
+        const common = {
+            materials: [{ id: 3, name: '循环泵', identifier: 'PUMP-7', quantity: 1 }],
+            order_consumable_batches: [batch],
+        };
+        const requests = await mount(<TracePage />, (url) => {
+            if (internal) {
+                expect(url).toBe(`${apiRoot}/trace/search?q=SN-041&type=serial`);
+                return ok({ ...common, type: 'serial', unit });
+            }
+            expect(url).toBe(`${apiRoot}/after-sales/unit?serial=SN-041`);
+            return ok({ ...common, serial: unit.sn, shipped_at: stamp });
+        }, internal ? {
+            path: '/trace?view=internal&q=SN-041&type=unit', permissions: ['view work orders'],
+        } : {
+            path: '/trace?view=after-sales&serial=SN-041', roles: ['After Sales'], permissions: ['trace.after-sales'],
+        });
+        const batches = table('本工单已签收一般物料批次（工单级参考）');
+        expect(table('用料清单').textContent).toContain('PUMP-7');
+        expect(table('用料清单').textContent).not.toContain('密封胶');
+        expect(container.textContent).toContain('不在工位逐台绑码');
+        for (const text of ['GLUE', '密封胶', 'LOT/08', 'SUP-08', '9 / 8.5 千克', '签收时间']) {
+            expect(batches.textContent).toContain(text);
+        }
+        if (internal) {
+            expect(batches.querySelector('a').getAttribute('href')).toBe('/trace?view=internal&q=LOT%2F08&type=lot');
+            expect(batches.textContent).toContain('V-091');
+            expect(batches.textContent).toContain('产线签收员');
+        } else {
+            expect(batches.querySelector('a')).toBeNull();
+            for (const text of ['发料单号', '签收人', 'V-091', '仓库发料员', '产线签收员']) expect(container.textContent).not.toContain(text);
+            expect(requests.mock.calls.some(([url]) => url.includes('/trace/search'))).toBe(false);
+        }
+    });
+
+    it.each([
+        ['received', '已来料'], ['quarantine', '待检/隔离'], ['expired', '已过期'], ['rejected', '已拒收'],
+    ])('批次状态 %s 显示规范中文文案', async (status, label) => {
+        await mount(<TracePage />, () => ok({ type: 'lot', lot: { ...lot, status } }), {
+            path: '/trace?q=LOT%2F08&type=lot', permissions: ['view work orders'],
+        });
+        expect(container.textContent).toContain('批次状态' + label);
+    });
+
+    it('批次发料流向按供料方式的中文徽标排序和搜索', async () => {
+        const modes = ['factory_bind', 'factory_consumable', 'supplier_provided'];
+        const labels = ['核心件 · 需绑 SN', '一般件 · 免绑码', '供应商随件 · 免发料'];
+        await mount(<TracePage />, () => ok({
+            type: 'lot', lot, order_issues: modes.map((mode, i) => ({ ...issue, transfer_id: i + 1, supply_mode: mode })),
+        }), { path: '/trace?q=LOT%2F08&type=lot', permissions: ['view work orders'] });
+        const title = '发料与产线签收流向（工单级）';
+        const issues = table(title);
+        const badges = () => [...issues.querySelectorAll('tbody .mes-badge')].map((badge) => badge.textContent);
+        expect(badges()).toEqual(labels);
+        await click('供料方式', issues);
+        const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+        expect(badges()).toEqual([...labels].sort(collator.compare));
+        await change(field('搜索' + title), '免绑码');
+        expect(badges()).toEqual(['一般件 · 免绑码']);
+    });
+
+    it('一般件批次显示工单发料流向和参考整机，可沿整机链接继续追溯', async () => {
+        await mount(<TracePage />, (url) => {
+            if (url === `${apiRoot}/trace/search?q=SN-041&type=serial`) return ok({ type: 'serial', unit, order_consumable_batches: [] });
+            expect(url).toBe(`${apiRoot}/trace/search?q=LOT%2F08&type=lot`);
+            return ok({
+                type: 'lot', lot, where_used: [], order_units: [{ ...unit, order_no: issue.order_no }],
+                order_issues: [issue, { ...issue, transfer_id: 92, signed_at: null, signed_by_name: null, qty_received: 0 }],
+            });
+        }, { path: '/trace?q=LOT%2F08&type=lot', permissions: ['view work orders'] });
+        expect(container.textContent).toContain('物料编码GLUE');
+        expect(container.textContent).toContain('物料名称密封胶');
+        expect(container.textContent).toContain('追溯类型批次');
+        const issues = table('发料与产线签收流向（工单级）');
+        expect(issues.querySelector('a[href="/orders/12"]').textContent).toBe('WO-12');
+        for (const text of ['补水单元', 'V-091', '一般件 · 免绑码', '产线签收员', '待签收', '工单整机数']) expect(issues.textContent).toContain(text);
+        expect(container.textContent).toContain('单台绑定整机（精确绑码）');
+        expect(container.textContent).toContain('无法据此确认单台整机的实际用料');
+        const related = table('发料工单关联整机（批次级参考）');
+        expect(related.querySelector('a[href="/orders/12"]').textContent).toBe('WO-12');
+        const serial = related.querySelector('a[href="/trace?view=internal&q=SN-041&type=serial"]');
+        expect(serial.textContent).toBe(unit.sn);
+        await act(async () => serial.click());
+        expect(field('标识类型').value).toBe('serial');
+        expect(field('追溯标识').value).toBe(unit.sn);
+        expect(container.textContent).toContain('实际用料与预装追溯');
+        expect(container.textContent).not.toContain('工单级参考');
+    });
+
+    it('自动识别核心件批次后保留精确绑定标识和整机链接', async () => {
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=LOT-07`);
+            return ok({
+                type: 'lot', lot: { ...lot, lot_number: 'LOT-07', material_name: '循环泵', material_code: 'PUMP', tracking_type: 'serial' },
+                order_issues: [{ ...issue, supply_mode: 'factory_bind' }], order_units: [],
+                where_used: [{ binding_id: 17, identifier: 'PUMP-7', unit, quantity: 1, bound_at: stamp, unbound_at: null }],
+            });
+        }, { path: '/trace?q=LOT-07', permissions: ['view work orders'] });
+        expect(table('发料与产线签收流向（工单级）').textContent).toContain('核心件 · 需绑 SN');
+        const exact = table('单台绑定整机（精确绑码）');
+        expect(exact.textContent).toContain('绑定标识 / 零件 SN');
+        expect(exact.textContent).toContain('PUMP-7');
+        expect(exact.querySelector('a[href="/trace?view=internal&q=SN-041&type=serial"]').textContent).toBe(unit.sn);
+        expect(container.textContent).not.toContain('发料工单关联整机');
+    });
+
+    it.each(['component_sn', 'component', 'part_sn'])('关键件反查展示拆下与重新装配记录，兼容查询类型 %s', async (type) => {
+        const binding = { unit, order_no: 'WO-12', quantity: 1, step_no: 3, workstation_name: '泵组安装', bound_at: stamp };
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7&type=component_sn`);
+            return ok({ type: 'component_sn', component: { ...component, status: 'bound' }, bindings: [
+                { ...binding, binding_id: 7, removed: true, unbound_at: stamp },
+                { ...binding, binding_id: 8, removed: false, unbound_at: null },
+            ] });
+        }, { path: `/trace?q=PUMP-7&type=${type}`, permissions: ['view work orders'] });
+        expect(field('标识类型').value).toBe('component_sn');
+        expect(field('标识类型').selectedOptions[0].textContent).toBe('关键件 SN');
+        expect(field('追溯标识').placeholder).toBe('扫描或输入整机 SN / 关键件 SN / 批次号 / 工单号');
+        expect(container.textContent).toContain('关键件 SN 反查');
+        expect(container.textContent).toContain('当前状态已绑定');
+        expect(container.textContent).toContain('SUP-07');
+        expect(container.querySelector('a[href="/trace?view=internal&q=LOT-07&type=lot"]').textContent).toBe('LOT-07');
+        const history = table('装配整机去向记录');
+        const rows = history.querySelectorAll('tbody tr');
+        expect(rows).toHaveLength(2);
+        expect(rows[0].textContent).toContain('已拆下');
+        expect(rows[1].textContent).toContain('已绑定');
+        expect(rows[1].textContent).toContain('泵组安装');
+        expect(rows[1].querySelector('a[href="/orders/12"]').textContent).toBe('WO-12');
+        expect(rows[1].querySelector('a[href="/trace?view=internal&q=SN-041&type=serial"]').textContent).toBe(unit.sn);
+    });
+
+    it('自动识别已来料未绑定的关键件，展示登记状态与空记录说明', async () => {
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7`);
+            return ok({ type: 'component_sn', component: { ...component, status: 'received_unbound' }, bindings: [] });
+        }, { path: '/trace?q=PUMP-7', permissions: ['view work orders'] });
+        expect(container.textContent).toContain('已来料未绑定');
+        expect(container.textContent).toContain('该关键件已完成来料登记，尚未绑定至任何整机。');
+        expect(table('装配整机去向记录')).toBeNull();
+        expect(container.querySelector('a[href^="/orders/"]')).toBeNull();
+    });
+
+    it('同一关键件再次查询返回 404 时清除上次拆下记录，不转查售后接口', async () => {
+        let visible = true;
+        const requests = await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=PUMP-7&type=component_sn`);
+            if (!visible) return Response.json({ code: 'NOT_FOUND' }, { status: 404 });
+            return ok({ type: 'component_sn', component: { ...component, status: 'unbound' }, bindings: [
+                { binding_id: 7, unit, order_no: 'WO-12', removed: true, unbound_at: stamp, quantity: 1 },
+            ] });
+        }, { path: '/trace', permissions: ['view work orders', 'trace.after-sales'] });
+        await change(field('标识类型'), 'component_sn');
+        await change(field('追溯标识'), 'PUMP-7');
+        await click('查询');
+        expect(container.textContent).toContain('当前状态已拆下');
+        expect(table('装配整机去向记录').textContent).toContain('WO-12');
+        visible = false;
+        await click('查询');
+        expect(container.textContent).toContain('未找到匹配的追溯记录。');
+        expect(container.textContent).not.toContain('WO-12');
+        expect(table('装配整机去向记录')).toBeNull();
+        expect(requests.mock.calls.some(([url]) => url.includes('/after-sales/'))).toBe(false);
+    });
+
     it.each([
         ['内部整机序列号', '发运与物流追踪', '/trace?q=SN-88&type=serial', '/trace/search?q=SN-88&type=serial'],
         ['售后出厂序列号', '发运与随货单据', '/trace?view=after-sales&serial=SN-88', '/after-sales/unit?serial=SN-88'],

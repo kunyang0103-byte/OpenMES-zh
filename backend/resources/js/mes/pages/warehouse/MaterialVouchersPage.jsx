@@ -200,7 +200,11 @@ function ProductionRequest({ onCreated }) {
                         <thead><tr><th scope="col">发料工序 / 工位</th><th scope="col">物料 / 版本</th><th scope="col">请领数量</th></tr></thead>
                         <tbody>{bom.map((item, index) => <tr key={`${item.id}-${item.step}-${item.revision ?? ''}`}>
                             <td><StepDestination line={destinations.get(String(item.step)) ?? { step_no: item.step }} voucherLine={voucherLine} /></td>
-                            <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}</td>
+                            <td>{item.code} {item.name}<br />{item.revision ?? '无版本'}{' '}
+                                {item.supply_mode === 'factory_consumable'
+                                    ? <Badge tone="neutral">一般件 · 免绑码</Badge>
+                                    : <Badge tone="teal">核心件 · 需绑码</Badge>}
+                            </td>
                             <td><Input aria-label={`${item.code} 工序 ${item.step} 请领数量`} type="number" min="0.0001" max="999999999999.9999"
                                 step="0.0001" value={amounts[index] ?? ''} onChange={(event) => setAmounts({ ...amounts, [index]: event.target.value })} /></td>
                         </tr>)}</tbody>
@@ -802,7 +806,11 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const lineColumns = [
         { key: 'line_no', label: '行号', numeric: true, nowrap: true },
         { key: 'material', label: '物料 / 版本', value: (line) => line.material_code, render: (line) => <><strong>{line.material_code} {line.material_name}</strong>
-            <br />{line.material_revision ?? '无版本'} <LineSignBadge line={line} /></> },
+            <br />{line.material_revision ?? '无版本'} <LineSignBadge line={line} />{' '}
+            {line.is_consumable || line.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
+                : line.tracking_type === 'serial' ? <Badge tone="teal">核心件 · 需绑 SN</Badge>
+                    : line.supply_mode === 'factory_bind' && <Badge tone="info">需工位绑码</Badge>}
+        </> },
         { key: 'destination', label: '发料工序 / 工位', value: (line) => destinationSortValue(line, voucher.line),
             render: (line) => <StepDestination line={line} voucherLine={voucher.line} /> },
         { key: 'progress', label: '请领 / 已发 / 已签 / 差异', sortable: false, numeric: true, render: (line) => <div style={{ minWidth: '11rem' }}>

@@ -3,6 +3,9 @@
 namespace App\Services\Traceability;
 
 use App\Enums\ShipmentStatus;
+use App\Models\BomItem;
+use App\Models\ExecutionMaterialVoucher;
+use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
 use App\Models\ShipmentItem;
@@ -12,6 +15,8 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\StationActionSequence;
 use App\Support\UnitSerialisation;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -58,6 +63,7 @@ class ShippedUnitTrace
                 ?? $unit->workOrder?->productRevision?->revision_code,
             'materials' => $materials,
             'material_tree' => $tree,
+            'order_consumable_batches' => $this->orderConsumableBatches($unit, internal: false),
             'process_inspections' => $this->inspections($unit, $card, $plan),
             'tests' => $this->tests($unit, $card),
             'reworks' => $card ? $this->reworks($unit, $card->id) : [],
@@ -395,6 +401,90 @@ class ShippedUnitTrace
     public function materials(SerialUnit $unit): array
     {
         return $this->materialsAndTree($unit)[0];
+    }
+
+    /** These batches were signed for the order, without a per-unit installation record. */
+    public function orderConsumableBatches(SerialUnit $unit, bool $internal = false): array
+    {
+        if (! $unit->work_order_id) {
+            return [];
+        }
+
+        return $this->postedTransfers($unit->tenant_id, $internal)
+            ->join('material_lots as ml', 'ml.id', '=', 't.material_lot_id')
+            ->join('materials as m', 'm.id', '=', 'ml.material_id')
+            ->where('ml.tenant_id', $unit->tenant_id)->where('m.tenant_id', $unit->tenant_id)
+            ->where('t.work_order_id', $unit->work_order_id)->whereNotNull('t.signed_at')
+            ->where(fn ($q) => $q->where('vl.supply_mode', BomItem::SUPPLY_FACTORY_CONSUMABLE)->orWhere('vl.is_consumable', true))
+            ->addSelect(['m.id as material_id', 'm.code as material_code', 'm.name as material_name', 'm.unit_of_measure',
+                'vl.uom', 'ml.id as lot_id', 'ml.lot_number', 'ml.supplier_lot_no'])
+            ->get()->map(function (object $row) use ($internal) {
+                $transfer = $this->transferData($row, $internal);
+
+                return $transfer + [
+                    'material_id' => $row->material_id, 'material_code' => $row->material_code, 'material_name' => $row->material_name,
+                    'uom' => $row->uom ?? $row->unit_of_measure, 'lot_id' => $row->lot_id, 'lot_number' => $row->lot_number,
+                    'supplier_lot' => $row->supplier_lot_no,
+                    'net_qty' => round(max(0.0, $transfer['qty_received'] - $transfer['qty_returned']), 4),
+                ];
+            })->all();
+    }
+
+    public function lotOrderIssues(MaterialLot $lot, EloquentBuilder $orders): Collection
+    {
+        $unitCount = SerialUnit::where('tenant_id', $lot->tenant_id)
+            ->whereColumn('serial_units.work_order_id', 't.work_order_id')->selectRaw('count(*)');
+
+        return $this->postedTransfers($lot->tenant_id, internal: true)
+            ->leftJoin('product_types as p', fn ($join) => $join->on('p.id', '=', 'o.product_type_id')->where('p.tenant_id', $lot->tenant_id))
+            ->where('t.material_lot_id', $lot->id)->whereIn('t.work_order_id', (clone $orders)->select('id'))
+            ->addSelect(['t.work_order_id', 'o.order_no', 'o.status as order_status', 'p.code as product_code', 'p.name as product_name'])
+            ->selectSub($unitCount, 'unit_count')
+            ->get()->map(fn (object $row) => $this->transferData($row, internal: true) + [
+                'work_order_id' => $row->work_order_id, 'order_no' => $row->order_no, 'order_status' => $row->order_status,
+                'product_code' => $row->product_code, 'product_name' => $row->product_name, 'unit_count' => (int) $row->unit_count,
+            ]);
+    }
+
+    /** Historical transfers survive soft deletion. Only internal queries read staff and voucher identifiers. */
+    private function postedTransfers(?int $tenantId, bool $internal): Builder
+    {
+        $transfers = DB::table('execution_transfers as t')
+            ->join('execution_material_voucher_lines as vl', 'vl.id', '=', 't.voucher_line_id')
+            ->join('execution_material_vouchers as v', 'v.id', '=', 'vl.voucher_id')
+            ->join('stock_documents as sd', 'sd.id', '=', 't.stock_document_id')
+            ->join('work_orders as o', 'o.id', '=', 't.work_order_id')
+            ->whereColumn('v.work_order_id', 't.work_order_id')
+            ->where('vl.tenant_id', $tenantId)->where('v.tenant_id', $tenantId)
+            ->where('sd.tenant_id', $tenantId)->where('o.tenant_id', $tenantId)
+            ->where('v.status', '!=', ExecutionMaterialVoucher::CANCELLED)->where('sd.status', StockDocument::STATUS_POSTED)
+            ->orderBy('t.id')->select(['t.id as transfer_id', 'vl.step_no', 'vl.supply_mode', 'vl.is_consumable',
+                't.quantity', 't.received_qty', 't.supplemented_qty', 't.returned_qty', 't.signed_at']);
+        if ($internal) {
+            $transfers->leftJoin('users as issuer', fn ($join) => $join->on('issuer.id', '=', 't.issued_by')->where('issuer.tenant_id', $tenantId))
+                ->leftJoin('users as signer', fn ($join) => $join->on('signer.id', '=', 't.signed_by')->where('signer.tenant_id', $tenantId))
+                ->addSelect(['v.voucher_no', 'issuer.name as issued_by_name', 'signer.name as signed_by_name']);
+        }
+
+        return $transfers;
+    }
+
+    private function transferData(object $row, bool $internal): array
+    {
+        $received = $row->signed_at === null ? 0 : (float) ($row->received_qty ?? $row->quantity) + (float) $row->supplemented_qty;
+        $mode = $row->supply_mode;
+        if ($row->is_consumable && in_array($mode, [null, '', BomItem::SUPPLY_FACTORY_BIND], true)) {
+            $mode = BomItem::SUPPLY_FACTORY_CONSUMABLE;
+        }
+
+        return [
+            'transfer_id' => $row->transfer_id, 'step_no' => $row->step_no, 'supply_mode' => $mode,
+            'qty_issued' => (float) $row->quantity, 'qty_received' => round($received, 4), 'qty_returned' => (float) $row->returned_qty,
+            'signed_at' => $row->signed_at === null ? null : CarbonImmutable::parse($row->signed_at)->toAtomString(),
+            ...($internal ? [
+                'voucher_no' => $row->voucher_no, 'issued_by_name' => $row->issued_by_name, 'signed_by_name' => $row->signed_by_name,
+            ] : []),
+        ];
     }
 
     /** Keep the legacy breadth-first list and build the nested tree from the same bindings. */

@@ -549,7 +549,9 @@ export default function MaterialSignDesk({
                     {visibleItems.map((item) => (
                         <li key={item.transfer_id}>
                             <div>
-                                <strong>{item.material_code} {item.material_name}</strong>
+                                <strong>{item.material_code} {item.material_name}</strong>{' '}
+                                {item.is_consumable || item.supply_mode === 'factory_consumable' ? <Badge tone="neutral">一般件 · 免绑码</Badge>
+                                    : item.tracking_type === 'serial' && <Badge tone="teal">核心件 · 需绑 SN</Badge>}
                                 <small className="mes-numeric">
                                     版本 {item.material_revision ?? '无版本'} · 工序 {item.step_no ?? '—'} · 批次 {item.lot_number}
                                 </small>

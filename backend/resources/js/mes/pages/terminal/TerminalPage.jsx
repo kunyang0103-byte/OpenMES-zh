@@ -11,7 +11,7 @@ import { useAuth } from '../../lib/auth.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import LabelPrintQueueDrawer, { useLabelQueue } from './LabelPrintQueueDrawer.jsx';
 import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
-import { materialKey } from './MaterialBindChecklist.jsx';
+import { materialBindingStatus, materialKey } from './MaterialBindChecklist.jsx';
 import MaterialSignDesk from './MaterialSignDesk.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
 import StationExceptionModal, { ExceptionSummary } from './StationExceptionModal.jsx';
@@ -24,6 +24,7 @@ import useStationDesk from './useStationDesk.js';
 import './terminal.css';
 
 const normalized = (value) => String(value ?? '').replace(/\s/g, '').toUpperCase();
+const jobMaterials = (job) => job?.materials?.length ? job.materials : job?.next?.materials ?? [];
 const contextKey = (job) => [job?.order_id, job?.unit, job?.step, job?.cycle, job?.release].join(':');
 const unitLabel = (job) => ({
     id: 'unit:' + job.unit, status: 'queued', type: 'unit', subject_id: job.unit,
@@ -88,7 +89,7 @@ function StationCockpit({ model }) {
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
     const select = (values) => setSelection({ key: focusKey, values });
-    const currentMaterials = job?.materials ?? job?.next?.materials ?? [];
+    const currentMaterials = jobMaterials(job);
     const remembered = ledger?.key === focusKey ? ledger : null;
     const materials = new Map((remembered?.materials ?? []).map((row) => [materialKey(row), row]));
     for (const row of currentMaterials) materials.set(materialKey(row), row);
@@ -219,7 +220,7 @@ function StationCockpit({ model }) {
         if (!['material_saved', 'completed'].includes(result.status)) return;
         const sameFocus = result.job && contextKey(result.job) === focusKey;
         if (!sameFocus && result.status !== 'completed') return;
-        const remaining = sameFocus ? result.job.materials ?? result.job.next?.materials ?? [] : [];
+        const remaining = sameFocus ? jobMaterials(result.job) : [];
         const byKey = new Map(remaining.map((row) => [materialKey(row), row]));
         const reconciled = rows.map((row) => byKey.get(materialKey(row)) ?? { ...row, installed: row.required, invalid: 0 });
         const increases = reconciled.filter((row) => row.installed > rows.find((prior) => materialKey(row) === materialKey(prior)).installed);
@@ -311,10 +312,12 @@ function StationCockpit({ model }) {
         badgeScan(code, intent === 'auto' && !worker ? 'enter' : intent);
     }
 
+    const { allPendingSerial } = materialBindingStatus(rows);
+    const materialLabel = allPendingSerial ? '扫描核心件 SN' : '扫描物料批次码 / 序列号';
     const scannerLabel = intent === 'enter' ? '扫描接班员工牌' : intent === 'leave' ? '扫描当前员工牌离岗'
         : !worker ? '扫描员工牌上岗' : !job ? '请扫描设备 SN 码' : scanMode === 'bin' ? '扫描成品库位码'
             : scanMode === 'unit' ? '回扫整机 SN 装箱 / 装托' : job?.next?.pending_final_sn ? '回扫最终 SN'
-                : job?.next?.kind === 'material' ? '扫描物料批次码 / 序列号' : '回扫整机 SN';
+                : job?.next?.kind === 'material' ? materialLabel : '回扫整机 SN';
     const queueCount = queue.jobs.filter((label) => label.status !== 'printed').length;
     const openBadPart = () => setBadPartFocus(focusKey);
     const closeMaterialSign = () => {
@@ -387,7 +390,8 @@ function StationCockpit({ model }) {
                     </div>
                     <form className="st-scan-form" onSubmit={scan}>
                         <Input id="st-scan" scanner ref={scanner} autoComplete="off" autoCapitalize="none" spellCheck={false}
-                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} placeholder="扫码后按回车" readOnly={locked}
+                            maxLength={UNIT_IDENTIFIER_MAX_LENGTH} type={masked ? 'password' : 'text'} readOnly={locked}
+                            placeholder={allPendingSerial && scannerLabel === materialLabel ? scannerLabel : '扫码后按回车'}
                             onFocus={() => setScannerReady(true)} onBlur={() => setScannerReady(false)} />
                         <Button variant="secondary" onClick={() => { setMasked(!masked); focusScanner(); }}>{masked ? '显示码' : '隐藏码'}</Button>
                         <Button type="submit">确认</Button>

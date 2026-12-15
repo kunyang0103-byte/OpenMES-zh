@@ -25,7 +25,7 @@ class StepMaterials
         // mistaken scan restores signed stock, for direct and substitute lots.
         $components = DB::table('serial_unit_components as b')->join('serial_units as u', 'u.id', '=', 'b.serial_unit_id')
             ->leftJoin('batch_steps as s', 's.id', '=', 'b.batch_step_id')->where('u.work_order_id', $order->id)
-            ->get(['b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id', 'b.quantity', 'b.unbound_at',
+            ->get(['b.serial_unit_id', 'b.material_id', 'b.material_lot_id', 'b.component_serial_unit_id', 'b.identifier', 'b.quantity', 'b.unbound_at',
                 'b.substitute_approval_id', 'b.actual_revision', 'b.restores_lot_quota', 's.step_number'])
             ->reject(fn ($row) => $row->unbound_at !== null && $row->restores_lot_quota);
         $signed = $this->handoff->signedLots($order->id);
@@ -39,7 +39,7 @@ class StepMaterials
             'qualified' => $this->qualified($lot) && ! $stoppedLots->has($lot->id),
             'identifier' => $lot->lot_number,
         ]);
-        $serials = SerialUnit::whereIn('id', $components->whereNull('material_lot_id')->pluck('component_serial_unit_id')->filter()->unique())
+        $serials = SerialUnit::whereIn('id', $components->pluck('component_serial_unit_id')->filter()->unique())
             ->get(['id', 'serial_no', 'psn', 'extra_data'])->keyBy('id');
         $used = $components->whereNull('substitute_approval_id')->whereNotNull('material_lot_id')->groupBy('material_lot_id')->map->sum('quantity');
         $available = $lotBalances = [];
@@ -75,6 +75,8 @@ class StepMaterials
         }
         $installed = $components->whereNull('unbound_at')->groupBy('serial_unit_id');
         $inventory = compact('available', 'installed', 'lotInfo', 'serials', 'approvals');
+        // Cards at the same step share the lookup only within this order snapshot.
+        $inventory['materialMeta'] = collect();
         $inventory['units'] = $cards->pluck('unit_id', 'id');
         $inventory['releases'] = $cards->pluck('release_id', 'id');
         $inventory['current_release'] = $order->execution_release_id;
@@ -263,8 +265,13 @@ class StepMaterials
         $bom = array_filter(Execution::directBom($plan), Execution::requiresMaterialBinding(...));
         $installed = $unitId === null ? collect() : $inventory['installed']->get($unitId, collect());
         $occurrences = array_count_values(array_column($bom, 'id'));
+        $stepBom = collect($bom)->where('step', $number);
+        $ids = $stepBom->pluck('id')->unique();
+        $materialMeta = $stepBom->isEmpty() ? collect() : ($inventory['materialMeta'] ?? collect())->getOrPut(
+            $ids->implode(','), fn () => Material::withTrashed()->whereIn('id', $ids)->get(['id', 'name', 'tracking_type'])->keyBy('id')
+        );
         $items = [];
-        foreach (collect($bom)->where('step', $number) as $item) {
+        foreach ($stepBom as $item) {
             $matches = $installed->filter(function ($part) use ($inventory, $item, $number, $occurrences) {
                 $approval = $inventory['approvals']->get($part->substitute_approval_id);
                 if ($approval) {
@@ -281,12 +288,14 @@ class StepMaterials
 
                 return $approval ? $this->substitutes->project($approval, (float) $part->quantity) : (float) $part->quantity;
             });
-            $row = ['id' => $item['id'], 'code' => $item['code'], 'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
+            $material = $materialMeta->get($item['id']);
+            $row = ['id' => $item['id'], 'code' => $item['code'], 'name' => $material?->name, 'tracking_type' => $material?->tracking_type,
+                'revision' => $item['revision'], 'required' => round((float) $item['qty'], 4),
                 'installed' => round($quantity, 4), 'invalid' => $matches->count() - $valid->count()];
             if ($includeIdentifiers) {
-                $row['bound_identifiers'] = $matches->map(fn ($part) => $part->material_lot_id
-                    ? ($inventory['lotInfo']->get($part->material_lot_id)['identifier'] ?? null)
-                    : $inventory['serials']->get($part->component_serial_unit_id)?->display_id)
+                $row['bound_identifiers'] = $matches->map(fn ($part) => $part->component_serial_unit_id
+                    ? ($inventory['serials']->get($part->component_serial_unit_id)?->display_id ?? $part->identifier)
+                    : ($inventory['lotInfo']->get($part->material_lot_id)['identifier'] ?? null))
                     ->filter(fn ($identifier) => $identifier !== null && $identifier !== '')->unique()->values()->all();
             }
             $items[] = $row;

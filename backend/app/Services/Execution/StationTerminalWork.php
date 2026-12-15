@@ -681,7 +681,10 @@ class StationTerminalWork
         }
         if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($missing = array_values(array_filter($materials,
             fn (array $material) => $material['installed'] !== $material['required'] || $material['invalid'])))) {
-            return ['kind' => 'material', 'name' => '扫描物料批次', 'materials' => $missing];
+            $allSerial = collect($missing)->every(fn (array $material) => ($material['tracking_type'] ?? null) === 'serial');
+            $anySerial = collect($missing)->contains(fn (array $material) => ($material['tracking_type'] ?? null) === 'serial');
+
+            return ['kind' => 'material', 'name' => $allSerial ? '扫描核心件 SN' : ($anySerial ? '扫描核心件 SN 或物料批次' : '扫描物料批次'), 'materials' => $missing];
         }
         if (($rows === [] || ($row['kind'] ?? null) === 'material_bind') && ($feeders = array_values(array_filter(
             $step['traveler']['stock_feeders'] ?? [], fn ($item) => ! isset($record['stock_feeders'][$item['key']]))))) {

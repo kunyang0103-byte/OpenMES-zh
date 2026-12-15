@@ -21,6 +21,14 @@ class BomItem extends Model
 
     public const PER = [self::PER_UNIT, self::PER_CARTON, self::PER_PALLET];
 
+    public const SUPPLY_FACTORY_BIND = 'factory_bind';
+
+    public const SUPPLY_FACTORY_CONSUMABLE = 'factory_consumable';
+
+    public const SUPPLY_SUPPLIER_PROVIDED = 'supplier_provided';
+
+    public const SUPPLY_MODES = [self::SUPPLY_FACTORY_BIND, self::SUPPLY_FACTORY_CONSUMABLE, self::SUPPLY_SUPPLIER_PROVIDED];
+
     protected $fillable = [
         'process_template_id',
         'template_step_id',
@@ -30,6 +38,7 @@ class BomItem extends Model
         'per',
         'scrap_percentage',
         'consumed_at',
+        'supply_mode',
         'sort_order',
         'extra_data',
         'notes',
@@ -58,6 +67,21 @@ class BomItem extends Model
     public function material(): BelongsTo
     {
         return $this->belongsTo(Material::class);
+    }
+
+    public function effectiveSupplyMode(): string
+    {
+        if (in_array($this->supply_mode, self::SUPPLY_MODES, true)) {
+            return $this->supply_mode;
+        }
+        if ($this->material_id === null) {
+            return self::SUPPLY_FACTORY_BIND;
+        }
+
+        return match ($this->material?->tracking_type) {
+            'batch', 'none' => self::SUPPLY_FACTORY_CONSUMABLE,
+            default => self::SUPPLY_FACTORY_BIND,
+        };
     }
 
     /**

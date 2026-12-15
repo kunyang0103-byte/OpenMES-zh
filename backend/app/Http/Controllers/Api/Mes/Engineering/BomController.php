@@ -48,6 +48,20 @@ class BomController extends Controller
         return Api::ok($this->material($material->refresh()), 201);
     }
 
+    public function materialUpdate(MaterialRequest $request, Material $material): JsonResponse
+    {
+        return DB::transaction(function () use ($request, $material) {
+            $locked = Material::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($material->id);
+            $data = $request->validated();
+            if (array_key_exists('unit_of_measure', $data) && blank($data['unit_of_measure'])) {
+                $data['unit_of_measure'] = $locked->unit_of_measure ?: 'pcs';
+            }
+            $locked->update($data);
+
+            return Api::ok($this->material($locked->refresh()));
+        });
+    }
+
     public function index(ListRequest $request, ProcessTemplate $template): JsonResponse
     {
         $query = $this->items($template)
@@ -262,6 +276,7 @@ class BomController extends Controller
                         'notes' => $data['notes'] ?? $previous?->notes,
                         'per' => $data['per'] ?? BomItem::PER_UNIT,
                         'consumed_at' => $data['consumed_at'] ?? $previous?->consumed_at ?? 'start',
+                        'supply_mode' => array_key_exists('supply_mode', $data) ? $data['supply_mode'] : $previous?->supply_mode,
                         'template_step_id' => $stepId ?? $previous?->template_step_id,
                     ];
                 }
@@ -312,7 +327,7 @@ class BomController extends Controller
     {
         $rows = $template->bomItems()->orderBy('id')->get()->map(fn (BomItem $item) => $item->only([
             'id', 'material_id', 'product_type_id', 'template_step_id', 'quantity_per_unit', 'per', 'scrap_percentage',
-            'consumed_at', 'sort_order', 'notes',
+            'consumed_at', 'supply_mode', 'sort_order', 'notes',
         ]));
 
         return hash('sha256', Execution::json($rows->all()));
@@ -330,8 +345,9 @@ class BomController extends Controller
 
     private function item(BomItem $item): array
     {
-        return $item->only('id', 'process_template_id', 'template_step_id', 'quantity_per_unit', 'per', 'consumed_at', 'sort_order', 'notes') + [
-            'material_id' => $item->material?->id, 'material' => $item->material?->only('id', 'code', 'name'),
+        return $item->only('id', 'process_template_id', 'template_step_id', 'quantity_per_unit', 'per', 'consumed_at', 'supply_mode', 'sort_order', 'notes') + [
+            'effective_supply_mode' => $item->effectiveSupplyMode(),
+            'material_id' => $item->material?->id, 'material' => $item->material?->only('id', 'code', 'name', 'tracking_type'),
             'product_type_id' => $item->productType?->id, 'product_type' => $item->productType?->only('id', 'code', 'name'),
             'scrap_percentage' => (float) $item->scrap_percentage,
         ];

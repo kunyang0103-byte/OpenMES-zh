@@ -427,6 +427,8 @@ class MaterialVoucherController extends Controller
     private function detail(Voucher $voucher, User $actor): array
     {
         $lines = $voucher->lines()->where('tenant_id', $actor->tenant_id)->get();
+        $trackingTypes = Material::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $lines->pluck('material_id')->filter()->unique())->pluck('tracking_type', 'id');
         $transfers = DB::table('execution_transfers as t')->join('material_lots as l', 'l.id', '=', 't.material_lot_id')
             ->where('t.work_order_id', $voucher->work_order_id)->where('l.tenant_id', $actor->tenant_id)
             ->whereIn('t.voucher_line_id', $lines->modelKeys())->orderBy('t.id')->get(['t.*', 'l.lot_number as lot']);
@@ -466,6 +468,7 @@ class MaterialVoucherController extends Controller
                 ...$line->only('id', 'line_no', 'material_id', 'material_code', 'material_name', 'material_revision', 'step_no', 'uom',
                     'qty_requested', 'qty_issued', 'qty_received', 'qty_returned', 'qty_discrepancy', 'discrepancy_reason', 'notes',
                     'supply_mode', 'is_consumable', 'requires_line_sign'),
+                'tracking_type' => $trackingTypes->get($line->material_id),
                 ...($line->step_no === null ? $unknownLocation : ($locations[(int) $line->step_no] ?? $unknownLocation)),
                 'per_unit_qty' => $perUnit->get($line->id),
                 'qty_written_off' => $writtenOff->get($line->id, '0.0000'),

@@ -350,6 +350,7 @@ PUT /api/mes/v1/settings/users/{user}/roles App\Http\Controllers\Api\Mes\Core\Se
 PUT /api/mes/v1/warehouse/bins/{bin} App\Http\Controllers\Api\Mes\Warehouse\InventoryErpController@updateBin
 PUT|PATCH /api/mes/v1/engineering/capabilities/{capability} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@capabilityUpdate
 PUT|PATCH /api/mes/v1/engineering/lines/{line} App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController@update
+PUT|PATCH /api/mes/v1/engineering/materials/{material} App\Http\Controllers\Api\Mes\Engineering\BomController@materialUpdate
 PUT|PATCH /api/mes/v1/engineering/products/{product} App\Http\Controllers\Api\Mes\Engineering\ProductController@update
 PUT|PATCH /api/mes/v1/engineering/revisions/{revision} App\Http\Controllers\Api\Mes\Engineering\ProductController@revisionUpdate
 PUT|PATCH /api/mes/v1/engineering/templates/{template} App\Http\Controllers\Api\Mes\Engineering\ProductController@templateUpdate

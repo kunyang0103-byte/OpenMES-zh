@@ -108,11 +108,15 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/products/{id}/templates` | `TemplateInput` | `Template` · 201 |
 | GET | `/templates/{id}` | — | `Template` |
 | PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
+| GET | `/materials` | `List & {is_active?:boolean}` | `Page<Material>` |
+| POST | `/materials` | `MaterialInput` | `Material` · 201 |
+| PUT\|PATCH | `/materials/{material}` | `Patch<MaterialInput>` | `Material` |
 | GET | `/templates/{id}/bom` | `List & {template_step_id?:Id}` | `Page<BomItem>` |
 | POST | `/templates/{id}/bom` | `BomInput` | `BomItem` · 201 |
 | PATCH | `/templates/{id}/bom/{item}` | `Patch<BomInput>` | `BomItem` |
 | DELETE | `/templates/{id}/bom/{item}` | — | `{id:Id,deleted:true}` |
-| POST | `/templates/{id}/bom/import-preview` | multipart `{file:File}` · CSV, XLSX or XLS, up to 10 MiB | `{token:Token,expires_at:Time,rows:BomImportRow[],can_import:boolean}` |
+| GET | `/templates/{id}/bom/snapshots` | — | `{execution_boms:ErpSnapshot[],trial_route_boms:TrialSnapshot[]}` |
+| POST | `/templates/{id}/bom/import-preview` | multipart `{file:File}` · CSV, XLSX or XLS, up to 10 MiB | `{template_id:Id,token:Token\|null,expires_at:Time\|null,rows:BomImportRow[],can_import:boolean}` |
 | POST | `/templates/{id}/bom/import` | `Key`, `{token:Token}` | `{created:Count,updated:Count,items:BomItem[]}` |
 | GET | `/lines` | `List & {is_active?:boolean}` | `Page<Line>` |
 | POST | `/lines` | `LineInput` | `Line` · 201 |
@@ -133,6 +137,8 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | DELETE | `/operation-templates/{id}` | — | `{id:Id,deleted:true}` |
 | GET | `/revisions/{id}/route` | `{version?:Count}` · default 0 for current draft | `RouteView` |
 | GET | `/revisions/{id}/route/options` | — | `RouteOptions` |
+| GET | `/routes/{revision}` | `{version?:Count}` | `RouteView & RouteOptions` with workspace references |
+| GET | `/routes/{revision}/options` | — | `RouteOptions` |
 | POST | `/revisions/{id}/route/draft` | `{version?:Id}` · source published version, defaults to latest, then template seed | `Draft` · 201 |
 | PUT | `/revisions/{id}/route/draft` | `{token:ULID,request_id:S(64),design:RouteDesign}` | `{draft:Draft,save:{request_id:S(64),previous_token:ULID,token:ULID}}` |
 | GET | `/revisions/{id}/route/draft/receipts/{request_id}` | — | `SaveReceipt` |
@@ -154,15 +160,25 @@ Revision = {id:Id,product_type_id:Id,revision_code:string,lifecycle_status:Revis
 TemplateInput = {name:S(255),version?:Id,is_active?:boolean}
 Template = {id:Id,product_type_id:Id,name:string,version:Id,is_active:boolean,
             steps:{id:Id,name:string,number:Id,workstation_id:Id|null}[]}
+TrackingType = "none"|"batch"|"serial"
+MaterialInput = {code:S(50),name:S(255),description?:string|null,unit_of_measure?:S(20)|null,
+                 tracking_type?:TrackingType,material_type_id?:Id|null,default_scrap_percentage?:number,is_active?:boolean}
+Material = CodeRef & {description:string|null,unit_of_measure:string,tracking_type:TrackingType,
+                      material_type_id:Id|null,is_active:boolean}
 BomQuantity = positive decimal string with up to four fractional digits
 BomComponent = {material_id:Id,product_type_id?:null} | {product_type_id:Id,material_id?:null}
 BomBasis = "unit"|"carton"|"pallet"
-BomInput = BomComponent & {template_step_id?:Id|null,quantity_per_unit:BomQuantity,per?:BomBasis,
+SupplyMode = "factory_bind"|"factory_consumable"|"supplier_provided"
+BomInput = BomComponent & {template_step_id?:Id|null,quantity_per_unit:BomQuantity,per?:BomBasis,supply_mode?:SupplyMode|null,
                           scrap_percentage?:number,consumed_at?:"start"|"during"|"end",sort_order?:Count,notes?:string|null}
-BomItem = {id:Id,process_template_id:Id,material:CodeRef|null,product_type:CodeRef|null,template_step_id:Id|null,
+BomItem = {id:Id,process_template_id:Id,material_id:Id|null,product_type_id:Id|null,template_step_id:Id|null,
+           material:(CodeRef & {tracking_type:TrackingType})|null,product_type:CodeRef|null,
            quantity_per_unit:BomQuantity,per:BomBasis,scrap_percentage:number,consumed_at:"start"|"during"|"end",
-           sort_order:Count,notes:string|null}
+           supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode,sort_order:Count,notes:string|null}
 BomImportRow = {row:Id,action:"create"|"update"|"error",item:BomInput|null,errors:Record<string,string[]>}
+ErpSnapshot = {revision_id:Id,revision_code:string,source:"erp",label:string,read_only:true,
+               source_ref:string,snapshot_at:Time,rows:FrozenBom[]}
+TrialSnapshot = {revision_id:Id,revision_code:string,source:"trial",label:string,version:Count,rows:RouteBom[]|FrozenBom[]}
 LineInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean,planning_efficiency_pct?:number|null}
 Line = {id:Id,code:string,name:string,description:string|null,is_active:boolean,planning_efficiency_pct:number|null}
 StationInput = {code:S(50),name:S(255),is_active?:boolean,workstation_type_id?:Id|null,capability_ids?:Id[]}
@@ -180,8 +196,12 @@ Draft = {token:ULID,design:RouteDesign}
 SaveReceipt = {request_id:S(64),previous_token:ULID,token:ULID}
 RouteView = {revision:Revision,draft:Draft|null,published:FrozenRoute|null,selected_version:Count,
              versions:{version:Id,source:"erp"|"trial",published_at:Time}[]}
+TemplateBomRow = {material_id:Id,code:string,name:string,tracking_type:TrackingType,quantity_per_unit:BomQuantity,
+                  step_number:Id|null,supply_mode:SupplyMode|null,effective_supply_mode:SupplyMode}
 RouteOptions = {lines:Line[],stations:Station[],capabilities:Capability[],crafts:{id:Id,name:string}[],
-                materials:CodeRef[],erp_ref:string|null,erp_rows:(FrozenBom & {key:KeyId})[],
+                materials:(CodeRef & {tracking_type:TrackingType})[],erp_ref:string|null,
+                erp_rows:(FrozenBom & {key:KeyId,name:string|null,tracking_type:TrackingType|null,template_supply_mode:SupplyMode|null})[],
+                template_bom:TemplateBomRow[],
                 actions:ActionVersion[],operation_templates:OperationTemplate[]}
 RouteInspection = {valid:false,errors:Record<string,string[]>} |
                   {valid:true,requires_quality:boolean,fingerprint:Sha256,reviewed:boolean,
@@ -203,8 +223,8 @@ TestPolicy = {mode:"device"|"manual",min_reports?:Id,
 Graph = {version:1,edges:{from:KeyId,to:KeyId}[],positions?:Record<KeyId,{x:number,y:number}>,
          options?:{id:KeyId,label?:string|null,values?:{id:KeyId,label?:string|null}[],selected?:KeyId|null}[],
          conditions?:{step_id:KeyId,option:KeyId,equals:KeyId}[]}
-RouteBom = ({key:KeyId,step_id:KeyId} for ERP | {id:Id,revision?:S(80)|null,qty:Qty,step_id:KeyId} for trial)
-           & {supply_mode?:"factory_bind"|"factory_consumable"|"supplier_provided",supplier_qty?:Qty,requires_line_sign?:boolean}
+RouteBom = {step_id:KeyId|null,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:boolean} &
+           ({key:KeyId,qty?:Qty} for ERP | {id:Id,revision?:S(80)|null,qty:Qty} for trial)
 FrozenRoute = {title:string,notes:string|null,line_id:Id,source:"erp"|"trial",source_ref:string,
                steps:FrozenStep[],bom:FrozenBom[],direct_bom:FrozenBom[],fqc:string[],graph:Graph|null}
 FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|null,capability_id:Id|null,
@@ -212,10 +232,20 @@ FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|nu
               checks:string[],test:boolean,test_report:TestPolicy|null,quality_disposition:DispositionRule|null,
               actions:{id:KeyId,action_version_id:Id,kind:ActionKind,name:string,parameters:ActionParameters,
                        depends_on:KeyId[],parallel_preassembly:PreassemblyTask[],dual_sign:RouteTask[]}[]}
-FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,requires_line_sign?:false}
+FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:false}
 ```
 
-Drafts permit incomplete fields. Validation returns `valid:false` for a well-formed draft that fails compilation, and 422 for an invalid request shape. At most 60 steps, 24 actions per step, 500 BOM assignments, 30 FQC checks, 240 edges, 12 graph options, 1 parallel preassembly task and 2 dual-sign tasks per action. Graph dependencies must be acyclic, option references must resolve, and active graph variants must satisfy station and quality rules. ERP BOM rows assign snapshot keys to steps. Trial BOMs use an independent product revision with no published ERP BOM and explicit material/quantity rows. Base BOM spreadsheets have headers `material_code,component_product_code,step_number,quantity_per_unit,per,scrap_percentage,consumed_at,sort_order,notes`. Require exactly one component code and the quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. Changes since the preview give `STALE_PREVIEW`. Revision codes match `^[A-Za-z0-9.-]+$` and a linked template has the same parent product. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php) · [Route input rules](../backend/app/Services/Execution/RouteDesignInput.php)
+Material writes require `execution.engineer` or `tab:materials`. Readers can also use `execution.quality`. Codes are unique among live materials in the same tenant. Creation defaults to `pcs` and `none`. PUT and PATCH both accept partial updates. A blank unit preserves the current unit, falling back to `pcs`. The default scrap percentage accepts 0–100 with at most two decimal places. Empty updates, unknown fields, invalid tracking types and duplicate codes return 422. Missing, deleted and foreign materials return 404 on update.
+
+Template BOM rows store an optional `supply_mode`. `factory_bind` requires factory issue and per-unit binding, `factory_consumable` requires factory issue and order-level receipt, and `supplier_provided` skips both factory issue and station binding. PATCH preserves an omitted field. Sending `null` or an empty string restores automatic selection. Unknown values return 422. The read-only `effective_supply_mode` uses the explicit choice first. In automatic mode, `batch` and `none` select `factory_consumable`. Serial materials, unknown tracking types and child products default to `factory_bind`. The editor sends `null` for child products.
+
+Base BOM spreadsheets support `material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes` plus `consumed_at` and `sort_order`. Supply exactly one component code and a quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. A blank or omitted `supply_mode` preserves the current setting on update and selects automatic mode on creation. An invalid choice populates `rows[].errors.supply_mode` and sets `can_import:false`. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. A concurrent change to the template, including a change to supply mode alone, invalidates the preview with 409 `STALE_PREVIEW`. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM preview and commit](../backend/app/Http/Controllers/Api/Mes/Engineering/BomController.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php)
+
+The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. Seeding an ERP draft or switching to ERP copies only explicit non-default presets. An omitted route or snapshot `supply_mode` means `factory_bind` and requires a positive quantity. These reference fields leave the frozen BOM schema and quality fingerprint unchanged.
+
+Bulk classification and trial material selection prefer an explicit preset over tracking-based suggestions. Engineers can override individual rows. An empty trial BOM can import template materials with their effective modes and match `step_number` to the route step number. Unmatched steps remain unassigned. Imported inactive materials display their original code and name until replaced. Route quantities allow three fractional digits. The editor removes extra trailing zeros when submitting a draft and flags any nonzero fourth digit for review.
+
+Drafts permit incomplete fields. Validation returns `valid:false` for a well-formed draft that fails compilation, and 422 for an invalid request shape. At most 60 steps, 24 actions per step, 500 BOM assignments, 30 FQC checks, 240 edges, 12 graph options, 1 parallel preassembly task and 2 dual-sign tasks per action. Graph dependencies must be acyclic, option references must resolve, and active graph variants must satisfy station and quality rules. ERP BOM rows assign snapshot keys to steps. Trial BOMs use an independent product revision with no published ERP BOM and explicit material/quantity rows. Revision codes match `^[A-Za-z0-9.-]+$` and a linked template has the same parent product. [Route references](../backend/app/Http/Controllers/Api/Mes/Engineering/RouteVersionController.php) · [Route input rules](../backend/app/Services/Execution/RouteDesignInput.php)
 
 For both ERP and trial designs, `RouteDesignInput` and [RouteVersionController](../backend/app/Http/Controllers/Api/Mes/Engineering/RouteVersionController.php) accept `design.bom[].requires_line_sign`. Omission or `true` requires a separate production signer. Explicit `false` authorizes automatic receipt at issue. The frozen BOM records only the override, preserving existing default fingerprints. Omit the setting for `supply_mode="supplier_provided"`, where it has no effect.
 
@@ -349,7 +379,9 @@ VoucherInput = {work_order_id:Id,release_id?:Id,warehouse_id?:Id,source:"product
 Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse_id:Id|null,voucher_type:VoucherSource,
            status:VoucherStatus,notes:string|null,bad_part_case_id:Id|null,lines:VoucherLine[],
            cancelled_reason:string|null,erp_sync_status:ErpState,execution_transfers:Transfer[]}
-VoucherLine = {id:Id,material_id:Id,material_code:string,material_revision:string|null,step_no:Id|null,
+IssueClassification = {supply_mode:SupplyMode,is_consumable:boolean,tracking_type:TrackingType|null}
+VoucherLine = IssueClassification & {id:Id,line_no:Id,material_id:Id,material_code:string,material_name:string,
+               material_revision:string|null,step_no:Id|null,uom:string,
                qty_requested:Qty,qty_issued:Qty,qty_received:Qty,qty_discrepancy:Qty,qty_written_off:Qty,
                qty_returned:Qty,per_unit_qty:Qty|null,requires_line_sign:boolean,over_issued_qty:Qty,
                available_lots:IssueLot[],execution_transfers:Transfer[]}
@@ -403,6 +435,8 @@ ManualReconciliation = {erp_reference:string,erp_notes:string|null,recorded_at:T
 ```
 
 A formal voucher groups material demands and their warehouse handoffs against a released order snapshot. The create endpoint takes `production_request`. Release creates `auto_on_release` vouchers and the quality case creates `emergency_reissue` vouchers. Use separate records for voucher, transfer and posted stock document. Issue checks the requested remainder, eligible lot/bin, approved substitute and availability, then posts the stock document and records the transfer atomically. Receipt records scanned quantities against issued lines and uses an authorized production signer. Warehouse and production receipts are distinct custody events. Material becomes consumable only after confirmed receipt and required quality clearance. Keep shortages visible. A receipt with a lower count records a discrepancy against its transfer. Allow cancellation only before posting stock. Return eligible unused signed quantity through a compensating receipt. Extra requests need separate engineering and quality approval before their demand extends issue capacity. Manual reconciliation records evidence against a posted stock document. Its reference is fixed once recorded, and its notes can be edited while the receipt is pending. Only an ERP acknowledgment sets `erp_synced_at` and changes `erp_status` to `acknowledged`. [Handoff and returns](../backend/app/Services/Execution/MaterialHandoffService.php) · [Substitutes](../backend/app/Services/Execution/SubstituteApprovals.php) · [Stock documents](../backend/app/Services/Warehouse/StockDocumentService.php) · [ERP acknowledgments](../backend/app/Http/Controllers/Api/V1/Erp/StockDocumentExportController.php) · [ERP snapshot health](../backend/app/Services/Execution/ErpSnapshotStatus.php)
+
+Release vouchers include binding lines and positive-quantity `factory_consumable` lines. Consumables have `is_consumable:true` and follow warehouse issue and receipt without gating unit launch, start or completion. Supplier-provided lines stay outside factory issue. The voucher preserves the supply mode and consumable flag. Tracking type comes from the material master and may be null if unavailable.
 
 Production requests exclude `supply_mode:"supplier_provided"` rows. For regular and emergency vouchers, the remaining issue allowance in primary units is `max(0, qty_requested - qty_issued + qty_written_off + qty_returned)`. Use the server-calculated `returnable_qty` for each signed transfer. A zero balance blocks a return, including quantities reserved by work in progress.
 
@@ -702,7 +736,10 @@ TerminalJob = {order_id:Id,order_no:string,release:Id,step:Id,step_name:string,p
                  material_code:string|null,lot_number:string|null,can_undo_mistake:boolean}[],
                substitute_approvals?:{id:Id,label:string,actual_material_id:Id,step_no:Id}[],
                can_fqc?:boolean,needs_fqc?:boolean,fqc_status?:"waiting"|"pending"|"released",checks?:string[],
+               materials?:MaterialProgress[],
                sop_media?:{id:Id,caption:string|null,url:URL}[],actions:ActionProgress[],next:NextAction|null,choices:StepChoice[]}
+MaterialProgress = {id:Id,code:string,name:string|null,tracking_type:TrackingType|null,revision:string|null,
+                    required:number,installed:number,invalid:Count,bound_identifiers:string[]}
 ActionProgress = {id:KeyId,kind:ActionKind,name:string,state:"waiting"|"ready"|"done"|"held",
                   parameters:ActionParameters,recorded:boolean,pending_signers:string[]}
 NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wait"|"legacy_feeders"|
@@ -711,7 +748,7 @@ NextAction = {kind:"manual"|"timed"|"material"|"stock_feeders"|"test"|"ipqc"|"wa
               fields?:{key:string,label:string}[],checks?:string[],
               can_mutual?:boolean,can_ipqc?:boolean,can_supervisor_sign?:boolean,
               needs_ipqc?:boolean,needs_supervisor_sign?:boolean,
-              materials?:{material:CodeRef,revision:string|null,required:Qty,installed:Qty,invalid:boolean}[],
+              materials?:MaterialProgress[],
               feeders?:{key:S(48),label:string,quantity:Count}[],
               test?:{task:UUID|null,started:boolean,can_test:boolean,can_review:boolean,satisfied:boolean,
                      mode:"manual"|"device"|null,reports:TestRun[]}|null,
@@ -735,6 +772,10 @@ TerminalReceipt = TerminalDesk & {status:WorkOutcome,message:string,unit:Id|null
 `POST /station-terminal/exceptions/{exception}/resolve` records the optional resolution note, resolver, end time and duration. `resume_clock=true` (default) requests resumption of the clock paused by this exception in the same cycle. Resolution can succeed even when the timer cannot resume. Use `clock_paused` and `clock_resumed` in responses for actual outcomes. Both writes use `X-Station-Session` and a fresh `operation` UUID per command. Reuse the original UUID when retrying an uncertain result.
 
 `GET /work` returns `queue: []`. Without an explicit unit focus it restores the operator's own active unit at this station or returns `job: null`. A completed step returns `job: null`, `waiting: null`, and `queue: []`. Scan the next device or rescan the same device to start its next eligible step. A label scan at an eligible first station can confirm the label and start the step together. An unavailable device scan returns 422 with the relevant route step, station, or blocker when the operator can see the device.
+
+For an active step, `job.materials` contains only direct BOM lines requiring binding. When `job.next.kind` is `material`, `job.next.materials` contains the remaining or invalid lines. The prompt requests a core part SN, a lot, or either for a mixed set. Scan a registered purchased part SN for serial tracking. Scanning its parent lot or attempting to bind a consumable returns 422. The unique `bound_identifiers` list shows the part SN for serial components and the lot number for lot bindings.
+
+`GET /station-terminal/material-sign/queue` includes `IssueClassification` on pending `vouchers[].items[]` and `active_voucher.items[]`. The same fields accompany `transfer` in a `verify_required` response and each `candidates[]` entry in a `choose_transfer` response from `POST /station-terminal/material-sign/scan`. Sign for lots requiring line receipt on this desk before scanning individual core parts during assembly.
 
 For `GET /station-terminal/sop-media/{media}`, send the current `X-Station-Session` and preserve the order, step and unit query fields from `job.sop_media[].url`. The server verifies access to the released step and the file digest. With `thumb=1`, eligible JPEG, PNG and WebP images larger than 320 pixels on the longest side are scaled proportionally to a 320-pixel PNG. Small images and images that cannot be resized retain their original bytes and media type. Both variants use `private, no-store`. [SOP media](../backend/app/Services/Execution/RouteSopMedia.php)
 
@@ -1105,13 +1146,12 @@ Shipping is a single page with two explicit steps. Scan sealed stock, resolve sa
 
 | Method | Path relative to `/api/mes/v1` | Request | Response data |
 | --- | --- | --- | --- |
-| GET | `/trace/search` | `{q:S(255),type:"serial"}` · final SN, PSN or known trace alias | `InternalTrace` |
-| GET | `/trace/lots` | `{lot:S(100)}` · exact lot | `{lot:RawStock,where_used:{unit:Unit,binding:BindingRef,quantity:Qty,bound_at:Time,unbound_at:Time\|null}[],holds:Hold[]}` |
-| GET | `/trace/units/{unit}/evidence/{evidence}` | — | stored media type, original files as attachments |
+| GET | `/trace/search` | `{q:S(255),type?:TraceType}` · omit `type` for automatic detection | `InternalTrace` |
 | GET | `/trace/inspection-evidence/{evidence}` | — | `application/octet-stream` · original inspection photo bytes |
 | GET | `/after-sales/unit` | `{serial:S(128)}` · shipped final SN | `ShippedTrace` |
-| GET | `/after-sales/evidence/{id}` | `{serial:S(255)}` · shipped final SN owning the evidence | stored media type, original files as attachments |
-| GET | `/after-sales/packing-list` | `{serial:S(255)}` · shipped final SN | `application/pdf` |
+| GET | `/after-sales/evidence/{test}` | `{serial:S(128)}` · shipped final SN owning the test | stored media type, original files as attachments |
+| GET | `/after-sales/inspection-evidence/{id}` | `{serial:S(128)}` · shipped final SN owning the inspection | `application/octet-stream` · original inspection photo bytes |
+| GET | `/after-sales/packing-list` | `{serial:S(128)}` · shipped final SN | `application/pdf` |
 
 ```text
 GenealogyNode = {binding:BindingRef|null,kind:"unit"|"material"|"preassembly",identifier:string,
@@ -1123,16 +1163,49 @@ TraceInspection = {id:Id,unit_serial:string,step:Id,cycle:Id,result:"ok"|"ng",re
 TraceShipment = Logistics & {shipment_no:string,status:ShipmentState,erp_reference:string|null,confirmed_at:Time|null,
                              sales_order_ref:string|null,sales_order_line:string|null,customer_name:string|null,
                              receipt_document_no:string|null,issue_document_no:string|null}
-InternalTrace = {type:"serial",unit:Unit,shipment:TraceShipment|null,aliases:string[],materials:GenealogyNode[],material_tree:GenealogyNode[],
-                 history:object[],process_inspections:object,packing:{carton_id:Id|null,pallet_id:Id|null,packed_at:Time|null}}
-ShippedTrace = {serial:string,order:string|null,product:string|null,shipped_at:Time,genealogy:GenealogyNode,
-                inspections:TraceInspection[],tests:TestRun[],reworks:Rework[],packing:PackingList|null,
-                shipment:TraceShipment|null}
+TraceType = "serial"|"unit"|"lot"|"component_sn"|"component"|"part_sn"|"work_order"|"wo"|"order"|"pallet"|"preassembly"
+TraceUnit = Unit & {serial_no:string|null}
+TraceMaterial = {id:Id|string,parent:string|null,identifier:string,component_serial:string|null,component_sn:string|null,
+                 material:string|null,name:string|null,lot_number:string|null,supplier_lot:string|null,quantity:string|number,
+                 bound_at:Time|null,unbound_at:Time|null,removed:boolean,detached:boolean,children?:TraceMaterial[]}
+TraceTransfer = {transfer_id:Id,step_no:Id|null,supply_mode:SupplyMode,qty_issued:number,qty_received:number,qty_returned:number}
+InternalIssueFields = {voucher_no:string,issued_by_name:string|null,signed_by_name:string|null}
+OrderConsumableBatch = TraceTransfer & {material_id:Id,material_code:string,material_name:string,uom:string,
+                        lot_id:Id,lot_number:string,supplier_lot:string|null,net_qty:number,signed_at:Time}
+SerialTrace = {type:"serial",unit:TraceUnit,aliases:string[],materials:TraceMaterial[],material_tree:TraceMaterial[],
+               history:object[],shipment:TraceShipment|null,
+               order_consumable_batches:(OrderConsumableBatch & InternalIssueFields)[],process_inspections:object,
+               packing:{carton_id:Id|null,pallet_id:Id|null,packed_at:Time|null}}
+ShippedTrace = {serial:string,order:string|null,product:string|null,product_revision:string|null,shipped_at:Time,
+                materials:TraceMaterial[],material_tree:TraceMaterial[],order_consumable_batches:OrderConsumableBatch[],
+                process_inspections:object,tests:TestRun[],reworks:Rework[],bad_part_cases:object[],packing:object,
+                shipment:TraceShipment|null,packing_list_available:boolean,packing_list_url:URL|null}
+TraceBinding = {binding_id:Id,identifier:string,unit:TraceUnit,quantity:BomQuantity,bound_at:Time|null,unbound_at:Time|null}
+LotOrderIssue = TraceTransfer & InternalIssueFields & {work_order_id:Id,order_no:string,order_status:OrderStatus,
+                product_code:string|null,product_name:string|null,signed_at:Time|null,unit_count:Count}
+LotTrace = {type:"lot",lot:{id:Id,lot_number:string,supplier_lot_no:string|null,status:string,material_id:Id,
+            material_code:string|null,material_name:string|null,tracking_type:TrackingType|null},active_stop:object|null,
+            where_used:TraceBinding[],order_issues:LotOrderIssue[],order_units:(TraceUnit & {order_no:string|null})[]}
+ComponentTrace = {type:"component_sn",component:{identifier:string,material_id:Id|null,material_code:string|null,
+                  material_name:string|null,tracking_type:TrackingType|null,lot_id:Id|null,lot_number:string|null,
+                  supplier_lot:string|null,status:"bound"|"unbound"|"received_unbound"},
+                  bindings:(TraceBinding & {order_no:string|null,step_no:Id|null,workstation_name:string|null,
+                            bound_by_name:string|null,removed:boolean,unbind_reason:string|null})[]}
+InternalTrace = SerialTrace | LotTrace | ComponentTrace | {type:"work_order",order:object,units:TraceUnit[]} |
+                {type:"pallet",pallet:object,units:TraceUnit[]} | {type:"preassembly",part:object,bindings:object[]}
 ```
 
 `GET /api/mes/v1/trace/search` with `type=serial` returns the unit's non-cancelled shipment, including logistics, under `data.shipment`. `GET /api/mes/v1/after-sales/unit` exposes the same fields for confirmed shipments only. The object is `null` when no matching shipment is available.
 
-Internal trace uses existing order visibility and serial or lot policies. After-Sales requires `trace.after-sales`, accepts the normalized final SN of a shipped unit, and exposes only those units and their related shipped trace. Its packing list is scoped to the shipped unit and its containers and excludes unrelated shipment lines and customer data. Build the BOM as the nested, actual installation tree, recursing through preassembly source units. Preserve detached and replaced edges with their timestamps. Traverse evidence only for the requested unit and authorized related nodes, track seen unit IDs on each ancestry path and terminate cycles without dropping their edge. Include recorded inspection values and signed photos, parsed test measurements and authorized downloads of originals, rework and packing. Legacy records may have empty lists, null original evidence and null fields where evidence was never captured. Evidence URLs use the corresponding scope's endpoint and authorization again on every GET. Verify stored original digests before streaming. [Internal trace](../backend/app/Http/Controllers/Web/Admin/TraceabilityController.php) · [Lot genealogy](../backend/app/Services/Traceability/LotWhereUsedService.php) · [Shipped-unit genealogy](../backend/app/Services/Traceability/ShippedUnitTrace.php) · [Original download](../backend/app/Http/Controllers/Web/AfterSalesTraceController.php)
+Internal lookup requires `view work orders` and applies tenant and production-line visibility. The `After Sales` role receives 403 from `/trace/search` even with that permission. Unknown targets, foreign targets and lots or components used only on inaccessible lines return 404. The response always uses the canonical type. `unit` maps to `serial`, `component` and `part_sn` map to `component_sn`, and `wo` and `order` map to `work_order`. Automatic detection tries `serial`, `lot`, `component_sn`, `work_order`, `pallet` and `preassembly` in that order. A batch code stored as a binding identifier therefore resolves to its lot first.
+
+**Unit lookup.** An internal serial query accepts a final SN, PSN or trace alias. Both internal and shipped-unit responses keep actual installations in `materials` and expose `order_consumable_batches` separately as order-level reference data. Entries come from signed transfers with posted stock documents, uncancelled vouchers and a `factory_consumable` mode or consumable flag. Missing orders and orders without such receipts yield `[]`. Transfer quantities are JSON numbers. Received quantity includes supplements. `net_qty = round(max(0, qty_received - qty_returned), 4)`. A shortage write-off covers quantities never received, so it does not reduce `net_qty`. Only internal batches include `voucher_no`, `issued_by_name` and `signed_by_name`. The shipped view omits all three fields and shows lot numbers as plain text.
+
+**Lot lookup.** Search first checks the exact lot number and then ignores case and spaces. Historical lines with `is_consumable:true` and an empty or default binding mode use `factory_consumable`. `where_used` contains up to 1,000 visible per-unit bindings with the exact `identifier` and removal times. `order_issues` lists posted issues on visible orders in transfer order, excluding cancelled vouchers. Pending receipts have `signed_at:null` and zero received quantity. `unit_count` counts units on the order. `order_units` lists up to 500 additional visible units from signed issues where the mode is `factory_consumable` or `where_used` is empty. It excludes units already shown in `where_used`. These order associations alone cannot establish which unit used the lot.
+
+**Component lookup.** `type=component_sn` matches the binding identifier or the component unit's SN or PSN. `bindings` returns up to 1,000 recent visible installations, removals and reinstallations in binding order. Component details use the most recent active binding, falling back to the latest removal. Any active visible binding gives `bound`. A history containing only removed bindings gives `unbound`. A tenant-owned, received part without a work order or any binding returns `received_unbound`, its receipt lot when available and `bindings:[]`. A hidden binding or a receipt lot used exclusively on inaccessible lines prevents this fallback.
+
+After-Sales requires `trace.after-sales`, accepts the normalized final SN of a shipped unit, and exposes only that unit and its related trace. The packing list is scoped to that unit and its containers and excludes unrelated shipment lines and customer data. The nested `material_tree` follows preassembly source units and preserves detached and replaced edges with timestamps. Traverse evidence only for authorized related nodes, track unit IDs on each ancestry path and terminate cycles without dropping their edge. Include recorded inspection values and signed photos, parsed test measurements and authorized downloads of originals, rework and packing. Legacy records may have empty lists and null fields. Recheck access on every evidence request and verify stored original digests before streaming. [Trace API](../backend/app/Http/Controllers/Api/Mes/Execution/TraceController.php) · [Shipped-unit genealogy](../backend/app/Services/Traceability/ShippedUnitTrace.php) · [Original download](../backend/app/Http/Controllers/Web/AfterSalesTraceController.php)
 
 ## Wallboard, staffing and shift-time reports
 

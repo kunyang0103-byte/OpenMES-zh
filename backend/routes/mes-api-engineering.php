@@ -54,6 +54,7 @@ Route::prefix('api/mes/v1/engineering')
         Route::controller(BomController::class)->group(function () {
             Route::get('materials', 'materials')->middleware(EngineeringEndpoint::class.':material-read');
             Route::post('materials', 'materialStore')->middleware(EngineeringEndpoint::class.':materials');
+            Route::match(['put', 'patch'], 'materials/{material}', 'materialUpdate')->middleware(EngineeringEndpoint::class.':materials');
             Route::get('templates/{template}/bom', 'index')->middleware(EngineeringEndpoint::class.':read');
             Route::get('templates/{template}/bom/snapshots', 'snapshots')->middleware(EngineeringEndpoint::class.':route');
             Route::middleware(EngineeringEndpoint::class.':product-engineering')->group(function () {

@@ -21,10 +21,14 @@ import MaterialTreeView from './MaterialTreeView.jsx';
 
 const tabs = [{ value: 'internal', label: '内部全链路追溯' }, { value: 'after-sales', label: '售后出厂 SN 视图' }];
 const types = [
-    { value: '', label: '自动识别' }, { value: 'serial', label: '序列号' }, { value: 'lot', label: '物料批次' },
+    { value: '', label: '自动识别' }, { value: 'serial', label: '序列号' },
+    { value: 'component_sn', label: '关键件 SN' }, { value: 'lot', label: '物料批次' },
     { value: 'work_order', label: '生产工单' }, { value: 'pallet', label: '托盘' }, { value: 'preassembly', label: '预装件' },
 ];
 const dateTime = formatDateTime;
+const typeAliases = { wo: 'work_order', order: 'work_order', unit: 'serial', component: 'component_sn', part_sn: 'component_sn' };
+const trackingTypes = { serial: '序列号 (SN)', batch: '批次', none: '无需追溯' };
+const componentStatuses = { bound: '已绑定', unbound: '已拆下', received_unbound: '已来料未绑定' };
 const transportModeLabels = { dedicated: '专车', ltl: '零担', express: '快递', self_pickup: '自提' };
 const shipmentStatuses = { planned: '待装车', loading: '装车中', confirmed: '已发运', cancelled: '已取消' };
 const fileUrl = (route, serial) => `${MES_API}/after-sales/${route}?${new URLSearchParams({ serial })}`;
@@ -42,6 +46,7 @@ const orderStatuses = {
     planned: '计划中', released: '已下达', in_progress: '生产中', completed: '已完工', closed: '已关闭', cancelled: '已取消',
 };
 const lotStatuses = {
+    received: '已来料', quarantine: '待检/隔离', expired: '已过期', rejected: '已拒收',
     available: '可用', quarantined: '待检/隔离', consumed: '已消耗', stopped: '已停用',
     blocked: '已冻结', released: '已放行', pending: '待检',
 };
@@ -68,6 +73,7 @@ const historyEventLabel = (eventKey) => (eventKey ? (historyEvents[eventKey] ?? 
 
 function displayValue(value) {
     if (value == null || value === '') return '—';
+    if (React.isValidElement(value)) return value;
     if (typeof value === 'boolean') return value ? '是' : '否';
     if (typeof value === 'object') return JSON.stringify(value);
     return String(value);
@@ -100,19 +106,124 @@ function logisticsFacts(shipment) {
     ];
 }
 
+function TraceLink({ type, value }) {
+    if (!value) return '—';
+    const query = new URLSearchParams({ view: 'internal', q: value, type });
+    return <Link to={`/trace?${query}`} className="font-semibold text-teal-800 underline">{value}</Link>;
+}
+
+const serialNumber = (unit) => unit.sn ?? unit.serial_no ?? unit.psn;
+const bindingRow = (binding) => ({ ...binding.unit, order_no: binding.order_no ?? binding.unit.order_no, binding });
+const unitColumns = (serialLabel = '序列号', statusLabel = '状态') => [
+    { key: 'sn', label: serialLabel, value: serialNumber, render: (row) => <TraceLink type="serial" value={serialNumber(row)} /> },
+    { key: 'status', label: statusLabel, value: (row) => translateStatus(unitStatuses, row.status) },
+    { key: 'order_id', label: '生产工单', value: (row) => row.order_no ?? row.order_id, render: (row) => (
+        <OrderLink id={row.order_id}>{row.order_no}</OrderLink>
+    ) },
+];
+const bindingTimes = [
+    { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.binding.bound_at) },
+    { key: 'unbound_at', label: '解绑时间', value: (row) => dateTime(row.binding.unbound_at) },
+];
+const signedAtColumn = { key: 'signed_at', label: '签收时间', value: (row) => row.signed_at ? dateTime(row.signed_at) : '待签收' };
+const issueModes = {
+    factory_bind: { label: '核心件 · 需绑 SN', tone: 'teal' },
+    factory_consumable: { label: '一般件 · 免绑码', tone: 'neutral' },
+    supplier_provided: { label: '供应商随件 · 免发料', tone: 'info' },
+};
+const issueMode = (row) => issueModes[row.supply_mode] ?? issueModes.factory_bind;
+
+function OrderConsumableBatches({ batches, internal = false }) {
+    if (!batches?.length) return null;
+    const title = '本工单已签收一般物料批次（工单级参考）';
+    const columns = [
+        { key: 'material_code', label: '物料编码' },
+        { key: 'material_name', label: '物料名称' },
+        { key: 'lot_number', label: '内部批次', render: (row) => internal
+            ? <TraceLink type="lot" value={row.lot_number} /> : displayValue(row.lot_number) },
+        { key: 'supplier_lot', label: '供应商批次' },
+        { key: 'step_no', label: '工序', numeric: true },
+        { key: 'qty_received', label: '实收 / 净领数量', numeric: true, value: (row) => (
+            `${displayValue(row.qty_received)} / ${displayValue(row.net_qty)}${row.uom ? ` ${row.uom}` : ''}`
+        ) },
+        ...(internal ? [{ key: 'voucher_no', label: '发料单号' }, { key: 'signed_by_name', label: '签收人' }] : []),
+        signedAtColumn,
+    ];
+    return <Card title={title}>
+        <InlineAlert>一般物料按发料单全量签收至工单/产线，不在工位逐台绑码；此处列出该工单已签收批次供追溯参考。</InlineAlert>
+        <DataTable label={title} columns={columns} rows={batches} rowKey={(row) => row.transfer_id} />
+    </Card>;
+}
+
+function LotUsage({ result }) {
+    const issues = result.order_issues ?? [];
+    const bindings = (result.where_used ?? []).map(bindingRow);
+    const issueColumns = [
+        { key: 'order_no', label: '生产工单', render: (row) => <OrderLink id={row.work_order_id}>{row.order_no}</OrderLink> },
+        { key: 'product', label: '产品', value: (row) => [row.product_code, row.product_name].filter(Boolean).join(' · ') || '—' },
+        { key: 'voucher_no', label: '发料单号' },
+        { key: 'step_no', label: '工序', numeric: true },
+        { key: 'supply_mode', label: '供料方式', value: (row) => issueMode(row).label, render: (row) => {
+            const { tone, label } = issueMode(row);
+            return <Badge tone={tone}>{label}</Badge>;
+        } },
+        { key: 'qty_issued', label: '实发量', numeric: true },
+        { key: 'qty_received', label: '实收量', numeric: true },
+        { key: 'signed_by_name', label: '签收人' },
+        signedAtColumn,
+        { key: 'unit_count', label: '工单整机数', numeric: true },
+    ];
+    const exactColumns = [
+        ...unitColumns(),
+        { key: 'identifier', label: '绑定标识 / 零件 SN', value: (row) => row.binding.identifier },
+        { key: 'quantity', label: '绑定数量', numeric: true, value: (row) => row.binding.quantity },
+        ...bindingTimes,
+    ];
+    return <>
+        <Card title="发料与产线签收流向（工单级）">
+            <DataTable label="发料与产线签收流向（工单级）" columns={issueColumns} rows={issues} rowKey={(row) => row.transfer_id} />
+        </Card>
+        <Card title="单台绑定整机（精确绑码）">
+            {!bindings.length && issues.some((row) => row.supply_mode === 'factory_consumable')
+                ? <InlineAlert>一般件按工单发料，免逐台绑码。可根据产线签收记录追溯相关工单，无法据此确认单台整机的实际用料。</InlineAlert>
+                : <DataTable label="单台绑定整机（精确绑码）" columns={exactColumns} rows={bindings} rowKey={(row) => row.binding.binding_id} />}
+        </Card>
+        {result.order_units?.length > 0 && <Card title="发料工单关联整机（批次级参考）">
+            <DataTable label="发料工单关联整机（批次级参考）" columns={unitColumns()} rows={result.order_units} />
+        </Card>}
+    </>;
+}
+
+function ComponentResult({ component, bindings = [] }) {
+    const columns = [
+        ...unitColumns('整机 SN', '整机状态'),
+        { key: 'step_no', label: '安装工序', numeric: true, value: (row) => row.binding.step_no },
+        { key: 'workstation_name', label: '安装工位', value: (row) => row.binding.workstation_name },
+        { key: 'quantity', label: '数量', numeric: true, value: (row) => row.binding.quantity },
+        ...bindingTimes,
+        { key: 'removed', label: '绑定状态', value: (row) => row.binding.removed ? '已拆下' : '已绑定', render: (row) => (
+            row.binding.removed ? <Badge tone="neutral">已拆下</Badge> : <Badge tone="teal">已绑定</Badge>
+        ) },
+    ];
+    return <div className="mes-stack">
+        <Card title={component.identifier} actions={<Badge tone="teal">关键件 SN 反查</Badge>}>
+            <Facts fields={[
+                ['零件 SN', component.identifier], ['物料编码', component.material_code], ['物料名称', component.material_name],
+                ['内部批次', <TraceLink type="lot" value={component.lot_number} />], ['供应商批次', component.supplier_lot],
+                ['当前状态', componentStatuses[component.status]],
+            ]} />
+        </Card>
+        <Card title="装配整机去向记录">
+            {bindings.length
+                ? <DataTable label="装配整机去向记录" columns={columns} rows={bindings.map(bindingRow)} rowKey={(row) => row.binding.binding_id} />
+                : <EmptyState title="该关键件已完成来料登记，尚未绑定至任何整机。" />}
+        </Card>
+    </div>;
+}
+
 function InternalResult({ result }) {
     const { type, unit, order, lot, pallet, part, shipment } = result;
-    const units = result.units ?? result.where_used?.map((binding) => ({ ...binding.unit, binding })) ?? [];
-    const unitColumns = [
-        { key: 'sn', label: '序列号', value: (row) => row.sn ?? row.serial_no ?? row.psn },
-        { key: 'status', label: '状态', value: (row) => translateStatus(unitStatuses, row.status) },
-        { key: 'order_id', label: '生产工单', render: (row) => <OrderLink id={row.order_id} /> },
-        ...(type === 'lot' ? [
-            { key: 'quantity', label: '绑定数量', numeric: true, value: (row) => row.binding.quantity },
-            { key: 'bound_at', label: '绑定时间', value: (row) => dateTime(row.binding.bound_at) },
-            { key: 'unbound_at', label: '解绑时间', value: (row) => dateTime(row.binding.unbound_at) },
-        ] : []),
-    ];
+    if (type === 'component_sn') return <ComponentResult component={result.component} bindings={result.bindings} />;
     const historyColumns = [
         { key: 'processed_at', label: '作业时间', value: (row) => dateTime(row.processed_at) },
         { key: 'step', label: '工序 / 事件', value: (row) => row.parameters?.event === 'component_unbound' && row.parameters.restore_quota
@@ -137,13 +248,15 @@ function InternalResult({ result }) {
             ]} />}
             {order && <Facts fields={[['工单号', order.order_no], ['状态', translateStatus(orderStatuses, order.status)], ['产线 ID', order.line_id]]} />}
             {lot && <Facts fields={[
+                ['物料编码', lot.material_code], ['物料名称', lot.material_name], ['追溯类型', trackingTypes[lot.tracking_type]],
                 ['物料 ID', lot.material_id], ['供应商批次', lot.supplier_lot_no], ['批次状态', translateStatus(lotStatuses, lot.status)],
                 ['停用状态', result.active_stop ? '当前停用' : '—'],
             ]} />}
             {pallet && <Facts fields={[['托盘号', pallet.pallet_no], ['状态', translateStatus(palletStatuses, pallet.status)]]} />}
             {part && <Facts fields={[['预装批次 ID', part.preassembly_batch_id], ['来源单台 ID', part.serial_unit_id], ['记录时间', dateTime(part.recorded_at)]]} />}
         </Card>
-        {(['lot', 'work_order', 'pallet'].includes(type)) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns} rows={units} rowKey={(row) => row.binding?.binding_id ?? row.id} /></Card>}
+        {type === 'lot' && <LotUsage result={result} />}
+        {['work_order', 'pallet'].includes(type) && <Card title="关联整机"><DataTable label="关联整机" columns={unitColumns()} rows={result.units ?? []} /></Card>}
         {type === 'preassembly' && <Card title="预装绑定记录"><DataTable label="预装绑定记录" columns={bindingColumns} rows={result.bindings ?? []} /></Card>}
         {unit && <>
             {shipment && <Card title="发运与物流追踪">
@@ -155,6 +268,7 @@ function InternalResult({ result }) {
                 ]} />
             </Card>}
             <MaterialTreeView serial={unit.sn ?? unit.psn} materials={result.materials ?? []} tree={result.material_tree ?? []} />
+            <OrderConsumableBatches batches={result.order_consumable_batches} internal />
             {result.process_inspections && <ProcessInspections process={result.process_inspections} serial={unit.sn ?? unit.psn} internal />}
             <Card title="生产过程"><DataTable label="生产过程" columns={historyColumns} rows={result.history ?? []} /></Card>
         </>}
@@ -403,6 +517,7 @@ function ShippedDossier({ data }) {
             ]} />
         </Card>
         <MaterialTreeView serial={serial} tree={data.material_tree ?? []} materials={data.materials ?? []} />
+        <OrderConsumableBatches batches={data.order_consumable_batches} />
         <ProcessInspections process={process} serial={serial} />
         <TestReports tests={data.tests ?? []} serial={serial} />
         <ReworkHistory rows={data.reworks ?? []} badPartCases={data.bad_part_cases ?? []} />
@@ -427,7 +542,7 @@ function SearchForm({ internal, term, type, onSearch, busy }) {
         <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (input.trim()) onSearch(input.trim(), searchType); }}>
             {internal && <Select label="标识类型" options={types} value={searchType} onChange={(event) => setSearchType(event.target.value)} />}
             <div className="min-w-52 flex-1"><Input scanner label={internal ? '追溯标识' : '出厂 SN'} maxLength={internal ? 255 : UNIT_IDENTIFIER_MAX_LENGTH} required autoComplete="off"
-                value={input} onChange={(event) => setInput(event.target.value)} placeholder={internal ? '扫描或输入标识' : '扫描或输入整机出厂 SN'} /></div>
+                value={input} onChange={(event) => setInput(event.target.value)} placeholder={internal ? '扫描或输入整机 SN / 关键件 SN / 批次号 / 工单号' : '扫描或输入整机出厂 SN'} /></div>
             <Button type="submit" disabled={busy}><Search size={17} />{busy ? '查询中…' : '查询'}</Button>
         </form>
     </Card>;
@@ -442,7 +557,7 @@ export default function TracePage() {
     const view = internal ? 'internal' : 'after-sales';
     const term = (params.get(internal ? 'q' : 'serial') ?? '').trim();
     const rawType = params.get('type') ?? '';
-    const type = internal ? ({ wo: 'work_order', order: 'work_order', unit: 'serial' }[rawType] ?? rawType) : '';
+    const type = internal ? (typeAliases[rawType] ?? rawType) : '';
     const id = useId();
     const lookup = usePolledResource(async ({ signal }) => {
         const query = new URLSearchParams(internal ? { q: term } : { serial: term });
@@ -466,7 +581,9 @@ export default function TracePage() {
             {lookup.error && <InlineAlert tone={lookup.error.status === 404 ? 'info' : 'danger'}>
                 {lookup.error.status === 404 ? (internal ? '未找到匹配的追溯记录。' : '未找到可查询的已发运整机。') : lookup.error.message}
             </InlineAlert>}
-            {lookup.data && (internal ? <InternalResult key={`${term}:${type}`} result={lookup.data} /> : <ShippedDossier key={term} data={lookup.data} />)}
+            {lookup.data && !lookup.loading && !lookup.error && (internal
+                ? <InternalResult key={`${term}:${type}`} result={lookup.data} />
+                : <ShippedDossier key={term} data={lookup.data} />)}
         </div>
     </PageTransition>;
 }

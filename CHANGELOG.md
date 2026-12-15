@@ -9,6 +9,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- Template BOM rows and CSV imports now support supply and binding presets. ERP routes inherit explicit presets, and engineers can import template materials, quantities and matching steps into an empty trial BOM.
+- Internal and after-sales SN lookups show signed consumable batches separately from per-unit installations. Lot searches distinguish exact bindings from issue, receipt and work-order associations. After-sales batch details omit voucher numbers and employee names.
+- Internal component SN lookup shows the purchase lot, installation and removal history, and links to the affected units and work orders. Received parts without bindings have a distinct status.
+- MES v2 lets engineers edit material tracking and apply suggested BOM classifications in bulk. Voucher and signing badges distinguish core parts requiring an SN scan from general materials issued without per-unit binding. Terminals now show each purchased part’s SN in the installation record.
 - 新增[虚拟线边仓与一键余料统计](docs/mes-v2-api-contract.md#虚拟线边仓与一键余料统计)。签收、退料、工序首次完工倒冲和受控部件装拆按业务规则自动记账。可按产线查询余料和高值物料，单独查看在库预装件，导出 XLSX 或 CSV，并在项目收尾时分批录入盘点结果。线边台账独立于实体仓库存和 ERP 凭证。
 - 工位和流转卡支持四位小数用料、代料审批和误绑撤销。仓库可查看每笔签收的可退数量，核销或退料后可按剩余需求补发。
 - 流转卡支持恢复作业、分步回扫最终 SN、封箱后上托、移出整机和作废空箱。内部追溯可展开实际用料树。

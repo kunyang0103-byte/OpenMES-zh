@@ -452,6 +452,28 @@ describe('生产计划与仓库', () => {
         expect(quantity.step).toBe('0.0001');
     });
 
+    it('发料单明细区分逐件绑 SN、仅发料和普通工位绑码，免绑属性优先', async () => {
+        const voucher = {
+            id: 31, voucher_no: 'ISS-31', voucher_type: 'auto_on_release', status: 'requested', work_order_id: 22,
+            lines: [
+                { material_code: 'PUMP', tracking_type: 'serial', supply_mode: 'factory_bind' },
+                { material_code: 'SEAL', supply_mode: 'factory_consumable' },
+                { material_code: 'TAPE', is_consumable: true, tracking_type: 'serial' },
+                { material_code: 'BOLT', supply_mode: 'factory_bind', tracking_type: 'batch' },
+            ].map((line, index) => ({ ...line, id: index + 1, line_no: index + 1, step_no: 2, qty_requested: 1, qty_issued: 0 })),
+        };
+        await mount(MaterialVouchersPage, ['receiving.receive'], (url) => {
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [voucher], counts: {} }, listMeta(1));
+            if (url.pathname.endsWith('/vouchers/31')) return json(voucher);
+        }, { path: '/warehouse/issues?voucher=31' });
+        const rows = container.querySelectorAll('table[aria-label="发料单明细"] tbody tr');
+        expect([...rows[0].querySelectorAll('.mes-badge--teal')].map((badge) => badge.textContent)).toEqual(['需产线签收', '核心件 · 需绑 SN']);
+        expect(rows[1].querySelector('.mes-badge--neutral').textContent).toBe('一般件 · 免绑码');
+        expect(rows[2].querySelector('.mes-badge--neutral').textContent).toBe('一般件 · 免绑码');
+        expect(rows[2].textContent).not.toContain('需绑 SN');
+        expect(rows[3].querySelector('.mes-badge--info').textContent).toBe('需工位绑码');
+    });
+
     it('在发料明细、扫码和审批表单显示锁版工序与工位', async () => {
         const line = { id: 4, name: 'CDU 装配线' };
         const voucher = {
@@ -530,8 +552,11 @@ describe('生产计划与仓库', () => {
                 route: {
                     bom: [{ id: 99, code: 'PREASSEMBLY', step: 1 }],
                     steps: [{ number: 30, name: '换热补水预装', stage: 'offline', stations: ['6'] }],
-                    direct_bom: [{ id: 17, code: 'SUPPLIED', step: 2, supply_mode: 'supplier_provided' },
-                        { id: 18, code: 'PUMP', revision: 'B', step: 2 }, { id: 19, code: 'TUBE', step: 30 }],
+                    direct_bom: [
+                        { id: 17, code: 'SUPPLIED', step: 2, supply_mode: 'supplier_provided' },
+                        { id: 18, code: 'PUMP', revision: 'B', step: 2 },
+                        { id: 19, code: 'TUBE', step: 30, supply_mode: 'factory_consumable' },
+                    ],
                 },
             });
             if (url.pathname.endsWith('/vouchers') && options.method === 'POST') {
@@ -552,6 +577,9 @@ describe('生产计划与仓库', () => {
         expect(modal.textContent).not.toContain('PREASSEMBLY');
         expect(modal.textContent).not.toContain('SUPPLIED');
         const bom = modal.querySelector('table[aria-label="锁定 BOM"]');
+        expect(bom.querySelectorAll('tbody tr')).toHaveLength(2);
+        expect(bom.querySelector('tbody tr:first-child .mes-badge--teal').textContent).toBe('核心件 · 需绑码');
+        expect(bom.querySelector('tbody tr:last-child .mes-badge--neutral').textContent).toBe('一般件 · 免绑码');
         expect(bom.querySelector('th').textContent).toBe('发料工序 / 工位');
         expect(bom.querySelector('[title="工序编号 2"]').textContent).toBe('工序 2');
         const destination = bom.querySelector('[title="工序编号 30"]');
@@ -564,6 +592,22 @@ describe('生产计划与仓库', () => {
         await click('确认发起领料', modal);
         expect(container.querySelector('.mes-voucher-document').textContent).toContain('ISS-202612-PROD');
         expect(button('取消').disabled).toBe(false);
+    });
+
+    it('仅含供应商随件的工单不显示领料表单', async () => {
+        await mount(MaterialVouchersPage, ['execution.operate', 'view work orders'], (url) => {
+            if (url.pathname.endsWith('/planning/orders')) return json([{ id: 22, order_no: 'WO-22', status: 'ACCEPTED', release_id: 38 }], listMeta(1));
+            if (url.pathname.endsWith('/orders/22/traveler')) return json({
+                route: { bom: [{ id: 17, code: 'VENDOR-KIT', step: 2, supply_mode: 'supplier_provided' }] },
+            });
+            if (url.pathname.endsWith('/vouchers')) return json({ vouchers: [], counts: {} }, listMeta(0));
+        }, { path: '/warehouse/issues', roles: ['Operator'] });
+        await click('生产发起领料单');
+        const modal = container.querySelector('dialog[open]');
+        await change('领料工单', '22', modal);
+        expect(modal.textContent).toContain('这张工单没有需要领料的锁定 BOM 行。');
+        expect(modal.querySelector('table[aria-label="锁定 BOM"]')).toBeNull();
+        expect(modal.textContent).not.toContain('确认发起领料');
     });
 
     it('仅拥有 execution.operate 的普通装配工看不到产线签收与补签按钮，且签收抽屉提示不匹配原因并支持快捷待签批次', async () => {

@@ -8,6 +8,8 @@ use Illuminate\Validation\Validator;
 
 class BomItemRequest extends EngineeringRequest
 {
+    public const MESSAGES = ['supply_mode.in' => '请选择有效的供料方式。'];
+
     public const AMOUNTS = [
         'quantity_per_unit' => 'required|numeric|decimal:0,4|gt:0|lt:100000000',
         'scrap_percentage' => 'nullable|numeric|decimal:0,2|between:0,100',
@@ -30,7 +32,13 @@ class BomItemRequest extends EngineeringRequest
             'template_step_id' => ['nullable', 'integer', Rule::exists('template_steps', 'id')->withoutTrashed()->where('process_template_id', $template->id)],
             'per' => ['sometimes', Rule::in(BomItem::PER)],
             'consumed_at' => 'nullable|in:start,during,end',
+            'supply_mode' => ['nullable', Rule::in(BomItem::SUPPLY_MODES)],
         ];
+    }
+
+    public function messages(): array
+    {
+        return self::MESSAGES;
     }
 
     public function after(): array
