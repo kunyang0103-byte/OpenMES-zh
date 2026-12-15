@@ -342,6 +342,61 @@ describe('电子流转卡', () => {
 });
 
 describe('办公室工单与预装', () => {
+    it('renders Chinese order states and submits the corresponding status filters', async () => {
+        const states = [
+            ['PAUSED', '已暂停'], ['BLOCKED', '异常阻塞'], ['CHANGE_HOLD', '变更冻结'], ['REJECTED', '已驳回'],
+        ];
+        const rows = states.map(([status], index) => ({
+            ...order, id: index + 1, order_no: `WO-${index + 1}`, execution_release_id: null, status,
+        }));
+        const filters = [];
+        await mount('/mes/orders', (url) => {
+            if (url.pathname === `${base}/planning/options`) return json({ lines: [order.line] });
+            const status = url.searchParams.get('status');
+            filters.push(status);
+            return json(rows.filter((row) => !status || row.status === status));
+        }, ['view work orders']);
+        const body = await find(() => container.querySelector('tbody'));
+        const selectStatus = container.querySelector('option[value="blocked"]').closest('select');
+        for (const [status, label] of states) {
+            expect(body.textContent).toContain(label);
+            expect(body.textContent).not.toContain(status);
+            expect(selectStatus.querySelector(`option[value="${status.toLowerCase()}"]`).textContent).toBe(label);
+        }
+        for (const [status] of states) {
+            await select(selectStatus, status.toLowerCase());
+            expect(filters.at(-1)).toBe(status);
+        }
+    });
+
+    it('keeps the previous rows visible while a realtime update is pending', async () => {
+        let nudge;
+        const channel = {
+            listen: (_, handler) => { nudge = handler; },
+            on: vi.fn(), off: vi.fn(), stopListening: vi.fn(),
+        };
+        vi.stubGlobal('Echo', { private: () => channel, leave: vi.fn() });
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        let finish;
+        const row = { ...order, execution_release_id: null };
+        let reads = 0;
+        try {
+            await mount('/mes/orders', (url) => {
+                if (url.pathname === `${base}/planning/options`) return json({ lines: [] });
+                if (++reads === 1) return json([row]);
+                return new Promise((resolve) => { finish = resolve; });
+            }, ['view work orders']);
+            const table = await find(() => container.querySelector('table'));
+            await act(async () => nudge());
+            expect(container.querySelector('table')).toBe(table);
+            expect(container.textContent).not.toContain('正在读取工单…');
+            await act(async () => finish(json([{ ...row, status: 'BLOCKED' }])));
+            expect(table.querySelector('tbody').textContent).toContain('异常阻塞');
+        } finally {
+            hidden.mockRestore();
+        }
+    });
+
     it('lists linked travelers and finds an order by its exact serial number with status and line filters', async () => {
         const listQueries = [];
         await mount('/mes/orders', (url) => {

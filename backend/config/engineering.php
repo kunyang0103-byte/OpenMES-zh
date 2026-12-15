@@ -57,24 +57,7 @@ return [
     // Short-lived signed viewer URLs (seconds).
     'viewer_url_ttl' => (int) env('ENGINEERING_VIEWER_TTL', 300),
 
-    /*
-     | Content-Security-Policy served with every viewer response. `{origin}` is
-     | substituted at request time with the app's scheme://host[:port] (from
-     | APP_URL). We name the explicit origin rather than 'self' on purpose: the
-     | package is framed in a sandbox WITHOUT allow-same-origin, so its document
-     | origin is opaque and 'self' would match nothing — an explicit host still
-     | authorises the package's own (signed) subresources. `connect-src 'none'`
-     | means package JS cannot call the app's API at all (there is no supported
-     | dynamic-fetch path), so even if the frame ever shared the app origin it
-     | could not act against `/api/*`. `default-src 'none'` blocks external
-     | loads/exfiltration; frame-ancestors is appended with the app origin so
-     | only the MES app may embed it.
-     |
-     | `sandbox allow-scripts` (no allow-same-origin) forces the package into an
-     | OPAQUE origin at the CSP level too, so it holds even if the response is
-     | opened as a top-level document (a leaked signed URL), not just inside the
-     | sandboxed <iframe>. Scripts still load because the source directives name
-     | the explicit host, which matches regardless of the opaque document origin.
-     */
-    'viewer_csp' => "sandbox allow-scripts; default-src 'none'; script-src {origin}; style-src {origin} 'unsafe-inline'; img-src {origin} data: blob:; font-src {origin} data:; connect-src 'none'; worker-src {origin} blob:; media-src {origin} blob:; object-src 'none'; base-uri 'none'; form-action 'none'",
+    // The validated request origin (APP_URL fallback) pins signed assets and frame ancestors.
+    // Inline viewer scripts run in an opaque `sandbox allow-scripts` origin, even at top level.
+    'viewer_csp' => "sandbox allow-scripts; default-src 'none'; script-src {origin} 'unsafe-inline'; style-src {origin} 'unsafe-inline'; img-src {origin} data: blob:; font-src {origin} data:; connect-src 'none'; worker-src {origin} blob:; media-src {origin} blob:; object-src 'none'; base-uri 'none'; form-action 'none'",
 ];

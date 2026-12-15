@@ -1,5 +1,8 @@
 <?php
 
+use App\Services\Execution\Execution;
+use App\Services\Traceability\ShippedUnitTrace;
+use App\Support\InspectionPermissions;
 use Illuminate\Support\Facades\Broadcast;
 
 Broadcast::channel('operator-line.{line}', function ($user, string $line) {
@@ -73,4 +76,45 @@ Broadcast::channel('shift-monitor.{workstation}', function ($user, string $works
 
     return $user->hasAnyRole(['Admin', 'Supervisor'])
         && \App\Models\Workstation::active()->onActiveLine($user->tenant_id)->whereKey($workstation)->exists();
+});
+
+Broadcast::channel('mes.tenant.{tenant}.{topic}', function ($user, string $tenant, string $topic): bool {
+    if (! $user || $user->isWorkstationAccount() || $user->force_password_change || $user->hasRole(ShippedUnitTrace::ROLE)) {
+        return false;
+    }
+
+    $expected = $user->tenant_id === null ? 'g' : (string) $user->tenant_id;
+    if ($tenant !== $expected) {
+        return false;
+    }
+
+    $supervises = $user->hasAnyRole(['Admin', 'Supervisor']) || Execution::can($user, Execution::SUPERVISE);
+
+    return match ($topic) {
+        'wallboard' => $supervises,
+        'orders' => $supervises
+            || $user->checkPermissionTo('view work orders')
+            || $user->checkPermissionTo('create work orders')
+            || $user->checkPermissionTo('edit work orders')
+            || $user->checkPermissionTo('approve work order changes'),
+        'quality' => $supervises
+            || Execution::can($user, Execution::QUALITY)
+            || Execution::can($user, Execution::FINAL)
+            || $user->checkPermissionTo(InspectionPermissions::PERFORM)
+            || $user->checkPermissionTo(InspectionPermissions::DISPOSITION),
+        'andon' => $supervises
+            || Execution::can($user, Execution::QUALITY)
+            || Execution::can($user, Execution::OPERATE)
+            || $user->checkPermissionTo('manage system settings'),
+        'maintenance' => $supervises
+            || Execution::can($user, Execution::ENGINEER)
+            || Execution::can($user, Execution::QUALITY)
+            || $user->checkPermissionTo('manage system settings'),
+        'terminal' => $supervises
+            || $user->hasRole('Operator')
+            || Execution::can($user, Execution::OPERATE)
+            || Execution::can($user, Execution::MATERIAL_SIGN)
+            || Execution::can($user, Execution::DEVICE),
+        default => false,
+    };
 });

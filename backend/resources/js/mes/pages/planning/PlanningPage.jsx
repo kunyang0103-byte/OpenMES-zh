@@ -4,7 +4,7 @@ import { Plus } from 'lucide-react';
 import { api, MES_API, newOperationId } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
-import { AnimatedDrawer, AnimatedModal, AnimatedNumber, AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal, AnimatedNumber, AnimatedProgressBar, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -14,8 +14,15 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
+import ScheduleGanttTab from './ScheduleGanttTab.jsx';
+import CapacityLoadTab from './CapacityLoadTab.jsx';
 
 const planning = `${MES_API}/planning`;
+const tabs = [
+    { value: 'orders', label: '工单下达' },
+    { value: 'schedule', label: '甘特排程' },
+    { value: 'capacity', label: '产能负荷' },
+];
 const labelPrintLimit = 200;
 const statuses = {
     ACCEPTED: '待投产', IN_PROGRESS: '在制', DONE: '已完工', BLOCKED: '阻塞',
@@ -357,13 +364,32 @@ function OrderLabelModal({ order, onClose, refresh }) {
 
 export default function PlanningPage() {
     const { can } = useAuth();
+    const [tab, setTab] = useState('orders');
+    const [drawer, setDrawer] = useState(false);
+    const id = useId();
+
+    return <PageTransition className="mes-stack">
+        <header className="mes-page-heading mes-page-heading--row">
+            <h1>生产计划</h1>
+            {tab === 'orders' && can('create work orders') && <Button onClick={() => setDrawer(true)}><Plus size={18} aria-hidden="true" />下达生产工单</Button>}
+        </header>
+        <AnimatedTabs id={id} label="生产计划" tabs={tabs} value={tab} onChange={setTab} />
+        <section className="mes-stack" role="tabpanel" id={`${id}-panel-${tab}`} aria-labelledby={`${id}-tab-${tab}`}>
+            {tab === 'orders' && <OrdersTab drawer={drawer} setDrawer={setDrawer} />}
+            {tab === 'schedule' && <ScheduleGanttTab />}
+            {tab === 'capacity' && <CapacityLoadTab />}
+        </section>
+    </PageTransition>;
+}
+
+function OrdersTab({ drawer, setDrawer }) {
+    const { can } = useAuth();
     const canPlan = can('create work orders');
     const [query, setQuery] = useState('');
     const [search, setSearch] = useState('');
     const [status, setStatus] = useState('');
     const [lineId, setLineId] = useState('');
     const [page, setPage] = useState(1);
-    const [drawer, setDrawer] = useState(false);
     const [adjustment, setAdjustment] = useState(null);
     const [binding, setBinding] = useState(null);
     const [labelModal, setLabelModal] = useState(null);
@@ -417,11 +443,7 @@ export default function PlanningPage() {
         </div> },
     ];
 
-    return <PageTransition className="mes-stack">
-        <header className="mes-page-heading mes-page-heading--row">
-            <h1>生产计划</h1>
-            {canPlan && <Button onClick={() => setDrawer(true)}><Plus size={18} aria-hidden="true" />下达生产工单</Button>}
-        </header>
+    return <>
         <section aria-label="本页工单统计">
             <p className="mes-muted" style={{ marginBottom: '.5rem' }}>本页工单统计</p>
             <div className="mes-kpi-grid">
@@ -486,5 +508,5 @@ export default function PlanningPage() {
             orders.refresh();
         }} />}
         {labelModal && <OrderLabelModal key={labelModal.id} order={labelModal} onClose={() => setLabelModal(null)} refresh={orders.refresh} />}
-    </PageTransition>;
+    </>;
 }

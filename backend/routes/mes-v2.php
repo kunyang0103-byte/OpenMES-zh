@@ -9,6 +9,18 @@ require __DIR__.'/mes-api-core.php';
 require __DIR__.'/mes-api-engineering.php';
 require __DIR__.'/mes-api-warehouse.php';
 require __DIR__.'/mes-api-execution.php';
+require __DIR__.'/mes-api-shifts.php';
+require __DIR__.'/mes-api-label-templates.php';
+require __DIR__.'/mes-api-material-master.php';
+require __DIR__.'/mes-api-governance.php';
+require __DIR__.'/mes-api-andon.php';
+require __DIR__.'/mes-api-quality-analytics.php';
+require __DIR__.'/mes-api-maintenance.php';
+require __DIR__.'/mes-api-wo-control.php';
+require __DIR__.'/mes-api-integrations.php';
+require __DIR__.'/mes-api-schedule.php';
+require __DIR__.'/mes-api-engineering-documents.php';
+require __DIR__.'/mes-api-connectivity.php';
 
 // The SPA host serves the same HTML to guests and signed-in users. Data
 // endpoints still apply their own session, password and scope restrictions.

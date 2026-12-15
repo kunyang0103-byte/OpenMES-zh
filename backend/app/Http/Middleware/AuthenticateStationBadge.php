@@ -30,7 +30,9 @@ class AuthenticateStationBadge
             }
         }
 
-        $media = $request->isMethodSafe() && $request->routeIs('station-terminal.sop-media', 'station-terminal.reference-photo', 'mes-inline.evidence');
+        $media = $request->isMethodSafe() && $request->routeIs(
+            'station-terminal.sop-media', 'station-terminal.reference-photo', 'mes-inline.evidence', 'mes-inline.engineering-documents.*',
+        );
         $secondary = $request->routeIs('station-terminal.secondary-sign.*');
         $perform = function () use ($request, $next, $media, $secondary) {
             $lock = ! $media && ! $secondary;

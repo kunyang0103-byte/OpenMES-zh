@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ArrowLeft, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
+import { Activity, ArrowLeft, ClipboardList, Maximize, Minimize, Moon, Pause, Play, RefreshCw, Sun, Upload, Users } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
-import { AnimatedNumber, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedNumber, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
 import Button from '../../components/ui/Button.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -11,8 +11,11 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { usePolledResource } from '../../lib/realtime.js';
+import { mesRealtime } from '../../lib/realtimeChannels.js';
 import JsonImportModal from './JsonImportModal.jsx';
+import ShiftHandoverTab from './ShiftHandoverTab.jsx';
 import StaffingDrawer from './StaffingDrawer.jsx';
+import WallboardAndonBanner from './WallboardAndonBanner.jsx';
 
 const decimal = (number) => number.toFixed(2);
 const percent = (number) => `${number.toFixed(1)}%`;
@@ -121,7 +124,8 @@ function LineCard({ row }) {
 }
 
 export default function WallboardPage() {
-    const { user, can } = useAuth();
+    const { user, role, can } = useAuth();
+    const canHandover = role === 'admin' || role === 'supervisor' || can('execution.supervise');
     const [theme, setTheme] = useState('dark');
     const [fullscreen, setFullscreen] = useState(false);
     const [fullscreenError, setFullscreenError] = useState('');
@@ -134,10 +138,14 @@ export default function WallboardPage() {
     if (date) filters.set('business_date', date);
     if (shift) filters.set('shift', shift);
     if (lineId) filters.set('line_id', lineId);
-    const catalog = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard${date ? `?business_date=${date}` : ''}`, { signal, cache: 'no-store' })).data,
-        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused });
+    const polling = {
+        intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused, realtime: paused ? undefined : mesRealtime(user, 'wallboard'),
+    };
+    const catalogPath = `${MES_API}/wallboard${date ? `?business_date=${date}` : ''}`;
+    const catalog = usePolledResource(async ({ signal }) => (await api(catalogPath, { signal, cache: 'no-store' })).data,
+        { deps: [user?.id, user?.tenant_id, date], enabled: Boolean(user?.id), ...polling });
     const filtered = usePolledResource(async ({ signal }) => (await api(`${MES_API}/wallboard?${filters}`, { signal, cache: 'no-store' })).data,
-        { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), intervalMs: paused ? 0 : 15000, refreshOnVisible: !paused });
+        { deps: [user?.id, user?.tenant_id, date, shift, lineId], enabled: Boolean(user?.id && (shift || lineId)), ...polling });
     const snapshot = shift || lineId ? filtered : catalog;
     const listings = catalog.data?.lines ?? [];
     const shiftNames = [...new Set([
@@ -189,11 +197,14 @@ export default function WallboardPage() {
                 {theme === 'dark' ? <Moon size={16} /> : <Sun size={16} />}{theme === 'dark' ? '深色 TV 大屏' : '亮色办公'}
             </Button>
             <Button variant="secondary" aria-pressed={fullscreen} onClick={toggleFullscreen}>{fullscreen ? <Minimize size={16} /> : <Maximize size={16} />}{fullscreen ? '退出全屏' : '进入全屏'}</Button>
+            {canHandover && <Button variant="secondary" onClick={() => setModal('handovers')}><ClipboardList size={16} />交接班记录</Button>}
             {can('execution.supervise') && <>
                 <Button variant="secondary" disabled={!lineOptions.length || !businessDate} onClick={() => setModal('staffing')}><Users size={16} />班组出勤填报</Button>
                 <Button variant="secondary" onClick={() => setModal('import')}><Upload size={16} />导入 JSON 模板</Button>
             </>}
         </div>
+        <WallboardAndonBanner key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} enabled={Boolean(user?.id)}
+            refreshKey={snapshot.data?.as_of} paused={paused} realtime={mesRealtime(user, 'andon')} />
         {fullscreenError && <InlineAlert tone="warning">{fullscreenError}</InlineAlert>}
         {snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
         {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}
@@ -205,6 +216,9 @@ export default function WallboardPage() {
                 </StaggerItem>)}
             </StaggerList> : <EmptyState title="当前筛选无产线" />}
         </>}
+        {canHandover && <AnimatedDrawer open={modal === 'handovers'} title="班组交接班" size="lg" onClose={() => setModal(null)}>
+            <ShiftHandoverTab user={user} />
+        </AnimatedDrawer>}
         {modal === 'staffing' && <StaffingDrawer open lines={lineOptions} businessDate={businessDate} lineId={lineId} shift={shift} onClose={() => setModal(null)} onSaved={snapshot.refresh} />}
         {modal === 'import' && <JsonImportModal open filters={filters} businessDate={businessDate} onClose={() => setModal(null)} onImported={snapshot.refresh} />}
     </main>;

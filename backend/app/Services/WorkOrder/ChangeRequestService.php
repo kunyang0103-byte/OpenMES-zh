@@ -12,6 +12,7 @@ use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Models\WorkOrderChangeRequest;
+use App\Scopes\TenantScope;
 use App\Services\Execution\EngineeringChangeService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -1050,7 +1051,7 @@ class ChangeRequestService
     }
 
     /**
-     * Next human-facing code for the order's tenant, as CR/{year}/{sequence}.
+     * The unique index spans all tenants, so CR/{year}/{sequence} is global.
      *
      * The sequence is derived from the highest EXISTING NUMBER, not from the highest
      * string: codes sort lexicographically, so `CR/2026/10000` sorts below
@@ -1066,7 +1067,8 @@ class ChangeRequestService
         $year = now()->year;
         $prefix = "CR/{$year}/";
 
-        $highest = WorkOrderChangeRequest::where('code', 'like', $prefix.'%')
+        $highest = WorkOrderChangeRequest::withoutGlobalScope(TenantScope::class)
+            ->where('code', 'like', $prefix.'%')
             ->pluck('code')
             ->map(fn (string $code) => (int) substr($code, strlen($prefix)))
             ->max() ?? 0;

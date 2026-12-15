@@ -126,10 +126,50 @@ describe('MES navigation', () => {
         expect(breadcrumb.querySelector('a')).toBeNull();
     });
 
-    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings'])('keeps After Sales out of %s with overlapping grants', async (path) => {
+    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings', '/mes/andon', '/mes/maintenance', '/mes/connectivity'])('keeps After Sales out of %s with overlapping grants', async (path) => {
         await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
         expect((await find('.mes-alert')).textContent).toContain('无权访问');
         expect(window.location.pathname).toBe(path);
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['Admin', 'Supervisor'])('opens connectivity for %s without explicit permissions', async (role) => {
+        await mount('/mes/connectivity', [], { fetcher: async (url) => {
+            if (url === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: [role], permissions: [] } });
+            if (url === '/api/mes/v1/connectivity/options') return Response.json({ data: { can_manage: role === 'Admin' } });
+            return Response.json({ data: [], meta: { page: 1, last_page: 1 } });
+        } });
+        expect((await find('main h1')).textContent).toBe('工业设备联网');
+        expect((await find('main [role="tab"][aria-selected="true"]')).textContent).toBe(role === 'Admin' ? '设备连接配置' : '设备计数器');
+        expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/connectivity"][aria-current="page"]')).toBeTruthy();
+    });
+
+    it.each([
+        ['/mes/andon', 'Operator', 'execution.operate', '安灯与停线'],
+        ['/mes/maintenance', 'Engineer', 'execution.engineer', '工装与校准维保'],
+    ])('opens %s with the corresponding permission', async (path, role, permission, heading) => {
+        const permissions = [permission];
+        await mount(path, permissions, { fetcher: async (url) => {
+            if (url === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: [role], permissions } });
+            return Response.json({ data: [], meta: { page: 1, last_page: 1 } });
+        } });
+        expect((await find('main h1')).textContent).toBe(heading);
+        expect(container.querySelector(`nav[aria-label="主导航"] a[href="${path}"][aria-current="page"]`)).toBeTruthy();
+    });
+
+    it.each([['Supervisor', []], ['Operator', ['execution.supervise']]])('allows %s to open analytics without quality operation grants', async (role, permissions) => {
+        await mount('/mes/quality?tab=analytics', permissions, { fetcher: async (url) => {
+            if (url === '/api/mes/v1/me') return Response.json({ data: { user: { id: 1 }, roles: [role], permissions } });
+            return Response.json({ data: url.includes('/analytics/overview') ? null : [] });
+        } });
+        expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('质量统计与报废');
+        expect(container.querySelector('[aria-label="质量总览"]')).toBeNull();
+    });
+
+    it('exposes the approval queue without loading order details for an approval-only account', async () => {
+        await mount('/mes/orders', ['approve work order changes'], { role: 'Operator' });
+        expect((await find('main .mes-page-heading button')).textContent).toBe('变更审批队列');
+        expect(container.querySelector('main form[role="search"]')).toBeNull();
         expect(fetch).toHaveBeenCalledTimes(1);
     });
 
@@ -155,7 +195,7 @@ describe('MES navigation', () => {
             return Response.json({ data: { lines: [] } });
         } });
         expect((await find('[role="tab"][aria-selected="true"]')).textContent).toBe('班报与工时补正');
-        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['车间工人与工牌', '班报与工时补正', '账号安全']);
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['车间工人与工牌', '班次设置', '班报与工时补正', '交接班记录', '账号安全']);
         expect(container.querySelector('nav[aria-label="主导航"] a[href="/mes/settings"]')).toBeTruthy();
     });
 

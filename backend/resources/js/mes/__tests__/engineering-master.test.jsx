@@ -48,6 +48,7 @@ async function mount(Page, routes = {}, permissions = ['execution.engineer']) {
         'GET /products/3/revisions': [],
         'GET /products/3/templates': [],
         'GET /materials': [material],
+        'GET /material-types': [],
         'GET /lines': [line1],
         'GET /capabilities': [assembly, packing],
         'GET /crafts': [],
@@ -213,6 +214,99 @@ describe('工程主数据', () => {
         expect(panel.textContent).toContain('ERP-92');
         expect(panel.querySelector('table[aria-label="试制路线 BOM"]').textContent).toContain('SCREW');
         expect(textButton('新增 BOM 行', panel)).toBeUndefined();
+    });
+
+    it('keeps all three material tabs read-only for quality readers', async () => {
+        await mount(ProductsPage, {
+            'GET /material-types': [{ id: 8, code: 'FIX', name: '紧固件' }],
+            'GET /unit-aliases': [{ id: 5, alias: '件', unit: 'pcs' }],
+        }, ['execution.quality']);
+        await click('物料主数据');
+        const drawer = await dialog('物料主数据');
+        expect(drawer.querySelector('li').textContent).toContain(material.code);
+        expect(drawer.querySelector('form[aria-label="快速创建物料"]')).toBeNull();
+        expect(drawer.querySelector('li button')).toBeNull();
+        for (const [tab, name] of [['物料分类', '紧固件'], ['计量单位别名', 'pcs']]) {
+            await click(tab, drawer);
+            expect(drawer.querySelector('table').textContent).toContain(name);
+            expect(drawer.querySelector('tbody button')).toBeNull();
+            expect(drawer.querySelector('[role="search"]').textContent).not.toContain('新建');
+        }
+    });
+
+    it.each([true, false])('quick-creates with a selected category or without one when lookup fails (%s)', async (available) => {
+        const create = vi.fn(({ body }) => ({ id: 101, ...JSON.parse(body) }));
+        await mount(ProductsPage, {
+            'GET /material-types': () => available ? [{ id: 8, code: 'FIX', name: '紧固件' }]
+                : Response.json({ message: '分类暂不可用' }, { status: 503 }),
+            'POST /materials': create,
+        });
+        await click('物料主数据');
+        const drawer = await dialog('物料主数据');
+        if (!available) expect(drawer.textContent).toContain('分类暂不可用');
+        await submit(drawer, { code: 'NUT', name: '螺母', ...(available && { material_type_id: '8' }) });
+        expect(create).toHaveBeenCalledOnce();
+        const body = JSON.parse(create.mock.calls[0][0].body);
+        if (available) expect(body.material_type_id).toBe(8);
+        else expect(body).not.toHaveProperty('material_type_id');
+        expect(drawer.textContent).toContain('已创建 NUT');
+    });
+
+    it('edits a material and refreshes the category choices after switching drawer tabs', async () => {
+        let row = { ...material, material_type_id: 8, default_scrap_percentage: 2.5 };
+        let type = { id: 8, code: 'FIX', name: '紧固件' };
+        await mount(ProductsPage, {
+            'GET /materials': () => [row],
+            'GET /material-types': () => [type],
+            'GET /unit-aliases': [{ id: 5, alias: '件', unit: 'pcs' }],
+            'PUT /materials/100': ({ body }) => {
+                row = { ...row, ...JSON.parse(body) };
+                return row;
+            },
+        });
+        await click('物料主数据');
+        const drawer = await dialog('物料主数据');
+        expect(drawer.querySelector('li').textContent).toContain('紧固件');
+        await click('编辑', drawer);
+        const form = drawer.querySelector('form[aria-label="编辑物料"]');
+        expect(form.elements.default_scrap_percentage.value).toBe('2.5');
+        expect(form.elements.material_type_id.value).toBe('8');
+        await submit(drawer, { name: '新螺钉' });
+        expect(drawer.querySelector('li').textContent).toContain('新螺钉');
+        await click('物料分类', drawer);
+        expect(drawer.querySelector('table').textContent).toContain('紧固件');
+        type = { ...type, name: '标准紧固件' };
+        await click('计量单位别名', drawer);
+        expect(drawer.querySelector('table').textContent).toContain('pcs');
+        await click('物料目录', drawer);
+        expect(drawer.querySelector('select[name="material_type_id"]').textContent).toContain('标准紧固件');
+    });
+
+    it('toggles a material and keeps a rejected deletion visible in the confirmation dialog', async () => {
+        let row = material;
+        const remove = vi.fn(() => Response.json({
+            message: '删除失败', errors: { material: ['该物料仍被 BOM 明细引用，无法删除，请改为停用。'] },
+        }, { status: 422 }));
+        await mount(ProductsPage, {
+            'GET /materials': () => [row],
+            'POST /materials/100/toggle-active': () => {
+                row = { ...row, is_active: !row.is_active };
+                return row;
+            },
+            'DELETE /materials/100': remove,
+        });
+        await click('物料主数据');
+        const drawer = await dialog('物料主数据');
+        await click('停用', drawer);
+        expect(textButton('启用', drawer)).toBeTruthy();
+        await click('删除', drawer);
+        expect(remove).not.toHaveBeenCalled();
+        const confirmation = await dialog('删除物料');
+        await click('确认删除', confirmation);
+        expect(remove).toHaveBeenCalledOnce();
+        expect(confirmation.textContent).toContain('该物料仍被 BOM 明细引用');
+        await click('取消', confirmation);
+        expect(drawer.querySelector('li').textContent).toContain(material.code);
     });
 
     it('uses a quick-created material in an inline template BOM row and preserves it when editing quantities', async () => {

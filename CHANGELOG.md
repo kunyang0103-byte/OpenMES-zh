@@ -9,6 +9,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- 生产计划新增甘特排程和产能负荷视图，支持拖动工单、调整时段、确认排程冲突和撤销变更。
+- 工程人员可管理产品、版本和工艺模板的图纸与交互式 3D 模型，现场人员可在流转卡和固定工位查看工单下达时冻结的版本。
+- 流转卡支持批量导入测试台多轮 JSONL 日志。设备联网中心可配置 MQTT、Modbus 和 OPC UA 连接，管理计数器并监控工位状态。
+- 操作员可从固定工位发起安灯呼叫、登记和结束停线。主管可跟踪异常整改，大屏显示紧急告警。
+- 质量工作台新增一次通过率、不合格与报废统计，支持按日期和产线筛选，并可维护报废原因字典。
+- 工装与计量仪器台账新增校准到期提醒，支持按计划生成维保工单、记录完工和下次校准日期。
+- 生产工单支持暂停、复产和在制变更审批。主管可从大屏或设置页预览并确认班组交接班记录。
+- 启用 Reverb 后，工作台可通过租户私有频道接收更新通知，自动刷新相关数据。
+- 管理员可在设置页管理 Webhook 回调、查看投递记录、配置内网白名单和签发或吊销 API 密钥。
+- 系统设置支持按产线和生效星期配置班次时段，支持跨夜排班，并在启用时检查时段冲突。
+- 管理员可在线编辑标签模板、选择打印字段、设置默认模板，并实时预览 PDF 样张。
+- 工程人员可在物料目录中编辑物料、启停或删除物料，并维护物料分类和计量单位别名。
+- 管理员可在回收站搜索并恢复误删记录。个人账号可在账号安全中自助启停双因素认证（2FA）和重新生成恢复码。
 - 计划员可为工单关联 ERP 项目和多个任务号。仓库可按整单或任务预览、打印和导出备料清单。ERP 已出库批次回传后可在线边扫码签收，避免重复扣库。详见[操作指南](docs/erp-warehouse-handoff-guide.md)和 [API 契约](docs/mes-v2-api-contract.md#erp-preparation-and-warehouse-handoff)。
 - Work orders support ERP projects and multiple jobs. Warehouse staff can preview, print and export preparation lists. Imported ERP issues enter the line-side receipt queue without a second inventory deduction.
 - 工位终端常驻显示 SOP 分栏，操作员可边作业边查看指导图。点开缩略图后，可在灯箱中缩放、拖动和切换原图。

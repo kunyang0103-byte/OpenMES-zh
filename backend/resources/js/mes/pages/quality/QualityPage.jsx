@@ -10,6 +10,8 @@ import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
+import { mesRealtime } from '../../lib/realtimeChannels.js';
+import { useRealtimeNudge } from '../../lib/realtime.js';
 
 const tabs = [
     { value: 'ipqc', label: '过程检测（IPQC）', kpi: 'pending_ipqc', countLabel: '待 IPQC 复核', Component: lazy(() => import('./IpqcTab.jsx')) },
@@ -18,6 +20,7 @@ const tabs = [
     { value: 'holds', label: '冻结与返工', kpi: 'open_holds', countLabel: '冻结中', Component: lazy(() => import('./HoldsReworkTab.jsx')) },
     { value: 'iqc', label: 'IQC 来料检验', kpi: 'pending_iqc', countLabel: '待 IQC 检验', Component: lazy(() => import('./IqcTab.jsx')) },
     { value: 'routes', label: '工艺路线签核', kpi: 'route_approvals', countLabel: '待工艺路线签核', Component: RouteReviewTab },
+    { value: 'analytics', label: '质量统计与报废', Component: lazy(() => import('./QualityAnalyticsTab.jsx')) },
 ];
 
 export const QUALITY_API = `${MES_API}/quality`;
@@ -64,7 +67,7 @@ export function QualityPager({ meta, onPage }) {
 }
 
 export default function QualityPage() {
-    const { can, hasAny } = useAuth();
+    const { user, role, can, hasAny } = useAuth();
     const [params, setParams] = useSearchParams();
     const [revision, setRevision] = useState(0);
     const refresh = () => setRevision((value) => value + 1);
@@ -77,6 +80,8 @@ export default function QualityPage() {
         holds: can('execution.quality'),
         iqc: hasAny(['execution.quality', 'inspections.perform', 'inspections.disposition']),
         routes: can('execution.quality'),
+        analytics: role === 'admin' || role === 'supervisor'
+            || hasAny(['execution.quality', 'execution.fqc', 'execution.supervise', 'inspections.perform', 'inspections.disposition']),
     })[value]);
     const requested = params.get('tab');
     const selected = requested === null ? available[0] : available.find(({ value }) => value === requested);
@@ -86,6 +91,8 @@ export default function QualityPage() {
         const timer = setInterval(() => setRevision((value) => value + 1), 30_000);
         return () => clearInterval(timer);
     }, [canSummary]);
+
+    useRealtimeNudge(canSummary ? mesRealtime(user, 'quality') : undefined, refresh, { enabled: canSummary });
 
     function select(value) {
         setParams((current) => {
@@ -102,7 +109,7 @@ export default function QualityPage() {
                 {canSummary && <Button variant="secondary" disabled={summary.loading} onClick={refresh}>刷新总览</Button>}
             </header>
             {canSummary && <div className="flex flex-wrap gap-2" aria-label="质量总览" aria-busy={summary.loading}>
-                {tabs.map(({ value, kpi, countLabel }) => (
+                {tabs.filter((item) => item.kpi).map(({ value, kpi, countLabel }) => (
                     <Badge key={value} tone={value === 'holds' && summary.data?.[kpi] ? 'warning' : 'info'} className="mes-numeric">
                         {countLabel} <strong className="ml-1">{summary.data?.[kpi] ?? '—'}</strong>
                     </Badge>
@@ -154,6 +161,7 @@ function RouteReviewTab({ onChange }) {
 
 function RouteReview({ row, revision, onApproved }) {
     const path = `${ROUTES_API}/${row.id}`;
+    const approvalPath = `${path}/approve`;
     const route = useQualityQuery(path, revision);
     const [confirm, setConfirm] = useState(false);
     const [busy, setBusy] = useState(false);
@@ -167,7 +175,7 @@ function RouteReview({ row, revision, onApproved }) {
         setBusy(true);
         setError('');
         try {
-            await api(`${path}/approve`, { method: 'POST', body: { token: route.data.draft_token, fingerprint: info.fingerprint } });
+            await api(approvalPath, { method: 'POST', body: { token: route.data.draft_token, fingerprint: info.fingerprint } });
             setConfirm(false);
             onApproved();
         } catch (failure) {

@@ -406,7 +406,10 @@ describe('工作台班报与人员设置', () => {
 describe('生产电视大屏与出勤', () => {
     it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
-        const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
+        const requests = await mount(<WallboardPage />, (url) => {
+            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
+            return ok({ ...board, as_of: new Date().toISOString() });
+        });
         const mark = container.querySelector('.mes-tv__title .mes-tv__brand[alt="AxisOne Skip"]');
         expect(mark?.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         const reads = () => requests.mock.calls.filter(([url]) => url.startsWith(`${apiRoot}/wallboard`)).length;
@@ -421,8 +424,12 @@ describe('生产电视大屏与出勤', () => {
         expect(container.querySelector('time').dateTime).not.toBe(first);
 
         await click('暂停轮询');
+        const bannerReads = () => requests.mock.calls.filter(([url]) => url === `${apiRoot}/andon/summary`).length;
+        const pausedReads = bannerReads();
+        expect(pausedReads).toBeGreaterThan(0);
         expect(reads()).toBe(4);
         await advance(30_000);
+        expect(bannerReads()).toBe(pausedReads);
         expect(reads()).toBe(4);
         await click('手动刷新');
         expect(reads()).toBe(5);
@@ -451,6 +458,7 @@ describe('生产电视大屏与出勤', () => {
         setProperty(document.documentElement, 'requestFullscreen', { value: enter });
         setProperty(document, 'exitFullscreen', { value: exit });
         const requests = await mount(<WallboardPage />, (url) => {
+            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
             expect(url).toBe(`${apiRoot}/wallboard`);
             return ok(board);
         });
@@ -732,7 +740,8 @@ describe('系统设置与总览', () => {
         });
         const modules = container.querySelector('[role="tablist"][aria-label="设置模块"]');
         expect([...modules.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual([
-            '工位终端', '车间工人与工牌', '工作台账号与权限', '班报与工时补正', '标签模板', '发号规则', 'ERP 同步状态', '审计日志', '账号安全',
+            '工位终端', '车间工人与工牌', '工作台账号与权限', '班次设置', '班报与工时补正', '交接班记录', '标签模板', '发号规则',
+            '计量单位别名', 'ERP 同步状态', 'Webhook 回调', 'API 密钥', '审计日志', '回收站', '账号安全',
         ]);
         expect(button('工位终端', modules).getAttribute('aria-selected')).toBe('true');
         expect(container.querySelector('[role="tabpanel"]').textContent).not.toContain('工牌名册');
@@ -1420,14 +1429,21 @@ describe('系统设置与总览', () => {
 
     it('sets, changes and disables a tester’s PIN using their current password', async () => {
         const pinWrites = vi.fn();
-        await mount(<SettingsPage />, (url, options) => {
-            expect(url).toBe(`${apiRoot}/settings/account-pin`);
+        const requests = await mount(<SettingsPage />, (url, options) => {
+            if (url === `${apiRoot}/settings/two-factor`) {
+                return ok({ enabled: false, confirmed_at: null, recovery_codes_remaining: 0, pending_setup: false });
+            }
+            if (url !== `${apiRoot}/settings/account-pin`) throw new Error(`Unexpected request ${url}`);
             if (options.method !== 'PUT') return ok({ has_pin: false, pin_login_enabled: true });
             const request = JSON.parse(options.body);
             pinWrites(request);
             return ok({ has_pin: request.pin !== null, pin_login_enabled: true });
         }, { path: '/settings', roles: ['Tester'], permissions: ['execution.device'] });
 
+        expect(requests.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
+            `${apiRoot}/settings/account-pin`, `${apiRoot}/settings/two-factor`,
+        ]));
+        expect(button('开启双因素认证')).toBeTruthy();
         const password = field('确认当前密码');
         const pin = field('新 PIN 码（4–8 位数字）');
         expect(pin.pattern).toBe('[0-9]{4,8}');

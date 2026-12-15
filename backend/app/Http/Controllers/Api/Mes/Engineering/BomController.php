@@ -339,6 +339,7 @@ class BomController extends Controller
 
     private function material(Material $material): array
     {
-        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'is_active');
+        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'is_active')
+            + ['default_scrap_percentage' => (float) $material->default_scrap_percentage];
     }
 }

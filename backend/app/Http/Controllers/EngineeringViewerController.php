@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Enums\EngineeringPackageType;
 use App\Models\EngineeringDocument;
+use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\URL;
@@ -36,7 +37,7 @@ class EngineeringViewerController extends Controller
         'glb' => 'model/gltf-binary', 'gltf' => 'model/gltf+json',
     ];
 
-    public function serve(EngineeringDocument $engineeringDocument, string $path): Response
+    public function serve(Request $request, EngineeringDocument $engineeringDocument, string $path): Response
     {
         abort_unless($engineeringDocument->package_type === EngineeringPackageType::InteractiveHtml, 404);
 
@@ -58,7 +59,8 @@ class EngineeringViewerController extends Controller
         // both the source directives (`{origin}` placeholder) and frame-ancestors,
         // so the sandboxed, opaque-origin package can still load its own signed
         // subresources while only the MES app may embed it.
-        $origin = $this->appOrigin();
+        $candidate = $request->getSchemeAndHttpHost();
+        $origin = preg_match('#^https?://[A-Za-z0-9.\[\]:-]+$#', $candidate) === 1 ? $candidate : $this->appOrigin();
         $csp = str_replace('{origin}', $origin, config('engineering.viewer_csp')).'; frame-ancestors '.$origin;
 
         return response($body, 200, [
@@ -66,7 +68,7 @@ class EngineeringViewerController extends Controller
             'Content-Security-Policy' => $csp,
             'X-Content-Type-Options' => 'nosniff',
             'Referrer-Policy' => 'no-referrer',
-            'Cache-Control' => 'private, max-age=60',
+            'Cache-Control' => 'private, no-store',
             'X-Frame-Options' => 'SAMEORIGIN',
         ]);
     }

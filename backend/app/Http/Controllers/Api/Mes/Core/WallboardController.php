@@ -13,6 +13,7 @@ use App\Models\Workstation;
 use App\Services\Execution\WallboardService;
 use App\Services\Production\ShiftMonitorService;
 use App\Support\ShiftWindow;
+use App\Sync\MesRealtimeBroadcaster;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -340,6 +341,7 @@ class WallboardController extends Controller
             }
 
             $response = $commit();
+            MesRealtimeBroadcaster::notify($actor->tenant_id, 'wallboard', 'staffing_updated');
             DB::table('cache')->where('key', $key)->update([
                 'value' => json_encode([$digest, $response->getStatusCode(), $response->getData()], JSON_THROW_ON_ERROR),
             ]);
