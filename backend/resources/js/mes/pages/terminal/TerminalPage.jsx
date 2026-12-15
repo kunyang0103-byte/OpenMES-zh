@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ScanBarcode, Tags, TriangleAlert, UserRound, Repeat2, LogOut, PackageCheck, PauseCircle } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AnimatedModal, ScanFeedbackBanner as MotionScanFeedback } from '../../components/MotionPrimitives.jsx';
+import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -13,6 +14,7 @@ import LabelPrintQueueDrawer, { useLabelQueue } from './LabelPrintQueueDrawer.js
 import { packagingScanMode, usePackaging } from './InlinePackagingPanel.jsx';
 import { materialBindingStatus, materialKey } from './MaterialBindChecklist.jsx';
 import MaterialSignDesk from './MaterialSignDesk.jsx';
+import QuickAndonModal from './QuickAndonModal.jsx';
 import QuickBadPartModal from './QuickBadPartModal.jsx';
 import StationExceptionModal, { ExceptionSummary } from './StationExceptionModal.jsx';
 import OrderPreparationCard from './OrderPreparationCard.jsx';
@@ -80,11 +82,14 @@ function StationCockpit({ model }) {
     const [exceptionModal, setExceptionModal] = useState(null);
     const openExceptions = desk?.station_exceptions ?? [];
     const [inspectionBlocked, setInspectionBlocked] = useState(false);
+    const [andonOpen, setAndonOpen] = useState(false);
+    const [docsOrderId, setDocsOrderId] = useState(null);
     const [materialSignOpen, setMaterialSignOpen] = useState(false);
     const scanner = useRef(null);
     const materialScanRef = useRef(null);
     const expiry = useCountdown(worker?.expires_at);
     const materialSignOnly = Boolean(worker && worker.can_operate === false && worker.can_material_sign);
+    const showDocs = Boolean(worker && !materialSignOnly && job?.order_id && docsOrderId === job.order_id);
     const pendingMaterialSignCount = Number(session.pending_material_sign_count ?? 0);
     const locked = busy || Boolean(retry);
     const selection = selected?.key === focusKey ? selected.values : {};
@@ -112,6 +117,9 @@ function StationCockpit({ model }) {
         if (job?.mode === 'confirm_label' && job.can_print) addLabels([unitLabel(job)]);
     }, [job, addLabels]);
     useEffect(() => {
+        setDocsOrderId(null);
+    }, [job?.order_id]);
+    useEffect(() => {
         setIntent('auto');
         setMasked(true);
         setChoices(null);
@@ -120,6 +128,8 @@ function StationCockpit({ model }) {
         setBadPartFocus(null);
         setExceptionModal(null);
         setMaterialSignOpen(false);
+        setAndonOpen(false);
+        setDocsOrderId(null);
         setLedger(null);
         setSelection(null);
         if (scanner.current) scanner.current.value = '';
@@ -358,6 +368,11 @@ function StationCockpit({ model }) {
                         </Button>
                         {(Boolean(job?.unit) || queueCount > 0) &&
                             <Button variant="secondary" onClick={() => setDrawer(true)}><Tags size={17} />待打标签 ({queueCount})</Button>}
+                        <Button variant="secondary" disabled={!worker || locked} onClick={() => setAndonOpen(true)}>
+                            <TriangleAlert size={17} />安灯呼叫 / 停线
+                        </Button>
+                        {Boolean(job?.order_id) && <Button variant="secondary" disabled={!worker || locked}
+                            onClick={() => setDocsOrderId(job.order_id)}>工程图纸 / 3D</Button>}
                         {Boolean(job?.unit) && <Button variant="secondary" disabled={!worker || locked}
                             onClick={openBadPart}><TriangleAlert size={17} />快速报坏件</Button>}
                     </>
@@ -452,6 +467,9 @@ function StationCockpit({ model }) {
             </div> : <div className="st-stack">{choices?.options.map((choice) => <Button key={choice.step} disabled={locked}
                 onClick={() => { setChoices(null); workScan(choices.code, choice); }}>{choice.name} · 第 {choice.cycle} 轮</Button>)}</div>}
         </AnimatedModal>
+        <AnimatedModal title="工单工程图纸与 3D 模型" size="lg" open={showDocs} onClose={() => setDocsOrderId(null)}>
+            {showDocs && <OrderEngineeringDocsCard workOrderId={job.order_id} mode="terminal" session={session} />}
+        </AnimatedModal>
         <AnimatedModal title="产线物料签收" open={materialSignOpen && Boolean(worker) && !materialSignOnly} onClose={closeMaterialSign}>
             {materialSignOpen && worker && !materialSignOnly && (
                 <MaterialSignDesk variant="modal" session={session} onClose={closeMaterialSign} />
@@ -459,6 +477,9 @@ function StationCockpit({ model }) {
         </AnimatedModal>
         <LabelPrintQueueDrawer open={drawer} close={() => setDrawer(false)} queue={queue} preview={preview} show={setPreview}
             sessionId={worker?.session_id} mark={markLabel} busy={locked} />
+        <QuickAndonModal open={andonOpen && Boolean(worker)} onClose={() => setAndonOpen(false)}
+            stationId={station.id} workOrderId={job?.order_id} session={session}
+            onSubmitted={() => { setAndonOpen(false); refresh(); }} />
         <QuickBadPartModal key={focusKey} open={badPartFocus === focusKey && Boolean(job?.unit)} close={() => setBadPartFocus(null)}
             {...{ job, materials: rows, request, busy: locked }} />
         {worker && !materialSignOnly && exceptionModal && (

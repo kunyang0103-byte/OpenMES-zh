@@ -21,7 +21,10 @@ import QrCodeSvg from '../../components/ui/QrCodeSvg.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useToast } from '../../components/ui/ToastProvider.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
+import { OrderEngineeringDocsCard } from '../../components/EngineeringDocumentsPanel.jsx';
+import TestLogImportModal from './TestLogImportModal.jsx';
 import TravelerDagStrip from './TravelerDagStrip.jsx';
+import WorkOrderControlDrawer from './WorkOrderControlDrawer.jsx';
 
 const orders = `${MES_API}/orders`;
 const quality = `${MES_API}/quality`;
@@ -102,6 +105,8 @@ function OrderTraveler({ orderId }) {
     const [state, setState] = useState(null);
     const [switching, setSwitching] = useState(false);
     const [refresh, setRefresh] = useState(0);
+    const [controlOpen, setControlOpen] = useState(false);
+    const [docsOpen, setDocsOpen] = useState(false);
     const [batchResult, setBatchResult] = useState(null);
     const data = state?.data;
     const loading = state?.key !== key;
@@ -180,7 +185,16 @@ function OrderTraveler({ orderId }) {
             <header className="mes-page-heading">
                 <div><Link to="/orders" className="mes-button mes-button--ghost"><ArrowLeft size={17} />生产工单</Link></div>
                 <h1>电子流转卡</h1>
+                {data?.order && <div className="mes-button-row">
+                    <Button variant="secondary" onClick={() => setControlOpen(true)}>工单控制与变更</Button>
+                    <Button variant="secondary" onClick={() => setDocsOpen(true)}>工程图纸 / 3D</Button>
+                </div>}
             </header>
+            <AnimatedDrawer open={docsOpen} title="工单冻结工程图纸与 3D 模型" onClose={() => setDocsOpen(false)}>
+                {docsOpen && <OrderEngineeringDocsCard workOrderId={Number(orderId)} mode="personal" />}
+            </AnimatedDrawer>
+            {data?.order && <WorkOrderControlDrawer open={controlOpen} workOrderId={Number(orderId)}
+                onClose={() => setControlOpen(false)} onChanged={reload} />}
             {state?.error && !loading && (
                 <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={reload}>重试</Button>}>
                     {state.error.status === 404 ? '找不到已下达的流转卡或所选单台。' : state.error.message}
@@ -621,7 +635,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         {current && <div className="flex flex-wrap items-center gap-2"><h2 className="font-bold">工序 {current.number} · {current.name}</h2><Badge>第 {progress?.cycle ?? 1} 轮</Badge></div>}
                         {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
                         {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
-                        {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, stationField, setAction }} />}
+                        {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
                         {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction }} />}
                         {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
                     </motion.div>
@@ -1377,7 +1391,10 @@ function MaterialsPanel({ data, identity, progress, stationField, operate, setAc
 const testState = { pending: '待匹配', review: '待质量复核', recorded: '已归档', attached: '已关联', interruption: '中断附件' };
 const verdictLabel = { pass: '合格', fail: '不合格', rework: '返工' };
 
-function TestingPanel({ data, identity, stationField, setAction }) {
+function TestingPanel({ data, identity, progress, stationField, setAction, auth, orderId, reload }) {
+    const [importOpen, setImportOpen] = useState(false);
+    const canImport = auth.can('execution.device');
+    const wsMap = useContext(WorkstationMapContext);
     const reportSet = data.test_reports?.find((row) => same(row.step, identity.step) && same(row.cycle, identity.cycle));
     const tasks = (data.test_tasks ?? []).filter((row) => same(row.step_no, identity.step));
     const legacy = (data.tests ?? []).filter((row) => same(row.step_no, identity.step));
@@ -1386,8 +1403,14 @@ function TestingPanel({ data, identity, stationField, setAction }) {
     const task = reportSet?.task;
     const context = `${serial(data.unit)} · 工序 ${identity.step ?? '—'}`;
     const sn = data.unit.sn ?? data.unit.serial_no;
-    const station = reportSet?.station;
-    const reportStation = station ? <StationField choices={[station]} station={station} /> : stationField;
+    const reportStation = reportSet?.station
+        ? <StationField choices={[reportSet.station]} station={reportSet.station.id ?? reportSet.station} />
+        : stationField;
+    const resolveStation = (choice) => typeof choice === 'object' ? choice : wsMap.get(String(choice)) ?? { id: choice };
+    const assigned = reportSet?.station ?? progress?.station_id;
+    const station = assigned ? resolveStation(assigned) : null;
+    const stationChoices = (progress?.station_choices ?? []).filter((choice) => Number(choice?.id ?? choice) > 0).map(resolveStation);
+    if (station && !stationChoices.some((choice) => same(choice.id, station.id))) stationChoices.unshift(station);
 
     function command(suffix, title, fields, body) {
         setAction({ title, path: `${testBase}/${suffix}`, context, fields, body });
@@ -1420,7 +1443,10 @@ function TestingPanel({ data, identity, stationField, setAction }) {
 
     return (
         <>
-            <Card title="测试任务">
+            {canImport && importOpen && <TestLogImportModal open={importOpen} onClose={() => setImportOpen(false)}
+                workOrderId={Number(orderId)} stations={stationChoices} defaultStationId={station?.id ?? stationChoices[0]?.id}
+                unitId={data.unit?.id} stepNumber={identity.step} onImported={reload} />}
+            <Card title="测试任务" actions={canImport && <Button variant="secondary" onClick={() => setImportOpen(true)}>导入 JSONL 日志</Button>}>
                 <div className="grid gap-3">
                     {!tasks.length && <p className="mes-muted">本工序暂无测试任务。</p>}
                     {tasks.map((row) => (

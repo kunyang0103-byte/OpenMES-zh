@@ -8,11 +8,9 @@ class MaterialRequest extends EngineeringRequest
 {
     public function rules(): array
     {
-        $required = $this->requiredOnCreateRules();
-
         return [
-            'code' => [...$required, 'string', 'max:50', $this->uniqueCode('materials', $this->route('material')?->id)],
-            'name' => [...$required, 'string', 'max:255'],
+            'code' => ['required', 'string', 'max:50', $this->uniqueCode('materials')],
+            'name' => 'required|string|max:255',
             'description' => 'nullable|string',
             'unit_of_measure' => 'nullable|string|max:20',
             'tracking_type' => 'sometimes|in:none,batch,serial',

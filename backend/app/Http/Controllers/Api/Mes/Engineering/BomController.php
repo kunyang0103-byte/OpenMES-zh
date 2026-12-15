@@ -48,20 +48,6 @@ class BomController extends Controller
         return Api::ok($this->material($material->refresh()), 201);
     }
 
-    public function materialUpdate(MaterialRequest $request, Material $material): JsonResponse
-    {
-        return DB::transaction(function () use ($request, $material) {
-            $locked = Material::where('tenant_id', $request->user()->tenant_id)->lockForUpdate()->findOrFail($material->id);
-            $data = $request->validated();
-            if (array_key_exists('unit_of_measure', $data) && blank($data['unit_of_measure'])) {
-                $data['unit_of_measure'] = $locked->unit_of_measure ?: 'pcs';
-            }
-            $locked->update($data);
-
-            return Api::ok($this->material($locked->refresh()));
-        });
-    }
-
     public function index(ListRequest $request, ProcessTemplate $template): JsonResponse
     {
         $query = $this->items($template)
@@ -355,6 +341,7 @@ class BomController extends Controller
 
     private function material(Material $material): array
     {
-        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'is_active');
+        return $material->only('id', 'code', 'name', 'description', 'material_type_id', 'unit_of_measure', 'tracking_type', 'is_active')
+            + ['default_scrap_percentage' => (float) $material->default_scrap_percentage];
     }
 }

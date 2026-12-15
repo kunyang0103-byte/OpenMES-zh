@@ -15,10 +15,18 @@ import Select from '../../components/ui/Select.jsx';
 import { api, MES_API } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { openBoundTerminal } from '../../lib/navigation.js';
+import { UnitAliasesPanel } from '../engineering/MaterialMasterTabs.jsx';
+import ShiftHandoverTab from '../wallboard/ShiftHandoverTab.jsx';
+import ApiKeysTab from './ApiKeysTab.jsx';
+import WebhooksTab from './WebhooksTab.jsx';
 import BatchUserEditor from './BatchUserEditor.jsx';
 import { CheckOptions, CraftCatalog, ResourceError, useSettingsResource, validationMessage } from './CapabilitiesSettings.jsx';
 import WorkbenchPermissions, { roleLabel } from './WorkbenchPermissions.jsx';
 import WorkersSettings from './WorkersSettings.jsx';
+import LabelTemplatesTab from './LabelTemplatesTab.jsx';
+import ShiftsTab from './ShiftsTab.jsx';
+import TrashTab from './TrashTab.jsx';
+import TwoFactorCard from './TwoFactorCard.jsx';
 import LotSequencesTab from './LotSequencesTab.jsx';
 import ShiftTimeReportTab from './ShiftTimeReportTab.jsx';
 import { ErpSyncControls, snapshotNames } from '../warehouse/InventoryErpPage.jsx';
@@ -305,22 +313,10 @@ function BatchUsers({ onClose, onSaved }) {
     </BatchUserEditor>;
 }
 
-const labelColumns = [
-    { key: 'name', label: '模板名称' }, { key: 'type', label: '类型' }, { key: 'size', label: '尺寸（mm）' }, { key: 'barcode_format', label: '条码格式' },
-    { key: 'is_default', label: '默认', value: (row) => row.is_default ? '默认模板' : '—' },
-    { key: 'is_active', label: '状态', render: (row) => <Badge tone={row.is_active ? 'ok' : 'neutral'}>{row.is_active ? '已启用' : '已停用'}</Badge> },
-    { key: 'fields_config', label: '打印字段', value: (row) => Object.entries(row.fields_config ?? {}).filter(([, active]) => active).map(([key]) => key).join('、') || '—' },
-];
-
-function LabelTemplates() {
-    const page = usePageQuery();
-    const resource = useSettingsResource(`label-templates?${page.params}`);
-    return <Card title="标签模板" className="grid gap-3">
-        <SearchBox label="搜索标签模板" onSearch={page.search} />
-        <ResourceError resource={resource} />
-        <DataTable label="标签模板" columns={labelColumns} rows={resource.data?.data ?? []} loading={resource.loading} searchable={false} />
-        <Pagination meta={resource.data?.meta} onChange={page.setPage} />
-    </Card>;
+function UnitAliasesSettings() {
+    const { role, can } = useAuth();
+    const admin = role === 'admin';
+    return <UnitAliasesPanel canWrite={admin || can('execution.engineer') || can('tab:materials')} />;
 }
 
 function ErpStatus() {
@@ -480,7 +476,7 @@ function PinSettings() {
 }
 
 function AccountSecurity() {
-    return <div className="mes-stack"><PasswordSettings /><PinSettings /></div>;
+    return <div className="mes-stack"><PasswordSettings /><PinSettings /><TwoFactorCard /></div>;
 }
 
 export default function SettingsPage() {
@@ -498,11 +494,17 @@ export default function SettingsPage() {
         { value: 'workers', label: '车间工人与工牌', component: WorkersSettings, allowed: admin || supervisor },
         { value: 'crafts', label: '特殊技能库', component: CraftCatalog, allowed: !admin && !supervisor && can('execution.engineer') },
         { value: 'users', label: '工作台账号与权限', component: UserSettings, allowed: admin },
+        { value: 'shifts', label: '班次设置', component: ShiftsTab, allowed: admin || supervisor },
         { value: 'shift-time', label: '班报与工时补正', component: ShiftTimeReportTab, allowed: admin || supervisor || can('execution.operate') },
-        { value: 'labels', label: '标签模板', component: LabelTemplates, allowed: admin },
+        { value: 'handovers', label: '交接班记录', component: ShiftHandoverTab, allowed: admin || supervisor },
+        { value: 'labels', label: '标签模板', component: LabelTemplatesTab, allowed: admin },
         { value: 'lot-sequences', label: '发号规则', component: LotSequencesTab, allowed: canManageLotSequences },
+        { value: 'unit-aliases', label: '计量单位别名', component: UnitAliasesSettings, allowed: admin || can('execution.engineer') || can('tab:materials') },
         { value: 'erp', label: 'ERP 同步状态', component: ErpStatus, allowed: admin },
+        { value: 'webhooks', label: 'Webhook 回调', component: WebhooksTab, allowed: admin },
+        { value: 'api-keys', label: 'API 密钥', component: ApiKeysTab, allowed: admin },
         { value: 'audit', label: '审计日志', component: AuditLogs, allowed: admin },
+        { value: 'trash', label: '回收站', component: TrashTab, allowed: admin },
         { value: 'security', label: '账号安全', component: AccountSecurity, allowed: Boolean(user?.id) },
     ].filter((tab) => tab.allowed);
     const defaultTab = admin ? 'terminals' : supervisor ? 'shift-time' : canManageLotSequences ? 'lot-sequences' : 'security';

@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { LayoutGrid, List, Search } from 'lucide-react';
 import { api, MES_API } from '../../lib/api.js';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
-import { AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedProgressBar, PageTransition } from '../../components/MotionPrimitives.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import Card from '../../components/ui/Card.jsx';
@@ -14,16 +14,31 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import { useAuth } from '../../lib/auth.jsx';
 import { canAccessPage, pages } from '../../lib/navigation.js';
+import { mesRealtime } from '../../lib/realtimeChannels.js';
+import { useRealtimeNudge } from '../../lib/realtime.js';
+import { ChangeRequestsPanel } from './WorkOrderControlDrawer.jsx';
 
 const statuses = {
     pending: ['待接单', 'warning'],
     accepted: ['已接单', 'info'],
     in_progress: ['生产中', 'teal'],
+    paused: ['已暂停', 'warning'],
+    blocked: ['异常阻塞', 'danger'],
+    change_hold: ['变更冻结', 'warning'],
+    rejected: ['已驳回', 'danger'],
     completed: ['已完工', 'ok'],
     cancelled: ['已取消', 'neutral'],
 };
-const statusValues = { pending: 'PENDING', accepted: 'ACCEPTED', in_progress: 'IN_PROGRESS', completed: 'DONE', cancelled: 'CANCELLED' };
+const statusValues = {
+    pending: 'PENDING', accepted: 'ACCEPTED', in_progress: 'IN_PROGRESS', paused: 'PAUSED',
+    blocked: 'BLOCKED', change_hold: 'CHANGE_HOLD', rejected: 'REJECTED', completed: 'DONE', cancelled: 'CANCELLED',
+};
 const orderStatus = (value) => value === 'DONE' ? 'completed' : value?.toLowerCase();
+
+function fetchTraveler(orderId, signal) {
+    const path = `${MES_API}/orders/${orderId}/traveler`;
+    return api(path, { signal });
+}
 
 function OrderProgress({ order }) {
     const done = Number(order.produced_qty ?? 0);
@@ -56,6 +71,39 @@ function TravelerLink({ order }) {
 
 export default function OrdersListPage() {
     const auth = useAuth();
+    return <OrdersWorkspace key={`${auth.user?.tenant_id ?? 'g'}:${auth.user?.id ?? 'anon'}`} auth={auth} />;
+}
+
+function OrdersWorkspace({ auth }) {
+    const navigate = useNavigate();
+    const canViewChanges = canAccessPage(pages.orders, auth);
+    const queueOnly = canViewChanges && !canAccessPage(pages.order, auth);
+    const [changeDrawerOpen, setChangeDrawerOpen] = useState(false);
+
+    return (
+        <PageTransition className="mes-stack">
+            <header className="mes-page-heading mes-page-heading--row">
+                <h1>生产工单</h1>
+                <div className="mes-button-row">
+                    {canViewChanges && <Button variant="secondary" onClick={() => setChangeDrawerOpen(true)}>变更审批队列</Button>}
+                    {canAccessPage(pages.issues, auth) && <Link className="mes-button mes-button--secondary" to="/warehouse/issues">领退料签收</Link>}
+                    {canAccessPage(pages.preassembly, auth) && <Link className="mes-button mes-button--secondary" to="/preassembly">预装作业</Link>}
+                </div>
+            </header>
+            {canViewChanges && <AnimatedDrawer open={changeDrawerOpen} title="在制变更审批队列" size="lg" onClose={() => setChangeDrawerOpen(false)}>
+                <ChangeRequestsPanel onSelectOrder={queueOnly ? undefined : (id) => {
+                    setChangeDrawerOpen(false);
+                    navigate(`/orders/${id}`);
+                }} />
+            </AnimatedDrawer>}
+            {queueOnly
+                ? <EmptyState title="可查看变更审批队列" description="查看生产工单明细需要工单查看权限。" />
+                : <OrdersList auth={auth} />}
+        </PageTransition>
+    );
+}
+
+function OrdersList({ auth }) {
     const [draft, setDraft] = useState('');
     const [search, setSearch] = useState('');
     const [line, setLine] = useState('');
@@ -68,7 +116,10 @@ export default function OrdersListPage() {
     const [error, setError] = useState('');
     const [retry, setRetry] = useState(0);
 
+    useRealtimeNudge(mesRealtime(auth.user, 'orders'), () => setRetry((v) => v + 1), { enabled: Boolean(auth.user?.id) });
+
     useEffect(() => {
+        if (!auth.user?.id) return;
         const controller = new AbortController();
         api(`${MES_API}/planning/options`, { signal: controller.signal }).then(({ data }) => {
             if (!controller.signal.aborted) setLines((old) => ({
@@ -76,16 +127,18 @@ export default function OrdersListPage() {
             }));
         }).catch(() => {});
         return () => controller.abort();
-    }, []);
+    }, [auth.user?.id, auth.user?.tenant_id]);
 
     useEffect(() => {
+        if (!auth.user?.id) return;
         const controller = new AbortController();
         const { signal } = controller;
         const query = new URLSearchParams({ page, per_page: 12 });
         if (line) query.set('line_id', line);
         if (status) query.set('status', statusValues[status]);
         if (search) query.set('search', search);
-        setResult(null);
+        const queryKey = query.toString();
+        setResult((previous) => previous?.queryKey === queryKey ? previous : null);
         setError('');
 
         const fetchOrders = async () => {
@@ -97,7 +150,7 @@ export default function OrdersListPage() {
             const rows = [...response.data];
             const orderId = match?.data?.unit?.order_id;
             if (orderId && !rows.some((row) => String(row.id) === String(orderId))) {
-                const traveler = await api(`${MES_API}/orders/${orderId}/traveler`, { signal }).catch(() => null);
+                const traveler = await fetchTraveler(orderId, signal).catch(() => null);
                 const order = traveler?.data?.order;
                 if (order && (!line || String(order.line?.id) === line) && (!status || orderStatus(order.status) === status)) {
                     rows.unshift(order);
@@ -107,11 +160,11 @@ export default function OrdersListPage() {
             setLines((old) => ({
                 ...old, ...Object.fromEntries(rows.filter((row) => row.line).map((row) => [row.line.id, row.line.name ?? row.line.code])),
             }));
-            setResult({ rows, lastPage: response.meta?.last_page ?? 1 });
+            setResult({ queryKey, rows, lastPage: response.meta?.last_page ?? 1 });
         };
         fetchOrders().catch((failure) => { if (!signal.aborted) setError(failure.message); });
         return () => controller.abort();
-    }, [line, status, search, page, retry]);
+    }, [auth.user?.id, auth.user?.tenant_id, line, status, search, page, retry]);
 
     useEffect(() => {
         if (!result) return undefined;
@@ -121,7 +174,7 @@ export default function OrdersListPage() {
         setDetails({});
         // The list exposes the release ID. The traveler exposes the frozen route version.
         for (const row of rows) {
-            api(`${MES_API}/orders/${row.id}/traveler`, { signal }).then(({ data }) => {
+            fetchTraveler(row.id, signal).then(({ data }) => {
                 if (!signal.aborted) setDetails((old) => ({ ...old, [row.id]: data }));
             }).catch(() => {});
         }
@@ -130,14 +183,7 @@ export default function OrdersListPage() {
 
     const product = (row) => row.product_type ?? row.productType;
     return (
-        <PageTransition className="mes-stack">
-            <header className="mes-page-heading mes-page-heading--row">
-                <h1>生产工单</h1>
-                <div className="mes-button-row">
-                    {canAccessPage(pages.issues, auth) && <Link className="mes-button mes-button--secondary" to="/warehouse/issues">领退料签收</Link>}
-                    {canAccessPage(pages.preassembly, auth) && <Link className="mes-button mes-button--secondary" to="/preassembly">预装作业</Link>}
-                </div>
-            </header>
+        <>
             <Card>
                 <form className="flex flex-wrap items-end gap-3" role="search" onSubmit={(event) => {
                     event.preventDefault();
@@ -211,6 +257,6 @@ export default function OrdersListPage() {
                     <Button variant="secondary" disabled={page >= result.lastPage} onClick={() => setPage(page + 1)}>下一页</Button>
                 </nav>
             )}
-        </PageTransition>
+        </>
     );
 }

@@ -4,7 +4,6 @@ namespace App\Http\Requests\Api\Mes\Engineering;
 
 use App\Models\BomItem;
 use App\Models\Line;
-use App\Models\Material;
 use App\Models\ProcessSegment;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
@@ -54,7 +53,11 @@ class EngineeringEndpoint
                 $production = $actor->can('administerProduction', Line::class);
                 $materials = $actor->can(TabRegistry::permission('materials'));
                 $productEngineering = $actor->can(TabRegistry::permission('product_engineering'));
+                if ($request->routeIs('mes.engineering.documents.*')) {
+                    $grant = 'documents';
+                }
                 $allowed = match ($grant) {
+                    'documents' => EngineeringDocumentRequest::permitted($actor, $request->isMethodSafe()),
                     'read' => $engineer || $quality || $production,
                     'material-read' => $engineer || $quality || $materials,
                     'materials' => $engineer || $materials,
@@ -68,6 +71,7 @@ class EngineeringEndpoint
                 };
                 if (! $allowed) {
                     $required = match ($grant) {
+                        'documents' => EngineeringDocumentRequest::permissions($request->isMethodSafe()),
                         'read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:production'],
                         'material-read' => [Execution::ENGINEER, Execution::QUALITY, 'tab:materials'],
                         'materials' => [Execution::ENGINEER, 'tab:materials'],
@@ -144,13 +148,12 @@ class EngineeringEndpoint
             }
             $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
             abort_if($id === false, 404);
-            if (in_array($name, ['media', 'operationTemplate'], true)) {
+            if (in_array($name, ['media', 'operationTemplate', 'material', 'materialType', 'unitAlias', 'document'], true)) {
                 $route->setParameter($name, $id);
 
                 continue;
             }
             $query = match ($name) {
-                'material' => Material::where('tenant_id', $tenantId),
                 'product' => ProductType::where('tenant_id', $tenantId),
                 'revision' => ProductRevision::whereHas('productType', fn ($products) => $products->where('tenant_id', $tenantId)),
                 'template' => ProcessTemplate::where('tenant_id', $tenantId)
@@ -186,6 +189,17 @@ class EngineeringEndpoint
 
     public static function error(int $status, string $code, string $message, array $extra = []): JsonResponse
     {
+        if (request()->routeIs('mes.engineering.documents.*')) {
+            $message = match ($status) {
+                401 => '请先登录。',
+                403 => '无权访问该工程文档。',
+                404 => '未找到工程文档或归属对象。',
+                419 => '会话已过期，请刷新后重试。',
+                422 => $message,
+                default => '工程文档请求失败，请稍后重试。',
+            };
+        }
+
         return response()->json(['ok' => false, 'code' => $code, 'message' => $message, ...$extra], $status)
             ->header('Cache-Control', 'private, no-store');
     }

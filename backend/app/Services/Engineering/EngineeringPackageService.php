@@ -40,9 +40,14 @@ class EngineeringPackageService
      */
     public function extract(EngineeringDocument $doc, string $absZipPath, ?string $declaredEntry = null): array
     {
+        $entry = $declaredEntry === null ? null : $this->normalizePath($declaredEntry);
+        if ($entry !== null && ! in_array(strtolower(pathinfo($entry, PATHINFO_EXTENSION)), ['html', 'htm'], true)) {
+            $this->fail('交互包入口必须是 HTML 文件。');
+        }
+
         $zip = new ZipArchive;
         if ($zip->open($absZipPath) !== true) {
-            $this->fail('The interactive package is not a valid archive.');
+            $this->fail('交互包不是有效的压缩文件。');
         }
 
         $maxFiles = (int) config('engineering.max_files', 2000);
@@ -52,7 +57,7 @@ class EngineeringPackageService
 
         if ($zip->numFiles > $maxFiles) {
             $zip->close();
-            $this->fail('The interactive package contains too many files.');
+            $this->fail('交互包内的文件数量超过限制。');
         }
 
         $disk = Storage::disk($this->disk());
@@ -64,27 +69,20 @@ class EngineeringPackageService
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $name = $zip->getNameIndex($i);
 
-            // Directory entry — nothing to write.
-            if ($name === false || str_ends_with($name, '/')) {
-                continue;
-            }
-
-            // Zip-slip: reject null bytes, absolute paths and any `..` path SEGMENT
-            // (backslashes are normalised to `/` first, so `..\` is covered too).
-            $normalized = str_replace('\\', '/', $name);
-            if (
-                str_contains($normalized, "\0")
-                || str_starts_with($normalized, '/')
-                || in_array('..', explode('/', $normalized), true)
-            ) {
+            $normalized = $this->normalizePath((string) $name);
+            if ($name === false || str_contains($normalized, "\0") || str_starts_with($normalized, '/')
+                || preg_match('/^[A-Za-z]:/', $normalized) || in_array('..', explode('/', $normalized), true)) {
                 $zip->close();
-                $this->fail('The interactive package contains an unsafe path.');
+                $this->fail('交互包中存在不安全的路径。');
+            }
+            if (str_ends_with($normalized, '/') || $normalized === '') {
+                continue;
             }
 
             $ext = strtolower(pathinfo($normalized, PATHINFO_EXTENSION));
             if ($ext === '' || ! isset($allowed[$ext])) {
                 $zip->close();
-                $this->fail("The interactive package contains a disallowed file type “{$ext}”.");
+                $this->fail('交互包内存在不允许的文件类型。');
             }
 
             // Stream the entry out, counting the REAL decompressed bytes (never the
@@ -95,14 +93,14 @@ class EngineeringPackageService
             $stream = $zip->getStreamIndex($i);
             if ($stream === false) {
                 $zip->close();
-                $this->fail('The interactive package could not be read.');
+                $this->fail('无法读取交互包。');
             }
 
             $buffer = fopen('php://temp/maxmemory:'.(2 * 1024 * 1024), 'r+');
             if ($buffer === false) {
                 fclose($stream);
                 $zip->close();
-                $this->fail('The interactive package could not be read.');
+                $this->fail('无法读取交互包。');
             }
             $fileBytes = 0;
             while (! feof($stream)) {
@@ -113,7 +111,7 @@ class EngineeringPackageService
                     fclose($stream);
                     fclose($buffer);
                     $zip->close();
-                    $this->fail('The interactive package could not be read.');
+                    $this->fail('无法读取交互包。');
                 }
                 $len = strlen($chunk);
                 $fileBytes += $len;
@@ -122,7 +120,7 @@ class EngineeringPackageService
                     fclose($stream);
                     fclose($buffer);
                     $zip->close();
-                    $this->fail('The interactive package is larger than the extraction limit.');
+                    $this->fail('交互包解压后超过大小限制。');
                 }
                 fwrite($buffer, $chunk);
             }
@@ -133,7 +131,7 @@ class EngineeringPackageService
             fclose($buffer);
             if ($written === false) {
                 $zip->close();
-                $this->fail('The interactive package could not be stored.');
+                $this->fail('无法保存交互包。');
             }
 
             $names[] = $normalized;
@@ -143,23 +141,19 @@ class EngineeringPackageService
         $zip->close();
 
         if ($count === 0) {
-            $this->fail('The interactive package is empty.');
+            $this->fail('交互包为空。');
         }
 
-        // Resolve the entry point: a declared one (normalised the same way as the
-        // entry names) must exist; otherwise fall back to index.html at the root,
-        // then to the first HTML document. Never fall back to a non-HTML asset
-        // (a .png/.js entry point would serve the wrong thing).
-        // Strip only leading `./` sequences — NOT a `ltrim(..., './')` char set,
-        // which would also eat a leading dot from names like `.config/index.html`.
-        $entry = (string) preg_replace('#^(?:\./)+#', '', str_replace('\\', '/', (string) $declaredEntry)) ?: 'index.html';
-        if (! in_array($entry, $names, true)) {
+        if ($entry !== null && ! in_array($entry, $names, true)) {
+            $this->fail('交互包中找不到指定的入口文件。');
+        }
+        if ($entry === null) {
             $html = array_values(array_filter(
                 $names,
                 fn (string $n) => in_array(strtolower(pathinfo($n, PATHINFO_EXTENSION)), ['html', 'htm'], true),
             ));
             if ($html === []) {
-                $this->fail('The interactive package has no HTML entry point.');
+                $this->fail('交互包中没有 HTML 入口文件。');
             }
             $entry = in_array('index.html', $html, true) ? 'index.html' : $html[0];
         }
@@ -173,8 +167,14 @@ class EngineeringPackageService
         Storage::disk($this->disk())->deleteDirectory($this->extractDir($doc));
     }
 
+    private function normalizePath(string $name): string
+    {
+        // Strip only complete leading ./ segments, preserving hidden names and traversal markers.
+        return (string) preg_replace('#^(?:\./)+#', '', str_replace('\\', '/', $name));
+    }
+
     private function fail(string $message): never
     {
-        throw ValidationException::withMessages(['file' => __($message)]);
+        throw ValidationException::withMessages(['file' => $message]);
     }
 }

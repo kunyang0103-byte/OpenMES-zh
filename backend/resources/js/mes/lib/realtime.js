@@ -9,6 +9,29 @@ async function listenForUpdates({ channel, event, echo }, refresh) {
     return sharedChannels.get(connection).join(channel, event, refresh, refresh);
 }
 
+export function useRealtimeNudge(realtime, onUpdate, { enabled = true } = {}) {
+    const { channel, event, echo } = realtime ?? {};
+    const update = useEffectEvent(onUpdate);
+
+    useEffect(() => {
+        if (!enabled || !channel || !event) return;
+        let active = true;
+        let release;
+        listenForUpdates({ channel, event, echo }, () => {
+            if (active && !document.hidden) update();
+        }).then((unsubscribe) => {
+            if (active) release = unsubscribe;
+            else unsubscribe();
+        }).catch(() => {
+            // Reverb is optional. Polling and manual refresh remain available.
+        });
+        return () => {
+            active = false;
+            release?.();
+        };
+    }, [enabled, channel, event, echo]);
+}
+
 /**
  * @param {(options: {signal: AbortSignal}) => Promise<unknown>} fetcher
  * @param {{intervalMs?: number, enabled?: boolean, refreshOnVisible?: boolean, deps?: unknown[],
@@ -27,14 +50,12 @@ export function usePolledResource(fetcher, {
     const refreshRef = useRef(null);
     const scheduleRef = useRef(null);
     const refresh = useCallback(() => refreshRef.current?.(), []);
-    const { channel, event, echo } = realtime ?? {};
 
     useEffect(() => {
         if (!enabled) return;
         let active = true;
         let pollingTimer;
         let pending;
-        let release;
 
         const pause = () => {
             clearTimeout(pollingTimer);
@@ -82,24 +103,17 @@ export function usePolledResource(fetcher, {
         scheduleRef.current = schedule;
         document.addEventListener('visibilitychange', onVisibilityChange);
         load();
-        if (channel && event) {
-            listenForUpdates({ channel, event, echo }, load).then((unsubscribe) => {
-                if (active) release = unsubscribe;
-                else unsubscribe();
-            }).catch(() => {
-                // The polling loop also covers deployments without Reverb.
-            });
-        }
 
         return () => {
             active = false;
             refreshRef.current = null;
             scheduleRef.current = null;
             pause();
-            release?.();
             document.removeEventListener('visibilitychange', onVisibilityChange);
         };
-    }, [resource, enabled, channel, event, echo]);
+    }, [resource, enabled, realtime?.channel, realtime?.event, realtime?.echo]);
+
+    useRealtimeNudge(realtime, refresh, { enabled });
 
     useEffect(() => {
         scheduleRef.current?.();

@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../lib/api.js';
 import { useAuth } from '../../lib/auth.jsx';
 import { AnimatedDrawer, AnimatedModal, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -200,7 +201,8 @@ function QuickStartModal({ open, products, onClose }) {
 }
 
 export function ProductsPage() {
-    const { role } = useAuth();
+    const { role, can } = useAuth();
+    const canManageDocuments = role === 'admin' || role === 'supervisor' || can('execution.engineer') || can('manage engineering documents');
     const permissions = useEngineeringPermissions();
     const canManageLotSequences = role === 'admin' || permissions.configure;
     const products = useEngineeringData(permissions.read ? '/products' : null, { list: true });
@@ -209,6 +211,7 @@ export function ProductsPage() {
     const [activeFilter, setActiveFilter] = useState('');
     const [selectedId, setSelectedId] = useState(null);
     const [editor, setEditor] = useState(null);
+    const [docsTarget, setDocsTarget] = useState(null);
     const [confirmation, setConfirmation] = useState(null);
     const [bomTemplate, setBomTemplate] = useState(null);
     const [bomOpen, setBomOpen] = useState(false);
@@ -315,6 +318,10 @@ export function ProductsPage() {
                             {revision.lifecycle_status === 'obsolete' ? '查看工艺路线 →' : '设计工艺路线 →'}
                         </Link>
                         : <Button variant="secondary" disabled title="需要工艺工程或质量权限">设计工艺路线 →</Button>}
+                    <Button variant="secondary" onClick={() => setDocsTarget({
+                        entityType: 'product_revision', entityId: revision.id, defaultRevision: revision.revision_code,
+                        title: `${selected.code} ${revision.revision_code} · 工程图纸与 3D`,
+                    })}>工程图纸 / 3D</Button>
                 </div>
             );
         } },
@@ -327,6 +334,9 @@ export function ProductsPage() {
         { key: 'actions', label: '操作', sortable: false, render: (template) => (
             <div className="mes-button-row">
                 <Button variant="secondary" onClick={() => { setBomTemplate(template); setBomOpen(true); }}>管理 BOM</Button>
+                <Button variant="secondary" onClick={() => setDocsTarget({
+                    entityType: 'process_template', entityId: template.id, title: `${template.name} · 工艺工程文档`,
+                })}>工程图纸 / 3D</Button>
                 <Button variant="ghost" disabled={!permissions.configure || busy}
                     title={!permissions.configure ? '需要工程配置或生产管理权限' : undefined}
                     onClick={() => openEditor('template', template)}>编辑模板</Button>
@@ -399,6 +409,9 @@ export function ProductsPage() {
                                     onClick={() => write(`${productPath}/toggle-active`, 'POST', undefined, products.reload)}>
                                     {selected.is_active ? '停用产品' : '启用产品'}
                                 </Button>
+                                <Button variant="secondary" onClick={() => setDocsTarget({
+                                    entityType: 'product_type', entityId: selected.id, title: `${selected.name} · 工程图纸与 3D`,
+                                })}>工程图纸 / 3D</Button>
                                 {canManageLotSequences && <Link className="mes-button mes-button--secondary" to={`/settings?tab=lot-sequences&product_id=${selected.id}`}>
                                     发号规则
                                 </Link>}
@@ -428,6 +441,10 @@ export function ProductsPage() {
                     </div> : <Card><EmptyState title="请选择产品" description="新建产品或从列表选择产品后，维护版本和工艺模板。" /></Card>}
                 </div>
             </>}
+            <AnimatedDrawer open={Boolean(docsTarget)} title={docsTarget?.title ?? '工程图纸与 3D'} onClose={() => setDocsTarget(null)}>
+                {docsTarget && <EngineeringDocumentsPanel entityType={docsTarget.entityType} entityId={docsTarget.entityId}
+                    defaultRevision={docsTarget.defaultRevision} canManage={canManageDocuments} />}
+            </AnimatedDrawer>
             <AnimatedDrawer open={Boolean(editor)} title={editor?.title} onClose={closeEditor}>
                 {editor && <ProductEditor editor={editor} templates={templateRows} mutation={mutation} onClose={closeEditor} onSave={save} />}
             </AnimatedDrawer>

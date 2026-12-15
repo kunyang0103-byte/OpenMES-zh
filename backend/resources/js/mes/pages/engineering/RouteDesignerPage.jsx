@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, FileSpreadsheet, GitBranch, Layers, LayoutGrid, Library, PanelLeftClose, PanelLeftOpen, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { AnimatedDrawer, AnimatedModal, AnimatedTabs, PageTransition } from '../../components/MotionPrimitives.jsx';
+import { EngineeringDocumentsPanel } from '../../components/EngineeringDocumentsPanel.jsx';
 import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import ConfirmDialog from '../../components/ui/ConfirmDialog.jsx';
@@ -397,8 +398,9 @@ function RoutePalette({ design, data, readOnly, onInsert, onDeleteTemplate, onUp
 function RouteEditor({ revisionId }) {
     const endpoint = routeEndpoint + '/' + encodeURIComponent(revisionId);
     const navigate = useNavigate();
-    const { can } = useAuth();
+    const { role, can } = useAuth();
     const engineer = can('execution.engineer');
+    const canManageDocuments = role === 'admin' || role === 'supervisor' || engineer || can('manage engineering documents');
     const quality = can('execution.quality');
     const [data, setData] = useState(null);
     const [pendingView, setPendingView] = useState(false);
@@ -415,6 +417,7 @@ function RouteEditor({ revisionId }) {
     const [command, setCommand] = useState('');
     const [confirmation, setConfirmation] = useState(null);
     const [showActions, setShowActions] = useState(false);
+    const [showDocs, setShowDocs] = useState(false);
     const [simulate, setSimulate] = useState(false);
     const [excelOpen, setExcelOpen] = useState(false);
     const [blueprintOpen, setBlueprintOpen] = useState(false);
@@ -882,6 +885,7 @@ function RouteEditor({ revisionId }) {
                 {engineer && draft && <Button disabled={busy || dirty || conflict || Boolean(saving) || !inspection?.may_publish}
                     onClick={() => confirmMutation('publish', '发布新版本？', '当前草稿将冻结为新的只读版本。', '确认发布')}>发布新版本</Button>}
                 <Button variant="secondary" disabled={busy} onClick={() => setShowActions(true)}><Library size={16} />标准动作库</Button>
+                <Button variant="secondary" disabled={busy} onClick={() => setShowDocs(true)}>工程图纸 / 3D</Button>
             </div>}
         </header>
         {pendingView && <p role="status">正在读取路线…</p>}
@@ -915,6 +919,10 @@ function RouteEditor({ revisionId }) {
                     ] },
                 }))} />
         </div>}
+        <AnimatedDrawer open={showDocs} title="工程图纸与 3D" onClose={() => setShowDocs(false)}>
+            {showDocs && <EngineeringDocumentsPanel entityType="product_revision" entityId={Number(revisionId)}
+                defaultRevision={data?.revision?.revision_code ?? ''} canManage={canManageDocuments} />}
+        </AnimatedDrawer>
         {data && <StandardActionsDrawer open={showActions} onClose={() => setShowActions(false)} canEdit={engineer} data={data}
             onSaved={(action) => setData((view) => ({ ...view, actions: [...(view.actions ?? []), action] }))} />}
         {design && <RouteSimulateModal open={simulate} onClose={() => setSimulate(false)} endpoint={endpoint} design={requestDesign} onErrors={setErrors}

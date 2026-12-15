@@ -80,8 +80,9 @@ Signature = {id:ULID,role:"self"|"mutual"|"quality",by:ActorRef,signed_at:Time}
 | POST | `/auth/change-password` | `{current_password:S(512),new_password:S(512),new_password_confirmation:S(512)}` · minimum eight for the new password | `Session` |
 
 ```text
-Session = {user:{id:Id,username:string,name:string},tenant_id:Id|null,roles:string[],permissions:string[],
-           default_path:URL|null,force_password_change:boolean}
+Session = {user:{id:Id,username:string,name:string,badge_assigned:boolean,realtime_enabled:boolean},
+           tenant_id:Id|null,roles:string[],permissions:string[],default_path:URL|null,
+           force_password_change:boolean,badge_assigned:boolean,realtime_enabled:boolean}
 AuthResult = {state:"two_factor_required",session:null} |
              {state:"authenticated"|"password_change_required",session:Session}
 ```
@@ -110,7 +111,17 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | PATCH | `/templates/{id}` | `Patch<TemplateInput>` | `Template` |
 | GET | `/materials` | `List & {is_active?:boolean}` | `Page<Material>` |
 | POST | `/materials` | `MaterialInput` | `Material` · 201 |
-| PUT\|PATCH | `/materials/{material}` | `Patch<MaterialInput>` | `Material` |
+| PUT, PATCH | `/materials/{material}` | `Patch<MaterialInput>` | `Material` |
+| POST | `/materials/{material}/toggle-active` | — | `Material` |
+| DELETE | `/materials/{material}` | — | `{id:Id,deleted:true}` |
+| GET | `/material-types` | `List` | `Page<MaterialType>` |
+| POST | `/material-types` | `MaterialTypeInput` | `MaterialType` · 201 |
+| PUT, PATCH | `/material-types/{materialType}` | `Patch<MaterialTypeInput>` | `MaterialType` |
+| DELETE | `/material-types/{materialType}` | — | `{id:Id,deleted:true}` |
+| GET | `/unit-aliases` | `List` | `Page<UnitAlias>` with `meta.known_units:string[]` |
+| POST | `/unit-aliases` | `UnitAliasInput` | `UnitAlias` · 201 |
+| PUT, PATCH | `/unit-aliases/{unitAlias}` | `Patch<UnitAliasInput>` | `UnitAlias` |
+| DELETE | `/unit-aliases/{unitAlias}` | — | `{id:Id,deleted:true}` |
 | GET | `/templates/{id}/bom` | `List & {template_step_id?:Id}` | `Page<BomItem>` |
 | POST | `/templates/{id}/bom` | `BomInput` | `BomItem` · 201 |
 | PATCH | `/templates/{id}/bom/{item}` | `Patch<BomInput>` | `BomItem` |
@@ -161,10 +172,14 @@ TemplateInput = {name:S(255),version?:Id,is_active?:boolean}
 Template = {id:Id,product_type_id:Id,name:string,version:Id,is_active:boolean,
             steps:{id:Id,name:string,number:Id,workstation_id:Id|null}[]}
 TrackingType = "none"|"batch"|"serial"
-MaterialInput = {code:S(50),name:S(255),description?:string|null,unit_of_measure?:S(20)|null,
-                 tracking_type?:TrackingType,material_type_id?:Id|null,default_scrap_percentage?:number,is_active?:boolean}
-Material = CodeRef & {description:string|null,unit_of_measure:string,tracking_type:TrackingType,
-                      material_type_id:Id|null,is_active:boolean}
+MaterialInput = {code:S(50),name:S(255),description?:string|null,material_type_id?:Id|null,unit_of_measure?:S(20)|null,
+                 tracking_type?:TrackingType,default_scrap_percentage?:number,is_active?:boolean}
+Material = CodeRef & {description:string|null,material_type_id:Id|null,unit_of_measure:string,
+                      tracking_type:TrackingType,default_scrap_percentage:number|string,is_active:boolean}
+MaterialTypeInput = {code:S(30),name:S(100)}
+MaterialType = CodeRef & {read_only:boolean}
+UnitAliasInput = {alias:S(20),unit:S(20)}
+UnitAlias = UnitAliasInput & {id:Id}
 BomQuantity = positive decimal string with up to four fractional digits
 BomComponent = {material_id:Id,product_type_id?:null} | {product_type_id:Id,material_id?:null}
 BomBasis = "unit"|"carton"|"pallet"
@@ -235,11 +250,15 @@ FrozenStep = {id:KeyId,number:Id,name:string,depends_on:KeyId[],station_id:Id|nu
 FrozenBom = {id:Id,code:string,revision:string|null,qty:Qty,step:Id,supply_mode?:SupplyMode,supplier_qty?:Qty,requires_line_sign?:false}
 ```
 
-Material writes require `execution.engineer` or `tab:materials`. Readers can also use `execution.quality`. Codes are unique among live materials in the same tenant. Creation defaults to `pcs` and `none`. PUT and PATCH both accept partial updates. A blank unit preserves the current unit, falling back to `pcs`. The default scrap percentage accepts 0–100 with at most two decimal places. Empty updates, unknown fields, invalid tracking types and duplicate codes return 422. Missing, deleted and foreign materials return 404 on update.
+Material, category and unit alias reads require `execution.engineer`, `execution.quality` or `tab:materials`. Writes require `execution.engineer` or `tab:materials`. All three lists search code and name or, for aliases, alias and standard unit. Foreign write targets return 404. Tenants can reference shared categories marked `read_only:true`. Only the owning scope may change or delete a category.
+
+Material codes are unique among live materials in the same tenant. Creation defaults to `pcs` and `none`. Both PUT and PATCH accept partial updates. Omitting the unit leaves it unchanged. A blank or null unit preserves the current unit or falls back to `pcs`. Empty updates, unknown fields, invalid tracking types and duplicate codes return 422. Missing, deleted and foreign materials return 404 on update. A null `material_type_id` clears the category. The default scrap percentage accepts 0–100 with up to two fractional digits. List and create responses return a number, while edit and toggle responses use a two-place decimal string. Each toggle reverses the current state. Deletion returns 422 for a BOM reference or positive available lot quantity. Soft deletion frees the material code for reuse in the same scope.
+
+Category deletion is permanent and returns 422 if any material or inspection plan still references it, including records in the trash. Alias and unit values begin with a letter or digit. Normalized aliases are unique within the tenant. The unit suggestions combine distinct units from aliases, materials and products in that scope. [Material controller](../backend/app/Http/Controllers/Api/Mes/Engineering/MaterialMasterController.php) · [Material validation](../backend/app/Http/Requests/Api/Mes/Engineering/MaterialMasterRequest.php)
 
 Template BOM rows store an optional `supply_mode`. `factory_bind` requires factory issue and per-unit binding, `factory_consumable` requires factory issue and order-level receipt, and `supplier_provided` skips both factory issue and station binding. PATCH preserves an omitted field. Sending `null` or an empty string restores automatic selection. Unknown values return 422. The read-only `effective_supply_mode` uses the explicit choice first. In automatic mode, `batch` and `none` select `factory_consumable`. Serial materials, unknown tracking types and child products default to `factory_bind`. The editor sends `null` for child products.
 
-Base BOM spreadsheets support `material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes` plus `consumed_at` and `sort_order`. Supply exactly one component code and a quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. A blank or omitted `supply_mode` preserves the current setting on update and selects automatic mode on creation. An invalid choice populates `rows[].errors.supply_mode` and sets `can_import:false`. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. A concurrent change to the template, including a change to supply mode alone, invalidates the preview with 409 `STALE_PREVIEW`. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM preview and commit](../backend/app/Http/Controllers/Api/Mes/Engineering/BomController.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php)
+Base BOM spreadsheets support `material_code,component_product_code,quantity_per_unit,scrap_percentage,step_number,per,supply_mode,notes` plus `consumed_at` and `sort_order`. Supply exactly one component code and a quantity. Default `per` to `unit`, keep four fractional digits of native BOM precision and use 0–100 for scrap percentage. A blank or omitted `supply_mode` preserves the current setting on update and selects automatic mode on creation. An invalid choice populates `rows[].errors.supply_mode` and sets `can_import:false`. Identify upserts by component kind and code within the template, reject duplicates and apply the complete valid preview atomically. A concurrent change to the template, including a change to supply mode alone, invalidates the preview with 409 `STALE_PREVIEW`. [Native BOM model](../backend/app/Models/BomItem.php) · [BOM preview and commit](../backend/app/Http/Controllers/Api/Mes/Engineering/BomController.php) · [BOM import](../backend/app/Services/Erp/BomImportService.php) · [Spreadsheet reader](../backend/app/Services/Import/SpreadsheetReader.php)
 
 The route workspace and options return `template_bom` with material rows from the linked template in `sort_order`, then `id` order. Missing templates and templates without material rows produce `[]`. ERP rows carry the matching explicit preset in `erp_rows[].template_supply_mode`, or `null`. They also include material names and tracking types when available, including historical references. The workspace exposes the same rows under `erp_bom.rows` when a snapshot exists. Seeding an ERP draft or switching to ERP copies only explicit non-default presets. An omitted route or snapshot `supply_mode` means `factory_bind` and requires a positive quantity. These reference fields leave the frozen BOM schema and quality fingerprint unchanged.
 
@@ -1285,13 +1304,19 @@ Require existing line visibility for the display and `execution.supervise` for s
 | POST | `/capability-packs` | `CapabilityPackInput` | `CapabilityPack` · 201 |
 | PUT, PATCH | `/capability-packs/{pack}` | `Patch<CapabilityPackInput>` | `CapabilityPack` |
 | DELETE | `/capability-packs/{pack}` | — | `{id:Id}` |
+| GET | `/shifts` | `List & {scope?:"all"\|"global"\|"line",line_id?:Id,is_active?:boolean}` | `Page<ShiftSetting>` with `ShiftMeta` in `meta` |
+| POST | `/shifts` | `ShiftInput` | `ShiftSetting` · 201 |
+| PUT, PATCH | `/shifts/{shift}` | `Patch<ShiftInput>` | `ShiftSetting` |
+| POST | `/shifts/{shift}/toggle-active` | — | `ShiftSetting` |
+| DELETE | `/shifts/{shift}` | — | `{id:Id,deleted:true}` |
 | GET | `/label-templates` | `List & {type?:LabelType,is_active?:boolean}` | `Page<Label>` |
+| GET | `/label-templates/options` | — | `LabelOptions` |
+| POST | `/label-templates/preview-draft` | `LabelDraft` | `application/pdf` |
 | POST | `/label-templates` | `LabelInput` | `Label` · 201 |
-| GET | `/label-templates/{id}` | — | `Label` |
-| PATCH | `/label-templates/{id}` | `Patch<LabelInput>` | `Label` |
-| POST | `/label-templates/{id}/set-default` | `{}` | `Label` |
-| GET | `/label-templates/{id}/preview` | — | `application/pdf` |
-| DELETE | `/label-templates/{id}` | — | `{id:Id,deleted:true}` |
+| PUT, PATCH | `/label-templates/{labelTemplate}` | `LabelInput` | `Label` |
+| POST | `/label-templates/{labelTemplate}/default` | — | `Label` |
+| GET | `/label-templates/{labelTemplate}/preview` | — | `application/pdf` |
+| DELETE | `/label-templates/{labelTemplate}` | — | `{id:Id,deleted:true}` |
 | GET | `/lot-sequences` | `List & {purpose?:LotPurpose,product_type_id?:Id,scope?:"all"\|"global"\|"product"}` | `Page<LotSequence>` |
 | GET | `/lot-sequences/options` | — | `LotSequenceOptions` |
 | POST | `/lot-sequences/preview` | `LotSequenceFormat` | `{preview:string}` |
@@ -1303,6 +1328,13 @@ Require existing line visibility for the display and `execution.supervise` for s
 | POST | `/erp-sync/trigger` | `{source?:ErpSyncScope}` | `ErpSyncRun` |
 | GET | `/erp-sync/jobs/{run}` | — | `ErpSyncRun` including `summary` and `error_samples` |
 | GET | `/audit-logs` | `List & {entity_type?:S(100),entity_id?:Id,user_id?:Id,action?:AuditAction,start_date?:Date,end_date?:Date}` | `Page<AuditEntry>` |
+| GET | `/trash` | `{type?:S(100)\|null,q?:S(120)\|null}` | `TrashList` |
+| POST | `/trash/{type}/{id}/restore` | — | `{type:string,id:Id}` with top-level `message` |
+| GET | `/two-factor` | — | `TwoFactorStatus` |
+| POST | `/two-factor/setup` | — | `{secret:string,otpauth_url:string}` |
+| POST | `/two-factor/confirm` | `{code:string}` · six digits | `{enabled:true,confirmed_at:Time,recovery_codes:string[]}` |
+| POST | `/two-factor/recovery-codes` | `{current_password:S(512)}` | `{recovery_codes:string[],recovery_codes_remaining:Count}` |
+| DELETE | `/two-factor` | `{current_password:S(512)}` | `{enabled:false,confirmed_at:null,recovery_codes_remaining:0}` |
 
 ```text
 TerminalFilters = {q?:S(120),line_id?:Id,bound?:boolean}
@@ -1360,13 +1392,26 @@ CapabilityPackInput = CraftInput & {is_active?:boolean,role_ids?:Id[],role_names
                                    execution_grants?:ExecutionGrant[],craft_ids?:Id[]}
 CapabilityPack = CraftRef & {description:string|null,is_active:boolean,role_ids:Id[],role_names:string[],
                              execution_grants:ExecutionGrant[],craft_ids:Id[],crafts:CraftRef[]}
+ShiftInput = {name:S(50),code:S(10),start_time:"HH:mm",end_time:"HH:mm",line_id?:Id|null,
+              days_of_week?:integer[]|null,sort_order?:0..65535|null,is_active?:boolean|null}
+ShiftSetting = CodeRef & {start_time:"HH:mm",end_time:"HH:mm",days_of_week:integer[],line_id:Id|null,
+                          line:CodeRef|null,scope:"global"|"line",is_active:boolean,is_overnight:boolean,
+                          sort_order:Count,editable:boolean}
+ShiftMeta = {lines:CodeRef[],can_manage:boolean,can_manage_global:boolean}
 LabelType = "work_order"|"finished_goods"|"workstation_step"|"pallet"|"serial_unit"|"carton"|"material_lot"
 LabelField = "wo_number"|"pallet_no"|"carton_no"|"serial_no"|"psn"|"product"|"quantity"|"barcode"|
              "qr"|"lot"|"material"|"status"|"supplier_lot"|"location"|"prod_date"
-LabelInput = {name:S(255),type:LabelType,size:"100x50"|"80x40"|"62x29"|"100x100"|"150x100",
-              barcode_format:"code128"|"code39"|"ean13",fields_config?:Partial<Record<LabelField,boolean>>,
-              is_default?:boolean,is_active?:boolean}
-Label = LabelInput & {id:Id,fields_config:Record<LabelField,boolean>,is_default:boolean,is_active:boolean}
+LabelLayout = {type:LabelType,size:"100x50"|"80x40"|"62x29"|"100x100"|"150x100",
+               barcode_format:"code128"|"code39"|"ean13",fields_config?:Partial<Record<LabelField,boolean>>|null}
+LabelDraft = LabelLayout & {name?:S(100)|null}
+LabelInput = LabelLayout & {name:S(100),is_default?:boolean,is_active?:boolean}
+Label = LabelInput & {id:Id,fields_config:Partial<Record<LabelField,boolean>>,is_default:boolean,is_active:boolean}
+LabelOptions = {types:Record<LabelType,string>,sizes:Record<string,string>,barcode_formats:Record<string,string>,
+                available_fields:Record<LabelField,string>,fields_by_type:Record<LabelType,LabelField[]>,
+                default_fields_by_type:Record<LabelType,Partial<Record<LabelField,boolean>>>,can_manage:boolean}
+TrashItem = {type:string,type_label:string,id:Id,label:string,deleted_at:Time,deleted_by:string|null}
+TrashList = {items:TrashItem[],counts:Record<string,Count>,type_labels:Record<string,string>,selected_type:string|null}
+TwoFactorStatus = {enabled:boolean,confirmed_at:Time|null,recovery_codes_remaining:Count,pending_setup:boolean}
 LotPurpose = "unit_serial"|"process_serial"|"lot"
 LotResetPeriod = "none"|"yearly"|"monthly"|"daily"|"hourly"
 LotSequenceFormat = {product_type_id?:Id|null,pattern?:S(100)|null,prefix?:S(20)|null,suffix?:S(20)|null,
@@ -1433,7 +1478,23 @@ Email may be omitted, null or blank at user creation, including batch creation a
 
 Personal user creation, profile updates and batch provisioning accept up to 200 distinct `craft_ids` and 50 distinct active `capability_pack_ids`. Omitted `craft_ids` preserves the user's current crafts, and a supplied list replaces them before pack crafts are added. Pack roles and direct execution permissions are combined with the user's selected roles and permissions in the same transaction. In a batch, each supplied row list replaces its corresponding default list. Workstation rows ignore inherited craft and pack defaults and return 422 for nonempty explicit selections. Managed user responses include the resulting `craft_ids` and `crafts`. [User validation](../backend/app/Http/Requests/Api/Mes/Core/SettingsRequest.php) · [Settings controller](../backend/app/Http/Controllers/Api/Mes/Core/SettingsController.php)
 
-Label settings use the existing Admin/Supervisor policy and one default per type and tenant. A serial-unit template must provide barcode or QR to be printable at the terminal. ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Label API](../backend/app/Http/Controllers/Api/V1/LabelTemplateController.php) · [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
+ERP trigger queues integration work for the authorized tenant and reports state without accepting external acknowledgments. Audit output omits credentials, tokens and other protected values. [Audit API](../backend/app/Http/Controllers/Api/V1/AuditLogController.php)
+
+#### Shift schedules and label templates
+
+These settings require a signed-in personal account outside the After Sales role with no pending password change. Admin or `manage system settings` grants shift management. Supervisor or `execution.supervise` also grants read access. The list searches code and name, returns global shifts and shifts on the caller's lines, and includes active line choices in `meta.lines`. Only the standalone scope may write global shifts. A tenant must supply its own `line_id` on creation. Foreign line and shift IDs return 404.
+
+Use distinct weekdays from Monday (1) to Sunday (7). Omitted days on creation or explicit null select every day. New shifts default to active with sort order 0. PostgreSQL smallint columns limit the sort order to 32767. An earlier end time crosses midnight. Adjacent shifts may share a boundary. Overlapping active shifts in the same coverage, including Sunday into Monday, and duplicate codes return 422. Deletion is soft. [Shift controller](../backend/app/Http/Controllers/Api/Mes/Core/ShiftController.php)
+
+The label list requires Admin. Admin or `manage system settings` grants template writes and draft previews. These managers, Supervisors and holders of `execution.engineer` or `tab:production` may read options and preview saved templates. Both previews stream a private PDF with caching disabled. Draft preview persists nothing. Options contain localized names and the allowed fields and defaults for each type.
+
+Both PUT and PATCH require name, type, size and barcode format. The type cannot change. Use `fields_config` or its alias `fields`. On update, omission preserves the configuration. Null resets it to the type defaults. A supplied map disables omitted switches. A serial-unit template needs a barcode or QR code for terminal printing. Setting a default activates it and clears the previous default in that tenant and type. Disabling, unsetting or deleting the current default requires first choosing another. Deleting the last template of a type returns 422. [Label validation](../backend/app/Http/Requests/Api/Mes/Core/LabelTemplateRequest.php) · [Label controller](../backend/app/Http/Controllers/Api/Mes/Core/LabelTemplateController.php)
+
+#### Trash and personal two-factor authentication
+
+Trash requires a personal Admin account or `manage system settings`. Supervisor, Operator, Workstation and After Sales roles are excluded even with that permission. Use a registry key from `type_labels` as `type`. The list returns up to 100 newest matches across visible types. Search checks the record label and deleting user's name. Counts cover all visible deleted records before filtering, omitting zero counts. Restoration checks ownership and account management rights, and restores eligible descendants in one transaction. Earlier independent deletions remain in the trash. Unknown types, foreign rows and already restored IDs return 404. Unique conflicts return 422 and roll back the restore. [Trash controller](../backend/app/Http/Controllers/Api/Mes/Core/TrashController.php)
+
+Two-factor settings apply only to the signed-in personal account, subject to the same password-change and After Sales restrictions. Setup resumes a pending enrollment for that account in the same session. Confirmation requires the current authenticator code and returns eight single-use recovery codes. Regeneration replaces all previous codes. Only confirmation and regeneration return the plaintext codes. Disabling clears enrollment and recovery codes. Invalid codes, expired setup, wrong passwords and incompatible account states return 422. Setup and confirmation each allow 10 requests per minute. Regeneration and disabling each allow 5. [Two-factor controller](../backend/app/Http/Controllers/Api/Mes/Core/TwoFactorSettingsController.php)
 
 ## Canonical JSON Schemas
 
@@ -1634,3 +1695,82 @@ Normalize one accepted key per field before validating. English aliases are case
   ]
 }
 ```
+
+## Wave 2 接口契约（Batch 2.1 与 2.2）
+
+以下路径默认以 `/api/mes/v1` 为前缀，固定工位使用单独列出的绝对路径。完整方法、参数占位符与控制器见[路由清单](mes-v2-routes.txt)。资源维护使用 GET 列表、POST 创建、PUT 或 PATCH 更新、DELETE 删除，状态动作使用 POST。
+
+### 1. 安灯异常与停线管理
+
+- `GET /andon/summary` 返回未解决异常、紧急异常 `urgent_issues`、进行中停线 `active_downtimes`、当日停机分钟数和操作权限。`/andon/issue-types` 与 `/andon/downtime-reasons` 支持字典维护和 `toggle-active`。
+- `GET /andon/issues` 按产线和状态分页。POST 同路径提交 `work_order_id`、`issue_type_id`、`title` 和可选描述。在 `/andon/issues/{issue}` 下依次执行 `acknowledge`、`resolve`、`close`。`GET/POST /andon/issues/{issue}/actions` 查询或新增整改动作，在 `/andon/actions/{action}` 下执行 `start`、`complete`、`verify`。完成者不能自行核验。
+- `GET /andon/downtimes` 查询停线。`POST /andon/downtimes/start` 提交产线和停机原因，每条产线只能有一条进行中记录。关联阻断异常解决后才可调用 `POST /andon/downtimes/{downtime}/stop`。
+- 固定工位以 `/station-terminal/inline/andon` 为前缀，提供 `GET /options`、`POST /issues`、`POST /downtime/start` 和 `POST /downtime/{downtime}/stop`。请求携带当前工牌会话的 `X-Station-Session`，服务端按绑定工位限定产线。
+
+### 2. 质量统计分析与报废原因
+
+`GET /quality/analytics/overview` 接受 `from`、`to` 和可选 `line_id`，默认近 30 天，含首尾最多 366 天。响应包含一次通过率及日趋势 `fpy`、不合格分析 `ncr`、报废分布 `scrap` 和 `can_manage_reasons`。`/quality/scrap-reasons` 支持分页查询、维护和 `/{scrapReason}/toggle-active`。共享字典对租户只读，仅无租户的管理员或系统设置管理者可写。
+
+### 3. 工装、计量仪器与定期维保
+
+`GET /maintenance/options` 返回选项与管理权限，`GET /maintenance/calibration-alerts` 返回超期和 7 天内到期的仪器明细与数量。`/maintenance/tools`、`/maintenance/schedules`、`/maintenance/events` 分别维护台账、计划和维保工单。计划支持 `/{schedule}/toggle-active` 和 `POST /maintenance/schedules/generate`，后者跳过已有未结工单或本期已生成的计划，返回 `generated_count`。工单支持 `/{event}/start`、`complete`、`cancel`，完工可登记 `actual_cost`、`resolution_notes`、`next_service_at`。
+
+### 4. 工单停复产、在制变更与班组交接班
+
+- `GET /work-orders/{workOrder}/control` 返回停产记录、变更单、选项和编辑、审批权限。同一工单下，`POST /stop` 接收 `type`、`reason` 和可选 `requires_change`，`POST /resume` 可关联已生效的 `change_request_id`，`POST /change-requests` 创建变更草稿。
+- `GET /work-orders/change-requests` 按状态分页。对 `/work-orders/change-requests/{changeRequest}` 使用 GET 查看、PUT 或 PATCH 更新草稿，追加 `submit`、`approve`、`reject`、`cancel` 或 `apply` 执行动作。申请人不能审批自己的变更，驳回须填写原因。
+- `GET /shift-handovers` 查询历史，`GET /shift-handovers/preview` 预览当前班次产量、报废、在制及差异，可按 `line_id` 限定范围。`POST /shift-handovers` 可携带 `window_start` 与 `notes`。服务端重算快照，拒绝过期班次和同范围同班次的重复确认。
+
+### 5. Reverb 私有实时频道
+
+`GET /me` 的 `realtime_enabled`（`me.realtime_enabled`）在广播驱动为 `reverb` 或 `pusher` 时为真。私有频道 `mes.tenant.{tenant}.{topic}` 使用租户 ID，无租户时使用 `g`。主题为 `wallboard`、`orders`、`quality`、`andon`、`maintenance`、`terminal`，服务端逐主题鉴权。提交后发送 `mes.updated`，Echo 监听 `.mes.updated`。消息仅含 `topic`、固定原因码 `reason`、可空 `entity_id` 与时间 `at`。客户端按原接口权限重新读取数据，保留原有轮询或手动刷新。
+
+### 6. 开放集成中心
+
+- `/settings/webhooks` 维护回调。对 `/{webhook}` 可执行 `toggle`、`test`，通过 `GET /settings/webhooks/{webhook}/deliveries` 分页查看投递记录。测试成功表示已入队。自动生成的签名密钥仅在创建响应的 `signing_secret_once` 中返回。仅无租户管理员可通过 `PUT /settings/webhooks/allowlist` 更新内网白名单 `entries`。
+- `/settings/api-keys` 管理密钥的权限范围 `scopes`、来源限制 `ip_allowlist` 与有效期 `expires_at`。仅创建响应包含 `plaintext_key`，后续查询提供前缀。`POST /settings/api-keys/{apiKey}/toggle` 启停密钥，DELETE 吊销密钥并停用关联回调。
+
+## Wave 3 接口契约
+
+个人工作台使用 `/api/mes/v1` 前缀，固定工位使用下文列出的绝对路径。以下接口按租户和业务权限校验资源归属，售后账号不可访问。完整方法、路径参数和控制器见[路由清单](mes-v2-routes.txt)。
+
+### 1. 可视化甘特排程与产能负荷
+
+`/api/mes/v1/planning` 下的排程接口允许有工单查看权限的用户读取。管理员、主管以及具备 `execution.supervise`、`create work orders` 或 `edit work orders` 权限的用户可编辑。工单和产线均受当前用户的可见范围限制。
+
+| 方法与相对路径 | 请求与响应 |
+| --- | --- |
+| `GET /schedule` | 可传 `start_date`、`line_id` 和 `view_mode`（`daily`、`weekly`、`monthly`，默认周视图）。返回 `can_edit`、日期范围、产线、班次、已排工单 `work_orders`、待排工单 `backlog_orders`、缺料标记及维保时段。 |
+| `PUT 或 PATCH /schedule/orders/{workOrder}` | 调整 `line_id`、`priority`（1 至 5）、计划起止时间、交期、周次、班次或附加排程。传入 `extra_placements` 时按完整列表替换，最多 20 项。 |
+| `PATCH /schedule/orders/{workOrder}/resize` | 调整 `planned_start_at`、`planned_end_at`、`end_date` 或 `end_shift_number`。计划结束时间必须晚于开始时间。 |
+| `GET /schedule/changes` | `limit` 为 1 至 100，默认 50。按最新变更优先返回 `before`、`after`、操作人及撤销时间。 |
+| `POST /schedule/changes/{change}/undo` | 恢复变更前的排程。已撤销或当前排程与变更后快照不符时返回 422。 |
+| `GET /capacity` | 按 `axis`（`line`、`workstation`）及 `granularity`（`day`、`week`）查询。可传 `line_id`、`start_date`、`days`（1 至 90，默认 14）或 `weeks`（1 至 26，默认 8）。返回 `grid.buckets` 和 `grid.resources`，单元格含日历、可用和计划工时，未估算数量及负荷率 `load_pct`。无可用工时时负荷率为 `null`。 |
+| `GET /capacity/cell-orders` | 必传 `line_id`、`start`、`end`，日期含首尾，最多 7 天。返回该产线时段内的 `orders`、各工单工时及未估算标记。 |
+
+调整与撤销成功后返回 `work_order_id`、`change_log_id` 和 `conflict`。同产线时段重叠时返回 409 和 `SCHEDULE_CONFLICT`，用户确认后可带布尔值 `force_conflict=true` 重试。已锁版下达的工单仍禁止跨线调度，含附加排程，违反时返回 422。
+
+### 2. 工程文档管理与交互式 3D / HTML 签名查看器
+
+- `GET /api/mes/v1/engineering/documents` 必传 `entity_type` 和 `entity_id`。支持 `product_type`、`product_revision`、`process_template`、`template_step`、`material` 和 `subassembly`。管理员、主管、工艺工程师或持有 `manage engineering documents` 权限的用户可维护文档，另有 `execution.quality`、`view engineering documents` 或 `view work orders` 权限之一即可读取。
+- 同路径 POST 使用 `multipart/form-data`，除归属字段外必传 `file`、`revision`，可传 `document_type`、`effective_from`、`effective_to` 和 `entry_point`。成功返回 201。对 `/{document}/release` 和 `/{document}/obsolete` 发起 POST，状态依次为草稿、已发布、已作废。`DELETE /{document}` 仅允许删除从未发布的文档，非法状态转换返回 422。
+- 个人流转卡通过 `GET /api/mes/v1/orders/{workOrder}/engineering-documents` 读取下达时冻结的文档快照，包含 `document_id`、`revision`、`package_type`、`checksum` 等。固定工位通过 `GET /station-terminal/inline/engineering-documents/orders/{workOrder}` 读取同一快照，工单必须属于绑定产线。工位请求须携带当前工牌的 `X-Station-Session`，会话不匹配返回 409。只读请求不锁定工位绑定行，响应禁止缓存。
+- 上述三种列表路径均可追加 `/{document}/download` 或 `/{document}/viewer-url` 并以 GET 读取。工单入口仅允许访问快照内的文档，越界返回 404。下载接口仅对文件内容匹配的 PDF 和图片允许内联显示，其他文件作为附件下载。交互式 HTML 单文件或 ZIP 包可取得短时签名的 `url` 和 `entry_point`，缺少有效交互入口返回 422。查看器以 `sandbox="allow-scripts"` 隔离内容，静态资源分别签名。签名地址和文件响应使用 `Cache-Control: private, no-store`。
+
+### 3. 测试台多轮日志导入与工业设备联网中心
+
+#### 测试台 JSONL 导入
+
+`POST /api/mes/v1/orders/{workOrder}/testing/import-jsonl` 需要 `execution.device` 权限，每分钟最多 30 次。必传同产线的启用工位 `station_id`，可传 `unit_id`、`step` 限定单台和工序。客户端选择上传 `file`（最大 10 MB）或提交 `jsonl` 文本（最多 2,097,152 个字符）。每个非空行须为 JSON 对象，支持单行原生记录、以 `t=cycle` 开始的紧凑记录和以 `evt=run_start` 开始的事件流，单次最多 200 轮。
+
+格式错误、超限或没有可解析轮次时返回 422。可解析轮次按测试时间排序，逐轮独立提交。已配置报告的工序进入报告匹配流程，其他工序通过测试日志导入流程处理。响应含 `total`、`imported`、`duplicates`、`failed` 和 `results`。每轮以 `line` 标明起始行，`status` 为 `imported`、`duplicate` 或 `failed`，可附带运行号、序列号、判定、报告状态或失败说明。
+
+#### 设备联网
+
+以下路径相对 `/api/mes/v1/connectivity`。管理员及具备 `manage system settings` 或 `tab:connectivity` 权限的用户可管理连接。主管以及仅持有 `execution.supervise` 或 `tab:machine_counters` 权限的用户可访问选项、计数器和监控接口。
+
+- `GET /options` 返回 `can_manage`、`is_admin`、产线、工位、计数来源和工序。对 `/connections` 使用 GET 查询、POST 创建，按 `/{connection}` 使用 GET 查看详情、PUT 或 PATCH 更新、DELETE 删除。创建时提交 `name`、`protocol` 和同名配置对象，协议为 `mqtt`、`modbus` 或 `opcua`，创建后不可切换。响应以 `has_password`、`has_client_key` 标记凭据是否已配置。
+- 在 `/connections/{connection}` 下，`POST /toggle` 启停连接，`GET /messages` 分页返回报文编号、主题、处理状态和接收时间。MQTT 使用 `/topics` 维护主题和 `/topics/{topic}/mappings` 维护动作映射，Modbus 与 OPC UA 使用 `/tags` 维护点位。主题和点位支持 GET 列表，映射随主题返回。三类资源均支持 POST 创建，按编号使用 PUT 或 PATCH 更新、DELETE 删除。
+- `GET /counters` 查询计数器，`POST /counters/register` 按 `source_type`（`tag` 或 `mapping`）与 `source_id` 注册，新建返回 201，已有通道返回 200。`PUT 或 PATCH /counters/{counter}` 提交 `mode`、`kind`、`workstation_id`、`note` 及可选的 `batch_step_id`。
+- 在 `/counters/{counter}` 下，`POST /reset` 需填写 `note` 重设基线，`GET /readings` 分页查询读数。`POST /readings/{reading}/review` 提交 `decision` 与 `note`，选择 `apply` 时须指定 `batch_step_id`，选择 `dismiss` 时忽略读数。仅模拟计数器可用 `POST /simulate` 提交 `value` 及可选的 `timestamp`、`event_id`。
+- `GET /monitor` 返回工位状态与运行指标。`POST /monitor/workstations/{workstation}/state` 提交 `state` 和可选 `note`。管理员界面通过 `GET /gateway-tokens` 列出本人网关令牌，POST 同路径提交 `name` 签发，明文仅在创建响应的 `plain_text_token` 中显示一次。`DELETE /gateway-tokens/{token}` 吊销本人网关令牌。

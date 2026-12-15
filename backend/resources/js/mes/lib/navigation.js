@@ -1,6 +1,6 @@
 import {
-    Boxes, ClipboardCheck, ClipboardList, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
-    Search, Settings, ShieldCheck, Truck, Warehouse, Workflow, Wrench,
+    Boxes, ClipboardCheck, ClipboardList, Cpu, Factory, GitBranch, LayoutDashboard, PackageCheck, PackageOpen, ScanBarcode,
+    Search, Settings, ShieldCheck, TriangleAlert, Truck, Warehouse, Workflow, Wrench,
 } from 'lucide-react';
 import { matchPath } from 'react-router-dom';
 
@@ -29,18 +29,22 @@ export const pages = {
     products: { path: '/engineering/products', title: '产品主数据', icon: Boxes, permissions: [engineer] },
     routes: { path: '/engineering/routes', pattern: '/engineering/routes/:revisionId?', title: '工艺路线', icon: GitBranch, permissions: [engineer, quality] },
     lines: { path: '/engineering/lines', title: '产线与工位', icon: Factory, permissions: [engineer] },
+    maintenance: { path: '/maintenance', title: '工装与维保', icon: Wrench, permissions: [engineer, supervise, quality, 'manage system settings'], roles: ['admin', 'supervisor'] },
     planning: { path: '/planning', title: '生产计划', icon: ClipboardList, permissions: [planning, 'edit work orders'] },
     receiving: { path: '/warehouse/receiving', title: '来料接收', icon: PackageCheck, permissions: [receive, 'receiving.close', disposition, quality] },
     issues: { path: '/warehouse/issues', title: '领退料单', icon: PackageOpen,
         permissions: [warehouse, 'warehouse.issue', receive, planning, 'edit work orders', operate, materialSign, engineer, quality] },
     inventory: { path: '/warehouse/inventory', title: '库存查询', icon: Warehouse,
         permissions: [warehouse, 'warehouse.inventory', receive, disposition, ship], roles: ['warehouse-manager'] },
-    orders: { path: '/orders', title: '生产工单', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
+    orders: { path: '/orders', title: '生产工单', icon: ClipboardList,
+        permissions: [supervise, planning, 'edit work orders', 'view work orders', 'approve work order changes'], roles: ['admin', 'supervisor'] },
     order: { path: '/orders/:orderId', title: '工单详情', icon: ClipboardList, permissions: [supervise, planning, 'view work orders'] },
     preassembly: { path: '/preassembly', title: '预装作业', icon: Workflow, permissions: [operate, quality, supervise, planning, 'edit work orders'] },
     lineside: { path: '/lineside', title: '线边仓', icon: Warehouse,
         permissions: [operate, materialSign, supervise, 'view work orders', planning, 'edit work orders', 'manage system settings'] },
-    quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, 'inspections.perform', disposition] },
+    andon: { path: '/andon', title: '安灯与停线', icon: TriangleAlert, permissions: [supervise, quality, operate, 'manage system settings'], roles: ['admin', 'supervisor'] },
+    connectivity: { path: '/connectivity', title: '设备联网', icon: Cpu, permissions: ['manage system settings', 'tab:connectivity', 'tab:machine_counters', supervise], roles: ['admin', 'supervisor'] },
+    quality: { path: '/quality', title: '质量管理', icon: ShieldCheck, permissions: [quality, fqc, supervise, 'inspections.perform', disposition], roles: ['admin', 'supervisor'] },
     ipqc: { path: '/ipqc', title: '平板过程巡检', icon: ClipboardCheck, permissions: [quality] },
     shipping: { path: '/shipping', title: '发运管理', icon: Truck, permissions: [ship] },
     trace: { path: '/trace', title: '序列号追溯', icon: Search, permissions: [...tracePermissions.internal, ...tracePermissions['after-sales']] },
@@ -50,9 +54,9 @@ export const pages = {
 };
 
 export const navigationGroups = [
-    { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines] },
+    { id: 'engineering', title: '工艺与主数据', icon: Wrench, items: [pages.products, pages.routes, pages.lines, pages.maintenance] },
     { id: 'planning', title: '计划与物料', icon: Boxes, items: [pages.planning, pages.receiving, pages.issues, pages.inventory] },
-    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.lineside] },
+    { id: 'execution', title: '现场执行', icon: Workflow, items: [pages.orders, pages.preassembly, pages.lineside, pages.andon, pages.connectivity] },
     { id: 'delivery', title: '质量与交付', icon: ShieldCheck, items: [pages.quality, pages.shipping, pages.trace] },
 ];
 

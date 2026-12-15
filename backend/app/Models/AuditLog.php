@@ -142,11 +142,17 @@ class AuditLog extends Model
         }
 
         if ($entity instanceof MaintenanceEvent) {
-            $val = $entity->line()->withoutGlobalScopes()->value('tenant_id')
-                ?? $entity->tool()->withoutGlobalScopes()->value('tenant_id')
-                ?? $entity->assignedTo()->withoutGlobalScopes()->value('tenant_id');
+            // A standalone target owns its audit even when its tenant is null.
+            // Tools inherit ownership from their type, where 0 denotes the standalone factory.
+            $owner = match (true) {
+                $entity->line_id !== null => $entity->line()->withoutGlobalScopes()->value('tenant_id'),
+                $entity->workstation_id !== null => $entity->workstation()->withoutGlobalScopes()->value('tenant_id'),
+                $entity->tool_id !== null => $entity->tool()->withoutGlobalScopes()->first()
+                    ?->workstationType()->withoutGlobalScopes()->value('tenant_key'),
+                default => $entity->assignedTo()->withoutGlobalScopes()->value('tenant_id'),
+            };
 
-            return $val !== null ? (int) $val : null;
+            return $owner ? (int) $owner : null;
         }
 
         return null;

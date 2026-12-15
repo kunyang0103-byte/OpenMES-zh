@@ -12,7 +12,7 @@ import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import BomCsvImportModal, { SupplyModeBadge } from './BomCsvImportModal.jsx';
 import {
-    ENGINEERING_API, EngineeringError, SaveActions, useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
+    ENGINEERING_API, EngineeringError, SaveActions, TrackingBadge, useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
 
 const tabs = [
@@ -31,13 +31,6 @@ const supplyModeOptions = [
     { value: 'factory_consumable', label: '一般件 · 仅发料免绑码' },
     { value: 'supplier_provided', label: '供应商随件 · 免发料免绑码' },
 ];
-
-function TrackingBadge({ type }) {
-    if (type === 'serial') return <Badge tone="teal">核心件 · 序列号 (SN)</Badge>;
-    if (type === 'batch') return <Badge tone="neutral">一般件 · 批次</Badge>;
-    if (type === 'none') return <Badge tone="neutral">一般件 · 无需追溯</Badge>;
-    return null;
-}
 
 function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, onSave, onCancel }) {
     const [component, setComponent] = useState(() => ({

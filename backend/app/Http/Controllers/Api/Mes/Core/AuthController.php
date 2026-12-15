@@ -228,6 +228,7 @@ class AuthController extends Controller
             'requires_password_change' => (bool) $user->force_password_change,
             'force_password_change' => (bool) $user->force_password_change,
             'two_factor_enabled' => (bool) $user->two_factor_enabled,
+            'realtime_enabled' => in_array(config('broadcasting.default'), ['reverb', 'pusher'], true),
             'default_home' => $home,
             'default_path' => $home,
             'default_ui' => config('execution.default_ui'),
