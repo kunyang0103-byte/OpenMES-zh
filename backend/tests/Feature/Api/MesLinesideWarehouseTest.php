@@ -1020,9 +1020,9 @@ class MesLinesideWarehouseTest extends TestCase
         $this->assertSame(1, collect($workshopDir)->firstWhere('id', $workshop['id'])['covered_line_count']);
         $this->patchJson(self::API.'/warehouses/'.$workshop['id'], ['scope' => 'lines', 'line_ids' => [$line3->id]])->assertForbidden();
 
-        // Scope CHECK constraint remains intact after SQLite / PG17 migrations.
+        // Scope CHECK constraint remains intact after SQLite / PG17 migrations (wrap in nested savepoint for PG17).
         try {
-            DB::table('lineside_warehouses')->insert([
+            DB::transaction(fn () => DB::table('lineside_warehouses')->insert([
                 'tenant_id' => $this->line->tenant_id,
                 'tenant_key' => $this->line->tenant_id,
                 'line_id' => null,
@@ -1031,7 +1031,7 @@ class MesLinesideWarehouseTest extends TestCase
                 'name' => '非法范围',
                 'created_at' => now(),
                 'updated_at' => now(),
-            ]);
+            ]));
             $this->fail('Expected CHECK constraint violation on invalid lineside warehouse scope.');
         } catch (QueryException) {
             $this->addToAssertionCount(1);
