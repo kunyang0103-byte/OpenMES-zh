@@ -90,6 +90,12 @@ function stub(handler) {
 async function mountTerminal(state, extra, stationSession = session) {
     stub((path, options, parsed) => {
         if (path === '/station-terminal/session') return Response.json(stationSession);
+        if (path === '/station-terminal/inline/defect-codes') return data([
+            { id: 8, code: 'D08', name: '外观破损', category: 'appearance', is_active: true },
+        ]);
+        if (path === '/station-terminal/inline/bad-parts/options') return data({
+            installed_components: state.job?.installed_components ?? [], signed_lots: [],
+        });
         if (path === '/station-terminal/work') {
             if (state.workStatus) return Response.json({ message: '工位会话已变化。' }, { status: state.workStatus });
             const desk = {
@@ -142,6 +148,22 @@ async function scan(code) {
 
 function calls(path) {
     return fetcher.mock.calls.filter(([url]) => new URL(url, location.origin).pathname === path);
+}
+
+async function selectDefect() {
+    const field = await until(() => container.querySelector('dialog[open] [name="defect_code_id"]'));
+    field.value = '8';
+    expect(field.checkValidity()).toBe(true);
+}
+
+async function confirmNgHold() {
+    const path = '/station-terminal/inline/inspection/ng-hold';
+    await click('提交 NG 冻结并登记异常');
+    expect(calls(path)).toHaveLength(0);
+    await selectDefect();
+    await click('确认冻结并登记异常');
+    expect(calls(path)).toHaveLength(1);
+    expect(JSON.parse(calls(path)[0][1].body)).toMatchObject({ unit_id: 7, defect_code_id: 8 });
 }
 
 describe('工位物料绑定与签收', () => {
@@ -233,6 +255,7 @@ describe('fixed station terminal', () => {
         });
         const scanner = await until(() => container.querySelector('#st-scan'));
         expect(scanner.maxLength).toBe(128);
+        expect(scanner.type).toBe('text');
         expect(document.activeElement).toBe(scanner);
         const code = 'S'.repeat(128);
         await scan(code);
@@ -306,10 +329,11 @@ describe('fixed station terminal', () => {
         expect([...material.options].every((option) => option.value !== '')).toBe(true);
         expect(container.textContent).toContain('误扫未坏请使用物料清单中的“撤销误绑”');
         await write('dialog[open] input[name="quantity"]', '0.0001');
+        await selectDefect();
         await write('dialog[open] textarea[name="reason"]', '外观破损');
         await click('登记坏件');
         expect(JSON.parse(calls('/station-terminal/inline/bad-part')[0][1].body)).toMatchObject({
-            material_id: 11, material_revision: 'A', quantity: '0.0001', defect_reason: '外观破损',
+            material_id: 11, material_revision: 'A', quantity: '0.0001', defect_reason: '外观破损', defect_code_id: 8,
         });
     });
 
@@ -318,14 +342,15 @@ describe('fixed station terminal', () => {
             if (path.endsWith('/bad-part')) return data({ id: 31, removed_component_id: 94 });
         });
         await click('快速报坏件');
-        const select = await until(() => container.querySelector('dialog[open] select'));
+        const select = await until(() => container.querySelector('dialog[open] select[name="component_binding_id"]'));
         expect(select.value).toBe('94');
         expect(container.querySelector('dialog[open] [name="material"]')).toBeNull();
+        await selectDefect();
         await write('dialog[open] textarea[name="reason"]', '螺纹破损');
         await click('登记坏件');
         const [call] = calls('/station-terminal/inline/bad-part');
         expect(JSON.parse(call[1].body)).toEqual({
-            unit_id: 7, step: 4, cycle: 2, release: 41, component_binding_id: 94, defect_reason: '螺纹破损', defect_category: null,
+            unit_id: 7, step: 4, cycle: 2, release: 41, component_binding_id: 94, defect_code_id: 8, defect_reason: '螺纹破损', defect_category: null,
         });
     });
 
@@ -336,8 +361,7 @@ describe('fixed station terminal', () => {
         await mountTerminal({ job: { ...jobBase, inspection, mine: false, next: { ...next, can_ipqc: true } } }, (path) => {
             if (path.endsWith('/inspection/ng-hold')) return data({ hold_id: 9 });
         });
-        await click('提交 NG 冻结并登记异常');
-        expect(calls('/station-terminal/inline/inspection/ng-hold')).toHaveLength(1);
+        await confirmNgHold();
     });
 
     it('posts the exact decimal string, shows NG, and blocks a finish rescan', async () => {
@@ -366,8 +390,7 @@ describe('fixed station terminal', () => {
         await until(() => container.textContent.includes('存在 NG，完工已阻止'));
         await scan('SN-1234');
         expect(calls('/station-terminal/scan')).toHaveLength(0);
-        await click('提交 NG 冻结并登记异常');
-        expect(calls('/station-terminal/inline/inspection/ng-hold')).toHaveLength(1);
+        await confirmNgHold();
     });
 
     it('highlights the exact inspection row when a required photo gap is selected', async () => {

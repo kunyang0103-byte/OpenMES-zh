@@ -210,7 +210,7 @@ class PhaseOneExcelBlueprintsTest extends TestCase
         $data = $this->actingAs($this->engineer)->post(self::API.'import/picking-excel', ['file' => $this->upload($path)])
             ->assertOk()->assertJsonPath('data.summary.item_count', 6)->json('data.sheets.0');
         $items = array_column($data['items'], null, 'material_code');
-        $this->assertSame(['online', '总装', 'factory_bind', 1, 3], array_values(
+        $this->assertSame(['online', '总装', null, 1, 3], array_values(
             array_intersect_key($items['M-101'], array_flip(['stage', 'step_name', 'supply_mode', 'qty', 'supplier_qty']))));
         $this->assertSame('supplier_provided', $items['M-102']['supply_mode']);
         $this->assertSame(2, $items['M-102']['supplier_qty']);

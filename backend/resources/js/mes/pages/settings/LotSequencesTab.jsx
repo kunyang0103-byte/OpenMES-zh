@@ -18,23 +18,26 @@ const endpoint = `${MES_API}/settings/lot-sequences`;
 const purposeNames = {
     unit_serial: '成品序列号（SN）',
     process_serial: '过程序列号（PSN）',
+    material_serial: '原料核心件序列号（MSN）',
     lot: '生产批次号（LOT）',
 };
-const shortPurposes = { unit_serial: '成品 SN', process_serial: '过程码 PSN', lot: '批次号 LOT' };
+const shortPurposes = { unit_serial: '成品 SN', process_serial: '过程码 PSN', material_serial: '核心件 MSN', lot: '批次号 LOT' };
 const resetNames = { none: '不重置', yearly: '按年重置', monthly: '按月重置', daily: '按日重置', hourly: '按小时重置' };
 const shortResets = { ...resetNames, yearly: '按年', monthly: '按月', daily: '按日', hourly: '按小时' };
 const choices = (labels) => Object.entries(labels).map(([value, label]) => ({ value, label }));
-const productLabel = (product) => `${product.code} · ${product.name}`;
-const productChoice = (product) => ({ value: String(product.id), label: productLabel(product) });
+const scopeKey = (purpose) => purpose === 'material_serial' ? 'material_id' : 'product_type_id';
+const scopeLabel = (item) => `${item.code} · ${item.name}`;
+const scopeChoices = (options, isMaterial) => ((isMaterial ? options?.materials : options?.products) ?? [])
+    .map((item) => ({ value: String(item.id), label: scopeLabel(item) }));
 const validPurpose = (value) => Object.hasOwn(purposeNames, value) ? value : '';
 const chineseMessage = (message, fallback) => /\p{Script=Han}/u.test(message ?? '') ? message : fallback;
 const fieldMessage = (errors, field) => errors[field]?.length
     ? chineseMessage(errors[field].join(' '), '请检查此字段。') : undefined;
 
-function initialDraft(editing, productId, purpose) {
+function initialDraft({ editing, scopeId = '', purpose }) {
     return {
         name: editing?.name ?? '',
-        product_type_id: String(editing ? editing.product_type_id ?? '' : productId),
+        scopeId: String(editing ? editing[scopeKey(editing.purpose)] ?? '' : scopeId),
         purpose: editing?.purpose ?? purpose,
         mode: editing?.mode ?? 'pattern',
         pattern: editing?.pattern ?? '',
@@ -48,11 +51,12 @@ function initialDraft(editing, productId, purpose) {
 }
 
 function useSequencePreview(draft) {
-    const { mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, product_type_id } = draft;
+    const { mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose } = draft;
     const [result, setResult] = useState(null);
 
     useEffect(() => {
         setResult(null);
+        const isMaterial = purpose === 'material_serial';
         const format = (mode === 'pattern' ? pattern : prefix).trim();
         if (!format || !pad_size || !next_number) return;
 
@@ -65,7 +69,8 @@ function useSequencePreview(draft) {
                 year_prefix: mode === 'simple' && year_prefix,
                 pad_size: Number(pad_size),
                 next_number: Number(next_number),
-                product_type_id: product_type_id ? Number(product_type_id) : null,
+                ...(isMaterial ? { purpose } : {}),
+                [scopeKey(purpose)]: scopeId ? Number(scopeId) : null,
             };
             try {
                 const response = await api(`${endpoint}/preview`, { method: 'POST', body, signal: controller.signal });
@@ -73,7 +78,7 @@ function useSequencePreview(draft) {
             } catch (error) {
                 if (controller.signal.aborted) return;
                 const [message] = Object.values(error.details?.errors ?? {}).flat();
-                const fallback = error.status === 404 ? '所选产品不存在或已删除。' : '无法预览，请检查编码格式和流水设置。';
+                const fallback = error.status === 404 ? `所选${isMaterial ? '物料' : '产品'}不存在或已删除。` : '无法预览，请检查编码格式和流水设置。';
                 setResult({ error: chineseMessage(message ?? error.message, fallback) });
             }
         }, 250);
@@ -82,33 +87,37 @@ function useSequencePreview(draft) {
             clearTimeout(timer);
             controller.abort();
         };
-    }, [mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, product_type_id]);
+    }, [mode, pattern, prefix, suffix, year_prefix, pad_size, next_number, scopeId, purpose]);
 
     return result;
 }
 
 function SequenceEditor({ selection, options, onClose, onSaved }) {
-    const { editing, productId, purpose } = selection;
-    const [draft, setDraft] = useState(() => initialDraft(editing, productId, purpose));
+    const { editing } = selection;
+    const [draft, setDraft] = useState(() => initialDraft(selection));
     const [failure, setFailure] = useState(null);
     const [busy, setBusy] = useState(false);
     const patternInput = useRef(null);
     const tokenCaret = useRef(null);
     const templateId = useId();
-    const productFieldId = useId();
-    const products = (options?.products ?? []).map(productChoice);
-    const tokens = options?.pattern_tokens ?? [];
-    const selectedProduct = editing?.product_type;
+    const scopeFieldId = useId();
+    const isMaterial = draft.purpose === 'material_serial';
+    const scopeField = scopeKey(draft.purpose);
+    const scopeName = isMaterial ? '物料' : '产品';
+    const scopes = scopeChoices(options, isMaterial);
+    const tokens = (options?.pattern_tokens ?? []).filter(({ token }) => !isMaterial || token !== 'product');
+    const selected = isMaterial ? editing?.material : editing?.product_type;
 
-    if (draft.product_type_id && !products.some(({ value }) => value === draft.product_type_id)) {
-        const label = String(selectedProduct?.id) === draft.product_type_id
-            ? `${productLabel(selectedProduct)}（已停用或已删除）` : `产品 #${draft.product_type_id}`;
-        products.push({ value: draft.product_type_id, label });
+    if (draft.scopeId && !scopes.some(({ value }) => value === draft.scopeId)) {
+        const label = String(selected?.id) === draft.scopeId
+            ? `${scopeLabel(selected)}（已停用或已删除）` : `${scopeName} #${draft.scopeId}`;
+        scopes.push({ value: draft.scopeId, label });
     }
 
     const result = useSequencePreview(draft);
     const errors = failure?.details?.errors ?? {};
     const errorFor = (field) => fieldMessage(errors, field);
+    const scopeError = errorFor(scopeField);
     const patternMode = draft.mode === 'pattern';
     const patternError = errorFor('pattern') ?? (patternMode ? errorFor('prefix') : undefined);
 
@@ -119,7 +128,12 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
     });
 
     function update(field, value) {
-        setDraft((current) => ({ ...current, [field]: value }));
+        if (field === 'purpose') setFailure(null);
+        setDraft((current) => ({
+            ...current,
+            [field]: value,
+            ...(field === 'purpose' && scopeKey(value) !== scopeKey(current.purpose) ? { scopeId: '' } : {}),
+        }));
     }
 
     function insertToken(token) {
@@ -141,7 +155,7 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
         setFailure(null);
         const fields = {
             name: draft.name.trim(),
-            product_type_id: draft.product_type_id ? Number(draft.product_type_id) : null,
+            [scopeField]: draft.scopeId ? Number(draft.scopeId) : null,
             purpose: draft.purpose,
             pattern: patternMode ? draft.pattern.trim() || null : null,
             prefix: patternMode ? '' : draft.prefix.trim(),
@@ -151,6 +165,9 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
             next_number: Number(draft.next_number),
             reset_period: draft.reset_period,
         };
+        if (editing && scopeKey(editing.purpose) !== scopeField) {
+            fields[scopeKey(editing.purpose)] = null;
+        }
         // Keep concurrent number generation intact when only editing other fields.
         const body = editing ? Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== editing[key])) : fields;
         if (editing && !Object.keys(body).length) {
@@ -173,14 +190,15 @@ function SequenceEditor({ selection, options, onClose, onSaved }) {
             {failure && <InlineAlert tone="danger">{errorFor('_') ?? chineseMessage(failure.message, '保存失败，请检查规则后重试。')}</InlineAlert>}
             <fieldset className="mes-stack" disabled={busy}>
                 <Input label="规则名称" value={draft.name} onChange={(event) => update('name', event.target.value)}
-                    required maxLength={50} placeholder="如 CDU-125-SOP 成品 SN" error={errorFor('name')} />
-                <Select label="适用产品" id={productFieldId} options={[{ value: '', label: '全局默认（未单独配置的产品回退使用）' }, ...products]}
-                    value={draft.product_type_id} onChange={(event) => update('product_type_id', event.target.value)}
-                    aria-invalid={Boolean(errorFor('product_type_id'))} aria-describedby={errorFor('product_type_id') ? `${productFieldId}-error` : undefined} />
-                {errorFor('product_type_id') && <span className="mes-field__error" id={`${productFieldId}-error`}>{errorFor('product_type_id')}</span>}
+                    required maxLength={50} placeholder={isMaterial ? '如 电机核心件 SN' : '如 CDU-125-SOP 成品 SN'} error={errorFor('name')} />
                 <Select label="发号类型" options={choices(options?.purposes ?? purposeNames)} value={draft.purpose}
                     onChange={(event) => update('purpose', event.target.value)} aria-invalid={Boolean(errorFor('purpose'))} />
                 {errorFor('purpose') && <span className="mes-field__error">{errorFor('purpose')}</span>}
+                <Select label={isMaterial ? '适用物料（可选）' : '适用产品'} id={scopeFieldId}
+                    options={[{ value: '', label: `全局默认（未单独配置的${scopeName}回退使用）` }, ...scopes]}
+                    value={draft.scopeId} onChange={(event) => update('scopeId', event.target.value)}
+                    aria-invalid={Boolean(scopeError)} aria-describedby={scopeError ? `${scopeFieldId}-error` : undefined} />
+                {scopeError && <span className="mes-field__error" id={`${scopeFieldId}-error`}>{scopeError}</span>}
                 <div className="mes-button-row" role="group" aria-label="编码模式">
                     <Button variant={patternMode ? 'primary' : 'secondary'} aria-pressed={patternMode} onClick={() => update('mode', 'pattern')}>模板模式（推荐）</Button>
                     <Button variant={patternMode ? 'secondary' : 'primary'} aria-pressed={!patternMode} onClick={() => update('mode', 'simple')}>简单前缀模式</Button>
@@ -239,7 +257,7 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
     const [search, setSearch] = useState('');
     const [query, setQuery] = useState('');
     const [purposeFilter, setPurposeFilter] = useState(validPurpose(initialPurpose));
-    const [selectedProduct, setSelectedProduct] = useState(null);
+    const [selectedScope, setSelectedScope] = useState(null);
     const [page, setPage] = useState(1);
     const [editor, setEditor] = useState(null);
     const [pendingDelete, setPendingDelete] = useState(null);
@@ -252,15 +270,16 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
         deps: [user?.id, user?.tenant_id], intervalMs: 0,
     });
     const options = optionsResource.data?.data;
-    const products = (options?.products ?? []).map(productChoice);
-    const productFilter = selectedProduct ?? (products.some(({ value }) => value === initialProductId) ? initialProductId : '');
+    const filterMaterials = purposeFilter === 'material_serial';
+    const scopes = scopeChoices(options, filterMaterials);
+    const scopeFilter = selectedScope ?? (!filterMaterials && scopes.some(({ value }) => value === initialProductId) ? initialProductId : '');
     const params = new URLSearchParams({ page: String(page), per_page: '25' });
     if (query) params.set('q', query);
     if (purposeFilter) params.set('purpose', purposeFilter);
-    if (productFilter === 'global') params.set('scope', 'global');
-    else if (productFilter) {
-        params.set('scope', 'product');
-        params.set('product_type_id', productFilter);
+    if (scopeFilter === 'global') params.set('scope', 'global');
+    else if (scopeFilter) {
+        params.set('scope', filterMaterials ? 'material' : 'product');
+        params.set(scopeKey(purposeFilter), scopeFilter);
     }
     const list = usePolledResource(({ signal }) => api(`${endpoint}?${params}`, { signal }), {
         deps: [user?.id, user?.tenant_id, params.toString()], intervalMs: 0,
@@ -272,7 +291,7 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
         if (autoCreate && !autoOpened.current) {
             autoOpened.current = true;
             setEditor({
-                productId: /^[1-9][0-9]*$/.test(initialProductId) ? initialProductId : '',
+                scopeId: initialPurpose !== 'material_serial' && /^[1-9][0-9]*$/.test(initialProductId) ? initialProductId : '',
                 purpose: validPurpose(initialPurpose) || 'unit_serial',
             });
         }
@@ -282,7 +301,7 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
         setSearch('');
         setQuery('');
         setPurposeFilter('');
-        setSelectedProduct('');
+        setSelectedScope('');
         setPage(1);
     }
 
@@ -305,12 +324,14 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
 
     const columns = [
         { key: 'name', label: '规则名称' },
-        { key: 'product_type', label: '适用产品', value: (row) => row.product_type?.code, render: (row) => {
-            if (row.product_type) {
+        { key: 'scope', label: '适用范围', value: (row) => row.material?.code ?? row.product_type?.code, render: (row) => {
+            const target = row.purpose === 'material_serial' ? row.material : row.product_type;
+            if (target) {
                 return <div className="flex flex-wrap items-center gap-1">
-                    {productLabel(row.product_type)}{!row.product_type.is_active && <Badge tone="warning">已停用</Badge>}
+                    {scopeLabel(target)}{target.is_active === false && <Badge tone="warning">已停用</Badge>}
                 </div>;
             }
+            if (row.material_id) return <Badge tone="warning">物料不可用</Badge>;
             return row.product_type_id ? <Badge tone="warning">产品不可用</Badge> : <Badge tone="info">全局默认</Badge>;
         } },
         { key: 'purpose', label: '发号类型', value: (row) => shortPurposes[row.purpose] ?? '—' },
@@ -330,25 +351,30 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
     return <div className="mes-stack">
         <InlineAlert>
             配置成品序列号（SN）或过程序列号（PSN）后，操作员可在首站发号/建台和固定工位终端留空 SN 或 PSN，由系统发号。
-            每种产品的每个发号类型可配置一条规则。适用产品留空时，该规则作为全局默认。
+            原料核心件序列号（MSN）可按物料配置。每个发号类型下，同一产品或物料只能配置一条规则，留空则作为全局默认。
         </InlineAlert>
         {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
         <Card title="发号规则" actions={<Button onClick={() => {
             setNotice('');
-            setEditor({ productId: productFilter === 'global' ? '' : productFilter, purpose: validPurpose(initialPurpose) || purposeFilter || 'unit_serial' });
+            setEditor({ scopeId: scopeFilter === 'global' ? '' : scopeFilter, purpose: purposeFilter || 'unit_serial' });
         }}><Plus size={16} />新建发号规则</Button>}>
             <div className="mes-stack">
                 <div className="flex flex-wrap items-end gap-2">
                     <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => { event.preventDefault(); setQuery(search.trim()); setPage(1); }}>
-                        <Input type="search" aria-label="搜索发号规则" placeholder="搜索规则名称、产品编码或编码格式" maxLength={120}
+                        <Input type="search" aria-label="搜索发号规则" placeholder="搜索规则、产品、物料或编码格式" maxLength={120}
                             value={search} onChange={(event) => setSearch(event.target.value)} />
                         <Button type="submit" variant="secondary">搜索</Button>
                     </form>
-                    <Select label="发号类型筛选" value={purposeFilter} onChange={(event) => { setPurposeFilter(event.target.value); setPage(1); }}
+                    <Select label="发号类型筛选" value={purposeFilter} onChange={(event) => {
+                        if (scopeKey(event.target.value) !== scopeKey(purposeFilter)) setSelectedScope('');
+                        setPurposeFilter(event.target.value);
+                        setPage(1);
+                    }}
                         options={[{ value: '', label: '全部类型' }, ...choices(options?.purposes ?? purposeNames)]} />
-                    <Select label="适用产品筛选" value={productFilter} onChange={(event) => { setSelectedProduct(event.target.value); setPage(1); }}
-                        options={[{ value: '', label: '全部产品' }, { value: 'global', label: '仅全局默认' }, ...products]} />
-                    {(query || purposeFilter || productFilter) && <Button variant="ghost" onClick={resetFilters}>查看全部</Button>}
+                    <Select label={filterMaterials ? '适用物料筛选' : '适用产品筛选'} value={scopeFilter}
+                        onChange={(event) => { setSelectedScope(event.target.value); setPage(1); }}
+                        options={[{ value: '', label: filterMaterials ? '全部物料' : '全部产品' }, { value: 'global', label: '仅全局默认' }, ...scopes]} />
+                    {(query || purposeFilter || scopeFilter) && <Button variant="ghost" onClick={resetFilters}>查看全部</Button>}
                 </div>
                 {optionsResource.error && <InlineAlert tone="danger" actions={<Button variant="secondary" onClick={optionsResource.refresh}>重试</Button>}>
                     {chineseMessage(optionsResource.error.message, '无法加载发号规则选项。')}
@@ -367,7 +393,8 @@ export default function LotSequencesTab({ initialProductId: productId = '', init
         }} />}
         <ConfirmDialog open={Boolean(pendingDelete)} title="删除发号规则" confirmLabel="删除" busy={deleting} destructive
             onCancel={() => setPendingDelete(null)} onConfirm={remove}>
-            <p>确定删除规则「{pendingDelete?.name}」吗？删除后，产品会按同类型的全局默认规则发号（如已配置）。</p>
+            <p>确定删除规则「{pendingDelete?.name}」吗？{pendingDelete?.product_type_id || pendingDelete?.material_id
+                ? '删除后将使用同类型的全局默认规则（如已配置）。' : '删除后，此发号类型将没有全局默认规则。'}</p>
             {deleteError && <InlineAlert tone="danger">{deleteError}</InlineAlert>}
         </ConfirmDialog>
     </div>;

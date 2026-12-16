@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\Mes\Engineering\BomController;
 use App\Http\Controllers\Api\Mes\Engineering\LineWorkstationController;
+use App\Http\Controllers\Api\Mes\Engineering\MaterialMasterController;
 use App\Http\Controllers\Api\Mes\Engineering\ProductController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteImportController;
 use App\Http\Controllers\Api\Mes\Engineering\RouteSopMediaController;
@@ -49,6 +50,10 @@ Route::prefix('api/mes/v1/engineering')
                 Route::post('revisions/{revision}/obsolete', 'obsolete');
             });
             Route::delete('products/{product}', 'destroy')->middleware(EngineeringEndpoint::class.':production');
+        });
+
+        Route::controller(MaterialMasterController::class)->middleware(EngineeringEndpoint::class.':materials')->group(function () {
+            Route::post('materials/batch-tracking', 'batchTracking');
         });
 
         Route::controller(BomController::class)->group(function () {

@@ -5,9 +5,9 @@ namespace Tests\Feature;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
 use App\Models\User;
+use App\Models\WarehouseStock;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
-use App\Models\WarehouseStock;
 use App\Services\Execution\Execution;
 use App\Services\Execution\NativeProcessRouting;
 use App\Services\Execution\RouteDesignService;
@@ -59,7 +59,7 @@ class GraphWorkOrderTravelerTest extends TestCase
         $this->put($routeUrl.'/draft', ['token' => $draft->value('edit_token'), 'design' => [
             'title' => '独立工位并行演练', 'source' => 'trial', 'trial_ref' => 'GRAPH-VIEWS',
             'line_id' => $line->id, 'fqc' => [],
-            'bom' => [['key' => 'branch_material', 'id' => $material->id, 'step_id' => 'branch_a', 'qty' => 1, 'revision' => 'A']],
+            'bom' => [['key' => 'branch_material', 'id' => $material->id, 'supply_mode' => 'factory_bind', 'step_id' => 'branch_a', 'qty' => 1, 'revision' => 'A']],
             'steps' => [
                 $operation('label', 50, '整机贴标', $stationA, [['id' => 'label_scan', 'action_version_id' => $label]]),
                 $operation('branch_a', 23, '并行工序 A', $stationA, [

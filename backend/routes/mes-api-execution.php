@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
 use App\Http\Controllers\Api\Mes\Execution\PreassemblyApiController;
 use App\Http\Controllers\Api\Mes\Execution\QualityController;
 use App\Http\Controllers\Api\Mes\Execution\ShippingController;
+use App\Http\Controllers\Api\Mes\Execution\StationReworkController;
 use App\Http\Controllers\Api\Mes\Execution\TerminalInlineController;
 use App\Http\Controllers\Api\Mes\Execution\TraceController;
 use App\Http\Middleware\EnsureAfterSalesScope;
@@ -142,6 +143,9 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
             Route::post('quality/holds/clear', 'signature')->name('clear-hold');
             Route::post('quality/rework', 'rework')->name('rework');
             Route::post('quality/rework/claim', 'rework')->name('claim');
+            Route::post('quality/rework/handover', 'rework')->name('handover');
+            Route::post('quality/rework/release-claim', 'rework')->name('release-claim');
+            Route::post('quality/rework/reassign', 'rework')->name('reassign');
             Route::post('quality/rework/repair', 'rework')->name('repair');
             Route::post('quality/rework/authorize-retest/signature', 'signature')->name('authorize-retest-prepare');
             Route::post('quality/rework/authorize-retest', 'signature')->name('authorize-retest');
@@ -160,9 +164,11 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
 
         Route::controller(BadPartController::class)->group(function () {
             Route::get('quality/bad-parts', 'index')->name('bad-parts');
+            Route::get('quality/bad-parts/options', 'options')->name('bad-part-options');
             Route::get('quality/bad-parts/{case}', 'show')->name('bad-part');
             Route::post('quality/bad-parts', 'register')->name('bad-part-register');
             Route::post('quality/bad-parts/{case}/quarantine-scan', 'update')->name('quarantine-scan');
+            Route::post('quality/bad-parts/{case}/dispose', 'update')->name('bad-part-dispose');
             Route::post('quality/bad-parts/{case}/emergency-reissue', 'update')->name('emergency-reissue');
             Route::post('quality/bad-parts/{case}/reinstall', 'update')->name('reinstall');
             Route::post('quality/bad-parts/{case}/close', 'update')->name('bad-part-close');
@@ -199,6 +205,12 @@ Route::prefix('api/mes/v1/after-sales')->where($executionIds)->withoutMiddleware
 
 Route::prefix('station-terminal/inline')->where($executionIds)->withoutMiddleware($executionWeb)
     ->middleware([ExecutionJson::class.':terminal', ExecutionCsrf::class, 'station.badge', ExecutionReceipt::class])->name('mes-inline.')->group(function () {
+        Route::controller(StationReworkController::class)->group(function () {
+            Route::post('rework/claim', 'execute')->name('rework-claim');
+            Route::post('rework/handover', 'execute')->name('rework-handover');
+            Route::post('rework/repair', 'execute')->name('rework-repair');
+        });
+
         Route::controller(TerminalInlineController::class)->group(function () {
             Route::post('inspection/record', 'inspect')->name('record');
             Route::post('inspection/evidence', 'inspect')->middleware('throttle:30,1')->name('evidence-upload');

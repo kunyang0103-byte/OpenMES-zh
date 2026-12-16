@@ -6,6 +6,36 @@
 .ipqc-standalone { max-width: 100rem; margin: auto; padding: clamp(.75rem, 2vw, 2rem); }
 .ipqc h1 { font-size: clamp(1.25rem, 2.3vw, 1.75rem); font-weight: 750; }
 .ipqc h3, .ipqc h4, .ipqc-serial { font-size: 1.08rem; font-weight: 700; }
+.ipqc .mes-alert a { display: inline-flex; align-items: center; min-height: 44px; }
+.ipqc .mes-input { font-size: 1rem; }
+.ipqc textarea { resize: vertical; }
+.ipqc textarea:focus-visible { outline: 2px solid var(--color-mes-teal); outline-offset: 3px; }
+.ipqc-tabs .mes-tabs { gap: .4rem; padding: .4rem; border-radius: 2rem; background: #e2eaf1; }
+.ipqc-tabs .mes-tabs > button {
+    min-height: 48px;
+    border-radius: 2rem;
+    font-size: 1rem;
+    font-weight: 700;
+    padding-inline: 1rem;
+}
+.ipqc-tabs .mes-tabs > button[aria-selected="true"] { color: white; }
+.ipqc-tabs .mes-tab-indicator { background: var(--color-mes-teal-hover); box-shadow: 0 2px 5px #0f274026; }
+.ipqc-tabs .mes-tabs > button:focus-visible { outline-offset: 1px; }
+.ipqc-tabs:disabled { opacity: .7; }
+.ipqc-cards, .ipqc-fields {
+    display: grid;
+    gap: .85rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr));
+    align-items: start;
+}
+.ipqc-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); align-items: end; }
+.ipqc-controls { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; }
+.ipqc-controls .mes-field { flex: 1 1 13rem; }
+.ipqc-controls .mes-button { flex: 1 1 auto; }
+.ipqc-controls .mes-button, .ipqc-filters .mes-button { min-height: 48px; font-size: 1rem; }
+.ipqc-divider { border-top: 1px solid var(--color-mes-border); padding-top: .85rem; }
+.ipqc-evidence { display: grid; grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr)); gap: .75rem; }
+.ipqc-evidence .ipqc-photo img { width: 100%; height: 7rem; }
 .ipqc-stack, .ipqc-queue, .ipqc-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -61,7 +91,7 @@
     .ipqc-queue { grid-auto-rows: max-content; position: sticky; top: .5rem; max-height: calc(100dvh - 1rem); overflow-y: auto; padding: .2rem; }
 }
 @media (max-width: 1023px) {
-    .ipqc[data-view="queue"] .ipqc-detail, .ipqc[data-view="detail"] .ipqc-queue { display: none; }
+    .ipqc [data-view="queue"] .ipqc-detail, .ipqc [data-view="detail"] .ipqc-queue { display: none; }
     .ipqc-back.mes-button { display: flex; position: sticky; top: 0; z-index: 2; }
 }
 

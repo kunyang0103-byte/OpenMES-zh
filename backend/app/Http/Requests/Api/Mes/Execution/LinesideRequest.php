@@ -74,7 +74,7 @@ class LinesideRequest extends FormRequest
             ],
             'movements' => [
                 ...$target, ...$page, ...$project,
-                'movement_type' => 'nullable|in:receive_transfer,receive_supplement,consumable_backflush,component_bind,bind_restore,return_to_warehouse,opening_balance,manual_consume,scrap_writeoff,stocktake_adjust',
+                'movement_type' => 'nullable|in:receive_transfer,receive_supplement,consumable_backflush,component_bind,bind_restore,return_to_warehouse,opening_balance,manual_consume,scrap_writeoff,stocktake_adjust,bad_part_quarantine',
             ],
             'manual' => [
                 ...$target, ...$project, 'material_id' => 'required_without:material_code|nullable|'.self::ID,

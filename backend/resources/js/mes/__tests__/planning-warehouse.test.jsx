@@ -927,7 +927,7 @@ describe('生产计划与仓库', () => {
         }, { path: '/warehouse/inventory', roles: ['Warehouse Manager'] });
 
         await click('库位管理');
-        expect(container.querySelector('.mes-badge--danger').textContent).toBe('待处理隔离区 (Quarantine)');
+        expect(container.querySelector('.mes-badge--danger').textContent).toBe('待处理隔离区');
         await click('新建库位');
         const createDrawer = container.querySelector('dialog[open]');
         expect([...field('所属仓库', createDrawer).options].map((option) => option.value)).toEqual(['', '99', '100']);
@@ -950,6 +950,7 @@ describe('生产计划与仓库', () => {
         await click('保存人工对账', dialog);
         const documentTable = container.querySelector('table[aria-label="库存单据对账"]');
         expect(documentTable.textContent).toContain('MANUAL-18');
-        expect(documentTable.textContent).toContain('待 ERP 回执');
+        expect(documentTable.textContent).toContain('人工已记凭证');
+        expect(documentTable.textContent).toContain('仍待 ERP 回执');
     });
 });

@@ -7,6 +7,7 @@ use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
 use App\Http\Requests\Api\Mes\Execution\SopMediaRequest;
 use App\Models\BatchStep;
 use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionUnitShortage;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
 use App\Models\SerialUnitComponent;
@@ -32,6 +33,7 @@ use App\Services\Execution\TravelerDownloads;
 use App\Services\Execution\UnitLabelService;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualitySignature;
+use App\Services\Execution\UnitShortageService;
 use App\Services\Execution\WorkOrderPlanService;
 use App\Services\Execution\WorkOrderPreparation;
 use App\Services\Packaging\LabelGenerator;
@@ -102,7 +104,15 @@ class OrderTravelerController
         $labelMap = DB::table('execution_unit_labels as l')->join('execution_cards as c', 'c.id', '=', 'l.card_id')
             ->where('c.work_order_id', $order->id)->pluck('l.confirmed_at', 'c.serial_unit_id')
             ->map(fn ($confirmedAt) => $confirmedAt !== null);
-        $presentUnit = fn (SerialUnit $u) => self::unitData($u) + ['label_confirmed' => $labelMap->get($u->id)];
+        $open = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->where('work_order_id', $order->id)
+            ->whereIn('serial_unit_id', $units->modelKeys())->where('status', ExecutionUnitShortage::STATUS_OPEN)
+            ->orderBy('id')->get()->map(UnitShortageService::present(...));
+        $byUnit = $open->groupBy('serial_unit_id');
+        $presentUnit = fn (SerialUnit $u) => self::unitData($u) + [
+            'label_confirmed' => $labelMap->get($u->id),
+            'open_shortages_count' => $byUnit->get($u->id)?->count() ?? 0,
+            'open_shortages' => $byUnit->get($u->id) ?? [],
+        ];
         $canManageLabels = UnitLabelService::canBatchManageLabels($actor);
         $stationIds = collect($plan['steps'])->flatMap(fn (array $step) => $step['stations'] ?? (isset($step['station']) ? [$step['station']] : []))
             ->map(fn ($id) => (int) $id)->filter(fn (int $id) => $id > 0)->unique()->values();
@@ -206,6 +216,7 @@ class OrderTravelerController
                 'erp_job_nos' => $order->erpJobs->pluck('erp_job_no')->all(),
             ],
             'unit' => $unit ? $presentUnit($unit) : null, 'units' => $units->map($presentUnit),
+            'open_shortages_units' => $byUnit->count(), 'open_shortages_count' => $open->count(), 'open_shortages' => $open,
             'launch_capacity' => app(WorkOrderPlanService::class)->launchCapacity($order),
             'requires_label' => UnitLabelService::required($plan),
             'preparations' => app(WorkOrderPreparation::class)->forTraveler($release, $plan),
@@ -227,6 +238,8 @@ class OrderTravelerController
             'tests' => $card ? DB::table('execution_tests')->where('card_id', $card->id)->orderBy('id')
                 ->get(['id', 'step_no', 'cycle', 'run_key', 'source', 'verdict', 'evidence_sha256', 'tested_at', 'reason']) : [],
             'holds' => $holds, 'reworks' => $card ? DB::table('execution_reworks')->where('card_id', $card->id)->orderBy('id')->get() : [],
+            ...((Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY))
+                ? ['rework_operators' => QualityController::reworkOperators($actor)] : []),
             'bad_part_cases' => $unit ? ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('serial_unit_id', $unit->id)->orderBy('id')->get() : [],
             'station_exceptions' => $unit ? app(StationExceptionService::class)->forUnit($unit) : [],
             'fqc' => $card ? [
@@ -691,7 +704,8 @@ class OrderTravelerController
                     return ExecutionJson::success($this->sheets->prepareTerminalMutualSignature($unit, $step, $cycle, $action,
                         $request->attributes->get('stationTerminal'), $actor, $data));
                 case 'ng-hold':
-                    $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal, $data['reason'] ?? null);
+                    $hold = $this->sheets->triggerNgHold($unit, $step, $cycle, $station, $actor, $terminal,
+                        $data['reason'] ?? null, $data['defect_code_id'] ?? null);
 
                     return ExecutionJson::success(['hold_id' => $hold]);
             }

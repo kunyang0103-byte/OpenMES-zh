@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\Mes\Engineering;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\Mes\Engineering\EngineeringEndpoint as Api;
+use App\Http\Requests\Api\Mes\Engineering\MaterialBatchTrackingRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialMasterRequest;
 use App\Http\Requests\Api\Mes\Engineering\MaterialTypeRequest;
 use App\Http\Requests\Api\Mes\Engineering\UnitAliasRequest;
@@ -20,6 +21,34 @@ use Illuminate\Validation\ValidationException;
 
 class MaterialMasterController extends Controller
 {
+    public function batchTracking(MaterialBatchTrackingRequest $request): JsonResponse
+    {
+        $tenantId = $request->user()->tenant_id;
+        $ids = $request->validated('material_ids');
+        $tracking = $request->validated('tracking_type');
+
+        return DB::transaction(function () use ($tenantId, $ids, $tracking) {
+            // Acquire overlapping selections in a consistent order before changing any row.
+            $materials = Material::where('tenant_id', $tenantId)->whereIn('id', $ids)
+                ->orderBy('id')->lockForUpdate()->get();
+            if ($materials->count() !== count($ids)) {
+                throw ValidationException::withMessages(['material_ids' => '部分物料不存在或不可用，请刷新后重新选择。']);
+            }
+
+            foreach ($materials as $material) {
+                if ($material->tracking_type !== $tracking) {
+                    $material->update(['tracking_type' => $tracking]);
+                }
+            }
+
+            return Api::ok([
+                'updated_count' => $materials->count(),
+                'tracking_type' => $tracking,
+                'items' => $materials->map($this->material(...))->all(),
+            ]);
+        });
+    }
+
     public function updateMaterial(MaterialMasterRequest $request, int $material): JsonResponse
     {
         $tenantId = $request->user()->tenant_id;

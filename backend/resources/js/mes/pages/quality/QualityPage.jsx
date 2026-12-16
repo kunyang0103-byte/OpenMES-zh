@@ -18,6 +18,7 @@ const tabs = [
     { value: 'bad-parts', label: '坏件闭环', kpi: 'active_bad_parts', countLabel: '进行中坏件闭环', Component: lazy(() => import('./BadPartClosedLoopTab.jsx')) },
     { value: 'fqc', label: 'FQC 终检放行', kpi: 'pending_fqc', countLabel: '待 FQC 放行', Component: lazy(() => import('./FqcQueueTab.jsx')) },
     { value: 'holds', label: '冻结与返工', kpi: 'open_holds', countLabel: '冻结中', Component: lazy(() => import('./HoldsReworkTab.jsx')) },
+    { value: 'defect-codes', label: '缺陷代码库', Component: lazy(() => import('./DefectCodesTab.jsx')) },
     { value: 'iqc', label: 'IQC 来料检验', kpi: 'pending_iqc', countLabel: '待 IQC 检验', Component: lazy(() => import('./IqcTab.jsx')) },
     { value: 'routes', label: '工艺路线签核', kpi: 'route_approvals', countLabel: '待工艺路线签核', Component: RouteReviewTab },
     { value: 'analytics', label: '质量统计与报废', Component: lazy(() => import('./QualityAnalyticsTab.jsx')) },
@@ -78,6 +79,7 @@ export default function QualityPage() {
         'bad-parts': hasAny(['execution.quality', 'execution.operate', 'execution.supervise', 'receiving.receive']),
         fqc: can('execution.fqc'),
         holds: can('execution.quality'),
+        'defect-codes': can('execution.quality') || can('execution.supervise') || role === 'admin',
         iqc: hasAny(['execution.quality', 'inspections.perform', 'inspections.disposition']),
         routes: can('execution.quality'),
         analytics: role === 'admin' || role === 'supervisor'
@@ -126,7 +128,7 @@ export default function QualityPage() {
                         aria-labelledby={`quality-tab-${selected.value}`} initial={{ opacity: 0, y: 5 }}
                         animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
                         <Suspense fallback={<p role="status" className="mes-loading">正在加载…</p>}>
-                            <selected.Component onChange={refresh} can={can} />
+                            <selected.Component onChange={refresh} can={can} userId={user?.id} />
                         </Suspense>
                     </motion.section>
                 </AnimatePresence>

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Mes\Execution;
 
 use App\Enums\PalletStatus;
+use App\Http\Controllers\Web\Operator\StationTerminalWorkController;
 use App\Http\Controllers\Web\Packaging\LabelPrintController;
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
@@ -387,7 +388,40 @@ class TerminalInlineController
 
             return;
         }
+        if (in_array($command, ['jit-register', 'generate-label'], true)) {
+            app(StationSnEscapeController::class)->authorizeReplay($request, $saved);
+
+            return;
+        }
+        if (in_array($command, ['shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
+            app(UnitShortageController::class)->authorizeReplay($request, $saved);
+
+            return;
+        }
+        if (in_array($command, ['rework-claim', 'rework-handover', 'rework-repair'], true)) {
+            app(StationReworkController::class)->authorizeReplay($request, $saved);
+
+            return;
+        }
+        if ($command === 'bad-part-evidence-upload') {
+            app(BadPartEvidenceController::class)->authorizeReplay($request, $saved);
+
+            return;
+        }
+        if ($command === 'label-reprint') {
+            app(StationTerminalWorkController::class)->authorizeReprintReplay($request, $saved);
+
+            return;
+        }
         if ($command === 'bad-part-inline') {
+            Execution::authorize($request->user(), Execution::OPERATE);
+            abort_if(isset($data['station_id']) && (int) $data['station_id'] !== $station->id, 403);
+            if (! isset($data['unit_id'])) {
+                $order = Execution::order((int) $data['work_order_id'], $request->user(), lock: false, shiftSupport: true);
+                abort_unless((int) $order->line_id === (int) $station->line_id, 404);
+
+                return;
+            }
             $unit = OrderTravelerController::unit($request->user(), (int) $data['unit_id'], shiftSupport: true);
             $card = Execution::card($unit);
             $step = Execution::unitStep(Execution::plan($card->release_id), (int) $data['step']);

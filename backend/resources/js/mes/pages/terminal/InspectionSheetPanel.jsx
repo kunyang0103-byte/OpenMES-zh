@@ -11,7 +11,29 @@ import MutualSignModal from './MutualSignModal.jsx';
 import { inspectionRoles, inspectionRowId, itemKey, itemValue, roleName } from './inspectionState.js';
 import { displayInspectionDecimal } from '../../lib/inspectionDisplay.js';
 import { inlineRoot, multipart } from './terminalApi.js';
-import { countdownText, Pulse, StationModal, useCountdown, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
+import { countdownText, DefectCodeField, Pulse, StationModal, useCountdown, useDefectCodes, useObjectUrl, useStationDocument } from './TerminalUI.jsx';
+
+export function NgHoldModal({ job, request, busy, close }) {
+    const defects = useDefectCodes();
+    function submit(event) {
+        event.preventDefault();
+        const data = new FormData(event.currentTarget);
+        const code = data.get('defect_code_id');
+        if (busy || !defects.ready || (defects.codes.length && !code)) return;
+        request('/inspection/ng-hold', {
+            ...(code && { defect_code_id: Number(code) }), reason: data.get('reason').trim() || null,
+        }, 'POST', { message: '已冻结本台设备并登记异常。', accept: close });
+    }
+
+    return <StationModal open title="确认 NG 冻结" onClose={close}>
+        <InlineAlert tone="warning">确认冻结 {job.serial} 并登记异常后，本台设备将等待质量人员处置。</InlineAlert>
+        <form className="mes-form" onSubmit={submit}>
+            <DefectCodeField resource={defects} />
+            <label className="st-field">冻结原因（选填）<textarea name="reason" maxLength={1500} /></label>
+            <Button type="submit" variant="danger" disabled={busy || !defects.ready}>确认冻结并登记异常</Button>
+        </form>
+    </StationModal>;
+}
 
 function verifiedValue(item, saved) {
     const value = item.type === 'boolean' ? saved.text_value : itemValue(item, saved);

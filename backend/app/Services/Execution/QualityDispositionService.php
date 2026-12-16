@@ -72,7 +72,7 @@ class QualityDispositionService
     }
 
     /** The caller holds the work-order and serial locks for both preparing and consuming the signature. */
-    public function finishSignature(Request $request, SerialUnit $unit, array $data, User $actor, bool $prepare): ?array
+    public function finishSignature(Request $request, SerialUnit $unit, array $data, User $actor, bool $prepare, ?string $maxReworkOverrideReason = null): ?array
     {
         Execution::authorize($actor, Execution::QUALITY);
         $card = Execution::card($unit);
@@ -97,15 +97,21 @@ class QualityDispositionService
             'subject_type' => 'test_report', 'subject_id' => $failure->id];
         $payload = ['release' => $card->release_id, 'failure' => $failure->sha256, 'step' => $step['number'],
             'current_cycle' => Execution::stepCycle($card, $step['number']), 'station' => $failure->workstation_id, 'rule' => $rule, 'reason' => $data['reason']];
+        if (filled($maxReworkOverrideReason)) {
+            $payload['max_rework_override_reason'] = $maxReworkOverrideReason;
+        }
+        $quality = app(UnitQualityService::class);
         $signature = app(UnitQualitySignature::class);
         if ($prepare) {
+            $quality->reworkLimit($card, $actor, $maxReworkOverrideReason);
+
             return $signature->prepare($request, $actor, $subject, $payload);
         }
         $id = $signature->record($request, $actor, $subject, $payload);
         if ($id !== null) {
-            app(UnitQualityService::class)->openRework($unit, $target['number'], $step['number'], $data['reason'], $actor, [
+            $quality->openRework($unit, $target['number'], $step['number'], $data['reason'], $actor, [
                 'mode' => $rule['mode'], 'report_id' => $failure->id, 'signature_id' => $id,
-            ]);
+            ], maxReworkOverrideReason: $maxReworkOverrideReason);
             Execution::event($unit, $actor, 'test_retest_authorized', ['report_id' => $failure->id, 'run_id' => $failure->run_key,
                 'sha256' => $failure->sha256, 'cycle' => $subject['cycle'], 'signature_id' => $id,
                 'step' => $step['number'], 'target_step' => $target['number'], 'mode' => $rule['mode'], 'reason' => $data['reason']],

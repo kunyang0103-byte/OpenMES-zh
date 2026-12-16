@@ -904,7 +904,8 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                     <Input label="送货日期" type="date" value={header.delivery_date}
                         disabled={locked || busy} onChange={(event) => setHeaderField('delivery_date', event.target.value)} />
                     <Input label="直接上架库位（选填，一步入库）" list="mes-intake-bins" maxLength={100}
-                        placeholder="留空进待上架；填库位一步入库" value={defaultLocation} disabled={busy}
+                        placeholder="留空则免检物料进入待上架" value={defaultLocation} disabled={busy}
+                        hint="序列号物料即使填写库位，免检或检验放行后仍进入「待上架」，请在「扫码上架」时逐件录入 SN。"
                         onChange={(event) => { setDefaultLocation(event.target.value); writeStoredBin(event.target.value.trim()); }} />
                     <datalist id="mes-intake-bins">
                         {availableBins.map((item) => <option key={item.id ?? item.code} value={item.code}>
@@ -1099,7 +1100,7 @@ function PurchaseIntake({ version, onIntake, onViewLedger }) {
                             <span className="mes-muted mes-numeric">
                                 已勾选 {selectedRows.length} 行 · 合计实收 {qty(totalSelectedQty)} ·{' '}
                                 {defaultLocation.trim()
-                                    ? `免检物料将直接入库至「${defaultLocation.trim()}」`
+                                    ? `仅非序列号免检物料直接入库至「${defaultLocation.trim()}」。序列号件进入「待上架」后需逐件录入 SN。`
                                     : '未填库位时免检物料提交后进入「待上架」'}
                             </span>
                             <Button type="button" disabled={!selectedRows.length || stagingBusy || Boolean(manualDraft) || selectedRows.some((row) => row.received_qty === '')}

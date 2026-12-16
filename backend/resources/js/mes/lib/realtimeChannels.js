@@ -1,6 +1,6 @@
 export const MES_REALTIME_EVENT = '.mes.updated';
 export const MES_REALTIME_TOPICS = Object.freeze([
-    'wallboard', 'orders', 'quality', 'andon', 'maintenance', 'terminal',
+    'wallboard', 'orders', 'quality', 'maintenance', 'terminal',
 ]);
 
 export function mesRealtimeChannel(user, topic) {

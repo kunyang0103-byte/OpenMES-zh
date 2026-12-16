@@ -168,7 +168,7 @@ class PhaseOneFlowTest extends TestCase
         $order = app(WorkOrderPlanService::class)->create(['order_no' => 'B1-BOM', 'line_id' => $fixture['line']->id, 'quantity' => 2],
             $fixture['revisions']['A'], $fixture['users']['pmc'])['order'];
         $plan = Execution::plan($order->execution_release_id);
-        $this->assertArrayNotHasKey('supply_mode', $plan['bom'][0]);
+        $this->assertSame('factory_bind', $plan['bom'][0]['supply_mode']);
         $this->assertEquals(3, collect($plan['bom'])->firstWhere('id', $materials[2]->id)['supplier_qty']);
         $inventory = app(StepMaterials::class)->forOrder($order);
         $this->assertSame([], app(StepMaterials::class)->progress($plan, 2, null, $inventory));
@@ -241,7 +241,7 @@ class PhaseOneFlowTest extends TestCase
         DB::table('execution_boms')->insert(['product_revision_id' => $revision->id, 'source_ref' => 'BOM-TEST', 'snapshot_at' => now(),
             'materials' => Execution::json([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 1, 'step' => 1]])]);
         $design['source'] = 'erp';
-        $design['bom'] = [['key' => "m{$material->id}_s1", 'step_id' => 'operation_1']];
+        $design['bom'] = [['key' => "m{$material->id}_s1", 'step_id' => 'operation_1', 'supply_mode' => 'factory_bind']];
         $design['end_mode'] = 'semi_finished';
         $compiler = app(RouteCompiler::class);
         $this->assertSame('semi_finished', $compiler->compile($revision, $design, $engineer)['end_mode']);
@@ -277,8 +277,11 @@ class PhaseOneFlowTest extends TestCase
         $revision = $fixture['revisions']['A'];
         $engineer = $fixture['users']['engineer'];
         $compiler = app(RouteCompiler::class);
+        // An automatically bound serial part still uses the original frozen representation.
+        $fixture['material']->update(['tracking_type' => 'serial']);
+        unset($design['bom'][0]['supply_mode']);
         $legacy = $compiler->compile($revision, $design, $engineer);
-        $design['bom'][0]['supply_mode'] = 'factory_bind';
+        $this->assertArrayNotHasKey('supply_mode', $legacy['bom'][0]);
         $design += ['doc_code' => null, 'general_standards' => '', 'end_mode' => 'standard'];
         $design['steps'][1] += ['join_mode' => 'all', 'sop_media_ids' => [], 'failure_routing' => ['mode' => 'quality_review']];
         $this->assertSame($legacy, $compiler->compile($revision, $design, $engineer));

@@ -1021,17 +1021,21 @@ class MesLinesideWarehouseTest extends TestCase
         $this->patchJson(self::API.'/warehouses/'.$workshop['id'], ['scope' => 'lines', 'line_ids' => [$line3->id]])->assertForbidden();
 
         // Scope CHECK constraint remains intact after SQLite / PG17 migrations.
-        $this->expectException(QueryException::class);
-        DB::table('lineside_warehouses')->insert([
-            'tenant_id' => $this->line->tenant_id,
-            'tenant_key' => $this->line->tenant_id,
-            'line_id' => null,
-            'scope' => 'invalid_scope',
-            'code' => 'BAD-CHK',
-            'name' => '非法范围',
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
+        try {
+            DB::table('lineside_warehouses')->insert([
+                'tenant_id' => $this->line->tenant_id,
+                'tenant_key' => $this->line->tenant_id,
+                'line_id' => null,
+                'scope' => 'invalid_scope',
+                'code' => 'BAD-CHK',
+                'name' => '非法范围',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+            $this->fail('Expected CHECK constraint violation on invalid lineside warehouse scope.');
+        } catch (QueryException) {
+            $this->addToAssertionCount(1);
+        }
 
         // Foreign tenant cannot read or mutate even by known ID.
         $foreign = $this->fixture['users']['foreign'] = $this->userInOtherTenant(Execution::SUPERVISE);
@@ -1041,5 +1045,61 @@ class MesLinesideWarehouseTest extends TestCase
             $this->getJson(self::API.'/summary?lineside_warehouse_id='.$shared['id'])->assertNotFound();
             $this->patchJson(self::API.'/warehouses/'.$shared['id'], ['name' => '跨租户篡改'])->assertNotFound();
         });
+    }
+
+    public function test_bad_part_quarantine_and_cancel_post_to_workshop_shared_warehouse_with_line_attribution(): void
+    {
+        $this->fixture['users']['supervisor']->assignRole('Supervisor');
+        $workshop = $this->useFixtureRole('supervisor')->postJson(self::API.'/warehouses', [
+            'name' => '全车间坏件测试仓',
+            'scope' => 'workshop',
+            'detach_other_lines' => true,
+        ])->assertCreated()->json('data');
+
+        $order = $this->releaseOrder(2);
+        $lot = $this->stockLot('BP-SHARED-LOT');
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $vLine = $voucher->lines()->sole();
+        $url = self::WAREHOUSE."/vouchers/$voucher->id/lines/$vLine->id";
+        $transferId = $this->useFixtureRole('receiving')->postJson("$url/issue", [
+            'lot' => $lot->lot_number, 'quantity' => 2, 'reference' => 'BP-SH-ISS',
+        ])->assertOk()->json('data.execution_transfers.0.id');
+        $this->useFixtureRole('operator')->postJson("$url/receive", [
+            'lot' => $lot->lot_number, 'transfer_id' => $transferId, 'quantity' => 2,
+        ])->assertOk();
+
+        $caseId = $this->postJson('/api/mes/v1/quality/bad-parts', [
+            'work_order_id' => $order->id,
+            'material_id' => $lot->material_id,
+            'material_lot_id' => $lot->id,
+            'quantity' => 1,
+            'step' => 1,
+            'reason' => '全车间共享仓开箱坏件',
+        ])->assertCreated()->json('data.id');
+
+        $this->postJson("/api/mes/v1/quality/bad-parts/{$caseId}/quarantine-scan", [
+            'bin_code' => 'QUAR-01',
+        ])->assertOk()->assertJsonPath('data.status', 'quarantined');
+
+        $this->assertDatabaseHas('lineside_movements', [
+            'lineside_warehouse_id' => $workshop['id'],
+            'line_id' => $order->line_id,
+            'movement_type' => 'bad_part_quarantine',
+            'quantity_delta' => '-1.0000',
+            'balance_after' => '1.0000',
+        ]);
+
+        $this->postJson("/api/mes/v1/quality/bad-parts/{$caseId}/cancel", [
+            'reason' => '复核误报撤回隔离',
+        ])->assertOk()->assertJsonPath('data.status', 'cancelled');
+
+        $this->assertDatabaseHas('lineside_movements', [
+            'lineside_warehouse_id' => $workshop['id'],
+            'line_id' => $order->line_id,
+            'idempotency_key' => "bad_part_cancel:{$caseId}",
+            'movement_type' => 'bind_restore',
+            'quantity_delta' => '1.0000',
+            'balance_after' => '2.0000',
+        ]);
     }
 }

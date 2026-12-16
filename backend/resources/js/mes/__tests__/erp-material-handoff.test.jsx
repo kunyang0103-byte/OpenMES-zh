@@ -124,9 +124,12 @@ function planning({ path, method }, split = false) {
 describe('计划排产与 ERP 关联', () => {
     it('流转卡只读展示项目号和全部任务号', async () => {
         await mount(<Routes><Route path="/orders/:orderId" element={<OrderTravelerPage />} /></Routes>,
-            ['view work orders'], ({ path }) => path === '/api/mes/v1/orders/11/traveler' && json({
-                order, units: [], steps: [], route: { steps: [] }, graph: { nodes: [], edges: [] }, workstations: [],
-            }), '/orders/11');
+            ['view work orders'], ({ path }) => {
+                if (path === '/api/mes/v1/orders/11/readiness') return json({ items: [], pending_sign_count: 0 });
+                if (path === '/api/mes/v1/orders/11/traveler') return json({
+                    order, units: [], steps: [], route: { steps: [] }, graph: { nodes: [], edges: [] }, workstations: [],
+                });
+            }, '/orders/11');
         expect(container.textContent).toContain('ERP 项目号 PRJ-DEMO-01');
         jobs.forEach((job) => expect(container.textContent).toContain(`ERP 任务号 ${job}`));
         expect(button('ERP 关联')).toBeUndefined();

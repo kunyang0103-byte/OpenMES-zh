@@ -2,6 +2,8 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuthProvider } from '../lib/auth.jsx';
+import MaterialsPage from '../pages/engineering/MaterialsPage.jsx';
 import { MaterialEditForm, MaterialTypesPanel, UnitAliasesPanel } from '../pages/engineering/MaterialMasterTabs.jsx';
 
 const base = '/api/mes/v1/engineering';
@@ -12,12 +14,18 @@ const material = {
     id: 7, code: 'PLATE', name: '薄板', description: '厚度 3 毫米', unit_of_measure: 'kg',
     material_type_id: 4, tracking_type: 'batch', default_scrap_percentage: '2.50', is_active: true,
 };
+const pump = { ...material, id: 8, code: 'PUMP', name: '循环泵', tracking_type: 'serial', unit_of_measure: '台' };
+const tape = { ...material, id: 9, code: 'TAPE', name: '胶带', tracking_type: 'none', material_type_id: null, is_active: false };
 
 let root;
 let container;
 let writes;
 let queries;
 let reply;
+let grants;
+let materials;
+let categories;
+let lastPage;
 
 beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -30,15 +38,27 @@ beforeEach(() => {
     root = createRoot(container);
     writes = [];
     queries = [];
+    grants = ['execution.engineer'];
+    materials = [material, pump, tape];
+    categories = [type, shared];
+    lastPage = 1;
     reply = (body) => Response.json({ ok: true, data: body });
     vi.stubGlobal('fetch', vi.fn(async (url, options) => {
         const { pathname, searchParams } = new URL(url, 'http://mes.test');
         const method = options.method ?? 'GET';
+        if (pathname === '/api/mes/v1/me') {
+            return Response.json({ data: { user: { id: 1 }, tenant_id: 9, permissions: grants } });
+        }
         if (method === 'GET') {
             queries.push({ pathname, params: Object.fromEntries(searchParams) });
-            const data = pathname === base + '/material-types' ? [type, shared] : [alias];
+            const page = Number(searchParams.get('page'));
+            if (pathname === base + '/materials') {
+                return Response.json({ ok: true, data: materials, meta: { page, total: materials.length, last_page: lastPage } });
+            }
+            const data = pathname === base + '/material-types' ? categories : [alias];
+            const all = searchParams.get('per_page') === '100';
             return Response.json({
-                ok: true, data, meta: { page: Number(searchParams.get('page')), total: 26, last_page: 2, known_units: ['pcs', '卷'] },
+                ok: true, data, meta: { page, total: all ? data.length : 26, last_page: all ? 1 : 2, known_units: ['pcs', '卷'] },
             });
         }
         const body = options.body ? JSON.parse(options.body) : null;
@@ -58,6 +78,9 @@ function invalid(field, text) {
 }
 
 const render = (component) => act(async () => root.render(component));
+const renderPage = () => render(<AuthProvider><MaterialsPage /></AuthProvider>);
+const catalog = () => container.querySelector('table[aria-label="物料目录"]');
+const catalogQueries = () => queries.filter(({ pathname }) => pathname === base + '/materials');
 const button = (text) => [...container.querySelectorAll('button')].find((item) => item.textContent === text);
 const dialog = () => container.querySelector('dialog[open]');
 
@@ -72,6 +95,222 @@ async function submit(form, values) {
     expect(form.checkValidity()).toBe(true);
     await act(async () => form.requestSubmit());
 }
+
+async function filter(name, value) {
+    const field = container.querySelector(`[role="search"] [name="${name}"]`);
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, value);
+        field.dispatchEvent(new Event(field.tagName === 'INPUT' ? 'input' : 'change', { bubbles: true }));
+    });
+}
+
+async function check(label) {
+    const field = catalog().querySelector(`input[aria-label="${label}"]`);
+    expect(field.disabled).toBe(false);
+    await act(async () => field.click());
+}
+
+describe('物料主数据页面', () => {
+    it('默认显示目录、追溯方式和状态，切换分类及单位别名后重新读取分类', async () => {
+        await renderPage();
+        expect(container.querySelector('h1').textContent).toBe('物料主数据');
+        expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent))
+            .toEqual(['物料目录', '物料分类', '计量单位别名']);
+        expect(button('物料目录').getAttribute('aria-selected')).toBe('true');
+        expect([...catalog().querySelectorAll('th')].map((cell) => cell.textContent))
+            .toEqual(['', '物料编码与名称', '物料分类', '计量单位', '追溯方式', '状态', '操作']);
+        expect(catalog().textContent).toContain('一般件 · 批次');
+        expect(catalog().querySelector('.mes-badge--teal').textContent).toBe('核心件 · 序列号 (SN)');
+        expect(catalog().textContent).toContain('一般件 · 无需追溯');
+        expect(catalog().textContent).toContain('未分类');
+        expect(catalog().textContent).toContain('原料');
+        expect(catalog().textContent).toContain('kg');
+        await click('物料分类');
+        expect(container.querySelector('table').textContent).toContain('共享分类，只读');
+        categories = [{ ...type, name: '原材料' }];
+        await click('计量单位别名');
+        expect(container.querySelector('table').textContent).toContain('Stück→ pcs');
+        await click('物料目录');
+        expect(catalog().textContent).toContain('原材料');
+        expect(container.querySelector('[name="material_type_id"]').textContent).toContain('RAW · 原材料');
+    });
+
+    it('按服务端页码和筛选条件查询，保留未分类及停用的零值，翻页与筛选清空勾选', async () => {
+        lastPage = 2;
+        await renderPage();
+        expect(catalogQueries().map(({ params }) => params)).toEqual([{ page: '1' }]);
+        await check('全选本页物料');
+        expect(container.textContent).toContain('已选 3 种物料');
+        await click('下一页');
+        expect(catalogQueries().at(-1).params.page).toBe('2');
+        expect(catalog().querySelector('input:checked')).toBeNull();
+        await check('选择物料 PLATE');
+        await filter('q', '  薄板  ');
+        expect(catalogQueries().at(-1).params).toEqual({ page: '1', q: '薄板' });
+        expect(button('批量设为 SN 件')).toBeUndefined();
+        await filter('tracking_type', 'batch');
+        await filter('material_type_id', '0');
+        await filter('is_active', '0');
+        expect(catalogQueries().at(-1).params).toEqual({
+            page: '1', q: '薄板', tracking_type: 'batch', material_type_id: '0', is_active: '0',
+        });
+        await filter('material_type_id', '4');
+        await filter('is_active', '1');
+        await click('下一页');
+        expect(catalogQueries().at(-1).params).toEqual({
+            page: '2', q: '薄板', tracking_type: 'batch', material_type_id: '4', is_active: '1',
+        });
+        await click('清空筛选');
+        expect(catalogQueries().at(-1).params).toEqual({ page: '1' });
+    });
+
+    it('单行快捷切换只提交追溯方式并刷新目录', async () => {
+        reply = (body) => {
+            materials = [{ ...materials[0], ...body }, ...materials.slice(1)];
+            return Response.json({ data: materials[0] });
+        };
+        await renderPage();
+        await click('设为 SN 件');
+        expect(catalog().querySelector('tbody tr').textContent).toContain('核心件 · 序列号 (SN)');
+        await click('改为批次');
+        expect(catalog().querySelector('tbody tr').textContent).toContain('一般件 · 批次');
+        expect(writes).toEqual(['serial', 'batch'].map((tracking_type) => ({
+            method: 'PATCH', pathname: base + '/materials/7', body: { tracking_type },
+        })));
+        expect(catalogQueries()).toHaveLength(3);
+    });
+
+    it.each([
+        ['批量设为 SN 件', 'serial'], ['批量改为批次', 'batch'], ['批量设为无需追溯', 'none'],
+    ])('%s 只提交已选行，成功后刷新并清空选择', async (label, tracking_type) => {
+        grants = ['tab:materials'];
+        reply = (body) => Response.json({ data: { updated_count: body.material_ids.length, tracking_type } });
+        await renderPage();
+        await check('选择物料 PLATE');
+        expect(catalog().querySelector('thead input').indeterminate).toBe(true);
+        await check('选择物料 TAPE');
+        expect(container.textContent).toContain('已选 2 种物料');
+        await click(label);
+        expect(writes).toEqual([{
+            method: 'POST', pathname: base + '/materials/batch-tracking', body: { material_ids: [7, 9], tracking_type },
+        }]);
+        expect(catalogQueries()).toHaveLength(2);
+        expect(catalog().querySelector('input:checked')).toBeNull();
+        expect(button(label)).toBeUndefined();
+        expect(container.querySelector('.mes-alert--ok').textContent).toContain('已将 2 种物料');
+    });
+
+    it('批量设置失败保留勾选并显示校验信息，允许取消选择', async () => {
+        reply = () => invalid('material_ids', '部分物料不存在或不可用，请刷新后重新选择。');
+        await renderPage();
+        await check('全选本页物料');
+        await check('选择物料 PUMP');
+        await click('批量改为批次');
+        expect(writes[0].body.material_ids).toEqual([7, 9]);
+        expect(container.querySelector('[role="alert"]').textContent).toContain('部分物料不存在或不可用');
+        expect(catalog().querySelectorAll('tbody input:checked')).toHaveLength(2);
+        expect(catalogQueries()).toHaveLength(1);
+        await click('取消选择');
+        expect(catalog().querySelector('input:checked')).toBeNull();
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        await click('刷新目录');
+        expect(catalogQueries()).toHaveLength(2);
+    });
+
+    it('新建弹窗使用完整物料字段，校验失败后重试只发送创建请求', async () => {
+        await renderPage();
+        await click('新建物料');
+        expect(dialog().querySelector('h2').textContent).toBe('新建物料');
+        const form = dialog().querySelector('form');
+        expect(form.elements.unit_of_measure.value).toBe('pcs');
+        expect(form.elements.is_active.value).toBe('1');
+        reply = () => invalid('code', '该物料编码已存在。');
+        await submit(form, { code: 'PLATE', name: '螺母', material_type_id: '4', tracking_type: 'serial' });
+        expect(dialog().textContent).toContain('该物料编码已存在。');
+        expect(form.elements.name.value).toBe('螺母');
+        reply = (body) => {
+            const saved = { ...body, id: 10 };
+            materials = [...materials, saved];
+            return Response.json({ data: saved }, { status: 201 });
+        };
+        await submit(form, { code: 'NUT', default_scrap_percentage: '2.15' });
+        expect(writes.map(({ method, pathname }) => [method, pathname])).toEqual([
+            ['POST', base + '/materials'], ['POST', base + '/materials'],
+        ]);
+        expect(writes[1].body).toEqual({
+            code: 'NUT', name: '螺母', material_type_id: 4, tracking_type: 'serial', unit_of_measure: 'pcs',
+            description: '', default_scrap_percentage: '2.15', is_active: true,
+        });
+        expect(dialog()).toBeNull();
+        expect(catalog().textContent).toContain('NUT');
+    });
+
+    it('编辑弹窗回填分类和损耗率，取消时清除错误，保存后刷新列表', async () => {
+        await renderPage();
+        await click('编辑');
+        expect(dialog().querySelector('h2').textContent).toBe('编辑物料');
+        const form = dialog().querySelector('form');
+        expect(form.elements.material_type_id.value).toBe('4');
+        expect(form.elements.default_scrap_percentage.value).toBe('2.50');
+        reply = () => invalid('tracking_type', '物料追溯方式不可变更');
+        await submit(form, { name: '试制薄板', tracking_type: 'serial' });
+        expect(dialog().textContent).toContain('物料追溯方式不可变更');
+        expect(form.elements.name.value).toBe('试制薄板');
+        await click('取消');
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        await click('编辑');
+        reply = (body) => {
+            materials = [{ ...material, ...body }, pump, tape];
+            return Response.json({ data: materials[0] });
+        };
+        await submit(dialog().querySelector('form'), { name: '新薄板', is_active: '0', tracking_type: 'serial' });
+        expect(writes[1]).toMatchObject({
+            method: 'PUT', pathname: base + '/materials/7', body: { name: '新薄板', is_active: false, tracking_type: 'serial' },
+        });
+        expect(dialog()).toBeNull();
+        expect(catalog().querySelector('tbody tr').textContent).toContain('新薄板');
+        expect(catalog().querySelector('tbody tr').textContent).toContain('停用');
+    });
+
+    it('启停物料并确认删除，删除冲突在弹窗内可见', async () => {
+        await renderPage();
+        reply = () => {
+            materials = [{ ...material, is_active: !materials[0].is_active }, pump, tape];
+            return Response.json({ data: materials[0] });
+        };
+        await click('停用');
+        expect(writes[0]).toMatchObject({ method: 'POST', pathname: base + '/materials/7/toggle-active' });
+        expect(catalog().querySelector('tbody tr:first-child .mes-badge--ok')).toBeNull();
+        await click('启用');
+        expect(catalog().querySelector('tbody tr:first-child .mes-badge--ok').textContent).toBe('启用');
+        await click('删除');
+        expect(writes).toHaveLength(2);
+        reply = () => invalid('material', '该物料仍被 BOM 明细引用，无法删除，请改为停用。');
+        await click('确认删除');
+        expect(dialog().textContent).toContain('该物料仍被 BOM 明细引用');
+        expect(writes[2]).toEqual({ method: 'DELETE', pathname: base + '/materials/7', body: null });
+        reply = () => {
+            materials = [pump, tape];
+            return Response.json({ data: { id: material.id, deleted: true } });
+        };
+        await click('确认删除');
+        expect(dialog()).toBeNull();
+        expect(catalog().textContent).not.toContain(material.code);
+    });
+
+    it('质量人员可查询三个页签，不能勾选、批量修改或执行单行操作', async () => {
+        grants = ['execution.quality'];
+        await renderPage();
+        expect(catalog().textContent).toContain('一般件 · 批次');
+        for (const name of ['物料目录', '物料分类', '计量单位别名']) {
+            await click(name);
+            expect(container.querySelector('[role="search"]')).toBeTruthy();
+            expect(container.querySelector('input[type="checkbox"], tbody button')).toBeNull();
+            expect(container.textContent).not.toMatch(/新建|编辑|删除|设为 SN 件|批量/);
+        }
+        expect(writes).toHaveLength(0);
+    });
+});
 
 describe('物料主数据', () => {
     it('编辑物料时显示校验错误，重试保留输入并回传保存结果', async () => {

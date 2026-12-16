@@ -66,6 +66,10 @@ async function mount(path, handle) {
         if (url.pathname === `${api}/me`) {
             return json({ user: { id: 7 }, tenant_id: 1, roles: ['operator'], permissions: ['execution.operate', 'create work orders'] });
         }
+        if (!options.method || options.method === 'GET') {
+            if (url.pathname === `${orderPath}/readiness`) return json({ items: [], pending_sign_count: 0 });
+            if (/^\/api\/mes\/v1\/orders\/units\/\d+\/shortages$/.test(url.pathname)) return json([]);
+        }
         return handle(url, options);
     }));
     await act(async () => {

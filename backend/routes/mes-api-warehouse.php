@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\Mes\Warehouse\InventoryErpController;
+use App\Http\Controllers\Api\Mes\Warehouse\MaterialSerialSupplementController;
 use App\Http\Controllers\Api\Mes\Warehouse\MaterialVoucherController;
 use App\Http\Controllers\Api\Mes\Warehouse\OpeningStockController;
 use App\Http\Controllers\Api\Mes\Warehouse\PlanningController;
@@ -17,7 +18,7 @@ Route::prefix('api/mes/v1')
     ->withoutMiddleware([ValidateCsrfToken::class, AuthenticateSession::class, EnsurePasswordChanged::class,
         EnsureAfterSalesScope::class, HandleInertiaRequests::class])
     ->middleware(WarehouseRequestMiddleware::class)
-    ->where(array_fill_keys(['workOrder', 'receipt', 'purchaseLine', 'voucher', 'line', 'transfer', 'id', 'bin', 'document', 'run'], '[1-9][0-9]{0,15}'))
+    ->where(array_fill_keys(['workOrder', 'receipt', 'purchaseLine', 'voucher', 'line', 'transfer', 'id', 'bin', 'document', 'run', 'lot'], '[1-9][0-9]{0,15}'))
     ->group(function () {
         Route::prefix('planning')->controller(PlanningController::class)->group(function () {
             Route::get('options', 'options');
@@ -30,6 +31,12 @@ Route::prefix('api/mes/v1')
         });
 
         Route::prefix('warehouse')->group(function () {
+            Route::prefix('lots/{lot}')->controller(MaterialSerialSupplementController::class)->group(function () {
+                Route::get('serials', 'index');
+                Route::post('serials', 'store');
+                Route::get('serial-labels', 'labels');
+            });
+
             Route::prefix('receiving')->controller(ReceivingController::class)->group(function () {
                 Route::get('purchase-lines', 'purchaseLines');
                 Route::get('delivery', 'delivery');

@@ -102,10 +102,6 @@ Broadcast::channel('mes.tenant.{tenant}.{topic}', function ($user, string $tenan
             || Execution::can($user, Execution::FINAL)
             || $user->checkPermissionTo(InspectionPermissions::PERFORM)
             || $user->checkPermissionTo(InspectionPermissions::DISPOSITION),
-        'andon' => $supervises
-            || Execution::can($user, Execution::QUALITY)
-            || Execution::can($user, Execution::OPERATE)
-            || $user->checkPermissionTo('manage system settings'),
         'maintenance' => $supervises
             || Execution::can($user, Execution::ENGINEER)
             || Execution::can($user, Execution::QUALITY)

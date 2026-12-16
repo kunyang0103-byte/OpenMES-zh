@@ -329,12 +329,12 @@ describe('BOM 供料与绑定方式', () => {
         expect(container.textContent).toContain('该物料为序列号核心件，当前未要求工位逐件绑 SN。');
     });
 
-    it('试制一键归类保留工序、版本和随件数量，保存时省略默认绑码方式', async () => {
+    it('试制一键归类保留工序、版本和随件数量，保存时写入明确的绑码方式', async () => {
         const supplier = { id: 13, qty: '0', supplier_qty: '4', step_id: 'step_a', supply_mode: 'supplier_provided' };
         const legacy = { id: 14, qty: '1', step_id: 'step_a', supply_mode: 'factory_consumable' };
         const save = await mountBom([
             { id: 11, qty: '1', revision: 'A', step_id: 'step_a', supply_mode: 'factory_consumable', supplier_qty: '3' },
-            { id: 12, qty: '2', step_id: 'step_a' }, supplier, legacy,
+            { id: 12, qty: '2', step_id: 'step_a', supply_mode: 'factory_bind' }, supplier, legacy,
         ]);
         expect(container.textContent).toContain('该物料为一般件，如无需工位扫码绑码');
         expect(container.textContent).toContain('该物料为序列号核心件，当前未要求工位逐件绑 SN。');
@@ -343,7 +343,7 @@ describe('BOM 供料与绑定方式', () => {
         expect(container.textContent).toContain('逐台绑码 1 项 · 仅发料免绑码 2 项 · 供应商随件 1 项');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
-            { id: 11, qty: '1', revision: 'A', step_id: 'step_a' },
+            { id: 11, qty: '1', revision: 'A', step_id: 'step_a', supply_mode: 'factory_bind' },
             { id: 12, qty: '2', step_id: 'step_a', supply_mode: 'factory_consumable' }, supplier, legacy,
         ]);
     });
@@ -362,15 +362,15 @@ describe('BOM 供料与绑定方式', () => {
         expect(container.textContent).toContain('核心件 · SN');
         expect(container.textContent).toContain('一般件 · 批次');
         expect(container.textContent).toContain('一般件 · 免追溯');
-        expect(container.textContent).toContain('逐台绑码 2 项 · 仅发料免绑码 1 项 · 供应商随件 1 项');
-        expect(container.textContent).toContain('该物料为一般件，如无需工位扫码绑码');
+        expect(container.textContent).toContain('逐台绑码 0 项 · 仅发料免绑码 3 项 · 供应商随件 1 项');
+        expect(container.textContent).not.toContain('该物料为一般件，如无需工位扫码绑码');
         expect(container.textContent).toContain('该物料为序列号核心件，当前未要求工位逐件绑 SN。');
         await act(async () => button('按物料属性一键归类').click());
         expect(container.textContent).toContain('逐台绑码 1 项 · 仅发料免绑码 2 项 · 供应商随件 1 项');
         expect(container.textContent).not.toContain('提示：该物料');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
-            { key: 'pump', step_id: 'step_a' },
+            { key: 'pump', step_id: 'step_a', supply_mode: 'factory_bind' },
             { key: 'seal', step_id: null, supply_mode: 'factory_consumable' },
             { key: 'tape', step_id: null, supply_mode: 'factory_consumable' }, supplier,
         ]);
@@ -388,19 +388,19 @@ describe('BOM 供料与绑定方式', () => {
             { key: 'seal', step_id: 'step_a', supply_mode: 'factory_consumable', requires_line_sign: false },
         ], presetRows);
         expect(container.textContent).toContain('模板 BOM 预设：供应商随件 · 免发料免绑码');
-        expect(container.textContent).toContain('模板 BOM 预设：核心件 · 发料并逐台绑码');
+        expect(container.textContent).toContain('模板 BOM 预设：批次件 · 逐台绑批');
         expect(field('供料与绑定方式').value).toBe('factory_bind');
         await act(async () => button('按物料属性一键归类').click());
         expect(field('供料与绑定方式').value).toBe('supplier_provided');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
             { key: 'pump', step_id: 'step_a', supply_mode: 'supplier_provided' },
-            { key: 'seal', step_id: 'step_a', requires_line_sign: false },
+            { key: 'seal', step_id: 'step_a', requires_line_sign: false, supply_mode: 'factory_bind' },
             { key: 'tape', step_id: null, supply_mode: 'factory_consumable' },
         ]);
     });
 
-    it('切回 ERP 来源时只写入非默认的显式供料预设', async () => {
+    it('切回 ERP 来源时写入所有显式预设，未指定预设的行仍按属性判断', async () => {
         const save = await mountBom([], presetRows);
         await act(async () => button('基础信息').click());
         await select('BOM 来源', 'trial');
@@ -408,7 +408,7 @@ describe('BOM 供料与绑定方式', () => {
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
             { key: 'pump', step_id: null, supply_mode: 'supplier_provided' },
-            { key: 'seal', step_id: null }, { key: 'tape', step_id: null },
+            { key: 'seal', step_id: null, supply_mode: 'factory_bind' }, { key: 'tape', step_id: null },
         ]);
     });
 
@@ -459,7 +459,7 @@ describe('BOM 供料与绑定方式', () => {
         expect(container.textContent).not.toContain('路线用量最多保留三位小数');
         await act(async () => button('保存草稿').click());
         expect(save.mock.calls[0][0].design.bom).toEqual([
-            { id: 11, qty: '1.001', step_id: 'step_a' },
+            { id: 11, qty: '1.001', step_id: 'step_a', supply_mode: 'factory_bind' },
             { id: 12, qty: '2.500', step_id: null, supply_mode: 'factory_consumable' },
             { id: 13, qty: '3', step_id: null, supply_mode: 'supplier_provided' },
         ]);

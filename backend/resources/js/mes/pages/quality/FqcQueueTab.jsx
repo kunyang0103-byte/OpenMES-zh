@@ -37,22 +37,46 @@ export default function FqcQueueTab({ onChange = () => {} }) {
     const rows = (queue.data ?? []).filter((row) => !queue.loading || row.unit_id !== receipt?.unitId);
 
     function record(result) {
-        setReceipt({ ...result, sn: selected.sn, unitId: selected.unit_id, orderId: selected.work_order_id });
+        const orderId = selected.work_order_id ?? selected.order_id ?? result?.unit?.order_id ?? result?.work_order_id ?? result?.order_id ?? selected.detail?.order?.id;
+        const unitId = selected.unit_id ?? result?.unit?.id ?? result?.unit_id;
+        setReceipt({ ...result, sn: selected.sn, unitId, orderId });
         setSelected(null);
         setRevision((value) => value + 1);
         onChange();
     }
 
+    const packingPath = receipt?.orderId
+        ? `/orders/${receipt.orderId}?${new URLSearchParams({
+            ...(receipt.unitId != null ? { unit_id: String(receipt.unitId) } : {}),
+            tab: 'packing',
+        })}`
+        : null;
+
     return (
         <div className="grid gap-4">
             {receipt?.rejected && <InlineAlert tone="ok">整机 {receipt.sn} 已打回返工。</InlineAlert>}
             {receipt?.receipt?.verified && <Card title="FQC 放行签名回执" actions={<Badge tone="ok">签名已验证</Badge>}>
-                <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm mes-numeric">
-                    <dt>成品 SN</dt><dd>{receipt.sn}</dd>
-                    <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
-                    <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
-                    <dt>核验时间</dt><dd>{formatDateTime(receipt.receipt.verified_at)}</dd>
-                </dl>
+                <div className="grid gap-3">
+                    <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm mes-numeric">
+                        <dt>成品 SN</dt><dd>{receipt.sn}</dd>
+                        <dt>签名编号</dt><dd className="break-all">{receipt.receipt.id}</dd>
+                        <dt>核验方式</dt><dd>{receipt.signature?.method === 'pin' ? 'PIN' : '密码'}</dd>
+                        <dt>核验时间</dt><dd>{formatDateTime(receipt.receipt.verified_at)}</dd>
+                    </dl>
+                    <InlineAlert tone="info" title="后续流程指引">
+                        FQC 已放行，下一步请前往工单流转卡「包装与入库」完成装箱入库，再至「发运管理」扫码装车。
+                    </InlineAlert>
+                    <div className="mes-button-row">
+                        {packingPath && (
+                            <Link className="mes-button mes-button--primary" to={packingPath}>
+                                前往流转卡「包装与入库」
+                            </Link>
+                        )}
+                        <Link className={`mes-button ${packingPath ? 'mes-button--secondary' : 'mes-button--primary'}`} to="/shipping">
+                            前往发运管理
+                        </Link>
+                    </div>
+                </div>
             </Card>}
             <Card title="待 FQC 放行" actions={<Button variant="secondary" disabled={queue.loading} onClick={() => setRevision((value) => value + 1)}>刷新</Button>}>
                 {queue.loading && <p role="status">正在读取待放行整机…</p>}
@@ -277,20 +301,28 @@ function FqcChecklist({ row, onVerified }) {
     const stations = finalStep?.station_choices ?? [];
     const [station, setStation] = useState('');
     const [rejecting, setRejecting] = useState(false);
+    const [limitWarning, setLimitWarning] = useState('');
     const [error, setError] = useState('');
 
     async function reject(event) {
         event.preventDefault();
         if (rejecting || signing) return;
         const form = new FormData(event.currentTarget);
+        const override = form.get('max_rework_override_reason')?.trim();
+        if (limitWarning && !override) return;
         setRejecting(true);
         setError('');
         try {
             await api(`${QUALITY_API}/fqc/reject`, { method: 'POST', body: {
                 unit_id: row.unit_id, target_step: Number(form.get('target_step')), reason: form.get('reason').trim(),
+                ...(override && { max_rework_override_reason: override }),
             } });
             onVerified({ rejected: true });
         } catch (failure) {
+            if (failure.status === 422 && (failure.code ?? failure.details?.code) === 'MAX_REWORK_LIMIT_REACHED') {
+                setLimitWarning(failure.details?.errors?.max_rework_override_reason?.[0] || '请填写超限返工原因后重新提交。');
+                return;
+            }
             const message = qualityError(failure);
             setError(/\p{Script=Han}/u.test(message) ? message : '打回失败，请核对工序和终检状态后重试。');
         } finally {
@@ -331,6 +363,10 @@ function FqcChecklist({ row, onVerified }) {
                 {targets.length ? <form className="mt-3 grid gap-3" onSubmit={reject}>
                     <Select name="target_step" label="返工工序" options={targets} required />
                     <Input name="reason" label="打回原因" required pattern=".*\S.*" maxLength={1500} />
+                    {limitWarning && <>
+                        <InlineAlert tone="warning" title="已达到返工次数上限">{limitWarning}</InlineAlert>
+                        <Input name="max_rework_override_reason" label="超限返工原因" required pattern=".*\S.*" maxLength={1500} />
+                    </>}
                     {error && <InlineAlert tone="danger">{error}</InlineAlert>}
                     <Button type="submit" variant="danger" disabled={rejecting || Boolean(signing)}>确认打回返工</Button>
                 </form> : <p className="mes-muted">暂无可返工的已完成工序。</p>}

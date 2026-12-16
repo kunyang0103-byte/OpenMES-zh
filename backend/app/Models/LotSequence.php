@@ -18,18 +18,26 @@ class LotSequence extends Model
 
     public const RESET_PERIODS = ['none', 'yearly', 'monthly', 'daily', 'hourly'];
 
-    /** What the sequence numbers: batch LOTs, or the identifiers a serialised unit carries. */
+    /** Batch LOTs and serial numbers for processes, units and materials. */
     public const PURPOSE_LOT = 'lot';
 
     public const PURPOSE_PROCESS_SERIAL = 'process_serial';
 
     public const PURPOSE_UNIT_SERIAL = 'unit_serial';
 
-    public const PURPOSES = [self::PURPOSE_LOT, self::PURPOSE_PROCESS_SERIAL, self::PURPOSE_UNIT_SERIAL];
+    public const PURPOSE_MATERIAL_SERIAL = 'material_serial';
+
+    public const PURPOSES = [
+        self::PURPOSE_LOT,
+        self::PURPOSE_PROCESS_SERIAL,
+        self::PURPOSE_UNIT_SERIAL,
+        self::PURPOSE_MATERIAL_SERIAL,
+    ];
 
     protected $fillable = [
         'name',
         'product_type_id',
+        'material_id',
         'purpose',
         'prefix',
         'suffix',
@@ -54,6 +62,11 @@ class LotSequence extends Model
     public function productType(): BelongsTo
     {
         return $this->belongsTo(ProductType::class);
+    }
+
+    public function material(): BelongsTo
+    {
+        return $this->belongsTo(Material::class);
     }
 
     /**

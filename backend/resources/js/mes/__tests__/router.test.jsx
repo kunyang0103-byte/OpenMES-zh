@@ -42,6 +42,27 @@ async function find(selector) {
 }
 
 describe('MES navigation', () => {
+    it.each(['execution.engineer', 'execution.quality', 'tab:materials'])('在工艺与主数据下直接打开物料主数据（%s）', async (grant) => {
+        await mount('/mes/engineering/materials', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
+            ? { user: { id: 1, account_type: 'user' }, permissions: [grant] }
+            : [] }) });
+        expect((await find('main h1')).textContent).toBe('物料主数据');
+        const link = await find('.mes-sidebar a[href="/mes/engineering/materials"][aria-current="page"]');
+        expect(link.textContent).toBe('物料主数据');
+        expect(link.closest('.mes-nav-group').querySelector('button').title).toBe('工艺与主数据');
+        expect((await find('main [role="tab"][aria-selected="true"]')).textContent).toBe('物料目录');
+        expect(fetch.mock.calls.some(([path]) => path.startsWith('/api/mes/v1/engineering/materials?'))).toBe(true);
+    });
+
+    it.each([['user', 'tab:production'], ['workstation', '*']])('无物料读取权限的 %s 不显示入口也不发起目录请求', async (account_type, grant) => {
+        await mount('/mes/engineering/materials', [], { fetcher: async () => Response.json({
+            data: { user: { id: 1, account_type }, permissions: [grant] },
+        }) });
+        expect((await find('main .mes-alert')).textContent).toContain('无权访问');
+        expect(container.querySelector('nav a[href="/mes/engineering/materials"]')).toBeNull();
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
     it.each(['execution.operate', 'execution.material_sign', 'execution.supervise', 'view work orders',
         'create work orders', 'edit work orders', 'manage system settings'])('opens the lineside warehouse for %s', async (grant) => {
         await mount('/mes/lineside', [], { fetcher: async (path) => Response.json({ data: path === '/api/mes/v1/me'
@@ -146,7 +167,7 @@ describe('MES navigation', () => {
         expect(breadcrumb.querySelector('a')).toBeNull();
     });
 
-    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/settings', '/mes/andon', '/mes/maintenance', '/mes/connectivity'])('keeps After Sales out of %s with overlapping grants', async (path) => {
+    it.each(['/mes/terminal', '/mes/wallboard', '/mes/engineering/routes/12', '/mes/engineering/materials', '/mes/settings', '/mes/maintenance', '/mes/connectivity'])('keeps After Sales out of %s with overlapping grants', async (path) => {
         await mount(path, ['*', 'trace.after-sales'], { role: ['Admin', 'After Sales'] });
         expect((await find('.mes-alert')).textContent).toContain('无权访问');
         expect(window.location.pathname).toBe(path);
@@ -165,7 +186,6 @@ describe('MES navigation', () => {
     });
 
     it.each([
-        ['/mes/andon', 'Operator', 'execution.operate', '安灯与停线'],
         ['/mes/maintenance', 'Engineer', 'execution.engineer', '工装与校准维保'],
     ])('opens %s with the corresponding permission', async (path, role, permission, heading) => {
         const permissions = [permission];

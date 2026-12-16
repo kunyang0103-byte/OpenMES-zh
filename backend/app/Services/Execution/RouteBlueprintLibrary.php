@@ -9,6 +9,7 @@ use App\Models\ProductRevision;
 use App\Models\User;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
+use App\Services\Material\BomService;
 use Illuminate\Support\Collection;
 use Illuminate\Validation\ValidationException;
 
@@ -64,8 +65,7 @@ class RouteBlueprintLibrary
             ? Workstation::active()->where('line_id', $line->id)->with('executionCapabilities')->orderBy('id')->get()
             : collect();
         $capabilities = WorkstationType::availableTo($actor->tenant_id)->active()->get()->keyBy('id');
-        [$source, $bom] = $this->bom($blueprint, $revision, $actor, $previous);
-        $bindingSteps = array_column(array_filter($bom, Execution::requiresMaterialBinding(...)), 'step_id');
+        [$source, $bom, $bindingSteps] = $this->bom($blueprint, $revision, $actor, $previous);
         $steps = [];
         $edges = [];
         $versions = $this->actionVersions($actor);
@@ -313,27 +313,40 @@ class RouteBlueprintLibrary
         [$reference, $erp] = RouteCompiler::erpRows($revision);
         $samples = array_column($blueprint['bom'], null, 'code');
         $prior = array_column($previous['bom'] ?? [], null, 'key');
+        $presets = $revision->processTemplate->bomItems()->whereNotNull('material_id')->pluck('supply_mode', 'material_id');
+        $rows = $bindingSteps = [];
         if ($reference !== null) {
             $steps = array_column($blueprint['steps'], 'id');
-            $rows = [];
+            $tracking = Material::where('tenant_id', $actor->tenant_id)->whereIn('id', array_column($erp, 'id'))->pluck('tracking_type', 'id');
             foreach ($erp as $row) {
                 $assignment = $prior[$row['key']] ?? [];
                 $step = $assignment['step_id'] ?? $samples[$row['code']]['step_id'] ?? null;
+                $mode = $assignment['supply_mode'] ?? $presets->get($row['id']);
                 $rows[] = ['key' => $row['key'], 'step_id' => in_array($step, $steps, true) ? $step : null,
-                    ...array_intersect_key($assignment, array_flip(['supply_mode', 'supplier_qty', 'qty', 'requires_line_sign']))];
+                    ...($mode === null ? [] : ['supply_mode' => $mode]),
+                    ...array_intersect_key($assignment, array_flip(['supplier_qty', 'qty', 'requires_line_sign']))];
+                // Match the compiler's automatic mode without turning it into a saved override.
+                if (($mode ?? $row['supply_mode'] ?? BomService::defaultSupplyMode($tracking->get($row['id']))) === 'factory_bind') {
+                    $bindingSteps[] = $step;
+                }
             }
 
-            return ['erp', $rows];
+            return ['erp', $rows, $bindingSteps];
         }
 
-        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->whereIn('code', array_keys($samples))->pluck('id', 'code');
-        $rows = [];
+        $materials = Material::where('tenant_id', $actor->tenant_id)->active()->whereIn('code', array_keys($samples))
+            ->get(['id', 'code', 'tracking_type'])->keyBy('code');
         foreach ($blueprint['bom'] as $sample) {
             $step = $sample['step_id'];
-            $rows[] = ['key' => $step, 'id' => $materials->get($sample['code']), 'step_id' => $step, 'qty' => $sample['qty'],
-                'supply_mode' => 'factory_bind'];
+            $material = $materials->get($sample['code']);
+            $mode = $prior[$step]['supply_mode'] ?? $presets->get($material?->id);
+            $rows[] = ['key' => $step, 'id' => $material?->id, 'step_id' => $step, 'qty' => $sample['qty'],
+                ...($mode === null ? [] : ['supply_mode' => $mode])];
+            if (($mode ?? BomService::defaultSupplyMode($material?->tracking_type)) === 'factory_bind') {
+                $bindingSteps[] = $step;
+            }
         }
 
-        return ['trial', $rows];
+        return ['trial', $rows, $bindingSteps];
     }
 }

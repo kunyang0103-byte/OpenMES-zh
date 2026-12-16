@@ -15,6 +15,7 @@ import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
 import ErpOrderBadges from '../../components/ErpOrderBadges.jsx';
+import LotSerialSupplementModal from './LotSerialSupplementModal.jsx';
 
 const warehouse = `${MES_API}/warehouse`;
 const vouchers = `${warehouse}/vouchers`;
@@ -262,7 +263,13 @@ function IssueSerials({ requirement, value, onChange, compact = false }) {
     </>;
 }
 
-function ScanForm({ entry, voucher, onSaved, approvalNames }) {
+function SupplementButton({ line, lot, quantity, onSupplement }) {
+    if (!lot || !needsSerialCheck(line, lot)) return null;
+    if (!(Number(lot.serial_deficit) > 0 || Number(lot.free_serial_count) < Math.max(1, Number(quantity || 1)))) return null;
+    return <Button variant="secondary" onClick={() => onSupplement(lot.id)}>去补录本批零件 SN</Button>;
+}
+
+function ScanForm({ entry, voucher, onSaved, approvalNames, onSupplement }) {
     const { user } = useAuth();
     const [reference] = useState(newOperationId);
     const [lot, setLot] = useState('');
@@ -379,12 +386,12 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
         {issuing && line.requires_line_sign === false && <InlineAlert tone="info">该物料已设为免产线签收，仓库确认发料后将自动签收并可供产线直接投用。</InlineAlert>}
         {!issuing && <p className="mes-muted">请由与发料人不同的产线人员扫码并核对实收数量。</p>}
         <fieldset className="mes-form" disabled={busy}>
-            {issuing && <div className="mes-button-row" aria-label="可发料批次">
+            {issuing && <div className={available.length ? 'mes-button-row' : 'mes-form'} aria-label="可发料批次">
                 {available.map((row) => <Button key={row.id} variant={lot === row.lot_number ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot_number)}>
                     <span className="mes-numeric">{row.lot_number}{row.warehouse_code ? ` · ${row.warehouse_code}` : ''} · {qty(row.quantity_available)}</span>
                     {needsSerialCheck(line, row) && <span>{row.free_serial_count > 0 ? `已录 SN ${row.free_serial_count}` : '缺 SN'}</span>}
                 </Button>)}
-                {!available.length && <p className="mes-muted">当前没有可用的放行批次。</p>}
+                {!available.length && <InlineAlert tone="warning" title="当前没有可用的放行批次">所有启用原料/混合仓暂无可用放行批次；若刚完成来料收货，请先确认已完成 IQC 放行与上架。</InlineAlert>}
             </div>}
             {!issuing && <div className="mes-button-row" aria-label="待签收批次">
                 {transfers.map((row) => <Button key={row.id} variant={transfer?.id === row.id ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot, row)}>
@@ -420,6 +427,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
             <Input label={issuing ? '本次发料数量' : '实点签收数量'} name="scan-quantity" type="number" required min={issuing ? '0.0001' : '0'} step="0.0001"
                 max={issuing ? maximumIssue : transfer?.quantity} value={amount} onChange={(event) => { setAmount(event.target.value); setClamped(false); setError(''); }} />
             {requirement && <IssueSerials requirement={requirement} value={serialText} onChange={(value) => { setSerialText(value); setError(''); }} />}
+            {issuing && <SupplementButton line={line} lot={selectedLot} quantity={amount} onSupplement={onSupplement} />}
             {short && <InlineAlert tone="warning" title="实收短缺">
                 <span className="mes-numeric">发 {qty(transfer.quantity)} / 实收 {qty(amount)} / 差异 {qty(Number(transfer.quantity) - Number(amount))}</span>
             </InlineAlert>}
@@ -454,7 +462,7 @@ function availableSets({ line, lots, lot, entry, primary }) {
     return perUnit > 0 ? Math.round(Math.min(pendingIssue(line), stock) * 10000) / perUnit : 0;
 }
 
-function BatchIssueForm({ voucher, onSaved }) {
+function BatchIssueForm({ voucher, onSaved, onSupplement }) {
     const lines = voucher.lines.filter(batchEligible);
     const [batchRef] = useState(newOperationId);
     const [unitSets, setUnitSets] = useState('1');
@@ -552,6 +560,7 @@ function BatchIssueForm({ voucher, onSaved }) {
                         {!lot && <Badge tone="warning">{lots.length ? '请重新选择批次' : '暂无可用批次'}</Badge>}
                         {shortage && <Badge tone="warning">批次库存不足，仅余 {fillQty(lot.quantity_available)} {line.uom}</Badge>}
                     </div>
+                    {!lots.length && <InlineAlert tone="warning">所有启用原料/混合仓暂无可用放行批次；若刚完成来料收货，请先确认已完成 IQC 放行与上架。</InlineAlert>}
                     <Select label="发料批次" disabled={!lots.length} value={lot ? entry.lot : ''}
                         onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '', serialText: '' })}>
                         {!lot && <option value="" disabled>请选择批次</option>}
@@ -570,6 +579,7 @@ function BatchIssueForm({ voucher, onSaved }) {
                         value={entry.quantity} onChange={(event) => edit(line.id, { quantity: event.target.value, manualQty: true })} />
                     {requirement && <IssueSerials compact requirement={requirement} value={entry.serialText}
                         onChange={(serialText) => edit(line.id, { serialText })} />}
+                    <SupplementButton line={line} lot={lot} quantity={entry.quantity} onSupplement={onSupplement} />
                 </section>
             ))}
         </fieldset>
@@ -856,6 +866,7 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
     const [task, setTask] = useState(null);
     const [showPrep, setShowPrep] = useState(null);
     const [batchOpen, setBatchOpen] = useState(false);
+    const [supplementLotId, setSupplementLotId] = useState(null);
     const sync = syncLabels[voucher.erp_sync_status];
     const [notice, setNotice] = useState('');
     const [extraPage, setExtraPage] = useState(1);
@@ -1054,11 +1065,13 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
         </div>
         {prepOpen && <ErpPrepListModal voucher={voucher} initialMode={showPrep} onClose={() => setShowPrep(null)} />}
         <AnimatedDrawer open={batchOpen && canBatchIssue} size="lg" onClose={() => setBatchOpen(false)} title="按台套批量扫码发料">
-            {batchOpen && canBatchIssue && <BatchIssueForm voucher={voucher} onSaved={saved} />}
+            {batchOpen && canBatchIssue && <BatchIssueForm voucher={voucher} onSaved={saved} onSupplement={setSupplementLotId} />}
         </AnimatedDrawer>
         <AnimatedDrawer open={Boolean(scan)} size="lg" onClose={() => setScan(null)} title={scan?.action === 'issue' ? '仓库扫码发料' : '产线扫码核量签收'}>
-            {scan && <ScanForm entry={scan} voucher={voucher} onSaved={saved} approvalNames={approvalNames} />}
+            {scan && <ScanForm entry={scan} voucher={voucher} onSaved={saved} approvalNames={approvalNames} onSupplement={setSupplementLotId} />}
         </AnimatedDrawer>
+        <LotSerialSupplementModal open={Boolean(supplementLotId)} lotId={supplementLotId}
+            onClose={() => { setSupplementLotId(null); refresh(); }} />
         <AnimatedModal open={Boolean(task)} onClose={() => setTask(null)} title={commands[task?.kind]}>
             {task && <VoucherAction voucher={voucher} task={task} onSaved={saved} />}
         </AnimatedModal>

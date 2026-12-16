@@ -2,6 +2,7 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionUnitShortage;
 use App\Models\ProductRevision;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
@@ -177,6 +178,8 @@ class PreassemblyInventory
                 '过程码不属于这个预装批次的下达版本。');
             Execution::require($origin === (int) $batch->workstation_id && $handoff !== null, '本件未完成指定预装支线的工位作业。');
             Execution::qualify($actor, $handoff, $last['critical'], $last['capability_id'] ?? null);
+            // Final assembly checks open shortages first, including on a repeated handoff.
+            app(UnitProductionService::class)->verifyFinalAssembly($unit, $plan);
             if (DB::table(self::PARTS)->where('source_card_id', $card->id)->exists()) {
                 return;
             }
@@ -353,8 +356,10 @@ class PreassemblyInventory
                 $batch = $batches->get($piece->preassembly_batch_id);
                 $this->assertCompatible($batch, $feeders->get($key));
                 $sourceId = DB::table('execution_cards')->where('id', $piece->source_card_id)->value('serial_unit_id');
-                $sourceUnit = SerialUnit::lockForUpdate()->findOrFail($sourceId);
+                $sourceUnit = SerialUnit::where('tenant_id', $unit->tenant_id)->lockForUpdate()->findOrFail($sourceId);
                 $source = Execution::card($sourceUnit);
+                // Recheck the source unit against its own frozen BOM and shortages at installation.
+                app(UnitProductionService::class)->verifyFinalAssembly($sourceUnit, Execution::plan($source->release_id));
                 Execution::require($this->sourceIsGood($source, $sourceUnit) && ! MaterialLotStopService::holds($sourceUnit), '预装件来源当前未完工或已冻结。');
                 if (in_array($code, $prior, true)) {
                     continue;
@@ -419,6 +424,8 @@ class PreassemblyInventory
             ->join('serial_units as u', 'u.id', '=', 'c.serial_unit_id')->where('p.preassembly_batch_id', $batch)
             ->whereNotNull('c.completed_at')->whereNotNull('u.produced_at')
             ->whereNotIn('u.status', [SerialUnit::STATUS_BLOCKED, ...SerialUnit::TERMINAL_STATUSES])
+            ->whereNotExists(fn ($q) => $q->from('execution_unit_shortages as s')->whereColumn('s.card_id', 'c.id')
+                ->where('s.status', ExecutionUnitShortage::STATUS_OPEN))
             ->whereNotExists(fn ($q) => $q->from(self::BINDINGS.' as b')->whereColumn('b.preassembly_part_id', 'p.id'))->count();
     }
 
@@ -426,6 +433,7 @@ class PreassemblyInventory
     {
         return $card->completed_at && $unit->produced_at && $unit->status !== SerialUnit::STATUS_BLOCKED
             && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true)
+            && ! ExecutionUnitShortage::where('card_id', $card->id)->where('status', ExecutionUnitShortage::STATUS_OPEN)->exists()
             && empty($unit->extra_data['hold']) && ! Execution::holds($card)->exists() && ! Execution::openRework($card);
     }
 }

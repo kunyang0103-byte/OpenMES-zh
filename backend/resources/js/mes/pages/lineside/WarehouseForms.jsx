@@ -13,6 +13,7 @@ import { categories, filtersFrom, manualTypes, Material, options, ReadStatus, sc
 const movementTypes = {
     ...manualTypes, receive_transfer: '签收', receive_supplement: '补签', consumable_backflush: '完工倒冲',
     component_bind: '绑定耗用', bind_restore: '恢复额度', return_to_warehouse: '退料', stocktake_adjust: '盘点调平',
+    bad_part_quarantine: '坏件隔离',
 };
 const scopeChoices = [
     { value: 'workshop', label: '全车间共用（所有未单独指定的产线共享同一台账）' },

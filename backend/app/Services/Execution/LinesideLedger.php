@@ -86,14 +86,14 @@ class LinesideLedger
 
         $delta = self::quantity($entry['quantity_delta']);
         $after = self::quantity($balance->on_hand_qty)->plus($delta);
-        if ($manual && $delta->isNegative()) {
+        if (($manual && $delta->isNegative()) || $entry['movement_type'] === 'bad_part_quarantine') {
             Execution::require(! $after->isNegative(), '扣减数量不能超过线边仓现存量。');
         }
         [$column, $change] = match ($entry['movement_type']) {
             'receive_transfer', 'receive_supplement', 'opening_balance' => ['total_received_qty', $delta],
             'return_to_warehouse' => ['total_returned_qty', $delta->negated()],
             'stocktake_adjust' => ['total_adjusted_qty', $delta],
-            'component_bind', 'bind_restore', 'consumable_backflush', 'manual_consume', 'scrap_writeoff' => ['total_consumed_qty', $delta->negated()],
+            'component_bind', 'bind_restore', 'consumable_backflush', 'manual_consume', 'scrap_writeoff', 'bad_part_quarantine' => ['total_consumed_qty', $delta->negated()],
         };
         $now = now();
         $movementLineId = array_key_exists('line_id', $entry) ? $entry['line_id'] : $balance->line_id;

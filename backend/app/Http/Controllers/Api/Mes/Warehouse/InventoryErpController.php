@@ -14,6 +14,7 @@ use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\Warehouse;
 use App\Services\Erp\ErpReadSyncService;
+use App\Services\Execution\LotSerialRegistry;
 use App\Services\Quality\MaterialLotStopService;
 use DomainException;
 use Illuminate\Database\Eloquent\Builder;
@@ -36,7 +37,7 @@ class InventoryErpController extends Controller
         $receiptBins = $this->receivingBins($actor);
         $stopped = MaterialLotStopService::stoppedLots();
         $query = MaterialLot::where('tenant_id', $tenant)
-            ->with(['material' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name'),
+            ->with(['material' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name', 'tracking_type'),
                 'warehouse' => fn ($q) => $q->where('tenant_id', $tenant)->select('id', 'code', 'name'),
                 'warehouseStocks' => fn ($q) => $q->where('tenant_id', $tenant)->orderBy('warehouse_id')->orderBy('id')]);
         foreach (['warehouse_id', 'material_id'] as $field) {
@@ -59,12 +60,13 @@ class InventoryErpController extends Controller
 
         $page = $query->latest('id')->paginate($request->perPage(), page: $request->pageNumber());
         $lots = $page->getCollection();
+        $pools = app(LotSerialRegistry::class)->poolsForLots($tenant, $lots);
         $stockedBins = $receiptBins->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('r.receiving_location_id', 'l.material_lot_id');
         $bins = $this->binQuery($actor)->whereKey($stockedBins->merge($lots->map(fn ($lot) => $lot->extra_data['receiving_location_id'] ?? null))
             ->filter()->values()->all())->get(['id', 'code', 'name', 'warehouse_id', 'is_active', 'is_quarantine'])->keyBy('id');
         $held = $stopped->whereIn('l.material_lot_id', $lots->modelKeys())->pluck('l.material_lot_id')->flip();
 
-        return Json::page($page, function (MaterialLot $lot) use ($stockedBins, $bins, $held) {
+        return Json::page($page, function (MaterialLot $lot) use ($stockedBins, $bins, $held, $pools) {
             $binId = $lot->extra_data['receiving_location_id'] ?? $stockedBins->get($lot->id);
             $isHeld = $held->has($lot->id);
             $stocked = $lot->warehouseStocks->firstWhere('warehouse_id', $lot->warehouse_id);
@@ -77,6 +79,7 @@ class InventoryErpController extends Controller
                     ['id', 'warehouse_id', 'quantity', 'unit_of_measure', 'erp_synced_at']),
                 'revision' => $lot->extra_data['revision'] ?? null, 'bin_id' => $binId, 'bin' => $bins->get($binId),
                 'is_held' => $isHeld, 'on_hand_qty' => $stocked?->quantity,
+                'serial_pool' => $pools[$lot->id] ?? null,
             ];
         });
     }
@@ -306,16 +309,20 @@ class InventoryErpController extends Controller
     private function presentDocument(StockDocument $doc, ?object $voucher, ?AuditLog $manual): array
     {
         $doc->loadMissing('workOrder:id,order_no');
+        $evidence = $manual ? [
+            'erp_reference' => $manual->after_state['erp_reference'],
+            'erp_notes' => $manual->after_state['erp_notes'] ?? null,
+            'recorded_at' => $manual->created_at->toIso8601String(),
+            'recorded_by' => $manual->user_id,
+        ] : null;
 
         return [
             ...$doc->only('id', 'document_no', 'type', 'status', 'warehouse_id', 'work_order_id', 'posted_at', 'erp_reference', 'erp_synced_at'),
             'erp_status' => $doc->erp_synced_at ? 'acknowledged' : 'pending',
-            'manual_reconcile' => $manual ? [
-                'erp_reference' => $manual->after_state['erp_reference'],
-                'erp_notes' => $manual->after_state['erp_notes'],
-                'recorded_at' => $manual->created_at->toIso8601String(),
-                'recorded_by' => $manual->user_id,
-            ] : null,
+            'manual_reconciled' => $manual !== null,
+            'manual_erp_reference' => $evidence['erp_reference'] ?? null,
+            'manual_reconciled_at' => $evidence['recorded_at'] ?? null,
+            'manual_reconcile' => $evidence,
             'work_order' => $doc->workOrder?->only('id', 'order_no'),
             'voucher' => $voucher ? ['id' => $voucher->id, 'voucher_no' => $voucher->voucher_no] : null,
         ];

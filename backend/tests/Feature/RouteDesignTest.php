@@ -610,7 +610,7 @@ class RouteDesignTest extends TestCase
         $design['bom'] = [];
         $this->save($design);
         $this->assertStringContainsString('ERP BOM', $this->inspection()['errors'][0]);
-        $design['bom'] = [['key' => 'm'.$material->id.'_s1', 'step_id' => 'assembly']];
+        $design['bom'] = [['key' => 'm'.$material->id.'_s1', 'supply_mode' => 'factory_bind', 'step_id' => 'assembly']];
 
         $this->post($this->url.'/operation-templates', [
             'name' => '通用扫码安装', 'step' => $design['steps'][1],
@@ -630,7 +630,7 @@ class RouteDesignTest extends TestCase
         $this->openOrder('ROUTE-ERP');
         $plan = Execution::plan(WorkOrder::where('order_no', 'ROUTE-ERP')->sole()->execution_release_id);
         $this->assertSame('ERP-FROZEN-TEST', $plan['erp_ref']);
-        $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2]], $plan['bom']);
+        $this->assertSame([['id' => $material->id, 'code' => $material->code, 'revision' => 'A', 'qty' => 3, 'step' => 2, 'supply_mode' => 'factory_bind']], $plan['bom']);
     }
 
     public function test_basic_trial_can_start_without_quality_signoff_but_added_or_removed_test_controls_require_it(): void
@@ -957,8 +957,8 @@ class RouteDesignTest extends TestCase
         ]);
         $design['source'] = 'erp';
         $design['bom'] = [
-            ['key' => 'm'.$material->id.'_s20', 'step_id' => 'assembly'],
-            ['key' => 'm'.$material->id.'_s8', 'step_id' => 'heat'],
+            ['key' => 'm'.$material->id.'_s20', 'supply_mode' => 'factory_bind', 'step_id' => 'assembly'],
+            ['key' => 'm'.$material->id.'_s8', 'supply_mode' => 'factory_bind', 'step_id' => 'heat'],
         ];
         $this->save($design);
         $this->assertStringContainsString('工序 8 的必用 ERP 物料 '.$material->code, $this->inspection()['errors'][0]);
@@ -1115,7 +1115,7 @@ class RouteDesignTest extends TestCase
                         ['id' => 'scan_install', 'action_version_id' => $actionIds['PRESS-01'], 'depends_on' => ['confirm_label']],
                     ]],
             ],
-            'bom' => [['key' => 'bom_part', 'id' => $this->fixture['material']->id, 'step_id' => 'assembly', 'qty' => 2, 'revision' => 'A']],
+            'bom' => [['key' => 'bom_part', 'id' => $this->fixture['material']->id, 'supply_mode' => 'factory_bind', 'step_id' => 'assembly', 'qty' => 2, 'revision' => 'A']],
         ];
     }
 

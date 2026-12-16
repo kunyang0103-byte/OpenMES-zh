@@ -140,4 +140,77 @@ describe('MES API transport', () => {
         await expect(api('/\t/invalid.example/operation')).rejects.toMatchObject({ code: 'invalid_path' });
         expect(fetchMock).not.toHaveBeenCalled();
     });
+
+    it.each([
+        [403, 'FORBIDDEN', 'Permission denied.', '您没有执行此操作的权限。'],
+        [403, 'FORBIDDEN', 'You do not have permission for this operation.', '您没有执行此操作的权限。'],
+        [403, 'FORBIDDEN', 'This account cannot access planning or warehouse operations.', '当前账号无权访问计划或仓储功能。'],
+        [403, 'FORBIDDEN', 'Change your password before continuing.', '请先修改初始密码后再继续操作。'],
+        [422, 'VALIDATION_FAILED', 'The submitted data is invalid.', '提交的数据格式或内容有误，请核对后重试。'],
+        [422, 'VALIDATION_FAILED', 'Enter a valid command UUID.', '请求幂等标识格式无效，请刷新页面后重试。'],
+        [409, 'IDEMPOTENCY_MISMATCH', 'This command UUID was used for different input.', '该操作请求编号已被用于其他提交内容，请刷新后重试。'],
+        [422, 'VALIDATION_FAILED', 'The issue quantity exceeds the outstanding voucher line quantity.', '发料数量超过该行待发数量。'],
+        [422, 'VALIDATION_FAILED', 'The submitted data is invalid. (and 2 more errors)', '提交的数据格式或内容有误，请核对后重试。（另有 2 项校验错误）'],
+    ])('translates known backend English errors (%i %s) to Simplified Chinese', async (status, code, rawMessage, expectedMessage) => {
+        const fetchMock = vi.fn().mockResolvedValue(Response.json({
+            ok: false,
+            code,
+            message: rawMessage,
+            required_permissions: status === 403 ? ['execution.engineer'] : undefined,
+            errors: status === 422 ? {
+                _: ['The submitted data is invalid.'],
+                quantity: ['Enter a valid quantity with up to four decimal places.'],
+                lot: ['Scan a lot from the warehouse assigned to this voucher.'],
+            } : undefined,
+        }, { status }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const error = await api(operationURL, { method: 'POST', body: {} }).catch((failure) => failure);
+        expect(error.status).toBe(status);
+        expect(error.code).toBe(code);
+        expect(error.message).toBe(expectedMessage);
+        expect(error.details.message).toBe(expectedMessage);
+        if (status === 403) {
+            expect(error.details.required_permissions).toEqual(['execution.engineer']);
+        }
+        if (status === 422) {
+            expect(error.details.errors).toEqual({
+                _: ['提交的数据格式或内容有误，请核对后重试。'],
+                quantity: ['请输入有效数量，最多保留四位小数。'],
+                lot: ['请扫描该发料单指定仓库的批次。'],
+            });
+        }
+    });
+
+    it('translates CSRF mismatch English message when a retry still returns 419', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(Response.json({ code: 'CSRF_MISMATCH', message: 'Your session has expired. Refresh the CSRF token.' }, { status: 419 }))
+            .mockResolvedValueOnce(Response.json({ data: { csrf_token: 'fresh' } }))
+            .mockResolvedValueOnce(Response.json({ data: actor }))
+            .mockResolvedValueOnce(Response.json({ code: 'CSRF_MISMATCH', message: 'Your session has expired. Refresh the CSRF token.' }, { status: 419 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(api(operationURL, { method: 'POST' })).rejects.toMatchObject({
+            status: 419,
+            code: 'CSRF_MISMATCH',
+            message: '页面会话已过期，请刷新后重试。',
+        });
+    });
+
+    it('passes Chinese backend error messages and unknown messages through unchanged', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(Response.json({
+            ok: false,
+            code: 'VALIDATION_FAILED',
+            message: '该物料编码已存在。',
+            errors: { code: ['该物料编码已存在。'], custom: ['自定义提示信息'] },
+        }, { status: 422 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const error = await api(operationURL, { method: 'POST', body: {} }).catch((failure) => failure);
+        expect(error.message).toBe('该物料编码已存在。');
+        expect(error.details.errors).toEqual({
+            code: ['该物料编码已存在。'],
+            custom: ['自定义提示信息'],
+        });
+    });
 });

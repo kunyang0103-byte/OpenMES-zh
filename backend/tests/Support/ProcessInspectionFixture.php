@@ -37,7 +37,7 @@ class ProcessInspectionFixture
         }
 
         return ['title' => 'Structured execution trial', 'source' => 'trial', 'line_id' => $fixture['line']->id, 'steps' => $steps,
-            'bom' => [['id' => $fixture['material']->id, 'step_id' => 'operation_1', 'qty' => 1, 'revision' => 'A']],
+            'bom' => [['id' => $fixture['material']->id, 'supply_mode' => 'factory_bind', 'step_id' => 'operation_1', 'qty' => 1, 'revision' => 'A']],
             ...($graph ? ['graph' => ['version' => 1, 'edges' => $edges]] : [])];
     }
 

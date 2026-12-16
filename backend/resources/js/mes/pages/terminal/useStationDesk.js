@@ -23,8 +23,9 @@ export default function useStationDesk() {
         displayed.current = current;
         setState(displayed.current);
     }, []);
-    const report = useCallback((message, status = 'error', code = null) => {
-        setFeedback({ message, status, code, feedbackId: ++sequence.current });
+    const report = useCallback((message, status = 'error', code = null, details) => {
+        setFeedback(message ? { message, status, code, feedbackId: ++sequence.current,
+            outcome: details?.status, shortage_diagnosis: details?.shortage_diagnosis ?? details?.job?.shortage_diagnosis } : null);
     }, []);
     const refresh = useCallback(async (afterWrite = false) => {
         if ((writing.current && !afterWrite) || document.hidden) return;
@@ -43,7 +44,10 @@ export default function useStationDesk() {
                 error: null,
                 ...(!sameSession || !session.worker || session.worker.can_operate === false ? { desk: null } : {}),
             });
-            if (!sameSession) setRetry(null);
+            if (!sameSession) {
+                setRetry(null);
+                setFeedback((previous) => previous?.shortage_diagnosis || previous?.outcome === 'completed' ? null : previous);
+            }
             if (!session.worker || session.personal_login || session.worker.can_operate === false) return;
             const prior = sameSession ? previous.desk : null;
             const focus = prior?.status === 'preparation_required' ? { unit: prior.unit, ...prior.focus } : focusOf(prior?.job);
@@ -89,13 +93,25 @@ export default function useStationDesk() {
                 if (sessionKey(expected) !== sessionKey(current)) throw new ApiError('工位或操作员已变化，请重新扫码。', { status: 409 });
             }
             const result = await perform();
-            if (apply && result && Object.hasOwn(result, 'job') && result.status !== 'choose') update({ desk: result });
+            if (apply && ['misscan_cancelled', 'completed'].includes(result?.status)) {
+                update({ desk: { ...result, job: null } });
+            } else if (apply && result && Object.hasOwn(result, 'job') && result.status !== 'choose') {
+                update({ desk: result });
+            }
             if (result?.status === 'not_ready') {
                 const blockers = (result.blockers ?? []).filter((item) => !result.message?.includes(item));
-                report([result.message || '当前还有待办，请补齐后再回扫。', ...blockers].join('\n'), 'warning');
-            } else if (result?.status === 'preparation_required') {
-                report(result.message || '请先完成工单准备。', 'warning');
-            } else if (result?.message || message) report(result?.message || message, 'success');
+                report([result.message || '当前还有待办，请补齐后再回扫。', ...blockers].join('\n'), 'warning', null, result);
+            } else if (['choose', 'sn_jit_candidate', 'preparation_required', 'inspection_held', 'warning'].includes(result?.status)
+                || String(result?.status).startsWith('rework_')
+                || result?.shortage_diagnosis?.has_pending_sign || result?.job?.shortage_diagnosis?.has_pending_sign) {
+                const prompt = {
+                    choose: '请选择扫码用途或工序。', sn_jit_candidate: '请确认核心件 SN 和批次。',
+                    preparation_required: '请先完成工单准备。',
+                };
+                report(result.message || prompt[result.status] || '请确认当前作业提示。', 'warning', null, result);
+            } else if (result?.status !== 'not_badge' && (result?.message || message)) {
+                report(result?.message || message, 'success', null, result);
+            }
             return result;
         } catch (error) {
             if ([401, 403].includes(error.status)) clearSessionCache(expected?.worker?.session_id);
@@ -104,7 +120,7 @@ export default function useStationDesk() {
                 report('暂未收到操作结果。可用原请求编号重试。');
             } else {
                 const validation = error.details?.errors && Object.values(error.details.errors).flat()[0];
-                report(validation || error.message, 'error', error.code ?? null);
+                report(validation || error.message, 'error', error.code ?? null, error.details);
             }
             return null;
         } finally {

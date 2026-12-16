@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Api;
 
+use App\Models\Line;
 use App\Models\Material;
 use App\Models\ProcessTemplate;
 use App\Models\ProductRevision;
@@ -9,6 +10,7 @@ use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\Workstation;
 use App\Services\Erp\ErpReadSyncService;
 use App\Services\Execution\Execution;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -95,7 +97,97 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         $this->assertSame(2, $this->template->bomItems()->count());
     }
 
-    public function test_published_trial_uses_frozen_rows_and_only_unique_fallback_step_names(): void
+    public function test_draft_sync_adds_missing_steps_once_and_breaks_down_repeated_materials_by_step(): void
+    {
+        $station = Workstation::factory()->create(['line_id' => Line::factory()->create(['tenant_id' => $this->tenant->id])->id]);
+        $other = Workstation::factory()->create(['line_id' => Line::factory()->create(['tenant_id' => Tenant::factory()->create()->id])->id]);
+        $this->packing->update([
+            'kind' => TemplateStep::KIND_PACKING, 'config' => ['carton_capacity' => 10], 'workstation_id' => $other->id,
+        ]);
+        $before = $this->packing->refresh()->getAttributes();
+        $shared = $this->material(['code' => 'B058001208']);
+        $single = $this->material();
+        $item = $this->template->bomItems()->create([
+            'material_id' => $shared->id, 'quantity_per_unit' => 9, 'template_step_id' => $this->assembly->id,
+            'extra_data' => ['drawing' => 'A1'],
+        ]);
+        $this->routeVersion(0, [
+            'source' => 'trial',
+            'steps' => [
+                ['id' => 'last', 'number' => 40, 'name' => '复装', 'station_id' => $other->id],
+                ['id' => 'pack', 'number' => 20, 'name' => '新包装', 'station_id' => $station->id],
+                ['id' => 'first', 'number' => 30, 'name' => '预装', 'station_id' => $station->id],
+                ['id' => 'qa', 'number' => 50, 'name' => '终检', 'station_id' => 99999999],
+            ],
+            'bom' => [
+                ['id' => $shared->id, 'step_id' => 'last', 'qty' => '0.75'],
+                ['id' => $shared->id, 'step_id' => 'first', 'qty' => 1],
+                ['id' => $shared->id, 'step_id' => 'last', 'qty' => '1.25'],
+                ['id' => $single->id, 'step_id' => 'first', 'qty' => 2],
+            ],
+        ]);
+        $this->actingAs($this->engineer);
+        $response = $this->sync(['mode' => 'replace'])->assertOk()
+            ->assertJsonPath('data.steps_created', 3)->assertJsonCount(5, 'data.steps')
+            ->assertJsonPath('data.steps.1.id', $this->packing->id)->assertJsonPath('data.steps.1.kind', 'packing')
+            ->assertJsonPath('data.steps.1.workstation_id', null)
+            ->assertJsonPath('data.steps.2.kind', 'production')->assertJsonPath('data.steps.2.workstation_id', $station->id)
+            ->assertJsonPath('data.steps.3.workstation_id', null)->assertJsonPath('data.steps.4.workstation_id', null)
+            ->assertJsonPath('data.items.0.quantity_per_unit', '3.0000')
+            ->assertJsonPath('data.items.0.template_step_id', null)->assertJsonPath('data.items.0.template_step', null)
+            ->assertJsonPath('data.items.1.snapshot_steps', []);
+        $this->assertSame([10, 20, 30, 40, 50], array_column($response->json('data.steps'), 'step_number'));
+        $this->assertSame($before, $this->packing->refresh()->getAttributes());
+        $this->assertNull($this->template->steps()->where('step_number', 40)->sole()->workstation_id);
+        $step = $this->template->steps()->where('step_number', 30)->sole();
+        $response->assertJsonPath('data.items.1.template_step_id', $step->id)
+            ->assertJsonPath('data.items.1.template_step', ['id' => $step->id, 'step_number' => 30, 'name' => '预装']);
+        $breakdown = [
+            ['step_number' => 30, 'step_name' => '预装', 'qty' => 1],
+            ['step_number' => 40, 'step_name' => '复装', 'qty' => 2],
+        ];
+        $this->assertEquals($breakdown, $response->json('data.items.0.snapshot_steps'));
+        $this->assertEquals(['drawing' => 'A1', 'snapshot_steps' => $breakdown], $item->refresh()->extra_data);
+        $this->assertNull($this->template->bomItems()->where('material_id', $single->id)->sole()->extra_data);
+        $this->sync()->assertOk()->assertJsonPath('data.steps_created', 0)
+            ->assertJsonPath('data.steps', $response->json('data.steps'))->assertJsonPath('data.updated', 2);
+        $this->assertSame(5, $this->template->steps()->count());
+        $this->getJson($this->bom)->assertOk()->assertJsonPath('data.0.snapshot_steps', $response->json('data.items.0.snapshot_steps'))
+            ->assertJsonPath('data.1.template_step.id', $step->id);
+    }
+
+    public function test_only_explicit_step_overrides_or_a_new_single_step_snapshot_clear_the_breakdown(): void
+    {
+        $part = $this->material();
+        $this->routeVersion(0, $this->trial([
+            ['id' => $part->id, 'step_id' => 'build', 'qty' => 1],
+            ['id' => $part->id, 'step_id' => 'pack', 'qty' => 2],
+        ]));
+        $foreign = TemplateStep::factory()->create(['process_template_id' => $this->makeTemplate(Tenant::factory()->create())->id]);
+        $this->actingAs($this->engineer);
+        $this->sync()->assertOk();
+        $item = $this->template->bomItems()->sole();
+        $path = $this->bom."/{$item->id}";
+        $this->patchJson($path, ['template_step_id' => $foreign->id])->assertUnprocessable()->assertJsonValidationErrors('template_step_id');
+        $this->patchJson($path, ['notes' => '保留工序'])->assertOk()->assertJsonCount(2, 'data.snapshot_steps');
+        $this->patchJson($path, ['template_step_id' => null])->assertOk()->assertJsonPath('data.snapshot_steps', []);
+        $this->assertNull($item->refresh()->extra_data);
+        $item->update(['extra_data' => ['drawing' => 'A1']]);
+        $this->sync()->assertOk()->assertJsonCount(2, 'data.items.0.snapshot_steps');
+        $this->patchJson($path, ['template_step_id' => $this->packing->id])->assertOk()
+            ->assertJsonPath('data.template_step.id', $this->packing->id)->assertJsonPath('data.snapshot_steps', []);
+        $this->assertSame(['drawing' => 'A1'], $item->refresh()->extra_data);
+        $this->sync()->assertOk()->assertJsonCount(2, 'data.items.0.snapshot_steps');
+        $this->routeVersion(1, $this->trial([]), [
+            'steps' => [['number' => 10, 'name' => '总装']],
+            'bom' => [['id' => $part->id, 'step' => 10, 'qty' => 3]],
+        ]);
+        $this->sync()->assertOk()->assertJsonPath('data.items.0.template_step_id', $this->assembly->id)
+            ->assertJsonPath('data.items.0.snapshot_steps', []);
+        $this->assertSame(['drawing' => 'A1'], $item->refresh()->extra_data);
+    }
+
+    public function test_published_trial_uses_frozen_step_numbers_even_when_existing_names_are_similar(): void
     {
         $part = $this->material(['tracking_type' => 'none']);
         $other = $this->material();
@@ -114,18 +206,39 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             ->assertJsonPath('data.trial_route_boms.0.rows.0.code', $part->code)
             ->assertJsonPath('data.trial_route_boms.0.rows.0.name', $part->name)
             ->assertJsonPath('data.trial_route_boms.0.rows.0.tracking_type', 'none');
-        $this->sync()->assertOk()->assertJsonPath('data.version', 1)->assertJsonPath('data.created', 2)
+        $result = $this->sync()->assertOk()->assertJsonPath('data.version', 1)->assertJsonPath('data.created', 2)
+            ->assertJsonPath('data.steps_created', 2)->assertJsonCount(5, 'data.steps')
             ->assertJsonPath('data.items.0.quantity_per_unit', '4.0000')->assertJsonPath('data.items.0.supply_mode', 'factory_bind')
-            ->assertJsonPath('data.items.0.template_step_id', $this->assembly->id)
-            ->assertJsonPath('data.items.1.template_step_id', null)->assertJsonPath('data.items.1.supply_mode', 'factory_consumable');
+            ->assertJsonPath('data.items.0.template_step.step_number', 110)
+            ->assertJsonPath('data.items.1.template_step.step_number', 120)->assertJsonPath('data.items.1.supply_mode', 'factory_consumable');
+        $result->assertJsonPath('data.items.0.template_step_id', $result->json('data.steps.3.id'))
+            ->assertJsonPath('data.items.1.template_step_id', $result->json('data.steps.4.id'));
         $this->sync(['version' => 0])->assertOk()->assertJsonPath('data.updated', 1)->assertJsonPath('data.items.0.quantity_per_unit', '99.0000');
         $this->sync(['version' => 1])->assertOk()->assertJsonPath('data.updated', 2)->assertJsonPath('data.items.0.quantity_per_unit', '4.0000');
+    }
+
+    public function test_unnumbered_draft_steps_only_match_unique_normalized_names(): void
+    {
+        $this->step(30, '包 装');
+        $this->routeVersion(0, [
+            'source' => 'trial',
+            'steps' => [['id' => 'build', 'name' => '总-装'], ['id' => 'pack', 'name' => '包装']],
+            'bom' => [
+                ['id' => $this->material()->id, 'step_id' => 'build', 'qty' => 1],
+                ['id' => $this->material()->id, 'step_id' => 'pack', 'qty' => 1],
+            ],
+        ]);
+        $this->actingAs($this->engineer);
+        $this->sync()->assertOk()->assertJsonPath('data.steps_created', 0)
+            ->assertJsonPath('data.items.0.template_step_id', $this->assembly->id)
+            ->assertJsonPath('data.items.1.template_step_id', null);
     }
 
     public function test_erp_inherits_live_tracking_except_for_explicit_overrides_on_original_snapshot_keys(): void
     {
         $bolt = $this->material(['tracking_type' => 'batch']);
         $part = $this->material();
+        $station = Workstation::factory()->create(['line_id' => Line::factory()->create(['tenant_id' => $this->tenant->id])->id]);
         $rows = [
             ['id' => $bolt->id, 'step' => 10, 'qty' => 2],
             ['id' => $part->id, 'step' => 20, 'qty' => 1.5],
@@ -148,9 +261,12 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
             ->assertJsonPath('data.items.1.quantity_per_unit', '1.5000')->assertJsonPath('data.items.1.template_step_id', $this->packing->id)
             ->assertJsonPath('data.items.1.supply_mode', 'factory_consumable');
         $this->routeVersion(1, ['source' => 'erp', 'bom' => [$assignment + ['supply_mode' => 'supplier_provided']]], [
+            'steps' => [['number' => 30, 'name' => '调试', 'station' => $station->id]],
             'bom' => [['id' => $part->id, 'step' => 10, 'qty' => 0, 'supply_mode' => 'supplier_provided']],
         ]);
         $this->sync(['source' => 'erp', 'version' => 0])->assertOk()->assertJsonPath('data.updated', 2)
+            ->assertJsonPath('data.steps_created', 1)->assertJsonPath('data.steps.2.step_number', 30)
+            ->assertJsonPath('data.steps.2.workstation_id', $station->id)
             ->assertJsonPath('data.items.1.supply_mode', 'supplier_provided')->assertJsonPath('data.items.1.quantity_per_unit', '1.5000');
         $this->assertEquals($rows, json_decode(DB::table('execution_boms')->where('product_revision_id', $this->revision->id)->value('materials'), true));
     }
@@ -204,6 +320,10 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         $this->assertSame($material->id, $seeded->material_id);
         $this->assertSame('3.3750', $seeded->quantity_per_unit);
         $this->assertNull($seeded->template_step_id);
+        $this->assertEquals([
+            ['step_number' => 10, 'step_name' => '总装', 'qty' => 1.125],
+            ['step_number' => 20, 'step_name' => '包装', 'qty' => 2.25],
+        ], $seeded->extra_data['snapshot_steps']);
         $this->assertNull($seeded->supply_mode);
         $this->assertSame('7.0000', $existing->refresh()->quantity_per_unit);
         $this->assertSame('factory_bind', $existing->supply_mode);
@@ -263,12 +383,16 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         $this->sync(['source' => 'erp'])->assertUnprocessable()->assertJsonPath('errors.revision_id.0', '所选产品版本没有 ERP BOM 快照。');
         $this->sync()->assertUnprocessable()->assertJsonPath('errors.version.0', '所选产品版本没有试制路线 BOM。');
         $this->routeVersion(0, $this->trial([]));
-        $this->routeVersion(1, $this->trial([]), ['steps' => [], 'bom' => [['id' => $this->material()->id, 'qty' => 0]]]);
+        $this->routeVersion(1, $this->trial([]), [
+            'steps' => [['number' => 30, 'name' => '应当回滚']],
+            'bom' => [['id' => $this->material()->id, 'step' => 30, 'qty' => 0]],
+        ]);
         foreach ([0, 1] as $version) {
             $this->sync(['mode' => 'replace', 'version' => $version])->assertUnprocessable()
                 ->assertJsonPath('errors.bom.0', '所选快照中没有可同步的有效物料行。');
         }
         $this->sync(['version' => 2])->assertUnprocessable()->assertJsonValidationErrors('version');
+        $this->assertSame(2, $this->template->steps()->count());
         $this->assertNotSoftDeleted($item);
     }
 
@@ -298,7 +422,9 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
     {
         $foreign = $this->makeTemplate(Tenant::factory()->create());
         $revision = $this->makeRevision($foreign);
-        $this->routeVersion(0, $this->trial([['id' => $this->material()->id, 'qty' => 1]]));
+        $draft = $this->trial([['id' => $this->material()->id, 'step_id' => 'test', 'qty' => 1]]);
+        $draft['steps'][] = ['id' => 'test', 'number' => 30, 'name' => '测试'];
+        $this->routeVersion(0, $draft);
         $this->sync()->assertUnauthorized();
         foreach (['tab:product_engineering' => 403, Execution::QUALITY => 200, 'tab:production' => 403] as $permission => $readStatus) {
             $this->actingAs($this->actor($permission))->getJson($this->bom.'/snapshots')->assertStatus($readStatus);
@@ -309,11 +435,13 @@ class MesTemplateBomSnapshotSyncTest extends TestCase
         ])->assertNotFound();
         $this->sync(['revision_id' => $revision->id])->assertNotFound();
         $this->assertFalse($this->template->bomItems()->exists());
+        $this->assertSame(2, $this->template->steps()->count());
+        $this->assertFalse($foreign->steps()->exists());
 
         $this->actingAs($this->actor('tab:product_engineering', Execution::QUALITY))->getJson($this->bom.'/snapshots')->assertOk();
-        $this->sync()->assertOk()->assertJsonPath('data.created', 1);
+        $this->sync()->assertOk()->assertJsonPath('data.created', 1)->assertJsonPath('data.steps_created', 1);
         $this->actingAs($this->engineer)->getJson($this->bom.'/snapshots')->assertOk();
-        $this->sync()->assertOk()->assertJsonPath('data.updated', 1);
+        $this->sync()->assertOk()->assertJsonPath('data.updated', 1)->assertJsonPath('data.steps_created', 0);
     }
 
     private function actor(string ...$permissions): User

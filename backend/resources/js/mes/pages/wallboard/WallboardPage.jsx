@@ -3,6 +3,7 @@ import { Activity, ArrowLeft, ClipboardList, Maximize, Minimize, Moon, Pause, Pl
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AnimatedDrawer, AnimatedNumber, StaggerItem, StaggerList } from '../../components/MotionPrimitives.jsx';
+import Badge from '../../components/ui/Badge.jsx';
 import Button from '../../components/ui/Button.jsx';
 import EmptyState from '../../components/ui/EmptyState.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
@@ -15,7 +16,6 @@ import { mesRealtime } from '../../lib/realtimeChannels.js';
 import JsonImportModal from './JsonImportModal.jsx';
 import ShiftHandoverTab from './ShiftHandoverTab.jsx';
 import StaffingDrawer from './StaffingDrawer.jsx';
-import WallboardAndonBanner from './WallboardAndonBanner.jsx';
 
 const decimal = (number) => number.toFixed(2);
 const percent = (number) => `${number.toFixed(1)}%`;
@@ -104,7 +104,9 @@ function LineCard({ row }) {
         </header>
         <div className="mes-tv__work"><span className="mes-tv__meta">在制工单</span>{orders.length ? orders.map((order) => (
             <span key={order.id} className="mes-tv__chip">{order.order_no}</span>
-        )) : '—'}</div>
+        )) : '—'}
+            {Number(row.open_shortages_count ?? 0) > 0 && <Badge tone="warning">欠料在制 {row.open_shortages_units} 台（{row.open_shortages_count} 项）</Badge>}
+        </div>
         <div>
             <div className="mes-tv__details"><strong>{output} / {target}</strong><span className="mes-tv__meta">合格 / 计划产量</span></div>
             <Progress value={output} max={target} label={`${line.name} 产量进度`} />
@@ -204,8 +206,6 @@ export default function WallboardPage() {
                 <Button variant="secondary" onClick={() => setModal('import')}><Upload size={16} />导入 JSON 模板</Button>
             </>}
         </div>
-        <WallboardAndonBanner key={`${user?.tenant_id ?? 'g'}:${user?.id ?? 'anon'}`} enabled={Boolean(user?.id)}
-            refreshKey={snapshot.data?.as_of} paused={paused} realtime={mesRealtime(user, 'andon')} />
         {fullscreenError && <InlineAlert tone="warning">{fullscreenError}</InlineAlert>}
         {snapshot.error && <InlineAlert tone="danger">{snapshot.error.message}</InlineAlert>}
         {snapshot.loading && !snapshot.data && <p role="status">正在读取产线数据…</p>}

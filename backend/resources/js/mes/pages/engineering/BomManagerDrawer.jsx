@@ -1,5 +1,6 @@
-import React, { Fragment, useId, useState } from 'react';
+import React, { Fragment, useId, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
+import { Link, useInRouterContext } from 'react-router-dom';
 import { api } from '../../lib/api.js';
 import { AnimatedDrawer, AnimatedTabs } from '../../components/MotionPrimitives.jsx';
 import AccessDenied from '../../components/ui/AccessDenied.jsx';
@@ -10,7 +11,7 @@ import DataTable from '../../components/ui/DataTable.jsx';
 import InlineAlert from '../../components/ui/InlineAlert.jsx';
 import Input from '../../components/ui/Input.jsx';
 import Select from '../../components/ui/Select.jsx';
-import BomCsvImportModal, { SupplyModeBadge } from './BomCsvImportModal.jsx';
+import BomCsvImportModal, { automaticSupplyHint, bindingLabel, defaultSupplyMode, SupplyModeBadge } from './BomCsvImportModal.jsx';
 import {
     ENGINEERING_API, EngineeringError, SaveActions, TrackingBadge, useEngineeringData, useEngineeringMutation, useEngineeringPermissions,
 } from './MaterialsDrawer.jsx';
@@ -26,11 +27,40 @@ const basisOptions = [
 ];
 const header = ['类型', '组件', '用量', '单位', '损耗率', '工序', '供料与绑定', '备注', '操作'];
 const supplyModeOptions = [
-    { value: '', label: '随物料属性自动（核心件绑码 / 一般件免绑码）' },
-    { value: 'factory_bind', label: '核心件 · 发料并逐台绑码' },
+    { value: 'factory_bind', label: '发料并绑定 SN 或批次' },
     { value: 'factory_consumable', label: '一般件 · 仅发料免绑码' },
     { value: 'supplier_provided', label: '供应商随件 · 免发料免绑码' },
 ];
+const emptyFilters = { search: '', tracking: '', mode: '', step: '' };
+const stepNumber = (step) => step.step_number ?? step.number;
+const stepLabel = (step) => `${stepNumber(step)} · ${step.name ?? step.step_name}`;
+const formatQty = (qty) => Number.isFinite(Number(qty)) ? String(Number(qty)) : '—';
+
+function prepareBomTable(items, materials, products, steps) {
+    const materialById = new Map(materials.map((entry) => [entry.id, entry]));
+    const productById = new Map(products.map((entry) => [entry.id, entry]));
+    const stepById = new Map(steps.map((step) => [step.id, step]));
+    const byNumber = new Map(steps.map((step) => [stepNumber(step), step]));
+    const rows = items.map((row) => {
+        const material = Boolean(row.material_id);
+        const master = material ? materialById.get(row.material_id) : productById.get(row.product_type_id);
+        const component = (material ? row.material : row.product_type) ?? master;
+        const tracking = material ? component?.tracking_type ?? master?.tracking_type : null;
+        const mode = row.supply_mode || row.effective_supply_mode || defaultSupplyMode(tracking);
+        const single = row.template_step ?? stepById.get(row.template_step_id);
+        const assigned = row.snapshot_steps?.length > 1 ? row.snapshot_steps : single ? [single] : [];
+        for (const step of assigned) {
+            if (!byNumber.has(stepNumber(step))) byNumber.set(stepNumber(step), step);
+        }
+        const stepText = assigned.length > 1
+            ? '多工序：' + assigned.map((s) => `${s.step_number} ${s.step_name}(${formatQty(s.qty)})`).join('、')
+            : single ? stepLabel(single) : '—';
+        return { row, material, master, component, tracking, mode, assigned, stepText };
+    });
+    const stepOptions = [...byNumber.values()].sort((a, b) => stepNumber(a) - stepNumber(b))
+        .map((step) => ({ value: stepNumber(step), label: stepLabel(step) }));
+    return { rows, stepOptions };
+}
 
 function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, onSave, onCancel }) {
     const [component, setComponent] = useState(() => ({
@@ -43,6 +73,12 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
     const initialType = row?.material_id ? 'material' : 'product';
     const initialId = String(row?.material_id ?? row?.product_type_id ?? '');
     const retained = component.type === initialType && component.id === initialId;
+    const keepBreakdown = retained && row?.snapshot_steps?.length > 1;
+    const tracking = current?.tracking_type ?? (retained ? row?.material?.tracking_type : null);
+    const automaticMode = defaultSupplyMode(tracking);
+    const supplyOptions = supplyModeOptions.map((option) => option.value === 'factory_bind' && tracking
+        ? { ...option, label: bindingLabel(tracking) } : option);
+    const automaticLabel = supplyOptions.find(({ value }) => value === automaticMode)?.label;
     const options = catalog.filter(({ id, is_active }) => is_active || (retained && String(id) === initialId));
     const currentLabel = row?.material?.code ?? row?.product_type?.code;
 
@@ -51,7 +87,8 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
         const fields = Object.fromEntries(new FormData(event.currentTarget));
         if (!retained) fields[material ? 'material_id' : 'product_type_id'] = Number(component.id);
         fields.supply_mode = material ? fields.supply_mode || null : null;
-        fields.template_step_id = fields.template_step_id ? Number(fields.template_step_id) : null;
+        if (fields.template_step_id === 'snapshot') delete fields.template_step_id;
+        else fields.template_step_id = fields.template_step_id ? Number(fields.template_step_id) : null;
         fields.scrap_percentage = fields.scrap_percentage || null;
         fields.notes = fields.notes.trim() || null;
         onSave(fields);
@@ -73,23 +110,29 @@ function BomItemForm({ row, materials, products, steps, canReadMaterials, busy, 
                             ...(retained && component.id && !current && currentLabel ? [{ value: component.id, label: currentLabel }] : []),
                             ...options.map(({ id, code, name, is_active }) => ({ value: id, label: `${code} · ${name}${is_active ? '' : '（已停用）'}` })),
                         ]} />
-                    {material && <TrackingBadge type={current?.tracking_type ?? (retained ? row?.material?.tracking_type : null)} />}
+                    {material && <TrackingBadge type={tracking} />}
                 </div>
-                {material && <Select label="供料与绑定方式" name="supply_mode" defaultValue={row?.supply_mode ?? ''} options={supplyModeOptions} />}
+                {material && <Select label="供料与绑定方式" name="supply_mode" defaultValue={row?.supply_mode ?? ''}
+                    options={[
+                        { value: '', label: automaticLabel ? `自动 · ${automaticLabel}` : '按物料属性自动归类' },
+                        ...supplyOptions,
+                    ]} />}
                 <Input label="用量" name="quantity_per_unit" type="number" required min="0.0001" max="99999999.9999"
                     step="0.0001" defaultValue={row?.quantity_per_unit} />
                 <Input label="计量单位" value={current?.unit_of_measure ?? ''} placeholder="取自组件主数据" readOnly />
                 <Select label="计量基准" name="per" options={basisOptions} defaultValue={row?.per ?? 'unit'} />
                 <Input label="损耗率（%）" name="scrap_percentage" type="number" min="0" max="100" step="0.01"
                     defaultValue={row?.scrap_percentage} />
-                <Select label="模板工序" name="template_step_id" defaultValue={row?.template_step_id ?? ''} options={[
+                <Select label="模板工序" name="template_step_id" defaultValue={keepBreakdown ? 'snapshot' : row?.template_step_id ?? ''} options={[
+                    ...(keepBreakdown ? [{ value: 'snapshot', label: '保留快照多工序分配' }] : []),
                     { value: '', label: '不指定工序' },
-                    ...steps.map(({ id, number, name }) => ({ value: id, label: `${number} · ${name}` })),
+                    ...steps.map((step) => ({ value: step.id, label: stepLabel(step) })),
                     ...(row?.template_step_id && !steps.some(({ id }) => id === row.template_step_id)
-                        ? [{ value: row.template_step_id, label: `工序 #${row.template_step_id}` }] : []),
+                        ? [{ value: row.template_step_id, label: row.template_step ? stepLabel(row.template_step) : `工序 #${row.template_step_id}` }] : []),
                 ]} />
                 <Input label="备注" name="notes" defaultValue={row?.notes} />
             </fieldset>
+            {material && <p className="mes-muted text-sm">{automaticSupplyHint} 可手动指定供料方式。</p>}
             <SaveActions busy={busy} onCancel={onCancel} disabled={!component.id} />
         </form>
     );
@@ -100,7 +143,7 @@ const snapshotColumns = [
     { key: 'qty', label: '用量', numeric: true },
     { key: 'step', label: '工序', value: (row) => row.step ?? row.step_id },
     { key: 'supply_mode', label: '供料与绑定', render: (row) => (
-        <SupplyModeBadge mode={row.supply_mode || (['batch', 'none'].includes(row.tracking_type) ? 'factory_consumable' : 'factory_bind')} />
+        <SupplyModeBadge mode={row.supply_mode || defaultSupplyMode(row.tracking_type)} trackingType={row.tracking_type} />
     ) },
     { key: 'revision', label: '物料版本' },
 ];
@@ -153,6 +196,7 @@ function SnapshotGroup({ title, description, snapshots, trial, onSync, disabled 
 }
 
 export default function BomManagerDrawer({ open, template, products, onClose }) {
+    const inRouter = useInRouterContext();
     const permissions = useEngineeringPermissions();
     const mutation = useEngineeringMutation();
     const tabId = useId();
@@ -164,6 +208,9 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     const [syncNotice, setSyncNotice] = useState('');
     const [selectedSnapshotKey, setSelectedSnapshotKey] = useState('');
     const [syncMode, setSyncMode] = useState('merge');
+    const [steps, setSteps] = useState(template.steps ?? []);
+    const [filters, setFilters] = useState(emptyFilters);
+    const [upgrading, setUpgrading] = useState(null);
     const path = `/templates/${template.id}/bom`;
     const bom = useEngineeringData(open ? path : null, { list: true });
     const materials = useEngineeringData(open && permissions.materialRead ? '/materials' : null, { list: true });
@@ -172,8 +219,21 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
     const selected = selectedSnapshotKey ? choices.find((entry) => snapshotKey(entry) === selectedSnapshotKey) : choices[0];
     const materialRows = materials.data ?? [];
     const components = products.filter(({ id }) => id !== template.product_type_id);
-    const steps = template.steps ?? [];
-    const editingBlocked = !permissions.productEngineering || Boolean(editor) || mutation.busy || Boolean(bom.loading && bom.data) || syncOpen;
+    const { rows, stepOptions } = useMemo(() => prepareBomTable(bom.data ?? [], materials.data ?? [], products, steps),
+        [bom.data, materials.data, products, steps]);
+    const search = filters.search.trim().toLowerCase();
+    const visible = rows.filter(({ component, tracking, mode, assigned }) => (
+        (!search || [component?.code, component?.name].some((text) => text?.toLowerCase().includes(search)))
+        && (!filters.tracking || tracking === filters.tracking)
+        && (!filters.mode || mode === filters.mode)
+        && (!filters.step || (filters.step === 'unassigned' ? !assigned.length
+            : assigned.some((step) => String(stepNumber(step)) === filters.step)))
+    ));
+    const filterField = (key) => ({
+        value: filters[key], onChange: (event) => setFilters({ ...filters, [key]: event.target.value }),
+    });
+    const blocked = Boolean(editor) || mutation.busy || Boolean(bom.loading && bom.data) || syncOpen;
+    const editingBlocked = !permissions.productEngineering || blocked;
 
     function closeSync() {
         setSyncOpen(false);
@@ -202,7 +262,10 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                 body: { source: selected.source, revision_id: selected.revision_id, version: selected.version ?? null, mode: syncMode },
             });
             const skipped = Object.values(result.skipped ?? {}).reduce((sum, count) => sum + count, 0);
-            setSyncNotice(`已从「${result.source_label ?? snapshotLabel(selected)}」同步：新增 ${result.created} 项，更新 ${result.updated} 项，移除 ${result.removed ?? 0} 项，跳过 ${skipped} 行。`);
+            if (Array.isArray(result.steps)) setSteps(result.steps);
+            setFilters(emptyFilters);
+            const added = result.steps_created ? `已补充 ${result.steps_created} 道工序。` : '';
+            setSyncNotice(`已从「${result.source_label ?? snapshotLabel(selected)}」同步：新增 ${result.created} 项，更新 ${result.updated} 项，移除 ${result.removed ?? 0} 项，跳过 ${skipped} 行。${added}`);
             closeSync();
             bom.reload();
         });
@@ -214,6 +277,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
         setEditor(null);
         setRemove(null);
         setImportOpen(false);
+        setFilters(emptyFilters);
         closeSync();
         setSyncNotice('');
         onClose();
@@ -239,6 +303,22 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
             await api(`${ENGINEERING_API}${path}/${remove.id}`, { method: 'DELETE' });
             setRemove(null);
             bom.reload();
+        });
+    }
+
+    function upgradeTracking(material) {
+        if (blocked || !permissions.materialWrite || !material?.id) return;
+        mutation.run(async () => {
+            setSyncNotice('');
+            setUpgrading(material.id);
+            try {
+                await api(`${ENGINEERING_API}/materials/${material.id}`, { method: 'PATCH', body: { tracking_type: 'serial' } });
+                setSyncNotice(`已将物料 ${material.code} 的追溯方式设为序列号 (SN)。`);
+                bom.reload();
+                materials.reload();
+            } finally {
+                setUpgrading(null);
+            }
         });
     }
 
@@ -276,6 +356,9 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                     <Button variant="secondary" disabled={editingBlocked || !permissions.routeRead}
                                         title={!permissions.productEngineering ? '需要产品工程配置权限' : !permissions.routeRead ? '需要路线查看权限' : undefined}
                                         onClick={() => openSync()}>从路线 / ERP 快照同步</Button>
+                                    {permissions.materialRead && (inRouter
+                                        ? <Link className="mes-button mes-button--secondary" to="/engineering/materials">管理物料主数据</Link>
+                                        : <a className="mes-button mes-button--secondary" href="/mes/engineering/materials">管理物料主数据</a>)}
                                 </div>
                                 {syncNotice && <InlineAlert tone="ok">{syncNotice}</InlineAlert>}
                                 {syncOpen && <form className="mes-form rounded-lg border border-teal-200 bg-teal-50/50 p-3"
@@ -305,6 +388,24 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                 <EngineeringError error={bom.error} title="读取模板 BOM" onRetry={bom.reload} />
                                 <EngineeringError error={materials.error} title="读取物料单位与编码" onRetry={materials.reload} />
                                 {editor && !editor.row && form}
+                                <fieldset className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-4" aria-label="筛选模板 BOM"
+                                    disabled={Boolean(editor) || mutation.busy}>
+                                    <Input label="搜索物料" type="search" placeholder="物料编码或名称" {...filterField('search')} />
+                                    <Select label="筛选追溯方式" {...filterField('tracking')} options={[
+                                        { value: '', label: '全部追溯方式' }, { value: 'serial', label: '序列号 (SN)' },
+                                        { value: 'batch', label: '批次' }, { value: 'none', label: '无需追溯' },
+                                    ]} />
+                                    <Select label="筛选供料方式" {...filterField('mode')} options={[
+                                        { value: '', label: '全部供料方式' }, ...supplyModeOptions,
+                                    ]} />
+                                    <Select label="筛选工序" {...filterField('step')} options={[
+                                        { value: '', label: '全部工序' }, { value: 'unassigned', label: '未指定工序' }, ...stepOptions,
+                                    ]} />
+                                </fieldset>
+                                {Object.values(filters).some(Boolean) && <div className="mes-button-row">
+                                    <small className="mes-muted" role="status">匹配 {visible.length} / {rows.length} 行</small>
+                                    <Button variant="ghost" disabled={Boolean(editor) || mutation.busy} onClick={() => setFilters(emptyFilters)}>清空筛选</Button>
+                                </div>}
                                 <div className="mes-table">
                                     <div className="mes-table__scroll" aria-busy={bom.loading}>
                                         <table aria-label="模板 BOM 明细">
@@ -312,15 +413,7 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                                 <th key={label} scope="col" className={index === 2 || index === 4 ? 'mes-table__number' : ''}>{label}</th>
                                             ))}</tr></thead>
                                             <tbody>
-                                                {(bom.data ?? []).map((row) => {
-                                                    const material = Boolean(row.material_id);
-                                                    const catalog = material ? materialRows : components;
-                                                    const component = material ? row.material : row.product_type;
-                                                    const master = catalog.find(({ id }) => id === (row.material_id ?? row.product_type_id));
-                                                    const tracking = material && (component?.tracking_type ?? master?.tracking_type);
-                                                    const mode = row.effective_supply_mode || row.supply_mode
-                                                        || (['batch', 'none'].includes(tracking) ? 'factory_consumable' : 'factory_bind');
-                                                    const step = steps.find(({ id }) => id === row.template_step_id);
+                                                {visible.map(({ row, material, master, component, tracking, mode, stepText }) => {
                                                     return (
                                                         <Fragment key={row.id}>
                                                             <tr>
@@ -329,9 +422,15 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                                                 <td className="mes-table__number">{row.quantity_per_unit}</td>
                                                                 <td>{master?.unit_of_measure ?? '—'} · {basisOptions.find(({ value }) => value === (row.per ?? 'unit'))?.label}</td>
                                                                 <td className="mes-table__number">{row.scrap_percentage}%</td>
-                                                                <td>{step ? `${step.number} · ${step.name}` : row.template_step_id ?? '—'}</td>
+                                                                <td className="min-w-32 break-words">{stepText}</td>
                                                                 <td>
-                                                                    <SupplyModeBadge mode={mode} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
+                                                                    <SupplyModeBadge mode={mode} trackingType={tracking} /> <small className="mes-muted">{row.supply_mode ? '手动' : '自动'}</small>
+                                                                    {permissions.materialWrite && row.material?.id && row.supply_mode === 'factory_bind' && tracking !== 'serial' && (
+                                                                        <Button variant="ghost" disabled={blocked} title="修改物料主数据，所有使用该物料的模板都会生效"
+                                                                            onClick={() => upgradeTracking(row.material)}>
+                                                                            {upgrading === row.material.id ? '设置中…' : '设为 SN'}
+                                                                        </Button>
+                                                                    )}
                                                                 </td>
                                                                 <td className="break-words">{row.notes ?? '—'}</td>
                                                                 <td><div className="mes-button-row">
@@ -347,9 +446,10 @@ export default function BomManagerDrawer({ open, template, products, onClose }) 
                                                         </Fragment>
                                                     );
                                                 })}
-                                                {!bom.data?.length && !bom.error && (
+                                                {!visible.length && !bom.error && (
                                                     <tr><td colSpan={header.length} className="mes-muted">
-                                                        {bom.loading ? '正在加载模板 BOM…' : '暂无模板 BOM 行。若已在工艺路线或 ERP 中维护执行 BOM，可点击「从路线 / ERP 快照同步」一键导入。'}
+                                                        {bom.loading ? '正在加载模板 BOM…' : rows.length ? '没有符合筛选条件的 BOM 行。'
+                                                            : '暂无模板 BOM 行。若已在工艺路线或 ERP 中维护执行 BOM，可点击「从路线 / ERP 快照同步」一键导入。'}
                                                     </td></tr>
                                                 )}
                                             </tbody>

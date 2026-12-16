@@ -7,7 +7,8 @@ import Badge from '../../components/ui/Badge.jsx';
 import Card from '../../components/ui/Card.jsx';
 import { AnimatedProgressBar } from '../../components/MotionPrimitives.jsx';
 import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
-import InspectionSheetPanel from './InspectionSheetPanel.jsx';
+import InspectionSheetPanel, { NgHoldModal } from './InspectionSheetPanel.jsx';
+import TerminalReworkPanel from './TerminalReworkPanel.jsx';
 import InlineTestPanel from './InlineTestPanel.jsx';
 import InlinePackagingPanel, { packagingScanMode } from './InlinePackagingPanel.jsx';
 import MaterialBindChecklist from './MaterialBindChecklist.jsx';
@@ -202,6 +203,7 @@ const gapLabels = {
 };
 
 function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScanner, packing }) {
+    const [holdOpen, setHoldOpen] = useState(false);
     const gaps = Object.entries(gapLabels).flatMap(([type, label]) => (model[type] ?? []).map((ref) => ({ ...ref, label, type })));
     const named = (ref) => {
         const sheet = model.sheets.find((sheet) => sheet.id === ref.action_id)?.parameters;
@@ -228,10 +230,11 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
                 </Pulse>
                 <div className="mes-button-row">
                     <Button variant="danger" disabled={busy || !canHold}
-                        onClick={() => request('/inspection/ng-hold', {})}>提交 NG 冻结并登记异常</Button>
+                        onClick={() => setHoldOpen(true)}>提交 NG 冻结并登记异常</Button>
                     <Button variant="secondary" onClick={openBadPart}>登记坏件</Button>
                 </div>
                 {!canHold && <p className="mes-muted">请先保存检验记录。</p>}
+                {holdOpen && canHold && <NgHoldModal {...{ job, request, busy }} close={() => setHoldOpen(false)} />}
             </>}
         {gaps.length > 0 && <InlineAlert tone="warning" title="待补齐的完工条件">
             <ul className="st-gap-list">{gaps.map((ref) => <li key={ref.type + ':' + ref.action_id + ':' + (ref.item_id ?? ref.role_type) + ':' + (ref.evidence_id ?? '')}>
@@ -249,14 +252,44 @@ function FinishBar({ job, model, busy, goToGap, request, openBadPart, focusScann
     </section>;
 }
 
+function CancelMisscan({ job, busy, action }) {
+    const [open, setOpen] = useState(false);
+    return <>
+        <Button variant="ghost" disabled={busy} onClick={() => setOpen(true)}>误扫撤销（退出本工位）</Button>
+        <StationModal open={open} title="确认撤销误扫" onClose={() => setOpen(false)}>
+            <p>确定撤销 {job.serial} 在本工位的开工记录并退出作业吗？仅限尚无作业进度的设备。</p>
+            <form className="mes-form" onSubmit={async (event) => {
+                event.preventDefault();
+                if (busy) return;
+                const reason = new FormData(event.currentTarget).get('reason').trim();
+                const result = await action('cancel_misscan', { reason: reason || null });
+                if (result?.status === 'misscan_cancelled') setOpen(false);
+            }}>
+                <label className="st-field">撤销原因（选填）<textarea name="reason" maxLength={500} /></label>
+                <Button type="submit" variant="danger" disabled={busy}>确认撤销误扫</Button>
+            </form>
+        </StationModal>
+    </>;
+}
+
 export default function TerminalJob({ job, worker, busy, action, request, refresh, materials, scans, batchScan, focusScanner,
-    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout, onResolveException }) {
+    previewUnit, packing, selection, select, pack, openBadPart, setInspectionGate, crewCheckin, crewCheckout, onResolveException,
+    openReprint, openSnEscape, openShortage, allowShortage }) {
     const [fqcOpen, setFqcOpen] = useState(false);
     const [ipqcDrafts, setIpqcDrafts] = useState({});
     const [drafts, setDrafts] = useState({});
     const [highlight, setHighlight] = useState(null);
     const [reviewAction, setReviewAction] = useState(null);
     const next = job.next;
+    const rework = ['rework_open', 'rework_handover', 'rework_claimed'].includes(job.mode);
+    const binding = {
+        job, materials, scans, busy, focusScanner, request, openSnEscape, openShortage, allowShortage,
+        canBind: next?.kind === 'material', installedComponents: job.installed_components ?? [],
+        substituteApprovals: job.substitute_approvals ?? [],
+        batchScan: (code, quantity, approval) => approval
+            ? action('material', { code, quantity, substitute_approval_id: approval }) : batchScan(code, quantity),
+        onUndoMistake: (comp) => action('unbind_mistake', { component_id: comp.id, reason: '现场误扫撤销' }),
+    };
     const model = inspectionModel(job.inspection, drafts, ipqcDrafts);
     const inspectionAction = next?.action_id && next.kind === 'inspection_sheet' ? next.action_id
         : job.mode === 'inspection_hold' ? model.ng_items[0]?.action_id ?? model.sheets[0]?.id : null;
@@ -307,11 +340,17 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
     return <Card className="st-job" as="section">
         <div className="st-heading st-job-heading">
             <div><span className="st-kicker">{job.product || job.order_no}</span><h2>{job.step_name}</h2></div>
+            <div className="mes-button-row">
+                {job.mode === 'work' && job.mine && !job.finish_requested && !job.installed_components?.length &&
+                    <CancelMisscan {...{ job, action, busy }} />}
+                {Boolean(job.unit && job.serial) && <Button variant="secondary" disabled={busy} onClick={openReprint}>补打整机标签</Button>}
+            </div>
             <div className="st-unit"><span>{job.unit ? '当前设备' : '当前工单'}</span><strong>{job.serial ?? job.order_no}</strong></div>
         </div>
         <div className="st-cockpit-grid">
             <SopDock job={job} sessionId={worker.session_id} />
-            <section className="st-work st-stack" aria-label="本站作业">
+            {rework ? <TerminalReworkPanel key={job.rework_id} {...{ job, busy, request, openBadPart, binding }} />
+                : <section className="st-work st-stack" aria-label="本站作业">
                 <h3>本站作业</h3>
                 {job.waiting && <InlineAlert tone="warning" title="作业等待">{job.waiting}</InlineAlert>}
                 {job.mode === 'start' && <InlineAlert tone="info" title="回扫整机 SN 开工"><Button onClick={focusScanner}>恢复扫码</Button></InlineAlert>}
@@ -353,12 +392,8 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                     </InlineAlert>
                     : <InlineAlert tone="info">请回扫本台实物 SN 核对或接手作业。</InlineAlert>)}
                 <CrewPanel job={job} busy={busy} crewCheckin={crewCheckin} crewCheckout={crewCheckout} />
-                {job.mine && (next?.kind === 'material' || job.installed_components?.length > 0) &&
-                    <MaterialBindChecklist {...{ materials, scans, busy, focusScanner }} canBind={next?.kind === 'material'}
-                        installedComponents={job.installed_components ?? []} substituteApprovals={job.substitute_approvals ?? []}
-                        batchScan={(code, quantity, approval) => approval
-                            ? action('material', { code, quantity, substitute_approval_id: approval }) : batchScan(code, quantity)}
-                        onUndoMistake={(comp) => action('unbind_mistake', { component_id: comp.id, reason: '现场误扫撤销' })} />}
+                {job.mine && (next?.kind === 'material' || materials.length > 0 || binding.installedComponents.length > 0) &&
+                    <MaterialBindChecklist {...binding} />}
                 {completedSheets.length > 0 && <div className="mes-button-row">
                     {completedSheets.filter((sheet) => sheet.id !== inspectionAction).map((sheet) => <Button key={sheet.id}
                         variant="secondary" aria-pressed={reviewAction === sheet.id}
@@ -381,7 +416,7 @@ export default function TerminalJob({ job, worker, busy, action, request, refres
                 <OtherActions {...{ job, busy, action }} />
                 {next?.kind === 'wait' && !packing.enabled && !shownAction && <InlineAlert tone="warning">{next.name}</InlineAlert>}
                 {Boolean(job.unit) && <FinishBar {...{ job, model, busy, goToGap, request, openBadPart, focusScanner, packing }} />}
-            </section>
+            </section>}
         </div>
     </Card>;
 }

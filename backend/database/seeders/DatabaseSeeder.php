@@ -19,6 +19,7 @@ class DatabaseSeeder extends Seeder
             MaterialTypesSeeder::class,
             DowntimeReasonsSeeder::class,
             ScrapReasonsSeeder::class,
+            ExecutionDefectCodesSeeder::class,
             LabelTemplatesSeeder::class,
             UnitAliasSeeder::class,
         ]);

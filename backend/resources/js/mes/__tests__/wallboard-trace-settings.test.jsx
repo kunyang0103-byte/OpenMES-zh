@@ -406,10 +406,7 @@ describe('工作台班报与人员设置', () => {
 describe('生产电视大屏与出勤', () => {
     it('polls both snapshots every 15 seconds and suspends polling while paused or hidden', async () => {
         vi.useFakeTimers();
-        const requests = await mount(<WallboardPage />, (url) => {
-            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
-            return ok({ ...board, as_of: new Date().toISOString() });
-        });
+        const requests = await mount(<WallboardPage />, () => ok({ ...board, as_of: new Date().toISOString() }));
         const mark = container.querySelector('.mes-tv__title .mes-tv__brand[alt="AxisOne Skip"]');
         expect(mark?.getAttribute('src')).toBe('/logo_open_mes_mark.png');
         const reads = () => requests.mock.calls.filter(([url]) => url.startsWith(`${apiRoot}/wallboard`)).length;
@@ -424,12 +421,8 @@ describe('生产电视大屏与出勤', () => {
         expect(container.querySelector('time').dateTime).not.toBe(first);
 
         await click('暂停轮询');
-        const bannerReads = () => requests.mock.calls.filter(([url]) => url === `${apiRoot}/andon/summary`).length;
-        const pausedReads = bannerReads();
-        expect(pausedReads).toBeGreaterThan(0);
         expect(reads()).toBe(4);
         await advance(30_000);
-        expect(bannerReads()).toBe(pausedReads);
         expect(reads()).toBe(4);
         await click('手动刷新');
         expect(reads()).toBe(5);
@@ -457,11 +450,7 @@ describe('生产电视大屏与出勤', () => {
         });
         setProperty(document.documentElement, 'requestFullscreen', { value: enter });
         setProperty(document, 'exitFullscreen', { value: exit });
-        const requests = await mount(<WallboardPage />, (url) => {
-            if (url === `${apiRoot}/andon/summary`) return ok({ urgent_issues: 0, active_downtimes: 0 });
-            expect(url).toBe(`${apiRoot}/wallboard`);
-            return ok(board);
-        });
+        const requests = await mount(<WallboardPage />, () => ok(board));
         const wall = container.querySelector('main');
         expect(wall.dataset.theme).toBe('dark');
         expect(wall.textContent).toContain('当日合格产量');
@@ -480,7 +469,7 @@ describe('生产电视大屏与出勤', () => {
         expect(wall.dataset.fullscreen).toBe('false');
         expect(container.querySelector('main')).toBe(wall);
         expect(container.querySelector('output').textContent).toBe('/wallboard');
-        expect(requests.mock.calls.filter(([url]) => url === `${apiRoot}/wallboard`)).toHaveLength(1);
+        expect(requests.mock.calls.map(([url]) => url)).toEqual([`${apiRoot}/me`, `${apiRoot}/wallboard`]);
     });
 
     it('previews valid and invalid rows, then commits a fresh all-valid preview', async () => {
@@ -878,6 +867,98 @@ describe('整机追溯', () => {
         expect(container.textContent).toContain('主管');
         expect(container.textContent).toContain('受控让步放行记录');
         expect(container.textContent).toContain('让步 CON-99');
+    });
+
+    it('内部序列号追溯时间线将全部高频与扩展事件键渲染为规范中文', async () => {
+        const eventCases = [
+            ['started', '单台投产'],
+            ['unit_label_prepared', '标签准备'],
+            ['unit_label_confirmed', '标签回扫确认'],
+            ['unit_label_reprint_authorized', '授权补打标签'],
+            ['label_applied', '实物贴标'],
+            ['process_serial_rebound', '重绑过程序列号'],
+            ['subassembly_registered', '部装件登记'],
+            ['unit_step_completed', '工序完工'],
+            ['production_time_start', '开始计时'],
+            ['production_time_resume', '恢复计时'],
+            ['production_time_join', '加入计时'],
+            ['production_time_takeover', '接班续计'],
+            ['production_time_finish', '完工停计'],
+            ['production_time_leave', '离岗停计'],
+            ['production_time_interrupted', '异常中断计时'],
+            ['production_time_auto_paused_idle', '空闲自动暂停计时'],
+            ['production_time_paused', '暂停计时'],
+            ['production_time_correction_requested', '发起工时补正'],
+            ['production_time_correction_future', '工时补正'],
+            ['production_time_future_action', '工时记录'],
+            ['blocked', '质量冻结'],
+            ['unblocked', '解除冻结'],
+            ['scrapped', '整机报废'],
+            ['station_action_recorded', '工位动作登记'],
+            ['terminal_label_reprint', '终端补打标签'],
+            ['terminal_ownership_transferred', '终端作业交接'],
+            ['terminal_secondary_signed', '终端次签确认'],
+            ['terminal_exception_opened', '终端异常上报'],
+            ['terminal_exception_resolved', '终端异常关闭'],
+            ['station_cosigned', '工位会签确认'],
+            ['preassembly_completed', '预装工序完工'],
+            ['stock_preassembly_received', '预装件入库'],
+            ['stock_preassembly_bound', '绑定预装件'],
+            ['stock_preassembly_removed', '拆下预装件'],
+            ['unit_shortage_authorized', '授权缺料放行'],
+            ['unit_shortage_resolved', '缺料补齐关闭'],
+            ['unit_shortage_cancelled', '撤销缺料授权'],
+            ['unit_shortage_secondary_signed', '缺料授权次签'],
+            ['bad_part_quarantined', '坏件扫码隔离'],
+            ['bad_part_disposed', '坏件处置完成'],
+            ['serial_rework_open', '发起返工'],
+            ['rework_reopened', '重开返工'],
+            ['rework_handover', '返工交接'],
+            ['rework_reassigned', '返工改派'],
+            ['rework_claim_released', '释放返工签收'],
+            ['concession_released', '受控让步放行'],
+            ['process_inspection_hold_cleared', '解除过程检验冻结'],
+            ['ipqc_hold_cleared', '解除 IPQC 冻结'],
+            ['process_inspection_release_reopened', '重开检验放行'],
+            ['inspection_self_reauthenticated', '自检身份复核'],
+            ['test_task_opened', '创建测试任务'],
+            ['test_task_started_at_instrument', '仪器开始测试'],
+            ['test_report_attached', '关联测试报告'],
+            ['test_report_reviewed', '测试报告复核'],
+            ['test_retest_authorized', '授权复测'],
+            ['enterprise_scrap_decision_recorded', '登记报废审批'],
+            ['replacement_authorized', '批准补投替代'],
+            ['replacement_launched', '补投单台上线'],
+            ['finished_receipt_reversed', '成品入库冲销'],
+            ['completed_record_corrected', '完工记录更正'],
+            ['issue_routed', '异常分派处理'],
+            ['issue_escalated', '异常升级处理'],
+            ['recovery_disposition', '拆件回收处置'],
+            ['engineering_disposition_confirmed', '工程变更处置确认'],
+            ['engineering_change_migrated', '工程变更迁移至新版本'],
+            ['engineering_change_custom', '工程变更处置'],
+        ];
+        const history = eventCases.map(([event], index) => ({
+            id: index + 1,
+            processed_at: stamp,
+            parameters: { event },
+            workstation: { name: '总装 01' },
+            operator: { name: '王师傅' },
+            result: 'ok',
+        }));
+
+        await mount(<TracePage />, (url) => {
+            expect(url).toBe(`${apiRoot}/trace/search?q=SN-EVENTS&type=serial`);
+            return ok({ type: 'serial', unit: { id: 99, sn: 'SN-EVENTS', status: 'in_production' }, history });
+        }, { path: '/trace?q=SN-EVENTS&type=serial', permissions: ['view work orders'] });
+
+        const rows = [...table('生产过程').querySelectorAll('tbody tr')];
+        expect(rows).toHaveLength(eventCases.length);
+        eventCases.forEach(([eventKey, expectedLabel], index) => {
+            const eventCell = rows[index].cells[1].textContent;
+            expect(eventCell, eventKey).toBe(expectedLabel);
+            expect(eventCell).not.toBe(eventKey);
+        });
     });
 });
 

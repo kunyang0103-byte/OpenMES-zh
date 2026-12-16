@@ -11,12 +11,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 - 解除发料跨仓锁死并开放产线参考仓配置：MES v2「产线与工位」新增默认参考原料仓可选配置（支持留空恢复「不限仓库/全厂共享」）；发料单详情显示所有启用原料/混合仓的可用批次（优先推荐参考仓并标注仓库编码），允许仓库跨仓扫码发料与批量发料。
 - 虚拟线边仓支持全车间共用与多产线共享：可在「线边仓」页面新建或切换为「全车间共用」或「指定产线共用」并支持合并既有产线，保留历史结存旧仓台账与自动归档空单线仓，流水明细新增来源产线列。
+- 固定工位新增三步刷牌指引，上岗后明文显示作业扫码内容。操作员可静音、补打整机标签、直接打开待签收物料，并可撤销尚无作业记录的误扫开工。在岗作业时的默认空闲时限延长至 120 分钟，仍受班次和授权期限约束。
+- 仓库可查看各批次的可用零件 SN 和缺口，手工补录或按物料流水规则生成 SN 并打印标签。库存对账区分「ERP 已自动同步」「人工已记凭证」和「待 ERP 回执」。
+- 核心件缺码时，固定工位可确认来源批次后现场补录并绑定，也可经授权生成标签、贴标复扫，或申请延期补码。
+- 工单齐套检查区分待产线签收、待仓库发料和库存不足。流转卡按整机显示待补物料，支持授权欠料放行、扫码补齐和取消。欠料未清时拦截终检放行、包装和发货。
+- 质量工作台新增七类缺陷编码，支持按工单、整机和在装件逐级登记坏件，开箱发现的坏件可直接关联签收批次。隔离后可上传照片、登记报废、退供或复检合格，并可选用线边已签收物料或紧急补发件复装。
+- 返工单支持工位签收、交接、登记维修、释放认领和改派，超限返工须记录原因。IPQC 平板可切换过程巡检、坏件隔离与拍照、返工复检与放行，待处理回收件可直接查看。
+- 新增独立的「物料主数据」子页面（`/engineering/materials`）及 `POST /api/mes/v1/engineering/materials/batch-tracking` 接口：支持按关键词、追溯方式、物料分类（含未分类）与启用状态筛选，并支持单行快捷切换与多选批量设为序列号（SN）/ 批次 / 无需追溯，替代原先在产品页内打开窄抽屉的操作方式。
+- 修复模板 BOM 快照同步时的工序缺失问题：`sync-from-snapshot` 自动将路线中缺失的工序补充写入 `template_steps`（保留已有工序修改）并即时刷新前端工序列表；跨多道工序的物料在 `snapshot_steps` 中记录分工序明细并在 BOM 表格中展示，手工指定单工序后自动清除旧快照分工序缓存。
+- 优化方案 A 物料绑定与追溯区分：BOM 管理与工艺路线设计器清晰区分「核心件 · 逐件绑 SN」与「批次件 · 逐台绑批」，支持模板 BOM 列表按编码/名称、追溯方式、供料方式与工序多维检索，并可在 BOM 抽屉与工艺路线面板中一键将物料主数据升级为序列号件（SN）。
 - 仓库发料新增核心件批次缺 SN 补录兜底：保留来料上架与期初登记零件序列号的同时，按单发料与批量发料对未预先录满可用零件 SN 的 `factory_bind` 序列号物料支持现场补录缺口 SN 并原子建档关联来源批次，接口返回可用 SN 池计数与历史欠码差额并在重放时校验一致。
 - 模板 BOM 与 ERP / 试制路线 BOM 快照打通：支持从「管理 BOM」或工艺路线画布一键将 ERP / 试制路线 BOM 同步回写至模板 BOM（支持合并更新与保留子产品的全量覆盖物料行），领料清单 Excel 导入时可按需勾选保存草稿同步，ERP 新导入 BOM 快照时自动回填空的模板 BOM。
 - 生产计划新增甘特排程和产能负荷视图，支持拖动工单、调整时段、确认排程冲突和撤销变更。
 - 工程人员可管理产品、版本和工艺模板的图纸与交互式 3D 模型，现场人员可在流转卡和固定工位查看工单下达时冻结的版本。
 - 流转卡支持批量导入测试台多轮 JSONL 日志。设备联网中心可配置 MQTT、Modbus 和 OPC UA 连接，管理计数器并监控工位状态。
-- 操作员可从固定工位发起安灯呼叫、登记和结束停线。主管可跟踪异常整改，大屏显示紧急告警。
 - 质量工作台新增一次通过率、不合格与报废统计，支持按日期和产线筛选，并可维护报废原因字典。
 - 工装与计量仪器台账新增校准到期提醒，支持按计划生成维保工单、记录完工和下次校准日期。
 - 生产工单支持暂停、复产和在制变更审批。主管可从大屏或设置页预览并确认班组交接班记录。
@@ -56,6 +64,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- 模板 BOM 与 ERP、试制路线采用两档默认供料方式。序列号件默认逐台绑定，批次件和无需追溯的物料默认按工单领用。保存草稿和切换 ERP 来源时保留批次件显式指定的 `factory_bind`。
 - 简化扫码流程。普通工序开工时自动记录已展示且无需确认的指导内容。回扫 SN 时若仍有待办，终端会列出缺少的物料、照片或签核，补齐后再回扫完工。
 - Step 90 等要求安全监护的多人作业工序提前核验到岗情况。录入作业或自检记录前，须有另一名具备有效资质的监护人签到，并满足最低人数要求。
 - 主管可从班报工时段一键发起补正，自动带入工序执行记录 `pass_id`、工时段编号、设备序列号、人员和起止时间，填写原因后提交给其他主管审批。
@@ -65,6 +74,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- 工艺路线画布先选择工位能力，再选择具体工位，避免切换能力后沿用不匹配的工位。
+- 点击工序连线时先确认删除，取消后保留原有依赖关系。
 - 修复 MES v2 工艺路线设计器中“工序模板”下方的四个路线配置页签被挤压隐藏、表头和状态徽标异常换行、发料队列行高不足等问题。调整 Tailwind v4 样式层级和 CSS 网格、表单分组的最小宽度，防止长内容撑开页面。优化顶栏、侧栏、抽屉和弹窗在窄屏下的布局，滚动内容时保留标题和关闭按钮。
 - 交接班后，参与录入的任一操作员均可签署自检。互检与主管签核须由不同人员完成，且均不得由自检录入人代签。终端在发起互检核验前检查检验值、照片和签名人资格。
 - 电子流转卡允许使用本人会话、密码或 PIN 互检，无工牌账号无需刷卡。终端切换检验表时关闭上一张表的签名窗口。
@@ -85,6 +96,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Supervisor throughput charts attribute completed units and recorded batch output to their production business dates.
 - Fixed station terminals preserve work scans during badge throttling, accept scan codes up to 128 characters, and debounce repeated scans within the same worker session and operation. Terminals can also refresh their CSRF token through the session.
 - Fixed 23 MES v2 execution, quality, logistics, settings, and localization issues across `/mes` and `/station-terminal`: normalized multiline `general_standards` on terminals, unblocked round-2 rework re-inspection on travelers and fixed terminals, recognized FQC-released palletized units at shipping gate, ensured `audit_logs.tenant_id` schema parity, decoupled FQC final release from upstream station/craft certs, surfaced parallel ready work orders in terminal waiting queues, replaced legacy traveler packaging jumps with native MES v2 inline carton/pallet operations, added workstation qualification management and user dropdowns in `/mes/settings`, aligned cross-midnight business-date KPIs and wallboard denominators/shift filters, localized error messages and defaulted fresh Chinese deployments to `zh-CN`, exposed internal trace inspection photo streaming, and fixed cross-page query params, toast positioning, and onboarding login redirects under `MES_UI_DEFAULT=mes`.
+
+### Removed
+
+- 下线 MES v2 安灯与停线管理（Andon / Downtime）入口、固定工位操作、接口及对应实时频道。
 
 ## [0.30.0] - 2026-11-30
 

@@ -2,6 +2,8 @@
 
 namespace App\Services\Execution;
 
+use App\Models\ExecutionStationException;
+use App\Models\ExecutionUnitShortage;
 use App\Models\SerialUnit;
 use App\Models\StationTerminal;
 use App\Models\User;
@@ -270,9 +272,24 @@ class StationAssignments
             ->update(['released_at' => now()]);
     }
 
+    public function hasExceptionOrShortage(SerialUnit $unit, object $card, array $step, bool $includeResolvedExceptions = false): bool
+    {
+        $key = $this->key($card, $step);
+
+        // Station exceptions identify the card by its serial unit.
+        return ExecutionStationException::where('tenant_id', $unit->tenant_id)->where('serial_unit_id', $unit->id)
+            ->where('step_no', $key['step_no'])->where('cycle', $key['cycle'])
+            ->when(! $includeResolvedExceptions, fn ($q) => $q->where('status', ExecutionStationException::STATUS_OPEN))->exists()
+            || ExecutionUnitShortage::where('tenant_id', $unit->tenant_id)->where($key)
+                ->where('status', '!=', ExecutionUnitShortage::STATUS_CANCELLED)->exists();
+    }
+
     public function returnBlocker(SerialUnit $unit, object $card, array $step, object $claim): ?string
     {
         $key = $this->key($card, $step);
+        if ($this->hasExceptionOrShortage($unit, $card, $step)) {
+            return '本轮工序存在未解除的工位异常或未撤销的欠料记录，不能退回待领。';
+        }
         if (DB::table('execution_tests')->where($key)->exists() || DB::table('execution_ipqc')->where($key)->exists()
             || DB::table(ProcessInspectionService::RESULTS)->where($key)->exists()
             || DB::table(ProcessInspectionService::EVIDENCE)->where($key)->exists()
@@ -297,13 +314,14 @@ class StationAssignments
         return null;
     }
 
-    public function returnUnused(SerialUnit $unit, object $card, array $step, int $station, User $actor, string $reason): void
+    public function returnUnused(SerialUnit $unit, object $card, array $step, int $station, User $actor, string $reason, bool $managerOverride = false): bool
     {
         Execution::require(isset($step['stations']), '该工序按旧版固定工位执行。');
         Execution::require(trim($reason) !== '', '退回待领必须填写原因。');
-        $a = DB::table('execution_station_claims')->where($this->key($card, $step))->whereNull('released_at')->first();
-        Execution::require($a && (int) $a->workstation_id === $station
-            && ((int) $a->claimed_by === $actor->id || Execution::can($actor, Execution::SUPERVISE)), '仅原认领人或具备权限的主管可在实际工位退回。');
+        $a = DB::table('execution_station_claims')->where($this->key($card, $step))->whereNull('released_at')->lockForUpdate()->first();
+        $manager = $managerOverride && (Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY));
+        Execution::require($a && (int) $a->workstation_id === $station && ((int) $a->claimed_by === $actor->id || $manager),
+            '仅原认领人、主管或获准释放返工签收的质量人员可在实际工位退回。');
         $blocker = $this->returnBlocker($unit, $card, $step, $a);
         Execution::require($blocker === null, $blocker ?? '');
         app(TestReportService::class)->cancelUnused($unit, $card, $step, $actor);
@@ -311,5 +329,7 @@ class StationAssignments
         DB::table('execution_station_claims')->where('id', $a->id)->delete();
         Execution::event($unit, $actor, 'station_returned', ['step' => $step['number'], 'cycle' => $a->cycle,
             'claimed_by' => $a->claimed_by, 'reason' => trim($reason)], $station);
+
+        return true;
     }
 }

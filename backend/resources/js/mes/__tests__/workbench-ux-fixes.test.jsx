@@ -134,10 +134,13 @@ it.each([false, true])('删除图片结果为 %s 时仅成功后解绑，取消�
 });
 
 async function mountPage(path, fetcher, role = 'Operator') {
-    vi.stubGlobal('fetch', vi.fn(async (url, options) => url.endsWith('/me')
-        ? ok({ user: { id: 1, badge_assigned: false }, tenant_id: 1, roles: [role],
-            permissions: ['execution.engineer', 'execution.supervise', 'execution.quality'] })
-        : fetcher(url, options)));
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+        if (url.endsWith('/me')) return ok({ user: { id: 1, badge_assigned: false }, tenant_id: 1, roles: [role],
+            permissions: ['execution.engineer', 'execution.supervise', 'execution.quality'] });
+        if (url === '/api/mes/v1/orders/18/readiness') return ok({ items: [], pending_sign_count: 0 });
+        if (url === '/api/mes/v1/orders/units/102/shortages?status=all') return ok([]);
+        return fetcher(url, options);
+    }));
     await act(async () => root.render(<MemoryRouter initialEntries={[path]}><AuthProvider><ToastProvider>
         <Routes>
             <Route path="/engineering/routes/:revisionId" element={<RouteDesignerPage />} />

@@ -13,6 +13,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\FinishedGoodsService;
 use App\Services\Execution\RouteRequirements;
 use App\Services\Execution\StationAssignments;
+use App\Services\Execution\UnitShortageService;
 use App\Services\Packaging\UnitPackingService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -189,6 +190,7 @@ class OrderPackagingController
             $pallet = Pallet::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                 ->where('batch_id', $unit->batch_id)->lockForUpdate()->findOrFail((int) $data['pallet_id']);
             $this->checkStation($station, $cartonRow, $pallet);
+            $this->assertContainerReady($cartonRow);
             $this->packing->assignCartonToPallet($cartonRow, $pallet, $actor, $station);
 
             return ExecutionJson::success($this->statePayload($unit->fresh(), $card, $pack, $station));
@@ -204,6 +206,7 @@ class OrderPackagingController
             $cartonRow = UnitCarton::where('tenant_id', $unit->tenant_id)->where('work_order_id', $unit->work_order_id)
                 ->lockForUpdate()->findOrFail($carton);
             $this->checkStation($station, $cartonRow);
+            $this->assertContainerReady($cartonRow);
             $this->packing->closeCarton($cartonRow, $actor);
 
             return ExecutionJson::success($this->statePayload($unit->fresh(), $card, $pack, $station));
@@ -220,6 +223,7 @@ class OrderPackagingController
                 ->where('batch_id', $unit->batch_id)->findOrFail($pallet);
             $palletRow = $this->packing->lockPalletForClose($palletRow);
             $this->checkStation($station, $palletRow);
+            $this->assertContainerReady($palletRow);
             if ($palletRow->status !== PalletStatus::Closed) {
                 abort_unless(
                     $palletRow->isOpen()
@@ -242,6 +246,22 @@ class OrderPackagingController
         }, 3);
     }
 
+    private function assertContainerReady(UnitCarton|Pallet $container): void
+    {
+        $members = SerialUnit::where('tenant_id', $container->tenant_id);
+        if ($container instanceof UnitCarton) {
+            $members->where('carton_id', $container->id);
+        } else {
+            $members->where(fn ($q) => $q->where('pallet_id', $container->id)
+                ->orWhereHas('carton', fn ($cartons) => $cartons->where('pallet_id', $container->id)));
+        }
+        $service = app(UnitShortageService::class);
+        $blocked = $service->openCountsForUnits($members->pluck('id')->all());
+        if ($blocked !== []) {
+            $service->assertNoOpenShortages($members->findOrFail(array_key_first($blocked)));
+        }
+    }
+
     private function resolve(Request $request, int $serialUnit, User $actor, bool $lock, bool $claimIfMissing): array
     {
         $unit = OrderTravelerController::unit($actor, $serialUnit, lock: $lock);
@@ -259,6 +279,9 @@ class OrderPackagingController
 
         $actual = $this->assignments->actual($card, $pack);
         if ($claimIfMissing) {
+            if ($request->route()->getActionMethod() !== 'discardCarton') {
+                app(UnitShortageService::class)->assertNoOpenShortages($unit);
+            }
             if ($actual === null && isset($pack['stations'])) {
                 $target = $station ?? (count($pack['stations']) === 1 ? (int) $pack['stations'][0] : null);
                 Execution::require($target !== null, '请先选择包装工位。');

@@ -140,7 +140,7 @@ class UnitLabelService
         ], $station);
     }
 
-    public function authorizeReprint(SerialUnit $unit, int $station, string $mode, ?string $scanned, string $reason, ?string $evidence, string $key, User $actor): int
+    public function authorizeReprint(SerialUnit $unit, int $station, string $mode, ?string $scanned, string $reason, ?string $evidence, string $key, User $actor, bool $shiftSupport = false): int
     {
         $this->authorizeReprintMode($mode, $actor);
         $card = Execution::card($unit);
@@ -178,7 +178,7 @@ class UnitLabelService
             $actual = $assignments->actual($card, $step);
             Execution::require($actual === null || $actual === $station, '请在本台本工序实际认领的工位补打。');
         }
-        $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable');
+        $this->authorizeAtStation($unit->workOrder, $step, $station, $actor, $mode === 'readable', shiftSupport: $shiftSupport);
 
         return $unit->history()->create([
             'operator_id' => $actor->id, 'workstation_id' => $station, 'processed_at' => now(),
@@ -258,7 +258,7 @@ class UnitLabelService
         $readable = Execution::can($actor, Execution::OPERATE) ? $stations
             ->filter(fn ($bench) => $qualified($bench->id, $step['critical'], $step['capability_id'] ?? null)
                 && StationCrafts::allows($craftGrants, $step, $bench->id))->values() : collect();
-        $unreadable = Execution::can($actor, Execution::SUPERVISE) ? $stations : collect();
+        $unreadable = $this->canVerifyUnreadable($actor) ? $stations : collect();
         $canPrint = ! $label->confirmed_at && $readable->isNotEmpty();
         $receipt = ($readable->isNotEmpty() || $unreadable->isNotEmpty())
             ? $unit->history()->where('operator_id', $actor->id)
@@ -301,6 +301,11 @@ class UnitLabelService
 
     private function authorizeReprintMode(string $mode, User $actor): void
     {
-        Execution::authorize($actor, $mode === 'unreadable' ? Execution::SUPERVISE : Execution::OPERATE);
+        abort_unless($mode === 'unreadable' ? $this->canVerifyUnreadable($actor) : Execution::can($actor, Execution::OPERATE), 403);
+    }
+
+    private function canVerifyUnreadable(User $actor): bool
+    {
+        return Execution::can($actor, Execution::SUPERVISE) || Execution::can($actor, Execution::QUALITY);
     }
 }

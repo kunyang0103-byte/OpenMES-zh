@@ -3,6 +3,7 @@
 namespace App\Services\Execution;
 
 use App\Models\Batch;
+use App\Models\ExecutionUnitShortage;
 use App\Models\LotSequence;
 use App\Models\MaterialLot;
 use App\Models\SerialUnit;
@@ -480,7 +481,8 @@ class UnitProductionService
             $step = Execution::readyStep($card, Execution::plan($card->release_id), $number);
             Execution::require($step && ! Execution::openRework($card)
                 && ! in_array($unit->status, SerialUnit::TERMINAL_STATUSES, true), '仅当前工序的未执行认领可退回。');
-            app(StationAssignments::class)->returnUnused($unit, $card, $step, $station, $actor, $reason);
+            app(StationAssignments::class)->returnUnused($unit, $card, $step, $station, $actor, $reason,
+                managerOverride: Execution::can($actor, Execution::SUPERVISE));
             Execution::releaseSerialReservations($unit, [$number]);
             $pass = StationActionSequence::pass($card, $step)->first();
             if ($pass) {
@@ -531,6 +533,9 @@ class UnitProductionService
         }
         [$card,$plan,$step] = $this->station($unit, $number, $station, $actor, true, shiftSupport: $shiftSupport);
         app(StepCrew::class)->assertStepCrewReady($unit, $card, $step, $actor, $shiftSupport);
+        if ($step['traveler']['pack_to_stock'] ?? false) {
+            app(UnitShortageService::class)->assertNoOpenShortages($unit);
+        }
         Execution::require(! ($step['traveler']['pack_to_stock'] ?? false) || ($puttingAway && $unit->packed_at && $card->fqc_at), '请先完成成品质检和包装，再扫描库位完成包装入库。');
         $rw = Execution::openRework($card);
         Execution::require(! $rw || $rw->status === 'awaiting_retest', '请先登记返工处理结果，再继续过站。');
@@ -631,12 +636,22 @@ class UnitProductionService
         } catch (ValidationException $exception) {
             $blockers[] = $exception->errors()['execution'][0];
         }
+        $packing = $step['traveler']['pack_to_stock'] ?? false;
+        if ($packing) {
+            try {
+                app(UnitShortageService::class)->assertNoOpenShortages($unit);
+            } catch (ValidationException $exception) {
+                $blockers[] = $exception->errors()['execution'][0];
+            }
+        }
         foreach ($this->materialProgress($unit, $plan, $step['number'], $inventory) as $material) {
             if ($material['invalid']) {
                 $blockers[] = $material['code'].' 有版本不符或未放行的在装件，请核对。';
             }
-            if ($material['required'] !== $material['installed']) {
-                $blockers[] = $material['code'].' 应装 '.$material['required'].'，已装 '.$material['installed'].'。';
+            $authorized = $packing ? 0.0 : $material['authorized_short_qty'];
+            if ($material['required'] !== round($material['installed'] + $authorized, 4)) {
+                $blockers[] = $material['code'].' 应装 '.$material['required'].'，已装 '.$material['installed']
+                    .($authorized > 0 ? '，已授权欠料 '.$authorized : '').'。';
             }
         }
         if ($step['test']) {
@@ -664,11 +679,15 @@ class UnitProductionService
     {
         $order = WorkOrder::whereKey($order->id)->lockForUpdate()->firstOrFail();
         $this->refreshBatchProgress($order, $batch);
-        $total = WorkOrderPlanService::completedCards($order)->count();
+        $completed = WorkOrderPlanService::completedCards($order);
+        $total = $completed->count();
         $updates = ['produced_qty' => $total];
+        // A route without a packing step can finish before replenishment. Keep the
+        // order open for warehouse issues until its last shortage is resolved.
         if (! in_array($order->status, [...WorkOrder::HELD_STATUSES, ...WorkOrder::TERMINAL_STATUSES], true)
             && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true)
-            && $total >= $order->planned_qty) {
+            && $total >= $order->planned_qty
+            && ! WorkOrderPlanService::completedCardsHaveOpenShortages($order)) {
             $updates['status'] = WorkOrder::STATUS_DONE;
         }
         $order->update($updates);
@@ -718,6 +737,22 @@ class UnitProductionService
             $assignments = app(StationAssignments::class);
             $ready = array_values(array_filter($ready, fn (array $step) => $assignments->actual($card, $step) === $station));
         }
+        // Only the locked model passed by UnitShortageService can target a completed
+        // pass. Plain scanner input (including a shortage id) cannot reopen a step.
+        $shortage = $context['shortage'] ?? null;
+        if ($shortage instanceof ExecutionUnitShortage) {
+            Execution::require($shortage->exists && $shortage->status === ExecutionUnitShortage::STATUS_OPEN
+                && $shortage->tenant_id === $actor->tenant_id && (int) $shortage->serial_unit_id === $unit->id
+                && (int) $shortage->card_id === (int) $card->id && (int) $shortage->step_no === $number
+                && (int) $shortage->cycle === Execution::stepCycle($card, $number), '欠料记录与当前设备、工序或轮次不符。');
+            if ($ready === []) {
+                $step = Execution::unitStep($plan, $number);
+                Execution::require(StationActionSequence::pass($card, $step)->whereNotNull('finished_at')->exists(),
+                    '尚未到达欠料工序，不能提前补料。');
+
+                return $step;
+            }
+        }
         Execution::require(count($ready) === 1, '请确认本台在当前工位已到达指定工序，再扫码绑定。');
 
         return $ready[0];
@@ -741,16 +776,33 @@ class UnitProductionService
         Execution::require((bool) $item, '实物料号或版本与当前锁定工序不符。存在差异时请注明原因，交工艺按原渠道办理。');
         Execution::require(Execution::requiresMaterialBinding($item), '此物料无须逐台扫码安装。');
         app(RouteRequirements::class)->assertFeedersReady($card, $next);
-        $this->station($unit, $item['step'], (int) ($context['workstation_id'] ?? $actor->workstation_id), $actor, true, shiftSupport: $shiftSupport);
+        $shortage = $context['shortage'] ?? null;
+        $resolving = $shortage instanceof ExecutionUnitShortage;
+        $station = (int) ($context['workstation_id'] ?? $actor->workstation_id);
+        if ($resolving) {
+            $manager = UnitShortageService::canAuthorize($actor);
+            abort_unless(Execution::can($actor, Execution::OPERATE) || $manager, 403);
+            Execution::require((int) $item['id'] === (int) $shortage->material_id && $item['revision'] === $shortage->material_revision,
+                '扫码物料或替代批准与待补物料及版本不符。');
+            app(UnitLabelService::class)->assertConfirmed($card, $plan);
+            app(StationAssignments::class)->at($unit, $card, $next, $actor, $station,
+                critical: $manager ? false : null, shiftSupport: $manager || $shiftSupport,
+                requireCraft: ! $manager, requireCertifications: ! $manager);
+            $this->assertAvailable($unit, $card, $plan, $next, $actor, true);
+        } else {
+            $this->station($unit, $item['step'], $station, $actor, true, shiftSupport: $shiftSupport);
+        }
         $qty = (float) ($context['quantity'] ?? 1);
         Execution::require($qty > 0 && is_finite($qty) && round($qty, 4) === $qty, '绑定数量无效。');
-        $inventory = $this->stepMaterials->forOrder($unit->workOrder);
+        $inventory = $this->stepMaterials->forOrder($unit->workOrder, reserveActive: ! $resolving);
         $progress = collect($this->stepMaterials->progress($plan, $next['number'], $unit->id, $inventory))->first(fn ($row) => (int) $row['id'] === (int) $item['id'] && $row['revision'] === $item['revision']);
         if ($lot) {
             Execution::require($lot->material->tracking_type !== 'serial' || ($component && $qty === 1.0), '序列号物料须逐件扫描已登记的零件 SN。');
             Execution::require(in_array($lot->status, [MaterialLot::STATUS_RELEASED, MaterialLot::STATUS_CONSUMED], true), '在装件来源批次已被隔离或拒收。');
-            Execution::require($this->materials->netSigned($unit->work_order_id, $lot->id, $approvalId, $card->release_id) >=
-                round($this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id) + ($already ? 0 : $qty), 4), '该批次未按此用途签收或签收量不足。');
+            $signed = $this->materials->netSigned($unit->work_order_id, $lot->id, $approvalId, $card->release_id);
+            $used = $this->materials->used($unit->work_order_id, $lot->id, $approvalId, $card->release_id);
+            Execution::require(MaterialHandoffService::decimilliunits($signed) >= MaterialHandoffService::decimilliunits($used)
+                + ($already ? 0 : MaterialHandoffService::decimilliunits($qty)), '该批次未按此用途签收或签收量不足。');
         } else {
             Execution::require(($component->extra_data['revision'] ?? null) === $item['revision']
                 && $component->status === SerialUnit::STATUS_COMPLETED, '子件版本或完工状态不符。');
@@ -759,8 +811,14 @@ class UnitProductionService
         $equivalent = $approval ? $this->substitutes->equivalent($approval, $qty) : $qty;
         Execution::require($progress['invalid'] === 0 && round($progress['installed'] + ($already ? 0 : $equivalent), 4) <= $progress['required'], '请核对单台 BOM 安装数量和在装件。');
         if (! $already) {
+            if (! $resolving) {
+                Execution::require(round($progress['installed'] + $equivalent + $progress['authorized_short_qty'], 4) <= $progress['required'],
+                    '该数量已授权欠料放行，请从欠料记录扫码补料。');
+            }
             app(StationActionSequence::class)->assertReady($unit, $card, $next, 'material_bind');
-            $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $next['number'], $inventory, $card->id));
+            if (! $resolving) {
+                $this->assertNoMaterialShortages($this->stepMaterials->shortages($plan, $next['number'], $inventory, $card->id));
+            }
             $this->stepMaterials->assertDraw($item, $card, $inventory, $approval, $equivalent);
         }
 
@@ -769,6 +827,7 @@ class UnitProductionService
 
     public function verifyFinalAssembly(SerialUnit $unit, array $plan): void
     {
+        app(UnitShortageService::class)->assertNoOpenShortages($unit);
         $inventory = $this->stepMaterials->forOrder($unit->workOrder);
         foreach ($plan['steps'] as $step) {
             foreach ($this->stepMaterials->progress($plan, $step['number'], $unit->id, $inventory) as $item) {

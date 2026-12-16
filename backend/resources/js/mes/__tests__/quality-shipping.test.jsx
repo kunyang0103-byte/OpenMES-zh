@@ -138,12 +138,18 @@ describe('质量工作台', () => {
         const path = `${quality}/bad-parts`;
         let row;
         const can = (permission) => permission === 'execution.quality';
-        mockApi(({ path: requested, method, body }) => {
+        mockApi(({ path: requested, method, body, query }) => {
             if (requested === path && method === 'GET') return row ? [row] : [];
+            if (requested === `${path}/options`) return {
+                work_orders: [{ id: 3, order_no: 'WO-03' }],
+                units: query.get('work_order_id') === '3' ? [{ id: 15, serial_no: 'SN-15' }] : [],
+                installed_components: query.get('unit_id') === '15' ? [{ id: 28, identifier: 'P-28' }] : [],
+                defect_codes: [{ id: 4, code: 'D-04', name: '裂纹', category: 'appearance' }],
+            };
             if (requested === path && method === 'POST') {
-                expect(body).toMatchObject({ unit_id: '15', component_id: '28', defect_reason: '裂纹' });
+                expect(body).toMatchObject({ work_order_id: '3', unit_id: '15', component_id: '28', defect_code_id: '4', defect_reason: '裂纹' });
                 expect(body.station_id).toBeUndefined();
-                return row = { id: 7, case_no: 'BP-007', status: 'registered' };
+                return row = { id: 7, case_no: 'BP-007', status: 'registered', serial_unit_id: 15 };
             }
             if (requested === `${path}/7/quarantine-scan`) {
                 expect(body).toEqual({ bin_code: 'QUAR-01' });
@@ -153,8 +159,10 @@ describe('质量工作台', () => {
         });
         await mount(<BadPartClosedLoopTab can={can} />);
         await click(button('+ 登记坏件'));
-        await change(field('整机 ID'), '15');
-        await change(field('原装件绑定 ID'), '28');
+        await change(field('工单'), '3');
+        await change(field('在制整机'), '15');
+        await change(field('原装件'), '28');
+        await change(field('缺陷代码'), '4');
         await change(field('缺陷描述'), '裂纹');
         await submit(field('缺陷描述'));
         await change(await waitFor(() => field('待处理隔离库位')), 'QUAR-01');
@@ -222,7 +230,7 @@ describe('质量工作台', () => {
         await change(select, 'verified_pass_id:18');
         await click(button('复检关闭'));
         expect(requests.filter(({ method }) => method === 'POST').map(({ path, body }) => [path, body])).toEqual([
-            [`${path}/8/reinstall`, { replacement_binding_ids: [51], repair_notes: '已回扫' }],
+            [`${path}/8/reinstall`, { replacement_source_mode: 'emergency_voucher', replacement_binding_ids: [51], repair_notes: '已回扫' }],
             [`${quality}/ipqc`, { unit_id: 11, step: 5, passed: true, notes: '密封性合格' }],
             [`${path}/8/close`, { verified_pass_id: 18 }],
         ]);
@@ -340,11 +348,11 @@ describe('质量工作台', () => {
 
     it('提交两个补发批次和安装工位后显示复检关闭操作', async () => {
         const path = `${quality}/bad-parts`;
-        let row = { id: 8, case_no: 'BP-008', status: 'reissued' };
+        let row = { id: 8, case_no: 'BP-008', status: 'reissued', serial_unit_id: 11 };
         mockApi(({ path: requested, body }) => {
             if (requested === path) return [row];
             if (requested === `${path}/8/reinstall`) {
-                expect(body).toEqual({ station_id: 3, replacements: [
+                expect(body).toEqual({ station_id: 3, replacement_source_mode: 'emergency_voucher', replacements: [
                     { replacement_identifier: 'LOT-A', quantity: '1' },
                     { replacement_identifier: 'LOT-B', quantity: '1' },
                 ] });

@@ -11,6 +11,7 @@ use App\Services\Execution\Execution;
 use App\Services\Execution\InspectionDefinition;
 use App\Services\Execution\ProcessInspectionService;
 use App\Services\Execution\SalesDispatchService;
+use App\Services\Execution\StationBadgeAccess;
 use App\Services\Execution\UnitLabelService;
 use App\Support\UnitSerialisation;
 use Illuminate\Foundation\Http\FormRequest;
@@ -20,6 +21,22 @@ class ExecutionRequest extends FormRequest
     public function authorize(): bool
     {
         $route = $this->route();
+        if (in_array($this->command(), ['claim', 'repair', 'handover', 'rework-claim', 'rework-handover', 'rework-repair'], true)) {
+            return Execution::can($this->user(), Execution::OPERATE);
+        }
+        if (in_array($this->command(), ['bad-part-dispose', 'reassign', 'release-claim'], true)) {
+            return Execution::can($this->user(), Execution::SUPERVISE) || Execution::can($this->user(), Execution::QUALITY)
+                || ($this->command() === 'release-claim' && Execution::can($this->user(), Execution::OPERATE));
+        }
+        if ($this->command() === 'bad-part-register') {
+            return Execution::can($this->user(), Execution::QUALITY) || Execution::can($this->user(), Execution::OPERATE);
+        }
+        if ($this->routeIs('mes-inline.bad-part-inline', 'mes-inline.bad-part-options')) {
+            return Execution::can($this->user(), Execution::OPERATE);
+        }
+        if ($this->command() === 'rework') {
+            return Execution::can($this->user(), Execution::QUALITY);
+        }
         if ($this->command() === 'station-exceptions') {
             return collect(['view work orders', Execution::OPERATE, Execution::QUALITY, Execution::SUPERVISE, Execution::FINAL])
                 ->contains(fn ($permission) => Execution::can($this->user(), $permission));
@@ -38,6 +55,17 @@ class ExecutionRequest extends FormRequest
         return (string) str($this->route()->getName())->afterLast('.');
     }
 
+    protected function passedValidation(): void
+    {
+        // A cardless registration has no unit from which the command receipt can infer line access.
+        if (in_array($this->command(), ['bad-part-register', 'bad-part-inline'], true) && ! $this->validated('unit_id')) {
+            $order = Execution::order($this->validated('work_order_id'), $this->user(), lock: false, shiftSupport: true);
+            if ($terminal = $this->attributes->get('stationTerminal')) {
+                abort_unless((int) $order->line_id === (int) $terminal->workstation->line_id, 404);
+            }
+        }
+    }
+
     protected function prepareForValidation(): void
     {
         $data = in_array($this->command(), ['shipment-create', 'shipment-logistics'], true)
@@ -53,7 +81,8 @@ class ExecutionRequest extends FormRequest
         $binding = $this->input('binding');
         $container = $this->input('container');
         $aliases = [
-            'request_key' => in_array($this->command(), ['label-reprint', 'batch-launch'], true) ? $this->header('Idempotency-Key') : null,
+            'request_key' => in_array($this->command(), ['label-reprint', 'batch-launch'], true)
+                ? ($this->header('Idempotency-Key') ?? $this->input('operation')) : null,
             'unit_id' => $this->input('serial_unit_id', is_array($focus) ? ($focus['unit'] ?? null) : $this->input('unit')),
             'step' => (is_array($focus) ? ($focus['step'] ?? null) : null) ?? $this->input('number', $this->input('step_no')),
             'cycle' => (is_array($focus) ? ($focus['cycle'] ?? null) : null) ?? $this->input('operation_cycle'),
@@ -66,6 +95,19 @@ class ExecutionRequest extends FormRequest
             'carton_id' => $this->input('carton', is_array($container) && ($container['type'] ?? null) === 'carton' ? ($container['id'] ?? null) : null),
             'pallet_id' => $this->input('pallet', is_array($container) && ($container['type'] ?? null) === 'pallet' ? ($container['id'] ?? null) : null),
         ];
+        if ($this->command() === 'reassign') {
+            $aliases['target_user_id'] = $this->input('assignee_id', $this->input('user_id'));
+        }
+        if ($this->command() === 'bad-part-dispose') {
+            $aliases['disposition'] = $this->input('quarantine_disposition');
+            $aliases['notes'] = $this->input('quarantine_disposition_notes', $this->input('reason'));
+            $aliases['reference'] = $this->input('quarantine_disposition_ref');
+        }
+        if ($this->routeIs('mes-inline.rework-*')) {
+            $aliases['scanned_unit'] = $this->input('serial', $this->input('scan'));
+            $aliases['reason'] = $this->input('repair_notes', $this->input('notes'));
+            $aliases['station_id'] = $this->input('workstation_id');
+        }
 
         foreach ($aliases as $key => $value) {
             if ($value !== null && ! $this->exists($key) && ! $this->hasFile($key)) {
@@ -140,6 +182,8 @@ class ExecutionRequest extends FormRequest
         $reinstall = ['replacement_binding_id' => $optionalId, 'replacement_identifier' => 'nullable|string|max:128',
             'quantity' => 'sometimes|'.substr($decimal, 9), 'substitute_approval_id' => $optionalId];
         $qualityUnit = [...$serial, 'station_id' => $optionalId];
+        $reworkUnit = [...$qualityUnit, 'rework_id' => $optionalId, 'step' => $optionalId, 'cycle' => $optionalId, 'release' => $optionalId];
+        $override = ['max_rework_override_reason' => 'nullable|string|max:1500'];
 
         $rules = match ($this->command()) {
             'station-exceptions' => [
@@ -168,7 +212,13 @@ class ExecutionRequest extends FormRequest
             ],
             'label-confirm' => [...$station, 'scan' => 'required|'.$identifier],
             'label-reprint' => [...$station, 'mode' => 'required|in:readable,unreadable', 'scan' => 'required_if:mode,readable|nullable|'.$identifier,
-                'reason' => 'required|string|max:500', 'evidence' => 'required_if:mode,unreadable|nullable|string|max:500', 'request_key' => 'required|uuid'],
+                'reason' => 'required|string|max:500', 'evidence' => 'required_if:mode,unreadable|nullable|string|max:500', 'request_key' => 'required|uuid',
+                ...($this->routeIs('mes-inline.label-reprint') ? [
+                    'unit_id' => $requiredId,
+                    'badge_code' => ['required_if:mode,unreadable', 'prohibited_unless:mode,unreadable', ...StationBadgeAccess::CODE_RULES],
+                    'quality_method' => 'required_if:mode,unreadable|prohibited_unless:mode,unreadable|in:pin,password',
+                    'quality_credential' => 'required_if:mode,unreadable|prohibited_unless:mode,unreadable|string|max:512',
+                ] : [])],
             'bind-final-sn' => [...$work, 'serial' => 'nullable|'.$identifier, 'code' => 'required|'.$identifier, 'rescan' => 'nullable|'.$identifier,
                 'psn' => 'nullable|'.$identifier, 'action_id' => 'sometimes|string|max:40'],
             'start' => [...$work, 'serial' => 'required_if:time_mode,scan|required_without:unit_id|'.$identifier,
@@ -198,7 +248,7 @@ class ExecutionRequest extends FormRequest
                 'badge_code' => 'nullable|required_if:quality_method,badge|string|max:100',
                 ...($terminalMutual ? InspectionActionRequest::terminalMutualRules() : [])],
             'sign-prepare' => [...$action, 'role' => 'required|in:mutual', 'badge_code' => $text, 'signer_id' => $optionalId],
-            'ng-hold' => [...$inspection, 'reason' => 'sometimes|nullable|string|max:1500'],
+            'ng-hold' => [...$inspection, 'reason' => 'sometimes|nullable|string|max:1500', 'defect_code_id' => $optionalId],
             'mobile-upload' => ['photo' => ProcessInspectionService::PHOTO_RULE],
             'test-tasks' => [...$work, 'unit_id' => $requiredId, 'sn' => 'required|'.$identifier, 'serial' => 'nullable|'.$identifier],
             'test-start' => [],
@@ -223,14 +273,23 @@ class ExecutionRequest extends FormRequest
                 'checks' => 'sometimes|array|list|max:100', 'checks.*' => 'required|string|max:200', ...$entries],
             'print-result' => ['status' => 'required|in:printed,failed', 'message' => 'nullable|string|max:500'],
             'bad-parts' => [...$page, 'status' => 'sometimes|string|max:32', 'work_order_id' => $optionalId, 'unit_id' => $optionalId],
-            'bad-part-register', 'bad-part-inline' => ['unit_id' => $requiredId, 'component_id' => $optionalId, 'material_id' => $optionalId,
+            'bad-part-options' => ['work_order_id' => 'required_with:unit_id,step|nullable|'.$id,
+                'unit_id' => $this->routeIs('mes-inline.bad-part-options') ? $optionalId : 'required_with:step|nullable|'.$id, 'step' => $optionalId],
+            'bad-part-register', 'bad-part-inline' => [
+                'unit_id' => $optionalId,
+                'component_id' => $optionalId, 'defect_code_id' => $optionalId,
+                'work_order_id' => 'required_without:unit_id|nullable|'.$id, 'material_id' => 'required_without:unit_id|nullable|'.$id,
+                'material_lot_id' => 'required_without:unit_id|nullable|'.$id,
                 'material_revision' => 'nullable|string|max:80', 'step' => $optionalId, 'cycle' => $optionalId, 'release' => $optionalId,
-                'quantity' => 'sometimes|'.substr($decimal, 9), 'station_id' => $optionalId, 'defect_category' => 'nullable|string|max:64',
+                'quantity' => 'required_without:unit_id|'.substr($decimal, 9), 'station_id' => $optionalId, 'defect_category' => 'nullable|string|max:64',
                 'defective_identifier' => 'nullable|string|max:128', 'defect_reason' => 'required_without:reason|string|max:1500', 'reason' => 'sometimes|'.$reason,
-                'defect_code' => 'sometimes|string|max:64', 'raise_hold' => 'sometimes|boolean', 'retest_step_no' => $optionalId],
+                'defect_code' => 'sometimes|string|max:64', 'raise_hold' => 'sometimes|boolean', 'retest_step_no' => $optionalId, ...$override],
             'quarantine-scan' => ['bin_code' => 'required_without:bin|string|max:128', 'bin' => 'sometimes|string|max:128', 'code' => 'sometimes|string|max:128'],
+            'bad-part-dispose' => ['disposition' => 'required|in:scrapped,returned_to_supplier,reinspected_ok',
+                'notes' => 'nullable|string|max:1500', 'reference' => 'nullable|string|max:120'],
             'emergency-reissue' => ['notes' => 'nullable|string|max:1500', 'reason' => 'nullable|string|max:1500'],
             'reinstall' => [...$reinstall, 'station_id' => $optionalId, 'replacement_code' => 'sometimes|string|max:128',
+                'replacement_source_mode' => 'sometimes|in:emergency_voucher,lineside_pool',
                 'repair_notes' => 'sometimes|string|max:1500', 'rework_id' => $optionalId,
                 'replacement_binding_ids' => 'sometimes|array|list|min:1|max:50', 'replacement_binding_ids.*' => $requiredId.'|distinct',
                 'replacements' => 'sometimes|array|list|min:1|max:50', 'replacements.*' => 'required|array:replacement_binding_id,replacement_identifier,quantity,substitute_approval_id',
@@ -298,11 +357,14 @@ class ExecutionRequest extends FormRequest
                 'disposition' => 'sometimes|in:concession|prohibits:stop_id',
                 'concession_ref' => 'required_if:disposition,concession|prohibited_unless:disposition,concession|string|max:200',
                 ...($this->command() === 'clear-hold' ? $credentials : [])],
-            'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason],
-            'claim' => [...$qualityUnit, 'scanned_unit' => 'required|'.$identifier],
-            'repair' => [...$qualityUnit, 'reason' => $reason],
+            'rework' => [...$qualityUnit, 'step' => $requiredId, 'test_step' => $requiredId, 'reason' => $reason, ...$override],
+            'claim' => [...$reworkUnit, 'scanned_unit' => 'required|'.$identifier],
+            'handover', 'release-claim' => [...$reworkUnit, 'scanned_unit' => 'nullable|'.$identifier, 'reason' => 'nullable|string|max:1500'],
+            'reassign' => [...$reworkUnit, 'target_user_id' => $requiredId, 'reason' => 'nullable|string|max:1500'],
+            'repair' => [...$reworkUnit, 'reason' => $reason],
+            'rework-claim', 'rework-handover', 'rework-repair' => StationReworkRequest::fields($this->command()),
             'authorize-retest-prepare', 'authorize-retest' => [...$qualityUnit, 'step' => $requiredId, 'report_id' => $requiredId, 'reason' => $reason,
-                ...($this->command() === 'authorize-retest' ? $credentials : [])],
+                ...$override, ...($this->command() === 'authorize-retest' ? $credentials : [])],
             'scrap' => [...$serial, 'order_id' => $optionalId, 'approval_reference' => 'required|string|max:150',
                 'approved_by_name' => $text, 'approved_on' => 'required|date_format:Y-m-d|before_or_equal:today', 'reason' => $reason],
             'replacement' => [...$serial, 'order_id' => $optionalId],
@@ -311,7 +373,7 @@ class ExecutionRequest extends FormRequest
                 'location' => (str_starts_with($this->command(), 'salvage-release') ? 'required' : 'nullable').'|string|max:100',
                 'reason' => 'required|string|max:1000', ...(str_ends_with($this->command(), '-prepare') ? [] : $credentials)],
             'fqc-queue' => $page,
-            'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId],
+            'fqc-reject' => ['unit_id' => $requiredId, 'target_step' => $requiredId, 'reason' => $reason, 'retest_step' => $optionalId, ...$override],
             'fqc-prepare', 'fqc' => [...$qualityUnit, ...$checks, ...($this->command() === 'fqc' ? $credentials : [])],
             default => [],
         };
@@ -322,6 +384,24 @@ class ExecutionRequest extends FormRequest
     public function messages(): array
     {
         return match ($this->command()) {
+            'bad-part-register', 'bad-part-inline', 'bad-part-options', 'ng-hold' => [
+                'defect_code_id.*' => '请选择有效的缺陷代码。',
+                'work_order_id.*' => '请选择有效的工单。',
+                'material_id.*' => '请选择有效的物料。',
+                'material_lot_id.*' => '请选择该工单已签收的物料批次。',
+                'quantity.*' => '请填写正数的坏件数量，最多保留四位小数。',
+                'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
+            ],
+            'bad-part-dispose' => [
+                'disposition.*' => '请选择报废、退回供应商或复检合格。',
+                'notes.*' => '处置说明最多 1500 个字符。',
+                'reference.*' => '处置凭证编号最多 120 个字符。',
+            ],
+            'reinstall' => ['replacement_source_mode.*' => '请选择紧急补发单或线边已签收物料。'],
+            'reassign' => ['target_user_id.*' => '请选择接收返工单的操作人员。'],
+            'rework', 'fqc-reject', 'authorize-retest-prepare', 'authorize-retest' => [
+                'max_rework_override_reason.*' => '超限返工原因最多 1500 个字符。',
+            ],
             'trace-search' => ['type.in' => '请选择有效的追溯类型。'],
             'station-exceptions' => [
                 'status.*' => '请选择有效的异常状态。',
@@ -383,12 +463,16 @@ class ExecutionRequest extends FormRequest
                 if (is_array($focus)) {
                     foreach (['unit' => 'unit_id', 'step' => 'step', 'cycle' => 'cycle', 'release' => 'release'] as $part => $field) {
                         if (isset($focus[$part], $this[$field]) && (string) $focus[$part] !== (string) $this[$field]) {
-                            $validator->errors()->add("focus.$part", 'Use one consistent focus for this command.');
+                            $validator->errors()->add("focus.$part", '请保持本次操作的设备、工序、周期及版本一致。');
                         }
                     }
                 }
                 if ($this->command() === 'bad-part-close' && count(array_filter($this->only(['retest_id', 'reinspection_id', 'structured_reinspection_hold_id', 'verified_pass_id']))) !== 1) {
                     $validator->errors()->add('retest_id', '请选择且仅选择一条合格的复验、复测或完工记录。');
+                }
+                if (in_array($this->command(), ['bad-part-register', 'bad-part-inline'], true) && ! $this->filled('unit_id')
+                    && ($this->filled('serial_unit_id') || $this->filled('focus.unit') || $this->filled('component_id') || $this->filled('removed_component_id'))) {
+                    $validator->errors()->add('unit_id', '开箱坏件不能同时指定整机或拆回件。');
                 }
                 if ($this->command() === 'iqc-result' && count(array_filter($this->only(['value_numeric', 'value_boolean', 'value_text']), fn ($value) => $value !== null)) !== 1) {
                     $validator->errors()->add('value_numeric', 'Enter exactly one inspection result.');

@@ -5,6 +5,9 @@ namespace App\Http\Requests\Api\Mes\Execution;
 use App\Http\Controllers\Api\Mes\Execution\BadPartController;
 use App\Http\Controllers\Api\Mes\Execution\OrderTravelerController;
 use App\Http\Controllers\Api\Mes\Execution\TerminalInlineController;
+use App\Http\Controllers\Api\Mes\Execution\UnitShortageController;
+use App\Models\ExecutionDefectCode;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Inspection;
 use App\Models\InspectionPlan;
 use App\Models\MaterialLot;
@@ -62,12 +65,14 @@ class ExecutionReplayAuthorization
     {
         $actor = $request->user();
         abort_unless(isset($saved['access']) && hash_equals($saved['access'], $this->accessStamp($actor)), 403,
-            'Your access has changed since this command was recorded.');
+            '操作权限已变更，请刷新后重新核对。');
         $data = $request->validated();
         $command = $request->command();
         $terminal = $request->attributes->get('stationTerminal');
         if ($terminal) {
             app(TerminalInlineController::class)->authorizeReplay($request, $saved['body']['data'] ?? []);
+        } elseif (in_array($command, ['shortage-authorize', 'shortage-resolve', 'shortage-cancel'], true)) {
+            app(UnitShortageController::class)->authorizeReplay($request, $saved['body']['data'] ?? []);
         }
         $station = $data['station_id'] ?? $data['station'] ?? $data['workstation_id'] ?? null;
         if ($station !== null && ! in_array($command, ['shipment-scan', 'shipment-unload'], true)) {
@@ -168,9 +173,15 @@ class ExecutionReplayAuthorization
         foreach (array_filter([$request->route('workOrder'), $data['order_id'] ?? null, $data['target_order'] ?? null]) as $order) {
             Execution::order((int) $order, $actor, lock: false, shiftSupport: $terminal);
         }
+        if ($shortage = $request->route('shortage')) {
+            $row = ExecutionUnitShortage::where('tenant_id', $actor->tenant_id)->findOrFail((int) $shortage);
+            Execution::order($row->work_order_id, $actor, lock: false, shiftSupport: $terminal);
+        }
         if ($case = $request->route('case')) {
             if ($request->command() === 'bad-part-cancel') {
                 abort_unless(BadPartWorkflowService::canCancel($actor), 403);
+            } elseif ($request->command() === 'bad-part-evidence-delete') {
+                abort_unless(BadPartWorkflowService::canCancel($actor) || $actor->hasRole('Admin'), 403);
             }
             BadPartController::visible($actor)->findOrFail($case);
         }
@@ -201,6 +212,13 @@ class ExecutionReplayAuthorization
     {
         $actor = $request->user();
         $tenant = $actor->tenant_id;
+        if (in_array($request->command(), ['defect-code-create', 'defect-code-update', 'defect-code-delete'], true)) {
+            abort_unless($actor->hasRole('Admin') || Execution::can($actor, Execution::QUALITY)
+                || Execution::can($actor, Execution::SUPERVISE), 403);
+            if ($id = $request->route('defectCode')) {
+                ExecutionDefectCode::withTrashed()->where('tenant_id', $tenant)->findOrFail((int) $id);
+            }
+        }
         if ($inspection = $request->route('inspection')) {
             $record = Inspection::where('tenant_id', $tenant)->findOrFail($inspection);
             Gate::authorize(match ($request->command()) {

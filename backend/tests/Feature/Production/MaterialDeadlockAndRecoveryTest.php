@@ -111,10 +111,11 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         ]);
     }
 
-    private function register(SerialUnit $unit, ?SerialUnitComponent $binding = null, int $qty = 1): BadPartCase
+    private function register(SerialUnit $unit, ?SerialUnitComponent $binding = null, int $qty = 1, ?MaterialLot $lot = null): BadPartCase
     {
         return $this->workflow->register([
-            'serial_unit_id' => $unit->id, 'component_id' => $binding?->id, 'material_id' => $this->fixture['material']->id,
+            'serial_unit_id' => $unit->id, 'component_id' => $binding?->id, 'material_lot_id' => $lot?->id,
+            'material_id' => $this->fixture['material']->id,
             'quantity' => $qty, 'step_no' => 1, 'defect_reason' => '泵壳损坏', 'station_id' => $this->fixture['stations'][0]->id,
         ], $this->fixture['users']['operator']);
     }
@@ -345,13 +346,13 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $original = $this->stockLot('UNMOUNTED');
         $this->supply($voucher, $original, 2);
         $unit = $this->launch($order);
-        $case = $this->register($unit, qty: 2);
+        $case = $this->register($unit, qty: 2, lot: $original);
         $emergency = $this->emergency($case);
         $new = $this->stockLot('EMERGENCY');
         $transfer = $this->supply($emergency, $new, 2);
         $this->assertDatabaseHas('execution_transfers', ['id' => $transfer, 'replacement_case_id' => $case->id]);
         $this->assertSame(BadPartCase::REISSUED, $case->fresh()->status);
-        $duplicate = $this->register($unit);
+        $duplicate = $this->register($unit, lot: $new);
         $extra = $this->emergency($duplicate);
         $this->invalid(fn () => $this->supply($extra, $new, 1), '累计补发量');
         $this->workflow->cancel($duplicate, '重复登记', $this->fixture['users']['operator']);
@@ -392,7 +393,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $lot = $this->stockLot('CANCEL');
         $this->supply($release, $lot, 1);
         $unit = $this->launch($order);
-        $case = $this->register($unit);
+        $case = $this->register($unit, lot: $lot);
         $emergency = $this->emergency($case);
         $url = self::CASES.'/'.$case->id.'/cancel';
         $reason = ['reason' => '误登记'];
@@ -403,7 +404,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         $this->assertSame(Voucher::CANCELLED, $emergency->fresh()->status);
         $this->assertSame($reason['reason'], $emergency->fresh()->cancelled_reason);
 
-        $case = $this->register($unit);
+        $case = $this->register($unit, lot: $lot);
         $emergency = $this->emergency($case);
         $line = $this->vouchers->issueLine($emergency, $emergency->lines()->sole(), [
             'lot' => $lot->lot_number, 'quantity' => 1,
@@ -798,9 +799,9 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
 
     public function test_scrap_releases_station_crew_clock_and_serial_and_settles_open_cases_and_rework(): void
     {
-        [$order, $release] = $this->release();
+        [$order, $release] = $this->release(target: 2);
         $lot = $this->stockLot('SCRAP');
-        $this->supply($release, $lot, 1);
+        $this->supply($release, $lot, 2);
         $unit = $this->launch($order);
         $this->bind($unit, $lot);
         $this->finishAssembly($unit);
@@ -813,7 +814,7 @@ class MaterialDeadlockAndRecoveryTest extends TestCase
         DB::table(StepCrew::TABLE)->insert([...$key, 'serial_unit_id' => $unit->id, 'tenant_id' => $order->tenant_id,
             'user_id' => $this->fixture['users']['quality']->id, 'method' => 'badge', 'checked_in_at' => now()]);
         Execution::reserveFinalSerial($unit, 'SCRAP-RESERVED', 2);
-        $case = $this->register($unit);
+        $case = $this->register($unit, lot: $lot);
         $voucher = $this->emergency($case);
         DB::table('execution_reworks')->insert(['card_id' => $card->id, 'target_step' => 1, 'test_step' => 2, 'status' => 'open',
             'opened_by' => $this->fixture['users']['quality']->id, 'reason' => '待维修']);

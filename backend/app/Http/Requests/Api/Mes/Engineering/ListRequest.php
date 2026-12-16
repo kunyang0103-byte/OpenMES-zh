@@ -23,6 +23,8 @@ class ListRequest extends EngineeringRequest
             'per_page' => 'sometimes|integer|between:1,100',
             'q' => 'sometimes|nullable|string|max:120',
             'is_active' => 'sometimes|boolean',
+            'tracking_type' => 'sometimes|nullable|string|in:none,batch,serial',
+            'material_type_id' => 'sometimes|nullable|integer|min:0',
             'lifecycle_status' => 'sometimes|in:draft,released,obsolete',
             'template_step_id' => 'sometimes|integer|min:1',
             'line_id' => 'sometimes|integer|min:1',
@@ -30,6 +32,11 @@ class ListRequest extends EngineeringRequest
             'segment_id' => 'sometimes|integer|min:1',
             'kind' => ['sometimes', 'string', Rule::in(array_keys(StandardActions::EXECUTORS))],
         ];
+    }
+
+    public function attributes(): array
+    {
+        return ['tracking_type' => '追溯方式', 'material_type_id' => '物料分类'];
     }
 
     public function filter(Builder $query, bool $search = true, bool $active = true): Builder

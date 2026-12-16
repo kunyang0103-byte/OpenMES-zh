@@ -54,22 +54,150 @@ const palletStatuses = {
     open: '组托中', closed: '已封托', shipped: '已发运', pending: '待检', released: '已放行', quarantined: '已隔离',
 };
 const historyEvents = {
-    unit_launched: '单台投产', unit_started: '工序开工', station_claimed: '认领工位', station_returned: '退回工位',
-    label_confirmed: '标签确认', label_reprinted: '补打标签', material_bound: '物料绑定', material_unbound: '物料解绑',
-    step_finished: '工序完工', process_inspection_recorded: '过程检验录入', inspection_items_recorded: '过程检验录入',
-    process_inspection_signed: '过程检验签核', inspection_signed: '过程检验签核',
-    process_inspection_hold: '过程检验 NG 冻结', inspection_evidence_added: '上传检验照片',
-    inspection_evidence_invalidated: '作废检验照片', ipqc: 'IPQC 巡检', rework_opened: '创建返工',
-    rework_claim: '认领返工', rework_repair: '登记返工处理', rework_closed: '关闭返工', hold_cleared: '解除冻结',
-    fqc_signed: 'FQC 终检放行', fqc_rejected: '终检打回返工', packed: '装箱完成', palletised: '装托完成', unpacked: '移出容器',
-    component_bound: '绑定组件', component_unbound: '拆除组件', bad_part_cancelled: '作废坏件单', bad_part_reinstalled: '复装新件',
+    // 投产、发号与标签
+    unit_launched: '单台投产',
+    started: '单台投产',
+    issued: '发号登记',
+    unit_started: '工序开工',
+    unit_label_prepared: '标签准备',
+    unit_label_confirmed: '标签回扫确认',
+    unit_label_reprint_authorized: '授权补打标签',
+    label_confirmed: '标签确认',
+    label_reprinted: '补打标签',
+    label_applied: '实物贴标',
+    process_serial_rebound: '重绑过程序列号',
+    subassembly_registered: '部装件登记',
+    final_sn_prepared: '预绑最终序列号',
+    final_sn_bound: '绑定最终序列号',
+    final_sn_cancelled: '取消预绑序列号',
     final_sn_preparation_cancelled: '取消预绑序列号',
-    finished_stock_received: '成品入库', shipped: '发运出库', crew_checked_in: '协作签到',
-    crew_checked_out: '协作签退', final_sn_bound: '绑定最终序列号', final_sn_prepared: '预绑最终序列号',
-    final_sn_cancelled: '取消预绑序列号', test: '台架测试', bad_part_registered: '坏件登记', bad_part_closed: '坏件闭环',
+
+    // 工位作业、终端与协作
+    station_claimed: '认领工位',
+    station_returned: '退回工位',
+    step_finished: '工序完工',
+    unit_step_completed: '工序完工',
+    station_action_recorded: '工位动作登记',
+    station_cosigned: '工位会签确认',
+    terminal_label_reprint: '终端补打标签',
+    terminal_ownership_transferred: '终端作业交接',
+    terminal_secondary_signed: '终端次签确认',
+    terminal_exception_opened: '终端异常上报',
+    terminal_exception_resolved: '终端异常关闭',
+    crew_checked_in: '协作签到',
+    crew_checked_out: '协作签退',
+
+    // 生产计时与工时补正
+    production_time_start: '开始计时',
+    production_time_resume: '恢复计时',
+    production_time_join: '加入计时',
+    production_time_takeover: '接班续计',
+    production_time_finish: '完工停计',
+    production_time_leave: '离岗停计',
+    production_time_paused: '暂停计时',
+    production_time_pause: '暂停计时',
+    production_time_handoff: '交班停计',
+    production_time_returned: '退回停计',
+    production_time_interrupted: '异常中断计时',
+    production_time_auto_paused_idle: '空闲自动暂停计时',
+    production_time_correction_requested: '发起工时补正',
+    production_time_correction_approved: '工时补正通过',
+    production_time_correction_rejected: '工时补正驳回',
+
+    // 物料、预装、缺料与坏件
+    material_bound: '物料绑定',
+    material_unbound: '物料解绑',
+    component_bound: '绑定组件',
+    component_unbound: '拆除组件',
+    preassembly_completed: '预装工序完工',
+    stock_preassembly_received: '预装件入库',
+    stock_preassembly_bound: '绑定预装件',
+    stock_preassembly_removed: '拆下预装件',
+    unit_shortage_authorized: '授权缺料放行',
+    unit_shortage_resolved: '缺料补齐关闭',
+    unit_shortage_cancelled: '撤销缺料授权',
+    unit_shortage_secondary_signed: '缺料授权次签',
+    bad_part_registered: '坏件登记',
+    bad_part_quarantined: '坏件扫码隔离',
+    bad_part_disposed: '坏件处置完成',
+    bad_part_reinstalled: '复装新件',
+    bad_part_closed: '坏件闭环',
+    bad_part_cancelled: '作废坏件单',
+
+    // 过程检验、质量冻结、返工与终检
+    process_inspection_recorded: '过程检验录入',
+    inspection_items_recorded: '过程检验录入',
+    process_inspection_signed: '过程检验签核',
+    inspection_signed: '过程检验签核',
+    inspection_self_reauthenticated: '自检身份复核',
+    inspection_evidence_added: '上传检验照片',
+    inspection_evidence_invalidated: '作废检验照片',
+    process_inspection_hold: '过程检验 NG 冻结',
+    process_inspection_hold_cleared: '解除过程检验冻结',
+    ipqc: 'IPQC 巡检',
+    ipqc_hold_cleared: '解除 IPQC 冻结',
+    process_inspection_release_reopened: '重开检验放行',
+    concession_released: '受控让步放行',
+    blocked: '质量冻结',
+    unblocked: '解除冻结',
+    hold_cleared: '解除冻结',
+    scrapped: '整机报废',
+    serial_rework_open: '发起返工',
+    rework_opened: '创建返工',
+    rework_claim: '认领返工',
+    rework_repair: '登记返工处理',
+    rework_complete: '完成返工处理',
+    rework_closed: '关闭返工',
+    rework_reopened: '重开返工',
+    rework_handover: '返工交接',
+    rework_reassigned: '返工改派',
+    rework_claim_released: '释放返工签收',
+    fqc_signed: 'FQC 终检放行',
+    fqc_rejected: '终检打回返工',
+
+    // 台架与仪器测试
+    test: '台架测试',
+    test_task_opened: '创建测试任务',
+    test_task_started_at_instrument: '仪器开始测试',
+    test_task_interrupted: '测试任务中断',
+    unused_test_task_voided: '作废未开测任务',
+    test_report_attached: '关联测试报告',
+    test_report_reviewed: '测试报告复核',
+    test_retest_authorized: '授权复测',
+
+    // 称重、包装、出入库与发运
+    weight_check: '称重复核',
+    packed: '装箱完成',
+    palletised: '装托完成',
+    unpacked: '移出容器',
+    finished_stock_received: '成品入库',
+    finished_receipt_reversed: '成品入库冲销',
+    shipped: '发运出库',
+
+    // 报废补投、异常处置、更正与工程变更
+    enterprise_scrap_decision_recorded: '登记报废审批',
+    replacement_authorized: '批准补投替代',
+    replacement_launched: '补投单台上线',
+    completed_record_corrected: '完工记录更正',
+    issue_routed: '异常分派处理',
+    issue_escalated: '异常升级处理',
+    recovery_disposition: '拆件回收处置',
+    engineering_disposition_confirmed: '工程变更处置确认',
+    engineering_change_migrated: '工程变更迁移至新版本',
+    engineering_change_held: '工程变更冻结待处置',
+    engineering_change_retained: '工程变更保留原版本',
 };
 const translateStatus = (map, value) => (value ? (map[value] ?? map[String(value).toLowerCase()] ?? value) : '—');
-const historyEventLabel = (eventKey) => (eventKey ? (historyEvents[eventKey] ?? eventKey) : '—');
+function historyEventLabel(eventKey) {
+    if (!eventKey) return '—';
+    const key = String(eventKey).trim();
+    const normalized = key.toLowerCase();
+    if (Object.hasOwn(historyEvents, normalized)) return historyEvents[normalized];
+    if (normalized.startsWith('production_time_correction_')) return '工时补正';
+    if (normalized.startsWith('production_time_')) return '工时记录';
+    if (normalized.startsWith('engineering_change_')) return '工程变更处置';
+    return key;
+}
 
 function displayValue(value) {
     if (value == null || value === '') return '—';

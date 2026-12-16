@@ -30,6 +30,11 @@ const statuses = {
 };
 const orderLink = (id) => `/orders/${id}`;
 const voucherLink = (id) => `/warehouse/issues?voucher=${encodeURIComponent(id)}`;
+const remainingLaunch = (order) => Number(
+    order.launch_capacity
+    ?? order.unlaunched_qty
+    ?? Math.max(0, Number(order.planned_qty ?? 0) - Number(order.launched_qty ?? 0)),
+);
 const dateTime = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const errorText = (error) => Object.values(error.details?.errors ?? {}).flat().join('；') || error.message;
 
@@ -280,16 +285,17 @@ function AdjustmentForm({ order, action, onSaved }) {
 }
 
 function OrderLabelModal({ order, onClose, refresh }) {
-    const [quantity, setQuantity] = useState(() => Math.min(500, Number(order.launch_capacity ?? order.unlaunched_qty)));
+    const initialCapacity = remainingLaunch(order);
+    const [quantity, setQuantity] = useState(() => Math.min(500, initialCapacity));
     const [generated, setGenerated] = useState(null);
     const [newCount, setNewCount] = useState(0);
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
     const pending = useRef(false);
     const operation = useRef(null);
-    const capacity = Number(generated?.launch_capacity ?? order.launch_capacity ?? order.unlaunched_qty);
+    const capacity = Number(generated?.launch_capacity ?? initialCapacity);
     const limit = Math.min(500, capacity);
-    const launched = Number(order.launched_qty) + newCount;
+    const launched = Number(order.launched_qty ?? 0) + newCount;
     const groups = [];
     for (let offset = 0; offset < (generated?.unit_ids?.length ?? 0); offset += labelPrintLimit) {
         groups.push(generated.unit_ids.slice(offset, offset + labelPrintLimit));
@@ -328,6 +334,11 @@ function OrderLabelModal({ order, onClose, refresh }) {
     return <AnimatedModal open title={`${order.order_no} · 预生成与打印 SN 标签`} onClose={() => { if (!pending.current) onClose(); }}>
         <div className="mes-stack">
             <p className="mes-numeric">已生成 {launched} / 计划 {order.planned_qty} 台 · 剩余可生成 {capacity} 台</p>
+            {order.status === 'ACCEPTED' && launched === 0 && order.can_batch_launch && limit > 0 && (
+                <InlineAlert tone="info" title="批量生成 SN 即启动投产">
+                    生成整机 SN 后，工单将自动从「待投产」进入「在制」状态，可随即打印标签并流转至首站开工。
+                </InlineAlert>
+            )}
             {order.can_batch_launch && limit > 0 && <form className="mes-button-row items-end" onSubmit={generate}>
                 <Input label="生成台数" name="quantity" type="number" min="1" max={limit} required disabled={busy}
                     value={quantity} onChange={(event) => setQuantity(event.target.value)} />
@@ -430,17 +441,24 @@ function OrdersTab({ drawer, setDrawer }) {
         { key: 'sales_order', label: '销售行', render: (row) => row.sales_order ? `${row.sales_order}${row.sales_line_no ? ` · 行 ${row.sales_line_no}` : row.sales_line_id ? ` · 行 #${row.sales_line_id}` : ''}` : '—' },
         { key: 'vouchers', label: '自动发料单', sortable: false, render: (row) => row.vouchers?.length ? <VoucherLinks vouchers={row.vouchers} /> : '—' },
         { key: 'planned_start_at', label: '计划开始', render: (row) => <time className="mes-numeric">{dateTime(row.planned_start_at)}</time> },
-        { key: 'actions', label: '操作', sortable: false, render: (row) => <div className="mes-button-row">
-            <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
-            {can('edit work orders') && row.status !== 'CANCELLED' &&
-                <Button variant="secondary" onClick={() => setBinding(row)}>ERP 关联</Button>}
-            {active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
-                <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
-            {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
-                <Button variant="secondary" onClick={() => setAdjustment({ order: row, action: 'reduce-quantity' })}>减量</Button>
-                {Number(row.launched_qty) === 0 && <Button variant="ghost" onClick={() => setAdjustment({ order: row, action: 'cancel' })}>取消</Button>}
-            </>}
-        </div> },
+        { key: 'actions', label: '操作', sortable: false, render: (row) => {
+            const canLaunch = row.status === 'ACCEPTED' && Boolean(row.can_batch_launch ?? canPlan) && remainingLaunch(row) > 0;
+            const openLaunchModal = () => setLabelModal({ ...row, can_batch_launch: row.can_batch_launch ?? canPlan });
+            return <div className="mes-button-row">
+                {canLaunch && (
+                    <Button variant="primary" title="批量生成整机 SN 并启动投产" onClick={openLaunchModal}>投产 / 发号</Button>
+                )}
+                <Link className="mes-button mes-button--secondary" to={orderLink(row.id)}>查看流转卡</Link>
+                {can('edit work orders') && row.status !== 'CANCELLED' &&
+                    <Button variant="secondary" onClick={() => setBinding(row)}>ERP 关联</Button>}
+                {active(row) && (row.can_batch_launch || (row.can_print_labels && Number(row.launched_qty) > 0)) &&
+                    <Button variant="secondary" onClick={() => setLabelModal(row)}>SN 标签</Button>}
+                {canPlan && active(row) && row.status !== 'CHANGE_HOLD' && row.unlaunched_qty > 0 && <>
+                    <Button variant="secondary" onClick={() => setAdjustment({ order: row, action: 'reduce-quantity' })}>减量</Button>
+                    {Number(row.launched_qty) === 0 && <Button variant="ghost" onClick={() => setAdjustment({ order: row, action: 'cancel' })}>取消</Button>}
+                </>}
+            </div>;
+        } },
     ];
 
     return <>
@@ -454,6 +472,7 @@ function OrdersTab({ drawer, setDrawer }) {
         </section>
         {result && <InlineAlert tone="ok" title={`已下达 ${result.orders.length} 张生产工单`}>
             <div className="mes-button-row">{result.orders.map((row) => <Link key={row.id} to={orderLink(row.id)}>{row.order_no}</Link>)}</div>
+            <p className="mes-muted">新下达工单处于「待投产」状态，可在下方工单列表点击「投产 / 发号」批量生成整机 SN 并启动投产，或进入流转卡首站发号建台。</p>
             {result.vouchers?.length > 0 && <><p>自动生成的仓库待备料发料单</p><VoucherLinks vouchers={result.vouchers} /></>}
         </InlineAlert>}
         {result?.warning && <InlineAlert tone="warning" title="超销售余量提醒">{result.warning}</InlineAlert>}
@@ -480,6 +499,9 @@ function OrdersTab({ drawer, setDrawer }) {
             {orders.error && <InlineAlert tone="danger" title="无法读取工单" actions={<Button variant="secondary" onClick={orders.refresh}>重试</Button>}>
                 {errorText(orders.error)}
             </InlineAlert>}
+            <p className="mes-muted" style={{ marginBottom: '.75rem' }}>
+                提示：状态为「待投产」的工单，可点击「投产 / 发号」批量生成整机 SN 并转入「在制」，或点击「查看流转卡」在首站发号建台。
+            </p>
             <DataTable label="生产工单" rows={rows} columns={columns} loading={orders.loading && !orders.data} searchable={false} />
             {(meta?.last_page > 1 || page > 1) && <div className="mes-button-row mes-numeric" style={{ marginTop: '.75rem' }}>
                 <Button variant="secondary" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</Button>

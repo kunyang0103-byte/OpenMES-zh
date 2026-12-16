@@ -4,6 +4,9 @@ namespace App\Http\Controllers\Api\Mes\Execution;
 
 use App\Http\Requests\Api\Mes\Execution\ExecutionJson;
 use App\Http\Requests\Api\Mes\Execution\ExecutionRequest;
+use App\Models\ExecutionBadPartCase;
+use App\Models\ExecutionDefectCode;
+use App\Models\ExecutionUnitShortage;
 use App\Models\Inspection;
 use App\Models\InspectionPlan;
 use App\Models\InspectionResult;
@@ -78,6 +81,8 @@ class QualityController
             ->whereNotExists(fn ($q) => $q->from(PreassemblyInventory::BATCHES.' as b')->whereColumn('b.work_order_id', 'execution_cards.work_order_id'))
             ->whereNotExists(fn ($q) => $q->from('execution_bad_part_cases as d')->whereColumn('d.serial_unit_id', 'execution_cards.serial_unit_id')
                 ->whereNull('d.deleted_at')->whereNotIn('d.status', ['closed', 'cancelled']))
+            ->whereNotExists(fn ($q) => $q->from('execution_unit_shortages as s')->whereColumn('s.serial_unit_id', 'execution_cards.serial_unit_id')
+                ->where('s.tenant_id', $actor->tenant_id)->where('s.status', ExecutionUnitShortage::STATUS_OPEN))
             ->whereNotExists(fn ($q) => $q->from('execution_reworks as r')->whereColumn('r.card_id', 'execution_cards.id')->whereNull('r.closed_at'))
             ->whereNotExists(fn ($q) => $q->from('execution_holds as h')->whereColumn('h.batch_id', 'execution_cards.batch_id')
                 ->where(fn ($q) => $q->whereNull('h.card_id')->orWhereColumn('h.card_id', 'execution_cards.id'))->whereNull('h.cleared_at'))
@@ -138,7 +143,7 @@ class QualityController
         $unit = OrderTravelerController::unit($actor, $data['unit_id']);
 
         return ExecutionJson::success($this->quality->rejectFqc($unit, $data['target_step'], $data['reason'], $actor,
-            $data['retest_step'] ?? null), 201);
+            $data['retest_step'] ?? null, $data['max_rework_override_reason'] ?? null), 201);
     }
 
     public function ipqcQueue(ExecutionRequest $request)
@@ -374,8 +379,44 @@ class QualityController
 
         return ExecutionJson::success($this->enrichHolds($page->getCollection(), $actor), meta: [
             'page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
-            'last_page' => $page->lastPage(), 'recovery_bins' => $bins,
+            'last_page' => $page->lastPage(), 'recovery_bins' => $bins, 'rework_operators' => self::reworkOperators($actor),
+            'pending_recoveries' => $this->pendingRecoveries($actor, $data),
         ]);
+    }
+
+    public static function reworkOperators(User $actor): Collection
+    {
+        return User::where('tenant_id', $actor->tenant_id)->where('account_type', 'user')->where('force_password_change', false)
+            ->where(fn ($q) => $q->whereNull('worker_id')->orWhereHas('worker', fn ($worker) => $worker
+                ->where('tenant_id', $actor->tenant_id)->where('is_active', true)))
+            ->with(['roles', 'permissions'])->orderBy('name')->orderBy('id')->get(['id', 'name', 'username', 'account_type'])
+            ->filter(fn (User $user) => Execution::can($user, Execution::OPERATE))
+            ->map(fn (User $user) => $user->only('id', 'name', 'username'))->values();
+    }
+
+    /** A removed component can outlive its hold and its rework ticket. */
+    private function pendingRecoveries(User $actor, array $filters): Collection
+    {
+        return DB::table('execution_component_recoveries as r')
+            ->leftJoin('serial_unit_components as b', 'b.id', '=', 'r.binding_id')
+            ->leftJoin(PreassemblyInventory::BINDINGS.' as p', 'p.id', '=', 'r.preassembly_binding_id')
+            ->leftJoin(PreassemblyInventory::PARTS.' as part', 'part.id', '=', 'p.preassembly_part_id')
+            ->leftJoin(PreassemblyInventory::BATCHES.' as source', 'source.id', '=', 'part.preassembly_batch_id')
+            ->leftJoin('execution_cards as c', 'c.id', '=', 'p.card_id')
+            ->join('serial_units as u', 'u.id', '=', DB::raw('COALESCE(b.serial_unit_id, c.serial_unit_id)'))
+            ->join('work_orders as o', 'o.id', '=', 'u.work_order_id')
+            ->whereIn('o.id', $this->orders($actor)->select('id'))->where('u.tenant_id', $actor->tenant_id)
+            ->where(fn ($q) => $q->whereNull('r.binding_id')->orWhere('b.tenant_id', $actor->tenant_id))
+            ->where(fn ($q) => $q->whereNull('r.preassembly_binding_id')->orWhere(fn ($q) => $q
+                ->where('source.tenant_key', $actor->tenant_id ?? 0)->whereColumn('c.work_order_id', 'o.id')))
+            ->whereNull('r.decision')
+            ->when($filters['unit_id'] ?? null, fn ($q, $id) => $q->where('u.id', $id))
+            ->when($filters['batch_id'] ?? null, fn ($q, $id) => $q->where('u.batch_id', $id))
+            ->orderBy('r.id')->get([
+                'r.*', 'u.id as unit_id', 'u.id as serial_unit_id', 'u.psn', 'u.serial_no', 'u.status as unit_status',
+                'o.id as work_order_id', 'o.order_no', 'b.material_id', 'b.material_lot_id', 'b.quantity', 'b.unbound_at',
+                DB::raw('COALESCE(b.identifier, part.code) as identifier'),
+            ]);
     }
 
     private function enrichHolds(Collection $holds, User $actor): Collection
@@ -392,10 +433,14 @@ class QualityController
             ->orderBy('c.id')->get(['c.id', 'c.batch_id', 'c.work_order_id', 'c.serial_unit_id', 'c.release_id',
                 'c.cycle', 'c.operation_cycles', 'u.serial_no', 'u.psn', 'u.status as unit_status'])->keyBy('id');
         $reworks = DB::table('execution_reworks')->whereIntegerInRaw('card_id', $cards->keys())->whereNull('closed_at')
-            ->get(['id', 'card_id', 'inspection_hold_id', 'status', 'target_step', 'test_step', 'reason', 'claimed_by', 'claimed_at', 'repaired_at'])
+            ->get(['id', 'card_id', 'inspection_hold_id', 'status', 'target_step', 'test_step', 'reason', 'claimed_by', 'claimed_at', 'repaired_at',
+                'handover_count', 'last_handover_from', 'last_handover_at', 'reassigned_by', 'reassigned_at', 'max_rework_override_by', 'max_rework_override_reason'])
             ->keyBy('card_id');
-        $claimers = User::withTrashed()->where('tenant_id', $actor->tenant_id)
-            ->whereIn('id', $reworks->pluck('claimed_by')->filter()->unique())->pluck('name', 'id');
+        $userIds = $reworks->flatMap(fn ($work) => [$work->claimed_by, $work->last_handover_from, $work->reassigned_by])->filter()->unique();
+        $userNames = User::withTrashed()->where('tenant_id', $actor->tenant_id)->whereIn('id', $userIds)->pluck('name', 'id');
+        $codes = ExecutionDefectCode::withTrashed()->where('tenant_id', $actor->tenant_id)
+            ->whereIn('id', $holds->pluck('defect_code_id')->filter()->unique())
+            ->get(['id', 'code', 'name', 'category', 'severity'])->keyBy('id');
         $reports = DB::table('execution_test_reports as r')->join('execution_test_tasks as t', 't.id', '=', 'r.task_id')
             ->join('execution_holds as h', 'h.id', '=', 'r.failure_hold_id')
             ->where('r.tenant_key', $actor->tenant_id ?? 0)->whereNull('r.reviewed_at')
@@ -405,7 +450,7 @@ class QualityController
             ->keyBy('failure_hold_id');
         $guidance = $this->quality->holdGuidance($holds, $actor, $cards, $reworks, $reports);
 
-        return $holds->map(function ($hold) use ($cards, $reworks, $claimers, $reports, $guidance) {
+        return $holds->map(function ($hold) use ($cards, $reworks, $userNames, $codes, $reports, $guidance) {
             $card = $cards->get($hold->card_id);
             $work = $reworks->get($hold->card_id);
             $report = $reports->get($hold->id);
@@ -415,12 +460,18 @@ class QualityController
             return [
                 ...(array) $hold, 'unit_id' => $card?->serial_unit_id, 'serial' => $card?->serial_no ?? $card?->psn,
                 ...$details,
+                'defect_code' => $codes->get($hold->defect_code_id),
                 'rework' => $work ? [
                     'id' => $work->id, 'status' => $work->status, 'reason' => $work->reason,
                     'target_step' => $work->target_step, 'target_step_name' => $names[$work->target_step] ?? null,
                     'test_step' => $work->test_step, 'test_step_name' => $names[$work->test_step] ?? null,
-                    'claimed_by' => $work->claimed_by, 'claimed_by_name' => $claimers->get($work->claimed_by),
+                    'claimed_by' => $work->claimed_by, 'claimed_by_name' => $userNames->get($work->claimed_by),
                     'claimed_at' => $work->claimed_at, 'repaired_at' => $work->repaired_at,
+                    'handover_count' => $work->handover_count, 'last_handover_from' => $work->last_handover_from,
+                    'last_handover_from_name' => $userNames->get($work->last_handover_from), 'last_handover_at' => $work->last_handover_at,
+                    'reassigned_by' => $work->reassigned_by, 'reassigned_by_name' => $userNames->get($work->reassigned_by),
+                    'reassigned_at' => $work->reassigned_at,
+                    'max_rework_override_by' => $work->max_rework_override_by, 'max_rework_override_reason' => $work->max_rework_override_reason,
                 ] : null,
                 'failed_report' => $report ? [
                     'id' => $report->id, 'step' => $report->step, 'step_name' => $names[$report->step] ?? null,
@@ -496,7 +547,8 @@ class QualityController
             }
             $unit = OrderTravelerController::resolveUnit($actor, $data);
             $challenge = $action === 'authorize-retest'
-                ? app(QualityDispositionService::class)->finishSignature($request, $unit, [...$data, 'number' => $data['step']], $actor, $prepare)
+                ? app(QualityDispositionService::class)->finishSignature($request, $unit, [...$data, 'number' => $data['step']], $actor, $prepare,
+                    maxReworkOverrideReason: $data['max_rework_override_reason'] ?? null)
                 : $this->quality->finishSignature($request, $action, $unit, $data, $actor, $prepare);
             if ($prepare) {
                 return ExecutionJson::success($challenge);
@@ -547,15 +599,41 @@ class QualityController
         $command = $request->command();
 
         return DB::transaction(function () use ($actor, $data, $command) {
-            $unit = OrderTravelerController::resolveUnit($actor, $data);
+            $unit = OrderTravelerController::resolveUnit($actor, $data, shiftSupport: false);
             if ($command === 'rework') {
-                $this->quality->openRework($unit, $data['step'], $data['test_step'], $data['reason'], $actor);
+                $this->quality->openRework($unit, $data['step'], $data['test_step'], $data['reason'], $actor,
+                    maxReworkOverrideReason: $data['max_rework_override_reason'] ?? null);
             } else {
-                $this->quality->repair($unit, $command, $data['reason'] ?? '', $actor, $data['station_id'] ?? null, $data['scanned_unit'] ?? null);
+                self::reworkFocus($unit, Execution::card($unit), $data);
+                $station = $data['station_id'] ?? null;
+                $reason = $data['reason'] ?? null;
+                match ($command) {
+                    'handover' => $this->quality->handoverRework($unit, $actor, $station, $reason, shiftSupport: false),
+                    'release-claim' => $this->quality->releaseReworkClaim($unit, $actor, $station, $reason, shiftSupport: false),
+                    'reassign' => $this->quality->reassignRework($unit, $data['target_user_id'], $actor, $station, $reason, shiftSupport: false),
+                    'claim' => $this->quality->claimRework($unit, $actor, $station, $data['scanned_unit'] ?? null, shiftSupport: false),
+                    'repair' => $this->quality->repair($unit, $command, $reason, $actor, $station, shiftSupport: false),
+                };
             }
 
             return ExecutionJson::success(Execution::openRework(Execution::card($unit)), $command === 'rework' ? 201 : 200);
-        });
+        }, 3);
+    }
+
+    public static function reworkFocus(SerialUnit $unit, object $card, array $data): object
+    {
+        $work = Execution::openRework($card);
+        Execution::require($work !== null, '没有可处理的单台返工单。');
+        abort_if((isset($data['rework_id']) && (int) $data['rework_id'] !== $work->id)
+            || (isset($data['step']) && (int) $data['step'] !== $work->target_step)
+            || (isset($data['cycle']) && (int) $data['cycle'] !== Execution::stepCycle($card, $work->target_step))
+            || (isset($data['release']) && (int) $data['release'] !== $card->release_id), 409, '返工单或工艺版本已变化，请刷新后重试。');
+        if (isset($data['scanned_unit'])) {
+            $scan = app(UnitSerialisation::class)->normalize($data['scanned_unit']);
+            Execution::require(filled($scan) && in_array($scan, [$unit->psn, $unit->serial_no], true), '请扫描本台整机条码。');
+        }
+
+        return $work;
     }
 
     public function scrap(ExecutionRequest $request, WorkOrderPlanService $planning)
@@ -607,6 +685,8 @@ class QualityController
                 $recovery->approve($row, $data['reason'], $actor);
             } else {
                 $passes = str_starts_with($command, 'salvage-release');
+                Execution::require(! ExecutionBadPartCase::where('tenant_id', $actor->tenant_id)->where('removed_component_id', $row->id)
+                    ->where('status', '!=', ExecutionBadPartCase::CANCELLED)->exists(), '该拆回件已登记坏件单，请在坏件隔离处置中判定。');
                 $signatures = app(UnitQualitySignature::class);
                 $subject = ['action' => 'recovery-decide', 'subject_type' => 'removed_component', 'subject_id' => $row->id, 'serial_unit_id' => $unit->id];
                 $payload = ['passed' => $passes, 'reason' => $data['reason'], 'location' => $data['location'] ?? null];
