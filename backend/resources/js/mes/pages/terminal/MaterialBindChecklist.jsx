@@ -76,7 +76,11 @@ export default function MaterialBindChecklist({ materials, scans, busy, batchSca
     const incomplete = materials.filter((row) => remainingToBind(row, allowShortage) > 0);
     const quantity = incomplete.length === 1 ? remainingToBind(incomplete[0], allowShortage) : 1;
     return <section className="st-stack" aria-label="物料绑定">
-        <div className="st-heading"><h3>物料绑定</h3>
+        <div className="st-heading">
+            <div className="min-w-0">
+                <h3>物料绑定</h3>
+                <p className="mes-muted text-sm">当前整机逐台装机扫码追溯（与右上角整单「物料签收」区分）</p>
+            </div>
             <strong className="mes-numeric">{bound} / {materials.length} {hasReleases ? '已绑或已放行' : '已绑'}</strong>
         </div>
         <AnimatedProgressBar value={bound} max={materials.length} label="物料绑定进度" />

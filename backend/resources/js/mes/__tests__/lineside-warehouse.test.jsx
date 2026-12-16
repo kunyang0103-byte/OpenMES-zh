@@ -284,4 +284,14 @@ describe('线边仓', () => {
         await click('保存实盘量');
         expect(writes()).toHaveLength(0);
     });
+
+    it('shows actionable receipt and backflush guidance when book balances are empty', async () => {
+        await mount(({ path }) => path === 'summary' && json({
+            ...summary,
+            balances: [],
+            kpis: { balance_count: 0, high_value_count: 0, negative_count: 0, preassembly_count: 1 },
+        }));
+        expect(get('table[aria-label="账面库存"]')).toBeNull();
+        expect(container.textContent).toContain('暂无匹配的线边仓账面库存。线边仓仅在「仓库发料并完成产线/工位物料签收」后入账，随后在工位扫码绑料或一般件完工过站时自动倒冲扣减；请确认是否已完成签收，或调整筛选条件。');
+    });
 });

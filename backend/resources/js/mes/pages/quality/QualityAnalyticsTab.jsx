@@ -13,6 +13,41 @@ import { QUALITY_API, QualityPager, qualityError, useQualityQuery } from './Qual
 
 const categories = { material: '料 · 材料', machine: '机 · 设备', method: '法 · 方法', man: '人 · 人员', environment: '环 · 环境' };
 const categoryOptions = Object.entries(categories).map(([value, label]) => ({ value, label }));
+const defaultReasonNames = {
+    'Material Defect': '来料缺陷',
+    'Material Shortage': '物料短缺',
+    'Tool / Equipment Failure': '工装/设备故障',
+    'Quality Issue': '质量异常',
+    'Process Clarification Required': '工艺待确认',
+    'Safety Concern': '安全隐患',
+    'Measurement / Dimension Error': '尺寸/测量偏差',
+    'Operator Assistance Required': '需要作业协助',
+    'Inbound Quality — Inspection Failed': '来料检验不合格',
+    'Inbound Quality - Inspection Failed': '来料检验不合格',
+    'In-process Quality — Control Failed': '过程质控不合格',
+    'In-process Quality - Control Failed': '过程质控不合格',
+    'Other Issue': '其他异常',
+    'Dimension out of spec': '尺寸超差',
+    'Surface defect': '外观缺陷',
+    'Wrong material': '错料',
+    'Machine malfunction': '设备故障',
+    'Operator error': '操作失误',
+    'Quality Issue / Rework': '质量问题/返工',
+    'Machine Breakdown': '设备故障停机',
+    'Changeover / Setup': '换型/调试',
+    'No Material Available': '待料停机',
+    'No Operator Available': '缺员停机',
+    'Planned Maintenance': '计划保养',
+    'Scheduled Break': '计划休息',
+    'Cleaning / Sanitation': '清洁/整理',
+    'Waiting for Approval': '等待审批',
+    Other: '其他',
+};
+const localizeReasonName = (name) => {
+    if (typeof name !== 'string') return name;
+    const trimmed = name.trim();
+    return Object.hasOwn(defaultReasonNames, trimmed) ? defaultReasonNames[trimmed] : name;
+};
 const percent = (value) => value == null ? '—' : `${value}%`;
 const trendColumns = [
     { key: 'date', label: '日期', nowrap: true },
@@ -75,16 +110,16 @@ function Report({ data }) {
             当前逾期未闭合措施 {ncr.overdue_actions_count} 项
         </Badge>}>
             <div className="grid gap-6 lg:grid-cols-3">
-                <Ranking title="异常类型帕累托" rows={ncr.issues_pareto} cumulative />
+                <Ranking title="异常类型帕累托" rows={ncr.issues_pareto} cumulative label={(row) => localizeReasonName(row.name)} />
                 <Ranking title="高发物料前五" rows={cases.top_materials} total={validCases} />
-                <Ranking title="故障原因前五" rows={cases.top_reasons} total={validCases} />
+                <Ranking title="故障原因前五" rows={cases.top_reasons} total={validCases} label={(row) => localizeReasonName(row.name)} />
             </div>
             <p className="mes-muted mt-4">坏件排行排除已取消案例。来料按全厂开检批次统计，共 {iqc.total} 批，
                 接收 {iqc.dispositions.accept} 批，让步接收 {iqc.dispositions.accept_with_deviation} 批，拒收 {iqc.dispositions.reject} 批。</p>
         </Card>
         <Card title="报废原因与分布">
             <div className="grid gap-6 lg:grid-cols-3">
-                <Ranking title="报废原因帕累托" rows={scrap.by_reason} cumulative />
+                <Ranking title="报废原因帕累托" rows={scrap.by_reason} cumulative label={(row) => localizeReasonName(row.name)} />
                 <Ranking title="5M 分类分布" rows={scrap.by_category} label={(row) => categories[row.category] ?? '未分类'} />
                 <Ranking title="产线报废量" rows={scrap.by_line} label={(row) => row.line_name} />
             </div>
@@ -179,7 +214,7 @@ function ReasonDictionary({ canManage, onSaved }) {
 
     const columns = [
         { key: 'code', label: '编码' },
-        { key: 'name', label: '原因名称' },
+        { key: 'name', label: '原因名称', value: (row) => localizeReasonName(row.name) },
         { key: 'category', label: '5M 分类', render: (row) => <Badge tone="info">{categories[row.category] ?? '未分类'}</Badge> },
         { key: 'description', label: '说明' },
         { key: 'sort_order', label: '排序号', numeric: true },
@@ -212,7 +247,7 @@ function ReasonDictionary({ canManage, onSaved }) {
         {!busy && !draft && <QualityPager meta={list.meta} onPage={setPage} />}
         {editable && deleting && <ConfirmDialog open title="删除报废原因" confirmLabel="确认删除" busy={busy} destructive
             onCancel={() => setDeleting(null)} onConfirm={() => write('delete', deleting)}>
-            确认删除“{deleting.name}”（{deleting.code}）吗？已被引用的原因只能停用。
+            确认删除“{localizeReasonName(deleting.name)}”（{deleting.code}）吗？已被引用的原因只能停用。
         </ConfirmDialog>}
     </Card>;
 }

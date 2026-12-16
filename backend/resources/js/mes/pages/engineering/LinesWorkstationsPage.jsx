@@ -123,15 +123,22 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
                 <Input label="并发容量" name="execution_capacity" type="number" min="1" max="1000" step="1"
                     defaultValue={station?.execution_capacity ?? 1} required
                     hint="同一工位允许同时在制的整机台数，默认 1 台。需要并行作业时，可在系统设置中增绑终端。" />
-                {canAssignCrafts && bindings.length > 0 && <>
-                    <EngineeringError error={crafts.error} title="读取工种目录" onRetry={crafts.reload} />
-                    {crafts.data && bindings.map((binding) => (
-                        <MultiChoice key={binding.qualification_id} label={`操作员工种 · 授权记录 #${binding.qualification_id}`}
-                            values={binding.craft_ids} options={crafts.data} empty="暂无作业工种"
-                            onChange={(values) => setBindings((previous) => previous.map((entry) => entry.qualification_id === binding.qualification_id
-                                ? { ...entry, craft_ids: values } : entry))} />
-                    ))}
-                </>}
+                {canAssignCrafts && bindings.length > 0 && (
+                    <details className="rounded-lg border border-slate-200 p-3">
+                        <summary className="cursor-pointer text-sm font-medium text-slate-700">
+                            {`兼容历史工位授权记录（共 ${bindings.length} 条，新人员工种请统一在「系统设置 → 车间工人与工牌」维护）`}
+                        </summary>
+                        <div className="mt-3 grid gap-3">
+                            <EngineeringError error={crafts.error} title="读取工种目录" onRetry={crafts.reload} />
+                            {crafts.data && bindings.map((binding) => (
+                                <MultiChoice key={binding.qualification_id} label={`操作员工种 · 授权记录 #${binding.qualification_id}`}
+                                    values={binding.craft_ids} options={crafts.data} empty="暂无作业工种"
+                                    onChange={(values) => setBindings((previous) => previous.map((entry) => entry.qualification_id === binding.qualification_id
+                                        ? { ...entry, craft_ids: values } : entry))} />
+                            ))}
+                        </div>
+                    </details>
+                )}
             </fieldset>
             <SaveActions busy={mutation.busy} onCancel={onCancel} disabled={inactiveAdditional} />
         </form>

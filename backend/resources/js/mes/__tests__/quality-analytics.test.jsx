@@ -193,4 +193,71 @@ describe('质量统计分析', () => {
         await change('状态筛选', '0');
         expect(requests.mock.lastCall[0]).toContain('category=material&is_active=0');
     });
+
+    it('将默认英文问题类型与报废/停机原因映射为中文展示，且不影响编辑表单原值', async () => {
+        const seededReasons = [
+            { id: 1, code: 'DIM-OOS', name: 'Dimension out of spec', category: 'method', description: null, sort_order: 0, is_active: true },
+            { id: 2, code: 'SURF-DEF', name: 'Surface defect', category: 'material', description: null, sort_order: 1, is_active: true },
+            { id: 3, code: 'WRONG-MAT', name: 'Wrong material', category: 'material', description: null, sort_order: 2, is_active: true },
+            { id: 4, code: 'MACH-FAIL', name: 'Machine malfunction', category: 'machine', description: null, sort_order: 3, is_active: true },
+            { id: 5, code: 'OP-ERR', name: 'Operator error', category: 'man', description: null, sort_order: 4, is_active: true },
+        ];
+        const englishReport = {
+            ...report,
+            ncr: {
+                ...report.ncr,
+                issues_pareto: [
+                    { issue_type_id: 1, name: 'Material Defect', count: 5, pct: 20, cumulative_pct: 20 },
+                    { issue_type_id: 2, name: 'Material Shortage', count: 4, pct: 16, cumulative_pct: 36 },
+                    { issue_type_id: 3, name: 'Tool / Equipment Failure', count: 3, pct: 12, cumulative_pct: 48 },
+                    { issue_type_id: 4, name: 'Quality Issue', count: 2, pct: 8, cumulative_pct: 56 },
+                    { issue_type_id: 5, name: 'Process Clarification Required', count: 2, pct: 8, cumulative_pct: 64 },
+                    { issue_type_id: 6, name: 'Safety Concern', count: 2, pct: 8, cumulative_pct: 72 },
+                    { issue_type_id: 7, name: 'Measurement / Dimension Error', count: 2, pct: 8, cumulative_pct: 80 },
+                    { issue_type_id: 8, name: 'Operator Assistance Required', count: 2, pct: 8, cumulative_pct: 88 },
+                    { issue_type_id: 9, name: 'Inbound Quality — Inspection Failed', count: 1, pct: 4, cumulative_pct: 92 },
+                    { issue_type_id: 10, name: 'In-process Quality — Control Failed', count: 1, pct: 4, cumulative_pct: 96 },
+                    { issue_type_id: 11, name: 'Other Issue', count: 1, pct: 4, cumulative_pct: 100 },
+                ],
+                bad_parts: {
+                    ...report.ncr.bad_parts,
+                    top_reasons: [{ name: 'Quality Issue / Rework', count: 3 }],
+                },
+            },
+            scrap: {
+                ...report.scrap,
+                by_reason: [
+                    { scrap_reason_id: 1, name: 'Dimension out of spec', qty: 6, pct: 37.5, cumulative_pct: 37.5 },
+                    { scrap_reason_id: 2, name: 'Surface defect', qty: 4, pct: 25, cumulative_pct: 62.5 },
+                    { scrap_reason_id: 3, name: 'Wrong material', qty: 3, pct: 18.8, cumulative_pct: 81.3 },
+                    { scrap_reason_id: 4, name: 'Machine malfunction', qty: 2, pct: 12.5, cumulative_pct: 93.8 },
+                    { scrap_reason_id: 5, name: 'Operator error', qty: 1, pct: 6.2, cumulative_pct: 100 },
+                ],
+            },
+        };
+        const requests = vi.fn(async (url) => {
+            if (url.startsWith(overview)) return Response.json({ ok: true, data: { ...englishReport, can_manage_reasons: true } });
+            if (url.startsWith(reasons)) return Response.json({ ok: true, data: seededReasons, meta: { page: 1, last_page: 1, read_only: false } });
+            throw new Error('意外的请求');
+        });
+        vi.stubGlobal('fetch', requests);
+        await act(async () => root.render(<MotionConfig reducedMotion="never"><QualityAnalyticsTab /></MotionConfig>));
+
+        const expectedLabels = [
+            '来料缺陷', '物料短缺', '工装/设备故障', '质量异常', '工艺待确认', '安全隐患',
+            '尺寸/测量偏差', '需要作业协助', '来料检验不合格', '过程质控不合格', '其他异常',
+            '质量问题/返工', '尺寸超差', '外观缺陷', '错料', '设备故障', '操作失误',
+        ];
+        for (const label of expectedLabels) {
+            expect(container.querySelector(`progress[aria-label="${label}"]`), label).toBeTruthy();
+        }
+        const dictTable = container.querySelector('table[aria-label="报废原因字典"]');
+        expect([...dictTable.querySelectorAll('tbody tr')].map((row) => row.cells[1].textContent)).toEqual([
+            '尺寸超差', '外观缺陷', '错料', '设备故障', '操作失误',
+        ]);
+        expect(dictTable.textContent).not.toContain('Dimension out of spec');
+
+        await act(async () => { dictTable.querySelector('tbody tr button').click(); });
+        expect(field('原因名称').value).toBe('Dimension out of spec');
+    });
 });

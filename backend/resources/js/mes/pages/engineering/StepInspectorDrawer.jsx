@@ -299,6 +299,7 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                         setEmptyBinding(event.target.value);
                         patch(event.target.value === 'station' ? { capability_id: null } : { station_id: null });
                     }} />
+                <p className="mes-muted">产线仅固定单个工位执行时选「指定具体工位」；多个同能力工位并行分流时选「按工位设备能力映射」。</p>
                 {binding === 'capability'
                     ? <ReferenceSelect label="工位设备能力（匹配产线工位）" rows={data.capabilities} value={step.capability_id}
                         onChange={(capability_id) => patch({ capability_id, station_id: null })} />
@@ -343,6 +344,7 @@ function Inspector({ step, revisionId, data, design, problems, readOnly, onClose
                     </div>
                     <div className="rd-fields">
                         <span className="text-sm font-medium">辅料清单</span>
+                        <p className="mes-muted text-sm">此处仅作工位 SOP 文本指导展示，不触发仓库发料与线边仓扣账；需走领料及完工倒冲的一般件请在左侧「BOM 分配」或产品主数据「管理 BOM」中配置。</p>
                         {consumables.map((item, idx) => <div key={idx} className="rd-box rd-fields">
                             <div className="rd-grid">
                                 <Input label="辅料名称" maxLength={120} value={item.name ?? ''}

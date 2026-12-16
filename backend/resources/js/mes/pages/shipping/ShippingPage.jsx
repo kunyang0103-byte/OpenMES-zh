@@ -304,6 +304,7 @@ function DispatchManifest({ busy, onCreating, onCreated }) {
                             )}
                             <details open={container.rows.length <= 4 || undefined}>
                                 <summary className="cursor-pointer text-sm text-mes-teal-hover">查看成品 SN 与销售行</summary>
+                                <p className="mt-2 text-sm mes-muted">销售行对应 ERP 销售订单明细行，用于校验客户/产品并冲减待发余量；若下拉为空，请核对 ERP 销售订单是否已同步且产品匹配。</p>
                                 <ul className="mt-2 grid gap-2">
                                     {container.rows.map((row) => <li key={row.serial}>
                                         <Select label={`销售行 · ${row.serial}`} value={selectedLine(row)} disabled={!order || busy || scanning}
