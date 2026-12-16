@@ -31,7 +31,7 @@ class LinesideLedger
     {
         $tenant = $warehouse->tenant_id;
         $identity = [
-            'tenant_id' => $tenant, 'tenant_key' => $tenant ?? 0, 'line_id' => $warehouse->line_id,
+            'tenant_id' => $tenant, 'tenant_key' => $tenant ?? 0,
             'lineside_warehouse_id' => $warehouse->id,
         ];
         $now = now();
@@ -40,7 +40,7 @@ class LinesideLedger
             $revision = self::revision($entry['material_revision']);
             $key = Execution::json([$entry['material_id'], $revision, $entry['category']]);
             $rows[$key] = [
-                ...$identity, 'material_id' => $entry['material_id'], 'category' => $entry['category'],
+                ...$identity, 'line_id' => $warehouse->line_id, 'material_id' => $entry['material_id'], 'category' => $entry['category'],
                 'material_revision' => $revision === '' ? null : $revision, 'revision_key' => $revision,
                 'uom' => $entry['uom'], 'created_at' => $now, 'updated_at' => $now,
             ];
@@ -96,10 +96,11 @@ class LinesideLedger
             'component_bind', 'bind_restore', 'consumable_backflush', 'manual_consume', 'scrap_writeoff' => ['total_consumed_qty', $delta->negated()],
         };
         $now = now();
+        $movementLineId = array_key_exists('line_id', $entry) ? $entry['line_id'] : $balance->line_id;
         $movement = LinesideMovement::create([
             ...$entry, 'tenant_id' => $balance->tenant_id, 'tenant_key' => $balance->tenant_key,
             'lineside_warehouse_id' => $balance->lineside_warehouse_id, 'balance_id' => $balance->id,
-            'line_id' => $balance->line_id, 'material_id' => $balance->material_id,
+            'line_id' => $movementLineId, 'material_id' => $balance->material_id,
             'material_revision' => $balance->material_revision, 'category' => $balance->category, 'uom' => $balance->uom,
             'quantity_delta' => (string) $delta, 'balance_after' => (string) $after,
             'occurred_at' => $now, 'created_at' => $now,

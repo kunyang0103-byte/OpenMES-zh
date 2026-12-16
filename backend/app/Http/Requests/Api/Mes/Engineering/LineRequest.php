@@ -3,6 +3,8 @@
 namespace App\Http\Requests\Api\Mes\Engineering;
 
 use App\Models\Line;
+use App\Models\Warehouse;
+use Illuminate\Validation\Rule;
 
 class LineRequest extends EngineeringRequest
 {
@@ -21,8 +23,26 @@ class LineRequest extends EngineeringRequest
             'code' => [...$required, 'string', 'max:50', $this->uniqueCode('lines', $this->route('line')?->id)],
             'name' => [...$required, 'string', 'max:255'],
             'description' => 'nullable|string',
+            'warehouse_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('warehouses', 'id')
+                    ->whereNull('deleted_at')
+                    ->where('is_active', true)
+                    ->whereIn('kind', [Warehouse::KIND_RAW_MATERIAL, Warehouse::KIND_MIXED])
+                    ->where(fn ($query) => $this->user()->tenant_id !== null
+                        ? $query->where('tenant_id', $this->user()->tenant_id)
+                        : $query->whereNull('tenant_id')),
+            ],
             'is_active' => 'sometimes|boolean',
             'planning_efficiency_pct' => 'nullable|numeric|between:1,100',
+        ];
+    }
+
+    public function messages(): array
+    {
+        return [
+            'warehouse_id.*' => '请选择本组织已启用的原料仓或混合仓，或留空表示全厂共享。',
         ];
     }
 }

@@ -77,7 +77,7 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
                     apply({});
                 }}>重置</Button>
             </form>
-            <p className="mes-muted text-sm">项目号匹配曾发生该项目流水的物料，余额为产线共用总量。统计、导出与打印使用已应用的筛选条件。</p>
+            <p className="mes-muted text-sm">项目号匹配曾发生该项目流水的物料，余额为当前线边仓共用总量。统计、导出与打印使用已应用的筛选条件。</p>
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             {summary && (rows.length ? <DataTable columns={columns.map((column) => ({ nowrap: true, ...column }))}
                 rows={rows} searchable={false} label="账面库存" /> : <InlineAlert>暂无匹配的账面库存，请检查筛选条件或签收记录。</InlineAlert>)}
@@ -93,7 +93,7 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
 export function CountSheet({ warehouse, rows, filters }) {
     return <section className="lineside-print">
         <h1>项目收尾盘点表</h1>
-        <p>{warehouse.line_name} · {warehouse.name}（{warehouse.code}）　项目号 {filters.project_ref || '________'}　日期 __________</p>
+        <p>{[warehouse.line_name, `${warehouse.name}（${warehouse.code}）`].filter(Boolean).join(' · ')}　项目号 {filters.project_ref || '________'}　日期 __________</p>
         <p>物料范围　{filters.q || '全部编码'} · {categories[filters.category] || '全部类别'} · {({ 1: '高值', 0: '普通' })[filters.high_value] || '全部价值'}　共 {rows.length} 项</p>
         <table>
             <thead><tr>{['序号', '物料编码', '物料名称', '版本', '类别', '单位', '账面量', '实盘量', '差异', '处置及备注'].map((label) => <th key={label}>{label}</th>)}</tr></thead>

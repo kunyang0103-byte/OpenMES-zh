@@ -655,6 +655,118 @@ class MesWarehouseBffTest extends TestCase
             ->assertJsonPath('data.receipt.can_put_away', true);
     }
 
+    public function test_voucher_exposes_all_active_material_warehouses_sorts_preferred_first_and_allows_cross_warehouse_issue(): void
+    {
+        $tenantId = $this->fixture['line']->tenant_id;
+        $primaryWarehouse = Warehouse::findOrFail($this->fixture['line']->warehouse_id);
+        $altWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'ALT-RAW', 'name' => '二号原料仓']);
+        $inactiveWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'OFF-RAW', 'is_active' => false]);
+        $fgWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'FG-ONLY']);
+        $foreignTenant = \App\Models\Tenant::create(['name' => 'Cross tenant warehouse']);
+        $foreignWarehouse = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $foreignTenant->id, 'code' => 'EXT-RAW']);
+
+        $material = $this->fixture['material'];
+        $stockIn = function (Warehouse $wh, string $code, float $qty) use ($material) {
+            $lot = MaterialLot::factory()->create([
+                'tenant_id' => $wh->tenant_id,
+                'material_id' => $material->id,
+                'lot_number' => $code,
+                'warehouse_id' => $wh->id,
+                'quantity_received' => $qty,
+                'quantity_available' => 0,
+                'extra_data' => ['revision' => 'A'],
+            ]);
+            if ($wh->tenant_id === $this->fixture['line']->tenant_id) {
+                $stock = app(\App\Services\Warehouse\StockDocumentService::class);
+                $actor = $this->fixture['users']['receiving'];
+                $stock->post($stock->createDraft([
+                    'tenant_id' => $actor->tenant_id,
+                    'type' => StockDocument::TYPE_MATERIAL_RECEIPT,
+                    'warehouse_id' => $wh->id,
+                    'lines' => [[
+                        'material_id' => $material->id,
+                        'material_lot_id' => $lot->id,
+                        'quantity' => $qty,
+                    ]],
+                ], $actor), $actor);
+            }
+
+            return $lot->fresh();
+        };
+
+        // Stock alt warehouse BEFORE primary warehouse so FIFO alone would put alt first; sorting must still prioritize preferred warehouse.
+        $this->travelTo(now()->subMinutes(10));
+        $altLot = $stockIn($altWarehouse, 'LOT-ALT-01', 10);
+        $this->travelBack();
+        $primaryLot = $stockIn($primaryWarehouse, 'LOT-PRI-01', 10);
+        $inactiveLot = $stockIn($inactiveWarehouse, 'LOT-OFF-01', 10);
+        $fgLot = $stockIn($fgWarehouse, 'LOT-FG-01', 10);
+        $fgWarehouse->update(['kind' => Warehouse::KIND_FINISHED_GOODS]);
+
+        $this->useFixtureRole('pmc')->postJson(self::PLANNING.'/orders', $this->planInput(4))->assertCreated();
+        $order = WorkOrder::where('order_no', 'BFF-WO')->sole();
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $line = $voucher->lines()->sole();
+
+        $detail = $this->useFixtureRole('receiving')->getJson(self::WAREHOUSE."/vouchers/{$voucher->id}")
+            ->assertOk()
+            ->assertJsonPath('data.warehouse.id', $primaryWarehouse->id)
+            ->assertJsonPath('data.warehouse.code', $primaryWarehouse->code)
+            ->json('data.lines.0.available_lots');
+        $this->assertSame(['LOT-PRI-01', 'LOT-ALT-01'], array_column($detail, 'lot_number'));
+        $this->assertSame($primaryWarehouse->code, $detail[0]['warehouse_code']);
+        $this->assertSame($altWarehouse->code, $detail[1]['warehouse_code']);
+        $this->assertSame($altWarehouse->name, $detail[1]['warehouse_name']);
+
+        // Single-line cross-warehouse issue succeeds and posts StockDocument against the lot's actual warehouse.
+        $this->postJson(self::WAREHOUSE."/vouchers/{$voucher->id}/lines/{$line->id}/issue", [
+            'lot' => $altLot->lot_number, 'quantity' => 2, 'reference' => 'CROSS-SINGLE',
+        ])->assertOk();
+        $this->assertSame($altWarehouse->id, StockDocument::where('type', StockDocument::TYPE_MATERIAL_ISSUE)->latest('id')->firstOrFail()->warehouse_id);
+
+        // Batch cross-warehouse issue also succeeds.
+        $this->postJson(self::WAREHOUSE."/vouchers/{$voucher->id}/batch-issue", [
+            'reference' => 'CROSS-BATCH',
+            'items' => [['line_id' => $line->id, 'lot' => $altLot->lot_number, 'quantity' => 2]],
+        ])->assertOk()->assertJsonPath('data.status', Voucher::ISSUED);
+        $this->assertSame('6.0000', $altLot->fresh()->quantity_available);
+
+        // Inactive or finished-goods warehouse lots cannot be issued.
+        $extraVoucher = $this->useFixtureRole('operator')->postJson(self::WAREHOUSE.'/vouchers', [
+            'work_order_id' => $order->id,
+            'warehouse_id' => $altWarehouse->id,
+            'lines' => [['material_id' => $material->id, 'quantity' => 2]],
+        ])->assertCreated()
+            ->assertJsonPath('data.warehouse_id', $altWarehouse->id)
+            ->assertJsonPath('data.warehouse.code', 'ALT-RAW')
+            ->json('data');
+
+        $this->useFixtureRole('operator')->postJson(self::WAREHOUSE.'/vouchers', [
+            'work_order_id' => $order->id,
+            'warehouse_id' => null,
+            'lines' => [['material_id' => $material->id, 'quantity' => 1]],
+        ])->assertCreated()->assertJsonPath('data.warehouse_id', null)->assertJsonPath('data.warehouse', null);
+
+        $this->useFixtureRole('operator')->postJson(self::WAREHOUSE.'/vouchers', [
+            'work_order_id' => $order->id,
+            'warehouse_id' => $inactiveWarehouse->id,
+            'lines' => [['material_id' => $material->id, 'quantity' => 1]],
+        ])->assertUnprocessable();
+
+        $this->useFixtureRole('operator')->postJson(self::WAREHOUSE.'/vouchers', [
+            'work_order_id' => $order->id,
+            'warehouse_id' => $foreignWarehouse->id,
+            'lines' => [['material_id' => $material->id, 'quantity' => 1]],
+        ])->assertNotFound();
+
+        $extraLineId = $extraVoucher['lines'][0]['id'];
+        foreach ([$inactiveLot->lot_number, $fgLot->lot_number] as $badLot) {
+            $this->useFixtureRole('receiving')->postJson(self::WAREHOUSE."/vouchers/{$extraVoucher['id']}/lines/{$extraLineId}/issue", [
+                'lot' => $badLot, 'quantity' => 1, 'reference' => 'BAD-'.$badLot,
+            ])->assertUnprocessable();
+        }
+    }
+
     private function planInput(int $quantity = 4): array
     {
         return [

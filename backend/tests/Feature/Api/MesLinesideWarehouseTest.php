@@ -11,6 +11,7 @@ use App\Models\LinesideWarehouse;
 use App\Models\Material;
 use App\Models\ReceivingLocation;
 use App\Models\SerialUnit;
+use App\Models\StockDocument;
 use App\Models\User;
 use App\Models\WorkOrder;
 use App\Services\Erp\ErpMaterialDispatchService;
@@ -22,7 +23,9 @@ use App\Services\Execution\PreassemblyInventory;
 use App\Services\Execution\UnitProductionService;
 use App\Services\Execution\UnitQualityService;
 use App\Services\Traceability\SerialTraceService;
+use App\Services\Warehouse\StockDocumentService;
 use App\Support\TenantContext;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -781,5 +784,262 @@ class MesLinesideWarehouseTest extends TestCase
         $this->assertTrue($headers->hasCacheControlDirective('no-store'));
 
         return $response;
+    }
+
+    public function test_workshop_shared_warehouse_merges_existing_lines_preserves_history_and_absorbs_new_lines(): void
+    {
+        $line2 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'L-02', 'name' => '二线']);
+        $this->fixture['users']['supervisor']->assignRole('Supervisor');
+        $this->useFixtureRole('supervisor');
+        $directory = $this->getJson(self::API.'/warehouses')->assertOk()
+            ->assertJsonCount(2, 'data.warehouses')
+            ->assertJsonCount(2, 'data.lines')
+            ->json('data');
+        $wh1 = collect($directory['warehouses'])->firstWhere('line_id', $this->line->id);
+        $wh2 = collect($directory['warehouses'])->firstWhere('line_id', $line2->id);
+        $this->assertSame('lines', $wh1['scope']);
+
+        // Record opening balance and create a draft stocktake on line 1 BEFORE converting it in place to workshop.
+        $this->record(['quantity' => 5]);
+        $draft = $this->createDraft();
+
+        $updated = $this->patchJson(self::API.'/warehouses/'.$wh1['id'], [
+            'name' => '全车间共用线边仓',
+            'scope' => 'workshop',
+            'detach_other_lines' => true,
+        ])->assertOk()
+            ->assertJsonPath('data.scope', 'workshop')
+            ->assertJsonPath('data.line_id', null)
+            ->assertJsonPath('data.line_ids', [])
+            ->assertJsonPath('data.covered_line_count', 2)
+            ->json('data');
+        $this->assertStringContainsString('全车间共用', $updated['line_name']);
+        $this->assertSoftDeleted('lineside_warehouses', ['id' => $wh2['id']]);
+        $this->assertDatabaseMissing('lineside_warehouse_lines', ['lineside_warehouse_id' => $wh1['id']]);
+
+        // Confirm the pre-existing draft stocktake seamlessly even though warehouse switched from line_id=line1 to null.
+        $this->postJson(self::API."/stocktakes/{$draft['id']}/counts", [
+            'lines' => [['id' => $draft['lines'][0]['id'], 'counted_qty' => 6]],
+        ])->assertOk();
+        $this->postJson(self::API."/stocktakes/{$draft['id']}/confirm")->assertOk()->assertJsonPath('data.status', 'confirmed');
+
+        // A third line created afterwards automatically routes into the workshop warehouse without creating a new warehouse.
+        $line3 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'L-03', 'name' => '三线']);
+        $after = $this->getJson(self::API.'/warehouses')->assertOk()->assertJsonCount(1, 'data.warehouses')->json('data');
+        $this->assertSame($wh1['id'], $after['warehouses'][0]['id']);
+        $this->assertSame(3, $after['warehouses'][0]['covered_line_count']);
+        $this->assertSame([$wh1['id'], $wh1['id'], $wh1['id']], array_column($after['lines'], 'lineside_warehouse_id'));
+
+        // Manual & automatic movements across lines land in the shared workshop warehouse with source line attribution.
+        $this->postJson(self::API.'/movements', $this->movement([
+            'line_id' => $line3->id, 'movement_type' => 'manual_consume', 'quantity' => 1, 'reason' => '三线领用',
+        ]))->assertCreated()->assertJsonPath('data.balance_after', '5.0000');
+
+        $order2 = WorkOrder::factory()->create([
+            'tenant_id' => $this->line->tenant_id, 'line_id' => $line2->id,
+            'product_type_id' => $this->fixture['revisions']['A']->product_type_id,
+            'product_revision_id' => $this->fixture['revisions']['A']->id,
+            'planned_qty' => 1, 'status' => WorkOrder::STATUS_PENDING,
+        ]);
+        $release2Id = DB::table('execution_releases')->insertGetId([
+            'work_order_id' => $order2->id, 'product_revision_id' => $this->fixture['revisions']['A']->id,
+            'version' => 1, 'plan' => '{}', 'released_by' => $this->fixture['users']['engineer']->id,
+            'reason' => '共享测试', 'created_at' => now(),
+        ]);
+        $lot = $this->stockLot('WS-AUTO-LOT');
+        $stockService = app(StockDocumentService::class);
+        $issueDoc = $stockService->post($stockService->createDraft([
+            'tenant_id' => $this->line->tenant_id,
+            'type' => StockDocument::TYPE_MATERIAL_ISSUE,
+            'warehouse_id' => $lot->warehouse_id,
+            'lines' => [['material_id' => $this->material->id, 'material_lot_id' => $lot->id, 'quantity' => 2]],
+        ], $this->fixture['users']['receiving']), $this->fixture['users']['receiving']);
+        $transferId = DB::table('execution_transfers')->insertGetId([
+            'work_order_id' => $order2->id, 'release_id' => $release2Id, 'material_lot_id' => $lot->id,
+            'stock_document_id' => $issueDoc->id, 'quantity' => 2, 'reference' => 'WS-SHARED-T1',
+            'issued_by' => $this->fixture['users']['receiving']->id, 'created_at' => now(),
+            'actual_revision' => 'A', 'signed_at' => now(), 'received_qty' => 2,
+        ]);
+        app(LinesideWarehouseService::class)->transfer($order2, $transferId, 2, $this->fixture['users']['operator']);
+
+        $summary = $this->getJson(self::API.'/summary?lineside_warehouse_id='.$wh1['id'])
+            ->assertOk()
+            ->assertJsonPath('data.kpis.balance_count', 1)
+            ->json('data');
+        $this->assertEquals(7, $summary['balances'][0]['on_hand_qty']);
+
+        $movements = $this->getJson(self::API.'/movements?lineside_warehouse_id='.$wh1['id'])->assertOk()->json('data');
+        $this->assertSame($line2->name, $movements[0]['line_name']);
+        $this->assertSame($line2->code, $movements[0]['line_code']);
+
+        // Only one active workshop warehouse is allowed per tenant.
+        $this->postJson(self::API.'/warehouses', ['name' => '第二个全车间仓', 'scope' => 'workshop'])
+            ->assertUnprocessable();
+    }
+
+    public function test_multi_line_shared_warehouse_creation_line_migration_and_conflict_checks(): void
+    {
+        $line2 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'M-02', 'name' => '装配二线']);
+        $line3 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'M-03', 'name' => '装配三线']);
+        $this->fixture['users']['supervisor']->assignRole('Supervisor');
+        $this->useFixtureRole('supervisor');
+        $this->getJson(self::API.'/warehouses')->assertOk()->assertJsonCount(3, 'data.warehouses');
+
+        // Put history on line1's original warehouse so migrating line1 preserves it as detached history instead of deleting it.
+        $this->record(['quantity' => 4]);
+        $origWh1 = LinesideWarehouse::where('line_id', $this->line->id)->sole();
+        $origWh2 = LinesideWarehouse::where('line_id', $line2->id)->sole();
+
+        $this->postJson(self::API.'/warehouses', ['name' => '缺产线', 'scope' => 'lines', 'line_ids' => []])->assertUnprocessable();
+        $this->postJson(self::API.'/warehouses', ['name' => '误传产线', 'scope' => 'workshop', 'line_ids' => [$line2->id]])->assertUnprocessable();
+        $this->postJson(self::API.'/warehouses', ['code' => $origWh1->code, 'name' => '重复编码', 'scope' => 'lines', 'line_ids' => [$line3->id]])->assertUnprocessable();
+
+        $shared = $this->postJson(self::API.'/warehouses', [
+            'code' => 'LS-GROUP-A',
+            'name' => '一二线共用仓',
+            'scope' => 'lines',
+            'line_ids' => [$this->line->id, $line2->id],
+            'high_value_threshold' => 300,
+        ])->assertCreated()
+            ->assertJsonPath('data.code', 'LS-GROUP-A')
+            ->assertJsonPath('data.scope', 'lines')
+            ->assertJsonPath('data.line_id', null)
+            ->assertJsonPath('data.line_ids', [$this->line->id, $line2->id])
+            ->json('data');
+
+        // Empty origWh2 is soft-deleted; origWh1 with history remains intact with line_id=null.
+        $this->assertSoftDeleted('lineside_warehouses', ['id' => $origWh2['id']]);
+        $this->assertDatabaseHas('lineside_warehouses', ['id' => $origWh1->id, 'deleted_at' => null, 'line_id' => null]);
+
+        // Historical warehouse remains readable by lineside_warehouse_id.
+        $this->getJson(self::API.'/summary?lineside_warehouse_id='.$origWh1->id)->assertOk()
+            ->assertJsonPath('data.balances.0.on_hand_qty', '4.0000');
+
+        // Shared warehouse works via both lineside_warehouse_id and either bound line_id; mismatched pair returns 422.
+        $this->postJson(self::API.'/movements', $this->movement([
+            'lineside_warehouse_id' => $shared['id'],
+            'line_id' => null,
+            'quantity' => 9,
+        ]))->assertCreated();
+        $this->getJson(self::API.'/summary?line_id='.$line2->id)->assertOk()->assertJsonPath('data.balances.0.on_hand_qty', '9.0000');
+        $this->getJson(self::API.'/summary?lineside_warehouse_id='.$shared['id'].'&line_id='.$line3->id)->assertUnprocessable();
+
+        // Export works when line_id is null on shared warehouse.
+        $this->getJson(self::API.'/summary/export?lineside_warehouse_id='.$shared['id'].'&format=csv')->assertOk();
+    }
+
+    public function test_shared_lineside_warehouse_enforces_line_and_role_isolation(): void
+    {
+        $line2 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'ISO-2', 'name' => '隔离二线']);
+        $line3 = Line::factory()->create(['tenant_id' => $this->line->tenant_id, 'is_active' => true, 'code' => 'ISO-3', 'name' => '隔离三线']);
+
+        $this->postJson(self::API.'/warehouses', ['name' => '未登录', 'scope' => 'workshop'])->assertUnauthorized();
+
+        $operator = $this->fixture['users']['operator'];
+        $operator->syncRoles([]);
+        $operator->syncPermissions([Execution::MATERIAL_SIGN]);
+        $operator->lines()->sync([$this->line->id]);
+        $this->useFixtureRole('operator')->postJson(self::API.'/warehouses', ['name' => '操作员建仓', 'scope' => 'lines', 'line_ids' => [$this->line->id]])
+            ->assertForbidden();
+
+        // Restricted manager assigned only to line 1 & 2 cannot create a workshop warehouse or claim line 3.
+        $restricted = $this->fixture['users']['supervisor'];
+        $restricted->syncRoles([]);
+        $restricted->syncPermissions([Execution::SUPERVISE]);
+        $restricted->lines()->sync([$this->line->id, $line2->id]);
+        $this->useFixtureRole('supervisor');
+        $this->postJson(self::API.'/warehouses', ['name' => '越权全车间', 'scope' => 'workshop'])->assertForbidden();
+        $this->postJson(self::API.'/warehouses', ['name' => '越权三线', 'scope' => 'lines', 'line_ids' => [$this->line->id, $line3->id]])->assertForbidden();
+
+        $shared = $this->postJson(self::API.'/warehouses', [
+            'name' => '受限一二线共用', 'scope' => 'lines', 'line_ids' => [$this->line->id, $line2->id],
+        ])->assertCreated()->json('data');
+        $this->patchJson(self::API.'/warehouses/'.$shared['id'], ['scope' => 'workshop'])->assertForbidden();
+
+        // Prepare movements and a line-1 preassembly on the shared warehouse before restricting manager scope.
+        $unit = $this->productionUnit([], withRetest: false);
+        $order = $unit->workOrder;
+        $station = $this->fixture['stations'][0]->id;
+        $location = ReceivingLocation::where('warehouse_id', $this->line->warehouse_id)->where('code', 'CDU-R01')->sole();
+        $batch = DB::table(PreassemblyInventory::BATCHES)->insertGetId([
+            'tenant_key' => $order->tenant_id, 'code' => 'PA-ISO-01', 'request_id' => (string) Str::uuid(),
+            'request_hash' => hash('sha256', 'PA-ISO-01'), 'work_order_id' => $order->id,
+            'release_id' => $order->execution_release_id, 'product_revision_id' => $order->product_revision_id,
+            'workstation_id' => $station, 'location_id' => $location->id, 'planned_qty' => 1, 'requires_quality' => false,
+            'created_by' => $this->fixture['users']['pmc']->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $operator->syncPermissions([Execution::OPERATE, Execution::MATERIAL_SIGN]);
+        $production = app(UnitProductionService::class);
+        $production->start($unit, 1, $station, $operator, 'scan');
+        $production->finish($unit, 1, $station, [], $operator);
+        app(PreassemblyInventory::class)->receive($batch, $unit->psn, $operator);
+
+        $this->useFixtureRole('supervisor');
+        $this->postJson(self::API.'/movements', $this->movement([
+            'line_id' => $this->line->id, 'quantity' => 5, 'reason' => '一线来料',
+        ]))->assertCreated();
+        $this->postJson(self::API.'/movements', $this->movement([
+            'line_id' => $line2->id, 'quantity' => 3, 'reason' => '二线来料',
+        ]))->assertCreated();
+
+        // A manager restricted ONLY to line 2 sees the shared warehouse without leaking line 1 metadata, movements, or preassemblies,
+        // and cannot mutate metadata or strip line 1 out of the shared warehouse.
+        $restricted->lines()->sync([$line2->id]);
+        $dirForLine2 = $this->getJson(self::API.'/warehouses')->assertOk()->json('data');
+        $visibleShared = collect($dirForLine2['warehouses'])->firstWhere('id', $shared['id']);
+        $this->assertNotNull($visibleShared);
+        $this->assertNull($visibleShared['line_id']);
+        $this->assertSame([$line2->id], $visibleShared['line_ids']);
+        $this->assertStringNotContainsString($this->line->name, $visibleShared['line_name']);
+        $this->assertStringContainsString('等共用', $visibleShared['line_name']);
+
+        $this->patchJson(self::API.'/warehouses/'.$shared['id'], ['name' => '越权改名'])->assertForbidden();
+        $this->patchJson(self::API.'/warehouses/'.$shared['id'], ['scope' => 'lines', 'line_ids' => [$line2->id]])->assertForbidden();
+        $this->getJson(self::API.'/summary?lineside_warehouse_id='.$shared['id'])->assertOk()
+            ->assertJsonPath('data.kpis.preassembly_count', 0);
+        $this->getJson(self::API.'/movements?lineside_warehouse_id='.$shared['id'])->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.line_id', $line2->id);
+
+        // Omitting both line_id and lineside_warehouse_id returns the target validation message (not material_code message).
+        $this->getJson(self::API.'/summary')->assertUnprocessable()
+            ->assertJsonPath('errors.line_id.0', '请选择产线或线边仓。');
+
+        // Restricted user assigned only to line 3 cannot read the shared warehouse of line 1 & 2,
+        // nor downgrade a workshop-wide warehouse created by a full Supervisor.
+        $restricted->lines()->sync([$line3->id]);
+        $this->getJson(self::API.'/summary?lineside_warehouse_id='.$shared['id'])->assertNotFound();
+
+        $restricted->assignRole('Supervisor');
+        $workshop = $this->postJson(self::API.'/warehouses', ['name' => '总车间共用', 'scope' => 'workshop'])->assertCreated()->json('data');
+        $restricted->syncRoles([]);
+        $restricted->syncPermissions([Execution::SUPERVISE]);
+        $restricted->lines()->sync([$line3->id]);
+
+        $workshopDir = $this->getJson(self::API.'/warehouses')->assertOk()->json('data.warehouses');
+        $this->assertSame(1, collect($workshopDir)->firstWhere('id', $workshop['id'])['covered_line_count']);
+        $this->patchJson(self::API.'/warehouses/'.$workshop['id'], ['scope' => 'lines', 'line_ids' => [$line3->id]])->assertForbidden();
+
+        // Scope CHECK constraint remains intact after SQLite / PG17 migrations.
+        $this->expectException(QueryException::class);
+        DB::table('lineside_warehouses')->insert([
+            'tenant_id' => $this->line->tenant_id,
+            'tenant_key' => $this->line->tenant_id,
+            'line_id' => null,
+            'scope' => 'invalid_scope',
+            'code' => 'BAD-CHK',
+            'name' => '非法范围',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Foreign tenant cannot read or mutate even by known ID.
+        $foreign = $this->fixture['users']['foreign'] = $this->userInOtherTenant(Execution::SUPERVISE);
+        $foreign->assignRole('Admin');
+        $this->useFixtureRole('foreign');
+        app(TenantContext::class)->within($foreign->tenant_id, function () use ($shared) {
+            $this->getJson(self::API.'/summary?lineside_warehouse_id='.$shared['id'])->assertNotFound();
+            $this->patchJson(self::API.'/warehouses/'.$shared['id'], ['name' => '跨租户篡改'])->assertNotFound();
+        });
     }
 }

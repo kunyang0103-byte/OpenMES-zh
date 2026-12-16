@@ -11,6 +11,7 @@ use App\Http\Requests\Api\Mes\Engineering\ListRequest;
 use App\Http\Requests\Api\Mes\Engineering\WorkstationRequest;
 use App\Models\Line;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
 use App\Services\Execution\StationAssignments;
@@ -40,6 +41,18 @@ class LineWorkstationController extends Controller
     public function show(Request $request, Line $line): JsonResponse
     {
         return $this->lineResponse($request, $line);
+    }
+
+    public function warehouses(Request $request): JsonResponse
+    {
+        $warehouses = Warehouse::where('tenant_id', $request->user()->tenant_id)
+            ->active()
+            ->forMaterials()
+            ->orderBy('code')
+            ->orderBy('id')
+            ->get(['id', 'code', 'name', 'kind', 'is_default', 'is_active']);
+
+        return Api::ok($warehouses);
     }
 
     public function store(LineRequest $request): JsonResponse
@@ -228,6 +241,7 @@ class LineWorkstationController extends Controller
     private function lineRelations(User $actor): array
     {
         return [
+            'warehouse' => fn ($rows) => $rows->withTrashed()->where('warehouses.tenant_id', $actor->tenant_id)->select('id', 'code', 'name', 'kind', 'is_active', 'deleted_at'),
             'workstations' => fn ($rows) => $rows->orderBy('code')->orderBy('id')->with('executionCapabilities', 'workstationType'),
             'productTypes' => fn ($rows) => $rows->where('product_types.tenant_id', $actor->tenant_id)->orderBy('product_types.code')->orderBy('product_types.id'),
         ];
@@ -269,7 +283,10 @@ class LineWorkstationController extends Controller
     {
         $stations = $line->workstations->map(fn (Workstation $station) => $this->station($station, $data));
 
-        return $line->only('id', 'code', 'name', 'description', 'is_active', 'planning_efficiency_pct') + [
+        return $line->only('id', 'code', 'name', 'description', 'warehouse_id', 'is_active', 'planning_efficiency_pct') + [
+            'warehouse' => $line->warehouse
+                ? $line->warehouse->only('id', 'code', 'name', 'kind', 'is_active') + ['deleted_at' => $line->warehouse->deleted_at?->toISOString()]
+                : null,
             'workstations' => $stations,
             'capability_ids' => $stations->pluck('capability_ids')->flatten()->unique()->sort()->values(),
             'capabilities' => $stations->flatMap(fn ($station) => $station['capabilities'])->unique('id')->sortBy('id')->values(),

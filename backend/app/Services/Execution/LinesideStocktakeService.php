@@ -30,7 +30,7 @@ class LinesideStocktakeService
     public function create(User $actor, array $data): Stocktake
     {
         return DB::transaction(function () use ($actor, $data) {
-            $warehouse = $this->warehouses->forLine($actor, $data['line_id']);
+            $warehouse = $this->warehouses->resolveTarget($actor, $data);
             $scope = $data['scope'];
             $selected = array_map('intval', $data['balance_ids'] ?? []);
             sort($selected);
@@ -122,7 +122,7 @@ class LinesideStocktakeService
             Execution::require($stocktake->lines->isNotEmpty() && $stocktake->lines->whereNull('counted_qty')->isEmpty(),
                 '请先录入全部盘点明细的实盘数量。');
             $balances = LinesideBalance::where('tenant_id', $actor->tenant_id)
-                ->where('lineside_warehouse_id', $stocktake->lineside_warehouse_id)->where('line_id', $stocktake->line_id)
+                ->where('lineside_warehouse_id', $stocktake->lineside_warehouse_id)
                 ->whereKey($stocktake->lines->pluck('balance_id')->all())->orderBy('id')->lockForUpdate()->get()->keyBy('id');
             $latest = LinesideMovement::where('tenant_id', $actor->tenant_id)
                 ->where('lineside_warehouse_id', $stocktake->lineside_warehouse_id)
@@ -137,7 +137,7 @@ class LinesideStocktakeService
                 $variance = $count->minus($balance->on_hand_qty);
                 $line->update(['book_qty_at_confirm' => $balance->on_hand_qty, 'variance_qty' => (string) $variance]);
                 $source = [
-                    'stocktake_id' => $id, 'project_ref' => $stocktake->project_ref, 'reference' => $stocktake->stocktake_no,
+                    'line_id' => $stocktake->line_id, 'stocktake_id' => $id, 'project_ref' => $stocktake->project_ref, 'reference' => $stocktake->stocktake_no,
                     'performed_by' => $actor->id, 'reason' => $line->notes ?? $stocktake->notes,
                 ];
                 if (! $variance->isZero()) {

@@ -21,6 +21,7 @@ const reads = {
 };
 
 const commands = {
+    createWarehouse: (_, body, signal) => api(`${base}/warehouses`, { method: 'POST', body, signal }),
     configure: (id, body, signal) => api(`${base}/warehouses/${id}`, { method: 'PATCH', body, signal }),
     highValue: (id, body, signal) => api(`${base}/balances/${id}/high-value`, { method: 'PATCH', body, signal }),
     movements: (_, body, signal) => api(`${base}/movements`, { method: 'POST', body, signal }),
@@ -33,6 +34,7 @@ const commands = {
 export function useRead(resource, parameter = '', revision = 0, poll = false) {
     const [attempt, setAttempt] = useState(0);
     const [result, setResult] = useState(null);
+    const baseKey = JSON.stringify([resource, parameter]);
     const key = JSON.stringify([resource, parameter, revision, attempt]);
     useEffect(() => {
         const controller = new AbortController();
@@ -41,9 +43,9 @@ export function useRead(resource, parameter = '', revision = 0, poll = false) {
         async function load() {
             try {
                 const response = await reads[resource](parameter, { signal, cache: 'no-store' });
-                if (!signal.aborted) setResult({ ...response, key });
+                if (!signal.aborted) setResult({ ...response, baseKey, key });
             } catch (error) {
-                if (!signal.aborted) setResult({ error: error.message, key });
+                if (!signal.aborted) setResult({ error: error.message, baseKey, key });
             }
             if (poll && !signal.aborted) timer = setTimeout(load, 30000);
         }
@@ -52,9 +54,10 @@ export function useRead(resource, parameter = '', revision = 0, poll = false) {
             clearTimeout(timer);
             controller.abort();
         };
-    }, [key, resource, parameter, poll]);
+    }, [baseKey, key, resource, parameter, poll]);
 
-    return { ...(result?.key === key ? result : { loading: true }), reload: () => setAttempt((n) => n + 1) };
+    const current = result?.baseKey === baseKey ? result : { loading: true };
+    return { ...current, refreshing: Boolean(result?.baseKey === baseKey && result?.key !== key), reload: () => setAttempt((n) => n + 1) };
 }
 
 export function ReadStatus({ request }) {

@@ -4,7 +4,9 @@ namespace Tests\Feature;
 
 use App\Models\ExecutionMaterialVoucher as Voucher;
 use App\Models\Material;
+use App\Models\MaterialLot;
 use App\Models\StockDocument;
+use App\Models\Warehouse;
 use App\Services\Execution\Execution;
 use App\Services\Execution\MaterialVoucherService;
 use App\Services\Execution\SubstituteApprovals;
@@ -270,5 +272,51 @@ class MaterialVoucherWorkflowTest extends TestCase
         $replacement = $line->replicate(['deleted_at', 'deleted_by_id']);
         $replacement->save();
         $this->assertSame($line->line_no, $voucher->lines()->sole()->line_no);
+    }
+
+    public function test_issue_line_allows_cross_warehouse_lot_and_rejects_inactive_or_finished_goods_warehouse_lot(): void
+    {
+        $order = $this->releaseOrder(2);
+        $voucher = Voucher::where('work_order_id', $order->id)->sole();
+        $line = $voucher->lines()->sole();
+        $issuer = $this->fixture['users']['receiving'];
+        $tenantId = $order->tenant_id;
+
+        $altRaw = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'ALT-WF']);
+        $inactive = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'OFF-WF', 'is_active' => false]);
+        $fg = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $tenantId, 'code' => 'FG-WF']);
+        $stockInto = function (Warehouse $wh, string $code) use ($issuer): MaterialLot {
+            $material = $this->fixture['material'];
+            $lot = MaterialLot::factory()->create([
+                'tenant_id' => $wh->tenant_id, 'material_id' => $material->id, 'lot_number' => $code,
+                'warehouse_id' => $wh->id, 'quantity_received' => 5, 'quantity_available' => 0, 'extra_data' => ['revision' => 'A'],
+            ]);
+            $stock = app(StockDocumentService::class);
+            $stock->post($stock->createDraft([
+                'tenant_id' => $issuer->tenant_id, 'type' => StockDocument::TYPE_MATERIAL_RECEIPT, 'warehouse_id' => $wh->id,
+                'lines' => [['material_id' => $material->id, 'material_lot_id' => $lot->id, 'quantity' => 5]],
+            ], $issuer), $issuer);
+
+            return $lot->fresh();
+        };
+
+        $altLot = $stockInto($altRaw, 'WF-ALT-LOT');
+        $offLot = $stockInto($inactive, 'WF-OFF-LOT');
+        $fgLot = $stockInto($fg, 'WF-FG-LOT');
+        $fg->update(['kind' => Warehouse::KIND_FINISHED_GOODS]);
+
+        $service = app(MaterialVoucherService::class);
+        $updated = $service->issueLine($voucher, $line, ['lot' => $altLot->lot_number, 'quantity' => 1, 'reference' => 'WF-CROSS'], $issuer);
+        $this->assertSame('1.0000', $updated->qty_issued);
+        $this->assertSame($altRaw->id, StockDocument::findOrFail($updated->linked_stock_document_ids[0])->warehouse_id);
+
+        foreach ([$offLot->lot_number, $fgLot->lot_number] as $rejectedLot) {
+            try {
+                $service->issueLine($voucher, $line->fresh(), ['lot' => $rejectedLot, 'quantity' => 1, 'reference' => 'WF-BAD-'.$rejectedLot], $issuer);
+                $this->fail("Expected inactive/finished-goods lot {$rejectedLot} to be rejected.");
+            } catch (ValidationException $e) {
+                $this->assertStringContainsString('仓库', collect($e->errors())->flatten()->first());
+            }
+        }
     }
 }

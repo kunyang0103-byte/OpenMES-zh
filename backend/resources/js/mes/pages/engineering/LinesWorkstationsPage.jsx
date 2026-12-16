@@ -138,6 +138,54 @@ function WorkstationForm({ station, line, capabilities, crafts, canAssignCrafts,
     );
 }
 
+function warehouseStatusSuffix(item) {
+    if (item?.deleted_at) return '（已删除）';
+    if (item?.is_active === false) return '（已停用）';
+    return '';
+}
+
+function LineForm({ line, warehouses, mutation, onSave, onCancel }) {
+    const initialWarehouseId = line?.warehouse_id ? String(line.warehouse_id) : '';
+    const [warehouseId, setWarehouseId] = useState(initialWarehouseId);
+    const list = warehouses.data ?? [];
+    const current = line?.warehouse && !list.some((item) => item.id === line.warehouse.id) ? [line.warehouse] : [];
+    const options = [
+        { value: '', label: '不限仓库（全厂原料仓共享）' },
+        ...[...current, ...list].map((item) => ({
+            value: String(item.id),
+            label: `${item.code} · ${item.name}${warehouseStatusSuffix(item)}`,
+        })),
+    ];
+
+    return (
+        <form className="mes-form" onSubmit={(event) => {
+            event.preventDefault();
+            const fields = Object.fromEntries(new FormData(event.currentTarget));
+            const payload = {
+                code: fields.code,
+                name: fields.name,
+                description: fields.description,
+            };
+            if (!line || warehouseId !== initialWarehouseId) {
+                payload.warehouse_id = warehouseId ? Number(warehouseId) : null;
+            }
+            onSave(payload);
+        }}>
+            <EngineeringError error={mutation.error} title="保存产线" />
+            <EngineeringError error={warehouses.error} title="读取可用仓库" onRetry={warehouses.reload} />
+            <fieldset disabled={mutation.busy} className="mes-form">
+                <CodeNameFields record={line} />
+                <Input label="说明" name="description" defaultValue={line?.description} />
+                <Select label="默认参考原料仓（可选）" value={warehouseId}
+                    onChange={(event) => setWarehouseId(event.target.value)}
+                    hint="设置后发料单会优先推荐该仓批次，仍允许从其他启用原料仓跨仓发料。"
+                    options={options} />
+            </fieldset>
+            <SaveActions busy={mutation.busy} onCancel={onCancel} />
+        </form>
+    );
+}
+
 function DirectoryForm({ editor, mutation, onSave, onCancel }) {
     return (
         <form className="mes-form" onSubmit={(event) => {
@@ -157,6 +205,7 @@ function DirectoryForm({ editor, mutation, onSave, onCancel }) {
 export function LinesWorkstationsPage() {
     const permissions = useEngineeringPermissions();
     const lines = useEngineeringData(permissions.read ? '/lines' : null, { list: true });
+    const warehouses = useEngineeringData(permissions.read ? '/warehouses' : null);
     const capabilities = useEngineeringData(permissions.read ? '/capabilities' : null, { list: true });
     const crafts = useEngineeringData(permissions.read ? '/crafts' : null);
     const mutation = useEngineeringMutation();
@@ -309,6 +358,15 @@ export function LinesWorkstationsPage() {
                             <Card title={selected.name} actions={<ActiveBadge active={selected.is_active} />}>
                                 <p className="mes-muted">{selected.code}</p>
                                 {selected.description && <p className="mt-1 break-words">{selected.description}</p>}
+                                <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                                    <strong>默认参考原料仓</strong>
+                                    {selected.warehouse ? <>
+                                        <Badge tone={selected.warehouse.deleted_at || selected.warehouse.is_active === false ? 'neutral' : 'teal'}>
+                                            {selected.warehouse.code} · {selected.warehouse.name}{warehouseStatusSuffix(selected.warehouse)}
+                                        </Badge>
+                                        <span className="mes-muted">优先推荐该仓，不限制跨仓发料</span>
+                                    </> : <span className="mes-muted">不限仓库（全厂原料仓共享）</span>}
+                                </div>
                                 <div className="mes-button-row mt-3">
                                     <Button variant="secondary" title={configureTitle} disabled={!permissions.configure || busy}
                                         onClick={() => openEditor('line', selected)}>编辑产线</Button>
@@ -355,7 +413,8 @@ export function LinesWorkstationsPage() {
                 {editor?.kind === 'station' && <WorkstationForm station={editor.row} line={editor.line} capabilities={capabilities}
                     crafts={crafts} canAssignCrafts={permissions.supervise} mutation={mutation} onSave={save} onCancel={closeEditor} />}
                 {editor?.kind === 'products' && <LineProductsForm line={editor.line} mutation={mutation} onSave={save} onCancel={closeEditor} />}
-                {(editor?.kind === 'line' || editor?.kind === 'capability') && <DirectoryForm editor={editor}
+                {editor?.kind === 'line' && <LineForm key={editor.row?.id ?? 'new'} line={editor.row} warehouses={warehouses} mutation={mutation} onSave={save} onCancel={closeEditor} />}
+                {editor?.kind === 'capability' && <DirectoryForm editor={editor}
                     mutation={mutation} onSave={save} onCancel={closeEditor} />}
             </AnimatedDrawer>
             <ConfirmDialog open={Boolean(removeLine)} title="删除产线" confirmLabel="删除" busy={mutation.busy} destructive

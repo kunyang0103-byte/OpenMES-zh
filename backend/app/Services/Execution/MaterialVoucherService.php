@@ -10,6 +10,7 @@ use App\Models\MaterialLot;
 use App\Models\SerialUnitComponent;
 use App\Models\StockDocument;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Support\InspectionPermissions;
 use Brick\Math\BigDecimal;
@@ -58,12 +59,12 @@ class MaterialVoucherService
         });
     }
 
-    public function createProductionRequest(WorkOrder $wo, array $lines, User $actor, ?string $notes = null, string $priority = 'normal'): Voucher
+    public function createProductionRequest(WorkOrder $wo, array $lines, User $actor, ?string $notes = null, string $priority = 'normal', ?int $warehouseId = null, bool $useExplicitWarehouse = false): Voucher
     {
         abort_unless(Execution::can($actor, Execution::OPERATE) || Execution::can($actor, Execution::MATERIAL_SIGN), 403);
         Execution::require($lines !== [] && in_array($priority, ['normal', 'urgent'], true), 'Provide materials and a valid priority.');
 
-        return DB::transaction(function () use ($wo, $lines, $actor, $notes, $priority) {
+        return DB::transaction(function () use ($wo, $lines, $actor, $notes, $priority, $warehouseId, $useExplicitWarehouse) {
             $order = Execution::order($wo->id, $actor);
             Execution::require($order->execution_release_id && in_array($order->status, [WorkOrder::STATUS_ACCEPTED, WorkOrder::STATUS_IN_PROGRESS], true),
                 'Select a released work order that can receive material.');
@@ -82,7 +83,12 @@ class MaterialVoucherService
                     + ['notes' => $line['notes'] ?? null];
             }
 
-            return $this->create($order, $rows, $actor, ['voucher_type' => Voucher::PRODUCTION_REQUEST, 'notes' => $notes, 'priority' => $priority]);
+            $attributes = ['voucher_type' => Voucher::PRODUCTION_REQUEST, 'notes' => $notes, 'priority' => $priority];
+            if ($useExplicitWarehouse) {
+                $attributes['warehouse_id'] = $warehouseId;
+            }
+
+            return $this->create($order, $rows, $actor, $attributes);
         });
     }
 
@@ -151,7 +157,6 @@ class MaterialVoucherService
                     $message = collect($exception->errors())->flatten()->first();
                     $message = match ($message) {
                         'The issue quantity exceeds the outstanding voucher line quantity.' => '发料数量超过该行待发数量。',
-                        'Scan a lot from the warehouse assigned to this voucher.' => '请扫描该发料单指定仓库的批次。',
                         'The scanned material and revision do not match the voucher line.' => '物料或版本与发料单行不符。',
                         'Enter a valid quantity with up to four decimal places.' => '请输入有效发料数量，最多保留四位小数。',
                         'The tagged dispatch reference exceeds 100 characters.' => '发料凭据过长，请缩短凭据前缀。',
@@ -194,8 +199,10 @@ class MaterialVoucherService
             }
             Execution::require(! in_array($voucher->status, [Voucher::CLOSED, Voucher::CANCELLED], true), 'This voucher is closed for issue.');
             $lot = MaterialLot::where('tenant_id', $issuer->tenant_id)->where('lot_number', $lotCode)->lockForUpdate()->first();
-            Execution::require($lot && ($voucher->warehouse_id === null || $voucher->warehouse_id === $lot->warehouse_id),
-                'Scan a lot from the warehouse assigned to this voucher.');
+            Execution::require((bool) $lot, '未找到扫描的物料批次。');
+            $lotWarehouse = $lot->warehouse_id === null ? null : Warehouse::where('tenant_id', $issuer->tenant_id)
+                ->active()->forMaterials()->find($lot->warehouse_id);
+            Execution::require($lotWarehouse !== null, '该批次所在仓库不存在、已停用或不可存放原料。');
             $revision = $this->handoff->revision($lot);
             $approval = $approvalId === null ? null : $this->substitutes->match(
                 $order, $voucher->execution_release_id, $approvalId, $lot->material_id, $revision, $line->step_no

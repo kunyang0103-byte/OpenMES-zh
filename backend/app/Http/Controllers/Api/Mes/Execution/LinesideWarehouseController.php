@@ -18,15 +18,20 @@ class LinesideWarehouseController
 
     private function warehouse(LinesideRequest $request): LinesideWarehouse
     {
-        return $this->inventory->forLine($request->user(), $request->validated('line_id'));
+        return $this->inventory->resolveTarget($request->user(), $request->validated());
     }
 
     public function warehouses(LinesideRequest $request): JsonResponse
     {
         return ExecutionJson::success([
-            'warehouses' => $this->inventory->warehouses($request->user()),
+            ...$this->inventory->directory($request->user()),
             'can_manage' => $request->canManage(), 'can_record' => $request->canRecord(),
         ]);
+    }
+
+    public function store(LinesideRequest $request): JsonResponse
+    {
+        return ExecutionJson::success($this->inventory->store($request->user(), $request->validated()), 201);
     }
 
     public function configure(LinesideRequest $request, int $warehouse): JsonResponse
@@ -47,14 +52,15 @@ class LinesideWarehouseController
 
     public function summary(LinesideRequest $request): JsonResponse
     {
-        return ExecutionJson::success($this->inventory->summary($this->warehouse($request), $request->validated()));
+        return ExecutionJson::success($this->inventory->summary($this->warehouse($request), $request->validated(), $request->user()));
     }
 
     public function export(LinesideRequest $request): Response
     {
         $warehouse = $this->warehouse($request);
-        $export = new LinesideSummaryExport($warehouse, $this->inventory->summary($warehouse, $request->validated()), $request->validated('project_ref'));
-        $name = 'lineside-'.$warehouse->line_id.'-'.now()->format('Ymd-His');
+        $export = new LinesideSummaryExport($warehouse, $this->inventory->summary($warehouse, $request->validated(), $request->user()), $request->validated('project_ref'));
+        $tag = $warehouse->line_id !== null ? (string) $warehouse->line_id : 'wh-'.$warehouse->id;
+        $name = 'lineside-'.$tag.'-'.now()->format('Ymd-His');
         $headers = ['Cache-Control' => 'private, no-store'];
         if ($request->validated('format', 'xlsx') === 'csv') {
             return response()->streamDownload(function () use ($export) {
@@ -74,7 +80,7 @@ class LinesideWarehouseController
 
     public function movements(LinesideRequest $request): JsonResponse
     {
-        return ExecutionJson::page($this->inventory->movements($this->warehouse($request), $request->validated())
+        return ExecutionJson::page($this->inventory->movements($this->warehouse($request), $request->validated(), $request->user())
             ->paginate($request->validated('per_page', 50)));
     }
 

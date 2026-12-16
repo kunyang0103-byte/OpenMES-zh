@@ -31,6 +31,7 @@ Route::prefix('api/mes/v1')->where($executionIds)->withoutMiddleware($executionW
     ->middleware([ExecutionJson::class.':personal', ExecutionCsrf::class, ExecutionReceipt::class])->name('mes-execution.')->group(function () {
         Route::controller(LinesideWarehouseController::class)->group(function () {
             Route::get('lineside/warehouses', 'warehouses')->name('lineside-warehouses');
+            Route::post('lineside/warehouses', 'store')->name('lineside-store');
             Route::patch('lineside/warehouses/{warehouse}', 'configure')->name('lineside-configure');
             Route::get('lineside/balances', 'balances')->name('lineside-balances');
             Route::patch('lineside/balances/{balance}/high-value', 'highValue')->name('lineside-high-value');

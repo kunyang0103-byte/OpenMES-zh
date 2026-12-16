@@ -381,7 +381,7 @@ function ScanForm({ entry, voucher, onSaved, approvalNames }) {
         <fieldset className="mes-form" disabled={busy}>
             {issuing && <div className="mes-button-row" aria-label="可发料批次">
                 {available.map((row) => <Button key={row.id} variant={lot === row.lot_number ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot_number)}>
-                    <span className="mes-numeric">{row.lot_number} · {qty(row.quantity_available)}</span>
+                    <span className="mes-numeric">{row.lot_number}{row.warehouse_code ? ` · ${row.warehouse_code}` : ''} · {qty(row.quantity_available)}</span>
                     {needsSerialCheck(line, row) && <span>{row.free_serial_count > 0 ? `已录 SN ${row.free_serial_count}` : '缺 SN'}</span>}
                 </Button>)}
                 {!available.length && <p className="mes-muted">当前没有可用的放行批次。</p>}
@@ -556,7 +556,7 @@ function BatchIssueForm({ voucher, onSaved }) {
                         onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '', serialText: '' })}>
                         {!lot && <option value="" disabled>请选择批次</option>}
                         {lots.map((item) => <option key={item.lot_number} value={item.lot_number}>
-                            {item.lot_number} · 可用 {fillQty(item.quantity_available)}{primaryLot(line, item) ? '' : ' · 替代料'}
+                            {item.lot_number}{item.warehouse_code ? ` · ${item.warehouse_code}` : ''} · 可用 {fillQty(item.quantity_available)}{primaryLot(line, item) ? '' : ' · 替代料'}
                         </option>)}
                     </Select>
                     {lot && !primary && <Select label="替代料批准" required={checked} disabled={!checked} value={entry.approval}
@@ -1008,6 +1008,9 @@ function VoucherDetail({ voucher, refresh, onUpdated }) {
             <div className="mes-button-row">
                 <Link to={orderLink(voucher.work_order_id)}>工单 {voucher.work_order?.order_no ?? `#${voucher.work_order_id}`}</Link>
                 {voucher.line?.name && <Badge>产线 {voucher.line.name}</Badge>}
+                {voucher.warehouse
+                    ? <Badge tone="teal">参考仓 {voucher.warehouse.code} · {voucher.warehouse.name}（优先参考，支持跨仓发料）</Badge>
+                    : <Badge>不限仓库（全厂原料仓共享）</Badge>}
                 {(voucher.bad_part_case || voucher.bad_part_case_id) && <Badge tone="warning">坏件单 {voucher.bad_part_case?.case_no ?? `#${voucher.bad_part_case_id}`}</Badge>}
                 <ErpOrderBadges order={voucher.work_order} />
                 {sync && <Badge tone={sync[0]}>{sync[1]}</Badge>}

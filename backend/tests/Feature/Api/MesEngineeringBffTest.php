@@ -11,6 +11,7 @@ use App\Models\ProductType;
 use App\Models\TemplateStep;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Models\Workstation;
 use App\Models\WorkstationType;
@@ -1016,6 +1017,47 @@ class MesEngineeringBffTest extends TestCase
         $this->getJson(self::API."/routes/{$revisionId}/options")
             ->assertOk()
             ->assertJsonFragment(['id' => $station->id, 'line_id' => $line->id]);
+    }
+
+    public function test_engineering_warehouses_and_line_reference_warehouse_lifecycle(): void
+    {
+        $this->getJson(self::API.'/warehouses')->assertUnauthorized();
+        $this->actingAs($this->actor(Execution::OPERATE))->getJson(self::API.'/warehouses')->assertForbidden();
+
+        $raw = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $this->tenant->id, 'code' => 'WH-RAW', 'name' => '主原料仓']);
+        $mixed = Warehouse::factory()->create(['tenant_id' => $this->tenant->id, 'code' => 'WH-MIX', 'name' => '综合仓', 'kind' => Warehouse::KIND_MIXED]);
+        $fg = Warehouse::factory()->finishedGoods()->create(['tenant_id' => $this->tenant->id, 'code' => 'WH-FG']);
+        $inactive = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $this->tenant->id, 'code' => 'WH-OFF', 'is_active' => false]);
+        $trashed = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $this->tenant->id, 'code' => 'WH-DEL']);
+        $trashed->delete();
+        $foreignTenant = Tenant::create(['name' => 'Foreign warehouse tenant']);
+        $foreign = Warehouse::factory()->rawMaterial()->create(['tenant_id' => $foreignTenant->id, 'code' => 'WH-EXT']);
+
+        $engineer = $this->actor(Execution::ENGINEER);
+        $this->actingAs($engineer)->getJson(self::API.'/warehouses')->assertOk()
+            ->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.id', $mixed->id)
+            ->assertJsonPath('data.1.id', $raw->id);
+
+        $created = $this->postJson(self::API.'/lines', [
+            'code' => 'LINE-REF', 'name' => '参考仓产线', 'warehouse_id' => $raw->id,
+        ])->assertCreated()
+            ->assertJsonPath('data.warehouse_id', $raw->id)
+            ->assertJsonPath('data.warehouse.code', 'WH-RAW')
+            ->json('data.id');
+
+        $this->patchJson(self::API."/lines/{$created}", ['warehouse_id' => $mixed->id])->assertOk()
+            ->assertJsonPath('data.warehouse_id', $mixed->id)
+            ->assertJsonPath('data.warehouse.code', 'WH-MIX');
+
+        $this->patchJson(self::API."/lines/{$created}", ['warehouse_id' => null])->assertOk()
+            ->assertJsonPath('data.warehouse_id', null)
+            ->assertJsonPath('data.warehouse', null);
+
+        foreach ([$fg->id, $inactive->id, $trashed->id, $foreign->id, 999999] as $invalidId) {
+            $this->patchJson(self::API."/lines/{$created}", ['warehouse_id' => $invalidId])
+                ->assertUnprocessable()->assertJsonValidationErrors('warehouse_id');
+        }
     }
 
     private function supplyTemplate(): ProcessTemplate

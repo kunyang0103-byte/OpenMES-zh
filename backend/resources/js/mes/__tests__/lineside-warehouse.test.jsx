@@ -8,8 +8,9 @@ import LinesideWarehousePage from '../pages/lineside/LinesideWarehousePage.jsx';
 
 const json = (data, meta) => Response.json({ ok: true, data, meta });
 const failure = (status, message) => Response.json({ ok: false, message }, { status });
-const warehouse = { id: 11, line_id: 3, line_name: '总装线', code: 'LS-3', name: '总装仓', high_value_threshold: '500', is_active: true };
-const access = { warehouses: [warehouse], can_record: true, can_manage: true };
+const warehouse = { id: 11, scope: 'lines', line_id: 3, line_ids: [3], line_name: '总装线', code: 'LS-3', name: '总装仓', high_value_threshold: '500', is_active: true };
+const lines = [{ id: 3, code: 'L3', name: '总装线', lineside_warehouse_id: 11 }];
+const access = { warehouses: [warehouse], lines, can_record: true, can_manage: true };
 const balance = {
     id: 41, material_code: 'M-01', material_name: '密封胶', category: 'consumable', uom: '瓶',
     on_hand_qty: '-1', unit_price: 550, is_high_value: true, is_high_value_override: null,
@@ -111,7 +112,7 @@ describe('线边仓', () => {
         await change('[name="high_value"]', '0');
         await click('筛选');
         await click('一键余料统计');
-        const filters = { line_id: '3', category: 'consumable', q: '密封', project_ref: '甲&乙', high_value: '0' };
+        const filters = { lineside_warehouse_id: '11', category: 'consumable', q: '密封', project_ref: '甲&乙', high_value: '0' };
         expect(requests.filter((row) => row.path === 'summary')).toHaveLength(3);
         expect(requests.at(-1).query).toEqual(filters);
         for (const format of ['xlsx', 'csv']) {
@@ -125,31 +126,32 @@ describe('线边仓', () => {
         expect(get('.lineside-print').textContent).not.toContain('SN-9');
         expect([...container.querySelectorAll('.lineside-print tbody td')].slice(-3).every((cell) => !cell.textContent)).toBe(true);
         await click('重置');
-        expect(requests.at(-1).query).toEqual({ line_id: '3' });
+        expect(requests.at(-1).query).toEqual({ lineside_warehouse_id: '11' });
     });
 
     it('ignores a late summary even if the transport does not honor cancellation', async () => {
         let finish;
         const late = new Promise((resolve) => { finish = resolve; });
-        await mount(({ path, query }) => path === 'summary' && query.line_id === '3' && late, {
-            ...access, warehouses: [warehouse, { ...warehouse, id: 12, line_id: 4, line_name: '二线', name: '二仓' }],
+        await mount(({ path, query }) => path === 'summary' && query.lineside_warehouse_id === '11' && late, {
+            ...access, warehouses: [warehouse, { ...warehouse, id: 12, line_id: 4, line_ids: [4], line_name: '二线', name: '二仓' }],
         });
         const old = requests.at(-1);
-        await change('header select', '4');
+        await change('header select', '12');
         expect(old.signal.aborted).toBe(true);
-        expect(requests.at(-1).query.line_id).toBe('4');
+        expect(requests.at(-1).query.lineside_warehouse_id).toBe('12');
         await act(async () => finish(json({ ...summary, balances: [{ ...balance, material_code: '旧料' }] })));
         expect(container.textContent).not.toContain('旧料');
         expect(get('.lineside-print').textContent).toContain('二线');
-        expect(get('a[download]').href).toContain('line_id=4');
+        expect(get('a[download]').href).toContain('lineside_warehouse_id=12');
     });
 
     it('keeps read-only views available and hides write actions', async () => {
         await mount(undefined, { ...access, can_manage: false, can_record: false });
         expect(button('发起线边盘点')).toBeUndefined();
         expect(button('手工录入/核销')).toBeUndefined();
+        expect(button('新建线边仓')).toBeUndefined();
         expect(get('[aria-label="M-01 高值标记"]')).toBeNull();
-        await click('产线线边仓设置');
+        await click('线边仓设置');
         expect(get('fieldset').disabled).toBe(true);
         expect(button('保存设置')).toBeUndefined();
         await click('线边盘点单');
@@ -163,22 +165,35 @@ describe('线边仓', () => {
 
     it('patches explicit high-value overrides and resets to automatic, then disables new work', async () => {
         let override = null;
+        let current = warehouse;
         await mount(({ path, body }) => {
+            if (path === 'warehouses') return json({ ...access, warehouses: [current] });
             if (path === 'summary') return json({ ...summary, balances: [{ ...balance, is_high_value_override: override }] });
             if (path === 'balances/41/high-value') {
                 override = body.is_high_value_override;
                 return json(body);
             }
-            if (path === 'warehouses/11') return json({ ...warehouse, ...body });
+            if (path === 'warehouses/11') {
+                current = { ...current, ...body };
+                return json(current);
+            }
         });
         for (const value of ['false', 'true', '']) await change('[aria-label="M-01 高值标记"]', value);
         expect(writes().map(({ method, body }) => [method, body.is_high_value_override]))
             .toEqual([['PATCH', false], ['PATCH', true], ['PATCH', null]]);
-        await click('产线线边仓设置');
+        await click('线边仓设置');
         await change('[name="high_value_threshold"]', '899.5');
         await click(get('[name="is_active"]'));
         await click('保存设置');
-        expect(writes().at(-1)).toMatchObject({ method: 'PATCH', path: 'warehouses/11', body: { is_active: false, high_value_threshold: '899.5' } });
+        expect(writes().at(-1)).toMatchObject({
+            method: 'PATCH',
+            path: 'warehouses/11',
+            body: { is_active: false, high_value_threshold: '899.5' },
+        });
+        expect(writes().at(-1).body).not.toHaveProperty('scope');
+        expect(writes().at(-1).body).not.toHaveProperty('line_ids');
+        expect(get('[role="tab"][aria-selected="true"]').textContent).toBe('线边仓设置');
+        await click('余料统计与账面库存');
         expect(button('发起线边盘点').disabled).toBe(true);
         expect(button('手工录入/核销').disabled).toBe(true);
         expect(container.textContent).toContain('自动记账');
@@ -187,7 +202,7 @@ describe('线边仓', () => {
     it('preserves manual movement keys across retries, rotates on edits and paginates filtered history', async () => {
         await mount(({ method, path, query }) => {
             if (method === 'POST') return writes().length < 3 ? failure(422, '现存量不足') : json({ id: 71 });
-            if (path === 'movements') return json([{ ...balance, movement_type: 'manual_consume', quantity_delta: '-1' }],
+            if (path === 'movements') return json([{ ...balance, line_name: '总装一线', movement_type: 'manual_consume', quantity_delta: '-1' }],
                 { page: Number(query.page), last_page: 2, total: 55 });
         });
         await click('手工录入/核销');
@@ -201,16 +216,17 @@ describe('线边仓', () => {
         await change('dialog [name="quantity"]', '1');
         await click('确认记账');
         const [a, b, c] = writes();
-        expect(a.body).toEqual({ line_id: 3, material_code: 'M-01', category: 'consumable', movement_type: 'manual_consume',
+        expect(a.body).toEqual({ lineside_warehouse_id: 11, material_code: 'M-01', category: 'consumable', movement_type: 'manual_consume',
             quantity: '2.1234', reason: '换型', idempotency_key: expect.any(String) });
         expect(b.body).toEqual(a.body);
         expect(c.body.idempotency_key).not.toBe(a.body.idempotency_key);
         expect(get('table[aria-label="异动记录"]').textContent).toContain('手工耗用');
+        expect(get('table[aria-label="异动记录"]').textContent).toContain('总装一线');
         await change('[name="movement_type"]', 'manual_consume');
         await change('[name="project_ref"]', '项目甲');
         await click('查询流水');
         await click('下一页');
-        expect(requests.at(-1).query).toEqual({ line_id: '3', project_ref: '项目甲', movement_type: 'manual_consume', page: '2' });
+        expect(requests.at(-1).query).toEqual({ lineside_warehouse_id: '11', project_ref: '项目甲', movement_type: 'manual_consume', page: '2' });
     });
 
     it('creates selected stocktakes idempotently, saves by line ID and requires a full count before confirmation', async () => {
@@ -231,7 +247,7 @@ describe('线边仓', () => {
         await click('发起线边盘点');
         await click('创建盘点单');
         await click('创建盘点单');
-        expect(writes()[0].body).toEqual({ line_id: 3, scope: 'selected', balance_ids: [41, 42], request_id: expect.any(String) });
+        expect(writes()[0].body).toEqual({ lineside_warehouse_id: 11, scope: 'selected', balance_ids: [41, 42], request_id: expect.any(String) });
         expect(writes()[1].body).toEqual(writes()[0].body);
         await change('[aria-label="M-01 实盘量"]', '0');
         await click('保存实盘量');
@@ -283,5 +299,79 @@ describe('线边仓', () => {
         await change('[aria-label="M-01 实盘量"]', '1.00001');
         await click('保存实盘量');
         expect(writes()).toHaveLength(0);
+    });
+
+    it('supports switching to workshop-wide sharing and creating a multi-line shared warehouse', async () => {
+        const line2 = { id: 4, code: 'L4', name: '二线', lineside_warehouse_id: 12 };
+        const secondWh = { id: 12, scope: 'lines', line_id: 4, line_ids: [4], line_name: '二线', code: 'LS-4', name: '二仓', high_value_threshold: '500', is_active: true };
+        let directory = { ...access, warehouses: [warehouse, secondWh], lines: [lines[0], line2] };
+        await mount(({ method, path, body }) => {
+            if (path === 'warehouses' && method === 'GET') return json(directory);
+            if (path === 'warehouses' && method === 'POST') {
+                const created = { id: 15, scope: body.scope, line_id: null, line_ids: body.line_ids ?? [], line_name: '总装线、二线', code: body.code || 'LS-G-1', name: body.name, high_value_threshold: body.high_value_threshold, is_active: body.is_active };
+                directory = { ...directory, warehouses: [...directory.warehouses, created] };
+                return json(created);
+            }
+            if (path === 'warehouses/11' && method === 'PATCH') {
+                const updated = { ...warehouse, ...body, line_id: null, line_ids: [], line_name: '全车间共用（2 条产线）' };
+                directory = { ...directory, warehouses: [updated] };
+                return json(updated);
+            }
+        });
+
+        await click('线边仓设置');
+        await change('[name="scope"]', 'workshop');
+        await click('保存设置');
+        expect(writes().at(-1)).toMatchObject({
+            method: 'PATCH',
+            path: 'warehouses/11',
+            body: { scope: 'workshop', detach_other_lines: true },
+        });
+
+        await click('新建线边仓');
+        await change('dialog [name="scope"]', 'lines');
+        await change('dialog [name="name"]', '一二线共用仓');
+        const boxes = [...container.querySelectorAll('dialog fieldset fieldset input[type="checkbox"]')];
+        await click(boxes[0]);
+        await click(boxes[1]);
+        await click('创建线边仓');
+        expect(writes().at(-1)).toMatchObject({
+            method: 'POST',
+            path: 'warehouses',
+            body: { name: '一二线共用仓', scope: 'lines', line_ids: [3, 4] },
+        });
+    });
+
+    it('defaults detach_other_lines to false on existing workshop warehouse and allows editing detached history ledgers', async () => {
+        const workshopWh = { id: 10, scope: 'workshop', line_id: null, line_ids: [], line_name: '全车间共用（1 条产线）', code: 'LS-SHOP', name: '全车间仓', high_value_threshold: '500', is_active: true };
+        const historyWh = { id: 13, scope: 'lines', line_id: null, line_ids: [], line_name: '历史台账（未绑定产线）', code: 'LS-OLD', name: '历史旧仓', high_value_threshold: '500', is_active: true, has_history: true };
+        const dedicated = { id: 12, scope: 'lines', line_id: 4, line_ids: [4], line_name: '二线', code: 'LS-4', name: '二仓', high_value_threshold: '500', is_active: true };
+        const dir = { ...access, warehouses: [workshopWh, dedicated, historyWh], lines: [{ id: 3, code: 'L3', name: '总装线', lineside_warehouse_id: 10 }, { id: 4, code: 'L4', name: '二线', lineside_warehouse_id: 12 }] };
+        await mount(({ method, path, body }) => {
+            if (path === 'warehouses' && method === 'GET') return json(dir);
+            if (path.startsWith('warehouses/') && method === 'PATCH') {
+                const id = Number(path.split('/')[1]);
+                return json({ ...dir.warehouses.find((row) => row.id === id), ...body });
+            }
+        });
+
+        await click('线边仓设置');
+        expect(get('[name="detach_other_lines"]').checked).toBe(false);
+        await change('[name="name"]', '全车间仓改名');
+        await click('保存设置');
+        expect(writes().at(-1).body).toEqual({ name: '全车间仓改名', high_value_threshold: '500', is_active: true, notes: null });
+        expect(get('[role="tab"][aria-selected="true"]').textContent).toBe('线边仓设置');
+
+        await change('header select', '13');
+        await click('线边仓设置');
+        expect(button('保存设置').disabled).toBe(false);
+        await change('[name="name"]', '历史旧仓已归档');
+        await click('保存设置');
+        expect(writes().at(-1)).toMatchObject({
+            method: 'PATCH',
+            path: 'warehouses/13',
+            body: { name: '历史旧仓已归档', is_active: true },
+        });
+        expect(writes().at(-1).body).not.toHaveProperty('line_ids');
     });
 });

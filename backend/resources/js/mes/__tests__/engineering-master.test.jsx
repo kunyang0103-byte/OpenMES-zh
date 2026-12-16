@@ -13,8 +13,10 @@ const subProduct = { id: 3, code: 'SUB-001', name: '控制组件', unit_of_measu
 const template = { id: 22, product_type_id: 2, name: '装配工艺模板', version: 1, is_active: true, steps: [{ id: 30, number: 10, name: '装配' }] };
 const revision = { id: 42, revision_code: 'B.1', process_template_id: 22, lifecycle_status: 'released' };
 const material = { id: 100, code: 'SCREW', name: '装配螺钉', unit_of_measure: 'pcs', is_active: true };
-const line1 = { id: 1, code: 'L1', name: '主产线', workstations: [], product_type_ids: [], product_types: [], is_active: true };
+const line1 = { id: 1, code: 'L1', name: '主产线', warehouse_id: null, warehouse: null, workstations: [], product_type_ids: [], product_types: [], is_active: true };
 const line2 = { ...line1, id: 2, code: 'L2', name: '第二产线' };
+const rawWarehouse = { id: 5, code: 'WH-RAW', name: '主原料仓', kind: 'raw_material', is_default: true, is_active: true };
+const mixedWarehouse = { id: 6, code: 'WH-MIX', name: '综合仓', kind: 'mixed', is_default: false, is_active: true };
 const assembly = { id: 10, code: 'ASM', name: '装配', is_active: true, scope: 'system' };
 const packing = { id: 11, code: 'PACK', name: '包装', is_active: true, scope: 'tenant' };
 const laser = { id: 12, code: 'LASER', name: '激光标识', is_active: true, scope: 'tenant' };
@@ -50,6 +52,7 @@ async function mount(Page, routes = {}, permissions = ['execution.engineer']) {
         'GET /materials': [material],
         'GET /material-types': [],
         'GET /lines': [line1],
+        'GET /warehouses': [rawWarehouse, mixedWarehouse],
         'GET /capabilities': [assembly, packing],
         'GET /crafts': [],
         ...routes,
@@ -618,6 +621,62 @@ describe('工程主数据', () => {
         expect(table.textContent).toContain('激光标识');
         expect(table.textContent).toContain('未配对');
         expect(createStation).toHaveBeenCalledTimes(1);
+    });
+
+    it('displays, sets and clears the optional reference warehouse on a line', async () => {
+        let current = { ...line1, warehouse_id: rawWarehouse.id, warehouse: rawWarehouse };
+        const patches = [];
+        await mount(LinesWorkstationsPage, {
+            'GET /lines': () => [current],
+            'PATCH /lines/1': ({ body }) => {
+                const payload = JSON.parse(body);
+                patches.push(payload);
+                const nextWh = payload.warehouse_id === mixedWarehouse.id ? mixedWarehouse : null;
+                current = { ...current, warehouse_id: payload.warehouse_id, warehouse: nextWh };
+                return current;
+            },
+        });
+
+        await find(() => container.textContent.includes('WH-RAW · 主原料仓'), 'initial reference warehouse badge');
+        await click('编辑产线');
+        const editDrawer = await dialog('编辑产线');
+        expect(editDrawer.textContent).toContain('设置后发料单会优先推荐该仓批次，仍允许从其他启用原料仓跨仓发料。');
+        await select(editDrawer, '默认参考原料仓（可选）', String(mixedWarehouse.id));
+        await submit(editDrawer, { code: 'L1', name: '主产线' });
+        await find(() => container.textContent.includes('WH-MIX · 综合仓'), 'updated reference warehouse badge');
+
+        await click('编辑产线');
+        const clearDrawer = await dialog('编辑产线');
+        await select(clearDrawer, '默认参考原料仓（可选）', '');
+        await submit(clearDrawer, { code: 'L1', name: '主产线' });
+        await find(() => container.textContent.includes('不限仓库（全厂原料仓共享）'), 'cleared reference warehouse text');
+
+        expect(patches).toEqual([
+            { code: 'L1', name: '主产线', description: '', warehouse_id: mixedWarehouse.id },
+            { code: 'L1', name: '主产线', description: '', warehouse_id: null },
+        ]);
+    });
+
+    it('omits unchanged warehouse_id when editing a line referencing an inactive or soft-deleted warehouse', async () => {
+        const deletedWh = { id: 9, code: 'WH-DEL', name: '旧料仓', kind: 'raw_material', is_active: true, deleted_at: '2026-12-01T00:00:00Z' };
+        let current = { ...line1, warehouse_id: deletedWh.id, warehouse: deletedWh };
+        const patches = [];
+        await mount(LinesWorkstationsPage, {
+            'GET /lines': () => [current],
+            'PATCH /lines/1': ({ body }) => {
+                const payload = JSON.parse(body);
+                patches.push(payload);
+                current = { ...current, ...payload };
+                return current;
+            },
+        });
+
+        await find(() => container.textContent.includes('WH-DEL · 旧料仓（已删除）'), 'deleted reference warehouse label');
+        await click('编辑产线');
+        const drawer = await dialog('编辑产线');
+        expect(drawer.textContent).toContain('WH-DEL · 旧料仓（已删除）');
+        await submit(drawer, { code: 'L1', name: '重命名产线' });
+        expect(patches).toEqual([{ code: 'L1', name: '重命名产线', description: '' }]);
     });
 
     it('creates a product, template, revision and blueprint route through quick-start and navigates to route designer', async () => {

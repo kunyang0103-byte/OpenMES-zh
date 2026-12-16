@@ -134,6 +134,7 @@ Keep pending 2FA in the regenerated server session. `/me` returns 401 while 2FA 
 | POST | `/lines` | `LineInput` | `Line` · 201 |
 | GET | `/lines/{id}` | — | `Line` |
 | PATCH | `/lines/{id}` | `Patch<LineInput>` | `Line` |
+| GET | `/warehouses` | — | `WarehouseRef[]` |
 | GET | `/workstations` | `List & {line_id?:Id,is_active?:boolean,capability_id?:Id}` | `Page<Station>` |
 | POST | `/workstations` | `StationInput & {line_id:Id}` | `Station` · 201 |
 | GET | `/workstations/{id}` | — | `Station` |
@@ -201,8 +202,9 @@ BomSnapshotSyncInput = {source:"erp"|"trial",revision_id:Id,version?:Count|null,
 TemplateBomSyncSummary = {created:Count,updated:Count,removed:Count,skipped:{missing_material:Count,cycle:Count,zero_qty:Count},
                           source:"erp"|"trial",revision_id:Id,version:Count|null,source_label:string,synced_ids:Id[]}
 BomSnapshotSyncResult = TemplateBomSyncSummary & {items:BomItem[]}
-LineInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean,planning_efficiency_pct?:number|null}
-Line = {id:Id,code:string,name:string,description:string|null,is_active:boolean,planning_efficiency_pct:number|null}
+LineInput = {code:S(50),name:S(255),description?:string|null,warehouse_id?:Id|null,is_active?:boolean,planning_efficiency_pct?:number|null}
+WarehouseRef = {id:Id,code:string,name:string,kind:"raw_material"|"mixed",is_default?:boolean,is_active:boolean}
+Line = {id:Id,code:string,name:string,description:string|null,warehouse_id:Id|null,warehouse:WarehouseRef|null,is_active:boolean,planning_efficiency_pct:number|null}
 StationInput = {code:S(50),name:S(255),is_active?:boolean,workstation_type_id?:Id|null,capability_ids?:Id[]}
 Station = {id:Id,line_id:Id,code:string,name:string,is_active:boolean,workstation_type_id:Id|null,capability_ids:Id[]}
 CapabilityInput = {code:S(50),name:S(255),description?:string|null,is_active?:boolean}
@@ -402,9 +404,10 @@ Keep scanned rows bound to the staged supplier and delivery, with unique deliver
 ```text
 VoucherSource = "auto_on_release"|"production_request"|"emergency_reissue"
 VoucherStatus = "requested"|"picking"|"issued"|"partial_received"|"received"|"discrepancy"|"closed"|"cancelled"
-VoucherInput = {work_order_id:Id,release_id?:Id,warehouse_id?:Id,source:"production_request",notes?:S(1500)|null,
+VoucherInput = {work_order_id:Id,release_id?:Id,warehouse_id?:Id|null,source:"production_request",notes?:S(1500)|null,
                 priority?:"normal"|"urgent",lines:{material_id:Id,material_revision?:S(80)|null,quantity:Qty+,step_no?:Id}[]}
-Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse_id:Id|null,voucher_type:VoucherSource,
+Voucher = {id:Id,voucher_no:string,work_order_id:Id,release_id:Id|null,warehouse_id:Id|null,
+           warehouse:{id:Id,code:string,name:string}|null,voucher_type:VoucherSource,
            status:VoucherStatus,notes:string|null,bad_part_case_id:Id|null,lines:VoucherLine[],
            cancelled_reason:string|null,erp_sync_status:ErpState,execution_transfers:Transfer[]}
 IssueClassification = {supply_mode:SupplyMode,is_consumable:boolean,tracking_type:TrackingType|null}
@@ -413,7 +416,8 @@ VoucherLine = IssueClassification & {id:Id,line_no:Id,material_id:Id,material_co
                qty_requested:Qty,qty_issued:Qty,qty_received:Qty,qty_discrepancy:Qty,qty_written_off:Qty,
                qty_returned:Qty,per_unit_qty:Qty|null,requires_line_sign:boolean,over_issued_qty:Qty,
                available_lots:IssueLot[],execution_transfers:Transfer[]}
-IssueLot = {id:Id,lot_number:string,material_id:Id,revision:string|null,quantity_available:Qty,
+IssueLot = {id:Id,lot_number:string,material_id:Id,revision:string|null,warehouse_id:Id|null,
+            warehouse_code:string|null,warehouse_name:string|null,quantity_available:Qty,
             tracking_type:TrackingType|null,registered_serial_count:Count,free_serial_count:Count,serial_deficit:Count,
             substitute_approval_ids:Id[]}
 BatchIssueItem = {line_id:Id,lot:S(100),quantity:Qty+,substitute_approval_id?:Id|null,serials?:S(100)[]}
@@ -482,7 +486,7 @@ Work-order plan reductions, including reductions and cancellations applied throu
 
 Cancellation requires an open voucher with no prior issue. Users with `receiving.receive` can cancel all three voucher types, including `auto_on_release`. Without that permission, users with `execution.operate` or `execution.material_sign` can cancel only `production_request` and `emergency_reissue` vouchers.
 
-Manual issue requires `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
+Manual issue requires `receiving.receive`. Receipt requires `execution.material_sign` on the order's line. The signer must differ from any identified issuer. A voucher's `warehouse_id` (and `warehouse:{id,code,name}`) acts only as an advisory preferred warehouse (defaulting to the order line's `warehouse_id`, or an explicit tenant raw-material/mixed `warehouse_id` on `production_request`). `available_lots` returns eligible lots across all active raw-material/mixed warehouses in the tenant (sorting the preferred warehouse first and exposing `warehouse_code` and `warehouse_name`), and `issue`/`batch-issue` accepts any active raw-material/mixed lot in the tenant without locking cross-warehouse dispatch. Voucher states include `picking` for partial issue, `issued` for fully issued demand awaiting signatures, `partial_received` for incomplete receipt, `discrepancy` for unresolved shortages, and `received` for fully settled receipt. The independent `erp_sync_status` is one of `pending`, `posted`, `discrepancy`, `not_required`. Preserve `erp_voucher_no` and `erp_notes`. A posted ERP document can still have unsigned transfers.
 
 ### ERP preparation and warehouse handoff
 
@@ -540,30 +544,31 @@ For accepted issues the service checks frozen BOM capacity and lot eligibility, 
 
 ### 虚拟线边仓与一键余料统计
 
-每条产线共用一本虚拟台账。线边记账、盘点和核销只改变虚拟余额，不修改实体仓及其库存，也不生成或回写 ERP 凭证。原业务单据仍按各自流程处理。没有关联产线的业务跳过线边记账。
+虚拟线边仓支持按「全车间共用（`scope:"workshop"`）」或「指定一条/多条产线共用（`scope:"lines"`）」共享同一本虚拟台账。线边记账、盘点和核销只改变虚拟余额，不修改实体仓及其库存，也不生成或回写 ERP 凭证。原业务单据仍按各自流程处理。没有关联产线的业务跳过线边记账。
 
-仅个人账号可访问。所有请求都受租户限制，除 `Admin`、`Supervisor` 外，账号只能访问 `actor->lines()` 内的产线，越界返回 404。执行下表中的操作须具备对应行所列权限中的至少一项。
+仅个人账号可访问。所有请求都受租户限制，除 `Admin`、`Supervisor` 外，账号只能访问其 `actor->lines()` 所覆盖的线边仓（或明确归属其授权产线的共用仓），越界返回 404；创建或切换到全车间共用仓须对本租户全部活跃产线具备管理权限，否则返回 403。执行下表中的操作须具备对应行所列权限中的至少一项。
 
 | 操作 | 所需权限 |
 | --- | --- |
 | 查看、查询和导出 | `execution.operate`、`execution.material_sign`、`execution.supervise`、`view work orders`、`create work orders`、`edit work orders`、`manage system settings` |
 | 登记手工流水、创建盘点单、录入实盘数和取消盘点（`can_record`） | `execution.material_sign`、`execution.supervise`、`manage system settings` |
-| 修改仓库配置、设置高值标记和确认盘点（`can_manage`） | `execution.supervise`、`manage system settings` |
+| 创建线边仓、修改仓库与产线归属配置、设置高值标记和确认盘点（`can_manage`） | `execution.supervise`、`manage system settings` |
 
-下表列出 `ExecutionJson::success` 的 `data` 或直接下载的文件。除两项新建操作返回 201 外，成功均返回 200。分页接口接受 `page` 和 `per_page`，从第 1 页开始，每页默认 50 条、最多 100 条。`Page<T>` 在 `data` 中返回数组，顶层同时返回 `meta: {page,per_page,total,last_page}`。
+下表列出 `ExecutionJson::success` 的 `data` 或直接下载的文件。除三项新建操作返回 201 外，成功均返回 200。分页接口接受 `page` 和 `per_page`，从第 1 页开始，每页默认 50 条、最多 100 条。`Page<T>` 在 `data` 中返回数组，顶层同时返回 `meta: {page,per_page,total,last_page}`。
 
 | 方法 | 路径 | 查询参数或请求体 | 成功响应 |
 | --- | --- | --- | --- |
-| GET | `/api/mes/v1/lineside/warehouses` | — | `{warehouses:LinesideWarehouse[],can_manage,can_record}` |
-| PATCH | `/api/mes/v1/lineside/warehouses/{warehouse}` | `{name?,high_value_threshold?,is_active?,notes?}` | `LinesideWarehouse` |
+| GET | `/api/mes/v1/lineside/warehouses` | — | `{warehouses:LinesideWarehouse[],lines:LinesideLine[],can_manage,can_record}` |
+| POST | `/api/mes/v1/lineside/warehouses` | `{code?,name,scope:"workshop"\|"lines",line_ids?:Id[],detach_other_lines?:boolean,high_value_threshold?,is_active?,notes?}` | 201，`LinesideWarehouse` |
+| PATCH | `/api/mes/v1/lineside/warehouses/{warehouse}` | `{name?,scope?,line_ids?:Id[],detach_other_lines?:boolean,high_value_threshold?,is_active?,notes?}` | `LinesideWarehouse` |
 | GET | `/api/mes/v1/lineside/balances` | `BalanceFilter` | `Page<LinesideBalance>` |
 | PATCH | `/api/mes/v1/lineside/balances/{balance}/high-value` | `{is_high_value_override:true\|false\|null}` | 更新高值标记 |
 | GET | `/api/mes/v1/lineside/summary` | `BalanceFilter` | `LinesideSummary` |
 | GET | `/api/mes/v1/lineside/summary/export` | `BalanceFilter & {format:"xlsx"\|"csv"}` | XLSX 工作簿或 CSV 汇总文件 |
-| GET | `/api/mes/v1/lineside/movements` | `{line_id,movement_type?,project_ref?}` | `Page<LinesideMovement>` |
+| GET | `/api/mes/v1/lineside/movements` | `WarehouseTarget & {movement_type?,project_ref?}` | `Page<LinesideMovement>` |
 | POST | `/api/mes/v1/lineside/movements` | `ManualMovement` | 201，`LinesideMovement` |
-| GET | `/api/mes/v1/lineside/stocktakes` | `{line_id,status?}` | `Page<StocktakeHeader>` |
-| POST | `/api/mes/v1/lineside/stocktakes` | `{line_id,scope,balance_ids?:Id[],project_ref?,notes?,request_id:S(100)}` | 201，`StocktakeDetail` |
+| GET | `/api/mes/v1/lineside/stocktakes` | `WarehouseTarget & {status?}` | `Page<StocktakeHeader>` |
+| POST | `/api/mes/v1/lineside/stocktakes` | `WarehouseTarget & {scope,balance_ids?:Id[],project_ref?,notes?,request_id:S(100)}` | 201，`StocktakeDetail` |
 | GET | `/api/mes/v1/lineside/stocktakes/{stocktake}` | — | `StocktakeDetail` |
 | POST | `/api/mes/v1/lineside/stocktakes/{stocktake}/counts` | `{count_version?,lines:[{id,counted_qty,disposition?,notes?}]}` | `StocktakeDetail` |
 | POST | `/api/mes/v1/lineside/stocktakes/{stocktake}/confirm` | `{count_version?}` | `StocktakeDetail` |
@@ -574,8 +579,12 @@ For accepted issues the service checks frozen BOM capacity and lot eligibility, 
 #### 仓库、余额与导出
 
 ```text
-LinesideWarehouse = {id,line_id,line_name,code,name,high_value_threshold,is_active,notes}
-BalanceFilter = {line_id,q?,category?,project_ref?,high_value?}
+WarehouseTarget = {lineside_warehouse_id:Id,line_id?:Id} | {line_id:Id,lineside_warehouse_id?:Id}
+LinesideLine = {id:Id,code:string,name:string,lineside_warehouse_id:Id|null}
+LinesideWarehouse = {id:Id,scope:"workshop"|"lines",line_id:Id|null,line_name:string,line_ids:Id[],
+                     lines:{id:Id,code:string,name:string}[],code:string,name:string,
+                     high_value_threshold,is_active,notes,has_history:boolean,covered_line_count?:Count}
+BalanceFilter = WarehouseTarget & {q?,category?,project_ref?,high_value?}
 LinesideBalance = {id,material_id,material_code,material_name,material_revision,category,uom,on_hand_qty,
                    total_received_qty,total_consumed_qty,total_returned_qty,total_adjusted_qty,
                    last_project_ref,last_movement_at,is_high_value,is_high_value_override,unit_price}
@@ -584,19 +593,20 @@ LinesideSummary = {balances:LinesideBalance[],
                    kpis:{balance_count,high_value_count,negative_count,preassembly_count}}
 ```
 
-- 查询仓库时按需为每条可见的活跃产线初始化线边仓，高值阈值默认为 500。停用后禁止新增手工流水和新建盘点单，自动记账继续执行。
-- 余额、汇总和导出都必传 `line_id`。`q` 搜索物料编码或名称。`category` 可选辅料（`consumable`）、半成品（`semi_finished`）或主料（`main_material`）。`high_value` 传 `1` 筛选高值物料，传 `0` 筛选其余物料。`is_high_value_override` 传 `true` 或 `false` 可手工指定高值与否，传 `null` 恢复按阈值自动判断。
-- `project_ref` 精确匹配曾有该项目流水的余额行。即使最近一笔属于其他项目，该行仍会入选，显示整条产线的共用余额。在库预装件单独列示和计数，不计入物料余额。
+- 未创建全车间共用仓前，查询仓库时按需为尚未显式绑定的可见活跃产线初始化单线仓，高值阈值默认为 500。存在全车间共用仓时（每个组织最多 1 个），未显式绑定到指定产线仓的新增或现有产线自动解析到该全车间共用仓。停用后禁止新增手工流水和新建盘点单，自动记账继续执行。
+- 切换为全车间共用或迁移产线时，若传入 `detach_other_lines:true`（或迁移走某旧仓全部产线），没有任何余额、流水和盘点单的空旧仓会自动软删除；已有历史记录的旧仓会保留为历史台账（`line_id:null,line_ids:[]`）供继续查询或清账。
+- 余额、汇总、流水、盘点和导出支持传 `lineside_warehouse_id` 或 `line_id`（向后兼容）；若同时传入且所选产线不属于该线边仓，返回 422。`q` 搜索物料编码或名称。`category` 可选辅料（`consumable`）、半成品（`semi_finished`）或主料（`main_material`）。`high_value` 传 `1` 筛选高值物料，传 `0` 筛选其余物料。`is_high_value_override` 传 `true` 或 `false` 可手工指定高值与否，传 `null` 恢复按阈值自动判断。
+- `project_ref` 精确匹配曾有该项目流水的余额行。即使最近一笔属于其他项目，该行仍会入选，显示当前线边仓的共用余额。在库预装件单独列示和计数，不计入物料余额。
 - XLSX 包含“余料统计汇总”“在库预装半成品明细”“项目收尾盘点表”三张工作表。CSV 仅含汇总，采用带 BOM 的 UTF-8 编码。两种格式均防止公式注入，并返回 `Cache-Control: private, no-store`。
 
 #### 手工流水与自动记账
 
 ```text
-ManualMovement = {line_id,material_code?,material_id?,category,material_revision?,movement_type,
-                  quantity,reason,project_ref?,idempotency_key:S(100)}
+ManualMovement = WarehouseTarget & {material_code?,material_id?,category,material_revision?,movement_type,
+                                    quantity,reason,project_ref?,idempotency_key:S(100)}
 LinesideMovement = {id,material_code,material_name,category,material_revision,uom,movement_type,
                     quantity_delta,balance_after,reference,project_ref,reason,occurred_at,
-                    performed_by,work_order_id,serial_unit_id}
+                    performed_by,work_order_id,serial_unit_id,line_id,line_code,line_name}
 ```
 
 手工登记须提供 `material_code` 或 `material_id`，并填写原因 `reason`。`quantity` 为正数，最多四位小数。仅允许期初入账（`opening_balance`）、手工耗用（`manual_consume`）和报废核销（`scrap_writeoff`）。后两项扣减不得超过现存量。流水以 `quantity_delta` 表示带正负号的变动量，以 `balance_after` 表示变动后余额。

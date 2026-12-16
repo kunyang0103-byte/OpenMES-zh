@@ -72,6 +72,7 @@ Route::prefix('api/mes/v1/engineering')
             Route::middleware(EngineeringEndpoint::class.':read')->group(function () {
                 Route::get('lines', 'index');
                 Route::get('lines/{line}', 'show');
+                Route::get('warehouses', 'warehouses');
                 Route::get('workstations', 'stationIndex');
                 Route::get('workstations/{workstation}', 'stationShow');
                 Route::get('capabilities', 'capabilityIndex');

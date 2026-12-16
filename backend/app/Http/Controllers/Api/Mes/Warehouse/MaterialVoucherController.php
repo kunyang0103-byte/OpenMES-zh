@@ -11,6 +11,7 @@ use App\Models\Material;
 use App\Models\MaterialLot;
 use App\Models\StockDocument;
 use App\Models\User;
+use App\Models\Warehouse;
 use App\Models\WorkOrder;
 use App\Services\Execution\Execution;
 use App\Services\Execution\LotSerialRegistry;
@@ -68,6 +69,7 @@ class MaterialVoucherController extends Controller
                 'workOrder:id,order_no,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs',
                 'workOrder.line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
                 'line' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
+                'warehouse' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
             ])->withCount('lines')->orderByDesc('priority')->orderBy('requested_at')->orderBy('id')
             ->paginate($request->perPage(), page: $request->pageNumber());
 
@@ -131,11 +133,16 @@ class MaterialVoucherController extends Controller
             if (isset($input['release_id'])) {
                 abort_unless((int) $input['release_id'] === $order->execution_release_id, 404);
             }
-            if (isset($input['warehouse_id'])) {
-                abort_unless((int) $input['warehouse_id'] === $order->line?->warehouse_id, 404);
+            $hasExplicitWarehouse = array_key_exists('warehouse_id', $input);
+            $explicitWarehouseId = null;
+            if ($hasExplicitWarehouse && $input['warehouse_id'] !== null) {
+                $warehouse = Warehouse::where('tenant_id', $actor->tenant_id)->findOrFail((int) $input['warehouse_id']);
+                Execution::require($warehouse->is_active && $warehouse->acceptsMaterials(), '指定的参考仓库未启用或不可存放原料。');
+                $explicitWarehouseId = $warehouse->id;
             }
             $voucher = $this->vouchers->createProductionRequest($order, $lines, $actor,
-                $input['notes'] ?? $input['reason'] ?? null, $input['priority'] ?? 'normal');
+                $input['notes'] ?? $input['reason'] ?? null, $input['priority'] ?? 'normal',
+                $explicitWarehouseId, $hasExplicitWarehouse);
 
             return Json::success($this->detail($voucher, $actor), 201);
         });
@@ -408,13 +415,18 @@ class MaterialVoucherController extends Controller
 
     private function header(Voucher $voucher): array
     {
-        $voucher->loadMissing('workOrder:id,order_no,line_id,planned_qty,erp_project_no', 'workOrder.erpJobs');
+        $voucher->loadMissing([
+            'workOrder:id,order_no,line_id,planned_qty,erp_project_no',
+            'workOrder.erpJobs',
+            'warehouse' => fn ($q) => $q->withTrashed()->select('id', 'code', 'name'),
+        ]);
 
         return [
             ...$voucher->only('id', 'voucher_no', 'voucher_type', 'status', 'priority', 'work_order_id', 'line_id',
                 'warehouse_id', 'execution_release_id', 'bad_part_case_id', 'serial_unit_id', 'notes', 'requested_by',
                 'requested_at', 'issued_by', 'issued_at', 'received_by', 'received_at', 'erp_voucher_no', 'erp_sync_status',
                 'erp_synced_at', 'erp_notes', 'cancelled_reason', 'exception_reason', 'created_at', 'updated_at', 'lines_count'),
+            'warehouse' => $voucher->warehouse?->only('id', 'code', 'name'),
             'work_order' => $voucher->workOrder ? [
                 ...$voucher->workOrder->only('id', 'order_no', 'erp_project_no'),
                 'planned_qty' => (int) $voucher->workOrder->planned_qty,
@@ -491,12 +503,14 @@ class MaterialVoucherController extends Controller
             ->where(fn ($q) => $q->whereNull('expiry_date')->orWhereDate('expiry_date', '>=', today()))
             ->where('quantity_available', '>', 0)->whereNotIn('id', MaterialLotStopService::stoppedLots())
             ->whereHas('material', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true))
-            ->with('material:id,tracking_type')
+            ->whereHas('warehouse', fn ($q) => $q->where('tenant_id', $actor->tenant_id)->where('is_active', true)
+                ->whereIn('kind', [Warehouse::KIND_RAW_MATERIAL, Warehouse::KIND_MIXED]))
+            ->with(['material:id,tracking_type', 'warehouse:id,code,name'])
             ->withSum(['warehouseStocks as warehouse_balance' => fn ($q) => $q->where('warehouse_stocks.tenant_id', $actor->tenant_id)
                 ->whereColumn('warehouse_stocks.material_id', 'material_lots.material_id')
                 ->whereColumn('warehouse_stocks.warehouse_id', 'material_lots.warehouse_id')], 'quantity')
-            ->when($voucher->warehouse_id, fn ($q, $warehouse) => $q->where('warehouse_id', $warehouse))
             ->whereIn('material_id', $lines->pluck('material_id')->merge($approvals->pluck('actual_material_id')))
+            ->when($voucher->warehouse_id, fn ($q, $warehouseId) => $q->orderByRaw('case when warehouse_id = ? then 0 else 1 end', [$warehouseId]))
             ->orderBy('received_at')->orderBy('id')->get()->where('warehouse_balance', '>', 0)->groupBy('material_id');
         $lots = $candidates->collapse();
         $pools = app(LotSerialRegistry::class)->poolsForLots($actor->tenant_id, $lots);
@@ -520,6 +534,8 @@ class MaterialVoucherController extends Controller
 
                 return [
                     ...$lot->only('id', 'lot_number', 'material_id', 'warehouse_id', 'supplier_lot_no'),
+                    'warehouse_code' => $lot->warehouse?->code,
+                    'warehouse_name' => $lot->warehouse?->name,
                     'quantity_available' => min((float) $lot->quantity_available, (float) $lot->warehouse_balance),
                     'tracking_type' => $lot->material?->tracking_type,
                     'registered_serial_count' => $pools[$lot->id]['available_registered'] ?? 0,

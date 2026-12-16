@@ -269,6 +269,27 @@ describe('按台套发料与按工位备料', () => {
         expect(paper.textContent).toContain('产线/工位接收确认');
         expect(container.querySelector('.mes-prep-paper')).toBeNull();
     });
+
+    it('显示发料单参考仓及跨仓批次来源仓库编码', async () => {
+        const crossMaterial = {
+            ...material,
+            available_lots: [
+                { id: 1, material_id: 8, revision: 'A', lot_number: 'LOT-PRI', warehouse_id: 5, warehouse_code: 'WH-A', quantity_available: 4 },
+                { id: 2, material_id: 8, revision: 'A', lot_number: 'LOT-CROSS', warehouse_id: 6, warehouse_code: 'WH-B', quantity_available: 6 },
+            ],
+        };
+        await mountVoucher({ ...voucher, warehouse_id: 5, warehouse: { id: 5, code: 'WH-A', name: '主原料仓' }, lines: [crossMaterial] });
+        expect(container.textContent).toContain('参考仓 WH-A · 主原料仓（优先参考，支持跨仓发料）');
+        await click('仓库扫码发料');
+        expect(dialog().textContent).toContain('LOT-CROSS · WH-B · 6.000');
+        await click('按 N 台套批量发料');
+        expect(dialog().textContent).toContain('LOT-CROSS · WH-B · 可用 6');
+    });
+
+    it('发料单未绑定默认参考仓时显示全厂原料仓共享', async () => {
+        await mountVoucher({ ...voucher, warehouse_id: null, warehouse: null, lines: [material] });
+        expect(container.textContent).toContain('不限仓库（全厂原料仓共享）');
+    });
 });
 
 const session = {

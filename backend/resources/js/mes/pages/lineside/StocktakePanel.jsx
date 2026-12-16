@@ -18,10 +18,10 @@ function Status({ value }) {
     return <Badge tone={({ draft: 'warning', confirmed: 'ok', cancelled: 'neutral' })[value]}>{statuses[value]}</Badge>;
 }
 
-export function StocktakePanel({ lineId, revision, open }) {
+export function StocktakePanel({ warehouseId, revision, open }) {
     const [status, setStatus] = useState('');
     const [page, setPage] = useState(1);
-    const request = useRead('stocktakes', new URLSearchParams({ line_id: lineId, ...(status && { status }), page }).toString(), revision);
+    const request = useRead('stocktakes', new URLSearchParams({ lineside_warehouse_id: warehouseId, ...(status && { status }), page }).toString(), revision);
     const columns = [
         { key: 'stocktake_no', label: '盘点单号', render: (row) => <Button variant="secondary" onClick={() => open(row.id)}>{row.stocktake_no}</Button> },
         { key: 'status', label: '状态', render: (row) => <Status value={row.status} /> },
