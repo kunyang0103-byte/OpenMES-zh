@@ -670,7 +670,7 @@ function TravelerContent({ data, orderId, tab, loading, selectUnit, onStep, onTa
                         {tab === 'steps' && <ExecutionPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction, setPreview }} />}
                         {tab === 'materials' && <MaterialsPanel key={scope} {...{ data, identity, progress, stationField, operate, setAction }} />}
                         {tab === 'testing' && <TestingPanel key={scope} {...{ data, identity, progress, stationField, setAction, auth, orderId, reload }} />}
-                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload }} />}
+                        {tab === 'quality' && <QualityPanel key={scope} {...{ data, identity, operate, auth, setAction, reload, onTab }} />}
                         {tab === 'packing' && <PackingPanel key={scope} {...{ data, identity, operate, setAction, reload }} />}
                     </motion.div>
                 </AnimatePresence>
@@ -1746,7 +1746,7 @@ export function ReworkTransfers({ work, context, operators, can, userId, onDone,
     </>;
 }
 
-function QualityPanel({ data, identity, operate, auth, setAction, reload }) {
+function QualityPanel({ data, identity, operate, auth, setAction, reload, onTab }) {
     const { toast } = useToast();
     const trace = useUnitTrace(data.unit);
     const logs = (trace.data?.history ?? []).filter((row) => row.parameters?.event === 'ipqc');
@@ -1883,10 +1883,27 @@ function QualityPanel({ data, identity, operate, auth, setAction, reload }) {
                 </div>
             </Card>
             <Card title="FQC 终检放行">
-                {data.fqc?.passed ? <div className="mes-button-row">
-                    <Badge tone="ok">已签字放行</Badge><span>{formatDateTime(data.fqc.at)} · {data.fqc.by_name ?? `签字人 #${data.fqc.by}`}</span>
-                    {(data.fqc.checks ?? []).map((check) => <Badge key={check}>{check}</Badge>)}
-                </div> : <div className="mes-button-row">
+                {data.fqc?.passed ? (() => {
+                    const shipped = data.packing?.state === 'shipped' || data.unit?.status === 'shipped';
+                    const putAway = Boolean(data.putaway);
+                    return <div className="grid gap-3">
+                        <div className="mes-button-row">
+                            <Badge tone="ok">已签字放行</Badge><span>{formatDateTime(data.fqc.at)} · {data.fqc.by_name ?? `签字人 #${data.fqc.by}`}</span>
+                            {(data.fqc.checks ?? []).map((check) => <Badge key={check}>{check}</Badge>)}
+                        </div>
+                        {!putAway && !shipped ? (
+                            <div className="mes-button-row">
+                                <p className="mes-muted">FQC 已放行，下一步请前往「包装与入库」完成装箱入库，再至「发运管理」扫码装车。</p>
+                                {onTab && <Button variant="primary" onClick={() => onTab('packing')}>前往包装与入库</Button>}
+                            </div>
+                        ) : !shipped ? (
+                            <div className="mes-button-row">
+                                <p className="mes-muted">本台已完成成品入库，可前往「发运管理」扫码装车。</p>
+                                <Link className="mes-button mes-button--secondary" to="/shipping">前往发运管理</Link>
+                            </div>
+                        ) : null}
+                    </div>;
+                })() : <div className="mes-button-row">
                     <Badge tone="warning">待终检</Badge>
                     {canFqc && <Button onClick={fqc} disabled={!data.unit.sn && !data.unit.serial_no}>FQC 终检放行</Button>}
                 </div>}

@@ -245,8 +245,11 @@ describe('fixed terminal material sign-off', () => {
         });
 
         await act(async () => root.render(<MotionConfig reducedMotion="always"><MemoryRouter><AuthProvider enabled={false}><TerminalPage /></AuthProvider></MemoryRouter></MotionConfig>));
+        const signBtn = await button('物料签收 (1)');
+        expect(signBtn.getAttribute('title')).toBe('仓库→产线整单收料（区别于本站单台装机绑码）');
         await click('物料签收 (1)');
         const modal = await until(() => container.querySelector('dialog[open]'));
+        expect(modal.textContent).toContain('物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。');
         expect(modal.textContent).toContain('不会顶掉当前装配员和工时');
 
         await write(inputByLabel('扫描物料签收员工牌', modal), 'CLERK-001');
@@ -291,6 +294,7 @@ describe('fixed terminal material sign-off', () => {
         await click('物料签收 (1)');
         const modal = await until(() => container.querySelector('dialog[open]'));
         await until(() => modal.textContent.includes('ISS-202612-AAA'));
+        expect(modal.textContent).toContain('物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。');
         expect(calls('/station-terminal/material-sign/authorize')).toHaveLength(0);
     });
 });

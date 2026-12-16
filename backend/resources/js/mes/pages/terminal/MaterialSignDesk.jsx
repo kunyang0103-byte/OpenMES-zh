@@ -9,6 +9,8 @@ import { UNIT_IDENTIFIER_MAX_LENGTH } from '../../../lib/unitSerialisation.js';
 import { countdownText, useCountdown } from './TerminalUI.jsx';
 import { materialSignRead, materialSignWrite } from './terminalApi.js';
 
+const SIGN_SCOPE_HINT = '物料签收仅确认「仓库 → 产线」整单收料入线边；装机时仍需在工位「物料绑定」中逐台扫码绑定到具体整机 SN。';
+
 function formatQty(value) {
     const num = Number(value);
     if (!Number.isFinite(num)) return String(value ?? '0');
@@ -316,6 +318,7 @@ export default function MaterialSignDesk({
 
     if (!authorized) {
         return <div className="st-stack" data-testid="material-sign-auth-gate">
+            <p className="mes-muted text-sm">{SIGN_SCOPE_HINT}</p>
             <InlineAlert tone="info" title={`当前工位操作员 ${worker?.name ?? ''} 保持在岗`}>
                 不会顶掉当前装配员和工时。请产线物料签收专员或班组长刷本人有效工牌临时开启签收台。
             </InlineAlert>
@@ -344,6 +347,7 @@ export default function MaterialSignDesk({
     }
 
     return <div className={`st-sign-desk st-sign-desk--${variant}`}>
+        <InlineAlert tone="info">{SIGN_SCOPE_HINT}</InlineAlert>
         <section className="st-scan" aria-label="物料签收扫码区">
             <div className="st-scan-label">
                 <span className="st-scanner-icon"><PackageCheck size={26} /></span>

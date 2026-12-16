@@ -433,7 +433,12 @@ function StationCockpit({ model }) {
                     <Badge tone="teal">线边物料签收专台</Badge>
                 ) : (
                     <>
-                        <Button variant="secondary" disabled={!worker || locked} onClick={() => setMaterialSignOpen(true)}>
+                        <Button
+                            variant="secondary"
+                            title="仓库→产线整单收料（区别于本站单台装机绑码）"
+                            disabled={!worker || locked}
+                            onClick={() => setMaterialSignOpen(true)}
+                        >
                             <PackageCheck size={17} />物料签收{pendingMaterialSignCount > 0 &&
                                 <> <Badge tone="warning">({pendingMaterialSignCount})</Badge></>}
                         </Button>
