@@ -386,12 +386,12 @@ function ScanForm({ entry, voucher, onSaved, approvalNames, onSupplement }) {
         {issuing && line.requires_line_sign === false && <InlineAlert tone="info">该物料已设为免产线签收，仓库确认发料后将自动签收并可供产线直接投用。</InlineAlert>}
         {!issuing && <p className="mes-muted">请由与发料人不同的产线人员扫码并核对实收数量。</p>}
         <fieldset className="mes-form" disabled={busy}>
-            {issuing && <div className="mes-button-row" aria-label="可发料批次">
+            {issuing && <div className={available.length ? 'mes-button-row' : 'mes-form'} aria-label="可发料批次">
                 {available.map((row) => <Button key={row.id} variant={lot === row.lot_number ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot_number)}>
                     <span className="mes-numeric">{row.lot_number} · {qty(row.quantity_available)}</span>
                     {needsSerialCheck(line, row) && <span>{row.free_serial_count > 0 ? `已录 SN ${row.free_serial_count}` : '缺 SN'}</span>}
                 </Button>)}
-                {!available.length && <p className="mes-muted">当前没有可用的放行批次。</p>}
+                {!available.length && <InlineAlert tone="warning" title="当前没有可用的放行批次">本单指定发料仓暂无可用放行批次；若刚完成来料上架或在其他仓库存在现货，请核对上架仓库是否与该产线默认发料仓一致。</InlineAlert>}
             </div>}
             {!issuing && <div className="mes-button-row" aria-label="待签收批次">
                 {transfers.map((row) => <Button key={row.id} variant={transfer?.id === row.id ? 'primary' : 'secondary'} onClick={() => changeLot(row.lot, row)}>
@@ -560,6 +560,7 @@ function BatchIssueForm({ voucher, onSaved, onSupplement }) {
                         {!lot && <Badge tone="warning">{lots.length ? '请重新选择批次' : '暂无可用批次'}</Badge>}
                         {shortage && <Badge tone="warning">批次库存不足，仅余 {fillQty(lot.quantity_available)} {line.uom}</Badge>}
                     </div>
+                    {!lots.length && <InlineAlert tone="warning">本单指定发料仓暂无可用放行批次；若刚完成来料上架或在其他仓库存在现货，请核对上架仓库是否与该产线默认发料仓一致。</InlineAlert>}
                     <Select label="发料批次" disabled={!lots.length} value={lot ? entry.lot : ''}
                         onChange={(event) => edit(line.id, { ...entry, lot: event.target.value, manualLot: true, approval: '', serialText: '' })}>
                         {!lot && <option value="" disabled>请选择批次</option>}

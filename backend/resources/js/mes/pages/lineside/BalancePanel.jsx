@@ -80,7 +80,7 @@ export function BalancePanel({ summary, filters, apply, selected, setSelected, c
             <p className="mes-muted text-sm">项目号匹配曾发生该项目流水的物料，余额为产线共用总量。统计、导出与打印使用已应用的筛选条件。</p>
             {error && <InlineAlert tone="danger">{error}</InlineAlert>}
             {summary && (rows.length ? <DataTable columns={columns.map((column) => ({ nowrap: true, ...column }))}
-                rows={rows} searchable={false} label="账面库存" /> : <InlineAlert>暂无匹配的账面库存，请检查筛选条件或签收记录。</InlineAlert>)}
+                rows={rows} searchable={false} label="账面库存" /> : <InlineAlert>暂无匹配的线边仓账面库存。线边仓仅在「仓库发料并完成产线/工位物料签收」后入账，随后在工位扫码绑料或一般件完工过站时自动倒冲扣减；请确认是否已完成签收，或调整筛选条件。</InlineAlert>)}
         </Card>
         {summary && <Card title="在库预装半成品明细" className="min-w-0 mes-form">
             <p className="mes-muted">预装件独立列示，不计入账面库存。</p>

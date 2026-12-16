@@ -454,6 +454,51 @@ describe('工程主数据', () => {
         expect(row.textContent).toContain('已配对 2 台');
     });
 
+    it('collapses legacy workstation craft bindings in a details block while preserving edits and saving', async () => {
+        const crafts = [
+            { id: 31, code: 'ELEC', name: '电气装配', is_active: true },
+            { id: 32, code: 'PIPE', name: '管路装配', is_active: true },
+        ];
+        const workstation = {
+            id: 9, line_id: 1, code: 'WS-01', name: '装配工位', workstation_type_id: assembly.id,
+            execution_capacity: 1, is_active: true, terminal_paired: false,
+            craft_bindings: [
+                { qualification_id: 1, craft_ids: [31] },
+                { qualification_id: 19, craft_ids: [] },
+                { qualification_id: 46, craft_ids: [32] },
+            ],
+        };
+        let patchedBody = null;
+        await mount(LinesWorkstationsPage, {
+            'GET /lines': [{ ...line1, workstations: [workstation] }],
+            'GET /crafts': crafts,
+            'PATCH /workstations/9': ({ body }) => {
+                patchedBody = JSON.parse(body);
+                return { ...workstation, ...patchedBody };
+            },
+        }, ['execution.engineer', 'execution.supervise']);
+
+        await click('编辑工位');
+        const drawer = await dialog('编辑工位');
+        const details = await find(() => drawer.querySelector('details'), 'legacy craft bindings details');
+        expect(details.open).toBe(false);
+        expect(details.hasAttribute('open')).toBe(false);
+        expect(details.querySelector('summary').textContent.trim())
+            .toBe('兼容历史工位授权记录（共 3 条，新人员工种请统一在「系统设置 → 车间工人与工牌」维护）');
+
+        await act(async () => details.querySelector('summary').click());
+        await find(() => details.querySelectorAll('fieldset').length === 3, 'craft binding fieldsets');
+        const fieldsets = [...details.querySelectorAll('fieldset')];
+        expect(fieldsets.map((node) => node.querySelector('legend').textContent)).toEqual([
+            '操作员工种 · 授权记录 #1',
+            '操作员工种 · 授权记录 #19',
+            '操作员工种 · 授权记录 #46',
+        ]);
+        await check(fieldsets[1], '管路装配');
+        await submit(drawer, {});
+        expect(patchedBody.craft_bindings).toEqual([{ qualification_id: 19, craft_ids: [32] }]);
+    });
+
     it('creates line 2, syncs its products, and binds multiple capabilities including a newly created entry', async () => {
         let lines = [line1];
         let capabilities = [assembly, packing];
