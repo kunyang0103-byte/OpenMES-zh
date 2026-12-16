@@ -1,3 +1,5 @@
+import { localizeApiErrorData } from './errorMessages.js';
+
 export const MES_API = '/api/mes/v1';
 
 export class ApiError extends Error {
@@ -97,10 +99,12 @@ async function readJson(response, syncCsrf = true) {
         throw new ApiError('接口返回的 JSON 无法读取。', { status, code: 'invalid_json', cause });
     }
     if (!response.ok) {
-        throw new ApiError(data?.message || '操作失败，请重试。', {
+        const localized = localizeApiErrorData(data);
+        const message = localized?.message || localized?.error?.message || '操作失败，请重试。';
+        throw new ApiError(message, {
             status,
-            code: data?.code ?? data?.error?.code,
-            details: data,
+            code: localized?.code ?? localized?.error?.code,
+            details: localized,
         });
     }
     if (syncCsrf) {

@@ -1,4 +1,5 @@
 import { api, ApiError, newOperationId } from '../../lib/api.js';
+import { translateErrorMessage } from '../../lib/errorMessages.js';
 
 export const stationRoot = '/station-terminal';
 export const inlineRoot = stationRoot + '/inline';
@@ -102,6 +103,6 @@ export async function mobileRequest(token, { photo, signal } = {}) {
         body: photo ? multipart({ photo }) : undefined, signal,
     });
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data) throw new ApiError(data?.message || '无法读取上传服务，请重试。', { status: response.status });
+    if (!response.ok || !data) throw new ApiError(translateErrorMessage(data?.message) || '无法读取上传服务，请重试。', { status: response.status });
     return payload(data);
 }
