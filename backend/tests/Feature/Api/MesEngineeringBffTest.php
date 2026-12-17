@@ -206,6 +206,44 @@ class MesEngineeringBffTest extends TestCase
         $this->assertDatabaseCount('execution_route_versions', 1);
     }
 
+    public function test_route_draft_and_operation_template_report_chinese_field_errors(): void
+    {
+        $this->actingAs($this->actor(Execution::ENGINEER));
+        $revision = $this->quickStartProduct('ROUTE-VALIDATION')['revision']['id'];
+        $route = self::API."/routes/{$revision}";
+        $draft = $this->getJson($route)->assertOk()->json('data.draft');
+        $step = [
+            'id' => 'inspect', 'name' => '尺寸检验', 'number' => 10,
+            'tools' => [['name' => ' ']],
+            'actions' => [[
+                'id' => 'measure',
+                'parameters' => ['items' => [
+                    ['id' => 'length', 'type' => 'numeric', 'label' => '', 'min' => '20 mm', 'required' => true],
+                    ['id' => 'finish', 'type' => 'enum', 'label' => '表面', 'options' => ['光滑'], 'ok_values' => [], 'required' => true],
+                ]],
+            ]],
+        ];
+
+        $draftErrors = $this->putJson($route.'/draft', [
+            'token' => $draft['token'],
+            'design' => [...$draft['design'], 'steps' => [$step], 'fqc' => ['外观', '外观']],
+        ])->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED')->json('errors');
+        $templateErrors = $this->postJson(self::API.'/operation-templates', ['name' => '', 'step' => $step])
+            ->assertUnprocessable()->assertJsonPath('code', 'VALIDATION_FAILED')->json('errors');
+
+        foreach ([
+            'tools.0.name' => '请填写工具名称，或删除空的工具行。',
+            'actions.0.parameters.items.0.label' => '请填写检验项名称，或删除空的检验项。',
+            'actions.0.parameters.items.0.min' => '数值型检验项的下限、上限、标称值与公差须填写纯数字（单位请填在“单位”栏）。',
+            'actions.0.parameters.items.1.ok_values' => '请选择有效的枚举合格值。',
+        ] as $field => $message) {
+            $this->assertSame([$message], $draftErrors['design.steps.0.'.$field]);
+            $this->assertSame([$message], $templateErrors['step.'.$field]);
+        }
+        $this->assertSame(['FQC 终检清单存在重复项目，请删除重复项。'], $draftErrors['design.fqc.1']);
+        $this->assertSame(['请填写工序名称后再保存为工序模板。'], $templateErrors['name']);
+    }
+
     public function test_operation_templates_can_be_deleted_with_tenant_and_permission_isolation(): void
     {
         $engineer = $this->actor(Execution::ENGINEER);
